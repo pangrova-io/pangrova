@@ -3,6 +3,7 @@ package org.pangrova.testing.testkit.file;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
+import org.pangrova.testing.testkit.enums.OssResponseHoldPhase;
 
 import javax.net.ssl.SSLContext;
 import javax.xml.stream.XMLOutputFactory;
@@ -348,13 +349,11 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         return hold;
     }
 
-    private enum ResponseHoldPhase { HELD, RELEASED, TIMED_OUT, CLOSED_EARLY }
-
     /** A single bounded response observation with deterministic release. */
     public final class RangedGetHold implements AutoCloseable {
         private final Version selected;
         private final AtomicBoolean entered = new AtomicBoolean();
-        private final AtomicReference<ResponseHoldPhase> phase = new AtomicReference<>(ResponseHoldPhase.HELD);
+        private final AtomicReference<OssResponseHoldPhase> phase = new AtomicReference<>(OssResponseHoldPhase.HELD);
         private volatile long enteredNanos;
         private final CountDownLatch response = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
@@ -367,11 +366,11 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             response.countDown();
             try {
                 if (!release.await(MAX_RESPONSE_HOLD.toMillis(), TimeUnit.MILLISECONDS)
-                        && phase.compareAndSet(ResponseHoldPhase.HELD, ResponseHoldPhase.TIMED_OUT)) {
+                        && phase.compareAndSet(OssResponseHoldPhase.HELD, OssResponseHoldPhase.TIMED_OUT)) {
                     throw new IOException("Timed out withholding original OSS range response");
                 }
             } catch (InterruptedException interrupted) {
-                phase.compareAndSet(ResponseHoldPhase.HELD, ResponseHoldPhase.CLOSED_EARLY);
+                phase.compareAndSet(OssResponseHoldPhase.HELD, OssResponseHoldPhase.CLOSED_EARLY);
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while withholding original OSS range response", interrupted);
             }
@@ -388,7 +387,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         public void releaseBeforeDeadline() {
             try {
                 if (response.getCount() != 0 || System.nanoTime() - enteredNanos >= MAX_RESPONSE_HOLD.toNanos()
-                        || !phase.compareAndSet(ResponseHoldPhase.HELD, ResponseHoldPhase.RELEASED)) {
+                        || !phase.compareAndSet(OssResponseHoldPhase.HELD, OssResponseHoldPhase.RELEASED)) {
                     throw new IllegalStateException("Original OSS response was not held through cancellation");
                 }
             } finally {
@@ -397,7 +396,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         }
 
         @Override public void close() {
-            phase.compareAndSet(ResponseHoldPhase.HELD, ResponseHoldPhase.CLOSED_EARLY);
+            phase.compareAndSet(OssResponseHoldPhase.HELD, OssResponseHoldPhase.CLOSED_EARLY);
             release.countDown();
             responseHold.compareAndSet(this, null);
         }

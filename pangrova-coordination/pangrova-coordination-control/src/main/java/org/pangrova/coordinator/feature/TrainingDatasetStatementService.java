@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.coordinator.feature.enums.DatasetBlobStorage;
+
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.coordinator.enums.DatasetCreationMode;
@@ -624,7 +626,7 @@ public final class TrainingDatasetStatementService {
         return version.definition().strategy() == TrainingDatasetReadStrategy.SNAPSHOT && stored.size() == 1
                 && !version.definition().privateSingletonQualification() && !version.definition().publicSnapshotVector()
                 && ConnectorFormat.LANCE.formatName().equals(stored.get(0).hold().source().format())
-                && BlobStorage.OSS.matches(stored.get(0).hold().source().location());
+                && DatasetBlobStorage.OSS.matches(stored.get(0).hold().source().location());
     }
 
     private Version requirePublicOssBlobPublished(TrainingDatasetVersion logical, Version version,
@@ -1613,23 +1615,13 @@ public final class TrainingDatasetStatementService {
     TrainingDatasetSourceRetention.RetainedBlobSource retainedBlobSource(Key key, QuerySession caller,
             String manifestSha256, String column, Optional<Consumer<SnapshotRead>> publicAdmission) {
         return selectRetainedBlobSource(key, caller, manifestSha256, column,
-                publicAdmission.map(admit -> new PublicBlobAdmission(BlobStorage.S3, admit)));
+                publicAdmission.map(admit -> new PublicBlobAdmission(DatasetBlobStorage.S3, admit)));
     }
 
-    enum BlobStorage {
-        S3("s3://"), OSS("oss://");
-
-        private final String prefix;
-
-        BlobStorage(String prefix) { this.prefix = prefix; }
-
-        boolean matches(String location) { return location.startsWith(prefix); }
-    }
-
-    private record PublicBlobAdmission(BlobStorage storage, Consumer<SnapshotRead> authorize) {}
+    private record PublicBlobAdmission(DatasetBlobStorage storage, Consumer<SnapshotRead> authorize) {}
 
     TrainingDatasetSourceRetention.RetainedBlobSource publicRetainedBlobSource(Key key, QuerySession caller,
-            String manifestSha256, String column, BlobStorage storage, Consumer<SnapshotRead> authorize) {
+            String manifestSha256, String column, DatasetBlobStorage storage, Consumer<SnapshotRead> authorize) {
         return selectRetainedBlobSource(key, caller, manifestSha256, column,
                 Optional.of(new PublicBlobAdmission(Objects.requireNonNull(storage),
                         Objects.requireNonNull(authorize))));
@@ -1637,7 +1629,7 @@ public final class TrainingDatasetStatementService {
 
     private TrainingDatasetSourceRetention.RetainedBlobSource selectRetainedBlobSource(Key key, QuerySession caller,
             String manifestSha256, String column, Optional<PublicBlobAdmission> admission) {
-        var read = admission.map(value -> value.storage() == BlobStorage.OSS
+        var read = admission.map(value -> value.storage() == DatasetBlobStorage.OSS
                 ? publicOssBlobSnapshotRead(key, caller, manifestSha256)
                 : snapshotRead(key, caller, manifestSha256))
                 .orElseGet(() -> heldPhysicalSnapshotRead(key, caller, manifestSha256));
@@ -1646,11 +1638,12 @@ public final class TrainingDatasetStatementService {
         var source = TrainingDatasetSourceRetention.name(hold.source());
         DatasetBlobSourceAdmission.requireRawProjection(read.relation(), source, column);
         read.validateOwner().accept(hold);
-        var storage = admission.map(PublicBlobAdmission::storage).orElse(BlobStorage.OSS);
+        var storage = admission.map(PublicBlobAdmission::storage).orElse(DatasetBlobStorage.OSS);
         if (!storage.matches(hold.source().location())) {
             throw invalid("Dataset Blob provider differs from its authorized original source");
         }
-        var retained = storage == BlobStorage.S3 ? retention.publicBlobSource(read.version(), read.session(), hold)
+        var retained = storage == DatasetBlobStorage.S3
+                ? retention.publicBlobSource(read.version(), read.session(), hold)
                 : retention.retainedBlobSource(read.version(), read.session(), hold);
         return retained.withOriginalHold(() -> {
             var current = requireVersion(key);

@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.server.coordinator.bootstrap.enums.ReadContinuationOutcome;
+
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.RetainedQueryRecoveryPlanner;
 import org.pangrova.common.client.result.ResultEndpoint;
@@ -21,8 +23,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-
-import static org.pangrova.server.coordinator.bootstrap.RecoveredTaskDrainPoll.ContinuationOutcome;
 
 record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dispatcher,
         QueryDurableRecovery cleanup, LiveReadCheckpointJournal journal,
@@ -55,7 +55,7 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
                 || adaptive.isPresent() && journal.mayAwaitOriginalAdaptiveRetry(claim);
     }
 
-    @Override public ContinuationOutcome visit(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry) {
+    @Override public ReadContinuationOutcome visit(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry) {
         try {
             if (adaptive.isPresent()) {
                 var candidate = dispatcher.prepareRecoveredAdaptiveCompute(claim, retry, journal, catalogs, provider);
@@ -69,24 +69,24 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
                 }
             }
             var plan = dispatcher.prepareRecoveredOrdinaryOutput(claim, retry, journal, catalogs, provider);
-            if (plan.isEmpty()) return ContinuationOutcome.UNSUPPORTED;
+            if (plan.isEmpty()) return ReadContinuationOutcome.UNSUPPORTED;
             return attach(claim, retry, (state, committed, result) ->
                     dispatchResult(state, plan.orElseThrow(), committed, result));
         } catch (IOException waitingOnWitness) {
-            return ContinuationOutcome.TEMPORARILY_UNAVAILABLE;
+            return ReadContinuationOutcome.TEMPORARILY_UNAVAILABLE;
         } catch (CompletionException unavailableOrUncertain) {
             // A transient or ambiguous admission may still own its journaled attempt. Never terminalize it here.
-            return ContinuationOutcome.TEMPORARILY_UNAVAILABLE;
+            return ReadContinuationOutcome.TEMPORARILY_UNAVAILABLE;
         }
     }
 
-    private ContinuationOutcome attach(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
+    private ReadContinuationOutcome attach(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
             QueryManager.RecoveredReadDispatch dispatch) {
         var issued = manager.continueRecoveredRead(claim, retry, dispatch,
                 owner -> cleanup.cleanupJoinedResult(owner, journal));
         // This synchronous boundary is durable issuance, not Worker ACK or end of the user stream.
-        return issued.toCompletableFuture().getNow(false) ? ContinuationOutcome.STARTED
-                : ContinuationOutcome.TEMPORARILY_UNAVAILABLE;
+        return issued.toCompletableFuture().getNow(false) ? ReadContinuationOutcome.STARTED
+                : ReadContinuationOutcome.TEMPORARILY_UNAVAILABLE;
     }
 
     private java.util.concurrent.CompletionStage<DispatchResult> dispatchResult(QueryStateMachine state,

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.coordinator.feature.enums.DatasetBlobStorage;
+
 import io.substrait.proto.FilterRel;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
@@ -28,6 +30,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PhysicalLocatorPagePlanTest {
+    @Test
+    void retainedBlobRouteRequiresTheOriginalProvider() {
+        assertThat(DatasetBlobStorage.OSS.matches("oss://bucket/table")).isTrue();
+        assertThat(DatasetBlobStorage.S3.matches("s3://bucket/table")).isTrue();
+        assertThat(DatasetBlobStorage.OSS.matches("s3://bucket/oss://table")).isFalse();
+        assertThat(DatasetBlobStorage.S3.matches("oss://bucket/s3://table")).isFalse();
+        assertThat(DatasetBlobStorage.S3.matches("s3a://bucket/table")).isFalse();
+    }
+
     @Test
     void boundedKeysetSortKeepsExactProtectedExpressionsAndPhysicalPosition() throws Exception {
         var original = compile("SELECT CASE WHEN id > 3 THEN 'masked' ELSE text END AS body "

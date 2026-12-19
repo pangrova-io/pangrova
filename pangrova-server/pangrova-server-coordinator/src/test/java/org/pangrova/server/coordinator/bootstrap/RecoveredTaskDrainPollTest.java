@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.server.coordinator.bootstrap.enums.ReadContinuationOutcome;
+
 import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import java.time.Duration;
 import java.time.Instant;
@@ -331,7 +333,7 @@ class RecoveredTaskDrainPollTest {
                 assertThat(fresh).isSameAs(retry);
                 assertThat(journal.retained).containsExactly(claim);
                 continued.complete(current);
-                return RecoveredTaskDrainPoll.ContinuationOutcome.STARTED;
+                return ReadContinuationOutcome.STARTED;
             });
             assertThat(poll.offerOrdinaryRetry(retry)).isFalse();
             poll.track(List.of(claim));
@@ -373,12 +375,12 @@ class RecoveredTaskDrainPollTest {
                     return true;
                 }
 
-                @Override public RecoveredTaskDrainPoll.ContinuationOutcome visit(ExecutionAnchor current,
+                @Override public ReadContinuationOutcome visit(ExecutionAnchor current,
                         org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry fresh) {
                     assertThat(current).isEqualTo(claim);
                     assertThat(fresh).isSameAs(retry);
                     continued.complete(null);
-                    return RecoveredTaskDrainPoll.ContinuationOutcome.STARTED;
+                    return ReadContinuationOutcome.STARTED;
                 }
             });
             poll.track(List.of(claim));

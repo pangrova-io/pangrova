@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.coordinator.feature.enums.DatasetBlobStorage;
+
 import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
@@ -821,7 +823,7 @@ public final class TrainingDatasetReadService {
             NativeDatasetReadReceiptPort.BlobWindow window) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var held = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
-        var oss = TrainingDatasetStatementService.BlobStorage.OSS.matches(held.source().location());
+        var oss = DatasetBlobStorage.OSS.matches(held.source().location());
         var release = requireBlobFlightRole(oss, ossBlobFlightRole, blobFlightRole);
         var session = read.session();
         var policy = statements.servingPolicy();
@@ -830,7 +832,7 @@ public final class TrainingDatasetReadService {
         var originalCandidate = new AtomicReference<WorkerInfo>();
         var selected = oss
                 ? statements.publicRetainedBlobSource(lease.key(), session, lease.manifestSha256(), window.column(),
-                        TrainingDatasetStatementService.BlobStorage.OSS,
+                        DatasetBlobStorage.OSS,
                         authorized -> originalCandidate.set(selectBlobFlightCandidate(selector,
                                 authorized.session().tenantId(), release, capability)))
                 : statements.retainedBlobSource(lease.key(), session, lease.manifestSha256(),
@@ -941,16 +943,16 @@ public final class TrainingDatasetReadService {
             String manifestSha256, NativeDatasetReadReceiptPort.BlobWindow window, QuerySession session) {
         var read = statements.publicOssBlobSnapshotRead(key, session, manifestSha256);
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
-        if (TrainingDatasetStatementService.BlobStorage.OSS.matches(hold.source().location())) {
+        if (DatasetBlobStorage.OSS.matches(hold.source().location())) {
             var role = ossBlobRestRole.orElseThrow(
                     () -> new IllegalStateException("Public OSS Blob has no independently signed REST role"));
             return statements.publicRetainedBlobSource(key, session, manifestSha256, window.column(),
-                    TrainingDatasetStatementService.BlobStorage.OSS,
+                    DatasetBlobStorage.OSS,
                     authorized -> workerPlacement.get().selectMatching(authorized.session().tenantId(),
                             role::supports));
         }
         return statements.publicRetainedBlobSource(key, session, manifestSha256, window.column(),
-                TrainingDatasetStatementService.BlobStorage.S3, this::requirePublicPhysical);
+                DatasetBlobStorage.S3, this::requirePublicPhysical);
     }
 
     private Optional<NativeDatasetReadReceiptPort.BlobPage> readPublicBlobPage(
@@ -961,7 +963,7 @@ public final class TrainingDatasetReadService {
         var connector = context.connector();
         var source = context.selector();
         var metadata = context.deployment().queryCatalog(connector).metadata();
-        if (TrainingDatasetStatementService.BlobStorage.OSS.matches(selected.publication().datasetUri())) {
+        if (DatasetBlobStorage.OSS.matches(selected.publication().datasetUri())) {
             var role = ossBlobRestRole.orElseThrow();
             var worker = workerPlacement.get().selectMatching(target.tenant(), role::supports);
             var incarnation = worker.workerExecutionIdentity();
@@ -1158,7 +1160,7 @@ public final class TrainingDatasetReadService {
     }
 
     private Optional<BlobFlightRole> blobFlightProofRole(RetainedBlobFlightRead binding) {
-        return TrainingDatasetStatementService.BlobStorage.OSS.matches(binding.source().publication().datasetUri())
+        return DatasetBlobStorage.OSS.matches(binding.source().publication().datasetUri())
                 ? ossBlobFlightRole : blobFlightRole;
     }
 

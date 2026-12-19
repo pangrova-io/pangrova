@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.server.coordinator.bootstrap.enums.ReadContinuationOutcome;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -60,13 +62,11 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
 
     /** The callback must own the original query's atomic decision, not merely observe completed drains. */
     interface OrdinaryReadContinuation {
-        ContinuationOutcome visit(ExecutionAnchor claim, OrdinaryQueryRetry retry);
+        ReadContinuationOutcome visit(ExecutionAnchor claim, OrdinaryQueryRetry retry);
 
         /** Non-authorizing eligibility for a short, bounded wait; cold recovery is still the fallback. */
         default boolean mayAwaitRetry(ExecutionAnchor claim) { return false; }
     }
-
-    enum ContinuationOutcome { STARTED, UNSUPPORTED, TEMPORARILY_UNAVAILABLE }
 
     private volatile OrdinaryReadContinuation ordinaryContinuation;
     private final Map<String, ScopedRetry> ordinaryRetries = new HashMap<>();
@@ -324,8 +324,8 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         var retry = exactRetry(current.claim());
         if (retry != null) {
             var result = java.util.Objects.requireNonNull(ordinaryContinuation.visit(current.claim(), retry));
-            if (result == ContinuationOutcome.STARTED) return null;
-            if (result == ContinuationOutcome.TEMPORARILY_UNAVAILABLE) return retrySweep(current);
+            if (result == ReadContinuationOutcome.STARTED) return null;
+            if (result == ReadContinuationOutcome.TEMPORARILY_UNAVAILABLE) return retrySweep(current);
             clearRetry(current.claim());
         } else {
             var waiting = awaitOrdinaryRetry(current);
