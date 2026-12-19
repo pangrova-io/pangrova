@@ -45,15 +45,22 @@ public final class JdbcIcebergCompactionRecoveryRetirement {
         }
     }
 
-    /** Only the original settled plan may wait for a fresh authorized client to request publication. */
+    /** A pending final page may wait only when every original attempt has both a drain and output. */
     public boolean awaitsPublication(ExecutionAnchor claim) {
         UUID run = runId(claim);
         if (run == null) return false;
         try (var c = data.getConnection(); var query = c.prepareStatement("SELECT 1 " + ORIGINAL + """
                 AND r.state='RUNNING' AND r.operation='COMPACT'
                 AND EXISTS (SELECT 1 FROM compaction_pages p WHERE p.run_id=r.run_id
-                            AND p.page_content->'next'='null'::jsonb AND p.settled_at IS NOT NULL)
-                AND NOT EXISTS (SELECT 1 FROM compaction_pages p WHERE p.run_id=r.run_id AND p.settled_at IS NULL)
+                            AND p.page_content->'next'='null'::jsonb)
+                AND NOT EXISTS (SELECT 1 FROM compaction_pages p WHERE p.run_id=r.run_id AND p.settled_at IS NULL
+                    AND (p.page_content->'next' IS DISTINCT FROM 'null'::jsonb OR p.group_count=0
+                         OR EXISTS (SELECT 1 FROM compaction_group_attempts g
+                             LEFT JOIN compaction_group_worker_issuances i USING (run_id,page_ordinal,group_ordinal)
+                             WHERE g.run_id=p.run_id AND g.page_ordinal=p.page_ordinal AND (i.drained_at IS NULL
+                                OR NOT EXISTS (SELECT 1 FROM task_state_journal j
+                                    WHERE j.query_id=i.run_id::text AND j.task_id=i.task_id
+                                      AND j.compaction_stage_output->>'issuanceEventId'=g.attempt_id::text)))))
                 AND NOT EXISTS (SELECT 1 FROM compaction_prepared_plan_pages p WHERE p.run_id=r.run_id)
                 AND EXISTS (SELECT 1 FROM compaction_group_attempts g WHERE g.run_id=r.run_id)
                 """)) {

@@ -107,6 +107,14 @@ applies across all pages. For a retained Iceberg table, each checkpoint
 opens the current accepted metadata once to verify the physical identity.
 The next checkpoint resolves the accepted version again.
 
+The Coordinator visits pending groups in turn. One visit shares a Worker
+action budget across all pages it reaches. When the budget runs out, the
+next visit starts with the next unchecked group. If no eligible Worker
+is available for a group, the Coordinator finishes the sweep before
+retrying that group. A retry of an unacknowledged dispatch uses the same
+Worker and the same sealed request. The Coordinator settles each page in
+plan order once all original results and physical drains are confirmed.
+
 ```sql
 COMPACT prod.analytics.events;
 ```
@@ -172,6 +180,12 @@ source version, catalog configuration and planning budget must still match.
 The Coordinator must hold a higher execution fencing token and acquire a
 new table lease tied to that token. A recovered lease cannot be paired with
 a later execution claim.
+
+If the Coordinator stops after dispatching the final page but before
+settling it, the successor can settle that page once every original Worker
+has drained and recorded its full result. It verifies each sealed request
+and output against the original assignment. Earlier settlements and task
+IDs stay unchanged. No Worker request is issued again.
 
 Recovery can finish publishing a nonempty plan only after the final page
 and every group have settled, every issued Worker has drained and no

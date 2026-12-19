@@ -56,6 +56,11 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void successorSettlesOnlyTheDrainedFinalPageAfterCoordinatorLoss(@TempDir Path reports) throws Exception {
+        verifyInstalledFormats(reports, Fleet.FINAL_PAGE);
+    }
+
+    @Test
     void scalarIndexesRetainIndependentPublicationsAcrossCompaction(@TempDir Path reports) throws Exception {
         verifyInstalledFormats(reports, Fleet.INDEX);
     }
@@ -122,7 +127,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, INDEX }
+    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX }
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
         verifyInstalledFormats(reports, fleet, ignored -> { });
@@ -176,14 +181,16 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 var empty = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                 assertThat(empty.initial()).isTrue();
                 verifySdk(endpoint, catalog.properties(), empty);
-                if (fleet == Fleet.RECOVERY) {
+                if (fleet == Fleet.RECOVERY || fleet == Fleet.FINAL_PAGE) {
                     Long[] ids = {3L, 5L, 7L, 11L, 13L, 17L, 19L};
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                         for (long id : ids) sql.execute("INSERT INTO lake.db.docs VALUES (" + id + ")");
                     }
                     var source = reads.parent(catalog.deployment(), key, OptionalLong.empty());
                     verifySdk(endpoint, catalog.properties(), source.parent(), ids);
-                    var run = IcebergCompactionCoordinatorCrash.beforePublication(processes, source.controlTableId());
+                    var interrupted = IcebergCompactionCoordinatorCrash.beforePublication(
+                            processes, source.controlTableId(), fleet == Fleet.FINAL_PAGE);
+                    var run = interrupted.run();
                     assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty())).isEqualTo(source);
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                         assertThat(compact(sql, 7, 2)).isEqualTo(run);
@@ -194,7 +201,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                     assertThat(after.identity().sequence()).isEqualTo(source.parent().identity().sequence() + 1);
                     verifySdk(endpoint, catalog.properties(), after, ids);
-                    IcebergCompactionCoordinatorCrash.verifyRetirement(processes, run);
+                    IcebergCompactionCoordinatorCrash.verifyRetirement(processes, interrupted);
                     processes.restartStageCoordinatorKeepingWorkers(() -> {});
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                         verifySql(sql, "", ids);

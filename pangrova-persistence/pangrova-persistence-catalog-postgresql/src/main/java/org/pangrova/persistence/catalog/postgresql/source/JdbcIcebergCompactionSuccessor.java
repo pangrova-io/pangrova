@@ -49,13 +49,30 @@ public final class JdbcIcebergCompactionSuccessor implements IcebergCompactionAd
                 catalog.getCatalogRevision());
     }
 
-    /** Reconstruct the immutable first page and its accepted parent, without admitting new work. */
-    public IcebergCompactionAdmission.PublicationInput reopen() {
+    /** Cross-domain reconciliation runs under both of the catalog transaction's locked grants. */
+    @FunctionalInterface
+    public interface FinalPage {
+        void settle(Connection c, CompactionPlanningRequest request) throws SQLException;
+    }
+
+    /** Reconcile only the original Worker output before rebuilding the format-specific publication. */
+    public IcebergCompactionAdmission.PublicationInput reopen(FinalPage finalPage) {
         return transaction(c -> {
             var selected = parent(c);
             var admitted = new IcebergCompactionAdmission.Reference(
                     request.principal(), request.run(), selected.parent());
             var original = JdbcIcebergCompactionAdmissions.reopen(c, admitted);
+            try (var missing = c.prepareStatement("""
+                    SELECT 1 FROM compaction_pages WHERE run_id=? AND settled_at IS NULL LIMIT 1
+                    """)) {
+                missing.setObject(1, request.run().runId());
+                try (var rows = missing.executeQuery()) {
+                    if (rows.next()) {
+                        finalPage.settle(c, request);
+                        bindSuccessor(c);
+                    }
+                }
+            }
             try (var query = c.prepareStatement("""
                     SELECT page_content::text FROM compaction_pages
                     WHERE run_id=? AND page_ordinal=0 AND settled_at IS NOT NULL

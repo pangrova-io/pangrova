@@ -150,7 +150,9 @@ public final class IcebergCompactionCatalogs {
                 var sdk = artifact(fixed, request.tenant());
                 var grant = new JdbcIcebergCompactionSuccessor.Grant(claim, lease.holderId(), lease.epoch());
                 var successor = new JdbcIcebergCompactionSuccessor(data, request, grant, checkpoint, sdk);
-                var input = successor.reopen();
+                var input = successor.reopen(
+                        org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority
+                                ::settleIcebergTail);
                 try {
                     return sdk.publish(successor, input, successor.settlements(input), checkpoint).publication();
                 } catch (java.io.IOException failure) {

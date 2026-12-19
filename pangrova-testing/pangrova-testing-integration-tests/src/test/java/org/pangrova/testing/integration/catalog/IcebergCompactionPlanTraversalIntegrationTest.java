@@ -192,7 +192,8 @@ class IcebergCompactionPlanTraversalIntegrationTest {
         readQueries.set(0);
         openedConnections.set(0);
         var readsAtFence = new ArrayList<Integer>();
-        var original = replay.seal(observedAuthority).open(() -> {
+        var sealed = replay.seal(observedAuthority);
+        var original = sealed.open(() -> {
             assertThat(activeConnections).hasValue(0);
             readsAtFence.add(readQueries.get());
         });
@@ -201,17 +202,31 @@ class IcebergCompactionPlanTraversalIntegrationTest {
             visitor.accept(settlement);
         });
         var visited = new ArrayList<CompactionPlanPage>();
+        var expectedReads = new ArrayList<Integer>();
         settlements.visit(settlement -> {
             assertThat(activeConnections).hasValue(0);
-            // One fence before the window read, then a fresh fence before each format callback.
-            assertThat(readsAtFence).hasSize(visited.size() + 2).startsWith(0).endsWith(1);
+            // Each cursor step checks entry, the loaded window and the verified receipt before delivery.
+            expectedReads.addAll(List.of(visited.isEmpty() ? 0 : 1, 1, 1));
+            assertThat(readsAtFence).containsExactlyElementsOf(expectedReads);
             visited.add(settlement.page());
         });
         assertThat(visited).containsExactlyElementsOf(expected);
         assertThat(readQueries).hasValue(1);
         assertThat(openedConnections).hasValue(1);
-        // The sealed replay also checks the lease after verifying the complete sequence.
-        assertThat(readsAtFence).hasSize(expected.size() + 2).endsWith(1);
+        expectedReads.add(1); // The terminal cursor step rechecks the lease without another window read.
+        assertThat(readsAtFence).containsExactlyElementsOf(expectedReads);
+        var checks = new AtomicInteger();
+        var revoked = new IllegalStateException("Lease lost before delivery");
+        var failed = sealed.open(() -> {
+            assertThat(activeConnections).hasValue(0);
+            if (checks.incrementAndGet() == 3) throw revoked;
+        }).newCursor();
+        assertThatThrownBy(() -> failed.next(0)).isSameAs(revoked);
+        assertThatThrownBy(() -> failed.next(0)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("not at the requested ordinal");
+        assertThat(checks).hasValue(3);
+        assertThat(readQueries).hasValue(2);
+        assertThat(openedConnections).hasValue(2);
         return settlements;
     }
 

@@ -21,6 +21,7 @@ import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionS
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
+import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -93,16 +94,18 @@ class IcebergCompactionSuccessorIntegrationTest {
         var lease = leases.tryAcquire(key,
                 "compaction-recovery:" + claim.fencingToken() + ":" + UUID.randomUUID(), TTL).orElseThrow();
         var stale = new JdbcIcebergCompactionSuccessor.Grant(previous, lease.holderId(), lease.epoch());
-        assertThatThrownBy(() -> new JdbcIcebergCompactionSuccessor(db, request, stale, () -> {}, artifact).reopen())
+        assertThatThrownBy(() -> new JdbcIcebergCompactionSuccessor(db, request, stale, () -> {}, artifact)
+                .reopen(JdbcCompactionWorkerAuthority::settleIcebergTail))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("lost grants");
         var grant = new JdbcIcebergCompactionSuccessor.Grant(claim, lease.holderId(), lease.epoch());
         var changed = new CompactionPlanningRequest(run, request.key(), request.table(), request.budget(),
                 request.catalog(), request.security().toBuilder().setPolicyContextHash("different").build(),
                 request.deadlineEpochMs());
-        assertThatThrownBy(() -> new JdbcIcebergCompactionSuccessor(db, changed, grant, () -> {}, artifact).reopen())
+        assertThatThrownBy(() -> new JdbcIcebergCompactionSuccessor(db, changed, grant, () -> {}, artifact)
+                .reopen(JdbcCompactionWorkerAuthority::settleIcebergTail))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("publication request changed");
         var successor = new JdbcIcebergCompactionSuccessor(db, request, grant, () -> {}, artifact);
-        var original = successor.reopen();
+        var original = successor.reopen(JdbcCompactionWorkerAuthority::settleIcebergTail);
         var pages = successor.settlements(original);
         var ready = artifact.prepare(successor.openIcebergCompactionFinalMetadata(original, pages), pages);
         // Loss after the SDK has prepared the original metadata, before the catalogue CAS.
@@ -112,10 +115,12 @@ class IcebergCompactionSuccessorIntegrationTest {
             assertThat(anchors.yield(claim)).isTrue();
             var replacement = ha.claimExpiredExecutions(256).stream()
                     .filter(next -> claim.executionId().equals(next.executionId())).findFirst().orElseThrow();
-            assertThatThrownBy(successor::reopen).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> successor.reopen(JdbcCompactionWorkerAuthority::settleIcebergTail))
+                    .isInstanceOf(IllegalStateException.class);
             var mixed = new JdbcIcebergCompactionSuccessor.Grant(replacement, lease.holderId(), lease.epoch());
             assertThatThrownBy(() -> new JdbcIcebergCompactionSuccessor(db, request, mixed, () -> {}, artifact)
-                    .reopen()).isInstanceOf(IllegalStateException.class).hasMessageContaining("lost grants");
+                    .reopen(JdbcCompactionWorkerAuthority::settleIcebergTail))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("lost grants");
             assertThat(leases.release(key, lease.holderId(), lease.epoch())).isTrue();
             var terminal = publish(db, request, catalogs, ha, leases);
             assertThat(terminal.versionAfter()).isEqualTo(ready.terminal().versionAfter());

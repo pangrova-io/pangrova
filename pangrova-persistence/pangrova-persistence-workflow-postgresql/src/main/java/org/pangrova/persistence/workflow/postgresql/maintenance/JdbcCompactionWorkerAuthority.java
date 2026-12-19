@@ -4,6 +4,9 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcWorkerCompactionFence;
 import org.pangrova.persistence.query.postgresql.state.JdbcTaskIssuanceTransaction;
@@ -146,8 +149,34 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
 
     @Override
     public Optional<StageEvidence> stageEvidence(UUID runId, long pageOrdinal, long groupOrdinal, UUID groupAttemptId) {
-        try (Connection connection = dataSource.getConnection();
-                var select = connection.prepareStatement("""
+        try (Connection connection = dataSource.getConnection()) {
+            return verifiedStage(connection, runId, pageOrdinal, groupOrdinal, groupAttemptId)
+                    .map(VerifiedStage::evidence);
+        } catch (SQLException failure) {
+            throw new TableControlException("Cannot recover exact compaction stage output", failure);
+        }
+    }
+
+    /** Use the original sealed Worker reports in the same transaction as the successor authority. */
+    public static void settleIcebergTail(Connection connection, CompactionPlanningRequest request)
+            throws SQLException {
+        JdbcCompactionPageAuthority.settleIcebergTail(connection, request.run(), (ordinal, attempt) -> {
+            var table = request.key().table();
+            var work = new CompactionStageCodec.Work(
+                    request.catalog(), table.schema(), table.table(), ordinal, attempt);
+            var stage = verifiedStage(connection, request.run().runId(), ordinal, attempt.group().ordinal(),
+                    attempt.attemptId()).orElseThrow(JdbcCompactionWorkerAuthority::stale);
+            if (!stage.work().equals(work)) throw stale();
+            return stage.receipt();
+        });
+    }
+
+    private record VerifiedStage(
+            StageEvidence evidence, CompactionStageCodec.Work work, CompactionStage.Receipt receipt) {}
+
+    private static Optional<VerifiedStage> verifiedStage(Connection connection, UUID runId, long pageOrdinal,
+            long groupOrdinal, UUID groupAttemptId) {
+        try (var select = connection.prepareStatement("""
                 SELECT i.canonical_request,i.seal_sha256,t.compaction_stage_output
                 FROM compaction_group_worker_issuances i
                 JOIN task_state_journal t ON t.query_id=i.run_id::text AND t.task_id=i.task_id
@@ -183,7 +212,7 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
                         || rows.next()) {
                     throw stale();
                 }
-                return Optional.of(new StageEvidence(original, output));
+                return Optional.of(new VerifiedStage(new StageEvidence(original, output), work, receipt));
             }
         } catch (SQLException | IOException failure) {
             throw new TableControlException("Cannot recover exact compaction stage output", failure);

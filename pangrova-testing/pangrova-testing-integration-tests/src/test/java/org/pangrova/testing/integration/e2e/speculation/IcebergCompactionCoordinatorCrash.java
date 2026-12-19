@@ -12,19 +12,24 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Hold only the final publication insert and terminate its process. No authority or receipt is synthesized. */
+/** Block final settlement or publication and terminate its process. No authority or receipt is synthesized. */
 final class IcebergCompactionCoordinatorCrash {
     private IcebergCompactionCoordinatorCrash() {}
 
-    static UUID beforePublication(IndependentLocalProcesses processes, UUID table) throws Exception {
+    record Interrupted(UUID run, java.time.Instant firstSettlement, String attempts) {}
+
+    static Interrupted beforePublication(IndependentLocalProcesses processes, UUID table, boolean pendingPage)
+            throws Exception {
         long coordinator = processes.coordinatorPid();
         long left = processes.pid("local-worker-1");
         long right = processes.pid("local-worker-2");
         assertThat(Set.of(coordinator, left, right, ProcessHandle.current().pid())).hasSize(4);
         var executor = Executors.newSingleThreadExecutor();
         try (var locker = processes.metadataDataSource().getConnection(); var sql = locker.createStatement()) {
+            if (pendingPage) installSettlementBarrier(locker);
             locker.setAutoCommit(false);
-            sql.execute("LOCK TABLE iceberg_catalog_publications IN SHARE MODE");
+            if (pendingPage) sql.execute("SELECT pg_advisory_xact_lock(161,2)");
+            else sql.execute("LOCK TABLE iceberg_catalog_publications IN SHARE MODE");
             var original = executor.submit(() -> {
                 try (var client = processes.openJdbc(); var command = client.createStatement()) {
                     command.execute("COMPACT lake.db.docs");
@@ -33,12 +38,21 @@ final class IcebergCompactionCoordinatorCrash {
                     return transport;
                 }
             });
-            UUID run = await("original SDK publication blocked at the final insert")
+            UUID run = await("original run at the selected transaction boundary")
                     .pollInSameThread().atMost(90, TimeUnit.SECONDS).until(() -> {
                         if (original.isDone()) throw original.get();
-                        return blockedRun(locker, table);
+                        return blockedRun(locker, table, pendingPage);
                     }, java.util.Objects::nonNull);
-            processes.restartStageCoordinatorKeepingWorkers(locker::rollback);
+            var interrupted = originalWork(locker, run, pendingPage);
+            processes.restartStageCoordinatorKeepingWorkers(() -> {
+                locker.rollback();
+                if (pendingPage) {
+                    sql.execute("DROP TRIGGER pause_test_final_page ON compaction_pages");
+                    sql.execute("DROP FUNCTION pause_test_final_page()");
+                    locker.commit();
+                }
+                assertThat(originalWork(locker, run, pendingPage)).isEqualTo(interrupted);
+            });
             assertThat((Throwable) original.get(30, TimeUnit.SECONDS)).isNotNull();
             assertThat(processes.coordinatorPid()).isNotEqualTo(coordinator);
             assertThat(processes.pid("local-worker-1")).isEqualTo(left);
@@ -46,26 +60,70 @@ final class IcebergCompactionCoordinatorCrash {
             await("fresh recovery claim and expired original maintenance lease").pollInSameThread()
                     .atMost(180, TimeUnit.SECONDS).until(() -> claimed(locker, run));
             status(processes, run, "RUNNING");
-            return run;
+            return interrupted;
         } finally {
             executor.shutdownNow();
             assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
     }
 
-    private static UUID blockedRun(Connection connection, UUID table) throws SQLException {
+    private static void installSettlementBarrier(Connection connection) throws SQLException {
+        try (var create = connection.createStatement()) {
+            create.execute("""
+                    CREATE FUNCTION pause_test_final_page() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        PERFORM pg_advisory_xact_lock(161,2);
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER pause_test_final_page BEFORE UPDATE OF settled_at ON compaction_pages
+                        FOR EACH ROW WHEN (OLD.page_ordinal=1 AND NEW.settled_at IS NOT NULL)
+                        EXECUTE FUNCTION pause_test_final_page()
+                    """);
+        }
+    }
+
+    private static Interrupted originalWork(Connection connection, UUID run, boolean pendingPage) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT p.page_ordinal,p.settled_at,i.issuance_event_id,i.drained_at
+                FROM compaction_pages p JOIN compaction_group_worker_issuances i USING(run_id,page_ordinal)
+                WHERE p.run_id=? ORDER BY p.page_ordinal
+                """)) {
+            query.setObject(1, run);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isZero();
+                assertThat(rows.getTimestamp(4)).isNotNull();
+                var first = rows.getTimestamp(2).toInstant();
+                var firstTask = rows.getString(3);
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isOne();
+                assertThat(rows.getTimestamp(4)).isNotNull();
+                assertThat(rows.getTimestamp(2) == null).isEqualTo(pendingPage);
+                var tasks = firstTask + "," + rows.getString(3);
+                assertThat(rows.next()).isFalse();
+                org.slf4j.LoggerFactory.getLogger(IcebergCompactionCoordinatorCrash.class).info(
+                        "Iceberg run={} firstSettlement={} pendingTail={} attempts={}", run, first, pendingPage, tasks);
+                return new Interrupted(run, first, tasks);
+            }
+        }
+    }
+
+    private static UUID blockedRun(Connection connection, UUID table, boolean pendingPage) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT r.run_id FROM table_control_maintenance_run r
                 WHERE r.table_id=? AND r.operation='COMPACT' AND r.state='RUNNING'
                   AND EXISTS (SELECT 1 FROM pg_locks b
-                      WHERE b.relation='iceberg_catalog_publications'::regclass AND NOT b.granted
-                        AND b.mode='RowExclusiveLock' AND pg_backend_pid()=ANY(pg_blocking_pids(b.pid)))
+                      WHERE NOT b.granted AND pg_backend_pid()=ANY(pg_blocking_pids(b.pid))
+                        AND CASE WHEN ? THEN b.locktype='advisory' AND b.classid=161 AND b.objid=2
+                            ELSE b.relation='iceberg_catalog_publications'::regclass AND b.mode='RowExclusiveLock' END)
                   AND (SELECT count(*) FROM compaction_pages p
-                       WHERE p.run_id=r.run_id AND p.settled_at IS NOT NULL)=2
+                       WHERE p.run_id=r.run_id AND p.settled_at IS NOT NULL)=?
                   AND (SELECT count(*) FROM compaction_group_worker_issuances i
                        WHERE i.run_id=r.run_id AND i.drained_at IS NOT NULL)=2
                 """)) {
             query.setObject(1, table);
+            query.setBoolean(2, pendingPage);
+            query.setInt(3, pendingPage ? 1 : 2);
             try (var row = query.executeQuery()) {
                 if (!row.next()) return null;
                 var run = row.getObject(1, UUID.class);
@@ -93,7 +151,8 @@ final class IcebergCompactionCoordinatorCrash {
         }
     }
 
-    static void verifyRetirement(IndependentLocalProcesses processes, UUID run) throws Exception {
+    static void verifyRetirement(IndependentLocalProcesses processes, Interrupted interrupted) throws Exception {
+        var run = interrupted.run();
         try (var connection = processes.metadataDataSource().getConnection();
              var query = connection.prepareStatement("""
                 SELECT 1 FROM table_control_maintenance_run r
@@ -105,6 +164,7 @@ final class IcebergCompactionCoordinatorCrash {
                   AND NOT EXISTS (SELECT 1 FROM execution_anchor x WHERE x.execution_id=r.run_id::text)
                 """)) {
             query.setObject(1, run);
+            assertThat(originalWork(connection, run, false)).isEqualTo(interrupted);
             await("publication receipt with retired recovery claim").pollInSameThread().atMost(90, TimeUnit.SECONDS)
                     .until(() -> {
                         try (var row = query.executeQuery()) {

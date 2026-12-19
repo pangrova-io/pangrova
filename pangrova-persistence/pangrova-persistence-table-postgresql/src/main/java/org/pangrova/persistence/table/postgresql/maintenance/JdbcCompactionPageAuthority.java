@@ -5,6 +5,7 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
@@ -228,12 +229,7 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
                     conn.commit();
                     return current;
                 }
-                for (int i = 0; i < attempts.size(); i++) {
-                    var attempt = attempts.get(i);
-                    var receipt = canonical.get(i);
-                    settleAttempt(conn, runId, pageOrdinal, attempt, receipt);
-                }
-                settlePage(conn, runId, pageOrdinal);
+                persistSettlement(conn, issued, canonical);
                 conn.commit();
                 return new State(issued, Optional.of(canonical));
             } catch (SQLException | RuntimeException failure) {
@@ -243,6 +239,59 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         } catch (SQLException failure) {
             throw new TableControlException("Failed to settle compaction page run=" + runId
                     + " page=" + pageOrdinal, failure);
+        }
+    }
+
+    private static void persistSettlement(Connection c, Issued issued, List<CompactionStage.Receipt> canonical)
+            throws SQLException {
+        var cursor = issued.page().cursor();
+        var run = cursor.plan().run().runId();
+        for (int i = 0; i < issued.attempts().size(); i++) {
+            settleAttempt(c, run, cursor.ordinal(), issued.attempts().get(i), canonical.get(i));
+        }
+        settlePage(c, run, cursor.ordinal());
+    }
+
+    /** Resolves only durable original reports. A successor has no right to create or replace an attempt. */
+    @FunctionalInterface
+    public interface OriginalReport {
+        CompactionStage.Receipt read(long page, CompactionStage.Attempt attempt);
+    }
+
+    /** The catalog admission has locked the run. Only an issued, completely drained final page may advance. */
+    public static void settleIcebergTail(Connection c, ConnectorMaintenanceRun run, OriginalReport reports)
+            throws SQLException {
+        if (c.getAutoCommit()) throw new IllegalArgumentException("Recovery needs the publication transaction");
+        try (var query = c.prepareStatement("""
+                SELECT p.page_ordinal FROM compaction_pages p
+                JOIN table_control_maintenance_run r ON r.run_id=p.run_id
+                WHERE p.run_id=? AND p.settled_at IS NULL AND p.page_content->'next'='null'::jsonb
+                  AND iceberg_compaction_successor_active(p.run_id)
+                  AND NOT EXISTS (SELECT 1 FROM compaction_pages other WHERE other.run_id=p.run_id
+                      AND other.page_ordinal<>p.page_ordinal AND other.settled_at IS NULL)
+                  AND NOT EXISTS (SELECT 1 FROM compaction_group_attempts g
+                      LEFT JOIN compaction_group_worker_issuances i USING (run_id,page_ordinal,group_ordinal)
+                      WHERE g.run_id=p.run_id AND g.page_ordinal=p.page_ordinal AND (
+                        i.drained_at IS NULL OR g.settled_at IS NOT NULL
+                        OR i.issuance_event_id IS DISTINCT FROM g.attempt_id
+                        OR i.coordinator_id IS DISTINCT FROM r.details->>'compaction_owner_id'
+                        OR i.coordinator_incarnation IS DISTINCT FROM r.details->>'compaction_owner_incarnation'
+                        OR i.coordinator_fencing_token::text IS DISTINCT FROM r.details->>'compaction_execution_fence'))
+                FOR UPDATE OF p
+                """)) {
+            query.setObject(1, run.runId());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw TableControlException.staleWrite("Missing original drained Iceberg tail page");
+                long ordinal = row.getLong(1);
+                var state = loadState(c, run.runId(), ordinal).orElseThrow();
+                var issued = state.issued();
+                if (row.next() || state.settled().isPresent() || issued.attempts().isEmpty()
+                        || !issued.page().cursor().plan().run().equals(run) || issued.page().next().isPresent()) {
+                    throw TableControlException.staleWrite("Invalid original Iceberg final page");
+                }
+                var receipts = issued.attempts().stream().map(attempt -> reports.read(ordinal, attempt)).toList();
+                persistSettlement(c, issued, issued.page().verifyStaged(issued.attempts(), receipts));
+            }
         }
     }
 
