@@ -420,6 +420,11 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
+    static String sdkManifestPath(long version) {
+        var reverse = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE).subtract(BigInteger.valueOf(version));
+        return String.format(Locale.ROOT, "_versions/%020d.manifest", reverse);
+    }
+
     private static void copySnapshot(DataSource database, String catalog, long version,
             S3Client s3, Path root) throws Exception {
         copySnapshot(database, new SnapshotTarget(catalog, "records", "fixture-bucket", null), version, s3, root);
@@ -475,9 +480,7 @@ final class PublishedLanceSchemaOracle {
                         if (relative.equals(rows.getString("manifest_relative_path"))) {
                             assertThat(digest).containsExactly(rows.getBytes("manifest_sha256"));
                             // Only the independent SDK's local lookup name changes. The manifest bytes stay intact.
-                            var reverse = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
-                                    .subtract(BigInteger.valueOf(version));
-                            relative = String.format(Locale.ROOT, "_versions/%020d.manifest", reverse);
+                            relative = sdkManifestPath(version);
                             org.slf4j.LoggerFactory.getLogger(PublishedLanceSchemaOracle.class)
                                     .info("Lance version={} execution={} membership={} manifest={}", version,
                                             rows.getString("execution_id"), rows.getString("fingerprint"),
