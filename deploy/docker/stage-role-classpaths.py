@@ -631,6 +631,8 @@ public class ReleaseIsolatedCatalogProbe {
                 var plugin = Thread.currentThread().getContextClassLoader();
                 require(plugin == owner, "Paimon metadata and private format service have different owners");
                 try {
+                    var input = plugin.loadClass("org.apache.hadoop.mapreduce.lib.input.FileInputFormat");
+                    require(input.getClassLoader() == plugin, "Paimon Parquet commits require private MapReduce");
                     for (Class<?> contractType : List.of(PaimonCatalogFormat.class,
                             org.pangrova.protocol.catalog.PaimonServingCatalog.class,
                             org.pangrova.protocol.catalog.PaimonOssLogicalReadSource.class)) {
@@ -638,7 +640,7 @@ public class ReleaseIsolatedCatalogProbe {
                                 "Paimon contract type has a second owner: " + contractType.getName());
                     }
                 } catch (ClassNotFoundException failure) {
-                    throw new IllegalStateException("Cannot resolve Paimon format contract", failure);
+                    throw new IllegalStateException("Cannot resolve Paimon format contract or Parquet runtime", failure);
                 }
                 var initial = format.initialSchema(DEFINITION, "s3://release-probe/warehouse/events");
                 require(initial.objectUri().endsWith("/schema/schema-0") && initial.wire().length > 0,
