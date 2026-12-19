@@ -179,8 +179,14 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Column DDL before the first write | Yes | ADD, DROP, RENAME and exact CHANGE TYPE |
 | Published column DDL | Conditional | RENAME, DROP and nullable scalar ADD on exact managed S3 snapshots |
 | Views | No | View creation and replacement are unsupported |
-| Maintenance | No | `COMPACT`, `OPTIMIZE`, `VACUUM`, and connector procedures are not declared |
+| Maintenance | Conditional | `COMPACT` requires an independently qualified Worker deployment. `OPTIMIZE`, `VACUUM`, and local connector procedures are unavailable |
 | System tables | No | `$snapshots`, `$files`, and similar suffixes are not served |
+
+For `COMPACT` on a published ordinary S3 table, the connector checks the
+current snapshot against its accepted manifest and data inventory. The
+deployment must authorize that catalog, tenant and Worker fleet. An absent
+seal or deployment prevents a rewrite. Managed Blob and realtime event
+tables are outside this route.
 
 ### Replacing all rows on versioned S3
 

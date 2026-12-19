@@ -40,6 +40,8 @@ class LanceCompactionCandidateTest {
         var metadata = metadata(S3, current, 2, observed);
         var session = LanceSplitManagerTest.session("tenant");
 
+        assertThat(metadata.requiresQualifiedWorkerCompaction(session, current)).isTrue();
+        assertThat(metadata.compactionTargetIdentity(session, current)).isEqualTo(current.tableIdentity());
         assertThat(metadata.supportsQualifiedWorkerCompaction(session, current)).isTrue();
         assertThat(CompactionMaintenanceProvider.resolve(metadata, session, current, null)).isEmpty();
         assertThat(observed).hasValue(1);
@@ -67,6 +69,9 @@ class LanceCompactionCandidateTest {
                 Optional.empty());
         var oss = new LanceMetadata("lake", OSS, () -> { throw new AssertionError("unexpected owner"); },
                 Optional.empty());
+        assertThat(ordinary.requiresQualifiedWorkerCompaction(session, table(S3, 0, 1, Map.of()))).isFalse();
+        assertThat(ordinary.requiresQualifiedWorkerCompaction(session,
+                table(S3, 4, 2, Map.of(LanceManagedBlobDeclaration.MANAGED, "true")))).isFalse();
         assertThat(ordinary.supportsQualifiedWorkerCompaction(session, table(S3, 0, 1, Map.of()))).isFalse();
         assertThat(ordinary.supportsQualifiedWorkerCompaction(session,
                 table(S3, 4, 2, Map.of(LanceManagedBlobDeclaration.MANAGED, "true")))).isFalse();

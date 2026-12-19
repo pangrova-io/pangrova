@@ -11,15 +11,13 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
  * Private format-control extension of the existing catalog authority. It does not negotiate a
  * producer, issue a qualified Native call, enable any SQL route, or authorize physical cleanup.
  */
-public interface SourceExactClosureAuthority {
-    int MAX_SELECTED_MEMBERS = 256;
+public interface SourceExactClosureAuthority extends AcceptedSourceClosure.Lookup {
     int MAX_SELECTED_PATH_BYTES = 512 * 1024;
 
     /**
@@ -45,9 +43,6 @@ public interface SourceExactClosureAuthority {
     void admitExactClosure(SourcePublicationReservation reservation, PreparedSourcePublication prepared,
             SourcePrepareInvocation invocation, ExactReceipt manifest, long dataCount, String dataSha256,
             Iterator<Required> selected, Iterator<ExactReceipt> receipts);
-
-    /** Return only the original durable exact closure of the accepted publication, if it exists. */
-    Optional<AcceptedSourceClosure> acceptedExactClosure(AcceptedSourceSnapshot reference);
 
     /**
      * Resolve a bounded set of explicit format-selected objects (e.g. one fragment's carriers)

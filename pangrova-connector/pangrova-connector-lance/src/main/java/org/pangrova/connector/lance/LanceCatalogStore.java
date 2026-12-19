@@ -2,7 +2,7 @@ package org.pangrova.connector.lance;
 
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceSourceDefinitions;
-import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
@@ -189,7 +189,7 @@ final class LanceCatalogStore {
     Optional<LanceTableHandle> ordinaryCompactionSource(LanceTableHandle selected) {
         requireCatalog(selected.catalog());
         if (!(authority instanceof LanceCompactionAuthority.Provider provider)
-                || !(authority instanceof SourceExactClosureAuthority exact)) {
+                || !(authority instanceof AcceptedSourceClosure.Lookup exact)) {
             return Optional.empty();
         }
         boolean oss = selected.datasetUri().startsWith("oss://");
@@ -209,7 +209,7 @@ final class LanceCatalogStore {
         return sealed.filter(closure ->
                 SourceRetentionIdentity.from(reference).equals(closure.publication())
                         && closure.dataObjects() > 0
-                        && closure.dataObjects() <= SourceExactClosureAuthority.MAX_SELECTED_MEMBERS)
+                        && closure.dataObjects() <= AcceptedSourceClosure.Lookup.MAX_SELECTED_MEMBERS)
                 .map(ignored -> snapshot.table());
     }
 

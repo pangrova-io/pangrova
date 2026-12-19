@@ -1,6 +1,8 @@
 package org.pangrova.connector.runtime.lifecycle;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
@@ -97,7 +99,8 @@ class ConnectorHostContextTest {
                     throw new UnsupportedOperationException("No maintenance grant in this metadata-only fixture");
                 });
         var source = (ManagedSourceCatalog) Proxy.newProxyInstance(host, new Class<?>[] {ManagedSourceCatalog.class,
-                PaimonServingCatalog.Provider.class, PaimonCompactionAuthority.Provider.class},
+                PaimonServingCatalog.Provider.class, PaimonCompactionAuthority.Provider.class,
+                SourceExactClosureAuthority.class},
                 (proxy, method, arguments) -> {
                     assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
                     calls.incrementAndGet();
@@ -140,7 +143,8 @@ class ConnectorHostContextTest {
                 var sdkSource = scoped.managedSourceCatalog().orElseThrow();
                 assertThat(scoped.managedSourceCatalog()).containsSame(sdkSource);
                 assertThat(sdkSource.deployment()).isSameAs(deployment);
-                // Both existing actual provider capabilities must survive the shared root proxy.
+                assertThat(sdkSource).isInstanceOf(AcceptedSourceClosure.Lookup.class)
+                        .isNotInstanceOf(SourceExactClosureAuthority.class);
                 assertThat(sdkSource).isInstanceOf(PaimonServingCatalog.Provider.class)
                         .isInstanceOf(PaimonCompactionAuthority.Provider.class);
                 var selected = ((PaimonServingCatalog.Provider) sdkSource).paimonServingCatalog();

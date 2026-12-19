@@ -309,14 +309,17 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
 
     @Override
     public boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
-        return warehouse.startsWith("oss://") && table instanceof LanceTableHandle
+        return (warehouse.startsWith("s3://") || warehouse.startsWith("oss://"))
+                && table instanceof LanceTableHandle
                 && ordinaryPublishedCompaction(requireTable(session, table));
     }
 
     @Override
     public Optional<org.pangrova.connector.api.metadata.table.TableIdentity> compactionTargetIdentity(
             ConnectorSession session, ConnectorTableHandle table) {
-        if (!requiresQualifiedWorkerCompaction(session, table)) return getTableIdentity(session, table);
+        if (!warehouse.startsWith("oss://") || !requiresQualifiedWorkerCompaction(session, table)) {
+            return getTableIdentity(session, table);
+        }
         return store.get().originalOssCompactionTarget(requireTable(session, table))
                 .flatMap(LanceTableHandle::tableIdentity);
     }
