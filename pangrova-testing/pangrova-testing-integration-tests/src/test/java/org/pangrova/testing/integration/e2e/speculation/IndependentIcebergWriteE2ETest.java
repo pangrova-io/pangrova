@@ -87,6 +87,12 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     verifySdk(endpoint, catalog.properties(), second, 7L, 9L, 11L);
                     verifySql(sql, "", 7L, 9L, 11L);
                     verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
+                    sql.execute("INSERT OVERWRITE lake.db.docs VALUES (17), (19)");
+                    var third = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                    assertThat(third.identity().sequence()).isEqualTo(3);
+                    verifySdk(endpoint, catalog.properties(), third, 17L, 19L);
+                    verifySql(sql, "", 17L, 19L);
+                    verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), 7L, 9L, 11L);
                 }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Iceberg write diagnostics at "
