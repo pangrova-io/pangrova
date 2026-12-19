@@ -5,7 +5,6 @@ import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityRuleExecutor;
-import org.pangrova.governance.api.quality.WriteValidationResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -37,7 +36,7 @@ class WriteQualityGateTest {
         var gate = new RuleBasedWriteQualityGate(ruleStore,
                 new org.pangrova.governance.runtime.quality.TestQualityRuleExecutor());
 
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate("quality-test-tenant", "catalog", "schema", "test_table"))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table"))
                 .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
                 .hasMessageContaining("was not evaluated");
         assertThat(ruleStore.getRecentResults()).isEmpty();
@@ -55,12 +54,13 @@ class WriteQualityGateTest {
 
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(ruleStore, failingExecutor);
 
-        WriteValidationResult result = gate.validate("quality-test-tenant", "catalog", "schema", "test_table");
+        boolean result = gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table");
 
-        assertThat(result.allowed()).isFalse();
-        assertThat(result.blockReason()).contains("not_null_check");
-        assertThat(result.ruleResults()).hasSize(1);
-        assertThat(result.ruleResults().get(0).passed()).isFalse();
+        assertThat(result).isFalse();
+        assertThat(ruleStore.getRecentResults()).extracting(QualityCheckResult::ruleName)
+                .containsExactly("not_null_check");
+        assertThat(ruleStore.getRecentResults()).hasSize(1);
+        assertThat(ruleStore.getRecentResults().get(0).passed()).isFalse();
     }
 
     @Test
@@ -74,12 +74,12 @@ class WriteQualityGateTest {
 
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(ruleStore, passingExecutor);
 
-        WriteValidationResult result = gate.validate("quality-test-tenant", "catalog", "schema", "test_table");
+        boolean result = gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table");
 
-        assertThat(result.allowed()).isTrue();
-        assertThat(result.blockReason()).isNull();
-        assertThat(result.ruleResults()).hasSize(1);
-        assertThat(result.ruleResults().get(0).passed()).isTrue();
+        assertThat(result).isTrue();
+        assertThat(ruleStore.getRecentResults()).noneMatch(r -> !r.passed() && r.severity() == Severity.ERROR);
+        assertThat(ruleStore.getRecentResults()).hasSize(1);
+        assertThat(ruleStore.getRecentResults().get(0).passed()).isTrue();
     }
 
     @Test
@@ -94,12 +94,12 @@ class WriteQualityGateTest {
 
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(ruleStore, failingExecutor);
 
-        WriteValidationResult result = gate.validate("quality-test-tenant", "catalog", "schema", "test_table");
+        boolean result = gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table");
 
-        assertThat(result.allowed()).isTrue();
-        assertThat(result.blockReason()).isNull();
-        assertThat(result.ruleResults()).hasSize(1);
-        assertThat(result.ruleResults().get(0).passed()).isFalse();
+        assertThat(result).isTrue();
+        assertThat(ruleStore.getRecentResults()).noneMatch(r -> !r.passed() && r.severity() == Severity.ERROR);
+        assertThat(ruleStore.getRecentResults()).hasSize(1);
+        assertThat(ruleStore.getRecentResults().get(0).passed()).isFalse();
     }
 
     @Test
@@ -114,12 +114,12 @@ class WriteQualityGateTest {
                     rule.severity(), Instant.now(), false, 1, 1, 5, "violation", rule.tableId());
         });
 
-        var result = gate.validate("quality-test-tenant", "catalog", "schema", "test_table");
+        var result = gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table");
 
-        assertThat(result.allowed()).isFalse();
-        assertThat(result.blockReason()).contains("local").doesNotContain("foreign");
+        assertThat(result).isFalse();
+        assertThat(ruleStore.getRecentResults()).extracting(QualityCheckResult::ruleName).containsExactly("local");
         assertThat(ruleStore.getRecentResults()).extracting(QualityCheckResult::ruleId).containsExactly(1L);
-        assertThat(gate.validate("third-tenant", "catalog", "schema", "test_table").allowed()).isTrue();
+        assertThat(gate.allowsWrite("third-tenant", "catalog", "schema", "test_table")).isTrue();
     }
 
     @Test
@@ -127,7 +127,7 @@ class WriteQualityGateTest {
         var gate = new RuleBasedWriteQualityGate(ruleStore, new UnconfiguredQualityRuleExecutor());
         for (String invalid : new String[]{null, "", " "}) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                    gate.validate(invalid, "catalog", "schema", "test_table"))
+                    gate.allowsWrite(invalid, "catalog", "schema", "test_table"))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("tenant");
         }
     }
@@ -137,10 +137,10 @@ class WriteQualityGateTest {
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(
                 ruleStore, r -> { throw new AssertionError("should not be called"); });
 
-        WriteValidationResult result = gate.validate("quality-test-tenant", "catalog", "schema", "no_rules_table");
+        boolean result = gate.allowsWrite("quality-test-tenant", "catalog", "schema", "no_rules_table");
 
-        assertThat(result.allowed()).isTrue();
-        assertThat(result.ruleResults()).isEmpty();
+        assertThat(result).isTrue();
+        assertThat(ruleStore.getRecentResults()).isEmpty();
     }
 
     @Test
@@ -155,10 +155,10 @@ class WriteQualityGateTest {
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(
                 ruleStore, r -> { throw new AssertionError("should not be called"); });
 
-        WriteValidationResult result = gate.validate("quality-test-tenant", "catalog", "schema", "test_table");
+        boolean result = gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table");
 
-        assertThat(result.allowed()).isTrue();
-        assertThat(result.ruleResults()).isEmpty();
+        assertThat(result).isTrue();
+        assertThat(ruleStore.getRecentResults()).isEmpty();
     }
 
     @Test
@@ -177,11 +177,12 @@ class WriteQualityGateTest {
 
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(ruleStore, executor);
 
-        WriteValidationResult result = gate.validate("quality-test-tenant", "catalog", "schema", "test_table");
+        boolean result = gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table");
 
-        assertThat(result.allowed()).isFalse();
-        assertThat(result.blockReason()).contains("null_check");
-        assertThat(result.ruleResults()).hasSize(2);
+        assertThat(result).isFalse();
+        assertThat(ruleStore.getRecentResults()).filteredOn(r -> !r.passed() && r.severity() == Severity.ERROR)
+                .extracting(QualityCheckResult::ruleName).containsExactly("null_check");
+        assertThat(ruleStore.getRecentResults()).hasSize(2);
     }
 
     @Test
@@ -193,7 +194,7 @@ class WriteQualityGateTest {
                 r.severity(), Instant.now(), true, 50, 0, 3, null, null);
 
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(ruleStore, executor);
-        gate.validate("quality-test-tenant", "catalog", "schema", "test_table");
+        gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table");
 
         List<QualityCheckResult> stored = ruleStore.getRecentResults();
         assertThat(stored).hasSize(1);
@@ -210,7 +211,7 @@ class WriteQualityGateTest {
 
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(ruleStore, crashingExecutor);
 
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate("quality-test-tenant", "catalog", "schema", "test_table"))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table"))
                 .isInstanceOf(RuntimeException.class).hasMessage("executor crashed");
         assertThat(ruleStore.getRecentResults()).isEmpty();
     }
@@ -227,7 +228,7 @@ class WriteQualityGateTest {
                 r -> new QualityCheckResult(0, r.ruleId(), r.ruleName(), r.tableName(), r.severity(),
                         Instant.now(), true, 5, 1, 1, null, r.tableId()))) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                    new RuleBasedWriteQualityGate(ruleStore, invalid).validate("quality-test-tenant", "catalog", "schema", "test_table"))
+                    new RuleBasedWriteQualityGate(ruleStore, invalid).allowsWrite("quality-test-tenant", "catalog", "schema", "test_table"))
                     .isInstanceOf(IllegalStateException.class);
         }
         assertThat(ruleStore.getRecentResults()).isEmpty();
@@ -241,7 +242,7 @@ class WriteQualityGateTest {
             var gate = new RuleBasedWriteQualityGate(unmeasured, r -> {
                 throw new org.pangrova.governance.api.exception.GovernanceQueryException("", "runner unavailable");
             });
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate("quality-test-tenant", "catalog", "schema", "test_table"))
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.allowsWrite("quality-test-tenant", "catalog", "schema", "test_table"))
                     .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
                     .hasMessage("runner unavailable");
             assertThat(unmeasured.getRecentResults()).isEmpty();

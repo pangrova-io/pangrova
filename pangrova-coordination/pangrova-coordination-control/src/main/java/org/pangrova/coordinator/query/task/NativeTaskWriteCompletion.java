@@ -11,8 +11,8 @@ import java.util.Optional;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.governance.api.exception.GovernanceQueryException;
 import org.pangrova.governance.api.quality.WriteQualityGate;
-import org.pangrova.governance.api.quality.WriteValidationResult;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
@@ -319,22 +319,21 @@ final class NativeTaskWriteCompletion {
                     "Write quality gate requires a recoverable target table for query " + queryId);
         }
         SchemaTableName table = target.get();
-        WriteValidationResult result;
+        boolean allowed;
         try {
-            result = gate.apply(anchor).validate(intent.tenantId(), intent.catalogName(),
+            allowed = gate.apply(anchor).allowsWrite(intent.tenantId(), intent.catalogName(),
                     table.schema(), table.table());
         } catch (RuntimeException failure) {
-            throw new PangrovaException(PangrovaErrorCode.GOVERNANCE_QUALITY_CHECK_FAILED,
-                    "Write quality gate could not evaluate rules for "
-                            + writeState.catalogName() + "." + table + ": " + failure.getMessage(),
-                    failure);
+            // A writer need not own the rule. Preserve the cause for operators only.
+            String message = failure instanceof GovernanceQueryException query && query.runnerUnavailable()
+                    ? query.getMessage() : "Write quality gate could not evaluate rules";
+            throw new PangrovaException(PangrovaErrorCode.GOVERNANCE_QUALITY_CHECK_FAILED, message, failure);
         }
-        if (!result.allowed()) {
-            LOG.warn("event=distributed_write_quality_blocked queryId={} table={}.{} "
-                            + "reason={}", queryId, writeState.catalogName(), table,
-                    result.blockReason());
+        if (!allowed) {
+            LOG.warn("event=distributed_write_quality_blocked queryId={} table={}.{}",
+                    queryId, writeState.catalogName(), table);
             throw new PangrovaException(PangrovaErrorCode.GOVERNANCE_QUALITY_CHECK_FAILED,
-                    result.blockReason());
+                    "Write blocked by quality rules");
         }
     }
 

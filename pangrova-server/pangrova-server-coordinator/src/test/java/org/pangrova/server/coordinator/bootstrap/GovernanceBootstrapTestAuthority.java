@@ -56,7 +56,7 @@ final class GovernanceBootstrapTestAuthority {
                 new org.pangrova.governance.api.quality.QualityExecutionIdentity("quality-owner", "quality-tenant"),
                 owner.tableId()));
 
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate(
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.allowsWrite(
                 "quality-tenant", "quality_catalog", "default", "quality_source"))
                 .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
                 .hasMessageContaining("was not evaluated");

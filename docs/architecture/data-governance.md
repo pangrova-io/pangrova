@@ -400,7 +400,9 @@ rejects the write even if the table has no rules.
 
 - An `ERROR`-severity failure fails the query with error code
   `GOVERNANCE-0002`; the catalog is never asked to commit, and no durable write
-  intent is recorded.
+  intent is recorded. Writers receive a generic rejection. The rule name,
+  predicate, row counts, samples and execution diagnostics stay out of the
+  write response even when the writer belongs to the rule owner's tenant.
 - Measured `WARNING` and `INFO` violations are recorded but do not block.
 - A gate that cannot evaluate its rules (store unavailable, no recoverable
   target table, runner failure) rejects the write regardless of severity.

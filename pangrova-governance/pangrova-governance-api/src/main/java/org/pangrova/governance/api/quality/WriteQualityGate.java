@@ -19,7 +19,7 @@ public interface WriteQualityGate {
      * @param catalogName catalog containing the target table
      * @param schemaName  schema containing the target table
      * @param tableName   target table name
-     * @return validation result indicating whether the write may proceed
+     * @return true only if publication may proceed. Rule details remain in the governance store
      */
-    WriteValidationResult validate(String tenantId, String catalogName, String schemaName, String tableName);
+    boolean allowsWrite(String tenantId, String catalogName, String schemaName, String tableName);
 }

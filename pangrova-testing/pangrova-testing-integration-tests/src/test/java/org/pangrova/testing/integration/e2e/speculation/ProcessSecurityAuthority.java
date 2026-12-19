@@ -40,6 +40,8 @@ import static org.awaitility.Awaitility.await;
 /** Owns real directory authentication and isolated migrated PostgreSQL state. */
 final class ProcessSecurityAuthority implements AutoCloseable {
     static final String USER = "spec_user";
+    static final String PEER_WRITER = "quality_peer_writer";
+    private final String writerPassword = UUID.randomUUID().toString();
     static final String SECOND_USER = "quality_peer";
     static final String SECOND_TENANT = "quality-peer-tenant";
     private final String peerPassword = UUID.randomUUID().toString();
@@ -115,8 +117,14 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     void enableSecondTenant() {
         if (storageCreated) throw new IllegalStateException("Process permissions are already initialized");
         secondTenant = true;
-        ldap.withCopyToContainer(Transferable.of(ldif(SECOND_USER, peerPassword).getBytes(StandardCharsets.UTF_8)),
+        String users = ldif(SECOND_USER, peerPassword) + "\n" + ldif(PEER_WRITER, writerPassword);
+        ldap.withCopyToContainer(Transferable.of(users.getBytes(StandardCharsets.UTF_8)),
                 "/container/service/slapd/assets/config/bootstrap/ldif/custom/quality-peer.ldif");
+    }
+
+    String writerPassword() {
+        if (!secondTenant) throw new IllegalStateException("Second tenant is not configured");
+        return writerPassword;
     }
 
     String peerPassword() {
@@ -187,6 +195,8 @@ final class ProcessSecurityAuthority implements AutoCloseable {
                     tenants.getTenant(TENANT).orElseThrow().quota(), List.copyOf(catalogs), List.copyOf(schemas),
                     null, Map.of(), Instant.now(), SECOND_USER));
             tenants.addUserToTenant(SECOND_TENANT, SECOND_USER, TenantRole.OWNER);
+            roles.grantRoleToUser(UserRoleAssignment.of(PEER_WRITER, "spec_process_operator"));
+            tenants.addUserToTenant(SECOND_TENANT, PEER_WRITER, TenantRole.MEMBER);
         }
     }
 

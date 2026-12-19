@@ -10,6 +10,7 @@ import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
 import org.pangrova.coordinator.query.task.report.GenerationWorkReportSink;
+import org.pangrova.governance.api.exception.GovernanceQueryException;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
@@ -451,6 +452,9 @@ class TaskStatusReceiverWriteCommitTest {
         assertThat(writeCommitJournal.getEntry(QUERY_ID)).isEmpty();
         assertThat(queryManager.getQueryState(QUERY_ID)).contains(QueryState.FAILED);
         assertThat(rules.getRecentResults()).isEmpty();
+        assertThat(queryManager.getStateMachine(QUERY_ID).getError().orElseThrow().message())
+                .contains("was not evaluated", "no authorized data-plane")
+                .doesNotContain("rule-owner");
     }
 
     @Test
@@ -459,9 +463,7 @@ class TaskStatusReceiverWriteCommitTest {
                 QUERY_ID, CATALOG_NAME, new TestOutputTableHandle(), new TestConnectorSession(),
                 binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
                 new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
-        receiver.setWriteQualityGate(parent -> (tenant, catalog, schema, table) ->
-                org.pangrova.governance.api.quality.WriteValidationResult.blocked(
-                        List.of(), "Write blocked by quality rules: 'not_null' failed"));
+        receiver.setWriteQualityGate(parent -> (tenant, catalog, schema, table) -> false);
 
         registerRunningQuery();
         registerTwoTasks();
@@ -474,6 +476,8 @@ class TaskStatusReceiverWriteCommitTest {
         assertThat(writeCommitJournal.getEntry(QUERY_ID))
                 .as("no durable write intent is recorded for a rejected write")
                 .isEmpty();
+        assertThat(queryManager.getStateMachine(QUERY_ID).getError().orElseThrow().message())
+                .isEqualTo("Write blocked by quality rules");
         assertThat(queryManager.getQueryState(QUERY_ID)).contains(QueryState.FAILED);
     }
 
@@ -486,7 +490,7 @@ class TaskStatusReceiverWriteCommitTest {
         AtomicReference<String> observed = new AtomicReference<>();
         receiver.setWriteQualityGate(parent -> (tenant, catalog, schema, table) -> {
             observed.set(tenant + "/" + catalog + "." + schema + "." + table);
-            return org.pangrova.governance.api.quality.WriteValidationResult.allowed(List.of());
+            return true;
         });
 
         registerRunningQuery();
@@ -500,12 +504,22 @@ class TaskStatusReceiverWriteCommitTest {
 
     @Test
     void qualityGateEvaluationFailureFailsClosed() {
+        verifyQualityFailure(new IllegalStateException("rule store unavailable"));
+    }
+
+    @Test
+    void qualityGateEvaluationFailureDoesNotExposeOwnerDiagnostics() {
+        verifyQualityFailure(new GovernanceQueryException("SELECT private_field",
+                "rule store unavailable for private_field"));
+    }
+
+    private void verifyQualityFailure(RuntimeException failure) {
         writeCommitTracker.registerWriteContext(
                 QUERY_ID, CATALOG_NAME, new TestOutputTableHandle(), new TestConnectorSession(),
                 binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
                 new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
         receiver.setWriteQualityGate(parent -> (tenant, catalog, schema, table) -> {
-            throw new IllegalStateException("rule store unavailable");
+            throw failure;
         });
 
         registerRunningQuery();
@@ -513,6 +527,9 @@ class TaskStatusReceiverWriteCommitTest {
         receiver.onTaskStatus(finishedWithWriteResult("t-1", new byte[]{1}));
         receiver.onTaskStatus(finishedWithWriteResult("t-2", new byte[]{2}));
 
+        assertThat(queryManager.getStateMachine(QUERY_ID).getError().orElseThrow().message())
+                .contains("Write quality gate could not evaluate rules")
+                .doesNotContain("private_field", "store unavailable");
         assertThat(recordingMetadata.finishCalls).isEmpty();
         assertThat(queryManager.getQueryState(QUERY_ID)).contains(QueryState.FAILED);
     }

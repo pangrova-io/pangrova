@@ -146,16 +146,21 @@ class JdbcQualityRuleStoreIntegrationTest extends ContainerTestBase {
         JdbcQualityRuleStore store = initializedStore(dataSource);
         RuleBasedWriteQualityGate gate = new RuleBasedWriteQualityGate(store, new TestQualityRuleExecutor());
 
-        var noRules = gate.validate("quality-test-tenant", "catalog", "schema", "orders");
-        assertThat(noRules.allowed()).isTrue();
-        assertThat(noRules.ruleResults()).isEmpty();
+        var noRules = gate.allowsWrite("quality-test-tenant", "catalog", "schema", "orders");
+        assertThat(noRules).isTrue();
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement();
+             ResultSet rows = statement.executeQuery("SELECT count(*) FROM quality_check_results")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isZero();
+        }
 
         try (Connection connection = dataSource.getConnection();
              Statement statement = connection.createStatement()) {
             statement.execute("DROP TABLE quality_rules");
         }
 
-        assertSqlFailure("42P01", () -> gate.validate("quality-test-tenant", "catalog", "schema", "orders"));
+        assertSqlFailure("42P01", () -> gate.allowsWrite("quality-test-tenant", "catalog", "schema", "orders"));
     }
 
     private static void assertSqlFailure(String sqlState,

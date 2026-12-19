@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @E2ETest
 class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
     @Test
-    void twoDirectoryUsersManageIndependentRulesOnOneSharedTable() throws Exception {
+    void directoryUsersManageIndependentRulesOnOneSharedTable() throws Exception {
         try (var processes = new IndependentLocalProcesses()) {
             processes.enableSecondTenant();
             try {
@@ -61,6 +61,17 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             var write = processes.command("INSERT INTO " + table + " VALUES (2)", ResultProtocol.GRPC_TLS);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> peer.execute("INSERT INTO " + table + " VALUES (3)"))
                     .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules");
+            try (var writerConnection = processes.openPeerWriterJdbc();
+                    var writer = writerConnection.createStatement()) {
+                try (var hidden = writer.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
+                    assertThat(hidden.next()).isFalse();
+                }
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(
+                        "INSERT INTO " + table + " VALUES (4)"))
+                        .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules")
+                        .hasMessageNotContaining("positive").hasMessageNotContaining("> 100")
+                        .hasMessageNotContaining("rows violate").hasMessageNotContaining("Sample violations");
+            }
             try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
                 var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
                 var snapshot = source.currentSnapshot();
@@ -88,7 +99,8 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     owners.put(rows.getString(1), rows.getLong(2));
-                    assertThat(rows.getLong(3)).as("manual and write-time checks").isEqualTo(2);
+                    assertThat(rows.getLong(3)).as("manual and write-time checks")
+                            .isEqualTo(rows.getLong(2) == localId ? 2 : 3);
                     assertThat(rows.getBoolean(4)).isEqualTo(rows.getLong(2) == localId);
                     assertThat(rows.getBoolean(5)).isEqualTo(rows.getLong(2) == localId);
                 }
