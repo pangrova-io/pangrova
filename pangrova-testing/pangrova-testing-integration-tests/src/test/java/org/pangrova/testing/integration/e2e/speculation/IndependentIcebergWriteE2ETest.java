@@ -127,7 +127,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 }
                 // Iceberg's in-memory files are shared across instances. Reopen
                 // prior immutable objects and compare them with the fresh MinIO read.
-                if (io.newInputFile(uri).exists()) {
+                if (io.fileExists(uri)) {
                     try (var prior = io.newInputFile(uri).newStream()) {
                         assertThat(prior.readAllBytes()).isEqualTo(file.asByteArray());
                     }
