@@ -328,7 +328,10 @@ The Lance rewrite profile must fit the configured per-group working set.
 Placement checks that the Worker can hold the JVM heap grant and the
 Native allocation at the same time. The Native allocation covers the
 profile's metadata and decoded bytes, an 8 MiB read window and two
-64 KiB transfer buffers.
+64 KiB transfer buffers. Finalization memory must also fit the per-group
+working set. For signed BTree rewrites, set `indexedProducerSpillBytes`
+to a positive value within both the group output limit and the 64 MiB
+index limit. The Coordinator rejects incompatible grants at startup.
 
 For fixed-bucket Paimon merge-on-write compaction, set `mowCatalogs` in the
 Paimon manifest. In a mixed deployment, use `paimon.mowCatalogs`. Each entry

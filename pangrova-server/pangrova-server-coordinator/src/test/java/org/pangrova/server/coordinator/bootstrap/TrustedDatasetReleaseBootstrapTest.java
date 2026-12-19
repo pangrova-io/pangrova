@@ -492,11 +492,17 @@ class TrustedDatasetReleaseBootstrapTest {
         if (indexed) {
             var mapper = org.pangrova.common.json.JsonMapperFactory.create();
             var configuration = mapper.readTree(standard.toFile());
-            ((com.fasterxml.jackson.databind.node.ObjectNode) configuration.get("finalization"))
-                    .put("indexedProducerSpillBytes", 0);
+            var grants = (com.fasterxml.jackson.databind.node.ObjectNode) configuration.get("finalization");
+            for (long spill : List.of(0L, 4097L)) {
+                grants.put("indexedProducerSpillBytes", spill);
+                Files.write(standard, mapper.writeValueAsBytes(configuration));
+                assertThat(runLancePackage(root, coordinator, key, release, enrollment, 1, standard))
+                        .contains("explicit indexed producer spill grant").doesNotContain("BUILTIN_LANCE_PREPARED");
+            }
+            grants.put("indexedProducerSpillBytes", 4096).put("memoryBytes", 32L << 20);
             Files.write(standard, mapper.writeValueAsBytes(configuration));
             assertThat(runLancePackage(root, coordinator, key, release, enrollment, 1, standard))
-                    .contains("explicit indexed producer spill grant").doesNotContain("BUILTIN_LANCE_PREPARED");
+                    .contains("configured group working set").doesNotContain("BUILTIN_LANCE_PREPARED");
         }
     }
 

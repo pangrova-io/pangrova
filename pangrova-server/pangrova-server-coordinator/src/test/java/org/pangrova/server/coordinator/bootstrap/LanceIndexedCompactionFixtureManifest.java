@@ -22,11 +22,11 @@ import static org.pangrova.server.bootstrap.enums.TrustedReleaseRole.LANCE_COMPA
 /** Writes provisioned roles for the packaged lance-static Coordinator, without a substitute runtime. */
 public final class LanceIndexedCompactionFixtureManifest {
     private static final long MIB = 1024L * 1024L;
-    public static final long INDEX_SPILL_BYTES = 32 * MIB;
+    private static final long GROUP_OUTPUT_BYTES = 16 * MIB;
 
     public enum Cohort {
         INDEXED_S3(LanceRecordedPlanningQualification.COHORT, LanceFinalizationQualification.BTREE_S3_COHORT,
-                INDEX_SPILL_BYTES),
+                GROUP_OUTPUT_BYTES),
         ORDINARY_OSS(LanceRecordedPlanningQualification.OSS_COHORT, LanceFinalizationQualification.OSS_COHORT, 0);
 
         private final String planning;
@@ -82,7 +82,7 @@ public final class LanceIndexedCompactionFixtureManifest {
         var listener = new StaticCompactionTransport.Listener("127.0.0.1", port,
                 coordinator.certificateChain().toString(), coordinator.privateKey().toString(), ca.toString(),
                 16, 4, 16, 2000);
-        var budget = new CompactionPlan.Budget(8, 65536, 32, 16 * MIB, 64 * MIB, 8, 16 * MIB);
+        var budget = new CompactionPlan.Budget(8, 65536, 32, 16 * MIB, 64 * MIB, 8, GROUP_OUTPUT_BYTES);
         var run = new StaticCompactionTransport.Run(1, 120_000, budget, 90_000, 4, 8, 10_000, 50);
         var manifest = new LanceCompactionDeploymentFactory.Manifest(1, root.resolve("trust-key").toString(),
                 root.resolve("lance-coordinator-release.json").toString(), enrollmentPath.toString(),
