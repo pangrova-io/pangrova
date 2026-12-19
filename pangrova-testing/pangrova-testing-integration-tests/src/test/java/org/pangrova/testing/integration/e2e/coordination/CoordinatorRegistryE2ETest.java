@@ -69,6 +69,29 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
     // Scenario 1 — Coordinator self-registration
     // -----------------------------------------------------------------------
 
+    @Test
+    void restartingCoordinatorRefreshesTheRemainingTermBeforeLeaderActivation() {
+        var prior = lease.tryAcquire("coordinator_leader", "restarted", Duration.ofSeconds(5)).orElseThrow();
+        var ha = new HighAvailabilityCoordinationService(lease, new CoordinationConfig(30_000, 10_000),
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(dataSource));
+        ha.setCoordinatorRegistry(registry, "host-a", 8080);
+        var activated = new java.util.concurrent.atomic.AtomicBoolean();
+        ha.onFailover(id -> {
+            var current = lease.currentHolder(prior.leaseKey()).orElseThrow();
+            assertThat(current.holderId()).isEqualTo(id);
+            assertThat(current.epoch()).isEqualTo(prior.epoch());
+            assertThat(current.expiresAt()).isAfterOrEqualTo(prior.expiresAt().plusSeconds(25));
+            activated.set(true);
+        });
+        try {
+            ha.start("restarted");
+            assertThat(activated).isTrue();
+            assertThat(registry.getLeader().orElseThrow().coordinatorId()).isEqualTo("restarted");
+        } finally {
+            ha.close();
+        }
+    }
+
     @Nested
     @DisplayName("Coordinator Self-Registration")
     class CoordinatorSelfRegistration {
