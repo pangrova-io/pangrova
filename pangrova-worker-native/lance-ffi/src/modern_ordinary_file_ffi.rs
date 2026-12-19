@@ -312,8 +312,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
                 return Err("Original APPEND differs from its accepted allocation".into());
             }
             let bytes = unsafe { std::slice::from_raw_parts(options.base_manifest, options.base_manifest_len) };
-            Some(runtime.block_on(crate::modern_snapshot_change::read_original_ordinary_base(bytes, reference))
-                .map_err(|error| error.to_string())?)
+            let (base, _) = runtime.block_on(crate::modern_snapshot_change::read_ordinary_write_base(
+                bytes, reference, mutation)).map_err(|error| error.to_string())?;
+            Some(base)
         } else { None };
         // APPEND retains the official accepted field IDs, CREATE allocates them once.
         let lance = match &base {

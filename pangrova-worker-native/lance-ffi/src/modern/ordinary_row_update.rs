@@ -32,6 +32,71 @@ pub(crate) enum Mutation {
     Merge,
 }
 
+/// No old row-address segment can remain active after a row moves. Keep
+/// its declaration and exact UUID in the successor's official transaction.
+/// The source manifest and its INDEX receipts remain immutable.
+pub(crate) struct InvalidatedBtree {
+    version: u64,
+    declaration: String,
+}
+
+impl InvalidatedBtree {
+    pub(super) fn from_original(base: &mut Manifest, roster: &[lance_table::format::IndexMetadata])
+            -> Result<Self> {
+        use lance_table::feature_flags::FLAG_ROW_ADDR_INDICES;
+        let [index] = roster else { return Err(invalid("Expected a single BTree segment")); };
+        let [field] = index.fields.as_slice() else { return Err(invalid("Missing BTree field")); };
+        let column = base.schema.fields.iter().find(|column| column.id == *field)
+            .ok_or_else(|| invalid("BTree field is absent from the original schema"))?;
+        let coverage = index.fragment_bitmap.as_ref().ok_or_else(|| invalid("Unknown BTree coverage"))?;
+        if base.index_section.is_none() || base.writer_feature_flags & FLAG_ROW_ADDR_INDICES == 0
+            || column.data_type() != arrow_schema::DataType::Int64 || index.uuid.is_nil()
+            || index.name.is_empty() || index.name.len() > 128 || !index.results_are_row_addrs()
+            || index.dataset_version.checked_add(1) != Some(base.version)
+            || !index.covering_fields.is_empty() || !index.metadata.is_empty()
+            || index.base_id.is_some() || index.clustering_id.is_some()
+            || coverage.is_empty() || coverage.len() != base.fragments.len() as u64
+            || base.fragments.iter().any(|fragment| fragment.deletion_file.is_some()
+                || !u32::try_from(fragment.id).is_ok_and(|id| coverage.contains(id)))
+        {
+            return Err(invalid("Stable mutation requires one original complete BIGINT BTree"));
+        }
+        index.index_details.as_ref().ok_or_else(|| invalid("Missing BTree details"))?
+            .to_msg::<lance_index::pbold::BTreeIndexDetails>().map_err(|_| invalid("Expected BTree SDK details"))?;
+        let declaration = serde_json::json!({
+            "status": "INVALIDATED", "type": "BTREE", "uuid": index.uuid.to_string(),
+            "name": index.name, "field": column.name, "fieldId": field, "coveredRows": 0,
+            "indexedSnapshot": base.version,
+        }).to_string();
+        // This is a private working copy only. The caller must attach the
+        // retirement before closing the new transaction and manifest.
+        base.index_section = None;
+        base.writer_feature_flags &= !FLAG_ROW_ADDR_INDICES;
+        Ok(Self { version: base.version, declaration })
+    }
+
+    pub(crate) fn attach(self, change: &mut PreparedSnapshotChange, budget: u64) -> Result<()> {
+        use lance_table::format::pb;
+        use prost::Message;
+        if change.transaction.read_version != self.version
+            || !matches!(change.transaction.operation, Operation::Update { .. })
+            || change.transaction.transaction_properties.is_some()
+            || change.manifest.index_section.is_some()
+            || change.manifest.writer_feature_flags & lance_table::feature_flags::FLAG_ROW_ADDR_INDICES != 0
+        {
+            return Err(invalid("BTree invalidation differs from the original stable mutation"));
+        }
+        change.transaction.transaction_properties = Some(std::sync::Arc::new(HashMap::from([
+            ("pangrova.invalidated_index".to_owned(), self.declaration),
+        ])));
+        change.transaction_bytes = pb::Transaction::try_from(&change.transaction)?.encode_to_vec();
+        if change.transaction_bytes.len() as u64 > budget {
+            return Err(invalid("Index invalidation exceeds the mutation metadata grant"));
+        }
+        Ok(())
+    }
+}
+
 fn require_bounded_parent(base: &Manifest) -> Result<()> {
     let mut physical = 0u64;
     let mut previous = None;

@@ -14,7 +14,7 @@ use crate::{
         original_ordinary_object, OriginalOrdinaryObject},
     modern_read_ffi::ffi,
     modern_snapshot_change::{ordinary_row_update::{self, Mutation}, OriginalInitialWinner, prepare_initial_with_frozen_stage_rows,
-        prepare_existing_with_frozen_stage_rows, read_original_ordinary_base},
+        prepare_existing_with_frozen_stage_rows, read_ordinary_write_base},
     frozen_stage_rows::{FrozenStageRowExpectation, FrozenStageRows},
     modern_storage_ffi::{LanceCBuffer, into_c_buffer},
 };
@@ -304,13 +304,17 @@ unsafe fn ordinary_initial_prepare_impl(
             if owners.next().is_some() { return Err("Unconsumed original ordinary owner".into()); }
             let mut removed = Vec::new();
             let (prepared, rows) = if let Some((reference, bytes)) = original_base {
-                let base = read_original_ordinary_base(bytes, &reference).await.map_err(|error| error.to_string())?;
+                let (base, retirement) = read_ordinary_write_base(bytes, &reference, mapping.is_some())
+                    .await.map_err(|error| error.to_string())?;
                 let digest = exact_digest32(reference.manifest_sha256.as_ref())?;
                 let timestamp = u128::from(timestamp_ms) * 1_000_000;
                 if let Some((mode, ids)) = mapping {
-                    let result = ordinary_row_update::prepare_from_winners(mode, &root, &base, digest,
+                    let mut result = ordinary_row_update::prepare_from_winners(mode, &root, &base, digest,
                         bytes.len() as u64, &winners, ids, schema_fence, fingerprint, final_uuid, timestamp,
                         metadata_budget).await.map_err(|error| error.to_string())?;
+                    if let Some(index) = retirement {
+                        index.attach(&mut result.0, metadata_budget).map_err(|error| error.to_string())?;
+                    }
                     removed = ordinary_row_update::removed_data_paths(&base, &result.0)
                         .map_err(|error| error.to_string())?;
                     if removed.len() > MAX_WIRE { return Err("Oversized retired DATA paths".into()); }

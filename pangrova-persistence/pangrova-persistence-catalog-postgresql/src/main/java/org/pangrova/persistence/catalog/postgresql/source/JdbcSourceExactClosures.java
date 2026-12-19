@@ -120,6 +120,48 @@ final class JdbcSourceExactClosures {
                 proof.membershipSha256(), selected, proof.members().iterator(), inheritance, joinedResponse);
     }
 
+    /** Only the original observed physical BTree can lose coverage during a stable row rewrite. */
+    private static List<String> retiredBtree(Connection connection,
+            org.pangrova.protocol.catalog.LanceOrdinaryPublication publication, AcceptedSourceSnapshot base)
+            throws SQLException {
+        if (!org.pangrova.protocol.catalog.LanceOrdinaryPublication.updatesStableRows(publication.operation())) {
+            return List.of();
+        }
+        var original = JdbcAcceptedLanceIndex.find(connection, publication.reservation().base().key(), base,
+                Optional.empty(), "CREATE_SCALAR_INDEX");
+        if (original.isEmpty()) return List.of();
+        var coverage = original.orElseThrow().coverage(base, false);
+        if (coverage.segments().size() != 1 || coverage.indexMembers().isEmpty()) {
+            throw new IllegalStateException("Stable mutation requires one full original BTree");
+        }
+        var retained = selectAcceptedMembers(connection, base, coverage.requiredMembers());
+        coverage.requireOriginalMembers(retained.receipts());
+        return coverage.indexMembers().stream().map(member -> relativePath(base.datasetUri(), member)).toList();
+    }
+
+    private static void copyRetainedData(Connection connection, String fingerprint, String invocation,
+            String inheritance, List<String> retiredIndex, long retained) throws SQLException {
+        var retired = connection.createArrayOf("text", retiredIndex.toArray(String[]::new));
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_exact_closure_members(fingerprint,relative_path,receipt_fingerprint)
+                SELECT ?,m.relative_path,m.receipt_fingerprint FROM managed_source_exact_closure_members m
+                JOIN managed_source_prepare_invocations i ON i.invocation_id=? AND i.fingerprint=?
+                WHERE m.fingerprint=? AND m.relative_path<>ALL(i.removed_data_paths)
+                    AND m.relative_path<>ALL(?::text[])
+                """)) {
+            insert.setString(1, fingerprint);
+            insert.setString(2, invocation);
+            insert.setString(3, fingerprint);
+            insert.setString(4, inheritance);
+            insert.setArray(5, retired);
+            if (insert.executeLargeUpdate() != retained) {
+                throw new IllegalStateException("Original ordinary inherited count differs");
+            }
+        } finally {
+            retired.free();
+        }
+    }
+
     /** The actual ordinary SDK response is retained separately from the final owner provider receipts. */
     static void admitOriginalOrdinary(Connection connection,
             org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation original,
@@ -162,25 +204,15 @@ final class JdbcSourceExactClosures {
             }
             // The new SDK transaction contributes only newly closed elected files. Old members are
             // copied by their original receipt references, never re-observed or physically duplicated.
-            long retained = Math.subtractExact(old.dataObjects(), removedDataPaths.size());
+            var retiredIndex = retiredBtree(connection, original.publication(), base);
+            long retained = Math.subtractExact(old.dataObjects(), Math.addExact(removedDataPaths.size(),
+                    retiredIndex.size()));
             var priorSealed = alreadySealed(connection, reservation.fingerprint(), original.issuance(),
                     joinedCandidateSha256);
             if (!priorSealed) {
                 insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(), manifest);
-                try (var insert = connection.prepareStatement("""
-                        INSERT INTO managed_source_exact_closure_members(fingerprint,relative_path,receipt_fingerprint)
-                        SELECT ?,m.relative_path,m.receipt_fingerprint FROM managed_source_exact_closure_members m
-                        JOIN managed_source_prepare_invocations i ON i.invocation_id=? AND i.fingerprint=?
-                        WHERE m.fingerprint=? AND m.relative_path<>ALL(i.removed_data_paths)
-                        """)) {
-                    insert.setString(1, reservation.fingerprint());
-                    insert.setString(2, original.issuance().invocationId());
-                    insert.setString(3, reservation.fingerprint());
-                    insert.setString(4, inheritance);
-                    if (insert.executeLargeUpdate() != retained) {
-                        throw new IllegalStateException("Original ordinary inherited count differs");
-                    }
-                }
+                copyRetainedData(connection, reservation.fingerprint(), original.issuance().invocationId(),
+                        inheritance, retiredIndex, retained);
             } else {
                 requireReplayedManifest(connection, reservation, manifest);
             }

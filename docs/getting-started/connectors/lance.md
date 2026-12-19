@@ -226,7 +226,7 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Abort | Yes | An uncommitted attempt can be aborted with its exact durable journal context |
 | `DELETE` | Conditional | Published ordinary S3 tables with a bounded exact snapshot and stable IDs |
 | Insert-only `MERGE` | Conditional | Published ordinary S3 target with independent source and target reads |
-| `UPDATE` and matched `MERGE` | Conditional | Bounded replacements on published, unindexed ordinary scalar S3 tables |
+| `UPDATE` and matched `MERGE` | Conditional | Bounded replacements on published ordinary scalar S3 tables with no index or one eligible B-tree |
 | Column DDL before the first write | Yes | ADD, DROP, RENAME and exact CHANGE TYPE |
 | Published column DDL | Conditional | RENAME, DROP and nullable scalar ADD on exact managed S3 snapshots |
 | Views | No | View creation and replacement are unsupported |
@@ -299,8 +299,10 @@ empty snapshot.
 The target must have an exact S3 manifest revision and inline row lineage.
 This path accepts up to 4,096 affected rows per statement, 256 affected
 parent fragments and 1,048,576 physical rows in the parent. The ordinary
-file and metadata limits still apply. Indexed tables, vector columns,
-managed Blobs, realtime tables and OSS targets are outside this path.
+file and metadata limits still apply. A single directly published BIGINT
+B-tree with full coverage is eligible under the [index rules below](#rewriting-rows-after-a-b-tree-build).
+Other indexed tables, vector columns, managed Blobs, realtime tables and
+OSS targets are outside this path.
 
 ### Replacing all rows on versioned S3
 
@@ -478,6 +480,40 @@ when the original read contains a direct BIGINT equality, a BIGINT projection
 and all partitions of the indexed publication. The predicate remains in the
 execution plan. Other predicates and later publications do not inherit the
 index grant. A failure during selected metadata planning fails the query.
+
+### Rewriting rows after a B-tree build
+
+An ordinary S3 `UPDATE` or matched `MERGE` can follow a directly published,
+independently observed B-tree on one BIGINT column. The index must have
+one segment covering every source fragment. The operation rejects
+partial coverage, remapped segments, multiple segments and other index
+types. This capability does not extend to appends or table replacements.
+
+The new version has no active index coverage, including when an update
+matches no rows. The old version keeps its original B-tree and row
+addresses. A query against the new version scans its current data.
+To rebuild the B-tree, issue the same `CREATE INDEX` with the new snapshot
+number. The ordinary build requirements still apply. Fragments with
+inline deletions require compaction before a fresh build.
+
+The new Lance transaction records the original name, field, segment UUID
+and version in `pangrova.invalidated_index`. Operators with access to the
+metadata database can inspect the corresponding publication transitions.
+For example, in PostgreSQL, bind the tenant, catalog, schema and table
+to a prepared query.
+
+```sql
+SELECT indexed_version, invalidated_version, index_name, index_uuid,
+       status, covered_rows
+FROM managed_lance_btree_invalidations
+WHERE tenant_id = $1 AND catalog_name = $2
+  AND schema_name = $3 AND table_name = $4
+ORDER BY invalidated_version;
+```
+
+Each transition reports `INVALIDATED` and zero covered rows for that
+successor version. Rebuilding the same name publishes a new snapshot
+and leaves earlier transitions intact.
 
 ### Publishing format-owned search indexes
 

@@ -157,6 +157,163 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         verifyIndexedPublication(oracle, true);
     }
 
+    @Test
+    void indexedStableWritesRetainHistoryAndRebuildExactCoverage(
+            @org.junit.jupiter.api.io.TempDir Path oracle) throws Exception {
+        var target = new AtomicReference<URI>();
+        var peerTarget = new AtomicReference<URI>();
+        var observe = new java.util.concurrent.atomic.AtomicBoolean();
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var reader = new ProcessWorkerHttpRelay(target::get);
+             var peer = new ProcessWorkerHttpRelay(peerTarget::get);
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try (var s3 = client(endpoint)) {
+                processes.allowCatalog(CATALOG, "default");
+                observeBtreeQueries(processes, target, peerTarget, reader, peer, observe);
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100), (2, 22, 100)", FLIGHT);
+                var db = processes.metadataDataSource();
+                long first = acceptedVersion(db);
+                var origin = Map.of(1L, 10L, 2L, 22L);
+                var updated = Map.of(11L, 110L, 12L, 122L);
+                var merged = Map.of(11L, 211L, 12L, 212L, 13L, 213L);
+                var original = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, first, s3, oracle, false, origin, 2);
+                processes.restartWithScalarIndexPair(original.manifest());
+                publishBtree(processes, first);
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    sql.execute("UPDATE " + SOURCE + " SET id = id + 10, score = score + 100");
+                    assertThat(acceptedVersion(db)).isEqualTo(first + 2);
+                    try (var rows = sql.executeQuery("SELECT score FROM " + SOURCE + " WHERE id = 2")) {
+                        assertThat(rows.next()).isFalse();
+                    }
+                    verifyBtreeInvalidation(db, first + 1);
+                    var rewritten = PublishedLanceSchemaOracle.observeBtree(
+                            db, CATALOG, first + 2, s3, oracle, false, updated, 12);
+                    assertThat(rewritten.rows().get(12L).stableId()).isEqualTo(original.rows().get(2L).stableId());
+                    assertThat(rewritten.address(12)).isNotEqualTo(original.address(2));
+                    publishBtree(processes, first + 2);
+                    String changes = CATALOG + ".default.changes";
+                    processes.command("CREATE TABLE " + changes + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
+                    processes.command("INSERT INTO " + changes
+                            + " VALUES (12, 212, 100), (13, 213, 100), (11, 211, 100)", FLIGHT);
+                    sql.execute("MERGE INTO " + SOURCE + " t USING " + changes + " s ON t.id = s.id "
+                            + "WHEN MATCHED THEN UPDATE SET score = s.score "
+                            + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
+                    assertThat(acceptedVersion(db)).isEqualTo(first + 4);
+                    verifyBtreeInvalidation(db, first + 3);
+                    var upsert = PublishedLanceSchemaOracle.observeBtree(
+                            db, CATALOG, first + 4, s3, oracle, false, merged, 13);
+                    assertThat(upsert.rows().get(12L).stableId()).isEqualTo(rewritten.rows().get(12L).stableId());
+                    publishBtree(processes, first + 4);
+                    var latest = PublishedLanceSchemaOracle.observeBtree(
+                            db, CATALOG, first + 5, s3, oracle, true, merged, 13);
+                    assertThat(latest.rows()).isEqualTo(upsert.rows());
+                    var historical = PublishedLanceSchemaOracle.observeBtree(
+                            db, CATALOG, first + 1, s3, oracle, true, origin, 2);
+                    assertThat(historical.contents()).isEqualTo(original.contents());
+                    var previous = PublishedLanceSchemaOracle.observeBtree(
+                            db, CATALOG, first + 3, s3, oracle, true, updated, 12);
+                    assertThat(previous.contents()).isEqualTo(rewritten.contents());
+                }
+                verifyScalarClients(processes, "SELECT score FROM " + SOURCE
+                        + " FOR VERSION AS OF " + (first + 1) + " WHERE id = ?", 2, 22);
+                observe.set(true);
+                processes.restartWithScalarReader(oracle.resolve("btree-" + (first + 5) + ".log"));
+                verifyBtreeQueries(processes, reader, peer, db, first + 5, Optional.empty(), 13L, merged);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance indexed mutation diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void publishBtree(IndependentLocalProcesses processes, long source) throws Exception {
+        var ddl = "CREATE INDEX by_id ON " + SOURCE
+                + " (id) USING BTREE WITH ('storage'='format','snapshot'='" + source + "')";
+        assertThat(processes.query(ddl, FLIGHT).output()).contains("by_id", "PUBLISHED");
+        var db = processes.metadataDataSource();
+        assertThat(acceptedVersion(db)).isEqualTo(source + 1);
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                SELECT p.published_version, ordinary_direct_btree_parent(p)
+                FROM managed_source_publications p
+                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                    AND p.state='ACCEPTED' AND p.published_version BETWEEN ? AND ?
+                ORDER BY p.published_version
+                """)) {
+            statement.setString(1, CATALOG);
+            statement.setLong(2, source);
+            statement.setLong(3, source + 1);
+            try (var rows = statement.executeQuery()) {
+                for (long version : List.of(source, source + 1)) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).isEqualTo(version);
+                    assertThat(rows.getBoolean(2)).isEqualTo(version == source + 1);
+                    assertThat(rows.wasNull()).isFalse();
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    private static void verifyBtreeInvalidation(DataSource db, long version) throws java.sql.SQLException {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                SELECT status, covered_rows, invalidated_version,
+                    (SELECT count(*) FROM managed_source_exact_closure_members m
+                     WHERE m.fingerprint=i.invalidated_membership AND starts_with(m.relative_path, '_indices/'))
+                FROM managed_lance_btree_invalidations i
+                WHERE catalog_name=? AND schema_name='default' AND table_name='records'
+                    AND index_name='by_id' AND indexed_column='id' AND indexed_version=?
+                """)) {
+            statement.setString(1, CATALOG);
+            statement.setLong(2, version);
+            try (var result = statement.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getString(1)).isEqualTo("INVALIDATED");
+                assertThat(result.getLong(2)).isZero();
+                assertThat(result.getLong(3)).isEqualTo(version + 1);
+                assertThat(result.getLong(4)).isZero();
+                assertThat(result.next()).isFalse();
+            }
+        }
+    }
+
+    private static void observeBtreeQueries(IndependentLocalProcesses processes, AtomicReference<URI> target,
+            AtomicReference<URI> peerTarget, ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
+            java.util.concurrent.atomic.AtomicBoolean observe) {
+        processes.reports().mapWorkerHttpPorts(worker -> {
+            if (!observe.get()) return worker.httpPort();
+            boolean selected = worker.workerId().equals("local-worker-1");
+            (selected ? target : peerTarget).set(
+                    URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
+            return (selected ? reader : peer).port();
+        });
+    }
+
+    private static void verifyBtreeQueries(IndependentLocalProcesses processes, ProcessWorkerHttpRelay reader,
+            ProcessWorkerHttpRelay peer, DataSource db, long selected, Optional<AcceptedBtreeRemap> remappedSegment,
+            long probeId, Map<Long, Long> expectedScores) throws Exception {
+        try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement();
+                var rows = sql.executeQuery("SELECT score FROM " + SOURCE + " WHERE id = " + probeId)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(expectedScores.get(probeId));
+            assertThat(rows.next()).isFalse();
+        }
+        var clients = verifyScalarClients(processes, probeId, expectedScores.get(probeId));
+        assertThat(reader.forwardingFailures()).isEmpty();
+        assertThat(peer.forwardingFailures()).isEmpty();
+        verifySelectedIndex(reader, peer, db, selected, "id", clients, remappedSegment, probeId);
+    }
+
     private static void verifyIndexedPublication(java.nio.file.Path oracle, boolean compact) throws Exception {
         var target = new AtomicReference<URI>();
         var peerTarget = new AtomicReference<URI>();
@@ -170,13 +327,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             var endpoint = versionedBucket(objects);
             try (var s3 = client(endpoint)) {
                 processes.allowCatalog(CATALOG, "default");
-                processes.reports().mapWorkerHttpPorts(worker -> {
-                    if (!observe.get()) return worker.httpPort();
-                    boolean selected = worker.workerId().equals("local-worker-1");
-                    (selected ? target : peerTarget).set(
-                            URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
-                    return (selected ? reader : peer).port();
-                });
+                observeBtreeQueries(processes, target, peerTarget, reader, peer, observe);
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.startSecondWorker();
@@ -228,16 +379,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 observe.set(true);
                 processes.restartWithScalarReader(oracle.resolve("btree-" + selected + ".log"));
                 assertThat(acceptedVersion(db)).isEqualTo(selected);
-                try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement();
-                        var rows = sql.executeQuery("SELECT score FROM " + SOURCE + " WHERE id = " + probeId)) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getLong(1)).isEqualTo(expectedScores.get(probeId));
-                    assertThat(rows.next()).isFalse();
-                }
-                var clients = verifyScalarClients(processes, probeId, expectedScores.get(probeId));
-                assertThat(reader.forwardingFailures()).isEmpty();
-                assertThat(peer.forwardingFailures()).isEmpty();
-                verifySelectedIndex(reader, peer, db, selected, "id", clients, remappedSegment, probeId);
+                verifyBtreeQueries(processes, reader, peer, db, selected, remappedSegment, probeId, expectedScores);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance B-tree diagnostics retained at "

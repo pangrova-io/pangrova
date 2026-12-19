@@ -85,11 +85,22 @@ pub(crate) fn build_initial_snapshot(
 
 /// Decode the official immutable accepted manifest after the host's version-pinned S3 or OSS
 /// read. Only the stable ordinary V2.0 append cohort is admitted.
-#[cfg(feature = "official-candidate")]
+#[cfg(all(test, feature = "official-candidate"))]
 pub(crate) async fn read_original_ordinary_base(
     bytes: &[u8],
     reference: &crate::canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef,
 ) -> Result<Manifest> {
+    Ok(read_ordinary_write_base(bytes, reference, false).await?.0)
+}
+
+/// A stable mutation may consume the DATA side of one exact observed BTree.
+/// Ordinary APPEND and OVERWRITE cannot retire it through this path.
+#[cfg(feature = "official-candidate")]
+pub(crate) async fn read_ordinary_write_base(
+    bytes: &[u8],
+    reference: &crate::canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef,
+    mutation: bool,
+) -> Result<(Manifest, Option<ordinary_row_update::InvalidatedBtree>)> {
     use lance_file::version::ConcreteFileVersion;
     use object_store::{memory::InMemory, path::Path, ObjectStoreExt};
     use sha2::{Digest, Sha256};
@@ -109,13 +120,13 @@ pub(crate) async fn read_original_ordinary_base(
     let storage = Arc::new(InMemory::new());
     storage.put(&path, bytes.to_vec().into()).await?;
     let sdk = crate::storage_sdk::scoped_lance_store(storage);
-    let original = lance_table::io::manifest::read_manifest(&sdk, &path, Some(reference.size_bytes)).await?;
+    let mut original = lance_table::io::manifest::read_manifest(&sdk, &path, Some(reference.size_bytes)).await?;
     let arrow = arrow_schema::Schema::from(&original.schema);
     if original.version != reference.version || original.tag.as_ref() != Some(&reference.membership_id)
         || crate::physical_file::legacy_digest(&arrow)? != schema_fence
         || original.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_0
         || !original.uses_stable_row_ids() || !original.uses_non_reusable_field_ids()
-        || original.branch.is_some() || original.index_section.is_some() || !original.base_paths.is_empty()
+        || original.branch.is_some() || !original.base_paths.is_empty()
         || original.fragments.iter().any(|fragment| {
             !fragment.overlays.is_empty()
                 || fragment.physical_rows.is_none() || fragment.row_id_meta.is_none()
@@ -123,8 +134,21 @@ pub(crate) async fn read_original_ordinary_base(
         }) {
         return Err(invalid("Original APPEND requires its unchanged ordinary V2.0 lineage"));
     }
+    let retirement = if original.index_section.is_some() {
+        if !mutation || !reference.dataset_uri.starts_with("s3://") {
+            return Err(invalid("Indexed ordinary source requires its S3 stable mutation"));
+        }
+        use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+        let location = ManifestLocation {
+            version: reference.version, path, size: Some(reference.size_bytes),
+            naming_scheme: ManifestNamingScheme::V2, e_tag: None,
+            identity: Some(reference.membership_id.clone()), last_modified: None,
+        };
+        let indices = lance_table::io::manifest::read_manifest_indexes(&sdk, &location, &original).await?;
+        Some(ordinary_row_update::InvalidatedBtree::from_original(&mut original, &indices)?)
+    } else { None };
     ordinary_append_rows(&original)?;
-    Ok(original)
+    Ok((original, retirement))
 }
 
 /// Initial and append-only fragments have disjoint ascending ID ranges.

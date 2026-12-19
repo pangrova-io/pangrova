@@ -86,7 +86,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     static AcceptedSourceClosure appendParent(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
         var closure = JdbcSourceExactClosures.accepted(c, reference).orElseThrow();
         try (var query = c.prepareStatement("""
-                SELECT ordinary_append_mutation_parent(p)
+                SELECT ordinary_append_mutation_parent(p) OR ordinary_direct_btree_parent(p)
                 FROM managed_source_publications p WHERE p.fingerprint=?
                 """)) {
             query.setString(1, reference.membershipId());
@@ -149,7 +149,14 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                                 AND (EXISTS (SELECT 1 FROM iceberg_object_owners bo
                                     WHERE bo.ordinary_publication_fingerprint=b.fingerprint
                                         AND bo.fingerprint=b.fingerprint)
-                                    OR ordinary_append_mutation_parent(b))
+                                    OR ordinary_append_mutation_parent(b)
+                                    OR (p.inherited_membership=b.fingerprint AND ordinary_direct_btree_parent(b)
+                                        AND (EXISTS (SELECT 1 FROM managed_lance_btree_invalidations v
+                                                WHERE v.invalidated_membership=p.fingerprint)
+                                            OR (p.state='PREPARED' AND EXISTS (
+                                                SELECT 1 FROM write_commit_journal w
+                                                WHERE w.commit_fingerprint=p.fingerprint AND w.query_id=p.execution_id
+                                                    AND w.write_mode IN ('UPDATE','MERGE'))))))
                                 AND b.published_version=p.base_version AND b.table_id=p.table_id
                                 AND b.tenant_id=p.tenant_id AND b.catalog_name=p.catalog_name
                                 AND b.catalog_incarnation=p.catalog_incarnation

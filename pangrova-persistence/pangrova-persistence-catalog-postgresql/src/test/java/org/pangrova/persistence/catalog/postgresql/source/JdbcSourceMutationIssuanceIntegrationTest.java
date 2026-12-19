@@ -372,7 +372,20 @@ class JdbcSourceMutationIssuanceIntegrationTest {
 
     @Test
     void scalarIndexRetainsOriginalTypedIssuanceWithoutInventingSdkResult() throws Exception {
-        verifyIndexIssuance(MigratedPostgres.create());
+        var source = MigratedPostgres.create();
+        verifyIndexIssuance(source);
+        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
+                SELECT ordinary_direct_btree_parent(p),
+                    (SELECT count(*) FROM managed_lance_btree_invalidations)
+                FROM managed_source_publications p JOIN managed_source_mutation_intents i USING(execution_id)
+                WHERE i.operation='CREATE_SCALAR_INDEX' AND p.state='PREPARING'
+                """); var rows = query.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getBoolean(1)).isFalse();
+            assertThat(rows.wasNull()).isFalse();
+            assertThat(rows.getLong(2)).isZero();
+            assertThat(rows.next()).isFalse();
+        }
     }
 
     /** Real PG original authority; the previously accepted source uses the existing wire fixture.
