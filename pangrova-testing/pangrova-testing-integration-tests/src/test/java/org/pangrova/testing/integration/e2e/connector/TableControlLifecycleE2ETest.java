@@ -320,7 +320,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
     }
 
     @Test
-    void missingQualityRunnerRejectsActualNativeWriteAndPersistsFailedAudit() throws Exception {
+    void missingQualityRunnerRejectsActualNativeWriteWithoutFabricatingMeasurements() throws Exception {
         String table = "controlled_quality_runner";
         String source = PAIMON + "." + SCHEMA + "." + table;
         sqlRunner.executeDdl("CREATE TABLE " + source + " (id BIGINT)");
@@ -342,18 +342,13 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
                     .contains("was not evaluated", "no authorized data-plane");
             assertThat(sqlRunner.execute("SELECT id FROM " + source))
                     .singleElement().satisfies(row -> assertThat(row.getLong("id")).isEqualTo(1L));
+            assertThat(persisted.getRule(ruleId)).hasValueSatisfying(rule ->
+                    assertThat(rule.tableId()).isEqualTo(owner.tableId()));
             try (var connection = stateStoreDataSource().getConnection();
-                    var query = connection.prepareStatement("SELECT table_id,passed,total_rows,failed_rows,"
-                            + "error_message FROM quality_check_results WHERE rule_id=?")) {
+                    var query = connection.prepareStatement("SELECT 1 FROM quality_check_results WHERE rule_id=?")) {
                 query.setLong(1, ruleId);
                 try (var audit = query.executeQuery()) {
-                    assertThat(audit.next()).isTrue();
-                    assertThat(audit.getObject("table_id", java.util.UUID.class)).isEqualTo(owner.tableId());
-                    assertThat(audit.getBoolean("passed")).isFalse();
-                    assertThat(audit.getLong("total_rows")).isZero();
-                    assertThat(audit.getLong("failed_rows")).isZero();
-                    assertThat(audit.getString("error_message")).contains("was not evaluated");
-                    assertThat(audit.next()).isFalse();
+                    assertThat(audit.next()).as("An unavailable runner cannot report measured rows").isFalse();
                 }
             }
         } finally {

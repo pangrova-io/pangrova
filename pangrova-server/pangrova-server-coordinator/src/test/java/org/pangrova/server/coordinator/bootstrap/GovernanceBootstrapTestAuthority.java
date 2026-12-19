@@ -57,7 +57,7 @@ final class GovernanceBootstrapTestAuthority {
                 owner.tableId()));
 
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate(
-                "quality_catalog", "default", "quality_source"))
+                "quality-tenant", "quality_catalog", "default", "quality_source"))
                 .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
                 .hasMessageContaining("was not evaluated");
         org.assertj.core.api.Assertions.assertThat(store.getRule(1)).hasValueSatisfying(rule ->

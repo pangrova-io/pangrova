@@ -56,6 +56,72 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void writeQualityGateOnlyEvaluatesRulesFromTheCommitTenant() throws Exception {
+        String name = "quality_tenant_" + UUID.randomUUID().toString().replace("-", "");
+        String tableName = "spec_catalog.default." + name;
+        try {
+            processes.command("CREATE TABLE " + tableName + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+            processes.command("INSERT INTO " + tableName + " VALUES (1)", ResultProtocol.GRPC_TLS);
+            long localId;
+            UUID tableId;
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                    var rule = sql.executeQuery("CREATE DATA QUALITY RULE positive ON " + tableName
+                            + " CHECK (id > 0) SEVERITY ERROR")) {
+                assertThat(rule.next()).isTrue();
+                localId = rule.getLong("rule_id");
+                tableId = UUID.fromString(rule.getString("table_id"));
+                assertThat(rule.next()).isFalse();
+            }
+
+            // Persist a sibling rule on the same stable table. Its subject has no membership
+            // in this deployment, so dispatching it would reject an otherwise valid write.
+            var storage = new org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore(
+                    processes.metadataDataSource());
+            var local = storage.getRule(localId).orElseThrow();
+            assertThat(local.executionIdentity().tenantId()).isEqualTo(ProcessSecurityAuthority.TENANT);
+            long foreignId = java.util.concurrent.ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
+            var now = java.time.Instant.now();
+            storage.createRule(new org.pangrova.governance.api.quality.DataQualityRule(foreignId,
+                    "foreign_only", local.catalogName(), local.schemaName(), local.tableName(), "id > 100",
+                    local.severity(), "private", true, null, now, now,
+                    new org.pangrova.governance.api.quality.QualityExecutionIdentity(
+                            local.executionIdentity().principal(), "unrelated-tenant"), tableId));
+            assertThat(storage.getRules(tableId)).extracting(org.pangrova.governance.api.quality.DataQualityRule::ruleId)
+                    .containsExactlyInAnyOrder(localId, foreignId);
+            var write = processes.command("INSERT INTO " + tableName + " VALUES (2)", ResultProtocol.GRPC_TLS);
+            try (var connection = processes.metadataDataSource().getConnection();
+                    var query = connection.prepareStatement(
+                            "SELECT rule_id, passed FROM quality_check_results WHERE table_id=?")) {
+                query.setObject(1, tableId);
+                try (var results = query.executeQuery()) {
+                    assertThat(results.next()).isTrue();
+                    assertThat(results.getLong("rule_id")).isEqualTo(localId);
+                    assertThat(results.getBoolean("passed")).isTrue();
+                    assertThat(results.next()).isFalse();
+                }
+            }
+            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+                var table = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+                var snapshot = table.currentSnapshot();
+                try (var rows = org.apache.iceberg.data.IcebergGenerics.read(table)
+                        .useSnapshot(snapshot.snapshotId()).build()) {
+                    assertThat(rows).extracting(row -> row.get(0, Long.class)).containsExactlyInAnyOrder(1L, 2L);
+                }
+                try (var input = table.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
+                    org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class).info(
+                            "event=quality_commit_tenant_verified queryId={} ruleId={} foreignId={} tableId={} "
+                                    + "snapshot={} manifestSha256={}",
+                            write.queryId(), localId, foreignId, tableId, snapshot.snapshotId(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()));
+                }
+            }
+        } catch (Exception | Error failure) {
+            failure.addSuppressed(new IllegalStateException("Quality diagnostics: " + processes.retainDiagnostics()));
+            throw failure;
+        }
+    }
+
+    @Test
     void qualitySqlUsesIndependentNativeWorkersAndReopensRulesAgainstTheSdkOracle() throws Exception {
         String name = "quality_rows_" + UUID.randomUUID().toString().replace("-", "");
         String tableName = "spec_catalog.default." + name;

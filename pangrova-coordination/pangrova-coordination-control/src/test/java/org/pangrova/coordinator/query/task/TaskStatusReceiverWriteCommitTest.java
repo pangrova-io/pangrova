@@ -439,7 +439,7 @@ class TaskStatusReceiverWriteCommitTest {
                 1, "required_positive", CATALOG_NAME, "default", "events", "amount > 0",
                 org.pangrova.governance.api.enums.Severity.ERROR, "msg", true, null,
                 Instant.now(), Instant.now(),
-                new org.pangrova.governance.api.quality.QualityExecutionIdentity("writer", "tenant"), null));
+                new org.pangrova.governance.api.quality.QualityExecutionIdentity("rule-owner", "tenant-test"), null));
         receiver.setWriteQualityGate(new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
                 rules, new org.pangrova.governance.runtime.quality.UnconfiguredQualityRuleExecutor()));
         registerRunningQuery();
@@ -459,7 +459,7 @@ class TaskStatusReceiverWriteCommitTest {
                 QUERY_ID, CATALOG_NAME, new TestOutputTableHandle(), new TestConnectorSession(),
                 binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
                 new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
-        receiver.setWriteQualityGate((catalog, schema, table) ->
+        receiver.setWriteQualityGate((tenant, catalog, schema, table) ->
                 org.pangrova.governance.api.quality.WriteValidationResult.blocked(
                         List.of(), "Write blocked by quality rules: 'not_null' failed"));
 
@@ -484,8 +484,8 @@ class TaskStatusReceiverWriteCommitTest {
                 binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
                 new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
         AtomicReference<String> observed = new AtomicReference<>();
-        receiver.setWriteQualityGate((catalog, schema, table) -> {
-            observed.set(catalog + "." + schema + "." + table);
+        receiver.setWriteQualityGate((tenant, catalog, schema, table) -> {
+            observed.set(tenant + "/" + catalog + "." + schema + "." + table);
             return org.pangrova.governance.api.quality.WriteValidationResult.allowed(List.of());
         });
 
@@ -494,7 +494,7 @@ class TaskStatusReceiverWriteCommitTest {
         receiver.onTaskStatus(finishedWithWriteResult("t-1", new byte[]{1}));
         receiver.onTaskStatus(finishedWithWriteResult("t-2", new byte[]{2}));
 
-        assertThat(observed.get()).isEqualTo(CATALOG_NAME + ".default.events");
+        assertThat(observed.get()).isEqualTo("tenant-test/" + CATALOG_NAME + ".default.events");
         assertThat(recordingMetadata.finishCalls).hasSize(1);
     }
 
@@ -504,7 +504,7 @@ class TaskStatusReceiverWriteCommitTest {
                 QUERY_ID, CATALOG_NAME, new TestOutputTableHandle(), new TestConnectorSession(),
                 binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
                 new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
-        receiver.setWriteQualityGate((catalog, schema, table) -> {
+        receiver.setWriteQualityGate((tenant, catalog, schema, table) -> {
             throw new IllegalStateException("rule store unavailable");
         });
 

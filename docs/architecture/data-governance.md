@@ -388,7 +388,11 @@ and its complete SQL/CDC chain remain in the acceptance inventory.
 `RuleBasedWriteQualityGate` on the distributed write path
 (`pangrova.governance.write-quality-gate.enabled`, default `true`). Before a
 write records its durable commit intent and calls the connector, the gate
-evaluates every enabled rule for the target table:
+uses the effective tenant bound to the write intent. It evaluates all enabled
+rules owned by that tenant on the target table, including rules created by
+another principal in the same tenant. Rules from other tenants sharing the
+table cannot block the write or receive results from it. A missing tenant
+rejects the write even if the table has no rules.
 
 - An `ERROR`-severity failure fails the query with error code
   `GOVERNANCE-0002`; the catalog is never asked to commit, and no durable write
@@ -410,7 +414,7 @@ write before durable commit intent or connector publication. An executor failure
 rejects evaluation without manufacturing row counts, even for `WARNING`/`INFO`.
 Tables with no enabled rules continue through the gate.
 
-The pre-commit callback currently receives only catalog, schema and table name.
+The pre-commit callback receives the tenant, catalog, schema and table name.
 The connector has yet to publish the attempt's files. The installed runner
 executes a SELECT against the target table through ordinary query admission;
 that read observes committed rows and competes with its waiting parent write for

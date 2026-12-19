@@ -17,7 +17,7 @@ import org.pangrova.governance.api.quality.WriteQualityGate;
 import org.pangrova.governance.api.quality.WriteValidationResult;
 
 /**
- * Evaluates all enabled quality rules for a target table before write commit.
+ * Evaluates the writing tenant's enabled rules for the target table before commit.
  *
  * <p>Rules with {@link Severity#ERROR} that fail will block the write.
  * Rules with {@link Severity#WARNING} or {@link Severity#INFO} are evaluated
@@ -39,7 +39,10 @@ public final class RuleBasedWriteQualityGate implements WriteQualityGate {
     }
 
     @Override
-    public WriteValidationResult validate(String catalogName, String schemaName, String tableName) {
+    public WriteValidationResult validate(String tenantId, String catalogName, String schemaName, String tableName) {
+        if (tenantId == null || tenantId.isBlank()) {
+            throw new IllegalArgumentException("Write quality evaluation requires a tenant");
+        }
         checkNotNull(catalogName, "catalogName must not be null");
         checkNotNull(schemaName, "schemaName must not be null");
         checkNotNull(tableName, "tableName must not be null");
@@ -47,6 +50,7 @@ public final class RuleBasedWriteQualityGate implements WriteQualityGate {
         List<DataQualityRule> rules = ruleStore.getRulesForTable(catalogName, schemaName, tableName)
                 .stream()
                 .filter(DataQualityRule::enabled)
+                .filter(rule -> tenantId.equals(rule.executionIdentity().tenantId()))
                 .toList();
 
         if (rules.isEmpty()) {

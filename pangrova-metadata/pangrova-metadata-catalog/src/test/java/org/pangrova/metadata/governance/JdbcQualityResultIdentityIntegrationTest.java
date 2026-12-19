@@ -79,7 +79,7 @@ class JdbcQualityResultIdentityIntegrationTest extends ContainerTestBase {
         var gate = new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(store,
                 new org.pangrova.metadata.governance.TestQualityRuleExecutor());
         for (int attempt = 0; attempt < 2; attempt++) {
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate("catalog", "schema", "orders"))
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.validate("quality-tenant", "catalog", "schema", "orders"))
                     .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
                     .hasMessageContaining("was not evaluated");
         }

@@ -154,7 +154,7 @@ final class NativeTaskWriteCompletion {
         List<byte[]> fragments = writeState.fragments();
         WriteCommitEntry intent = createWriteCommitIntent(queryId, writeState, fragments, anchor);
         try {
-            enforceWriteQuality(writeState, queryId);
+            enforceWriteQuality(writeState, intent);
         } catch (PangrovaException qualityFailure) {
             // An already-published outcome remains authoritative if quality rules changed before a replay.
             if (finishFromTerminalReceipt(queryId, intent)) {
@@ -304,7 +304,8 @@ final class NativeTaskWriteCompletion {
      * a write is never admitted on missing evidence.</p>
      */
     private void enforceWriteQuality(
-            NativeWriteCommitTracker.WriteCommitState writeState, String queryId) {
+            NativeWriteCommitTracker.WriteCommitState writeState, WriteCommitEntry intent) {
+        String queryId = intent.queryId();
         WriteQualityGate gate = writeQualityGate;
         if (gate == null) {
             return;
@@ -317,7 +318,7 @@ final class NativeTaskWriteCompletion {
         SchemaTableName table = target.get();
         WriteValidationResult result;
         try {
-            result = gate.validate(writeState.catalogName(), table.schema(), table.table());
+            result = gate.validate(intent.tenantId(), intent.catalogName(), table.schema(), table.table());
         } catch (RuntimeException failure) {
             throw new PangrovaException(PangrovaErrorCode.GOVERNANCE_QUALITY_CHECK_FAILED,
                     "Write quality gate could not evaluate rules for "
