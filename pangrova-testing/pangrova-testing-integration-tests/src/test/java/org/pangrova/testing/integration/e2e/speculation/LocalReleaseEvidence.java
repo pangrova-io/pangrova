@@ -23,6 +23,8 @@ import java.util.Set;
 /** Test-only signer over completed private checks. No deployment key or production release is created. */
 enum LocalReleaseEvidence {
     DATASET("dataset"),
+    NATIVE_INDEX_OUTPUT("native-index-output"),
+    NATIVE_INDEX_READ("native-index-read"),
     PAIMON_WRITE("paimon-write"),
     ICEBERG_WRITE("iceberg-write"),
     EXTERNAL_METADATA("external-metadata"),
