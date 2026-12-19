@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.connector.api.enums.RealtimeCdcWriteQualification;
 import org.pangrova.connector.api.compaction.WorkerCompactionSource;
 import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.connector.api.write.CommittedWrite;
@@ -949,13 +950,18 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
 
     @Override
-    public boolean supportsRealtimeCdcEvents(ConnectorSession session, ConnectorTableHandle table) {
+    public RealtimeCdcWriteQualification realtimeCdcWriteQualification(
+            ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
-        return pinned.version() >= 2 && LanceRealtimeTableDeclaration.declared(pinned.properties())
-                && LanceRealtimeCdcOutputHandle.exactColumns(pinned)
-                && realtimeControl().filter(
-                        RealtimeCdcPublicationControl::realtimeEventsQualified)
-                        .isPresent();
+        // Only the initialized base admits new batches with readable retained history.
+        // Original journal replay uses its own accepted membership and bypasses allocation.
+        if (pinned.version() != 2 || pinned.rowCount() != 0
+                || !LanceRealtimeTableDeclaration.declared(pinned.properties())
+                || !LanceRealtimeCdcOutputHandle.exactColumns(pinned)) {
+            return RealtimeCdcWriteQualification.UNSUPPORTED_TARGET;
+        }
+        return realtimeControl().filter(RealtimeCdcPublicationControl::realtimeEventsQualified).isPresent()
+                ? RealtimeCdcWriteQualification.READY : RealtimeCdcWriteQualification.RUNTIME_UNAVAILABLE;
     }
 
     @Override
@@ -963,8 +969,11 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
             ConnectorSession session, ConnectorTableHandle table,
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization) {
         var pinned = requireTable(session, table);
-        if (!supportsRealtimeCdcEvents(session, pinned)) {
-            throw new UnsupportedOperationException("Lance realtime event runtime is not qualified");
+        var qualification = realtimeCdcWriteQualification(session, pinned);
+        if (qualification != RealtimeCdcWriteQualification.READY) {
+            throw new UnsupportedOperationException(qualification == RealtimeCdcWriteQualification.UNSUPPORTED_TARGET
+                    ? "New Lance event batches require the initialized v2 event table"
+                    : "Lance realtime event runtime is not qualified");
         }
         var accepted = store.get().loadSnapshot(pinned).reference();
         var directory = realtimeControl().orElseThrow().observeRealtimeEventStore(session, accepted, authorization);

@@ -105,11 +105,13 @@ public final class CdcWriteAuthority {
             if (declaration.hasGeneratedColumns() || !(metadata instanceof RealtimeCdcWriteMetadata events)) {
                 throw new UnsupportedCdcTargetException("Target cannot accept realtime event rows");
             }
-            // Live release qualification also depends on available Workers and can change without new DDL.
-            if (!events.supportsRealtimeCdcEvents(session, tableHandle)) {
-                throw new UnsupportedOperationException("Connector has no qualified realtime event-table writer");
-            }
-            eventMetadata = events;
+            eventMetadata = switch (events.realtimeCdcWriteQualification(session, tableHandle)) {
+                case READY -> events;
+                case UNSUPPORTED_TARGET -> throw new UnsupportedCdcTargetException(
+                        "Target table generation cannot accept new realtime event batches");
+                case RUNTIME_UNAVAILABLE -> throw new UnsupportedOperationException(
+                        "Connector has no qualified realtime event-table writer");
+            };
         } else if (!appendOnly && !metadata.supportsCdcMutations()) {
             throw new UnsupportedCdcTargetException("Connector does not support atomic CDC UPDATE/DELETE");
         }

@@ -138,7 +138,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     if (scenario == Scenario.MERGE_BASE) return;
                     sendRecord(broker, RECORD.replace("original event", "x".repeat(131072)), 3);
                     await("over-budget event fences its revision without a fourth commit")
-                            .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifyQuotaFence(processes));
+                            .atMost(Duration.ofSeconds(90)).untilAsserted(() ->
+                                    verifyStreamFence(processes, "staging budget", 3, 3));
                     try (var client = processes.coordinatorClientBuilder().build()) {
                         verifyCapacity(client, "FAILED", "INACTIVE");
                     }
@@ -309,6 +310,12 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 assertThat(historical.rowCount()).isOne();
                 assertThat(historical.indexProgress().baseVersion()).isEqualTo(2);
                 verifyFrozenRows(bytes.toByteArray(), wal.eventId());
+                sendRecord(broker, RECORD.replace("original event", "after base publication"), 1);
+                await("the sealed generation rejects a new batch before allocation and offset acknowledgement")
+                        .atMost(Duration.ofSeconds(90)).untilAsserted(() ->
+                                verifyStreamFence(processes, "cannot accept new realtime event batches", 1, 1));
+                verifyCapacity(client, "FAILED", "INACTIVE");
+                assertThat(verifyReceipt(processes, "COMMITTED", 1)).isEqualTo(original);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 return;
             }
@@ -815,7 +822,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyQuotaFence(IndependentLocalProcesses processes) throws SQLException {
+    private static void verifyStreamFence(IndependentLocalProcesses processes, String reason, long expectedOffset,
+            long expectedReceipts) throws SQLException {
         try (var connection = processes.metadataDataSource().getConnection();
                 var statement = connection.prepareStatement("""
                         SELECT s.lifecycle_state, s.epoch, s.error_message, o.committed_offset,
@@ -828,9 +836,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("FAILED");
                 assertThat(rows.getLong(2)).isOne();
-                assertThat(rows.getString(3)).contains("staging budget");
-                assertThat(rows.getLong(4)).isEqualTo(3);
-                assertThat(rows.getLong(5)).isEqualTo(3);
+                assertThat(rows.getString(3)).contains(reason);
+                assertThat(rows.getLong(4)).isEqualTo(expectedOffset);
+                assertThat(rows.getLong(5)).isEqualTo(expectedReceipts);
                 assertThat(rows.next()).isFalse();
             }
         }

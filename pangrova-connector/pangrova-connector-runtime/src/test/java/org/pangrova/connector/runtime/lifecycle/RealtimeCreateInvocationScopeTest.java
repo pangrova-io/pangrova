@@ -7,6 +7,7 @@ import java.net.URLClassLoader;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.enums.RealtimeCdcWriteQualification;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization;
@@ -88,14 +89,15 @@ class RealtimeCreateInvocationScopeTest {
                     new Class<?>[] {ConnectorMetadata.class, RealtimeCdcWriteMetadata.class},
                     (object, method, args) -> {
                         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(plugin);
-                        assertThat(method.getName()).isEqualTo("supportsRealtimeCdcEvents");
-                        return true;
+                        assertThat(method.getName()).isEqualTo("realtimeCdcWriteQualification");
+                        return RealtimeCdcWriteQualification.RUNTIME_UNAVAILABLE;
                     });
             var scope = new ConnectorInvocationScope(plugin, () -> {});
             var connector = scope.connector(connector(plugin, delegate));
             var metadata = connector.getMetadata(null);
             assertThat(metadata).isNotSameAs(delegate).isNotInstanceOf(RealtimeCdcTableInitialization.class);
-            assertThat(((RealtimeCdcWriteMetadata) metadata).supportsRealtimeCdcEvents(null, null)).isTrue();
+            assertThat(((RealtimeCdcWriteMetadata) metadata).realtimeCdcWriteQualification(null, null))
+                    .isEqualTo(RealtimeCdcWriteQualification.RUNTIME_UNAVAILABLE);
             assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
             connector.shutdown();
         }

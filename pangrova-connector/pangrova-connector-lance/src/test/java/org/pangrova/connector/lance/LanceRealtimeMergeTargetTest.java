@@ -3,13 +3,21 @@ package org.pangrova.connector.lance;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.CdcTargetKind;
+import org.pangrova.connector.api.enums.RealtimeCdcWriteQualification;
+import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
+import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.v2.GeneratedColumnSet;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
 
+import java.lang.reflect.Proxy;
 import java.util.Map;
 import java.util.Optional;
 
@@ -35,6 +43,52 @@ class LanceRealtimeMergeTargetTest {
                 source.tableId(), source.datasetUri(), source.columns(), source.properties(), source.schemaFence(),
                 3L, source.revision() + 1, 10_000L));
         assertThat(target.target().payload()).isNotEqualTo(target.source().table().payload());
+    }
+
+    @Test
+    void qualifiedWriterCannotAllocateANewBatchOnTheMergedBase() {
+        var control = (NativeDatasetControlPlane) Proxy.newProxyInstance(
+                NativeDatasetControlPlane.class.getClassLoader(),
+                new Class<?>[] {NativeDatasetControlPlane.class, RealtimeCdcPublicationControl.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("realtimeEventsQualified")) return true;
+                    throw new AssertionError("Unexpected Native allocation: " + method.getName());
+                });
+        var metadata = new LanceMetadata("events", "s3://bucket/warehouse",
+                () -> { throw new AssertionError("Unexpected source allocation"); }, Optional.of(control));
+        var session = LanceSplitManagerTest.session("tenant");
+        var original = selected(true, SCOPE);
+        var target = LanceMetadata.realtimeSuccessor(original, original.reference(), 1);
+        var merged = LanceCatalogStore.decode(target.target());
+        var declaration = WriteDeclarationSnapshot.capture(new QualifiedTableName("events", "default", "events"),
+                LanceReadSelection.declaration(merged),
+                GeneratedColumnSet.newBuilder().setSchemaVersion(1).build().toByteArray(), false);
+        var receipt = new WriteAuthorizationReceipt(new byte[]{1}, declaration);
+
+        assertThat(metadata.realtimeCdcWriteQualification(session, original.table()))
+                .isEqualTo(RealtimeCdcWriteQualification.READY);
+        assertThat(metadata.realtimeCdcWriteQualification(session, merged))
+                .isEqualTo(RealtimeCdcWriteQualification.UNSUPPORTED_TARGET);
+        assertThatThrownBy(() -> metadata.beginRealtimeCdcEvents(session, merged, receipt))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("initialized v2");
+    }
+
+    @Test
+    void missingWorkersCannotHideAnUnsupportedTarget() {
+        var metadata = new LanceMetadata("events", "s3://bucket/warehouse",
+                () -> { throw new AssertionError("Unexpected source allocation"); }, Optional.empty());
+        var session = LanceSplitManagerTest.session("tenant");
+        var original = selected(true, SCOPE);
+        var merged = LanceCatalogStore.decode(LanceMetadata.realtimeSuccessor(
+                original, original.reference(), 1).target());
+
+        assertThat(metadata.realtimeCdcWriteQualification(session, original.table()))
+                .isEqualTo(RealtimeCdcWriteQualification.RUNTIME_UNAVAILABLE);
+        assertThat(metadata.realtimeCdcWriteQualification(session, merged))
+                .isEqualTo(RealtimeCdcWriteQualification.UNSUPPORTED_TARGET);
+        assertThat(metadata.realtimeCdcWriteQualification(session, selected(false, SCOPE).table()))
+                .isEqualTo(RealtimeCdcWriteQualification.UNSUPPORTED_TARGET);
     }
 
     @Test

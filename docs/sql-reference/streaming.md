@@ -323,6 +323,14 @@ Do not repeat the request after a timeout. Verify the original publication
 with the operator before attempting any further maintenance. The existing
 frozen history continues to refer to version 2.
 
+Treat this operation as the end of ingestion for this event table. Stop
+producers and verify the final committed offset before requesting the merge.
+New batches require the empty, initialized version 2 base. If another event
+arrives after publication, the stream revision transitions to `FAILED` before
+allocating a write or advancing its committed offset. The event remains
+subject to Kafka retention. A temporary loss of qualified Workers does not
+by itself make the target permanently invalid.
+
 Choose one client for each publication. With a Java retained history handle,
 call `rest.trainingDatasets().mergeRetainedHistoryBase(history, Duration.ofMinutes(2))`.
 With the Python SDK, import `merge_retained_history_base` from

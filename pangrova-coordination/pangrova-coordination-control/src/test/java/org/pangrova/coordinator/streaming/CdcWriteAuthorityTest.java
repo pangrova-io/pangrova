@@ -4,12 +4,23 @@ package org.pangrova.coordinator.streaming;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
+import org.pangrova.common.enums.CdcTargetKind;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
+import org.pangrova.connector.api.enums.RealtimeCdcWriteQualification;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
+import org.pangrova.connector.api.metadata.RealtimeCdcWriteMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.coordinator.exception.UnsupportedCdcTargetException;
+import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 
+import java.lang.reflect.Proxy;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +72,42 @@ class CdcWriteAuthorityTest {
         var plan = new CdcWriteAuthority.CdcWritePlan(handle, binding, receipt, mode);
         assertThat(plan.outputHandle().writeMode()).isEqualTo(mode.sqlWriteMode());
         assertThat(plan.writeBinding()).isEqualTo(binding);
+    }
+
+    @Test
+    void rejectsUnsupportedGenerationsPermanentlyButLeavesWorkerShortagesTransient() {
+        assertThatThrownBy(() -> allocateEvents(RealtimeCdcWriteQualification.UNSUPPORTED_TARGET))
+                .isExactlyInstanceOf(UnsupportedCdcTargetException.class)
+                .hasMessageContaining("Target table generation");
+        assertThatThrownBy(() -> allocateEvents(RealtimeCdcWriteQualification.RUNTIME_UNAVAILABLE))
+                .isExactlyInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("no qualified realtime event-table writer");
+        assertThatThrownBy(() -> allocateEvents(RealtimeCdcWriteQualification.READY))
+                .isExactlyInstanceOf(AccessDeniedException.class)
+                .hasMessageContaining("write authority reached");
+    }
+
+    private static void allocateEvents(RealtimeCdcWriteQualification qualification) {
+        var events = state("INSERT").toBuilder().streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY,
+                "INSERT", StreamState.TARGET_KIND_PROPERTY, "EVENT_TABLE")).build();
+        var loader = CdcWriteAuthorityTest.class.getClassLoader();
+        var catalog = (CatalogHandle) Proxy.newProxyInstance(loader, new Class<?>[] {CatalogHandle.class},
+                (proxy, method, args) -> { throw new AssertionError("Unexpected binding: " + method); });
+        var declaration = new ConnectorTableMetadata(new SchemaTableName("schema", "target"),
+                RealtimeCdcEventSchema.names(), RealtimeCdcEventSchema.columns().stream()
+                        .map(field -> new ConnectorTableMetadata.Column(field.name(), field.type())).toList(),
+                Map.of(CdcTargetKind.PROPERTY, CdcTargetKind.EVENT_TABLE.name()));
+        var metadata = (ConnectorMetadata) Proxy.newProxyInstance(loader,
+                new Class<?>[] {ConnectorMetadata.class, RealtimeCdcWriteMetadata.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getTableHandle" -> new ConnectorTableHandle() {};
+                    case "getTableMetadata" -> declaration;
+                    case "realtimeCdcWriteQualification" -> qualification;
+                    default -> throw new AssertionError("Unexpected allocation: " + method);
+                });
+        CdcWriteAuthority.allocate(events, catalog, metadata, new Session(), request -> {
+            throw new AccessDeniedException("write authority reached");
+        });
     }
 
     @Test
