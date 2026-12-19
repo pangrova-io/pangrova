@@ -33,6 +33,11 @@ mean the write committed and requires authoritative confirmation. HA startup fai
 local scheduling; demotion precedes remote release, and close attempts all cleanup stages while
 preserving failures. Singleton maintenance uses its separate lease lifecycle.
 
+When a Coordinator restarts under the same ID, the backend can return its previous
+leader epoch with very little time left. Before announcing leadership or starting
+singleton work, the Coordinator renews that exact epoch for a full lease interval.
+If the lease has expired or changed owners, the candidate stays in standby.
+
 Query persistence has separate PostgreSQL and process-local Memory artifacts under
 `pangrova-persistence-query-*`. HA receives its anchor store explicitly and cannot replace
 that backend when binding the process authority. Task completion also requires an explicit

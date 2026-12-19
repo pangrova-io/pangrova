@@ -155,8 +155,16 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
             LOG.debug("event=leader_election_rejected candidate={}", coordinatorId);
             return false;
         }
+        // Reentrant acquisition preserves the old deadline, which can precede the first
+        // scheduled heartbeat after a restart. Confirm a full term on the backend clock
+        // before publishing leadership or activating any singleton work.
+        var grant = acquired.orElseThrow();
+        if (!leaseElection.tryRenew(coordinatorId, grant.epoch(), config.leaseTimeoutMs())) {
+            LOG.info("event=leader_grant_expired candidate={} epoch={}", coordinatorId, grant.epoch());
+            return false;
+        }
         try {
-            onLeaderAcquired(acquired.orElseThrow());
+            onLeaderAcquired(grant);
             return true;
         } catch (RuntimeException | Error failure) {
             // The grant is real even if publishing its role failed. Seal local leadership first.
