@@ -280,9 +280,20 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                        encode(m.exact_objects_sha256, 'hex') AS objects_digest,
                        p.worker_endpoint AS producer_endpoint, o.worker_endpoint AS observer_endpoint,
                        r.details->>'lance_compaction_index_segment' AS successor,
-                       r.details->>'lance_compaction_index_members_sha256' AS index_members
+                       r.details->>'lance_compaction_index_members_sha256' AS index_members,
+                       a.lance_maintenance_index_roster->>'successor' AS reserved_segment,
+                       jsonb_array_length(a.lance_maintenance_index_roster->'members') AS reserved_members,
+                       (SELECT count(DISTINCT w.uri) FROM write_commit_reserved_objects w
+                        WHERE w.fingerprint=m.fingerprint AND w.state='VERIFIED') AS verified_slots,
+                       (SELECT count(DISTINCT w.uri) FROM write_commit_reserved_objects w
+                        JOIN managed_source_exact_closure_receipts c ON c.fingerprint=w.fingerprint
+                            AND c.object_key=w.object_key AND c.version_id=w.object_version
+                            AND c.size_bytes=w.bytes AND c.content_sha256=encode(w.sha256,'hex')
+                        WHERE w.fingerprint=m.fingerprint AND w.state='VERIFIED'
+                            AND starts_with(w.uri,m.dataset_uri||'/_indices/')) AS retained_members
                 FROM managed_source_publications m
                 JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                JOIN iceberg_object_owners a ON a.maintenance_publication_fingerprint=m.fingerprint
                 JOIN table_control_maintenance_run r ON r.run_id::text=m.execution_id
                     AND r.details->>'lance_compaction_membership'=m.fingerprint
                     AND r.details->>'lance_compaction_observer_invocation'=s.invocation_id
@@ -303,6 +314,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(URI.create(row.getString("producer_endpoint")).getPort()).isEqualTo(ports.producer());
                 assertThat(URI.create(row.getString("observer_endpoint")).getPort()).isEqualTo(ports.observer());
                 var successor = UUID.fromString(row.getString("successor"));
+                assertThat(row.getString("reserved_segment")).isEqualTo(successor.toString());
+                int members = row.getInt("reserved_members");
+                assertThat(members).isBetween(1, 64);
+                assertThat(row.getLong("verified_slots")).isEqualTo(members + 2L);
+                assertThat(row.getLong("retained_members")).isEqualTo(members);
                 String membersSha256 = row.getString("index_members");
                 assertThat(membersSha256).matches("[0-9a-f]{64}");
                 assertThat(row.getString("manifest_digest")).matches("[0-9a-f]{64}");
