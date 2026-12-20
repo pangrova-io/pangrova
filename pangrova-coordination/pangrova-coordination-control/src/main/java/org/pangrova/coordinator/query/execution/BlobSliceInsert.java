@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.parser.api.ast.ExpressionItem;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
@@ -19,9 +20,40 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.UUID;
 
 /** Bind a single logical slice in a literal-row INSERT. No storage identity comes from SQL. */
-record BlobSliceInsert(InsertSelectStatement statement, BlobSlice slice) {
+record BlobSliceInsert(InsertSelectStatement statement, Optional<BlobSlice> slice, Optional<StageFile> file) {
+    record StageFile(QualifiedTableName source, String field, long version, UUID publicationId, int ordinal) {}
+
+    BlobSliceInsert {
+        if (slice.isPresent() == file.isPresent()) throw new IllegalArgumentException("Expected one Blob source");
+    }
+
+    private static StageFile stageFile(FunctionCall call, int ordinal) {
+        var table = string(call, 0).split("\\.", -1);
+        var field = string(call, 1);
+        long version = integer(call, 2);
+        var id = string(call, 3);
+        if (table.length != 3 || !identifier(table[0]) || !identifier(table[1]) || !identifier(table[2])
+                || !identifier(field) || version <= 0
+                || !id.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+            throw new IllegalArgumentException("Expected a qualified managed FILE field, version and publication UUID");
+        }
+        return new StageFile(new QualifiedTableName(table[0], table[1], table[2]), field, version,
+                UUID.fromString(id), ordinal);
+    }
+
+    private static boolean identifier(String component) {
+        return component.matches("[a-z_][a-z0-9_]{0,127}");
+    }
+
+    private static String string(FunctionCall call, int index) {
+        if (call.arguments().get(index) instanceof Literal arg
+                && arg.value() instanceof LiteralValue.StringValue value) return value.value();
+        throw new IllegalArgumentException("BLOB_SLICE requires literal identifiers");
+    }
+
     static Optional<BlobSliceInsert> bind(Statement statement) {
         if (!(statement instanceof InsertSelectStatement insert)) return Optional.empty();
         var set = insert.selectQuery();
@@ -29,31 +61,36 @@ record BlobSliceInsert(InsertSelectStatement statement, BlobSlice slice) {
         var query = set.queries().get(0);
         var items = new ArrayList<>(query.selectItems());
         BlobSlice slice = null;
+        StageFile file = null;
         for (int i = 0; i < items.size(); i++) {
             if (items.get(i) instanceof ExpressionItem item && item.expression() instanceof FunctionCall call
                     && call.name().parts().size() == 1 && call.name().parts().get(0).equalsIgnoreCase("blob_slice")) {
-                if (slice != null || call.distinct() || call.filter().isPresent()
-                        || (call.arguments().size() != 3 && call.arguments().size() != 5)
-                        || !(call.arguments().get(0) instanceof Literal name)
-                        || !(name.value() instanceof LiteralValue.StringValue column)) {
-                    throw new IllegalArgumentException(
-                            "Expected one BLOB_SLICE(column, version, row[, offset, length])");
+                if (slice != null || file != null || call.distinct() || call.filter().isPresent()) {
+                    throw new IllegalArgumentException("Expected one unfiltered BLOB_SLICE");
                 }
-                long version = integer(call, 1);
-                long rowId = integer(call, 2);
-                slice = call.arguments().size() == 3 ? new BlobSlice(column.value(), version, rowId, i)
-                        : new BlobSlice(column.value(), version, rowId, integer(call, 3), integer(call, 4), i);
+                if (call.arguments().size() == 4) {
+                    file = stageFile(call, i);
+                } else if (call.arguments().size() == 3 || call.arguments().size() == 5) {
+                    var column = string(call, 0);
+                    long version = integer(call, 1);
+                    long rowId = integer(call, 2);
+                    slice = call.arguments().size() == 3 ? new BlobSlice(column, version, rowId, i)
+                            : new BlobSlice(column, version, rowId, integer(call, 3), integer(call, 4), i);
+                } else {
+                    throw new IllegalArgumentException("Invalid BLOB_SLICE argument count");
+                }
                 items.set(i, new ExpressionItem(new StructConstructor(List.of(
                         emptyField("data", BaseType.VARBINARY), emptyField("uri", BaseType.VARCHAR))), item.alias()));
             }
         }
-        if (slice == null) return Optional.empty();
+        if (slice == null && file == null) return Optional.empty();
+        int ordinal = file == null ? slice.ordinal() : file.ordinal();
         if (insert.overwrite() || insert.columns().isPresent() || !set.orderBy().isEmpty()
                 || set.limit().isPresent() || set.offset().isPresent() || !singleton(query)) {
             throw new IllegalArgumentException("BLOB_SLICE requires one unfiltered literal INSERT in table order");
         }
         for (int i = 0; i < items.size(); i++) {
-            if (i != slice.ordinal() && !literal(items.get(i))) {
+            if (i != ordinal && !literal(items.get(i))) {
                 throw new IllegalArgumentException("Other BLOB_SLICE inputs must be literals or cast literals");
             }
         }
@@ -61,7 +98,7 @@ record BlobSliceInsert(InsertSelectStatement statement, BlobSlice slice) {
                 query.qualify(), query.windowDefinitions(), query.orderBy(), query.rerankBy(), query.limit(),
                 query.offset());
         return Optional.of(new BlobSliceInsert(new InsertSelectStatement(insert.tableName(), insert.columns(),
-                false, new SetQuery(List.of(row))), slice));
+                false, new SetQuery(List.of(row))), Optional.ofNullable(slice), Optional.ofNullable(file)));
     }
 
     /** The selected FILE replaces exactly one empty Blob in a single source-free target-ordered row. */

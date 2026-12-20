@@ -4,9 +4,12 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.ai.SharedAiProvider;
@@ -42,6 +45,20 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                         processes.command("INSERT INTO " + table + " VALUES (" + id
                                 + ", 'Reply with one word for greeting " + id + ".')", ResultProtocol.GRPC_TLS);
                     }
+                    requireUsageDenied(processes, provider, table);
+                    // The provider deployment permits inference. The SQL principal must independently
+                    // acquire usage on this model, without embedding registration or management rights.
+                    var grants = new JdbcGrantStore(processes.metadataDataSource());
+                    String role = "spec_process_operator";
+                    grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_MODEL, "MODEL",
+                            SharedAiProvider.LOGICAL_MODEL, null, null, null));
+                    var models = grants.listGrantsForRoles(Set.of(role)).stream()
+                            .filter(grant -> "MODEL".equals(grant.objectType())).toList();
+                    assertThat(models).singleElement().satisfies(grant -> {
+                        assertThat(grant.privilege()).isEqualTo(Privilege.USAGE_MODEL);
+                        assertThat(grant.catalog()).isEqualTo(SharedAiProvider.LOGICAL_MODEL);
+                        assertThat(grant.withGrantOption()).isFalse();
+                    });
                     verifySingleWorkerModelCalls(processes, provider, table, "local-worker-1");
                     processes.startSecondWorker();
                     assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
@@ -53,6 +70,8 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                             verifySingleWorkerModelCalls(processes, provider, table, "local-worker-2"));
                     assertThat(processes.pid("local-worker-1")).isNotEqualTo(previous);
                     executeAndVerify(processes, provider, table);
+                    assertThat(grants.revokeGrant(models.get(0).id())).isTrue();
+                    requireUsageDenied(processes, provider, table);
                     Awaitility.await("AI task owners released their tenant reservation")
                             .atMost(Duration.ofSeconds(60))
                             .until(() -> processes.activeTenantReservations() == 0);
@@ -266,12 +285,26 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
         assertThat(processes.status(result.queryId()).state()).isEqualTo("FINISHED");
     }
 
+    private static String singleWorkerSql(String table) {
+        return "SELECT id, AI_COMPLETE('" + SharedAiProvider.LOGICAL_MODEL
+                + "', prompt) FROM " + table + " WHERE id = 0";
+    }
+
+    private static void requireUsageDenied(IndependentLocalProcesses processes, SharedAiProvider provider,
+            String table) throws Exception {
+        long before = provider.requestCount("/v1/chat/completions");
+        var denied = processes.executeSql(singleWorkerSql(table), ResultProtocol.GRPC_TLS);
+        assertThat(denied.exitCode()).isNotZero();
+        assertThat(denied.errors()).contains("User '" + ProcessSecurityAuthority.USER
+                + "' lacks USAGE_MODEL on model '" + SharedAiProvider.LOGICAL_MODEL + "'");
+        assertThat(provider.requestCount("/v1/chat/completions")).isEqualTo(before);
+    }
+
     private static void verifySingleWorkerModelCalls(
             IndependentLocalProcesses processes, SharedAiProvider provider,
             String table, String expectedWorker) throws Exception {
         long before = provider.requestCount("/v1/chat/completions");
-        var result = processes.query("SELECT id, AI_COMPLETE('" + SharedAiProvider.LOGICAL_MODEL
-                + "', prompt) FROM " + table + " WHERE id = 0", ResultProtocol.GRPC_TLS);
+        var result = processes.query(singleWorkerSql(table), ResultProtocol.GRPC_TLS);
         var actual = rows(result.output());
         assertThat(actual).hasSize(1);
         assertThat(actual.get(0).get(0)).isEqualTo("0");

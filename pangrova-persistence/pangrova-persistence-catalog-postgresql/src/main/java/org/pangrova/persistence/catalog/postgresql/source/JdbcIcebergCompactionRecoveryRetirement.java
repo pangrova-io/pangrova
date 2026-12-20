@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 
@@ -25,17 +26,17 @@ public final class JdbcIcebergCompactionRecoveryRetirement {
                    AND r.details->>'compaction_recovery' IN
                    ('RETIRED_BEFORE_FIRST_PAGE','RETIRED_BEFORE_FIRST_WORKER')))
             """;
-    private final DataSource data;
+    private final JdbcConnectionSource connections;
 
     public JdbcIcebergCompactionRecoveryRetirement(DataSource data) {
-        this.data = Objects.requireNonNull(data);
+        this.connections = Objects.requireNonNull(data)::getConnection;
     }
 
     /** Advisory only. No current table name or successor lease may substitute for the original admission. */
     public boolean ownsOriginal(ExecutionAnchor claim) {
         UUID run = runId(claim);
         if (run == null) return false;
-        try (var c = data.getConnection(); var query = c.prepareStatement("SELECT 1 " + ORIGINAL)) {
+        try (var c = connections.open(); var query = c.prepareStatement("SELECT 1 " + ORIGINAL)) {
             query.setObject(1, run);
             try (var rows = query.executeQuery()) {
                 return rows.next();
@@ -49,7 +50,7 @@ public final class JdbcIcebergCompactionRecoveryRetirement {
     public boolean awaitsPublication(ExecutionAnchor claim) {
         UUID run = runId(claim);
         if (run == null) return false;
-        try (var c = data.getConnection(); var query = c.prepareStatement("SELECT 1 " + ORIGINAL + """
+        try (var c = connections.open(); var query = c.prepareStatement("SELECT 1 " + ORIGINAL + """
                 AND r.state='RUNNING' AND r.operation='COMPACT'
                 AND EXISTS (SELECT 1 FROM compaction_pages p WHERE p.run_id=r.run_id
                             AND p.page_content->'next'='null'::jsonb)
@@ -85,7 +86,7 @@ public final class JdbcIcebergCompactionRecoveryRetirement {
     private boolean confirm(ExecutionAnchor claim, boolean terminal) {
         UUID run = runId(claim);
         if (run == null) return false;
-        try (var c = data.getConnection()) {
+        try (var c = connections.open()) {
             c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
             c.setAutoCommit(false);
             try {

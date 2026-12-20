@@ -4170,6 +4170,25 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public org.pangrova.protocol.catalog.OriginalRetainedFile pinRetainedStageFile(
+            StageFileSnapshotAuthority.Publication publication,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String destination) {
+        var source = publication.snapshot();
+        if (!source.deployment().equals(deployment)) {
+            throw new IllegalArgumentException("Managed FILE differs from its selected catalog deployment");
+        }
+        return transaction(connection -> {
+            requireExecutionOwner(connection, publication.owner());
+            guard.requireCatalog(connection, publication.key().tenant());
+            JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(publication.key(), publication.pin(),
+                            RetainedSourceSnapshotOperation.PIN),
+                    SourceRetentionIdentity.from(source), retainedReads());
+            return JdbcRetainedStageFile.resolve(connection, publication, catalog, destination);
+        });
+    }
+
+    @Override
     public ExactObjectRevision pinRetainedStageFile(StageFileSnapshotAuthority.Selection selection) {
         return retainedStageFile(selection, RetainedSourceSnapshotOperation.PIN);
     }

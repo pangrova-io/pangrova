@@ -40,6 +40,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -113,22 +114,27 @@ class PaimonFixedAppendDraftTest {
 
     @Test
     void primaryKeySingleWriterUsesOfficialDefaultSequenceAndSeparateLogicalEffect() throws Exception {
-        verifyPrimaryKeyDraft(false);
+        verifyPrimaryKeyDraft(Map.of(), true);
     }
 
     @Test
     void writeOnlyMowHasRealLevelZeroEffectsButNoVisibleRowsBeforeCompaction() throws Exception {
-        verifyPrimaryKeyDraft(true);
+        verifyPrimaryKeyDraft(Map.of("deletion-vectors.enabled", "true",
+                "deletion-vectors.merge-on-read", "false", "write-only", "true",
+                org.apache.paimon.CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key(), "false"), false);
     }
 
-    private void verifyPrimaryKeyDraft(boolean mow) throws Exception {
+    @Test
+    void lookupAppendRetainsTheSdkLevelZeroInventoryAndExposesTheMergedKeys() throws Exception {
+        verifyPrimaryKeyDraft(Map.of("deletion-vectors.enabled", "true",
+                "deletion-vectors.merge-on-read", "true", "write-only", "true", "changelog-producer", "lookup",
+                org.apache.paimon.CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key(), "false"), true);
+    }
+
+    private void verifyPrimaryKeyDraft(Map<String, String> options, boolean visible) throws Exception {
         var columns = Schema.newBuilder().column("id", DataTypes.BIGINT()).column("amount", DataTypes.BIGINT())
                 .primaryKey("id").option("bucket", "2").option("file.format", "parquet");
-        if (mow) {
-            columns.option("deletion-vectors.enabled", "true").option("deletion-vectors.merge-on-read", "false")
-                    .option("write-only", "true")
-                    .option(org.apache.paimon.CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key(), "false");
-        }
+        options.forEach(columns::option);
         var declared = columns.build();
         var schema = TableSchema.create(0, declared);
         String fingerprint = PaimonTableIdentity.schemaFingerprint(schema);
@@ -199,8 +205,31 @@ class PaimonFixedAppendDraftTest {
                         actual.put(row.getLong(0), row.isNullAt(1) ? null : row.getLong(1));
                     }
                 }
-                assertThat(actual).isEqualTo(mow ? java.util.Map.of() : expected);
+                assertThat(actual).isEqualTo(visible ? expected : Map.of());
+                if (options.containsKey("changelog-producer")) verifyLookupMembership(table);
             }
+        }
+    }
+
+    private static void verifyLookupMembership(FileStoreTable table) throws Exception {
+        var snapshot = table.latestSnapshot().orElseThrow();
+        var head = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main",
+                "s3://bucket/root/events", "original-lookup", UUID.randomUUID(), 0);
+        var budget = PaimonManifestClosure.Budget.maximum();
+        var original = PaimonManifestClosure.inspectLookupMor(table, snapshot, table.fileIO(), budget, () -> {});
+        assertThat(original.changelog()).isEmpty();
+        assertThat(original.data().sdkFiles().values()).hasSize(2).allMatch(file -> file.level() == 0);
+        var schema = PaimonTableIdentity.schemaFingerprint(table.schema());
+        try (var input = PaimonSharedObjectFileIOTest.snapshotInput(table, head, original.data().physical())) {
+            var proof = PaimonSnapshotCommitPolicy.appendMembership(head, schema, snapshot, input, budget);
+            assertThat(proof.receipts()).hasSize(original.completeObjects().size());
+            assertThat(proof.dataFiles()).hasSize(2);
+            var bound = PaimonRetainedSchema.open(head, schema, snapshot, input, budget);
+            var sequences = PaimonFixedPrimaryKeyWriteEffect.parentSequences(
+                    bound.table(), Optional.of(snapshot), input, () -> {});
+            assertThat(sequences).containsOnlyKeys(0, 1);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> PaimonSnapshotCommitPolicy.appendSelection(
+                    head, snapshot, bound, input, false, () -> {})).isInstanceOf(IllegalArgumentException.class);
         }
     }
 

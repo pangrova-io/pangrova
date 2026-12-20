@@ -47,15 +47,14 @@ record LocalCompactionWorker(List<String> arguments, Map<String, Object> setting
     }
 
     static LocalCompactionWorker sdk(List<SdkCompactionFixtureManifest> formats, Path directory, Path rootCa,
-            Path token, URI origin, boolean fixedMow) throws IOException {
+            Path token, URI origin, String paimonRole) throws IOException {
         var arguments = new ArrayList<String>();
         for (var sdk : formats) {
             var drafts = Files.createDirectories(directory.resolve(sdk.format() + "-write"));
             arguments.addAll(List.of("--" + sdk.format() + "-write-drafts", drafts.toString()));
         }
         String roles = formats.stream()
-                .map(sdk -> fixedMow && sdk == SdkCompactionFixtureManifest.PAIMON
-                        ? "paimon-fixed-mow" : sdk.workerRole())
+                .map(sdk -> sdk == SdkCompactionFixtureManifest.PAIMON ? paimonRole : sdk.workerRole())
                 .collect(java.util.stream.Collectors.joining(","));
         return new LocalCompactionWorker(arguments,
                 settings(directory.resolve("compact"), rootCa, token, origin, roles));

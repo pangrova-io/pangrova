@@ -89,6 +89,58 @@ The snapshot summary can count several physical versions of one key.
 These ordinary SDK operations do not authorize changelog writes through
 the separate receipt-backed S3 service.
 
+## Inserting into a managed LOOKUP table
+
+In a versioned S3 catalog with `metastore=pangrova`, use the signed
+Paimon write role and the usual table creation and insert permissions.
+Declare the fixed primary key and all four options shown below to separate
+the level-zero writer from background compaction.
+
+```sql
+CREATE TABLE lake.db.docs (
+    id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED
+) WITH (
+    'file.format' = 'parquet', 'bucket' = '1',
+    'write-only' = 'true', 'changelog-producer' = 'lookup',
+    'deletion-vectors.enabled' = 'true',
+    'deletion-vectors.merge-on-read' = 'true'
+);
+INSERT INTO lake.db.docs VALUES (1, 10), (2, 20);
+INSERT INTO lake.db.docs VALUES (1, 30), (3, 40);
+```
+
+Each INSERT uses one admitted SDK writer. Before appending to an existing
+snapshot it checks the original data, deletion vectors and changelog files
+against the accepted inventory. An authorized reader sees payload 30 for
+key 1 after the second commit, even before compaction. The two INSERTs
+produce level-zero data. They do not create a changelog or deletion vector.
+The writer refuses an append that would leave more than 256 data and
+distinct deletion-vector files in any bucket. Plan maintenance before
+reaching that limit.
+
+The write role grants no ordinary reads or maintenance. Use the separate
+[LOOKUP read qualification](#reading-an-accepted-lookup-snapshot-on-s3)
+for SELECT. This write path excludes OSS, partitioned tables, historical
+targets, DELETE and MERGE.
+
+### Compacting an enrolled LOOKUP table on S3
+
+After the first writes, enroll the exact main-branch publication root in
+`lookupSources`. Include the catalog in both `preparedRecoveryCatalogs`
+and `metadataPreparationRecoveryCatalogs`. The admitted Workers need the
+`paimon-lookup-mor` stage role. The inventory must match their current
+registered identities. A replacement Worker requires a fresh enrollment.
+
+Run `COMPACT lake.db.docs` after at least two files accumulate in a bucket.
+The complete bucket must fit the original Worker grant. Compaction emits
+separate changelog files. When one new level-zero file updates a larger
+settled run above level one, the SDK may keep the original base file,
+promote the new run and mask replaced rows in a separate deletion index.
+This incremental path requires the initial schema and no prior row mask.
+It verifies the visible rows and the new index against the original
+bucket before publication. Older snapshots retain their original object
+versions. Changelog files never count as live data.
+
 ## Metadata for an authorized LOOKUP table
 
 For an independently enrolled fixed-bucket LOOKUP table with merge-on-read
@@ -96,8 +148,35 @@ deletion vectors, `ANALYZE TABLE` checks the selected publication's data,
 index and changelog membership. Reported bytes include live data files only.
 An unresolved merge or missing deletion count makes the row count unknown
 (`-1`). The metadata check requires table SELECT permission, an active
-query pin and the original storage namespace. OSS also requires the logical read role. The maintenance role
-grants no SQL row reads, changelog reads or writes.
+query pin and the original storage namespace. OSS also requires the logical
+read role. The maintenance role grants no SQL row reads, changelog reads
+or writes.
+
+### Reading an accepted LOOKUP snapshot on S3
+
+For a managed S3 publication, provision the [LOOKUP read cohort](../../configuration/coordinator.md)
+on the Coordinator and the selected Worker. The caller needs table
+`SELECT` permission and access to the original storage namespace. For
+example, to compare the current rows with retained snapshot 7, run
+
+```sql
+SELECT id, payload FROM lake.db.docs ORDER BY id;
+SELECT id, payload FROM lake.db.docs FOR VERSION AS OF 7 ORDER BY id;
+```
+
+The table must use unpartitioned fixed buckets, Parquet, primary-key
+deduplication, a LOOKUP changelog and merge-on-read deletion vectors.
+The reader requires one schema ID and no custom sequence field. The
+Coordinator pins the selected publication and checks its complete data,
+index and changelog inventory. The Worker opens original S3 versions and
+applies each file's deletion vector before merging keys across levels.
+Changelog records never enter the row result.
+
+Each bucket must fit in one read group with at most 256 objects, counting
+data files and distinct referenced deletion-vector files. A missing
+original version, expired pin or unqualified Worker stops the query.
+This read cohort cannot authorize changelog queries, maintenance, writes
+or OSS row reads.
 
 ## Statistics for an authorized dynamic hash table
 
@@ -205,8 +284,9 @@ Both the historical snapshot and the current snapshot reopen their original
 file versions. If a selected file version has been deleted, the query fails
 even when a newer object exists at the same key. Native partitioned reads
 require non-null text partition keys. This append-only path excludes file sidecars.
-For fixed primary keys with deletion vectors, use the separate
-[write-only declaration](#write-only-fixed-primary-keys).
+For fixed primary keys with deletion vectors, choose
+[merge on read](#inserting-into-a-managed-lookup-table) or
+[merge on write](#write-only-fixed-primary-keys).
 
 A Training Dataset using the `SNAPSHOT` strategy can reference one accepted
 snapshot from this serving catalog. Set the fully qualified table and snapshot

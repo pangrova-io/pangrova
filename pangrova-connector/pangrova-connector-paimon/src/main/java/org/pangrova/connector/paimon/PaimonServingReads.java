@@ -228,7 +228,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     private Handle handle(Selected selected, boolean timeTravel) {
         // The independent LOOKUP role exposes the exact maintenance declaration, not a row-read grant.
-        var metadataFormat = qualifiedLookupMor(selected) ? lookupCompactionFormat : servingFormat(selected);
+        var metadataFormat = qualifiedLookupMor(selected) || qualifiedLookupRead(selected)
+                ? lookupCompactionFormat : servingFormat(selected);
         var schema = metadataFormat.metadataSelection(selected.publication(), selected.seed());
         return new Handle(selected, selected.publication().snapshot(), schema, timeTravel);
     }
@@ -411,7 +412,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     private TableStatistics lookupStatistics(Handle chosen, Optional<ConnectorQueryAuthority> query) {
         var selected = chosen.observed();
-        if (query.isEmpty() || !lookupMor.qualifies(selected.declaration(), selected.publication())) {
+        if (query.isEmpty() || !(qualifiedLookupMor(selected) || qualifiedLookupRead(selected))) {
             throw new SecurityException("LOOKUP metadata requires its qualified publication and query authority");
         }
         var authority = query.orElseThrow();
@@ -478,7 +479,6 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             return allowsAppend(session, source.declaration(), source.seed());
         }
         return table instanceof Handle handle && !handle.timeTravel() && !isDynamicHash(handle.observed())
-                && !isLookupMor(handle.observed())
                 && allowsAppend(session, handle.observed().declaration(), handle.observed().seed());
     }
 
@@ -486,6 +486,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             org.pangrova.connector.api.metadata.SourceCatalogDeclaration declaration,
             org.pangrova.protocol.catalog.PaimonInitialSchema seed) {
         var schema = org.apache.paimon.schema.TableSchema.fromJson(seed.json());
+        if (PaimonManifestClosure.supportsLookupMor(schema)) {
+            return PaimonFixedPrimaryKeyWriteEffect.managedLookupMor(schema, seed.objectUri());
+        }
         if (!PaimonRetainedMowScan.supports(schema)) return true;
         // Only managed, write-only roots with independent maintenance authority may stage level zero.
         return !schema.options().containsKey("path") && PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(schema)
@@ -546,6 +549,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     private static boolean isLookupMor(Selected selected) {
         return PaimonManifestClosure.supportsLookupMor(
                 org.apache.paimon.schema.TableSchema.fromJson(selected.seed().json()));
+    }
+
+    private boolean qualifiedLookupRead(Selected selected) {
+        return isLookupMor(selected) && host.supportsLookupMorRead(selected);
     }
 
     private boolean qualifiedLookupMor(Selected selected) {
@@ -654,7 +661,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             ConnectorMetadata metadata, ConnectorReadSelection binding, DynamicFilter dynamic, Constraint constraint,
             SplitPlanningBudget budget) {
         if (metadata != this) throw new IllegalArgumentException("Paimon split belongs to another catalog");
-        if (binding.handle() instanceof Handle handle && isLookupMor(handle.observed())) {
+        if (binding.handle() instanceof Handle handle && isLookupMor(handle.observed())
+                && !qualifiedLookupRead(handle.observed())) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "LOOKUP MOR maintenance qualification does not authorize ordinary row reads");
         }
@@ -717,10 +725,22 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var members = publication.sdkMembers(
                 start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
         try {
-            var checked = servingFormat(selected).inspectServing(
-                    accepted, members, config, selected.declaration(), selected.seed(), compactionProviders,
-                    host::supportsOssLogicalRead,
-                    value -> host.validate(value, owner), checkpoint, visitor);
+            ConnectorReadSelection checked;
+            if (isLookupMor(selected)) {
+                var location = PaimonObjectStoreCatalog.retainedRoute(config, publication.root().scope().tableRoot());
+                checked = PaimonRetainedMergeScan.inspectLookup(accepted, members, location,
+                        () -> compactionProviders.apply(location.profile()), selected.declaration(), value -> {
+                            host.validate(value, owner);
+                            if (!host.supportsLookupMorRead(selected)) {
+                                throw new SecurityException("Original Paimon LOOKUP READ cohort is unavailable");
+                            }
+                        }, checkpoint, visitor);
+            } else {
+                checked = servingFormat(selected).inspectServing(
+                        accepted, members, config, selected.declaration(), selected.seed(), compactionProviders,
+                        host::supportsOssLogicalRead,
+                        value -> host.validate(value, owner), checkpoint, visitor);
+            }
             if (!binding.sourceIdentity().equals(checked.sourceIdentity())
                     || !binding.schemaIdentity().equals(checked.schemaIdentity()) || members.hasNext()) {
                 throw new IllegalStateException("Paimon SDK scan differs from the selected publication");
@@ -748,7 +768,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             }
             return toDataSplit.getFileDetail().getPaimon().getLsmLevelsList().stream()
                     .flatMap(level -> level.getFilesList().stream())
-                    .mapToLong(file -> file.getFileSize()).reduce(0, Math::addExact);
+                    .mapToLong(file -> file.getScan().hasDeletionVector()
+                            ? Math.addExact(file.getFileSize(),
+                                    Math.addExact(file.getScan().getDeletionVector().getByteLength(), 16))
+                            : file.getFileSize()).reduce(0, Math::addExact);
         }
 
         @Override public long estimatedScanRows() {

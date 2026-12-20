@@ -644,7 +644,8 @@ final class PublishedLanceSchemaOracle {
     }
 
     static void verifyFileCopy(DataSource db, String catalog, IndependentStageStorage storage, Path root,
-            FrozenStagePublicationAssertions.Published source, String execution, byte[] expected) throws Exception {
+            FrozenStagePublicationAssertions.Published source, String execution, byte[] expected, int published)
+            throws Exception {
         var entry = OriginalBlobAdmissionEvidence.read(db, execution);
         var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
         var allocation = write.getOriginalInputAllocation();
@@ -693,11 +694,13 @@ final class PublishedLanceSchemaOracle {
         }
         var journal = new org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal(db);
         var child = journal.getReceipt(execution).orElseThrow();
-        assertThat(child.publication().publishedVersion()).isEqualTo(2);
-        verifyTransactions(db, catalog, 1, 2, storage.objects(), storage.managedBucket());
+        assertThat(child.publication().publishedVersion()).isEqualTo(published);
+        assertThat(write.getBaseSnapshot().getVersion()).isEqualTo(published - 1);
+        verifyTransactions(db, catalog, 1, published, storage.objects(), storage.managedBucket());
         Files.createDirectory(root);
-        for (int version = 1; version <= 2; version++) {
-            String fingerprint = version == 1 ? write.getBaseSnapshot().getMembershipId() : child.commitFingerprint();
+        for (int version = published - 1; version <= published; version++) {
+            String fingerprint = version < published
+                    ? write.getBaseSnapshot().getMembershipId() : child.commitFingerprint();
             var target = new SnapshotTarget(catalog, "records", storage.managedBucket(), fingerprint);
             var directory = Files.createDirectory(root.resolve(Integer.toString(version)));
             copySnapshot(db, target, version, storage.objects(), directory);
@@ -709,7 +712,7 @@ final class PublishedLanceSchemaOracle {
                     ds = lance.dataset(sys.argv[1])
                     version = int(sys.argv[2])
                     assert ds.version == version and ds.count_rows() == version
-                    assert ds.to_table(columns=['id'])['id'].to_pylist() == [101, 202][:version]
+                    assert ds.to_table(columns=['id'])['id'].to_pylist() == [101, 202, 303][:version]
                     blobs = ds.take_blobs("payload", indices=list(range(version)))
                     assert len(blobs) == version
                     for i, blob in enumerate(blobs):

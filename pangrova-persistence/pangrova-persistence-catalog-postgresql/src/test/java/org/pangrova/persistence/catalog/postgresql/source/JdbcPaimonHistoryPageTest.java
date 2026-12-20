@@ -47,6 +47,17 @@ class JdbcPaimonHistoryPageTest {
         assertThat(manifestOwner.supportsManifestMetadata(selected, MetadataTableKind.FILES)).isTrue();
         assertThat(manifestOwner.supportsManifestMetadata(selected, MetadataTableKind.PARTITIONS)).isFalse();
         assertThat(manifestOwner.supportsSnapshotHistory(selected)).isFalse();
+        var lookup = PaimonSnapshotHistoryQualification.lookupMorSource(selected);
+        var reader = new JdbcPaimonServingCatalog(jdbc, root.deployment(), ignored -> false, lookup::equals);
+        assertThat(reader.supportsLookupMorRead(selected)).isTrue();
+        assertThat(reader.supportsSnapshotHistory(selected)).isFalse();
+        assertThat(reader.supportsManifestMetadata(selected, MetadataTableKind.FILES)).isFalse();
+        assertThat(authority.supportsLookupMorRead(selected)).isFalse();
+        assertThat(manifestOwner.supportsLookupMorRead(selected)).isFalse();
+        var domain = UUID.randomUUID().toString();
+        assertThat(PaimonSnapshotHistoryQualification.cohort(lookup, "worker", domain))
+                .startsWith("PAIMON211:S3:LOOKUP_MOR_READ_V1:")
+                .isNotEqualTo(PaimonSnapshotHistoryQualification.cohort(exact, "worker", domain));
         var replacement = new JdbcPaimonServingCatalog(jdbc,
                 new SourceCatalogDeployment("lake", "installed", 2), ignored -> false, ignored -> true);
         assertThat(replacement.supportsSnapshotHistory(selected)).isFalse();
@@ -57,6 +68,7 @@ class JdbcPaimonHistoryPageTest {
                 new CatalogObjectMembership.Scope(HASH, "oss://bucket/lake/orders"),
                 root.schemaId(), root.schemaFingerprint());
         var unqualified = new PaimonServingCatalog.Selected(publication(oss, 1), null, declaration);
+        assertThat(reader.supportsLookupMorRead(unqualified)).isFalse();
         assertThat(authority.supportsSnapshotHistory(unqualified)).isFalse();
         assertThat(manifestOwner.supportsManifestMetadata(unqualified, MetadataTableKind.FILES)).isFalse();
     }

@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PaimonMowExactSourceFileContractTest {
     static final String ROOT = "s3://bucket/warehouse/table";
@@ -87,6 +88,56 @@ class PaimonMowExactSourceFileContractTest {
         var proof = new PaimonOssLogicalReadQualification(
                 Set.of(PaimonOssLogicalReadQualification.cohort(source, worker)), "1".repeat(64), "2".repeat(64));
         assertThat(proof.supports(source, worker)).isTrue();
+    }
+
+    @Test
+    void originalLookupTaskBindsTheIndependentDataAndIndexClaims() {
+        var scope = "eb4e1a00137d3c514219dd0b43be46dd4de3d2cb9662811072e6765cdbfb5e97";
+        var source = fixture(scope, true);
+        var first = source.getFileDetail().getPaimon().getLsmLevels(0).getFiles(0);
+        var split = lookup(source, List.of(first));
+        assertThat(split.getSplitId()).isEqualTo(
+                "exact-source-v1:0c0f5bfafe8e96cea375ec94ceba97eaf05ef2646e6b6e3c74ef85916a0bc2da");
+        assertThat(ExactSourceReadContract.memberLocations(split)).containsExactly(DATA, VECTOR);
+        var task = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_READ).addSplits(split)
+                .setSecurity(SecurityContext.newBuilder().setTenantId("fixture").setPrincipal("reader")).build();
+        CanonicalTaskRequests.requireTaskReadersSupported(task);
+        assertThatThrownBy(() -> CanonicalTaskRequests.requireTaskReadersSupported(task.toBuilder()
+                .setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CanonicalTaskRequests.requireTaskReadersSupported(task.toBuilder()
+                .addSplits(split).build())).isInstanceOf(IllegalArgumentException.class);
+        var nextUri = ROOT + "/bucket-0/next.parquet";
+        var next = first.toBuilder().setOpaqueLocation(nextUri).setMinSequenceNumber(6).setMaxSequenceNumber(8)
+                .setExactRevision(ObjectRevisionCodec.encode(revision(scope, nextUri, "next-v6", 200)));
+        assertThatThrownBy(() -> lookup(source, List.of(first, next.build())))
+                .isInstanceOf(IllegalArgumentException.class);
+        next.getScanBuilder().getDeletionVectorBuilder().setByteOffset(32);
+        var shared = lookup(source, List.of(first, next.build()));
+        assertThat(ExactSourceReadContract.memberLocations(shared)).containsExactly(DATA, nextUri, VECTOR);
+        assertThat(ExactSourceReadContract.memberRevisions(shared)).hasSize(3);
+        next.getScanBuilder().getDeletionVectorBuilder().getExactRevisionBuilder().setVersionId("other");
+        assertThatThrownBy(() -> lookup(source, List.of(first, next.build())))
+                .isInstanceOf(IllegalArgumentException.class);
+        next.getScanBuilder().getDeletionVectorBuilder().clearExactRevision();
+        assertThatThrownBy(() -> lookup(source, List.of(first, next.build())))
+                .isInstanceOf(IllegalArgumentException.class);
+        var oss = fixture(scope, true, StorageType.OSS);
+        assertThatThrownBy(() -> lookup(oss, oss.getFileDetail().getPaimon().getLsmLevels(0).getFilesList()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static DataSplit lookup(DataSplit source, List<PhysicalFileReference> files) {
+        var detail = source.getFileDetail().toBuilder();
+        var group = detail.getPaimonBuilder().setNeedsMerge(true)
+                .setChangelogProducer(PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_LOOKUP);
+        group.getLsmLevelsBuilder(0).clearFiles().addAllFiles(files).setTotalRecordCount(files.size() * 5L);
+        var uri = source.getOpaqueLocation();
+        var raw = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput("paimon",
+                source.getSourceId(), "5", uri, uri, 0, 200, Map.of(), detail.build())).toBuilder()
+                .setCatalog(source.getCatalog()).build();
+        return ExactSourceReadContract.attachPaimon(raw, ObjectRevisionCodec.decode(source.getExactSourceRevision()),
+                source.getPaimonExactTableRoot());
     }
 
     static DataSplit fixture(String scopeSha, boolean hasVector) {

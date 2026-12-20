@@ -3,7 +3,9 @@ package org.pangrova.coordinator.query.task.write;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.substrait.proto.Expression;
+import io.substrait.proto.ProjectRel;
 import io.substrait.proto.Rel;
+import io.substrait.proto.SetRel;
 import io.substrait.proto.Type;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
@@ -16,11 +18,14 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Decodes only typed scalar literal rows and one ordinal projection. No read, filter or function is run here. */
+/** Proves a closed append from typed literals, projections and duplicate-preserving unions. */
 final class InsertLiteralRows {
     private static final int MAX_CELLS = 65_536;
     private static final int MAX_TEXT_UNITS = 1024 * 1024;
     private static final int DECIMAL_BYTES = 16;
+
+    private static final int MAX_DEPTH = 32;
+    private int remaining = MAX_CELLS;
 
     private InsertLiteralRows() {}
 
@@ -31,45 +36,28 @@ final class InsertLiteralRows {
                     || columns.isEmpty() || columns.stream().distinct().count() != columns.size()) {
                 return List.of();
             }
-            return decode(plan.getRelations(0).getRoot().getInput(), columns);
+            return new InsertLiteralRows().output(plan.getRelations(0).getRoot().getInput(), columns);
         } catch (InvalidProtocolBufferException invalid) {
             throw new IllegalArgumentException("Quality INSERT plan is malformed", invalid);
         }
     }
 
-    private static List<TypedRow> decode(Rel root, List<String> columns) {
-        var source = root.hasProject() ? root.getProject().getInput() : root;
-        var read = source.getRead();
-        if (!read.hasVirtualTable() || read.hasFilter() || read.hasBestEffortFilter()
-                || read.hasProjection() || read.getCommon().hasEmit()
-                || read.getVirtualTable().getValuesCount() != 0) return List.of();
-        var rows = read.getVirtualTable().getExpressionsList();
-        var types = read.getBaseSchema().getStruct().getTypesList();
-        var expressions = root.getProject().getExpressionsList();
-        if (rows.isEmpty() || (long) rows.size() * (types.size() + expressions.size() + columns.size())
-                > MAX_CELLS) {
-            return List.of();
+    private List<TypedRow> output(Rel root, List<String> columns) {
+        var rows = decode(root, 1);
+        if (rows.isEmpty() || rows.get(0).size() != columns.size()
+                || (!root.hasProject() && !reserve(rows.size(), columns.size()))) return List.of();
+        // Retain the protocol owner's full type and layout validation after bounding the tree.
+        var types = SubstraitRelationLayout.describe(root).outputSchema().getStruct().getTypesList();
+        if (types.size() != columns.size()) return List.of();
+        for (int i = 0; i < types.size(); i++) {
+            if (!rows.get(0).get(i).shape().equals(shape(types.get(i)))) return List.of();
         }
-        var mapping = SubstraitRelationLayout.describe(root).outputMapping();
-        if (mapping.size() != columns.size()) return List.of();
         var result = new ArrayList<TypedRow>(rows.size());
         int textBudget = MAX_TEXT_UNITS;
         for (var row : rows) {
-            if (row.getFieldsCount() != types.size()) return List.of();
-            var fields = new ArrayList<Cell>(types.size() + expressions.size());
-            for (int i = 0; i < types.size(); i++) {
-                var value = literal(row.getFields(i));
-                if (value == null || !value.shape().equals(shape(types.get(i)))) return List.of();
-                fields.add(value);
-            }
-            for (var expression : expressions) {
-                var value = projection(expression, fields, types.size());
-                if (value == null) return List.of();
-                fields.add(value);
-            }
             var builder = TypedRow.builder();
             for (int i = 0; i < columns.size(); i++) {
-                var value = fields.get(mapping.get(i)).value();
+                var value = row.get(i).value();
                 if (value instanceof ColumnValue.StringValue text) {
                     textBudget -= text.value().length();
                     if (textBudget < 0) return List.of();
@@ -79,6 +67,75 @@ final class InsertLiteralRows {
             result.add(builder.build());
         }
         return List.copyOf(result);
+    }
+
+    // One budget for the entire issued plan. An unproven branch invalidates every sibling.
+    private boolean reserve(int rows, int width) {
+        long cells = (long) rows * Math.max(1, width);
+        if (cells > remaining) return false;
+        remaining -= (int) cells;
+        return true;
+    }
+
+    private List<List<Cell>> decode(Rel rel, int depth) {
+        if (depth > MAX_DEPTH) return List.of();
+        if (rel.hasSet()) return union(rel.getSet(), depth);
+        if (rel.hasProject()) return project(rel.getProject(), depth);
+        var read = rel.getRead();
+        if (!read.hasVirtualTable() || read.hasFilter() || read.hasBestEffortFilter()
+                || read.hasProjection() || read.getCommon().hasEmit()
+                || read.getVirtualTable().getValuesCount() != 0) return List.of();
+        var rows = read.getVirtualTable().getExpressionsList();
+        var types = read.getBaseSchema().getStruct().getTypesList();
+        if (!reserve(rows.size(), types.size())) return List.of();
+        var result = new ArrayList<List<Cell>>(rows.size());
+        for (var row : rows) {
+            if (row.getFieldsCount() != types.size()) return List.of();
+            var fields = new ArrayList<Cell>(types.size());
+            for (int i = 0; i < types.size(); i++) {
+                var value = literal(row.getFields(i));
+                if (value == null || !value.shape().equals(shape(types.get(i)))) return List.of();
+                fields.add(value);
+            }
+            result.add(fields);
+        }
+        return result;
+    }
+
+    private List<List<Cell>> union(SetRel set, int depth) {
+        if (set.getOp() != SetRel.SetOp.SET_OP_UNION_ALL || set.getInputsCount() < 2
+                || set.getCommon().hasEmit()) return List.of();
+        var result = new ArrayList<List<Cell>>();
+        List<Shape> expected = null;
+        for (var branch : set.getInputsList()) {
+            var rows = decode(branch, depth + 1);
+            if (rows.isEmpty()) return List.of();
+            var shape = rows.get(0).stream().map(Cell::shape).toList();
+            if (expected != null && !expected.equals(shape)) return List.of();
+            expected = shape;
+            result.addAll(rows);
+        }
+        return result;
+    }
+
+    private List<List<Cell>> project(ProjectRel project, int depth) {
+        var rows = decode(project.getInput(), depth + 1);
+        if (rows.isEmpty() || !reserve(rows.size(), project.getExpressionsCount())) return List.of();
+        int width = rows.get(0).size();
+        var mapping = SubstraitRelationLayout.outputMapping(
+                project.getCommon(), width + project.getExpressionsCount());
+        if (!reserve(rows.size(), mapping.size())) return List.of();
+        var output = new ArrayList<List<Cell>>(rows.size());
+        for (var row : rows) {
+            var fields = new ArrayList<>(row);
+            for (var expression : project.getExpressionsList()) {
+                var value = projection(expression, row, width);
+                if (value == null) return List.of();
+                fields.add(value);
+            }
+            output.add(mapping.stream().map(fields::get).toList());
+        }
+        return output;
     }
 
     private static Cell projection(Expression expression, List<Cell> input, int width) {

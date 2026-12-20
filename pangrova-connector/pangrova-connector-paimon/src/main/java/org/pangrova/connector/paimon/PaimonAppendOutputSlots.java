@@ -72,6 +72,10 @@ final class PaimonAppendOutputSlots {
         SchemaValidation.validateTableSchema(schema);
         var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
         boolean primaryKey = !schema.primaryKeys().isEmpty();
+        if (PaimonManifestClosure.supportsLookupMor(schema)
+                && !PaimonFixedPrimaryKeyWriteEffect.managedLookupMor(schema, original.scope().tableRoot())) {
+            throw new IllegalArgumentException("LOOKUP writes require the managed S3 SDK declaration");
+        }
         if (schema.id() != original.root().schemaId()
                 || (primaryKey && !PaimonFixedPrimaryKeyWriteEffect.supportsIssuedInsert(schema))
                 || !schema.partitionKeys().isEmpty() || options.bucket() <= 0

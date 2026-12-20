@@ -360,10 +360,10 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
                     message, budget.maxOutputObjects(), budget.maxOutputBytes(), active);
             var sdk = (org.apache.paimon.table.sink.CommitMessageImpl) message;
             PaimonLookupMorCompactionEffect.verifyLogicalRows(
-                    table, parent, lookup.group(), sdk, spill, lookup.maxRowBytes(), active);
+                    table, parent, lookup.group(), lookupEffect, spill, lookup.maxRowBytes(), active);
             byte[] wire = PaimonCommitMessageCodec.encode(message);
             return new PaimonCompactionStageMessage.Encoded(wire,
-                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(wire), expected,
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(wire), lookupEffect.removed(),
                     sdk.compactIncrement().compactAfter().stream()
                             .map(file -> PaimonCompactionMaintenance.buildDataFile(
                                     table, BinaryRow.EMPTY_ROW, bucket, totalBuckets, file)).toList());
@@ -392,8 +392,8 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     }
 
     private CommitMessage compactBucket() throws Exception {
-        boolean lookup = keyed instanceof MowInput mow
-                && PaimonMowCompactionEffects.lookupPending(table, mow.group());
+        boolean lookup = keyed instanceof MowInput mow && PaimonMowCompactionEffects.lookupPending(table, mow.group())
+                || keyed instanceof LookupMorInput mor && PaimonLookupMorCompactionEffect.pending(table, mor.group());
         writer.compact(partition, bucket, !lookup);
         var messages = writer.prepareCommit().stream()
                 .filter(message -> !(message instanceof CommitMessageImpl impl) || !impl.isEmpty()).toList();

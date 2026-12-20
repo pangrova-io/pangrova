@@ -7,6 +7,7 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 
 import java.util.Objects;
 import java.util.UUID;
@@ -37,6 +38,27 @@ public interface StageFileSnapshotAuthority {
             return new SnapshotPinOwner("stage-file-read:" + owner.executionId(), 0, snapshot.membershipId());
         }
     }
+
+    /** A logical SQL selection has no storage coordinates. Resolve it only under the original write grant. */
+    record Publication(SourceTableKey key, AcceptedSourceSnapshot snapshot, ExecutionAnchor owner,
+            String field, UUID publicationId) {
+        public Publication {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(publicationId);
+            if (!key.tenant().equals(snapshot.tenant()) || field == null || field.isBlank()
+                    || field.length() > 1024 || !snapshot.datasetUri().startsWith("s3://")) {
+                throw new IllegalArgumentException("Invalid original managed FILE publication");
+            }
+        }
+
+        public SnapshotPinOwner pin() {
+            return new SnapshotPinOwner("stage-file-read:" + owner.executionId(), 0, snapshot.membershipId());
+        }
+    }
+
+    /** Join the selected Stage publication and its exact row under the same transaction as its positive pin. */
+    OriginalRetainedFile pinRetainedStageFile(Publication publication, CatalogExecutionBinding catalog,
+            String destination);
 
     /** Retains only the selected snapshot for this original execution and resolves its positive FILE root. */
     ExactObjectRevision pinRetainedStageFile(Selection selection);

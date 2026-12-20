@@ -64,15 +64,100 @@ class PaimonDeletionVectorCompactionIntegrationTest {
 
     @Test
     void mergeOnReadKeepsTheSdkCohortAndActualDeletionVectorsAcrossCompactionAndHistory() throws Exception {
-        verifyLookupCompaction(false);
+        verifyLookupCompaction(false, false);
     }
 
     @Test
     void lookupCandidateReopensTheSameDataIndexAndChangelogEffects() throws Exception {
-        verifyLookupCompaction(true);
+        verifyLookupCompaction(true, false);
     }
 
-    private void verifyLookupCompaction(boolean publishDetached) throws Exception {
+    @Test
+    void originalLookupReadUsesItsSignedDataGrantAndExactSdkVectorBeforeMerge() throws Exception {
+        verifyLookupCompaction(false, true);
+    }
+
+    @Test
+    void lookupWorkerPromotesOnlyThePendingRunAndMasksOneRetainedRow() throws Exception {
+        var options = new Options();
+        options.setString("warehouse", directory.resolve("lookup-promotion").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("value", DataTypes.STRING()).primaryKey("id")
+                    .option("bucket", "1").option("file.format", "parquet")
+                    .option("deletion-vectors.enabled", "true").option("deletion-vectors.merge-on-read", "true")
+                    .option(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key(), "false")
+                    .option("changelog-producer", "lookup").option("write-only", "true").build(), false);
+            var input = new HashMap<Integer, String>();
+            for (int i = 1; i <= 129; i++) {
+                input.put(i, UUID.nameUUIDFromBytes(("key-" + i).getBytes(StandardCharsets.UTF_8)).toString());
+            }
+            write(reload(catalog), row(RowKind.INSERT, 1, "before"));
+            write(reload(catalog), input.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                    .map(e -> row(RowKind.INSERT, e.getKey(), e.getValue())).toArray(GenericRow[]::new));
+            var base = stageLookup(catalog, false);
+            var original = base.data().sdkFiles().keySet().iterator().next();
+            assertThat(base.data().sdkFiles()).hasSize(1);
+            write(reload(catalog), row(RowKind.INSERT, 1, "updated"));
+            input.put(1, "updated");
+            var promoted = stageLookup(catalog, true);
+            assertThat(promoted.data().vectors()).containsOnlyKeys(original);
+            assertThat(promoted.data().vectors().get(original).cardinality()).isEqualTo(1L);
+            assertThat(promoted.data().sdkFiles()).containsEntry(original, base.data().sdkFiles().get(original));
+            var snapshot = reload(catalog).latestSnapshot().orElseThrow();
+            verifyRead(catalog, snapshot, input, false, 2, 1);
+        }
+    }
+
+    private PaimonManifestClosure.LookupMorSelection stageLookup(Catalog catalog, boolean incremental)
+            throws Exception {
+        var table = reload(catalog);
+        var parent = table.latestSnapshot().orElseThrow();
+        var selected = PaimonManifestClosure.inspectLookupMor(table, parent, table.fileIO(),
+                PaimonManifestClosure.Budget.maximum(), () -> {});
+        var budget = new PaimonCompactionGroupBudget(16, 16L << 20, 16, 16L << 20);
+        var owner = Sha256Digests.sha256Hex("lookup-stage-" + parent.id());
+        try (var stage = PaimonAppendCompactionStage.lookupMor(table, parent, selected, 0, owner,
+                directory.resolve("stage-" + parent.id()), budget, 64 * 1024L, () -> {})) {
+            var result = stage.execute(() -> {});
+            var message = (CommitMessageImpl) PaimonCommitMessageCodec.decode(result.message().wire());
+            var verified = result.lookup().orElseThrow();
+            assertThat(verified.changelog()).hasSize(1);
+            assertThat(result.message().removed()).hasSize(incremental ? 1 : 2)
+                    .containsExactlyElementsOf(verified.removed());
+            if (incremental) {
+                assertThat(verified.vectors()).hasSize(1);
+                var group = PaimonLookupMorCompactionInputs.group(table, parent, selected, 0, 16,
+                        16L << 20, () -> {});
+                var effect = message.compactIncrement();
+                var stripped = new CommitMessageImpl(message.partition(), message.bucket(), message.totalBuckets(),
+                        message.newFilesIncrement(), new org.apache.paimon.io.CompactIncrement(effect.compactBefore(),
+                        effect.compactAfter(), effect.changelogFiles(), List.of(), List.of()),
+                        message.checkFromSnapshot());
+                var missing = PaimonLookupMorCompactionEffect.verify(
+                        table, parent, selected, group, stripped, 16, 16L << 20, () -> {});
+                try (var io = new IOManagerImpl(directory.resolve("lookup-reject").toString())) {
+                    assertThatThrownBy(() -> PaimonLookupMorCompactionEffect.verifyLogicalRows(
+                            table, parent, group, missing, io, 64 * 1024L, () -> {}))
+                            .isInstanceOf(java.io.IOException.class).hasMessageContaining("duplicate visible rows");
+                }
+            }
+            try (var commit = table.newCommit(owner)) {
+                commit.withOperation(Snapshot.Operation.WRITE);
+                commit.commit(List.of(message));
+            }
+            var reopened = reload(catalog);
+            var snapshot = reopened.latestSnapshot().orElseThrow();
+            var successor = PaimonManifestClosure.inspectLookupMor(reopened, snapshot, reopened.fileIO(),
+                    PaimonManifestClosure.Budget.maximum(), () -> {});
+            PaimonCompactionDelta.inspectLookupMor(reopened, parent, selected, snapshot,
+                    successor, List.of(message), () -> {});
+            return successor;
+        }
+    }
+
+    private void verifyLookupCompaction(boolean publishDetached, boolean retainedRead) throws Exception {
         var options = new Options();
         options.setString("warehouse", directory.resolve("warehouse").toUri().toString());
         try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
@@ -109,8 +194,14 @@ class PaimonDeletionVectorCompactionIntegrationTest {
 
             // Select ordinary merge-on-read visibility of added Level-0 data while ingestion
             // disables automatic compaction. The prior physical DV remains part of the cohort.
-            catalog.alterTable(TABLE, List.of(SchemaChange.setOption("write-only", "true")), false);
-            writeLookupChanges(reload(catalog), initial.get(4));
+            if (retainedRead) {
+                // Disable the background compactor for just this writer. The accepted files all
+                // keep their actual schema ID, including the original indexed Parquet member.
+                writeLookupChanges(reload(catalog).copy(Map.of(CoreOptions.WRITE_ONLY.key(), "true")), initial.get(4));
+            } else {
+                catalog.alterTable(TABLE, List.of(SchemaChange.setOption("write-only", "true")), false);
+                writeLookupChanges(reload(catalog), initial.get(4));
+            }
             var mixed = reload(catalog).latestSnapshot().orElseThrow();
             var expected = new HashMap<>(withDv);
             expected.put(1, "new-aa");
@@ -123,6 +214,13 @@ class PaimonDeletionVectorCompactionIntegrationTest {
             assertThat(original.data().sdkFiles()).hasSize(3);
             assertThat(original.data().vectors()).hasSize(1);
             assertThat(original.changelog()).isEmpty();
+            if (retainedRead) {
+                assertThat(mixed.schemaId()).isZero();
+                assertThat(original.data().sdkFiles().values()).allMatch(file -> file.schemaId() == mixed.schemaId());
+                PaimonRetainedMaintenanceAssertions.verifyLookupOriginalVersions(
+                        current, mixed, original, StorageType.S3, -1);
+                return;
+            }
             if (publishDetached) {
                 for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
                     PaimonRetainedMaintenanceAssertions.verifyLookupOriginalVersions(
@@ -212,7 +310,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
             assertThat(verified.events()).isEqualTo(3);
             verifyLookupOutputSlots(table, parent, group, verified);
             var logical = PaimonLookupMorCompactionEffect.verifyLogicalRows(table, parent, group,
-                    (CommitMessageImpl) stageMessages.get(0), spill, 64 * 1024L, () -> {});
+                    verified, spill, 64 * 1024L, () -> {});
             assertThat(logical.count()).isEqualTo(998L);
             assertThat(verified.data()).doesNotContainAnyElementsOf(verified.changelog());
             assertThatThrownBy(() -> PaimonLookupMorCompactionEffect.verify(

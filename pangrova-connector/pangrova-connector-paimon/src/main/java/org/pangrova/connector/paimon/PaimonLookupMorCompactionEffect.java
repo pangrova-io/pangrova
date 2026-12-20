@@ -6,6 +6,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.source.DeletionFile;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 
 import java.io.IOException;
@@ -13,6 +14,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** Verifies the independent LOOKUP effect; change files are never counted as live rewritten data. */
@@ -21,18 +23,30 @@ final class PaimonLookupMorCompactionEffect {
 
     record Verified(List<CatalogObjectMembership.Required> data,
             List<CatalogObjectMembership.Required> changelog, List<CatalogObjectMembership.Required> indexes,
-            long events) {
+            long events, List<DataFileMeta> visibleFiles, Map<String, DeletionFile> vectors,
+            List<PaimonManifestClosure.DataFile> removed) {
         Verified {
             data = List.copyOf(data);
             changelog = List.copyOf(changelog);
             indexes = List.copyOf(indexes);
+            visibleFiles = List.copyOf(visibleFiles);
+            vectors = Map.copyOf(vectors);
+            removed = List.copyOf(removed);
         }
     }
 
-    /**
-     * First cohort: one complete bucket is rewritten and the SDK may publish one independently typed
-     * empty DV index. A surviving row mask or another index kind is not part of this role.
-     */
+    /** The first lookup against a fully settled base can promote a single new run and mask old rows. */
+    static boolean pending(FileStoreTable table, PaimonLookupMorCompactionInputs.Group group) {
+        String scheme = java.net.URI.create(table.location().toString()).getScheme();
+        return ("s3".equals(scheme) || "file".equals(scheme))
+                && table.coreOptions().writeOnly() && PaimonManifestClosure.supportsLookupMor(table)
+                && table.schema().id() == 0 && !table.coreOptions().indexFileInDataFileDir()
+                && group.vectors().isEmpty() && group.files().size() == 2
+                && group.files().get(0).level() > 1 && group.files().get(1).level() == 0
+                && group.files().stream().allMatch(file -> file.schemaId() == table.schema().id());
+    }
+
+    /** Every effect covers a full bucket. Only a new, independently typed vector can mask a retained file. */
     static Verified verify(FileStoreTable table, Snapshot parent, PaimonManifestClosure.LookupMorSelection original,
             PaimonLookupMorCompactionInputs.Group group, CommitMessage message, int maxOutputObjects,
             long maxOutputBytes, Runnable checkpoint) throws IOException {
@@ -46,22 +60,51 @@ final class PaimonLookupMorCompactionEffect {
             checkpoint.run();
             before.put(route.toPath(file).toString(), file.copyWithoutStats());
         }
-        var remove = new HashMap<>(before);
+        var retained = new HashMap<>(before);
+        var removed = new ArrayList<PaimonManifestClosure.DataFile>();
         for (var file : increment.compactBefore()) {
             checkpoint.run();
-            if (!remove.remove(route.toPath(file).toString(), file.copyWithoutStats())) {
+            String uri = route.toPath(file).toString();
+            var member = original.data().physical().dataFiles().get(uri);
+            if (member == null || !retained.remove(uri, file.copyWithoutStats())) {
                 throw new IOException("Lookup MOR compaction altered an original input descriptor");
             }
+            removed.add(member);
         }
-        if (!remove.isEmpty()) throw new IOException("Lookup MOR compaction did not replace the entire bucket");
+        var remaining = new ArrayList<DataFileMeta>();
+        if (!retained.isEmpty()) {
+            if (!pending(table, group) || retained.size() != 1 || retained.values().iterator().next().level() <= 1
+                    || increment.compactAfter().size() != 1) {
+                throw new IOException("Lookup MOR compaction did not settle all original pending files");
+            }
+            remaining.add(group.files().get(0));
+        }
         var existing = new HashSet<>(original.data().objectsByUri().keySet());
-        existing.addAll(before.keySet());
+        original.changelog().ifPresent(changes -> {
+            for (var object : changes.objects()) {
+                checkpoint.run();
+                existing.add(object.uri());
+            }
+        });
         var budget = new OutputBudget(existing, maxOutputObjects, maxOutputBytes);
         var data = new ArrayList<CatalogObjectMembership.Required>();
         for (var file : increment.compactAfter()) {
             checkpoint.run();
             if (file.level() <= 0) throw new IOException("Lookup MOR rewrite did not settle all pending DATA");
-            data.add(budget.observe(table, route.toPath(file), file));
+            var path = route.toPath(file);
+            if (!retained.isEmpty() && file.level() >= group.files().get(0).level()) {
+                throw new IOException("Lookup MOR pending run cannot replace the retained base level");
+            }
+            if (!retained.isEmpty() && before.containsKey(path.toString())) {
+                var pending = group.files().get(1);
+                if (!path.equals(route.toPath(pending))
+                        || !pending.upgrade(file.level()).copyWithoutStats().equals(file.copyWithoutStats())) {
+                    throw new IOException("Lookup MOR promotion changed original immutable DATA");
+                }
+            } else {
+                data.add(budget.observe(table, path, file));
+            }
+            remaining.add(file);
         }
         var events = new ArrayList<CatalogObjectMembership.Required>();
         long rows = 0;
@@ -71,20 +114,31 @@ final class PaimonLookupMorCompactionEffect {
             rows = Math.addExact(rows, file.rowCount());
         }
         var indexes = verifyIndexEffect(table, original, group.bucket(), increment, budget, checkpoint);
+        var vectors = increment.newIndexFiles().isEmpty() ? Map.<String, DeletionFile>of()
+                : PaimonMowCompactionEffects.vectors(table, group.bucket(), increment.newIndexFiles().get(0),
+                        retained, checkpoint);
         checkpoint.run();
-        return new Verified(data, events, indexes, rows);
+        return new Verified(data, events, indexes, rows, remaining, vectors, removed);
     }
 
     /** Verify the preserved visible row stream as well as independent physical and changelog effects. */
     static PaimonFixedPrimaryKeyCompaction.LogicalRows verifyLogicalRows(FileStoreTable table, Snapshot parent,
-            PaimonLookupMorCompactionInputs.Group group, CommitMessageImpl message, org.apache.paimon.disk.IOManager io,
+            PaimonLookupMorCompactionInputs.Group group, Verified effect, org.apache.paimon.disk.IOManager io,
             long maxRowBytes, Runnable checkpoint) throws IOException {
         if (maxRowBytes <= 0) throw new IOException("LOOKUP MOR needs its original logical row bound");
         long rows = group.files().stream().mapToLong(DataFileMeta::rowCount).reduce(0L, Math::addExact);
         var before = PaimonMowCompactionEffects.logical(table, parent, group.bucket(), group.files(), group.vectors(),
                 io, rows, maxRowBytes, checkpoint);
+        if (pending(table, group)) {
+            long visible = effect.visibleFiles().stream().mapToLong(DataFileMeta::rowCount).reduce(0L, Math::addExact);
+            for (var vector : effect.vectors().values()) {
+                if (vector.cardinality() == null) throw new IOException("LOOKUP mask lacks deletion cardinality");
+                visible = Math.subtractExact(visible, vector.cardinality());
+            }
+            if (visible != before.count()) throw new IOException("LOOKUP mask left missing or duplicate visible rows");
+        }
         var after = PaimonMowCompactionEffects.logical(table, parent, group.bucket(),
-                message.compactIncrement().compactAfter(), java.util.Map.of(), io, rows, maxRowBytes, checkpoint);
+                effect.visibleFiles(), effect.vectors(), io, rows, maxRowBytes, checkpoint);
         if (!before.equals(after)) throw new IOException("LOOKUP MOR changed the original visible row stream");
         checkpoint.run();
         return before;
@@ -104,9 +158,9 @@ final class PaimonLookupMorCompactionEffect {
             checkpoint.run();
             if (!org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX
                         .equals(index.indexType()) || index.externalPath() != null || index.globalIndexMeta() != null
-                    || index.dvRanges() == null || !index.dvRanges().isEmpty()
+                    || index.dvRanges() == null || index.dvRanges().size() > 1
                     || !PaimonManifestClosure.localName(index.fileName()) || index.fileSize() <= 0) {
-                throw new IOException("Lookup MOR SDK may only replace the prior mask with an empty DV index");
+                throw new IOException("Lookup MOR SDK requires a bounded local deletion index");
             }
             var layout = table.store().pathFactory().indexFileFactory(BinaryRow.EMPTY_ROW, bucket);
             if (layout.isExternalPath()) throw new IOException("Lookup MOR DV index names an external route");
@@ -124,7 +178,8 @@ final class PaimonLookupMorCompactionEffect {
             throw new IOException("Lookup MOR effect differs from its admitted original bucket");
         }
         var increment = sdk.compactIncrement();
-        if (increment.compactBefore().size() != group.files().size() || increment.compactAfter().isEmpty()
+        if (increment.compactBefore().isEmpty() || increment.compactBefore().size() > group.files().size()
+                || increment.compactAfter().isEmpty()
                 || increment.changelogFiles().isEmpty() || increment.newIndexFiles().size() > 1) {
             throw new IOException(
                     "Lookup MOR effect does not match a complete initial DATA and changelog rewrite: expected "

@@ -67,6 +67,13 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
                 && snapshotHistory.test(PaimonSnapshotHistoryQualification.source(boundary));
     }
 
+    @Override public boolean supportsLookupMorRead(Selected boundary) {
+        var root = boundary.publication().root();
+        return root.deployment().equals(deployment) && "main".equals(root.branch())
+                && "s3".equals(java.net.URI.create(root.scope().tableRoot()).getScheme())
+                && snapshotHistory.test(PaimonSnapshotHistoryQualification.lookupMorSource(boundary));
+    }
+
     @Override public boolean supportsManifestMetadata(Selected boundary, MetadataTableKind kind) {
         var root = boundary.publication().root();
         return (kind == MetadataTableKind.FILES || kind == MetadataTableKind.PARTITIONS)

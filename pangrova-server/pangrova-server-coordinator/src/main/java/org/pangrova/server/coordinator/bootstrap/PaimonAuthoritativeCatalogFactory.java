@@ -501,7 +501,10 @@ public final class PaimonAuthoritativeCatalogFactory {
             UUID table = UUID.randomUUID();
             String root = descriptor.properties().get("warehouse").replaceAll("/+$", "") + "/pg-" + table;
             var seed = format.initialSchema(definition, root);
+            // The format has already validated the complete managed S3 LOOKUP declaration.
+            // Its new level-zero rows are visible without merge-on-write maintenance.
             if ("true".equals(definition.properties().get("deletion-vectors.enabled"))
+                    && !"lookup".equals(definition.properties().get("changelog-producer"))
                     && !mow.qualifies(descriptor.sourceDeclaration(), tenant)) {
                 throw new IllegalArgumentException("Paimon write-only MOW requires a qualified compaction deployment");
             }

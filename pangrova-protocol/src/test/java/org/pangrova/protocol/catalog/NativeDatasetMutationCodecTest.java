@@ -77,6 +77,11 @@ class NativeDatasetMutationCodecTest {
                 .setPageSize(1).setMetadataBudgetBytes(4096).setDeleteSelection(selection)
                 .setRetainedManifest(original.getExactReceipts().getManifest()).build();
         NativeRetainedManifestScan.requireMode(request, snapshot);
+        var fragments = request.toBuilder().clearDeleteSelection().setPageSize(3).build();
+        NativeRetainedManifestScan.requireMode(fragments, snapshot);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireMode(
+                fragments.toBuilder().setIncludeOriginalFields(true).build(), snapshot))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> NativeRetainedManifestScan.requireMode(request.toBuilder()
                 .setDeleteSelection(selection.toBuilder().clearPredicate()).build(), snapshot))
                 .isInstanceOf(IllegalArgumentException.class);

@@ -94,9 +94,10 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
     @Test
     void originalPrivateNativeWorkerPublishesAndReplaysTheSameFileSnapshot(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
-        try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
+        try (var storage = IndependentStageStorage.frozenStage(); var processes = new IndependentLocalProcesses()) {
             try {
                 IndependentFrozenStageNativePublication.exercise(directory, storage, processes);
+                storage.requireExactTraffic();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Private Native Stage diagnostics retained at " + processes.retainDiagnostics()));

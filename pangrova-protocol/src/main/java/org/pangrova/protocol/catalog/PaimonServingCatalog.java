@@ -48,6 +48,9 @@ public interface PaimonServingCatalog {
     /** Exact publication qualification for the retained history lane. Ordinary reads do not qualify it. */
     default boolean supportsSnapshotHistory(Selected boundary) { return false; }
 
+    /** Independently signed S3 logical READ. Maintenance and metadata grants never satisfy it. */
+    default boolean supportsLookupMorRead(Selected boundary) { return false; }
+
     /** Manifest metadata has independently signed placement scopes for FILES and PARTITIONS. */
     default boolean supportsManifestMetadata(Selected boundary, MetadataTableKind kind) { return false; }
 

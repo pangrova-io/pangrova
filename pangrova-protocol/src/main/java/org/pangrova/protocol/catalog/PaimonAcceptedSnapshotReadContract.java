@@ -27,9 +27,23 @@ public final class PaimonAcceptedSnapshotReadContract {
                 || metadata.getKind() == SystemTableSplitDetail.Kind.PAIMON_ACCEPTED_FILES;
     }
 
+    public static boolean needsSignedWorker(DataSplit split) {
+        return isCandidate(split) || isLookupMorRead(split);
+    }
+
+    private static boolean isLookupMorRead(DataSplit split) {
+        return split.hasPaimonExactTableRoot()
+                && split.getFileDetail().getPaimon().getChangelogProducer()
+                    == org.pangrova.protocol.v2.PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_LOOKUP;
+    }
+
     /** Enforce the original READ role and one aggregate metadata byte limit before leasing storage. */
     public static void requireTask(TaskRequest task) {
         int bytes = 0;
+        if (task.getSplitsList().stream().anyMatch(PaimonAcceptedSnapshotReadContract::isLookupMorRead)) {
+            requireLookupTask(task);
+            return;
+        }
         var versions = new java.util.HashMap<String, String>();
         for (var split : task.getSplitsList()) {
             if (!isCandidate(split)) continue;
@@ -54,9 +68,40 @@ public final class PaimonAcceptedSnapshotReadContract {
         }
     }
 
+    private static void requireLookupTask(TaskRequest task) {
+        if (task.getTaskKind() != TaskKind.TASK_KIND_READ || task.getSecurity().getPrincipal().isBlank()
+                || task.getExecutionOptions().hasWrite() || task.getOperatorBindingsCount() != 0
+                || task.hasWorkerLocalCopyInput() || task.hasCdcIngest() || task.hasCompactionStage()) {
+            throw new IllegalArgumentException("Paimon LOOKUP requires an original logical READ task");
+        }
+        String tenant = task.getSecurity().getTenantId();
+        var first = task.getSplits(0);
+        var buckets = new java.util.HashSet<Integer>();
+        for (var split : task.getSplitsList()) {
+            if (!isLookupMorRead(split) || !first.getCatalog().equals(split.getCatalog())
+                    || !first.getPaimonExactTableRoot().equals(split.getPaimonExactTableRoot())
+                    || !first.getSourceId().equals(split.getSourceId())
+                    || !first.getSourceSnapshot().equals(split.getSourceSnapshot())
+                    || !buckets.add(split.getFileDetail().getPaimon().getBucketId())) {
+                throw new IllegalArgumentException("Paimon LOOKUP task mixes scopes or repeats an original bucket");
+            }
+            placementSource(split, tenant);
+        }
+    }
+
+    /** Bind a signed READ placement to its tenant, catalog, relation and exact table root. */
     public static PaimonAcceptedSnapshotPlacementSource placementSource(DataSplit split, String tenant) {
+        if (isLookupMorRead(split)) {
+            var revision = org.pangrova.protocol.source.ExactSourceReadContract.require(split);
+            if (revision.provider() != org.pangrova.common.enums.StorageType.S3 || tenant.isBlank()
+                    || !org.pangrova.protocol.source.ExactSourceReadContract.isPaimonMerge(split)) {
+                throw new IllegalArgumentException("Expected an original S3 LOOKUP merge group");
+            }
+            return new PaimonAcceptedSnapshotPlacementSource(split.getCatalog(), tenant,
+                    split.getPaimonExactTableRoot(), split.getSourceId(), true);
+        }
         return new PaimonAcceptedSnapshotPlacementSource(split.getCatalog(), tenant, requireRoot(split, tenant),
-                split.getSourceId());
+                split.getSourceId(), false);
     }
 
     /** Return the original table root for lease validation, never the virtual read-unit locator. */

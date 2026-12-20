@@ -103,6 +103,47 @@ class ClosedInsertValuesTest {
     }
 
     @Test
+    void provesEveryLiteralBranchIncludingDuplicatesAndRejectsPartialSets() throws Exception {
+        var task = task("(5),(-9)");
+        var plan = Plan.parseFrom(task.getSubstraitPlan()).toBuilder();
+        var root = plan.getRelationsBuilder(0).getRootBuilder();
+        var input = root.getInput();
+        var union = root.clearInput().getInputBuilder().getSetBuilder()
+                .setOp(io.substrait.proto.SetRel.SetOp.SET_OP_UNION_ALL).addInputs(input).addInputs(input);
+        var bytes = plan.build().toByteString();
+        var issued = task.toBuilder().setSubstraitPlan(bytes)
+                .setSubstraitPlanChecksum(ProtocolChecksums.sha256(bytes)).build();
+        var state = state(issued);
+        state.observeQualityInput(issued, finished(issued));
+        assertThat(state.qualityRows(OWNER, List.of(FRAGMENT))).extracting(row -> row.getLong("id"))
+                .containsExactly(5L, -9L, 5L, -9L);
+        union.setOp(io.substrait.proto.SetRel.SetOp.SET_OP_UNION_DISTINCT);
+        assertThat(InsertLiteralRows.decode(plan.build().toByteString(), List.of("id"))).isEmpty();
+        union.setOp(io.substrait.proto.SetRel.SetOp.SET_OP_UNION_ALL);
+        union.addInputsBuilder().getReadBuilder().getNamedTableBuilder().addNames("external");
+        assertThat(InsertLiteralRows.decode(plan.build().toByteString(), List.of("id"))).isEmpty();
+    }
+
+    @Test
+    void appliesOneOutputLimitAcrossEveryProjectionAndBranch() throws Exception {
+        var plan = Plan.parseFrom(task("(5)").getSubstraitPlan()).toBuilder();
+        var root = plan.getRelationsBuilder(0).getRootBuilder();
+        var input = root.getInput();
+        var union = root.clearInput().getInputBuilder().getSetBuilder()
+                .setOp(io.substrait.proto.SetRel.SetOp.SET_OP_UNION_ALL);
+        var labels = java.util.stream.IntStream.range(0, 256).mapToObj(i -> "field" + i).toList();
+        var projection = io.substrait.proto.ProjectRel.newBuilder().setInput(input);
+        for (int i = 0; i < labels.size(); i++) {
+            projection.getCommonBuilder().getEmitBuilder().addOutputMapping(0);
+        }
+        var branch = io.substrait.proto.Rel.newBuilder().setProject(projection).build();
+        union.addInputs(branch).addInputs(branch);
+        assertThat(InsertLiteralRows.decode(plan.build().toByteString(), labels)).hasSize(2);
+        for (int i = 2; i < 256; i++) union.addInputs(branch);
+        assertThat(InsertLiteralRows.decode(plan.build().toByteString(), labels)).isEmpty();
+    }
+
+    @Test
     void decodesOnlyInRangeSignedSmallIntegersWithTheDeclaredSchema() {
         var columns = List.of("small", "tiny");
         var data = smallIntegers(Short.MIN_VALUE, Byte.MAX_VALUE);

@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -344,14 +346,16 @@ void requirePaimonMorDetail(const DataSplit& split, const ExactObjectRevisionRef
   *expected.mutable_paimon() = paimon;
   *expected.mutable_physical_file_scan() = detail.physical_file_scan();
   if (!sameShape(detail, expected)) unsupportedPaimonMor();
-  requirePaimonScan(detail.physical_file_scan());
-
+  const bool lookup = paimon.changelog_producer() == PAIMON_CHANGELOG_PRODUCER_LOOKUP;
+  if (lookup && primary.provider() != ExactObjectRevisionRef::PROVIDER_S3) unsupportedPaimonMor();
+  // The top-level scan must equal the first validated file, including its dependent range.
   PaimonSplitDetail expectedPaimon;
   expectedPaimon.set_read_mode(PAIMON_READ_MODE_PRIMARY_KEY);
   expectedPaimon.set_bucket_id(paimon.bucket_id());
   expectedPaimon.set_snapshot_id(paimon.snapshot_id());
   expectedPaimon.set_merge_engine(PAIMON_MERGE_ENGINE_DEDUPLICATE);
-  expectedPaimon.set_changelog_producer(PAIMON_CHANGELOG_PRODUCER_NONE);
+  expectedPaimon.set_changelog_producer(lookup ? PAIMON_CHANGELOG_PRODUCER_LOOKUP : PAIMON_CHANGELOG_PRODUCER_NONE);
+  expectedPaimon.set_deletion_vectors_enabled(lookup);
   expectedPaimon.set_needs_merge(true);
   expectedPaimon.mutable_merge_policy();
   std::unordered_set<std::string> keys;
@@ -389,7 +393,9 @@ void requireMorFileShape(const PhysicalFileReference& file, const ExactObjectRev
       || file.max_sequence_number() < file.min_sequence_number()) {
     unsupportedPaimonMor();
   }
-  requirePaimonScan(file.scan());
+  auto physical = file.scan();
+  physical.clear_deletion_vector();
+  requirePaimonScan(physical);
   const auto [bucket, key] = resource::requireExactObjectLocation(receipt.provider(), file.opaque_location(), false);
   (void)bucket;
   if (key != receipt.object_key()) unsupportedPaimonMor();
@@ -425,6 +431,8 @@ std::vector<ExactSourceIdentity> requirePaimonMorMembers(const DataSplit& split)
   const auto catalog = split.catalog().SerializeAsString();
   std::vector<ExactSourceIdentity> members;
   std::unordered_set<std::string> files;
+  std::map<std::string, std::string> indexes;
+  std::map<std::string, std::map<uint64_t, uint64_t>> ranges;
   int64_t previousLevel = std::numeric_limits<int64_t>::max();
   for (const auto& level : detail.paimon().lsm_levels()) {
     if (level.level() < 0 || level.level() >= previousLevel || level.files().empty()) unsupportedPaimonMor();
@@ -435,6 +443,25 @@ std::vector<ExactSourceIdentity> requirePaimonMorMembers(const DataSplit& split)
       if (members.size() >= kMaximumGroupMembers || !files.emplace(file.opaque_location()).second
           || (previousFile && !canonicalMorFileBefore(*previousFile, file))) unsupportedPaimonMor();
       requireMorFileShape(file, primary, detail.physical_file_scan().file_schema_id());
+      if (indexes.contains(file.opaque_location())) unsupportedPaimonMor();
+      if (file.scan().has_deletion_vector()) {
+        if (!detail.paimon().deletion_vectors_enabled() || level.level() == 0) unsupportedPaimonMor();
+        const auto& vector = file.scan().deletion_vector();
+        requirePaimonMowSidecar(split, primary, vector, file.scan().physical_rows());
+        const auto& uri = vector.opaque_location();
+        auto [entry, inserted] = indexes.emplace(uri, vector.exact_revision().SerializeAsString());
+        if (files.contains(uri) || (!inserted && entry->second != vector.exact_revision().SerializeAsString())) {
+          unsupportedPaimonMor();
+        }
+        auto& extents = ranges[uri];
+        const auto start = vector.byte_offset();
+        const auto end = start + vector.byte_length();
+        const auto next = extents.lower_bound(start);
+        if ((next != extents.end() && next->first < end)
+            || (next != extents.begin() && std::prev(next)->second > start)) unsupportedPaimonMor();
+        extents.emplace(start, end);
+      }
+      if (files.size() + indexes.size() > kMaximumGroupMembers) unsupportedPaimonMor();
       if (file.scan().physical_rows() > static_cast<uint64_t>(INT64_MAX) - rows) unsupportedPaimonMor();
       rows += file.scan().physical_rows();
       const auto& receipt = file.exact_revision();
@@ -719,13 +746,40 @@ std::shared_ptr<const ExactPaimonMorReadContext> ExactPaimonMorReadContext::from
   for (const auto& member : members) {
     (void)requireExactSourceStorageRoute(member, *storage, tenant);
   }
+  std::vector<std::optional<Vector>> vectors(members.size());
+  size_t ordinal = 0;
+  for (const auto& level : split.file_detail().paimon().lsm_levels()) {
+    for (const auto& file : level.files()) {
+      if (file.scan().has_deletion_vector()) {
+        const auto& vector = file.scan().deletion_vector();
+        const auto& revision = vector.exact_revision();
+        const auto& data = members.at(ordinal);
+        ExactSourceIdentity source{revision.provider(), vector.opaque_location(), revision.object_key(),
+            revision.version_id(), revision.scope_sha256(), data.catalog, data.read_name + ":deletion-vector",
+            revision.size_bytes(), split.paimon_exact_table_root(), true};
+        (void)requireExactSourceStorageRoute(source, *storage, tenant);
+        vectors.at(ordinal) = Vector{std::move(source), vector};
+      }
+      ++ordinal;
+    }
+  }
   return std::shared_ptr<const ExactPaimonMorReadContext>(
-      new ExactPaimonMorReadContext(std::move(members), std::move(storage), deadlineEpochMs));
+      new ExactPaimonMorReadContext(std::move(members), std::move(vectors), std::move(storage), deadlineEpochMs));
 }
 
 ExactPaimonMorReadContext::ExactPaimonMorReadContext(std::vector<ExactSourceIdentity> members,
-    std::shared_ptr<const ObjectStoreExecutionBinding> storage, uint64_t deadlineEpochMs)
-    : members_(std::move(members)), storage_(std::move(storage)), deadline_epoch_ms_(deadlineEpochMs) {}
+    std::vector<std::optional<Vector>> vectors, std::shared_ptr<const ObjectStoreExecutionBinding> storage,
+    uint64_t deadlineEpochMs)
+    : members_(std::move(members)), vectors_(std::move(vectors)), storage_(std::move(storage)),
+      deadline_epoch_ms_(deadlineEpochMs) {}
+
+const ExactSourceIdentity* ExactPaimonMorReadContext::vectorFor(
+    size_t ordinal, const DeletionVectorReference* reference) const {
+  const auto& original = vectors_.at(ordinal);
+  if (!original && !reference) return nullptr;
+  if (!original || !reference || !sameShape(original->reference, *reference)) unsupportedPaimonMor();
+  return &original->source;
+}
 
 std::shared_ptr<const ExactIcebergEqualityReadContext> ExactIcebergEqualityReadContext::fromOriginal(
     const DataSplit& split, std::shared_ptr<const ObjectStoreExecutionBinding> storage, const std::string& tenant,

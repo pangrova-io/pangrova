@@ -60,6 +60,10 @@ For S3 snapshot history, provision the independent `PAIMON_SNAPSHOT_HISTORY`
 role described in the [Coordinator release settings](coordinator.md). The
 Worker uses the same three manifest options as the OSS routes below. It checks
 the current inventory and admission domain before accepting a history task.
+For S3 LOOKUP merge-on-read, enroll this Worker with the separate
+`LOOKUP_MOR_READ_V1` cohort for the base table. A metadata enrollment
+alone cannot read rows. Each task must contain only read groups from one
+publication with no repeated bucket.
 
 ## Private selected OSS Dataset reads
 

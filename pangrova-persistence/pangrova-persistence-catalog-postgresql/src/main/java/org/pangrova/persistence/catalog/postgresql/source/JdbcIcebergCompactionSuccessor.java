@@ -6,6 +6,7 @@ import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
@@ -23,7 +24,7 @@ import java.util.Objects;
 @Internal
 public final class JdbcIcebergCompactionSuccessor implements IcebergCompactionAdmission.FinalAuthority {
     private static final String DOMAIN = JdbcIcebergCatalogPublication.SETTLEMENT_DOMAIN;
-    private final DataSource data;
+    private final JdbcConnectionSource connections;
     private final CompactionPlanningRequest request;
     private final Grant grant;
     private final Runnable checkpoint;
@@ -35,7 +36,7 @@ public final class JdbcIcebergCompactionSuccessor implements IcebergCompactionAd
     /** Installed by the coordinator for an exact qualified catalog, SDK verifier and fresh retry. */
     public JdbcIcebergCompactionSuccessor(DataSource data, CompactionPlanningRequest request, Grant grant,
             Runnable checkpoint, IcebergCompactionAdmission.FinalPublicationVerifier verifier) {
-        this.data = Objects.requireNonNull(data);
+        this.connections = Objects.requireNonNull(data)::getConnection;
         this.request = Objects.requireNonNull(request);
         this.grant = Objects.requireNonNull(grant);
         this.checkpoint = Objects.requireNonNull(checkpoint);
@@ -184,7 +185,7 @@ public final class JdbcIcebergCompactionSuccessor implements IcebergCompactionAd
 
     private <T> T transaction(JdbcMaintenanceObjectSlots.Operation<T> action) {
         checkpoint.run();
-        try (var c = data.getConnection()) {
+        try (var c = connections.open()) {
             c.setAutoCommit(false);
             try {
                 AuthorizationTransactionGate.lockPublication(c);

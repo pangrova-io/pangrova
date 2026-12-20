@@ -1297,7 +1297,17 @@ void PangrovaVeloxDataSource::initializeMergeReader(
         PhysicalFileSchema schema(merge_reader_output_type_, file.column_mappings, file.type_promotions);
         const auto& physical_type = schema.physicalType();
         std::unique_ptr<delete_filter::RowDeleteFilter> deletion;
-        if (file.deletion_vector) {
+        if (split.exact_paimon_mor && split.exact_paimon_mor->vectorFor(member, file.deletion_vector.get())) {
+          auto taskPool = pool_ ? pool_->shared_from_this() : nullptr;
+          auto vector = resource::ExactSourceReadFile::openPaimonMorVector(*split.exact_paimon_mor, member,
+              *file.deletion_vector, read_budget_, taskPool, cancellation_token_);
+          deletion = std::make_unique<delete_filter::PaimonSnapshotDeletionFilter>(
+              *file.deletion_vector, [vector, taskPool](uint64_t offset, uint64_t length,
+                  const delete_filter::PaimonSnapshotDeletionFilter::ConsumeRange& consume) {
+                resource::TaskReadBuffer buffer(taskPool, length);
+                consume(vector->pread(offset, length, buffer.data()));
+              });
+        } else if (file.deletion_vector) {
           if (split.exact_source || split.exact_paimon_mor) {
             throw std::invalid_argument("Exact Paimon merge cannot consume an ordinary deletion vector");
           }

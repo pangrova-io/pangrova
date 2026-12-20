@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,13 +87,22 @@ class ExactPaimonMorReadContext final {
 
   const ExactSourceIdentity& member(size_t ordinal) const { return members_.at(ordinal); }
   size_t size() const { return members_.size(); }
+  // A filter belongs to exactly one physical file, even when its object stores several ranges.
+  const ExactSourceIdentity* vectorFor(size_t ordinal,
+      const protocol::v2::DeletionVectorReference* reference) const;
   const protocol::v2::ObjectStoreExecutionBinding& storage() const { return *storage_; }
   uint64_t deadlineEpochMs() const { return deadline_epoch_ms_; }
 
  private:
+  struct Vector {
+    ExactSourceIdentity source;
+    protocol::v2::DeletionVectorReference reference;
+  };
   ExactPaimonMorReadContext(std::vector<ExactSourceIdentity> members,
+      std::vector<std::optional<Vector>> vectors,
       std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage, uint64_t deadlineEpochMs);
   const std::vector<ExactSourceIdentity> members_;
+  const std::vector<std::optional<Vector>> vectors_;
   const std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage_;
   const uint64_t deadline_epoch_ms_;
 };

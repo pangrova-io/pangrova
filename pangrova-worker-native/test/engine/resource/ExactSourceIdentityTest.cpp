@@ -338,6 +338,37 @@ TEST(ExactSourceIdentityTest, RetainedPaimonMowBindsBothOriginalExactFileVersion
     ASSERT_EQ(source.source_snapshot(), fields[2]);
     auto data = split::requireExactSourceIdentity(source);
     const bool oss = fields[1] == "OSS";
+    // Same receipt corpus as PaimonMowExactSourceFileContractTest. The independently
+    // sealed LOOKUP declaration selects a merge group instead of a raw visible file.
+    if (!oss) {
+      auto lookup = source;
+      auto* group = lookup.mutable_file_detail()->mutable_paimon();
+      group->set_changelog_producer(PAIMON_CHANGELOG_PRODUCER_LOOKUP);
+      group->set_needs_merge(true);
+      const auto storage = std::make_shared<const ObjectStoreExecutionBinding>(binding);
+      const bool indexed = source.file_detail().physical_file_scan().has_deletion_vector();
+      lookup.set_split_id(indexed
+          ? "exact-source-v1:0c0f5bfafe8e96cea375ec94ceba97eaf05ef2646e6b6e3c74ef85916a0bc2da"
+          : "exact-source-v1:e812997bd4492864509adb04481191afaa74dc42acd34fe4e8bdd101ecb886f4");
+      const auto original = split::ExactPaimonMorReadContext::fromOriginal(
+          lookup, storage, "fixture", 4102444800000ULL);
+      EXPECT_EQ(original->size(), 1U);
+      if (indexed) {
+        auto vector = source.file_detail().physical_file_scan().deletion_vector();
+        const auto* dependent = original->vectorFor(0, &vector);
+        ASSERT_NE(dependent, nullptr);
+        EXPECT_EQ(dependent->provider_version, "vector-v5");
+        EXPECT_EQ(dependent->uri, vector.opaque_location());
+        EXPECT_THROW(original->vectorFor(0, nullptr), std::invalid_argument);
+        vector.set_byte_offset(vector.byte_offset() + 1);
+        EXPECT_THROW(original->vectorFor(0, &vector), std::invalid_argument);
+        group->mutable_lsm_levels(0)->mutable_files(0)->mutable_scan()->clear_deletion_vector();
+        EXPECT_THROW(split::ExactPaimonMorReadContext::fromOriginal(
+            lookup, storage, "fixture", 4102444800000ULL), std::invalid_argument);
+      } else {
+        EXPECT_EQ(original->vectorFor(0, nullptr), nullptr);
+      }
+    }
     EXPECT_EQ(data.provider, oss ? ExactObjectRevisionRef::PROVIDER_OSS : ExactObjectRevisionRef::PROVIDER_S3);
     EXPECT_EQ(data.read_name, fields[3]);
     EXPECT_EQ(data.provider_version, "data-v5");

@@ -166,19 +166,21 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             assertThat(owners).containsExactlyInAnyOrderEntriesOf(java.util.Map.of(
                     ProcessSecurityAuthority.TENANT, localId, ProcessSecurityAuthority.SECOND_TENANT, peerId));
         }
-        verifyCandidateRejection(processes, name, tableId, localId);
+        verifyCandidateRejection(processes, name, tableId, localId, "VALUES (9),(-712345)", 1);
+        verifyCandidateRejection(processes, name, tableId, localId,
+                "SELECT CAST(9 AS BIGINT) UNION ALL SELECT CAST(-712345 AS BIGINT)", 2);
         verifyRuleRemoval(processes, name, tableId, localId, peerId);
     }
 
     private static void verifyCandidateRejection(IndependentLocalProcesses processes, String name,
-            UUID tableId, long localId) throws Exception {
+            UUID tableId, long localId, String input, int expectedRejections) throws Exception {
         String rejected;
         try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl());
                 var connection = processes.openJdbc(); var writer = connection.createStatement()) {
             var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
             long before = source.currentSnapshot().snapshotId();
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(
-                    "INSERT INTO spec_catalog.default." + name + " VALUES (9),(-712345)"))
+                    "INSERT INTO spec_catalog.default." + name + " " + input))
                     .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules")
                     .hasMessageNotContaining("positive").hasMessageNotContaining("-712345");
             rejected = writer.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
@@ -203,7 +205,7 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             try (var rows = query.executeQuery()) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getInt(1)).as("positive candidate checked").isOne();
-                assertThat(rows.getInt(2)).as("only one of two new rows violated the rule").isOne();
+                assertThat(rows.getInt(2)).as("one violation in each pair").isEqualTo(expectedRejections);
                 assertThat(rows.getInt(3)).as("no publication intent").isZero();
                 assertThat(rows.getInt(4)).as("no durable receipt").isZero();
             }

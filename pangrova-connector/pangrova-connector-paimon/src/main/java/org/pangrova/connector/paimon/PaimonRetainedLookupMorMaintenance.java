@@ -166,7 +166,7 @@ final class PaimonRetainedLookupMorMaintenance {
             for (var object : outputs) {
                 if (!seen.add(object.uri())) throw new IOException("LOOKUP settled buckets share an output");
             }
-            var before = original.selected().data().bucketFiles(group.bucket());
+            var before = effect.removed();
             var after = new ArrayList<PaimonManifestClosure.DataFile>();
             for (var file : sdk.compactIncrement().compactAfter()) {
                 active.run();

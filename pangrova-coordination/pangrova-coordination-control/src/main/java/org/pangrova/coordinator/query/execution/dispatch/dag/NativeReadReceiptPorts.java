@@ -17,6 +17,10 @@ import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.catalog.OriginalRetainedFile;
+import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.OriginalEquality;
 import org.pangrova.query.api.session.QuerySession;
 
@@ -29,10 +33,35 @@ public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
     private final NativeWritePlacement writePlacement = new NativeWritePlacement();
 
+    private record FileCopy(Function<String, ExecutionAnchor> executions,
+            Function<SourceCatalogDeployment, StageFileSnapshotAuthority> catalogs) {}
+
+    private volatile FileCopy fileCopy;
+
     /** Only the original separately qualified FILE reader can host an APPEND with a retained source. */
     public void bindRetainedFileWriter(
-            org.pangrova.coordinator.file.importing.RetainedStageFileIssuer.Installed installed) {
+            org.pangrova.coordinator.file.importing.RetainedStageFileIssuer.Installed installed,
+            Function<String, ExecutionAnchor> executions,
+            Function<SourceCatalogDeployment, StageFileSnapshotAuthority> catalogs) {
+        var access = new FileCopy(Objects.requireNonNull(executions), Objects.requireNonNull(catalogs));
         writePlacement.installRetainedFile(installed);
+        fileCopy = access;
+    }
+
+    /** Invoked after both the protected write and the exact source field read have been authorized. */
+    public OriginalRetainedFile pinManagedFile(QuerySession session, SourceTableKey key,
+            AcceptedSourceSnapshot snapshot, String field, java.util.UUID publication,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String destination) {
+        var access = fileCopy;
+        if (access == null || !session.tenantId().equals(key.tenant())) {
+            throw new IllegalStateException("Managed FILE copy requires an independently qualified FILE reader");
+        }
+        var owner = access.executions().apply(session.queryId());
+        if (!session.queryId().equals(owner.executionId())) {
+            throw new IllegalStateException("Managed FILE requires its original write owner");
+        }
+        var source = new StageFileSnapshotAuthority.Publication(key, snapshot, owner, field, publication);
+        return access.catalogs().apply(snapshot.deployment()).pinRetainedStageFile(source, catalog, destination);
     }
 
     private volatile org.pangrova.protocol.catalog.LanceOssStableMutationQualification mutation;

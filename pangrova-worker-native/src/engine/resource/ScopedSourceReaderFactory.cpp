@@ -58,6 +58,12 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
   return openOriginalGroupMember(group.member(ordinal), group.storage());
 }
 
+std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorVector(
+    const split::ExactPaimonMorReadContext& group, size_t ordinal,
+    const protocol::v2::DeletionVectorReference& reference) {
+  return openOriginalGroupMember(*group.vectorFor(ordinal, &reference), group.storage());
+}
+
 std::unique_ptr<ScopedObjectVersionReader> openScopedIcebergEqualityMember(
     const split::ExactIcebergEqualityReadContext& group, std::optional<size_t> dependency) {
   return openOriginalGroupMember(dependency ? group.dependency(*dependency) : group.data(), group.storage());

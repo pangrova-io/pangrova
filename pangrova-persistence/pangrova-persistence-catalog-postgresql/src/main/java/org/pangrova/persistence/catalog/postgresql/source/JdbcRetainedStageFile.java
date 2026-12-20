@@ -21,6 +21,46 @@ final class JdbcRetainedStageFile {
                 row.mimeType(), row.field(), row.locatorSha256());
     }
 
+    /** Resolve only a signed locator from the requested FILE field in this exact accepted Stage snapshot. */
+    static OriginalRetainedFile resolve(Connection connection, StageFileSnapshotAuthority.Publication publication,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String destination) throws SQLException {
+        var source = publication.snapshot();
+        try (var statement = connection.prepareStatement("""
+                SELECT DISTINCT locator->>'uri',r.content_sha256,r.content_bytes,c.mime_type
+                FROM stage_published_exact_file_references r
+                JOIN stage_import_write_bindings b USING(import_id)
+                JOIN stage_import_copy_receipts c ON c.import_id=r.import_id AND c.tenant_id=r.tenant_id
+                    AND c.source_sha256=r.source_sha256 AND c.content_sha256=r.content_sha256
+                    AND c.content_bytes=r.content_bytes
+                CROSS JOIN LATERAL jsonb_array_elements(b.exact_row_locators) AS locators(locator)
+                WHERE r.tenant_id=? AND r.fingerprint=? AND r.snapshot_version=? AND r.snapshot_manifest_sha256=?
+                    AND r.publication_id=? AND b.binding_json->>'fileColumn'=? AND b.publication_mode='EXACT_VERSIONED'
+                    AND locator->>'sourceSha256'=r.source_sha256 AND r.provider='S3'
+                    AND c.blob_tenant_scope=? AND r.content_bytes BETWEEN 1 AND ?
+                LIMIT 2
+                """)) {
+            statement.setString(1, source.tenant());
+            statement.setString(2, source.membershipId());
+            statement.setLong(3, source.version());
+            statement.setString(4, HexFormat.of().formatHex(source.manifestSha256()));
+            statement.setObject(5, publication.publicationId());
+            statement.setString(6, publication.field());
+            statement.setString(7, Sha256Digests.sha256Hex(source.tenant()));
+            statement.setLong(8, OriginalRetainedFile.MAX_BYTES);
+            String locator;
+            StageFileSnapshotAuthority.Selection row;
+            try (var result = statement.executeQuery()) {
+                if (!result.next()) throw new IllegalArgumentException("No matching original managed FILE");
+                locator = result.getString(1);
+                row = new StageFileSnapshotAuthority.Selection(publication.key(), source, publication.owner(),
+                        publication.field(), publication.publicationId(), Sha256Digests.sha256Hex(locator),
+                        result.getString(2), result.getLong(3), result.getString(4));
+                if (result.next()) throw new IllegalStateException("Ambiguous original managed FILE publication");
+            }
+            return OriginalRetainedFile.freeze(row, catalog, requireOriginal(connection, row), locator, destination);
+        }
+    }
+
     /** Join the same physical task to its admitted publication and still-held FILE before candidate publication. */
     static void requireIssued(Connection connection, OriginalRetainedFile file, UUID event) throws SQLException {
         var snapshot = file.snapshot();

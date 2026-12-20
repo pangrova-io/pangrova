@@ -468,9 +468,11 @@ public final class ExactSourceReadContract {
                     : java.util.List.of(primary);
         }
         if (!isPaimonMerge(split)) return java.util.List.of(primary);
-        return split.getFileDetail().getPaimon().getLsmLevelsList().stream()
+        var data = split.getFileDetail().getPaimon().getLsmLevelsList().stream()
                 .flatMap(level -> level.getFilesList().stream())
-                .map(file -> ObjectRevisionCodec.decode(file.getExactRevision())).toList();
+                .map(file -> ObjectRevisionCodec.decode(file.getExactRevision()));
+        return java.util.stream.Stream.concat(data,
+                PaimonMergeExactSourceFileContract.sidecars(split).values().stream()).toList();
     }
 
     /** The same original order as memberRevisions, including a retained MOW dependent sidecar when present. */
@@ -482,9 +484,11 @@ public final class ExactSourceReadContract {
                     scan.getDeletionVector().getOpaqueLocation()) : java.util.List.of(split.getOpaqueLocation());
         }
         if (isPaimonMerge(split)) {
-            return split.getFileDetail().getPaimon().getLsmLevelsList().stream()
+            var data = split.getFileDetail().getPaimon().getLsmLevelsList().stream()
                     .flatMap(level -> level.getFilesList().stream())
-                    .map(org.pangrova.protocol.v2.PhysicalFileReference::getOpaqueLocation).toList();
+                    .map(org.pangrova.protocol.v2.PhysicalFileReference::getOpaqueLocation);
+            return java.util.stream.Stream.concat(data,
+                    PaimonMergeExactSourceFileContract.sidecars(split).keySet().stream()).toList();
         }
         return java.util.List.of(split.getOpaqueLocation());
     }

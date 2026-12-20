@@ -15,7 +15,10 @@ import org.pangrova.protocol.v2.PaimonSplitDetail;
 import org.pangrova.protocol.v2.PhysicalFileReference;
 
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.Set;
 
 /** The admitted first fixed-bucket primary-key merge shape; the original retained owner proves membership. */
@@ -43,7 +46,9 @@ final class PaimonMergeExactSourceFileContract {
     static void require(DataSplit split, ExactObjectRevision primary) {
         var detail = split.getFileDetail();
         var paimon = detail.getPaimon();
-        requireGroup(split, paimon);
+        boolean lookup = paimon.getChangelogProducer() == PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_LOOKUP;
+        if (lookup && primary.provider() != org.pangrova.common.enums.StorageType.S3) throw unsupported();
+        requireGroup(split, paimon, lookup);
         Set<String> locations = new HashSet<>();
         int previousLevel = Integer.MAX_VALUE;
         for (var level : paimon.getLsmLevelsList()) {
@@ -52,6 +57,9 @@ final class PaimonMergeExactSourceFileContract {
             requireLevel(split, primary, level, locations);
             previousLevel = level.getLevel();
         }
+        var vectors = sidecars(split);
+        if (locations.size() + vectors.size() > MAX_MEMBERS
+                || vectors.keySet().stream().anyMatch(locations::contains)) throw unsupported();
         var first = paimon.getLsmLevels(0).getFiles(0);
         if (!first.getOpaqueLocation().equals(split.getOpaqueLocation())
                 || !first.getScan().equals(detail.getPhysicalFileScan())
@@ -60,7 +68,32 @@ final class PaimonMergeExactSourceFileContract {
         }
     }
 
-    private static void requireGroup(DataSplit split, PaimonSplitDetail paimon) {
+    /** One immutable index file may carry distinct ranges for multiple data files. */
+    static Map<String, ExactObjectRevision> sidecars(DataSplit split) {
+        var indexes = new LinkedHashMap<String, ExactObjectRevision>();
+        var extents = new java.util.HashMap<String, TreeMap<Long, Long>>();
+        for (var level : split.getFileDetail().getPaimon().getLsmLevelsList()) {
+            for (var file : level.getFilesList()) {
+                if (!file.getScan().hasDeletionVector()) continue;
+                var dv = file.getScan().getDeletionVector();
+                var uri = dv.getOpaqueLocation();
+                var revision = ObjectRevisionCodec.decode(dv.getExactRevision());
+                var previous = indexes.putIfAbsent(uri, revision);
+                if (previous != null && !previous.equals(revision)) throw unsupported();
+                var ranges = extents.computeIfAbsent(uri, ignored -> new TreeMap<>());
+                long start = dv.getByteOffset();
+                long end = Math.addExact(start, dv.getByteLength());
+                var before = ranges.floorEntry(start);
+                var after = ranges.ceilingEntry(start);
+                if ((before != null && before.getValue() > start)
+                        || (after != null && after.getKey() < end)) throw unsupported();
+                ranges.put(start, end);
+            }
+        }
+        return indexes;
+    }
+
+    private static void requireGroup(DataSplit split, PaimonSplitDetail paimon, boolean lookup) {
         if (paimon.getSnapshotId() <= 0 || !Long.toString(paimon.getSnapshotId()).equals(split.getSourceSnapshot())
                 || paimon.getBucketId() < 0 || paimon.getPrimaryKeysCount() == 0
                 || paimon.getLsmLevelsCount() == 0 || paimon.getLsmLevelsCount() > MAX_MEMBERS
@@ -72,7 +105,9 @@ final class PaimonMergeExactSourceFileContract {
                         .setBucketId(paimon.getBucketId()).setSnapshotId(paimon.getSnapshotId()).setNeedsMerge(true)
                         .addAllPrimaryKeys(paimon.getPrimaryKeysList()).addAllLsmLevels(paimon.getLsmLevelsList())
                         .setMergeEngine(PaimonMergeEngine.PAIMON_MERGE_ENGINE_DEDUPLICATE)
-                        .setChangelogProducer(PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE)
+                        .setDeletionVectorsEnabled(lookup)
+                        .setChangelogProducer(lookup ? PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_LOOKUP
+                                : PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE)
                         .setMergePolicy(PaimonMergePolicy.getDefaultInstance()).build())) {
             throw unsupported();
         }
@@ -83,6 +118,7 @@ final class PaimonMergeExactSourceFileContract {
         PhysicalFileReference previous = null;
         long rows = 0;
         for (var file : level.getFilesList()) {
+            if (level.getLevel() == 0 && file.getScan().hasDeletionVector()) throw unsupported();
             requireFile(split, primary, file);
             if (!locations.add(file.getOpaqueLocation()) || (previous != null && compare(previous, file) >= 0)) {
                 throw unsupported();
@@ -108,7 +144,13 @@ final class PaimonMergeExactSourceFileContract {
                         .build())) {
             throw unsupported();
         }
-        PaimonExactSourceFileContract.requireScan(file.getScan());
+        var scan = file.getScan();
+        PaimonExactSourceFileContract.requireScan(scan.toBuilder().clearDeletionVector().build());
+        if (scan.hasDeletionVector()) {
+            if (!split.getFileDetail().getPaimon().getDeletionVectorsEnabled()) throw unsupported();
+            PaimonMowExactSourceFileContract.requireSidecar(
+                    split, primary, scan.getDeletionVector(), scan.getPhysicalRows());
+        }
         var revision = ObjectRevisionCodec.decode(file.getExactRevision());
         if (revision.provider() != primary.provider() || !revision.scopeSha256().equals(primary.scopeSha256())
                 || revision.sizeBytes() != file.getFileSize()) {
@@ -128,6 +170,6 @@ final class PaimonMergeExactSourceFileContract {
 
     private static IllegalArgumentException unsupported() {
         return new IllegalArgumentException("Exact Paimon primary-key merge requires the complete canonical "
-                + "fixed-bucket immutable Parquet group without dependent sidecars or schema changes");
+                + "fixed-bucket immutable Parquet group with its authorized dependencies and original schema");
     }
 }

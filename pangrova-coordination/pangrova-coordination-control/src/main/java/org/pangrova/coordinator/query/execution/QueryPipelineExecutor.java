@@ -504,8 +504,13 @@ final class QueryPipelineExecutor {
                     new IllegalArgumentException("Target does not admit managed media input"));
             var singleton = new org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits(1,
                     limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects());
+            if (request.file().isPresent()) {
+                return startOriginalInputInsert(sm, request.statement(), session, new OriginalInputInsertAdmission(
+                        session.queryId(), session.tenantId(), target, singleton), java.util.Optional.empty(),
+                        request.file());
+            }
             return startOriginalInputInsert(sm, request.statement(), session, new OriginalInputInsertAdmission(
-                    session.queryId(), session.tenantId(), target, singleton, request.slice()));
+                    session.queryId(), session.tenantId(), target, singleton, request.slice().orElseThrow()));
         }
         SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
@@ -561,7 +566,17 @@ final class QueryPipelineExecutor {
     CompletionStage<DispatchResult> startOriginalInputInsert(QueryStateMachine sm, Statement stmt,
             QuerySession session, OriginalInputInsertAdmission admission,
             java.util.Optional<RetainedStageFileInsert> fileSource) {
-        if (admission.resolvedFile().isPresent() || (fileSource.isPresent() && (admission.mediaCell().isPresent()
+        return startOriginalInputInsert(sm, stmt, session, admission, fileSource, java.util.Optional.empty());
+    }
+
+    private CompletionStage<DispatchResult> startOriginalInputInsert(QueryStateMachine sm, Statement stmt,
+            QuerySession session, OriginalInputInsertAdmission admission,
+            java.util.Optional<RetainedStageFileInsert> fileSource,
+            java.util.Optional<BlobSliceInsert.StageFile> sqlFile) {
+        boolean file = fileSource.isPresent() || sqlFile.isPresent();
+        if (admission.resolvedFile().isPresent() || (fileSource.isPresent() && sqlFile.isPresent())
+                || (file && (admission.mediaCell().isPresent() || !sm.hasJournalOwnership()
+                || sm.journalGrant() == null || !session.queryId().equals(sm.journalGrant().executionId())
                 || admission.limits().maximumRows() != 1 || originalInitialOssTarget(session, admission)
                 || session.queryAuthority().orElseThrow() != sm.connectorAuthority()))) {
             throw new IllegalArgumentException("Retained FILE requires a fresh single-row host resolution");
@@ -583,7 +598,7 @@ final class QueryPipelineExecutor {
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
                 session.publicationRevision());
         var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
-        if (admission.mediaCell().isEmpty() && fileSource.isEmpty()) {
+        if (admission.mediaCell().isEmpty() && !file) {
             return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
                     java.util.Optional.empty(), java.util.Optional.of(admission));
         }
@@ -602,10 +617,16 @@ final class QueryPipelineExecutor {
         }
         OriginalInputInsertAdmission resolved;
         org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission permission;
-        if (fileSource.isPresent()) {
+        if (sqlFile.isPresent()) {
+            var copy = resolveManagedFile(session, stmt, admission.target(), sqlFile.orElseThrow());
+            permission = copy.permission();
+            resolved = admission.withResolvedFile(copy.file());
+        } else if (fileSource.isPresent()) {
             var source = fileSource.orElseThrow();
             try (var operation = session.queryAuthority().orElseThrow().enterOperation()) {
-                requireFileInsertTarget(session, stmt, admission.target(), source);
+                if (!fileInsertTarget(session, stmt, admission.target(), source.table()).equals(source.destination())) {
+                    throw new IllegalArgumentException("Retained FILE must replace the selected Blob column only");
+                }
                 var read = authorizeRetainedStageFile(session, source.table(), source.selection(), source.row());
                 permission = retainedColumn(read, source.row().field());
                 var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(
@@ -624,11 +645,52 @@ final class QueryPipelineExecutor {
                 java.util.Optional.of(resolved));
     }
 
-    private void requireFileInsertTarget(QuerySession session, Statement stmt, QualifiedTableName target,
-            RetainedStageFileInsert source) {
+    private record ManagedFileCopy(org.pangrova.protocol.catalog.OriginalRetainedFile file,
+            org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission permission) {}
+
+    private ManagedFileCopy resolveManagedFile(QuerySession session, Statement statement, QualifiedTableName target,
+            BlobSliceInsert.StageFile request) {
+        var source = request.source();
+        try (var operation = session.queryAuthority().orElseThrow().enterOperation()) {
+            var destination = fileInsertTarget(session, statement, target, source);
+            var deployment = catalogRegistry.requireVisibleDescriptor(source.catalog(), session.tenantId());
+            if (nativeReadReceipts == null || !ConnectorFormat.LANCE.connectorId().equals(deployment.provider())
+                    || !deployment.properties().getOrDefault("warehouse", "").startsWith("s3://")
+                    || request.ordinal() != BlobSliceInsert.retainedFileOrdinal(statement)) {
+                throw new IllegalArgumentException("Managed FILE requires an exact original S3 Lance source");
+            }
+            var connector = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
+                    session, source.catalog(), source.schema());
+            var table = new org.pangrova.connector.api.metadata.table.SchemaTableName(source.schema(), source.table());
+            var metadata = catalogRegistry.queryCatalog(source.catalog(), connector).metadata();
+            var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table)
+                    .withTimeTravelSnapshot(Long.toString(request.version())));
+            var snapshot = metadata.retainedPublication(connector, selected).orElseThrow();
+            if (!snapshot.tenant().equals(session.tenantId()) || snapshot.version() != request.version()
+                    || !snapshot.deployment().catalog().equals(source.catalog())
+                    || snapshot.exactRevisionScopeSha256().isEmpty()
+                    || metadata.getTableMetadata(connector, selected.handle()).fileColumns().stream().noneMatch(
+                            field -> field.columnName().equals(request.field()) && field.storage()
+                                    == org.pangrova.connector.api.enums.FileColumnStorageMode.MANAGED)) {
+                throw new org.pangrova.security.api.exception.AccessDeniedException(
+                        "Managed FILE requires its exact authorized version and field");
+            }
+            // Do not disclose even whether a publication UUID exists until the protected field read succeeds.
+            var permission = retainedColumn(authorizeBlobRead(session, source, selected,
+                    request.version(), request.field()), request.field());
+            var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), table);
+            var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(deployment);
+            var file = nativeReadReceipts.pinManagedFile(session, key, snapshot, request.field(),
+                    request.publicationId(), binding, destination);
+            return new ManagedFileCopy(file, permission);
+        }
+    }
+
+    private String fileInsertTarget(QuerySession session, Statement stmt, QualifiedTableName target,
+            QualifiedTableName source) {
         int ordinal = BlobSliceInsert.retainedFileOrdinal(stmt);
         var deployment = catalogRegistry.requireVisibleDescriptor(target.catalog(), session.tenantId());
-        if (!ConnectorFormat.LANCE.connectorId().equals(deployment.provider()) || target.equals(source.table())
+        if (!ConnectorFormat.LANCE.connectorId().equals(deployment.provider()) || target.equals(source)
                 || !deployment.properties().getOrDefault("warehouse", "").startsWith("s3://")) {
             throw new IllegalArgumentException("Retained FILE requires a separate managed S3 Lance target");
         }
@@ -637,9 +699,10 @@ final class QueryPipelineExecutor {
         var metadata = catalogRegistry.queryCatalog(target.catalog(), connector).metadata();
         var table = new org.pangrova.connector.api.metadata.table.SchemaTableName(target.schema(), target.table());
         var columns = metadata.getTableMetadata(connector, metadata.getTableHandle(connector, table)).columns();
-        if (ordinal >= columns.size() || !columns.get(ordinal).equals(source.destination())) {
-            throw new IllegalArgumentException("Retained FILE must replace the selected Blob column only");
+        if (ordinal >= columns.size()) {
+            throw new IllegalArgumentException("Retained FILE requires a valid destination column");
         }
+        return columns.get(ordinal);
     }
 
     private boolean originalInitialOssTarget(QuerySession session, OriginalInputInsertAdmission admission) {

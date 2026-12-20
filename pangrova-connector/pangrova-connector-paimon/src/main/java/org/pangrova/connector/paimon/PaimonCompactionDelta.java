@@ -220,6 +220,25 @@ final class PaimonCompactionDelta {
                 }
             }
             lookupIndexes(indexes, bucket, effect);
+            if (!effect.newIndexFiles().isEmpty() && !effect.newIndexFiles().get(0).dvRanges().isEmpty()) {
+                var retained = new HashMap<String, DataFileMeta>();
+                for (var member : original.data().bucketFiles(bucket)) {
+                    var prior = original.data().sdkFiles().get(member.uri());
+                    if (prior.level() > 1 && prior.copyWithoutStats().equals(data.get(member.uri()))) {
+                        retained.put(member.uri(), prior);
+                    }
+                }
+                if (retained.size() != 1 || original.data().bucketFiles(bucket).size() != 2
+                        || effect.compactAfter().size() != 1 || effect.compactAfter().get(0).level() <= 0
+                        || effect.compactAfter().get(0).level() >= retained.values().iterator().next().level()
+                        || effect.compactBefore().size() != 1 || effect.compactBefore().get(0).level() != 0
+                        || !table.coreOptions().writeOnly()
+                        || vectors.containsKey(retained.keySet().iterator().next())) {
+                    throw new IOException("LOOKUP successor vector requires its untouched original base");
+                }
+                vectors.putAll(PaimonMowCompactionEffects.vectors(table, bucket,
+                        effect.newIndexFiles().get(0), retained, checkpoint));
+            }
             for (var change : effect.changelogFiles()) {
                 checkpoint.run();
                 var entry = org.apache.paimon.manifest.ManifestEntry.create(org.apache.paimon.manifest.FileKind.ADD,
@@ -257,9 +276,9 @@ final class PaimonCompactionDelta {
         for (var added : effect.newIndexFiles()) {
             var prior = indexes.get(bucket);
             if (!org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX
-                        .equals(added.indexType()) || added.dvRanges() == null || !added.dvRanges().isEmpty()
+                        .equals(added.indexType()) || added.dvRanges() == null || added.dvRanges().size() > 1
                     || (prior != null && prior.fileName().equals(added.fileName()))) {
-                throw new IOException("LOOKUP successor requires one distinct empty replacement DV index");
+                throw new IOException("LOOKUP successor requires one distinct bounded replacement DV index");
             }
             // The SDK replaces the bucket's DV index as one keyed effect, even without a DELETE entry.
             indexes.put(bucket, added);

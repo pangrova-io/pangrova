@@ -139,6 +139,12 @@ final class PaimonFixedAppendDraftSession {
     static VerifiedParent verifyParent(PaimonAcceptedRequest accepted,
             PaimonCatalogAppendSession.AcceptedInput input, Snapshot snapshot, PaimonRetainedSchema.Bound bound)
             throws IOException {
+        if (PaimonFixedPrimaryKeyWriteEffect.managedLookupMor(bound.schema(), input.head().tableRoot())) {
+            var verified = PaimonSnapshotCommitPolicy.verifyLookupMorOriginal(
+                    input.head(), snapshot, bound, input.io(), accepted.accepted(), () -> {});
+            return new VerifiedParent(input.loader(), PaimonFixedPrimaryKeyWriteEffect.mowSequences(
+                    bound.table(), snapshot, verified.selected().data(), () -> {}));
+        }
         if (PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(bound.schema())) {
             var verified = PaimonSnapshotCommitPolicy.mowReadMembership(
                     input.head(), snapshot, bound, input.io(), () -> {});

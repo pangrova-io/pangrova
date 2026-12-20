@@ -45,8 +45,27 @@ final class PaimonFixedPrimaryKeyWriteEffect {
                 && core.writeSequenceNumberInitMode() == CoreOptions.SequenceNumberInitMode.SCAN;
     }
 
+    /** The SDK can add a runtime path. Only the path-free enrolled S3 seed may authorize a new write. */
+    static boolean managedLookupMor(TableSchema schema, String uri) {
+        return "s3".equals(java.net.URI.create(uri).getScheme()) && !schema.options().containsKey("path")
+                && writeOnlyLookupMor(schema);
+    }
+
+    private static boolean writeOnlyLookupMor(TableSchema schema) {
+        var options = schema.options();
+        if (schema.id() != 0 || !"lookup".equals(options.get("changelog-producer"))
+                || !"true".equals(options.get("write-only"))
+                || !"true".equals(options.get("deletion-vectors.enabled"))
+                || !"true".equals(options.get("deletion-vectors.merge-on-read"))
+                || !"false".equals(options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key()))
+                || !"parquet".equals(options.get("file.format"))) return false;
+        var core = new CoreOptions(Options.fromMap(options));
+        return !core.batchScanSkipLevel0() && PaimonManifestClosure.supportsLookupMor(schema)
+                && core.writeSequenceNumberInitMode() == CoreOptions.SequenceNumberInitMode.SCAN;
+    }
+
     static boolean supportsIssuedInsert(TableSchema schema) {
-        return supportsInsert(schema) || writeOnlyMow(schema);
+        return supportsInsert(schema) || writeOnlyMow(schema) || writeOnlyLookupMor(schema);
     }
 
     static void requireInsertSchema(TableSchema schema) throws IOException {
@@ -60,6 +79,11 @@ final class PaimonFixedPrimaryKeyWriteEffect {
         requireInsertSchema(table.schema());
         if (parent.isEmpty()) return Map.of();
         var snapshot = parent.orElseThrow();
+        if (writeOnlyLookupMor(table.schema())) {
+            var selected = PaimonManifestClosure.inspectLookupMor(
+                    table, snapshot, retained, PaimonManifestClosure.Budget.maximum(), checkpoint);
+            return mowSequences(table, snapshot, selected.data(), checkpoint);
+        }
         if (writeOnlyMow(table.schema())) {
             var inventory = PaimonManifestClosure.inspectFixedMowSelection(table, snapshot,
                     retained, PaimonManifestClosure.Budget.maximum(), checkpoint);

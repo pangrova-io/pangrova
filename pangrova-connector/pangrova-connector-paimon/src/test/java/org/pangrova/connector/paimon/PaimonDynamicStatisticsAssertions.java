@@ -6,19 +6,27 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.PaimonChangelogProducer;
 
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
@@ -39,6 +47,7 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
     private boolean ossRead = true;
     private boolean queryIssued = true;
     private boolean qualified = true;
+    private boolean lookupRead;
     private boolean revoked;
 
     @Override public String queryId() { return "dynamic-statistics"; }
@@ -119,12 +128,55 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
         assertThat(reads.getTableStatistics(session, handle.withTimeTravelSnapshot(
                 Long.toString(publication.snapshot())))).isEqualTo(expected);
         assertThat(pin.get()).isNotNull();
+        if (lookup && publication.root().schemaId() == 0 && profile.type() == StorageType.S3) {
+            session.verifyLookupRead(reads, handle, name, publication.snapshot());
+        }
         inventory.remove(inventory.size() - 1);
         assertThatThrownBy(() -> reads.getTableStatistics(session, handle))
                 .hasStackTraceContaining("Paimon retained membership differs from its accepted count");
         session.closed = true;
         reads.cleanupQuery(session);
         assertThat(pin.get()).isNull();
+    }
+
+    private void verifyLookupRead(PaimonServingReads reads, ConnectorTableHandle handle,
+            SchemaTableName name, long snapshot) {
+        var transaction = ConnectorTransactionHandle.empty();
+        assertThatThrownBy(() -> reads.getSplits(transaction, this, handle, DynamicFilter.ALL, Constraint.EMPTY))
+                .hasMessageContaining("does not authorize ordinary row reads");
+        qualified = false;
+        lookupRead = true;
+        var selected = reads.getTableHandle(this, name).withTimeTravelSnapshot(Long.toString(snapshot));
+        assertThat(reads.supportsOriginalSdkInsert(this, handle)).isFalse();
+        revoked = true;
+        assertThatThrownBy(() -> reads.getSplits(transaction, this, selected, DynamicFilter.ALL, Constraint.EMPTY))
+                .hasMessageContaining("expired pin");
+        revoked = false;
+        var source = reads.getSplits(transaction, this, selected, DynamicFilter.ALL, Constraint.EMPTY);
+        try {
+            var splits = source.getNextBatch(16);
+            assertThat(splits).hasSize(1);
+            assertThat(source.isFinished()).isTrue();
+            var split = CanonicalConnectorSplit.from(splits.get(0));
+            assertThat(ExactSourceReadContract.isPaimonMerge(split)).isTrue();
+            assertThat(ExactSourceReadContract.isPaimonMow(split)).isFalse();
+            assertThat(split.getSourceSnapshot()).isEqualTo(Long.toString(snapshot));
+            assertThat(ExactSourceReadContract.memberRevisions(split)).hasSize(4)
+                    .allMatch(revision -> revision.versionId().startsWith("sealed-"));
+            var detail = split.getFileDetail().getPaimon();
+            assertThat(detail.getDeletionVectorsEnabled()).isTrue();
+            assertThat(detail.getChangelogProducer())
+                    .isEqualTo(PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_LOOKUP);
+            var files = detail.getLsmLevelsList().stream().flatMap(level -> level.getFilesList().stream()).toList();
+            assertThat(files).hasSize(3);
+            assertThat(files).filteredOn(file -> file.getScan().hasDeletionVector()).singleElement()
+                    .satisfies(file -> assertThat(file.getScan().getDeletionVector().getExactRevision()
+                            .getVersionId()).startsWith("sealed-"));
+        } finally {
+            source.close();
+        }
+        lookupRead = false;
+        qualified = true;
     }
 
     static PaimonServingCatalog.Selected selection(FileStoreTable table,
@@ -159,6 +211,7 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
                         return Optional.of(selected);
                     }
                     if (method.getName().equals("supportsOssLogicalRead")) return ossRead;
+                    if (method.getName().equals("supportsLookupMorRead")) return lookupRead && selected.equals(args[0]);
                     assertThat(args[0]).isEqualTo(selected.publication());
                     if (method.getName().equals("revoke")) {
                         assertThat(pin.getAndSet(null)).isEqualTo(args[1]);
@@ -174,6 +227,11 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
                             yield null;
                         }
                         case "acceptedRequest" -> request;
+                        case "requireFiles" -> ((List<?>) args[2]).stream()
+                                .map(PaimonRetainedFileRead.Candidate.class::cast)
+                                .map(candidate -> new PaimonRetainedFileRead(selected.publication(), candidate,
+                                        candidate.ordinals().stream().map(Math::toIntExact).map(members::get).toList()))
+                                .toList();
                         case "members" -> {
                             int start = Math.toIntExact((Long) args[2]);
                             yield members.subList(start, Math.min(members.size(), start + (Integer) args[3]));

@@ -38,10 +38,10 @@ final class PaimonExactSourceFileContract {
             PaimonMowExactSourceFileContract.require(split, revision);
             return;
         }
-        requireScan(scan);
         if (PaimonMergeExactSourceFileContract.isMerge(split)) {
             PaimonMergeExactSourceFileContract.require(split, revision);
         } else {
+            requireScan(scan);
             requireAppend(split, paimon);
             requireSingleFile(split, scan, paimon.getLsmLevels(0));
             requirePartitions(split);

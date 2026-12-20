@@ -561,10 +561,21 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void restartWithPaimonMetadata(org.pangrova.protocol.catalog.PaimonServingCatalog.Selected boundary,
             org.pangrova.connector.api.enums.MetadataTableKind kind, Path report) throws Exception {
+        var scope = org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification.source(boundary, kind);
+        restartWithSignedPaimonRead(scope, report);
+    }
+
+    void restartWithPaimonLookupRead(org.pangrova.protocol.catalog.PaimonServingCatalog.Selected boundary,
+            Path report) throws Exception {
+        var scope = org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification.lookupMorSource(boundary);
+        restartWithSignedPaimonRead(scope, report);
+    }
+
+    private void restartWithSignedPaimonRead(
+            org.pangrova.protocol.catalog.PaimonAcceptedSnapshotPlacementSource scope, Path report) throws Exception {
         String id = workerId(1);
         var registered = acceptedWorkers.get(id).request();
         var inventory = CapabilityInventoryCodec.decode(registered.capabilityInventory());
-        var scope = org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification.source(boundary, kind);
         String cohort = org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification.cohort(
                 scope, id, registered.workerExecutionIdentity().admissionDomainId());
         String sourceCommit = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
@@ -603,19 +614,26 @@ final class IndependentLocalProcesses implements AutoCloseable {
     record SdkCatalog(String name, Path report) {}
 
     void enrollPaimonMow(String catalog, Path report) throws Exception {
-        enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.PAIMON, new SdkCatalog(catalog, report)), true);
+        enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.PAIMON, new SdkCatalog(catalog, report)), true, null);
+    }
+
+    void enrollPaimonLookup(String catalog, Path report,
+            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root root) throws Exception {
+        enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.PAIMON, new SdkCatalog(catalog, report)), false,
+                java.util.Objects.requireNonNull(root));
     }
 
     void enrollSdkCompaction(Map<SdkCompactionFixtureManifest, SdkCatalog> bindings) throws Exception {
-        enrollSdkCompaction(bindings, false);
+        enrollSdkCompaction(bindings, false, null);
     }
 
-    private void enrollSdkCompaction(Map<SdkCompactionFixtureManifest, SdkCatalog> bindings, boolean fixedMow)
-            throws Exception {
+    private void enrollSdkCompaction(Map<SdkCompactionFixtureManifest, SdkCatalog> bindings, boolean fixedMow,
+            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup) throws Exception {
         var formats = bindings.keySet().stream().sorted().toList();
         String format = formats.size() == 1 ? formats.get(0).format() : "mixed";
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
-        var root = Files.createDirectory(workspace.resolve(format + "-issued"));
+        String purpose = lookup == null ? format : format + "-lookup";
+        var root = Files.createDirectory(workspace.resolve(purpose + "-issued"));
         var catalogs = new PostgresCatalogDeploymentRepository(metadataDataSource());
         var declarations = new LinkedHashMap<SdkCompactionFixtureManifest, CatalogExecutionBinding>();
         var coordinatorArgs = new ArrayList<String>();
@@ -656,9 +674,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var peers = new ArrayList<SdkCompactionFixtureManifest.Peer>();
         for (int index : List.of(1, 2)) {
             var id = workerId(index);
-            var token = independentCompactionToken(format + "-" + index);
+            var token = independentCompactionToken(purpose + "-" + index);
+            String paimonRole = fixedMow ? "paimon-fixed-mow" : lookup == null ? "paimon" : "paimon-lookup-mor";
             configured.put(id, LocalCompactionWorker.sdk(formats, root.resolve(id), tls.root(), token,
-                    origin, fixedMow));
+                    origin, paimonRole));
             compactionWorkers = Map.copyOf(configured);
             startWorker(id);
             var live = acceptedWorkers.get(id).request();
@@ -668,7 +687,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             peers.add(new SdkCompactionFixtureManifest.Peer(id, live.workerExecutionIdentity(), token));
         }
         var manifest = SdkCompactionFixtureManifest.write(root, port, coordinatorIdentity,
-                tls.root(), ProcessSecurityAuthority.TENANT, declarations, peers, fixedMow);
+                tls.root(), ProcessSecurityAuthority.TENANT, declarations, peers, fixedMow, lookup);
         enrollOrdinaryWorkers(() -> {
             coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
             compactionProvider = format + "-static";

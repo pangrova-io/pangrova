@@ -142,10 +142,53 @@ public final class PackagedLanceOssCompactionQualification {
                 expected.replaceAll((row, value) -> value == 401 ? 1401 : value);
                 expected.put(java.util.Collections.max(before.keySet()) + 1, 1900);
                 assertThat(merged).isEqualTo(expected);
+                requireOrdinaryMutationChain(db, input);
             }
         }
         verifyHistoricalVersions(input, wire);
         OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(db, root, ca, wire.endpoint(), input);
+    }
+
+    /** The two accepted OSS generations preserve their actual ordinary parent and never invent index retirement. */
+    private static void requireOrdinaryMutationChain(DataSource db,
+            OrdinaryPublicationNativeQualification.CompactionInput input) throws java.sql.SQLException {
+        var parent = input.current();
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.published_version,p.fingerprint,p.inherited_membership,s.data_count,
+                       (SELECT count(*) FROM managed_source_exact_closure_members m
+                        JOIN managed_source_exact_closure_receipts r
+                          ON r.fingerprint=m.receipt_fingerprint AND r.relative_path=m.relative_path
+                        WHERE m.fingerprint=p.fingerprint AND m.relative_path LIKE 'data/%.lance'
+                          AND r.provider='OSS' AND r.scope_sha256=p.exact_revision_scope_sha256) AS exact_data,
+                       EXISTS (SELECT 1 FROM managed_lance_btree_invalidations v
+                               WHERE v.invalidated_membership=p.fingerprint) AS invalidated
+                FROM managed_source_publications p
+                JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                JOIN iceberg_object_owners o ON o.fingerprint=p.fingerprint
+                    AND o.ordinary_publication_fingerprint=p.fingerprint
+                WHERE p.tenant_id=? AND p.table_id=? AND p.dataset_uri=? AND p.exact_revision_scope_sha256=?
+                    AND p.state='ACCEPTED' AND p.published_version BETWEEN ? AND ?
+                ORDER BY p.published_version
+                """)) {
+            query.setString(1, parent.tenant());
+            query.setString(2, parent.tableId());
+            query.setString(3, parent.datasetUri());
+            query.setString(4, parent.exactRevisionScopeSha256());
+            query.setLong(5, parent.version() + 1);
+            query.setLong(6, parent.version() + 2);
+            try (var rows = query.executeQuery()) {
+                String expectedParent = parent.membershipId();
+                for (long version = parent.version() + 1; version <= parent.version() + 2; version++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong("published_version")).isEqualTo(version);
+                    assertThat(rows.getString("inherited_membership")).isEqualTo(expectedParent);
+                    assertThat(rows.getLong("exact_data")).isPositive().isEqualTo(rows.getLong("data_count"));
+                    assertThat(rows.getBoolean("invalidated")).isFalse();
+                    expectedParent = rows.getString("fingerprint");
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
     }
 
     private static Map<TrustedReleaseRole, Path> observedInput(Path root,

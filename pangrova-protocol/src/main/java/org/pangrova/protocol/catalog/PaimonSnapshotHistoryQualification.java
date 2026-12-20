@@ -14,10 +14,11 @@ import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 
-/** Same-version release evidence for receipt-only Paimon metadata; never grants storage or table access. */
+/** Distinct release evidence for Paimon metadata and LOOKUP MOR reads. Grants no data access. */
 @Internal
 public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nativeInventorySha256) {
     private static final int MAX_COHORTS = 32;
+    private static final String LOOKUP = "PAIMON211:S3:LOOKUP_MOR_READ_V1:";
     private static final String PREFIX = "PAIMON211:S3:ACCEPTED_HISTORY_V2:";
 
     public PaimonSnapshotHistoryQualification {
@@ -29,8 +30,9 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
     }
 
     private static boolean valid(String token) {
-        return token != null && token.startsWith(PREFIX)
-                && Sha256Digests.isSha256Hex(token.substring(PREFIX.length()));
+        if (token == null) return false;
+        String prefix = token.startsWith(LOOKUP) ? LOOKUP : PREFIX;
+        return token.startsWith(prefix) && Sha256Digests.isSha256Hex(token.substring(prefix.length()));
     }
 
     /** A new process may reuse release evidence, never a task or its registration. */
@@ -67,6 +69,15 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
                 && kind != MetadataTableKind.PARTITIONS) {
             throw new IllegalArgumentException("Unsupported Paimon accepted relation");
         }
+        return placement(boundary, "$" + kind.suffix(), false);
+    }
+
+    public static PaimonAcceptedSnapshotPlacementSource lookupMorSource(PaimonServingCatalog.Selected boundary) {
+        return placement(boundary, "", true);
+    }
+
+    private static PaimonAcceptedSnapshotPlacementSource placement(PaimonServingCatalog.Selected boundary,
+            String suffix, boolean lookup) {
         var root = boundary.publication().root();
         var declaration = boundary.declaration();
         var deployment = root.deployment();
@@ -81,7 +92,7 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
         return new PaimonAcceptedSnapshotPlacementSource(binding, root.tenant(), root.scope().tableRoot(),
                 new QualifiedTableName(deployment.catalog(), root.schema(),
-                        root.table() + "$" + kind.suffix()).toString());
+                        root.table() + suffix).toString(), lookup);
     }
 
     /** Sign the persistent ownership domain, not the new incarnation created after proof verification. */
@@ -100,17 +111,20 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
                 || admissionDomainId == null
                 || !java.util.UUID.fromString(admissionDomainId).toString().equals(admissionDomainId)
                 || !source.relation().startsWith(catalog.getCatalogName() + ".")
-                || (!source.relation().endsWith("$snapshots") && !source.relation().endsWith("$files")
+                || (source.lookupMorRead() ? source.relation().contains("$")
+                        : !source.relation().endsWith("$snapshots") && !source.relation().endsWith("$files")
                         && !source.relation().endsWith("$partitions"))) {
             throw new IllegalArgumentException("Invalid exact Paimon snapshot history cohort");
         }
         var digest = Sha256Digests.sha256();
-        for (String frame : new String[] {"pangrova-paimon-snapshot-history-v2", catalog.getCatalogName(),
+        String domain = source.lookupMorRead() ? "pangrova-paimon-lookup-mor-read-v1"
+                : "pangrova-paimon-snapshot-history-v2";
+        for (String frame : new String[] {domain, catalog.getCatalogName(),
                 catalog.getCatalogIncarnationId(), Long.toString(catalog.getCatalogRevision()),
                 HexFormat.of().formatHex(checksum.getDigest().toByteArray()), source.tenant(), source.tableRoot(),
                 source.relation(), workerId, admissionDomainId}) {
             Sha256Digests.updateUtf8Frame(digest, frame);
         }
-        return PREFIX + HexFormat.of().formatHex(digest.digest());
+        return (source.lookupMorRead() ? LOOKUP : PREFIX) + HexFormat.of().formatHex(digest.digest());
     }
 }

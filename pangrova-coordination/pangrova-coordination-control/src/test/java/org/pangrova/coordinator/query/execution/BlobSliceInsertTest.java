@@ -19,7 +19,7 @@ class BlobSliceInsertTest {
     @Test
     void replacesOnlyTheSliceAndPreservesTheDestinationOrdinal() {
         var bound = BlobSliceInsert.bind(parser.parse(INSERT + "CAST(5 AS BIGINT), " + SLICE)).orElseThrow();
-        assertThat(bound.slice()).isEqualTo(new BlobSlice("image", 4, 29, 2, 8, 1));
+        assertThat(bound.slice().orElseThrow()).isEqualTo(new BlobSlice("image", 4, 29, 2, 8, 1));
         var items = bound.statement().selectQuery().queries().get(0).selectItems();
         assertThat(((ExpressionItem) items.get(1)).expression()).isInstanceOf(StructConstructor.class);
         assertThat(BlobSliceInsert.bind(bound.statement())).isEmpty();
@@ -30,8 +30,8 @@ class BlobSliceInsertTest {
     void wholeValueHasNoCallerSuppliedLength() {
         var whole = "BLOB_SLICE('image', 4, 29)";
         var bound = BlobSliceInsert.bind(parser.parse(INSERT + "1, " + whole)).orElseThrow();
-        assertThat(bound.slice()).isEqualTo(new BlobSlice("image", 4, 29, 1));
-        assertThat(bound.slice().requestedLength()).isEmpty();
+        assertThat(bound.slice().orElseThrow()).isEqualTo(new BlobSlice("image", 4, 29, 1));
+        assertThat(bound.slice().orElseThrow().requestedLength()).isEmpty();
         assertThat(BlobSliceInsert.bind(parser.parse("SELECT " + whole))).isEmpty();
         for (String invalid : List.of(whole + ", " + SLICE, whole + " FROM frames", "BLOB_SLICE('image', 4, 29, 0)",
                 "BLOB_SLICE('image', 4, NULL)", "BLOB_SLICE('image', 0, 29)", "BLOB_SLICE('image', 4, 29 + 1)")) {
@@ -51,6 +51,33 @@ class BlobSliceInsertTest {
                 slot.replace("CAST(NULL AS VARCHAR)", "'https://example.invalid/object'"))) {
             var invalid = parser.parse(INSERT + expression);
             assertThatIllegalArgumentException().isThrownBy(() -> BlobSliceInsert.retainedFileOrdinal(invalid));
+        }
+    }
+
+    @Test
+    void fileSelectionAdmitsOnlyOneQualifiedPublishedIdentityAndNoLocator() {
+        String id = "e4ce7bae-cc1d-4486-bfe8-032d418fa49d";
+        String file = "BLOB_SLICE('lake.db.source_files', 'attachment', 3, '" + id + "')";
+        var bound = BlobSliceInsert.bind(parser.parse(INSERT + "CAST(1 AS BIGINT), " + file)).orElseThrow();
+        assertThat(bound.slice()).isEmpty();
+        var selection = bound.file().orElseThrow();
+        assertThat(selection.source()).isEqualTo(
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "db", "source_files"));
+        assertThat(selection.field()).isEqualTo("attachment");
+        assertThat(selection.publicationId()).isEqualTo(java.util.UUID.fromString(id));
+        assertThat(selection.version()).isEqualTo(3);
+        assertThat(selection.ordinal()).isOne();
+        assertThat(BlobSliceInsert.retainedFileOrdinal(bound.statement())).isOne();
+        for (String invalid : List.of(file.replace(id, "s3://bucket/object"), file.replace(id, "1-2-3-4-5"),
+                file.replace("lake.db.source_files", "db.source_files"),
+                file.replace("lake.db.source_files", "lake..source_files"),
+                file.replace("attachment", "*"), file.replace("attachment", "uri.path"),
+                file.replace(" 3,", " 0,"), file.replace(" 3,", " 2 + 1,"),
+                file.replace(" 3,", " NULL,"), file.replace("'" + id + "'", "publication_id"),
+                file + " FROM files", file + " WHERE true", file + " LIMIT 1",
+                file + ", " + file, file + ", " + SLICE, SLICE + ", " + file)) {
+            var statement = parser.parse(INSERT + "1, " + invalid);
+            assertThatIllegalArgumentException().isThrownBy(() -> BlobSliceInsert.bind(statement));
         }
     }
 

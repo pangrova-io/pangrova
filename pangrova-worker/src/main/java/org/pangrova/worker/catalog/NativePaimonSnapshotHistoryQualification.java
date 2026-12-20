@@ -10,7 +10,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.jni.NativeCapabilityLoader;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner;
 
-/** Enforces the independently signed receipt-only history role on the original Native Worker. */
+/** Enforces independently signed history and LOOKUP READ cohorts on the original Native Worker. */
 @Internal
 public final class NativePaimonSnapshotHistoryQualification {
     private final String workerId;
@@ -51,7 +51,7 @@ public final class NativePaimonSnapshotHistoryQualification {
         if (request.getExecutionOptions().hasWrite() || request.getOperatorBindingsCount() != 0
                 || request.hasWorkerLocalCopyInput() || request.hasCdcIngest() || request.hasCompactionStage()
                 || request.getSplitsCount() == 0 || request.getSplitsList().stream()
-                        .anyMatch(split -> !PaimonAcceptedSnapshotReadContract.isCandidate(split))) {
+                        .anyMatch(split -> !PaimonAcceptedSnapshotReadContract.needsSignedWorker(split))) {
             throw new IllegalStateException("Expected one original Paimon snapshot history READ scope");
         }
         var scopes = request.getSplitsList().stream()

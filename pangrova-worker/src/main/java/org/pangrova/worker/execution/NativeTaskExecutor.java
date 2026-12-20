@@ -283,7 +283,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                     .prepareOriginallyAdmittedExternal(admission, catalogRuntime);
         }
         if (request.getSplitsList().stream().anyMatch(
-                org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract::isCandidate)) {
+                org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract::needsSignedWorker)) {
             return java.util.Optional.ofNullable(paimonSnapshotHistory).orElseThrow(() ->
                     new IllegalStateException("No qualified original Paimon snapshot history READ owner"))
                     .prepare(request, catalogRuntime);

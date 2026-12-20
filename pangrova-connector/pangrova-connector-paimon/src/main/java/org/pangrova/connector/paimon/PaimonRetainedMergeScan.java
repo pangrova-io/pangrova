@@ -4,6 +4,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.io.DataFileMeta;
 import org.pangrova.common.enums.StorageType;
@@ -22,6 +23,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.DeletionVectorReference;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.LsmLevelDetail;
@@ -38,6 +40,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,13 +52,24 @@ import java.util.function.Supplier;
 final class PaimonRetainedMergeScan {
     private PaimonRetainedMergeScan() {}
 
+    private enum Layout { FIXED, DYNAMIC, LOOKUP }
+
+    static ConnectorReadSelection inspectLookup(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> originalMembers, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
+            Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
+        return inspect(accepted, originalMembers, location, stores, declaration, false, owner, checkpoint,
+                visitor, Layout.LOOKUP);
+    }
+
     static ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> originalMembers, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
             boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
         return inspect(accepted, originalMembers, location, stores, declaration, qualifiedOss, owner, checkpoint,
-                visitor, false);
+                visitor, Layout.FIXED);
     }
 
     static ConnectorReadSelection inspectDynamicHash(PaimonAcceptedRequest accepted,
@@ -64,14 +78,14 @@ final class PaimonRetainedMergeScan {
             boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
         return inspect(accepted, originalMembers, location, stores, declaration, qualifiedOss, owner, checkpoint,
-                visitor, true);
+                visitor, Layout.DYNAMIC);
     }
 
     private static ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> originalMembers, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
             boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
-            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor, boolean dynamic) throws IOException {
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor, Layout layout) throws IOException {
         // Original S3 or the independent qualified OSS logical Native reader. Protected physical
         // locators remain closed until their own full qualification.
         if (location.profile().type() != StorageType.S3
@@ -86,10 +100,10 @@ final class PaimonRetainedMergeScan {
             var snapshot = input.loader().load().orElseThrow();
             var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(), snapshot,
                     input.io(), PaimonManifestClosure.Budget.maximum());
-            var verified = verify(accepted, input, snapshot, bound, dynamic, checkpoint);
+            var verified = verify(accepted, input, snapshot, bound, layout, checkpoint);
             var groups = groups(verified, input, checkpoint);
             long bytes = 0;
-            // Both deduplicating layouts have an exact, complete bucket inventory at this point.
+            // Every logical split owns a complete original bucket. Index and change files are not data.
             long rows = 0;
             for (var entry : groups.entrySet()) {
                 checkpoint.run();
@@ -100,6 +114,10 @@ final class PaimonRetainedMergeScan {
                 }
                 for (var member : entry.getValue()) {
                     bytes = Math.addExact(bytes, member.file().fileSize());
+                    if (rows >= 0 && member.vector() != null) {
+                        var dv = member.vector();
+                        rows = dv.hasCardinality() ? Math.subtractExact(rows, dv.getCardinality()) : -1;
+                    }
                 }
                 visitor.accept(List.of(candidate(publication, verified, declaration, entry.getKey(),
                         entry.getValue())));
@@ -131,7 +149,8 @@ final class PaimonRetainedMergeScan {
         var publication = accepted.accepted();
         owner.accept(publication);
         Runnable checkpoint = () -> owner.accept(publication);
-        var verified = verify(accepted, input, snapshot, bound, dynamic, checkpoint);
+        var verified = verify(accepted, input, snapshot, bound,
+                dynamic ? Layout.DYNAMIC : Layout.FIXED, checkpoint);
         for (var entry : groups(verified, input, checkpoint).entrySet()) {
             checkpoint.run();
             var files = entry.getValue().stream().map(Member::file).toList();
@@ -164,10 +183,11 @@ final class PaimonRetainedMergeScan {
     }
 
     private record MergeInput(FileStoreTable table, PaimonManifestClosure.Selection physical,
-            Map<String, DataFileMeta> sdkFiles, Set<Integer> buckets, List<String> orderedMembers) {}
+            Map<String, DataFileMeta> sdkFiles, Set<Integer> buckets, List<String> orderedMembers,
+            Map<String, DeletionFile> vectors, boolean lookup) {}
 
     private static MergeInput verify(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
-            Snapshot snapshot, PaimonRetainedSchema.Bound bound, boolean dynamic, Runnable checkpoint)
+            Snapshot snapshot, PaimonRetainedSchema.Bound bound, Layout layout, Runnable checkpoint)
             throws IOException {
         var publication = accepted.accepted();
         var expectedKind = switch (accepted.kind()) {
@@ -177,13 +197,22 @@ final class PaimonRetainedMergeScan {
         if (snapshot.id() != publication.snapshot() || snapshot.commitKind() != expectedKind) {
             throw new IOException("Original Paimon merge snapshot differs from its accepted publication");
         }
-        if (dynamic) {
+        if (layout == Layout.LOOKUP) {
+            var selected = PaimonSnapshotCommitPolicy.verifyLookupMorOriginal(
+                    input.head(), snapshot, bound, input.io(), publication, checkpoint).selected();
+            var data = selected.data();
+            return new MergeInput(bound.table(), data.physical(), data.sdkFiles(), data.buckets().keySet(),
+                    selected.completeObjects().stream().map(CatalogObjectMembership.Required::uri).toList(),
+                    data.vectors(), true);
+        }
+        if (layout == Layout.DYNAMIC) {
             var verified = PaimonSnapshotCommitPolicy.dynamicHashPlanningSelection(
                     input.head(), snapshot, bound, input.io(), publication, checkpoint);
             var selected = verified.selected();
             return new MergeInput(bound.table(), selected.physical(), selected.sdkFiles(),
                     selected.dataByBucket().keySet(),
-                    selected.physical().objects().stream().map(CatalogObjectMembership.Required::uri).toList());
+                    selected.physical().objects().stream().map(CatalogObjectMembership.Required::uri).toList(),
+                    Map.of(), false);
         }
         var verified = PaimonSnapshotCommitPolicy.fixedPrimaryKeyReadMembership(
                 input.head(), snapshot, bound, input.io(), checkpoint);
@@ -193,15 +222,37 @@ final class PaimonRetainedMergeScan {
         }
         return new MergeInput(verified.table(), verified.inventory().physical(), verified.inventory().sdkFiles(),
                 verified.inventory().bucketIds(),
-                verified.sealed().receipts().stream().map(CatalogObjectMembership.Receipt::uri).toList());
+                verified.sealed().receipts().stream().map(CatalogObjectMembership.Receipt::uri).toList(),
+                Map.of(), false);
     }
 
-    private record Member(long ordinal, String uri, DataFileMeta file, ExactObjectRevision revision) {}
+    private record Member(long ordinal, String uri, DataFileMeta file, ExactObjectRevision revision,
+            DeletionVectorReference vector, long indexOrdinal) {}
+
+    private static DeletionVectorReference vector(DeletionFile dv, DataFileMeta file,
+            PaimonCatalogAppendSession.AcceptedInput input) throws IOException {
+        var index = input.io().admittedMember(dv.path());
+        var ref = DeletionVectorReference.newBuilder().setOpaqueLocation(dv.path())
+                .setByteOffset(dv.offset()).setByteLength(dv.length()).setPhysicalRows(file.rowCount())
+                .setExactRevision(ObjectRevisionCodec.encode(index.revision()));
+        if (dv.cardinality() != null) ref.setCardinality(dv.cardinality());
+        return ref.build();
+    }
 
     private static Map<Integer, List<Member>> groups(MergeInput verified,
             PaimonCatalogAppendSession.AcceptedInput input, Runnable checkpoint) throws IOException {
         var sdk = verified.sdkFiles();
         var groups = new TreeMap<Integer, List<Member>>();
+        var indexes = new java.util.HashMap<String, Long>();
+        if (!verified.vectors().isEmpty()) {
+            for (var vector : verified.vectors().values()) indexes.put(vector.path(), -1L);
+            long position = 0;
+            for (var uri : verified.orderedMembers()) {
+                checkpoint.run();
+                indexes.replace(uri, position++);
+            }
+            if (indexes.containsValue(-1L)) throw new IOException("Missing accepted LOOKUP index ordinal");
+        }
         long ordinal = 0;
         for (var uri : verified.orderedMembers()) {
             checkpoint.run();
@@ -219,7 +270,9 @@ final class PaimonRetainedMergeScan {
                 if (group.size() >= PaimonRetainedFileRead.MAX_BATCH) {
                     throw new IOException("Paimon logical bucket exceeds its original membership batch limit");
                 }
-                group.add(new Member(ordinal, uri, meta, input.io().admittedMember(uri).revision()));
+                var dv = verified.vectors().get(uri);
+                group.add(new Member(ordinal, uri, meta, input.io().admittedMember(uri).revision(),
+                        dv == null ? null : vector(dv, meta, input), dv == null ? -1 : indexes.get(dv.path())));
             }
             ordinal++;
         }
@@ -244,10 +297,16 @@ final class PaimonRetainedMergeScan {
                 .setBucketId(bucket).setSnapshotId(publication.snapshot()).setNeedsMerge(true)
                 .addAllPrimaryKeys(verified.table().primaryKeys())
                 .setMergeEngine(PaimonMergeEngine.PAIMON_MERGE_ENGINE_DEDUPLICATE)
-                .setChangelogProducer(PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE)
+                .setDeletionVectorsEnabled(verified.lookup())
+                .setChangelogProducer(verified.lookup() ? PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_LOOKUP
+                        : PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE)
                 .setMergePolicy(PaimonMergePolicy.getDefaultInstance());
         var levels = new TreeMap<Integer, LsmLevelDetail.Builder>(Comparator.reverseOrder());
+        var ordinals = new ArrayList<Long>();
+        var indexes = new LinkedHashMap<String, Long>();
         for (var member : members) {
+            ordinals.add(member.ordinal());
+            if (member.vector() != null) indexes.put(member.vector().getOpaqueLocation(), member.indexOrdinal());
             var ref = file(member);
             var level = levels.computeIfAbsent(member.file().level(), id ->
                     LsmLevelDetail.newBuilder().setLevel(id));
@@ -261,18 +320,21 @@ final class PaimonRetainedMergeScan {
         var split = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput("paimon", source,
                 Long.toString(publication.snapshot()), first.uri(), first.uri(), 0, first.file().fileSize(),
                 Map.of(), detail)).toBuilder().setCatalog(PaimonRetainedNativeSplit.catalog(root, declaration)).build();
-        return new PaimonRetainedFileRead.Candidate(members.stream().map(Member::ordinal).toList(),
+        ordinals.addAll(indexes.values());
+        return new PaimonRetainedFileRead.Candidate(ordinals,
                 ExactSourceReadContract.attach(split, first.revision()));
     }
 
     private static PhysicalFileReference file(Member member) {
         var file = member.file();
+        var scan = PhysicalFileScanDetail.newBuilder().setFileSchemaId(file.schemaId())
+                .setPhysicalRows(file.rowCount()).setRowEnd(file.rowCount())
+                .setSchemaEvolution(SchemaEvolution.getDefaultInstance());
+        if (member.vector() != null) scan.setDeletionVector(member.vector());
         return PhysicalFileReference.newBuilder().setOpaqueLocation(member.uri())
                 .setFileFormat(FileFormat.FILE_FORMAT_PARQUET).setFileSize(file.fileSize())
                 .setMinSequenceNumber(file.minSequenceNumber()).setMaxSequenceNumber(file.maxSequenceNumber())
-                .setScan(PhysicalFileScanDetail.newBuilder().setFileSchemaId(file.schemaId())
-                        .setPhysicalRows(file.rowCount()).setRowEnd(file.rowCount())
-                        .setSchemaEvolution(SchemaEvolution.getDefaultInstance()))
+                .setScan(scan)
                 .setExactRevision(ObjectRevisionCodec.encode(member.revision())).build();
     }
 }

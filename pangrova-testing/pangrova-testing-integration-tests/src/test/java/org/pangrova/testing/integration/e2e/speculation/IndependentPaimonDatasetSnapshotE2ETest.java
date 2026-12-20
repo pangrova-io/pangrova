@@ -256,9 +256,10 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         var result = new ArrayList<ManifestRow>();
         try (var rows = builder.newRead().createReader(builder.newScan().plan()).toCloseableIterator()) {
             while (rows.hasNext()) {
-                var row = converter.convert(rows.next());
-                String name = files ? Path.of((String) row[columns.indexOf("file_path")]).getFileName().toString()
-                        : (String) row[columns.indexOf("partition")];
+                var original = rows.next();
+                String label = original.getString(columns.indexOf(files ? "file_path" : "partition")).toString();
+                String name = files ? Path.of(label).getFileName().toString() : label;
+                var row = converter.convert(original);
                 result.add(new ManifestRow(name, (Long) row[columns.indexOf("record_count")],
                         (Long) row[columns.indexOf("file_size_in_bytes")],
                         files ? 1L : ((Number) row[columns.indexOf("file_count")]).longValue(),

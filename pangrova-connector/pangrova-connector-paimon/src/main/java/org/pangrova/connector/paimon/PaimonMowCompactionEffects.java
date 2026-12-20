@@ -245,7 +245,7 @@ final class PaimonMowCompactionEffects {
         return new IndexEffects(removed, added, vectors);
     }
 
-    private static Map<String, DeletionFile> vectors(FileStoreTable table, int bucket, IndexFileMeta index,
+    static Map<String, DeletionFile> vectors(FileStoreTable table, int bucket, IndexFileMeta index,
             Map<String, DataFileMeta> files, Runnable checkpoint) throws IOException {
         String path = indexPath(table, bucket, index);
         var result = new HashMap<String, DeletionFile>();

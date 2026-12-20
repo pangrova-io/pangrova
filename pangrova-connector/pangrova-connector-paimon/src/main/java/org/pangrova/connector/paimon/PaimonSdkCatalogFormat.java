@@ -61,7 +61,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     private static final Set<String> MOW_OPTIONS = Set.of(
             "deletion-vectors.enabled", "deletion-vectors.merge-on-read");
     private static final Set<String> OPTIONS = Set.of("primary-key", "partition-by", "bucket", "bucket-key",
-            "file.format", "manifest.merge-min-count", "write-only");
+            "file.format", "manifest.merge-min-count", "write-only", "changelog-producer");
     private static final PaimonCatalogAppendSession.Limits LIMITS = new PaimonCatalogAppendSession.Limits(
             256L * 1024 * 1024, PaimonWriteStage.MAX_SPOOL_BYTES, 64L * 1024 * 1024,
             4096, PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS,
@@ -189,11 +189,16 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 definition.typedColumns(), options);
         var schema = TableSchema.create(0, PaimonSchemaBuilder.buildPaimonSchema(declaration));
         boolean vectors = options.keySet().stream().anyMatch(MOW_OPTIONS::contains);
-        if ((vectors || options.containsKey("write-only")) && !PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(schema)
+        if (options.containsKey("changelog-producer")) {
+            if (!PaimonFixedPrimaryKeyWriteEffect.managedLookupMor(schema, tableRoot)) {
+                throw new IllegalArgumentException("Expected a fixed write-only S3 LOOKUP merge-on-read declaration");
+            }
+        } else if ((vectors || options.containsKey("write-only"))
+                && !PaimonFixedPrimaryKeyWriteEffect.writeOnlyMow(schema)
                 && (vectors || !PaimonFixedSequenceCompaction.managed(schema))) {
             throw new IllegalArgumentException("Expected fixed write-only append or primary-key MOW declaration");
         }
-        requireIssuedSchema(schema);
+        requireIssuedSchema(schema, tableRoot);
         // The SDK builder and decoder can iterate options in different orders. Freeze
         // the SDK-reopenable wire once, before enrollment, never rewrite a retained seed.
         String json = JsonSerdeUtil.toJson(TableSchema.fromJson(JsonSerdeUtil.toJson(schema)));
@@ -217,10 +222,12 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         return new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options())).bucket();
     }
 
-    private static void requireIssuedSchema(TableSchema schema) {
+    private static void requireIssuedSchema(TableSchema schema, String originalUri) {
         if (schema.primaryKeys().isEmpty()) {
             requireInitial(schema);
-        } else if (!PaimonFixedPrimaryKeyWriteEffect.supportsIssuedInsert(schema)) {
+        } else if (!PaimonFixedPrimaryKeyWriteEffect.supportsIssuedInsert(schema)
+                || (PaimonManifestClosure.supportsLookupMor(schema)
+                    && !PaimonFixedPrimaryKeyWriteEffect.managedLookupMor(schema, originalUri))) {
             throw new IllegalArgumentException(
                     "Initial Paimon primary-key declaration is outside its fixed SDK cohort");
         }
@@ -270,7 +277,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             throw new IllegalArgumentException("Paimon output belongs to another deployment or storage scope");
         }
         var schema = TableSchema.fromJson(selection.seed().json());
-        requireIssuedSchema(schema);
+        requireIssuedSchema(schema, root.scope().tableRoot());
         if (!"INSERT".equals(writeMode) && (selection.snapshot() <= 0
                 || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema))) {
             throw new IllegalArgumentException("Expected existing exact fixed-primary-key Paimon mutation");
@@ -326,7 +333,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
 
     @Override public void requireSeedOutput(JournalIntent intent, PaimonInitialSchema seed) {
         var schema = TableSchema.fromJson(seed.json());
-        requireIssuedSchema(schema);
+        requireIssuedSchema(schema, seed.objectUri());
         var handle = PaimonWriteLifecycle.boundHandle(PaimonWriteLifecycle.parseWriteBinding(intent.outputWire()));
         if (!handle.writeMode().equals(intent.writeMode())
                 || !handle.authoritativeAppend().orElseThrow().seed().equals(seed)
@@ -340,7 +347,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
 
     @Override public boolean requiresSingleIssuedWriter(PaimonInitialSchema seed) {
         var schema = TableSchema.fromJson(seed.json());
-        requireIssuedSchema(schema);
+        requireIssuedSchema(schema, seed.objectUri());
         return !schema.primaryKeys().isEmpty() || PaimonFixedSequenceCompaction.managed(schema);
     }
 
@@ -455,7 +462,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             PaimonAppendAuthority authority, Map<String, String> resolvedCatalog, Path drafts, Publisher publisher)
             throws Exception {
         var schema = TableSchema.fromJson(seed.json());
-        requireIssuedSchema(schema);
+        requireIssuedSchema(schema, plan.root().scope().tableRoot());
         if (!schema.partitionKeys().isEmpty()
                 || !Sha256Digests.equalSha256(seed.fingerprint(), plan.root().schemaFingerprint())
                 || !seed.json().equals(JsonSerdeUtil.toJson(schema))) {
@@ -575,7 +582,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 && PaimonManifestClosure.supportsLookupMor(schema);
         if (!acceptedRead
                 || (!lookupMaintenance && !qualifiedDynamicHash(schema) && !PaimonRetainedMowScan.supports(schema))) {
-            requireIssuedSchema(schema);
+            requireIssuedSchema(schema, root.scope().tableRoot());
         }
         String expectedUri = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new org.apache.paimon.fs.Path(root.scope().tableRoot()), root.branch())

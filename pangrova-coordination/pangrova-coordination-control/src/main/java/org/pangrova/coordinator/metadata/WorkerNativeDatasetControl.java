@@ -846,7 +846,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     scanOriginalOssSelectedManifest(snapshot, afterPartitionId, pageSize, budget,
                             execution, context, worker));
         }
-        return scan(session, snapshot, afterPartitionId, pageSize, budget, Optional.empty()).page();
+        return scan(session, snapshot, afterPartitionId, pageSize, budget,
+                Optional.empty(), Optional.empty(), false).page();
     }
 
     @Override
@@ -864,7 +865,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                             && proof.supportsInventory(candidate.capabilityInventory()))
                     .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                     .orElseThrow(NativeDatasetWorkerUnavailableException::new);
-            var observed = scan(session, snapshot, OptionalLong.empty(), 1, budget, Optional.of(worker));
+            var observed = scanFields(session, snapshot, budget, worker);
             if (!dependencies.currentGeneratedSourceQualification().filter(proof::equals).isPresent()
                     || dependencies.workers().get().stream().noneMatch(current ->
                             current.healthState() == HealthState.ACTIVE
@@ -889,7 +890,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         try (var ignored = query.enterOperation()) {
             var lease = mutationLease(query, query.queryId());
             var producer = mutationProducer();
-            var observed = scan(session, snapshot, OptionalLong.empty(), 1, budget, Optional.of(producer));
+            var observed = scanFields(session, snapshot, budget, producer);
             currentOriginalReadWorker(producer);
             lease.requireCurrent().run();
             return observed.schema().orElseThrow();
@@ -910,16 +911,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private record ScanObservation(org.pangrova.connector.api.metadata.NativeDatasetScanPage page,
             Optional<NativeDatasetOriginalSchema> schema, Optional<LanceSelectedStableRows> rows) {}
 
-    private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
-            java.util.OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
-            Optional<WorkerInfo> originalFieldObserver) {
-        return scan(session, snapshot, afterPartitionId, pageSize, budget, originalFieldObserver, Optional.empty());
-    }
-
-    private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
-            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
-            Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection) {
-        return scan(session, snapshot, afterPartitionId, pageSize, budget, observer, selection, observer.isPresent());
+    // Worker placement and observation shape are independent. Schema inspection alone requests
+    // original fields, which are valid only on the first single-partition page.
+    private ScanObservation scanFields(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            SplitPlanningBudget budget, WorkerInfo observer) {
+        return scan(session, snapshot, OptionalLong.empty(), 1, budget, Optional.of(observer), Optional.empty(), true);
     }
 
     private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
@@ -942,7 +938,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         .setDigest(ByteString.copyFrom(schemaFingerprint)))
                 .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
                 .setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent())
-                .setIncludeOriginalFields(includeOriginalFields && selection.isEmpty());
+                .setIncludeOriginalFields(includeOriginalFields);
         selection.ifPresent(request::setDeleteSelection);
         afterPartitionId.ifPresent(request::setAfterPartitionId);
         return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, observer);
@@ -951,7 +947,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private ScanObservation executeScan(
             AcceptedSourceSnapshot snapshot, java.util.OptionalLong afterPartitionId,
             int pageSize, SplitPlanningBudget budget, CatalogExecutionBinding binding,
-            DatasetScanPartitionsRequest.Builder request, Optional<WorkerInfo> originalFieldObserver) {
+            DatasetScanPartitionsRequest.Builder request, Optional<WorkerInfo> observer) {
         int grant = 0;
         boolean entered = false;
         try {
@@ -971,7 +967,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             long deadline = scanDeadline(budget);
             var scan = request.setDeadlineEpochMs(deadline).build();
             var command = command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, scan);
-            var worker = originalFieldObserver.map(WorkerNativeDatasetControl::workerEndpoint)
+            var worker = observer.map(WorkerNativeDatasetControl::workerEndpoint)
                     .orElseGet(this::endpoint);
             budget.check(0);
             entered = true;
@@ -3046,7 +3042,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         && sameScalarIndexProcess(candidate, observer.worker()) && qualified.qualifies(candidate, true))
                 .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
         var page = scan(session, original, OptionalLong.empty(), fragments, SplitPlanningBudget.standard(),
-                Optional.of(worker)).page();
+                Optional.of(worker), Optional.empty(), false).page();
         var current = dependencies.requireScalarIndexQualification();
         if (current.mode() != mode || current.segmentCount() != indexed
                 || dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeScalarIndexWorker)
@@ -3278,7 +3274,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         NativeDatasetMutationCodec.completeReceipts(base.reference(), sources)).build();
                 lease.requireCurrent().run();
                 var rows = scan(session, base.reference(), OptionalLong.empty(), 1, SplitPlanningBudget.standard(),
-                        Optional.of(producer), Optional.of(selection)).rows().orElseThrow();
+                        Optional.of(producer), Optional.of(selection), false).rows().orElseThrow();
                 currentOriginalReadWorker(producer);
                 lease.requireCurrent().run();
                 if (rows.getVisibleRows() != base.table().rows()) {

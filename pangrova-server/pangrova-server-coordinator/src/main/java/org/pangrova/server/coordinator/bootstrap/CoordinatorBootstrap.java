@@ -331,7 +331,7 @@ public final class CoordinatorBootstrap {
             if (installedCompaction == null) {
                 throw new IllegalStateException("Retained FILE requires the existing authenticated stage listener");
             }
-            query.installRetainedStageFileRead(retainedStageFileRead);
+            query.installRetainedStageFileRead(retainedStageFileRead, nativeDatasetControl);
         }
         if (installedCompaction != null) {
             query.prepareQualifiedCompactionRecovery(installedCompaction, paimonCatalogFactory);

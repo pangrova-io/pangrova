@@ -449,10 +449,13 @@ and the Native terminal receipt for the exact fragment in the pending write.
 The verified output handle supplies the column order. Values come from the
 issued plan, never the submitted SQL text or a reported task counter.
 
-The gate accepts typed literal rows with an optional ordinal projection.
-It allows signed integer widening and decimal precision widening at the same
-scale. The plan limit is 1 MiB. Input, projection and output together may
-use up to 65,536 cells. Projected strings have a combined limit of 1,048,576
+The gate accepts typed literal rows, ordinal projections and `UNION ALL`
+over literal branches with matching physical types. It counts duplicates.
+Every branch must qualify in the same elected task. An unverified branch or
+a deduplicating union leaves the entire append outside the candidate count.
+The gate allows signed integer widening and decimal precision widening at the same
+scale. The plan limit is 1 MiB and nesting is limited to 32 levels.
+All branches share a budget of 65,536 cells for input, projections and output. Projected strings have a combined limit of 1,048,576
 UTF-16 code units, including repeated fields.
 
 | Output type | Candidate checks |

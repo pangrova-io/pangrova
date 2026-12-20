@@ -134,12 +134,18 @@ a matching qualified Worker are required. Neither this role nor the Lance OSS
 role enables public Dataset serving.
 
 The independent `PAIMON_SNAPSHOT_HISTORY` role uses between 1 and 32
-`PAIMON211:S3:ACCEPTED_HISTORY_V2:<lowercase SHA-256>` values from the
-acceptance report. The digest binds the catalog deployment, tenant, original S3
-root, snapshot relation, Worker ID and admission domain. The Coordinator and
-Worker also verify the Native inventory and current Worker identity. A logical
-OSS read proof cannot qualify S3 snapshot history. Storage and table permissions
-remain necessary.
+signed cohorts from the acceptance report. The digest binds the catalog
+deployment, tenant, original S3 root, relation, Worker ID and admission domain.
+
+- `PAIMON211:S3:ACCEPTED_HISTORY_V2:<lowercase SHA-256>` names a metadata
+  relation such as `$snapshots`.
+- `PAIMON211:S3:LOOKUP_MOR_READ_V1:<lowercase SHA-256>` names the base table
+  for [LOOKUP row reads](../getting-started/connectors/paimon.md#reading-an-accepted-lookup-snapshot-on-s3).
+
+Each purpose uses a separate digest. A metadata or compaction proof cannot
+authorize a LOOKUP row read. The Coordinator and Worker verify the Native
+inventory and current Worker identity. An OSS read proof cannot qualify
+either S3 route. Storage and table permissions remain necessary.
 
 For a sealed managed Lance Blob on OSS, supply a separate
 `OSS_RETAINED_BLOB_READ` proof with exactly one cohort

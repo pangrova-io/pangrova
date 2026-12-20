@@ -127,6 +127,12 @@ final class JdbcSourceExactClosures {
         if (!org.pangrova.protocol.catalog.LanceOrdinaryPublication.updatesStableRows(publication.operation())) {
             return List.of();
         }
+        if (StorageObjectScope.requireRemoteProvider(base.datasetUri()) == StorageType.OSS) {
+            // The ordinary OSS role has no index retirement authority. Only an original DATA-only
+            // parent may inherit its retained files. Never ask the S3 index owner to interpret OSS.
+            requireOrdinaryOssParent(connection, base);
+            return List.of();
+        }
         var original = JdbcAcceptedLanceIndex.find(connection, publication.reservation().base().key(), base,
                 Optional.empty(), "CREATE_SCALAR_INDEX");
         if (original.isEmpty()) return List.of();
@@ -137,6 +143,23 @@ final class JdbcSourceExactClosures {
         var retained = selectAcceptedMembers(connection, base, coverage.requiredMembers());
         coverage.requireOriginalMembers(retained.receipts());
         return coverage.indexMembers().stream().map(member -> relativePath(base.datasetUri(), member)).toList();
+    }
+
+    private static void requireOrdinaryOssParent(Connection connection, AcceptedSourceSnapshot base)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM iceberg_object_owners o
+                WHERE o.fingerprint=? AND o.ordinary_publication_fingerprint=o.fingerprint
+                    AND NOT EXISTS (SELECT 1 FROM managed_source_exact_closure_members m
+                        WHERE m.fingerprint=o.fingerprint AND m.relative_path NOT LIKE 'data/%.lance')
+                """)) {
+            query.setString(1, base.membershipId());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) {
+                    throw new IllegalStateException("Stable OSS mutation requires an ordinary DATA-only parent");
+                }
+            }
+        }
     }
 
     private static void copyRetainedData(Connection connection, String fingerprint, String invocation,

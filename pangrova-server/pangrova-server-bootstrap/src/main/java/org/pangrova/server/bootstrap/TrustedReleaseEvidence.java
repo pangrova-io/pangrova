@@ -164,7 +164,8 @@ public final class TrustedReleaseEvidence {
                 }
             }
             if (role == TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY && cohorts.stream()
-                    .anyMatch(cohort -> !cohort.matches("PAIMON211:S3:ACCEPTED_HISTORY_V2:[0-9a-f]{64}"))) {
+                    .anyMatch(cohort -> !cohort.matches(
+                            "PAIMON211:S3:(ACCEPTED_HISTORY_V2|LOOKUP_MOR_READ_V1):[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent Paimon snapshot history cohorts");
             }
             if (role == TrustedReleaseRole.ICEBERG_V161_OSS_READ_PLANNING && cohorts.stream()

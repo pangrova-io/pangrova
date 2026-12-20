@@ -276,7 +276,8 @@ final class QueryBootstrap {
         recoveredTaskDrains.installCompactionRecovery(compactionRecovery);
     }
 
-    synchronized void installRetainedStageFileRead(CoordinatorRetainedStageFileDeployment deployment) {
+    synchronized void installRetainedStageFileRead(CoordinatorRetainedStageFileDeployment deployment,
+            NativeDatasetControlBootstrap catalogs) {
         requireWorkerCompactionAvailable();
         if (retainedStageFileRuns != null || remoteTaskDispatcher == null) {
             throw new IllegalStateException("Retained FILE query owner already installed or unavailable");
@@ -287,7 +288,8 @@ final class QueryBootstrap {
         retainedStageFileQueryRead = new RetainedStageFileQueryRead(issuer, deployment.worker(), runs,
                 workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
                 queryDispatcher, remoteTaskDispatcher);
-        nativeReadReceiptPorts.bindRetainedFileWriter(deployment.worker());
+        nativeReadReceiptPorts.bindRetainedFileWriter(deployment.worker(),
+                coordinationService::requireExecutionAnchor, catalogs::catalogAuthority);
         retainedStageFileRuns = runs;
     }
 

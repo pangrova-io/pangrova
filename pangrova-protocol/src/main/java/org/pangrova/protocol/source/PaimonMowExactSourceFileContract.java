@@ -84,7 +84,7 @@ final class PaimonMowExactSourceFileContract {
         }
     }
 
-    private static void requireSidecar(DataSplit split, ExactObjectRevision primary, DeletionVectorReference vector,
+    static void requireSidecar(DataSplit split, ExactObjectRevision primary, DeletionVectorReference vector,
             long physicalRows) {
         if (!vector.hasExactRevision() || vector.getByteOffset() < 0 || vector.getByteLength() < 4
                 || vector.getByteLength() > MAX_VECTOR_BYTES || vector.getPhysicalRows() != physicalRows

@@ -111,6 +111,47 @@ class PaimonServingAppendPlanningTest {
         assertThatThrownBy(() -> metadata.beginInsert(caller, table)).hasMessageContaining("read-only");
     }
 
+    @Test
+    void managedLookupAppendDoesNotAuthorizeReadsOrOtherMutations() {
+        var properties = Map.of("primary-key", "id", "bucket", "1", "write-only", "true",
+                "changelog-producer", "lookup", "deletion-vectors.enabled", "true",
+                "deletion-vectors.merge-on-read", "true", "manifest.merge-min-count", "1000");
+        var selected = selected(properties);
+        var format = new PaimonSdkCatalogFormat();
+        assertThat(format.requiresSingleIssuedWriter(selected.seed())).isTrue();
+        var connection = connector(new AtomicReference<>(selected), true);
+        var caller = session();
+        var metadata = connection.getMetadata(caller);
+        var handle = metadata.getTableHandle(caller, TABLE);
+        assertThat(metadata.supportsOriginalSdkInsert(caller, handle)).isTrue();
+        assertThat(metadata.supportsOriginalSdkDelete(caller, handle)).isFalse();
+        assertThat(metadata.supportsOriginalSdkMerge(caller, handle)).isFalse();
+        assertThatThrownBy(() -> metadata.getTableStatistics(caller, handle))
+                .isInstanceOf(SecurityException.class).hasMessageContaining("LOOKUP metadata requires");
+        var output = (PaimonOutputTableHandle) metadata.beginInsert(caller, handle);
+        assertThat(output.authoritativeAppend().orElseThrow().parent()).contains(selected.publication());
+        assertThat(output.writeMode()).isEqualTo("INSERT");
+        assertThatThrownBy(() -> metadata.beginInsert(caller, handle.withTimeTravelSnapshot("4")))
+                .hasMessageContaining("historical selection");
+        assertThatThrownBy(() -> connection.getSplitManager().getSplits(
+                org.pangrova.connector.api.transaction.ConnectorTransactionHandle.empty(), caller, handle,
+                org.pangrova.connector.api.metadata.DynamicFilter.ALL,
+                org.pangrova.connector.api.metadata.Constraint.EMPTY))
+                .hasMessageContaining("does not authorize ordinary row reads");
+        for (String name : List.of("write-only", "deletion-vectors.enabled",
+                "deletion-vectors.merge-on-read", "changelog-producer", "primary-key")) {
+            var incomplete = new java.util.HashMap<>(properties);
+            incomplete.remove(name);
+            assertThatThrownBy(() -> selected(incomplete)).isInstanceOf(IllegalArgumentException.class);
+        }
+        var invalid = new java.util.HashMap<>(properties);
+        invalid.put("changelog-producer", "input");
+        assertThatThrownBy(() -> selected(invalid)).hasMessageContaining("S3 LOOKUP");
+        assertThatThrownBy(() -> format.initialSchema(new ConnectorTableMetadata(TABLE, List.of("id"),
+                List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)), properties),
+                "oss://fixture-bucket/warehouse/events")).hasMessageContaining("S3 LOOKUP");
+    }
+
     private static PaimonServingCatalog.Selected selected() {
         return selected(Map.of("bucket", "2", "bucket-key", "id"));
     }
@@ -135,12 +176,26 @@ class PaimonServingAppendPlanningTest {
     }
 
     private static PaimonServingConnector connector(AtomicReference<PaimonServingCatalog.Selected> state) {
-        // Selection is the only permitted host interaction: this is planning, not a pin, write or publication.
+        return connector(state, false);
+    }
+
+    private static PaimonServingConnector connector(AtomicReference<PaimonServingCatalog.Selected> state,
+            boolean lookup) {
+        // Only catalog selection and role checks are allowed before a read hold or write admission.
         var host = (PaimonServingCatalog) Proxy.newProxyInstance(PaimonServingCatalog.class.getClassLoader(),
                 new Class<?>[] {PaimonServingCatalog.class}, (instance, method, arguments) -> {
+                    if (lookup && method.getName().equals("supportsLookupMorRead")) {
+                        assertThat(arguments[0]).isEqualTo(state.get());
+                        return false;
+                    }
                     if (!method.getName().equals("select")) throw new AssertionError(method);
                     assertThat(arguments[0]).isEqualTo(new SourceTableKey("tenant", TABLE));
-                    assertThat(arguments[1]).isEqualTo(OptionalLong.empty());
+                    if (lookup) {
+                        assertThat(arguments[1]).isIn(OptionalLong.empty(),
+                                OptionalLong.of(state.get().publication().snapshot()));
+                    } else {
+                        assertThat(arguments[1]).isEqualTo(OptionalLong.empty());
+                    }
                     return Optional.of(state.get());
                 });
         return new PaimonServingConnector("lake", Map.of(), Optional.of(host), Optional.empty(), ignored -> {

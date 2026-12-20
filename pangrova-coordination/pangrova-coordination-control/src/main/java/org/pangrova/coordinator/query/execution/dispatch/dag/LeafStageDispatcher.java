@@ -594,7 +594,7 @@ final class LeafStageDispatcher {
             return Optional.of(worker -> retainedReadPlacement.supportsOssMutationTarget(
                     first, input.session().tenantId(), worker));
         }
-        if (splits.stream().noneMatch(PaimonAcceptedSnapshotReadContract::isCandidate)) {
+        if (splits.stream().noneMatch(PaimonAcceptedSnapshotReadContract::needsSignedWorker)) {
             return paimonOssLogicalPlacement(input, prepared, partition);
         }
         if (input.writeConfig() != null || input.indexReadWorker().isPresent()
@@ -602,10 +602,10 @@ final class LeafStageDispatcher {
             throw new IllegalArgumentException("Paimon snapshot history requires its original READ stage");
         }
         var tenant = input.session().tenantId();
-        var history = splits.stream().filter(PaimonAcceptedSnapshotReadContract::isCandidate)
+        var history = splits.stream().filter(PaimonAcceptedSnapshotReadContract::needsSignedWorker)
                 .map(split -> PaimonAcceptedSnapshotReadContract.placementSource(split, tenant)).distinct().toList();
         if (history.size() != 1 || splits.stream()
-                .anyMatch(split -> !PaimonAcceptedSnapshotReadContract.isCandidate(split))) {
+                .anyMatch(split -> !PaimonAcceptedSnapshotReadContract.needsSignedWorker(split))) {
             throw new IllegalArgumentException("Paimon snapshot history placement requires one original READ scope");
         }
         return Optional.of(worker -> retainedReadPlacement.supportsPaimonSnapshotHistory(history.get(0), worker));

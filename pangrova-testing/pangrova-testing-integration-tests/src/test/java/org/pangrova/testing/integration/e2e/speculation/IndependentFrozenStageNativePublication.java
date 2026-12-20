@@ -49,6 +49,7 @@ final class IndependentFrozenStageNativePublication {
 
     static void exercise(Path root, IndependentStageStorage storage, IndependentLocalProcesses processes)
             throws Exception {
+        processes.enableSecondTenant();
         processes.allowCatalog(CATALOG, "default");
         processes.configureStageStorage(storage);
         processes.enableOrdinaryWriteReceipts();
@@ -203,14 +204,75 @@ final class IndependentFrozenStageNativePublication {
                 processes.coordinatorReceiptReady(root.resolve(FrozenStageCoordinatorFixtureMain.RETAINED_SUBMITTED))
                         && PublishedLanceSchemaOracle.retainedFileCommitted(db, execution, source.fingerprint()));
         PublishedLanceSchemaOracle.verifyFileCopy(db, CATALOG, storage,
-                root.resolve("copied-file-snapshot"), source, execution, original);
+                root.resolve("copied-file-snapshot"), source, execution, original, 2);
+        String statementSql = "INSERT INTO " + table + " SELECT CAST(303 AS BIGINT), BLOB_SLICE('"
+                + CATALOG + ".default." + TABLE + "', '" + COLUMN + "', " + source.version()
+                + ", '" + reference.publicationId() + "')";
+        var command = processes.command(statementSql, flight);
+        Awaitility.await("SQL copy of the original FILE and retirement of both reads").atMost(TIMEOUT)
+                .until(() -> PublishedLanceSchemaOracle.retainedFileCommitted(
+                        db, command.queryId(), source.fingerprint()));
+        PublishedLanceSchemaOracle.verifyFileCopy(db, CATALOG, storage,
+                root.resolve("sql-copied-file-snapshot"), source, command.queryId(), original, 3);
+        rejectUnauthorizedCopies(processes, statementSql, reference.publicationId(), source.fingerprint());
         try (var connection = processes.openJdbc(); var statement = connection.createStatement();
                 var rows = statement.executeQuery("SELECT id FROM " + table + " ORDER BY id")) {
             assertThat(rows.next()).isTrue();
             assertThat(rows.getLong(1)).isEqualTo(101);
             assertThat(rows.next()).isTrue();
             assertThat(rows.getLong(1)).isEqualTo(202);
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(303);
             assertThat(rows.next()).isFalse();
+        }
+    }
+
+    private static void rejectUnauthorizedCopies(IndependentLocalProcesses processes, String sql,
+            UUID publication, String fingerprint) throws Exception {
+        var db = processes.metadataDataSource();
+        var tables = new JdbcTableControlStore(db);
+        var table = tables.find(CATALOG, "default", TABLE).orElseThrow().tableId();
+        var filters = new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(db);
+        var masks = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(db);
+        long held = filePins(db, fingerprint);
+        try (var other = processes.openSecondTenantJdbc(); var peer = other.createStatement()) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> peer.execute(sql))
+                    .isInstanceOf(java.sql.SQLException.class);
+        }
+        try (var connection = processes.openJdbc(); var client = connection.createStatement()) {
+            for (var invalid : List.of(sql.replace(publication.toString(), UUID.randomUUID().toString()),
+                    sql.replace("'" + COLUMN + "'", "'unknown_field'"))) {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.execute(invalid))
+                        .isInstanceOf(java.sql.SQLException.class);
+            }
+            filters.savePolicy(new org.pangrova.security.api.rowfilter.RowPolicy(0, "hide_files", CATALOG,
+                    "default", TABLE, "FALSE", List.of(), true, 1, table));
+            var policy = filters.getPolicies(table).stream().filter(item -> item.policyName().equals("hide_files"))
+                    .findFirst().orElseThrow();
+            try {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.execute(sql))
+                        .isInstanceOf(java.sql.SQLException.class);
+            } finally {
+                filters.deletePolicy(policy.policyId());
+            }
+            masks.saveColumnMask(new org.pangrova.security.api.mask.ColumnMask(0, "mask_files", CATALOG,
+                    "default", TABLE, COLUMN, "NULL", List.of(), List.of(), true, table));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.execute(sql))
+                    .isInstanceOf(java.sql.SQLException.class);
+        }
+        assertThat(filePins(db, fingerprint)).isEqualTo(held);
+    }
+
+    private static long filePins(javax.sql.DataSource db, String fingerprint) throws java.sql.SQLException {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT count(*) FROM managed_source_retained_snapshot_pins
+                WHERE owner_namespace LIKE 'stage-file-read:%' AND fingerprint=?
+                """)) {
+            query.setString(1, fingerprint);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getLong(1);
+            }
         }
     }
 

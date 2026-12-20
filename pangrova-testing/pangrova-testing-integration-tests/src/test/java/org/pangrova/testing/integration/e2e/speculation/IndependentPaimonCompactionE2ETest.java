@@ -1,8 +1,14 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.table.FileStoreTable;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -14,6 +20,16 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
 
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -36,6 +52,228 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     void fixedWriteOnlyMowPublishesPendingKeysThroughWorkerCompaction(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path reports) throws Exception {
         runRewrite(reports, true, IndependentPaimonCompactionE2ETest::verifyMow);
+    }
+
+    @Test
+    void signedLookupMorReadsMergedAndHistoricalRowsFromOriginalVersions(
+            @org.junit.jupiter.api.io.TempDir Path reports) throws Exception {
+        runLookup(reports, false);
+    }
+
+    @Test
+    void signedLookupMorReopensTheOriginalVectorAndItsCompactedBase(
+            @org.junit.jupiter.api.io.TempDir Path reports) throws Exception {
+        runLookup(reports, true);
+    }
+
+    private static void runLookup(Path reports, boolean compact) throws Exception {
+        try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
+            try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                    .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                            AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
+                processes.allowCatalog("lake", "db");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
+                processes.enrollPaimonCompaction("lake", unqualifiedCreate(processes, reports, "lake"));
+                verifyLookup(processes, objects, reports, compact);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Paimon LOOKUP diagnostics at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyLookup(IndependentLocalProcesses processes, S3Client objects, Path reports,
+            boolean compact)
+            throws Exception {
+        processes.command(create("lake", ",'write-only'='true','changelog-producer'='lookup',"
+                + "'deletion-vectors.enabled'='true','deletion-vectors.merge-on-read'='true'"), FLIGHT);
+        var db = processes.metadataDataSource();
+        var catalog = new PostgresCatalogDeploymentRepository(db)
+                .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
+        var serving = new JdbcPaimonServingCatalog(db, catalog.deployment());
+        processes.command("INSERT INTO " + TABLE + " VALUES (1, 1111), (2, 2222)", FLIGHT);
+        var first = head(serving);
+        var values = new StringBuilder("(1, 3333), (3, 4444)");
+        var expected = new ArrayList<>(List.of(new LookupRow(1, 3333),
+                new LookupRow(2, 2222), new LookupRow(3, 4444)));
+        if (compact) {
+            // The SDK can retain a large settled base when a later update contains one key.
+            var random = new java.util.Random(161);
+            for (int id = 4; id <= 131; id++) {
+                long payload = random.nextLong(10_000, Long.MAX_VALUE);
+                values.append(",(").append(id).append(",").append(payload).append(")");
+                expected.add(new LookupRow(id, payload));
+            }
+        }
+        processes.command("INSERT INTO " + TABLE + " VALUES " + values, FLIGHT);
+        var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
+        var selected = serving.select(key, OptionalLong.empty()).orElseThrow();
+        var current = selected.publication();
+        assertThat(current.snapshot()).isGreaterThan(first.snapshot());
+        var old = lookupOracle(serving, objects, reports, first, Published.acceptedSdkSnapshot(db, first));
+        var latest = lookupOracle(serving, objects, reports, current, Published.acceptedSdkSnapshot(db, current));
+        assertThat(old.rows()).containsExactly(new LookupRow(1, 1111), new LookupRow(2, 2222));
+        assertThat(latest.rows()).containsExactlyElementsOf(expected);
+        assertThat(old.files()).hasSize(1);
+        assertThat(latest.files()).hasSize(2).containsAll(old.files());
+        String query = "SELECT id, payload FROM " + TABLE;
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            var refusal = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
+                    () -> sql.executeQuery(query));
+            assertThat(refusal.getMessage()).containsAnyOf("LOOKUP MOR maintenance qualification",
+                    "LOOKUP metadata requires");
+        }
+        if (compact) {
+            verifyLookupCompaction(processes, serving, objects, reports, current, latest, key);
+            return;
+        }
+        // Reading the current S3 keys must now fail. Only the retained revisions still contain Parquet.
+        for (var file : latest.files()) {
+            var replaced = objects.putObject(r -> r.bucket("fixture-bucket").key(file.key()),
+                    software.amazon.awssdk.core.sync.RequestBody.fromString("replacement"));
+            assertThat(replaced.versionId()).isNotBlank().isNotEqualTo(file.version());
+        }
+        var report = Files.writeString(reports.resolve("lookup-sdk.txt"), first.fingerprint() + " " + old
+                + System.lineSeparator() + current.fingerprint() + " " + latest);
+        processes.restartWithPaimonLookupRead(selected, report);
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            assertThat(lookupRows(sql, query + " ORDER BY id")).isEqualTo(latest.rows());
+            assertThat(lookupRows(sql, query + " FOR VERSION AS OF " + first.snapshot() + " ORDER BY id"))
+                    .isEqualTo(old.rows());
+            assertThat(lookupRows(sql, query + " WHERE payload = 1111")).isEmpty();
+        }
+        assertThat(processes.query(query + " ORDER BY id", FLIGHT).output())
+                .contains("3333", "2222", "4444").doesNotContain("1111");
+    }
+
+    private static void verifyLookupCompaction(IndependentLocalProcesses processes, JdbcPaimonServingCatalog serving,
+            S3Client objects, Path reports, PaimonRetainedPublication pending, LookupOracle initial,
+            SourceTableKey key) throws Exception {
+        var db = processes.metadataDataSource();
+        var report = Files.writeString(reports.resolve("lookup-source.txt"),
+                pending.fingerprint() + " " + initial);
+        processes.enrollPaimonLookup("lake", report, pending.root());
+        PaimonRetainedPublication base;
+        PaimonRetainedPublication updated;
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            base = compactMow(sql, db, serving, pending, 2);
+            assertThat(Published.acceptedSdkSnapshot(db, base).changelogManifestList()).isNotNull();
+            sql.execute("INSERT INTO " + TABLE + " VALUES (1, 5555)");
+            var appended = head(serving);
+            assertThat(appended.snapshot()).isGreaterThan(base.snapshot());
+            updated = compactMow(sql, db, serving, appended, 2);
+        }
+        var current = serving.select(key, OptionalLong.empty()).orElseThrow();
+        assertThat(current.publication()).isEqualTo(updated);
+        var snapshot = Published.acceptedSdkSnapshot(db, updated);
+        assertThat(snapshot.changelogManifestList()).isNotNull();
+        assertThat(snapshot.indexManifest()).isNotNull();
+        var original = lookupOracle(serving, objects, reports, base, Published.acceptedSdkSnapshot(db, base));
+        var indexed = lookupOracle(serving, objects, reports, updated, snapshot);
+        assertThat(original.rows()).isEqualTo(initial.rows());
+        assertThat(original.files()).hasSize(1);
+        assertThat(indexed.files()).hasSize(2).containsAll(original.files());
+        var expected = new ArrayList<>(original.rows());
+        expected.set(0, new LookupRow(1, 5555));
+        assertThat(indexed.rows()).containsExactlyElementsOf(expected);
+        assertThat(indexed.deleted()).isEqualTo(1L);
+        assertThat(indexed.indexes()).hasSize(1);
+        var vector = indexed.indexes().get(0);
+        var changed = objects.putObject(r -> r.bucket("fixture-bucket").key(vector.key()),
+                software.amazon.awssdk.core.sync.RequestBody.fromString("wrong deletion index"));
+        assertThat(changed.versionId()).isNotBlank().isNotEqualTo(vector.version());
+        var proof = Files.writeString(reports.resolve("lookup-mask.txt"), base.fingerprint() + " " + original
+                + System.lineSeparator() + updated.fingerprint() + " " + indexed);
+        processes.restartWithPaimonLookupRead(current, proof);
+        String query = "SELECT id, payload FROM " + TABLE;
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            assertThat(lookupRows(sql, query + " ORDER BY id")).isEqualTo(indexed.rows());
+            assertThat(lookupRows(sql, query + " FOR VERSION AS OF " + base.snapshot() + " ORDER BY id"))
+                    .isEqualTo(original.rows());
+            assertThat(lookupRows(sql, query + " WHERE payload = 3333")).isEmpty();
+        }
+        assertThat(processes.query(query + " WHERE id <= 3 ORDER BY id", FLIGHT).output())
+                .contains("5555", "2222", "4444");
+    }
+
+    private record LookupRow(long id, long payload) {}
+    private record LookupFile(String key, String version) {}
+    private record LookupOracle(List<LookupRow> rows, List<LookupFile> files, List<LookupFile> indexes,
+            long deleted) {}
+
+    private static List<LookupRow> lookupRows(java.sql.Statement sql, String query) throws Exception {
+        var result = new ArrayList<LookupRow>();
+        try (var rows = sql.executeQuery(query)) {
+            while (rows.next()) result.add(new LookupRow(rows.getLong("id"), rows.getLong("payload")));
+        }
+        return List.copyOf(result);
+    }
+
+    // Reopen original receipt bytes with a standalone SDK catalog, independent of the connector's row planner.
+    private static LookupOracle lookupOracle(JdbcPaimonServingCatalog serving, S3Client objects, Path reports,
+            PaimonRetainedPublication publication, org.apache.paimon.Snapshot snapshot) throws Exception {
+        var owner = new SnapshotPinOwner(java.util.UUID.randomUUID().toString(), 0, "lookup-oracle");
+        var warehouse = Files.createTempDirectory(reports, "lookup-");
+        var table = warehouse.resolve("default.db/docs");
+        var prefix = publication.root().scope().tableRoot() + "/";
+        var data = new ArrayList<LookupFile>();
+        var indexes = new ArrayList<LookupFile>();
+        serving.pin(publication, owner);
+        try {
+            var receipts = serving.members(publication, owner, 0, 256);
+            assertThat(receipts).hasSize(Math.toIntExact(publication.memberCount()));
+            for (var item : receipts) {
+                assertThat(item.uri()).startsWith(prefix);
+                var relative = item.uri().substring(prefix.length());
+                var file = table.resolve(relative).normalize();
+                assertThat(file.startsWith(table)).isTrue();
+                var key = URI.create(item.uri()).getRawPath().substring(1);
+                var bytes = objects.getObjectAsBytes(r -> r.bucket("fixture-bucket").key(key)
+                        .versionId(item.version())).asByteArray();
+                assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes)).isEqualTo(item.sha256());
+                Files.createDirectories(file.getParent());
+                Files.write(file, bytes);
+                if (file.getFileName().toString().startsWith("data-") && relative.endsWith(".parquet")) {
+                    data.add(new LookupFile(key, item.version()));
+                }
+                if (relative.startsWith("index/")) indexes.add(new LookupFile(key, item.version()));
+            }
+            serving.validate(publication, owner);
+        } finally {
+            serving.revoke(publication, owner);
+        }
+        Files.createDirectories(table.resolve("snapshot"));
+        Files.writeString(table.resolve("snapshot/snapshot-" + snapshot.id()),
+                org.apache.paimon.utils.JsonSerdeUtil.toJson(snapshot));
+        var options = new Options();
+        options.setString("warehouse", warehouse.toUri().toString());
+        var result = new ArrayList<LookupRow>();
+        long deleted = 0;
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            var source = (FileStoreTable) catalog.getTable(Identifier.create("default", "docs"));
+            assertThat(source.latestSnapshot().orElseThrow().id()).isEqualTo(publication.snapshot());
+            var builder = source.newReadBuilder();
+            var plan = builder.newScan().plan();
+            for (var split : plan.splits()) {
+                var group = (org.apache.paimon.table.source.DataSplit) split;
+                for (var mask : group.deletionFiles().orElse(List.of())) {
+                    if (mask != null) deleted = Math.addExact(deleted, mask.cardinality());
+                }
+            }
+            try (var rows = builder.newRead().createReader(plan).toCloseableIterator()) {
+                while (rows.hasNext()) {
+                    var row = rows.next();
+                    result.add(new LookupRow(row.getLong(0), row.getLong(1)));
+                }
+            }
+        }
+        result.sort(java.util.Comparator.comparingLong(LookupRow::id));
+        return new LookupOracle(List.copyOf(result), List.copyOf(data), List.copyOf(indexes), deleted);
     }
 
     @Test

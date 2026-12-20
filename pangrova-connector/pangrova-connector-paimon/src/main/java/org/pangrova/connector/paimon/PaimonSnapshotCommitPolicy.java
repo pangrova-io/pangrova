@@ -119,7 +119,32 @@ public final class PaimonSnapshotCommitPolicy {
             throws IOException {
         historical.requireRetainedScope(head.scope());
         var bound = PaimonRetainedSchema.open(head, schemaFingerprint, snapshot, historical, budget);
+        // Only the original SDK prepare path may seal this candidate. The ordinary read and
+        // export paths use appendSelection and cannot acquire a LOOKUP row grant here.
+        if (PaimonFixedPrimaryKeyWriteEffect.managedLookupMor(bound.schema(), head.tableRoot())) {
+            if (snapshot.commitKind() != Snapshot.CommitKind.APPEND || snapshot.changelogManifestList() != null) {
+                throw new IOException("A write-only LOOKUP append cannot create maintenance outputs");
+            }
+            var inventory = PaimonManifestClosure.inspectLookupMor(
+                    bound.table(), snapshot, historical, bound.remaining(), () -> {}).data();
+            requireLookupReadWindow(inventory);
+            return sealSelection(head, snapshot, inventory.physical(), historical, () -> {});
+        }
         return appendSelection(head, snapshot, bound, historical, compactHistory, () -> {});
+    }
+
+    /** A new append must leave every complete logical bucket within one exact read grant. */
+    private static void requireLookupReadWindow(PaimonManifestClosure.MowSelection inventory) throws IOException {
+        for (var bucket : inventory.buckets().values()) {
+            var indexes = new java.util.HashSet<String>();
+            for (var file : bucket) {
+                var vector = inventory.vectors().get(file.uri());
+                if (vector != null) indexes.add(vector.path());
+            }
+            if (bucket.size() + indexes.size() > org.pangrova.protocol.catalog.PaimonRetainedFileRead.MAX_BATCH) {
+                throw new IOException("LOOKUP append exceeds the original bucket read limit");
+            }
+        }
     }
 
     static VerifiedSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,

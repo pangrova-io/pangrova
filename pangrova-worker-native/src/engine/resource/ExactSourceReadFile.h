@@ -38,6 +38,11 @@ class ExactSourceReadFile final : public facebook::velox::ReadFile {
       std::shared_ptr<TaskObjectReadBudget> budget,
       std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation);
 
+  static std::shared_ptr<ExactSourceReadFile> openPaimonMorVector(
+      const split::ExactPaimonMorReadContext& group, size_t ordinal,
+      const protocol::v2::DeletionVectorReference& reference, std::shared_ptr<TaskObjectReadBudget> budget,
+      std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation);
+
   static std::shared_ptr<ExactSourceReadFile> openIcebergEqualityMember(
       const split::ExactIcebergEqualityReadContext& group, std::optional<size_t> dependency,
       std::shared_ptr<TaskObjectReadBudget> budget,

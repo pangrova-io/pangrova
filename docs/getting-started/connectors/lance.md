@@ -510,6 +510,41 @@ DATA revision that supplied the descriptor and refuses any range crossing
 the cell boundary. The new row owns a copy of the selected bytes.
 
 
+#### Copying a published Stage FILE into a Blob
+
+The four-argument form of `BLOB_SLICE` copies a whole managed FILE that
+was published by an [exact Stage import](../catalogs/volumes-stages-files.md#stage-import-source-selection).
+Use it in the same single-row `INSERT ... SELECT` position as a Blob slice.
+The source and destination must be separate managed Lance tables on
+versioned S3. The destination must already have a published version. The
+deployment must include the independently signed retained FILE reader and
+the ordinary managed Blob writer.
+
+```sql
+INSERT INTO lake.default.assets
+SELECT CAST(303 AS BIGINT),
+       BLOB_SLICE('lake.default.imported', 'attachment', 1,
+                  'e4ce7bae-cc1d-4486-bfe8-032d418fa49d');
+```
+
+Use the fully qualified source table, managed FILE column, positive
+snapshot version and the publication UUID of the exact FILE value in
+that snapshot. Replace the sample UUID with the publication UUID from
+the selected managed FILE identity. The import ID and provider version
+are different identifiers. Use lowercase identifiers of up to 128
+characters, beginning with a letter or underscore, followed by letters,
+digits or underscores. All four arguments must be literals.
+
+The caller needs INSERT on the destination and unfiltered, unmasked
+SELECT on the source field in the same tenant. The server verifies the
+publication against that field and retained snapshot before it issues a
+read. The Worker copies the original object version even if the storage
+key now has a different current version. Copies are limited to 1 byte
+through 8 MiB and must fit the destination and Worker budgets. A missing
+or ambiguous publication, a URI argument or an unavailable original
+version fails the insert. The destination owns the new bytes. This
+form does not create a persistent reference to external storage.
+
 ### Publishing a format-owned B-tree
 
 For a managed, nonempty table on versioned S3, a deployment with the
@@ -578,7 +613,9 @@ and leaves earlier transitions intact.
 
 An S3 release with the three-fragment SDK B-tree build and independent
 observation roles can use an independently enrolled three-contributor equality
-reader. The reader must match the signed Worker identity and inventory.
+reader. The independent observer reads all three fragment descriptors in one
+page of the original retained manifest. Schema inspection uses a separate
+single-partition request. The reader must match the signed Worker identity and inventory.
 The Coordinator checks all three observed segments and their original file
 versions before pinning the query. The Native reader requires three distinct,
 ordered UUIDs and complete coverage of the selected snapshot. A missing or

@@ -2958,11 +2958,12 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       parsed.storage_binding = pangrova::resource::workerLocalStorage(request.worker_local_storage_bindings(),
           split.catalog(), request.security().tenant_id(), split.opaque_location());
     }
-    if (parsed.paimon.has_value() && !parsed.exact_source) {
+    // Exact MOR validates every data and index receipt in its own task context above.
+    if (parsed.paimon.has_value() && !parsed.exact_source && !parsed.exact_paimon_mor) {
       // One original task deadline covers both the direct scan and all of its LSM members.
-      if (!parsed.exact_paimon_mor) parsed.paimon_vector_deadline_epoch_ms = request.deadline_epoch_ms();
+      parsed.paimon_vector_deadline_epoch_ms = request.deadline_epoch_ms();
       if (parsed.deletion_vector) {
-        if (parsed.deletion_vector->has_exact_revision() || parsed.exact_paimon_mor) {
+        if (parsed.deletion_vector->has_exact_revision()) {
           throw std::invalid_argument("Paimon ordinary vector cannot use an exact source");
         }
         const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
@@ -2977,7 +2978,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
             parsed.storage_binding = pangrova::resource::workerLocalStorage(request.worker_local_storage_bindings(),
                 split.catalog(), request.security().tenant_id(), file.opaque_location());
             if (scan.has_deletion_vector()) {
-              if (scan.deletion_vector().has_exact_revision() || parsed.exact_paimon_mor) {
+              if (scan.deletion_vector().has_exact_revision()) {
                 throw std::invalid_argument("Paimon ordinary member cannot use an exact deletion vector");
               }
               pangrova::resource::workerLocalStorage(request.worker_local_storage_bindings(), split.catalog(),
