@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.function.Consumer;
 
+import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ThreadSafe;
 
 /**
@@ -182,7 +183,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
      */
     @Override
     public void close() {
-        drainExecutor.beginDraining();
+        fenceAdmission();
         taskSetupExecutor.shutdown();
         TaskAdmissionRollback.release(
                 () -> {
@@ -195,15 +196,16 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                     }
                 },
                 () -> {
-                    for (TaskInfo info : tasks.values()) info.retryCleanup();
-                },
-                taskAdmissions::sealAndAwaitAdmissions,
-                () -> {
-                    org.pangrova.common.concurrency.ExecutorDrain.shutdownAndAwait(
-                            taskSetupExecutor, TASK_SETUP_DRAIN_TIMEOUT_MS);
-                    TaskManagerShutdown.close(deps, taskExecutor, lifecycleManager, lifecycleCallback,
-                            java.util.List.copyOf(tasks.values()));
+                    // Queued setup can leave a rollback owner as its last action.
+                    // Join the producing callbacks before taking the cleanup sweep.
+                    ExecutorDrain.shutdownAndAwait(taskSetupExecutor, TASK_SETUP_DRAIN_TIMEOUT_MS);
+                    TaskAdmissionRollback.retryRetained(tasks);
                 });
+        // Only a completed handoff belongs to execution retirement. A failed
+        // rollback or an unresolved admission must retain the control plane.
+        taskAdmissions.sealAndAwaitAdmissions();
+        TaskManagerShutdown.close(deps, taskExecutor, lifecycleManager, lifecycleCallback,
+                java.util.List.copyOf(tasks.values()));
         if (deps == null) admissionIncarnation.closeAfterDrain(() -> {});
     }
 
@@ -343,7 +345,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         try {
             taskSetupExecutor.execute(() -> {
                 try {
-                    setup.run();
+                    ExecutorDrain.runOwned(taskSetupExecutor, setup);
                 } finally {
                     body.release();
                 }

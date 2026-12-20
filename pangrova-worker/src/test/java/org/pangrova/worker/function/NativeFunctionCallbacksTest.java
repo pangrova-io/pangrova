@@ -13,6 +13,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -252,6 +253,47 @@ class NativeFunctionCallbacksTest {
                 .containsExactly("value", "value");
         assertThat(costs[0]).isZero();
         assertThat(costs[4]).isZero();
+    }
+
+    @Test
+    void nativeBatchMetricsAreReplacedForEachCallAndCountOnlyAdmittedTransport() {
+        bridge.registerScalar(new BatchableScalarFunction() {
+            @Override
+            public FunctionMetadata getMetadata() {
+                return new FunctionMetadata("echo_batch", "VARCHAR", List.of("VARCHAR"));
+            }
+
+            @Override
+            public ColumnValue invoke(List<ColumnValue> arguments) {
+                return arguments.get(0);
+            }
+        });
+        var governed = new AtomicBoolean(true);
+        bridge.setCallbackScope(new FunctionCallbackScope() {
+            @Override
+            public <T> T call(byte[] authority, FunctionCallbackCosts costs, Supplier<T> callback) {
+                if (governed.getAndSet(false)) {
+                    costs.markGoverned();
+                    costs.recordTransport(23);
+                    costs.recordTransport(37);
+                }
+                return callback.get();
+            }
+        });
+        long[] costs = new long[6];
+        Object[][] rows = {{"你好"}, {"a\0b"}};
+        assertThat(bridge.evaluateBatch("echo_batch", rows, callbackAuthority(), costs))
+                .containsExactly("你好", "a\0b");
+        assertThat(costs[0]).isEqualTo(2);
+        assertThat(costs[4]).isEqualTo(60);
+        assertThat(bridge.evaluateBatch("echo_batch", rows, callbackAuthority(), costs))
+                .containsExactly("你好", "a\0b");
+        assertThat(costs[0]).isEqualTo(1);
+        assertThat(costs[1]).isNotNegative();
+        assertThat(costs[2]).isNotNegative();
+        assertThat(costs[3]).isNotNegative();
+        assertThat(costs[4]).isZero();
+        assertThat(costs[5]).isGreaterThanOrEqualTo(-1);
     }
 
     private static byte[] callbackAuthority() {

@@ -223,9 +223,9 @@ bool ImmutableArtifactCache::enabled() const {
   return !state_->root.empty() && state_->book.capacity() > 0;
 }
 
-uint64_t ImmutableArtifactCache::capacityBytes() const {
+uint64_t ImmutableArtifactCache::tenantCapacityBytes() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
-  return state_->book.capacity();
+  return state_->book.tenantLimit();
 }
 
 uint64_t ImmutableArtifactCache::usedBytes() const {

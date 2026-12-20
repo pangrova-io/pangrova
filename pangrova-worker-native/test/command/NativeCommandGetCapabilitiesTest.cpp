@@ -433,6 +433,17 @@ TEST_F(NativeCommandGetCapabilitiesTest,
   pangrova::resource::ImmutableArtifactCache::instance().shutdown();
 }
 
+TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesEffectiveTenantArtifactCeiling) {
+  pangrova::test::TestTempDirectory directory;
+  auto& cache = pangrova::resource::ImmutableArtifactCache::instance();
+  cache.configure(directory.path().string(), 1024 * 1024, 2048);
+  finalizeCatalogue();
+  const auto inventory = parseInventory(parseResponse(
+      dispatchCommand(buildGetCapabilitiesCommand())));
+  EXPECT_EQ(inventory.immutable_artifact_cache_capacity_bytes(), 2048u);
+  cache.shutdown();
+}
+
 TEST_F(NativeCommandGetCapabilitiesTest,
      OmitsArtifactRetrievalWithoutImmutableCache) {
   pangrova::resource::ParsedArtifactCache::instance().configure(1024 * 1024);

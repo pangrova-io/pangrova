@@ -64,6 +64,7 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                     assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                             processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
                     verifyArithmetic(processes, table);
+                    verifySelectedCallbacks(processes, provider, table);
                     executeAndVerify(processes, provider, table);
                     long previous = processes.pid("local-worker-1");
                     processes.stopAndRestartFirstWorker(() ->
@@ -310,11 +311,31 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
         assertThat(actual.get(0).get(0)).isEqualTo("0");
         assertThat(actual.get(0).get(1)).isNotBlank().isNotEqualTo("NULL");
         assertProviderRequests(provider, before, 1);
-        assertGovernedCallback(processes, result.queryId());
+        assertGovernedCallback(processes, result.queryId(), 1);
         Awaitility.await("single live Native Worker returned its physical-call evidence")
                 .atMost(Duration.ofSeconds(5))
                 .untilAsserted(() -> assertThat(aiWorkers(processes, result.queryId()))
                         .containsExactly(expectedWorker));
+        assertAuditAttribution(processes, result.queryId());
+    }
+
+    private static void verifySelectedCallbacks(
+            IndependentLocalProcesses processes, SharedAiProvider provider, String table) throws Exception {
+        long before = provider.requestCount("/v1/chat/completions");
+        var result = processes.query("SELECT id, CASE WHEN id % 2 = 1 THEN AI_COMPLETE('"
+                + SharedAiProvider.LOGICAL_MODEL + "', prompt) ELSE 'kept' END AS response FROM " + table,
+                ResultProtocol.GRPC_TLS);
+        var actual = rows(result.output());
+        assertThat(actual).extracting(row -> row.get(0)).containsExactlyInAnyOrder("0", "1", "2", "3");
+        for (var row : actual) {
+            if (row.get(0).equals("0") || row.get(0).equals("2")) {
+                assertThat(row.get(1)).isEqualTo("kept");
+            } else {
+                assertThat(row.get(1)).isNotBlank().isNotEqualTo("NULL");
+            }
+        }
+        assertProviderRequests(provider, before, 2);
+        assertGovernedCallback(processes, result.queryId(), 2);
         assertAuditAttribution(processes, result.queryId());
     }
 
@@ -328,6 +349,7 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
         assertThat(rows).extracting(row -> row.get(0)).containsExactlyInAnyOrder("0", "1", "2", "3");
         rows.forEach(row -> assertThat(row.get(1)).isNotBlank().isNotEqualTo("NULL"));
         assertProviderRequests(provider, before, 4);
+        assertGovernedCallback(processes, result.queryId(), 4);
         assertThat(processes.status(result.queryId()).state()).isEqualTo("FINISHED");
         assertAuditAttribution(processes, result.queryId());
 
@@ -354,8 +376,8 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
         assertAuditAttribution(processes, distributed.queryId());
     }
 
-    private static void assertGovernedCallback(IndependentLocalProcesses processes, String queryId)
-            throws Exception {
+    private static void assertGovernedCallback(
+            IndependentLocalProcesses processes, String queryId, long selectedRows) throws Exception {
         Awaitility.await("client query release").atMost(Duration.ofSeconds(30))
                 .until(() -> Boolean.TRUE.equals(processes.status(queryId).drained()));
         var profile = processes.cliReceipt(List.of("--query-diagnostics-action", "profile",
@@ -365,15 +387,27 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
             for (var operator : task.path("operators")) {
                 for (var cost : operator.path("jvmFunctions")) {
                     if (!cost.path("kind").asText().equals("GOVERNED")) continue;
-                    assertThat(cost.path("batches").asLong()).isPositive();
-                    assertThat(cost.path("transportNanos").asLong()).isPositive();
-                    assertThat(cost.path("invokeNanos").asLong()).isPositive();
-                    assertThat(cost.path("copiedBytes").asLong()).isPositive();
+                    for (String field : List.of("batches", "rows", "prepareNanos", "invokeNanos",
+                            "transportNanos", "copiedBytes")) {
+                        assertThat(cost.path(field).isIntegralNumber()).as(field).isTrue();
+                        assertThat(cost.path(field).asLong()).as(field).isPositive();
+                    }
+                    // A short phase can fit inside one clock tick. Require its measured field.
+                    for (String field : List.of("decodeNanos", "boxNanos", "wrapNanos",
+                            "normalizeNanos", "writeNanos")) {
+                        assertThat(cost.path(field).isIntegralNumber()).as(field).isTrue();
+                        assertThat(cost.path(field).asLong()).as(field).isNotNegative();
+                    }
+                    assertThat(cost.path("batches").asLong()).isLessThanOrEqualTo(cost.path("rows").asLong());
+                    if (cost.hasNonNull("allocatedBytes")) {
+                        assertThat(cost.path("allocatedBytes").isIntegralNumber()).isTrue();
+                        assertThat(cost.path("allocatedBytes").asLong()).isNotNegative();
+                    }
                     rows += cost.path("rows").asLong();
                 }
             }
         }
-        assertThat(rows).isOne();
+        assertThat(rows).isEqualTo(selectedRows);
     }
 
     private static void assertAuditAttribution(IndependentLocalProcesses processes, String queryId) {

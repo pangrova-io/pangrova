@@ -16,6 +16,7 @@
 #include <chrono>
 
 #include "command/StatusSerializer.h"
+#include "engine/observability/JvmFunctionMetrics.h"
 #include "engine/velox/runner/TaskStatsEncoding.h"
 
 #include "pangrova/protocol/v2/result.pb.h"
@@ -117,6 +118,72 @@ TEST_F(StatusSerializerTest, LiveConsumerDriverCountIsDistinctFromCompletedWaitM
   bytes = pangrova::velox::serializeNativeTaskStats(taskStats);
   ASSERT_TRUE(decoded.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
   EXPECT_EQ(decoded.consumer_blocked_drivers(), 0);
+}
+
+TEST_F(StatusSerializerTest, JvmCallbackCostsStaySeparateAcrossBatchesAndKinds) {
+  // Feed the same thread-local writer API that the Velox Driver installs.
+  struct Writer final : facebook::velox::BaseRuntimeStatWriter {
+    facebook::velox::exec::OperatorStats op;
+
+    void addRuntimeStat(
+        std::string_view name,
+        const facebook::velox::RuntimeCounter& value) override {
+      op.addRuntimeStat(name, value);
+    }
+  } writer;
+  {
+    facebook::velox::RuntimeStatWriterScopeGuard guard(&writer);
+    pangrova::observability::JvmFunctionMetrics costs;
+    costs.kind = 1;
+    costs.decodeNanos = 2;
+    costs.prepareNanos = 3;
+    costs.boxNanos = 5;
+    costs.wrapNanos = 7;
+    costs.invokeNanos = 11;
+    costs.normalizeNanos = 13;
+    costs.writeNanos = 17;
+    costs.copy(19);
+    costs.allocatedBytes = 23;
+    costs.publish(3);
+    costs.publish(1);
+
+    pangrova::observability::JvmFunctionMetrics governed;
+    governed.kind = 2;
+    governed.invokeNanos = 29;
+    governed.transportNanos = 37; // Concurrent physical attempts can overlap.
+    governed.publish(2);
+  }
+
+  facebook::velox::exec::TaskStats task;
+  facebook::velox::exec::PipelineStats pipeline(true, true);
+  pipeline.operatorStats.push_back(std::move(writer.op));
+  task.pipelineStats.push_back(std::move(pipeline));
+  const auto stats = pangrova::velox::encodeNativeTaskStats(task);
+  ASSERT_EQ(stats.operator_stats_size(), 1);
+  const auto& op = stats.operator_stats(0);
+  ASSERT_EQ(op.jvm_functions_size(), 2);
+  const auto& batch = op.jvm_functions(0);
+  EXPECT_EQ(batch.kind(), protocol::v2::JvmFunctionStats::BATCH);
+  EXPECT_EQ(batch.batches(), 2);
+  EXPECT_EQ(batch.rows(), 4);
+  EXPECT_EQ(batch.decode_nanos(), 4);
+  EXPECT_EQ(batch.prepare_nanos(), 6);
+  EXPECT_EQ(batch.box_nanos(), 10);
+  EXPECT_EQ(batch.wrap_nanos(), 14);
+  EXPECT_EQ(batch.invoke_nanos(), 22);
+  EXPECT_EQ(batch.normalize_nanos(), 26);
+  EXPECT_EQ(batch.write_nanos(), 34);
+  EXPECT_EQ(batch.transport_nanos(), 0);
+  EXPECT_EQ(batch.copied_bytes(), 38);
+  ASSERT_TRUE(batch.has_allocated_bytes());
+  EXPECT_EQ(batch.allocated_bytes(), 46);
+  const auto& governed = op.jvm_functions(1);
+  EXPECT_EQ(governed.kind(), protocol::v2::JvmFunctionStats::GOVERNED);
+  EXPECT_EQ(governed.batches(), 1);
+  EXPECT_EQ(governed.rows(), 2);
+  EXPECT_EQ(governed.invoke_nanos(), 29);
+  EXPECT_EQ(governed.transport_nanos(), 37);
+  EXPECT_FALSE(governed.has_allocated_bytes());
 }
 
 TEST_F(StatusSerializerTest, ConsumerWaitMetricDoesNotIncludeIoOrOtherBlockingReasons) {

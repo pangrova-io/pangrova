@@ -1274,6 +1274,14 @@ ran and failed. A reconciled report cannot claim success. Terminal reports with
 an unspecified origin, missing canonical bytes, or mismatched identity/coverage
 are rejected.
 
+During shutdown the Worker seals new admissions and waits for the setup
+callbacks to exit before retrying their retained cleanup actions. Each
+outstanding owner gets a cleanup attempt even if another owner fails.
+Until preparation, rollback and admission have drained, the Worker keeps
+the task executor and transports available for reconciliation. An attempt
+that failed before handoff can return a closed-without-owner receipt only
+after its rollback finishes. It never enters Native retirement.
+
 A cancellation request first enters the Worker-only, nonterminal `CANCELLING`
 state and signals Native. This local state or Native's `CANCELLED` status alone
 is not a driver-join proof. The Worker releases the Native executor (whose

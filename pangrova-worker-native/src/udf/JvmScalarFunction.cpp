@@ -798,6 +798,7 @@ class JvmScalarFunction final : public exec::VectorFunction {
     if (!callbacks_) {
       throw std::runtime_error("JVM scalar function has no bound callback generation");
     }
+    const auto attachStart = BatchCosts::Clock::now();
     ScopedJniEnv scopedEnv;
     JNIEnv* env = scopedEnv.get();
     if (env->PushLocalFrame(256) < 0) {
@@ -807,6 +808,7 @@ class JvmScalarFunction final : public exec::VectorFunction {
     try {
       const auto callback = callbacks_->snapshot(env);
       BatchCosts costs;
+      costs.prepareNanos = BatchCosts::elapsed(attachStart);
       const auto decodeStart = BatchCosts::Clock::now();
       const auto count = rows.countSelected();
       // Bound object slots independently from byte and vector payloads.
@@ -820,11 +822,18 @@ class JvmScalarFunction final : public exec::VectorFunction {
       const uint32_t expectedVectorDimension = requestedRows.empty()
           ? 0
           : exactVectorDimension(decoded, args, requestedRows.front());
+      costs.decodeNanos = BatchCosts::elapsed(decodeStart);
+
+      // Preparing the JNI envelope is distinct from decoding Velox vectors
+      // and from boxing the selected rows inside it.
+      const auto envelopeStart = BatchCosts::Clock::now();
       const auto& queryConfig = context.execCtx()->queryCtx()->queryConfig();
+      auto callbackContext = queryConfig.get<std::string>(
+          "pangrova.execution_callback_context", "");
       auto batch = env->NewObjectArray(
           count, callback.objectArrayClass, nullptr);
       requireAllocation(env, batch);
-      costs.decodeNanos = BatchCosts::elapsed(decodeStart);
+      costs.prepareNanos += BatchCosts::elapsed(envelopeStart);
       const auto boxStart = BatchCosts::Clock::now();
       jsize batchRow = 0;
       for (vector_size_t row : requestedRows) {
@@ -847,17 +856,17 @@ class JvmScalarFunction final : public exec::VectorFunction {
         env->DeleteLocalRef(arguments);
       }
       costs.boxNanos = BatchCosts::elapsed(boxStart);
-      const auto callbackContext = queryConfig.get<std::string>(
-          "pangrova.execution_callback_context", "");
+      const auto contextStart = BatchCosts::Clock::now();
       const auto executorHandle = positiveUint64(queryConfig.get<std::string>(
           "pangrova.executor_handle", ""), "executor handle");
       if (executorHandle > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
         throw std::invalid_argument("JVM callback executor handle exceeds int64 range");
       }
+      costs.prepareNanos += BatchCosts::elapsed(contextStart);
       jobjectArray javaResults = nullptr;
       if (batchRow > 0) {
         javaResults = invokeJava(env, callback, batch, JvmCallContext{
-            callbackContext, static_cast<int64_t>(executorHandle)}, costs);
+            std::move(callbackContext), static_cast<int64_t>(executorHandle)}, costs);
       }
       if (batchRow > 0 &&
           (!javaResults || env->GetArrayLength(javaResults) != batchRow)) {
@@ -915,7 +924,7 @@ class JvmScalarFunction final : public exec::VectorFunction {
     checkJni(env);
     std::array<jlong, 6> measured{};
     auto output = requireAllocation(env, env->NewLongArray(measured.size()));
-    costs.prepareNanos = BatchCosts::elapsed(prepareStart);
+    costs.prepareNanos += BatchCosts::elapsed(prepareStart);
     auto results = static_cast<jobjectArray>(env->CallObjectMethod(
         callback.callback, callback.evaluateBatch, function, batch, authority, output));
     if (env->ExceptionCheck()) {

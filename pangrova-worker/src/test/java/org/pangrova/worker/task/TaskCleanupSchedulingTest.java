@@ -220,6 +220,48 @@ class TaskCleanupSchedulingTest {
     }
 
     @Test
+    void shutdownAttemptsEveryRetainedCleanupAndRetriesOnlyUnresolvedOwners() {
+        var manager = TaskManager.forHttpWiringOnly();
+        var called = new java.util.ArrayList<String>();
+        var initial = new IllegalStateException("first retained owner blocked");
+        var later = new IllegalStateException("second retained owner blocked");
+        try (manager) {
+            for (var id : java.util.List.of("left", "middle", "right")) {
+                var info = receivedTask(id);
+                info.retainCleanupRetry(() -> {
+                    called.add(info.taskId());
+                    if (called.size() == 1) throw initial;
+                    if (called.size() == 2) throw later;
+                    manager.tasks.remove(info);
+                });
+                manager.tasks.retainForCleanup(info);
+            }
+            org.assertj.core.api.Assertions.assertThatThrownBy(manager::close).isSameAs(initial);
+            assertThat(initial.getSuppressed()).containsExactly(later);
+            assertThat(called).containsExactlyInAnyOrder("left", "middle", "right");
+            assertThat(manager.tasks.get(called.get(2))).isNull();
+            assertThat(manager.tasks.values()).hasSize(2);
+        }
+        assertThat(called.subList(3, called.size())).containsExactlyInAnyOrder(called.get(0), called.get(1));
+        assertThat(manager.tasks.values()).isEmpty();
+    }
+
+    @Test
+    void taskSetupCannotJoinItsOwnExecutorOrDeclareAnEarlyShutdown() throws Exception {
+        try (var manager = TaskManager.forHttpWiringOnly()) {
+            var rejected = new java.util.concurrent.CompletableFuture<Throwable>();
+            try (var body = manager.admitTaskBody()) {
+                body.reserve(1);
+                manager.scheduleTaskSetup(body, () -> rejected.complete(
+                        org.assertj.core.api.Assertions.catchThrowable(manager::close)));
+            }
+            assertThat(rejected.get(5, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("cannot join its own owner");
+            assertThat(manager.taskAdmissions.acceptingAdmissions()).isFalse();
+        }
+    }
+
+    @Test
     void shutdownDrainAttemptsEachOriginalTaskBeforeReportingTheFirstCancellationFailure() {
         var tasks = new WorkerTaskRegistry(2, TaskLifecycleMetrics.disabled());
         var first = receivedTask("drain-first");

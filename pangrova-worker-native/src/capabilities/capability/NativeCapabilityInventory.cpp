@@ -114,8 +114,9 @@ proto::CapabilityInventory runtimeCapabilityInventory(const facebook::velox::exe
   // Parsed artifact retrieval requires both the node-local immutable object
   // substrate and the shared process-resident quota. Installed algorithm code
   // alone does not make a Worker eligible for these retrieval tasks.
-  if (pangrova::resource::ImmutableArtifactCache::instance().enabled() &&
-      pangrova::resource::ParsedArtifactCache::instance().enabled()) {
+  const auto tenant_capacity =
+      pangrova::resource::ImmutableArtifactCache::instance().tenantCapacityBytes();
+  if (tenant_capacity > 0 && pangrova::resource::ParsedArtifactCache::instance().enabled()) {
     *inventory_v2->add_capabilities() =
         pangrova::capability::diskAnnRetrievalDescriptor();
     *inventory_v2->add_capabilities() =
@@ -130,11 +131,10 @@ proto::CapabilityInventory runtimeCapabilityInventory(const facebook::velox::exe
   // The generated-value overlay only needs checksum-verified immutable object
   // materialization. It must not inherit the independent parsed-artifact cache
   // readiness gate.
-  const auto& immutable_cache = pangrova::resource::ImmutableArtifactCache::instance();
-  if (immutable_cache.enabled()) {
+  if (tenant_capacity > 0) {
     *inventory_v2->add_capabilities() =
         pangrova::capability::generatedValuesOverlayDescriptor();
-    inventory_v2->set_immutable_artifact_cache_capacity_bytes(immutable_cache.capacityBytes());
+    inventory_v2->set_immutable_artifact_cache_capacity_bytes(tenant_capacity);
   }
   inventory_v2->add_supported_relation_type_urls(
       pangrova::capability::kRelationDetailEnvelopeTypeUrl);

@@ -52,7 +52,9 @@ class ImmutableArtifactCache final {
   void shutdown();
 
   bool enabled() const;
-  uint64_t capacityBytes() const;
+  // Configured ceiling for work submitted by one tenant, including the
+  // Worker-wide limit when the tenant setting is zero.
+  uint64_t tenantCapacityBytes() const;
   uint64_t usedBytes() const;
 
   MaterializedArtifact materialize(
