@@ -12,6 +12,8 @@ import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
 import org.pangrova.connector.iceberg.schema.IcebergDefaultLiterals;
 import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.types.enums.PangrovaType;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.UpdateSchema;
@@ -51,6 +53,41 @@ final class IcebergDdlOperations {
 
     private IcebergDdlOperations() {}
 
+    static void retireMaterialization(Catalog catalog, IcebergTableHandle handle, TableIdentity allocation,
+            java.util.OptionalLong snapshot) {
+        var table = loadTable(catalog, handle);
+        if (!(table instanceof org.apache.iceberg.HasTableOperations sdk)) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                    "Materialization retirement requires original Iceberg metadata");
+        }
+        var observed = sdk.operations().current();
+        IcebergManifestCompatibility.requireAllRetained(table);
+        var metadata = sdk.operations().refresh();
+        if (metadata == null || observed == null || observed.metadataFileLocation() == null
+                || !observed.metadataFileLocation().equals(metadata.metadataFileLocation())
+                || !allocation.equals(IcebergTableIdentity.of(metadata))
+                || (snapshot.isPresent() ? !exclusiveMain(metadata, snapshot.getAsLong()) : !pristine(metadata))) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                    "Iceberg materialization allocation or snapshot changed before retirement");
+        }
+        purge(catalog, TableIdentifier.of(handle.schemaName(), handle.tableName()));
+    }
+
+    private static boolean exclusiveMain(org.apache.iceberg.TableMetadata metadata, long snapshot) {
+        // A reader can pin the very same snapshot without changing the current head.
+        var main = metadata.ref(org.apache.iceberg.SnapshotRef.MAIN_BRANCH);
+        return metadata.currentSnapshot() != null && metadata.currentSnapshot().snapshotId() == snapshot
+                && metadata.refs().size() == 1 && main != null && main.isBranch() && main.snapshotId() == snapshot;
+    }
+
+    private static boolean pristine(org.apache.iceberg.TableMetadata metadata) {
+        return metadata.currentSnapshot() == null && metadata.snapshots().isEmpty()
+                && metadata.refs().isEmpty() && metadata.snapshotLog().isEmpty() && metadata.lastSequenceNumber() == 0
+                && metadata.previousFiles().isEmpty() && metadata.schemas().size() == 1
+                && metadata.specs().size() == 1 && metadata.sortOrders().size() == 1
+                && metadata.statisticsFiles().isEmpty() && metadata.partitionStatisticsFiles().isEmpty();
+    }
+
     /** Drops the table, purging its underlying data. */
     static void dropTable(Catalog catalog, IcebergTableHandle handle) {
         TableIdentifier id = TableIdentifier.of(handle.schemaName(), handle.tableName());
@@ -60,13 +97,17 @@ final class IcebergDdlOperations {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
                     "Iceberg drop outcome could not be established: " + id, failure);
         }
+        purge(catalog, id);
+    }
+
+    private static void purge(Catalog catalog, TableIdentifier id) {
         if (!catalog.dropTable(id, true)) {
             // Hadoop may return false after purging data; JDBC may retry an
             // uncertain delete. A false result is not a no-mutation receipt.
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
                     "Iceberg drop outcome could not be established: " + id);
         }
-        LOG.info("Dropped Iceberg table {}.{}", handle.schemaName(), handle.tableName());
+        LOG.info("Dropped Iceberg table {}", id);
     }
 
     /** Renames the table into the target schema/table names. */

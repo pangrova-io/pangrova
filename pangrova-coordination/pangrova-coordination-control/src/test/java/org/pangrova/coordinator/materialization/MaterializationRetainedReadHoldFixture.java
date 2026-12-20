@@ -187,11 +187,23 @@ final class MaterializationRetainedReadHoldFixture {
         var original = GcLedgerEntry.pending(candidate.id(), evidence, now.minusSeconds(1));
         repository.recordGcDecision(original);
         var recovered = new JdbcMaterializationRepository(fixture.db());
-        var physical = new CoordinatorPhysicalGenerationStore(fixture.registry(), new OtelExecutionTraceContextFactory());
+        var commits = new org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits(
+                fixture.db());
+        var physical = new CoordinatorPhysicalGenerationStore(fixture.registry(),
+                new OtelExecutionTraceContextFactory(), commits);
+        var table = candidate.physicalTable();
+        var registration = fixture.registry().tableControl().find(table.catalog(), table.schema(), table.table())
+                .orElseThrow();
+        assertThat(commits.generationOutput(candidate)).isEmpty();
+        assertThat(commits.unusedCandidate(candidate, registration.createdAt(), registration.ownerPrincipal()))
+                .isTrue();
+        assertThat(commits.unusedCandidate(candidate, Instant.EPOCH, registration.ownerPrincipal())).isFalse();
+        assertThat(commits.unusedCandidate(candidate, registration.createdAt(), "other-creator")).isFalse();
         assertThat(physical.exists(candidate.object(), candidate.physicalTable())).isTrue();
         var report = new GenerationGarbageCollector(recovered, physical, () -> now)
                 .runOnce(new GcPolicy(Duration.ZERO, 64));
         assertThat(report.collected()).isOne();
+        assertThat(fixture.registry().tableControl().find(table.catalog(), table.schema(), table.table())).isEmpty();
         assertThat(fixture.sdk().tableExists(TableIdentifier.of(candidate.physicalTable().schema(),
                 candidate.physicalTable().table()))).isFalse();
         assertThat(recovered.findGcHistory(candidate.object().tenant(), Optional.of(candidate.object()), 64))

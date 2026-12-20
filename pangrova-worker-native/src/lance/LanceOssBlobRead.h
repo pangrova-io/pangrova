@@ -44,6 +44,15 @@ std::string runQualifiedOssSelectedMetadata(
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
     const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes = nullptr);
 
+// A DELETE command binds every original member to its own exact canonical request.
+// The observer additionally owns the two PG-reserved, verified candidate versions.
+std::string runQualifiedOssRowDelete(protocol::v2::RuntimeCommandType operation,
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    const protocol::v2::LancePartitionReadReceipts& receipts, const protocol::v2::SecurityContext& security,
+    uint64_t deadlineEpochMs, uint64_t readBytes, std::string_view canonicalRequest,
+    std::string_view requestSha256, const std::string& localStorage, uint64_t* requestedBytes,
+    const protocol::v2::ObserveRowDeletionRequest* observer);
+
 // Separate V330 candidate observer: actual original verified members, not an accepted snapshot.
 std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateObserveRequest& request,
     std::string_view canonicalRequest, const std::string& localStorage);

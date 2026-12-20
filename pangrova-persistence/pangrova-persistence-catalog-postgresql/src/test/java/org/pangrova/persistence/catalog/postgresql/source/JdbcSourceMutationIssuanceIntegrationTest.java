@@ -281,14 +281,17 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                 SELECT ordinary_append_mutation_parent(p),
                     ordinary_append_mutation_parent(jsonb_populate_record(p, '{"state":"PREPARED"}')),
                     ordinary_append_mutation_parent(jsonb_populate_record(p, '{"row_count":2}')),
-                    ordinary_append_mutation_parent(jsonb_populate_record(p, '{"manifest_size":1}'))
+                    ordinary_append_mutation_parent(jsonb_populate_record(p, '{"manifest_size":1}')),
+                    oss_lance_row_parent(p),
+                    ordinary_append_mutation_parent(jsonb_populate_record(p,
+                        jsonb_build_object('dataset_uri',replace(p.dataset_uri,'s3://','oss://'))))
                 FROM managed_source_publications p WHERE p.fingerprint=?
                 """)) {
             query.setString(1, replay.reference().membershipId());
             try (var row = query.executeQuery()) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getBoolean(1)).isTrue();
-                for (int column = 2; column <= 4; column++) {
+                for (int column = 2; column <= 6; column++) {
                     assertThat(row.getObject(column)).isEqualTo(false);
                 }
             }

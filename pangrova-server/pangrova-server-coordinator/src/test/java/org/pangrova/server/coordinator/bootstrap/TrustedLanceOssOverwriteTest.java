@@ -94,6 +94,17 @@ class TrustedLanceOssOverwriteTest {
         assertThat(writer.supports(source, catalog, update, "writer", replacement, inventory)).isFalse();
         assertThat(writer.supports(snapshot("tenant-b", source.datasetUri()), catalog, update, "writer", worker,
                 inventory)).isFalse();
+        assertThat(writer.supportsDeletion(source, catalog, "writer", worker, inventory)).isFalse();
+        var delete = LanceOssStableMutationQualification.deleteCohort(source, catalog, "writer", worker);
+        var selection = new LanceOssStableMutationQualification(Set.of(delete), writer.nativeInventorySha256());
+        assertThat(selection.supportsDeletion(source, catalog, "writer", worker, inventory)).isTrue();
+        assertThat(selection.supportsTarget(source, catalog, "writer", worker, inventory)).isFalse();
+        assertThat(selection.supportsDeletion(source, catalog, "writer", replacement, inventory)).isFalse();
+        assertThat(selection.supportsDeletion(source, catalog, "observer", worker, inventory)).isFalse();
+        assertThat(selection.supportsDeletion(snapshot("tenant-b", source.datasetUri()), catalog, "writer", worker,
+                inventory)).isFalse();
+        assertThat(selection.supportsDeletion(snapshot("tenant-a", "oss://lake-store/warehouse/other"),
+                catalog, "writer", worker, inventory)).isFalse();
         for (String other : Set.of(read, cohort)) {
             assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(
                     TrustedReleaseRole.LANCE_OSS_STABLE_ROW_MUTATION, release, artifacts,

@@ -15,6 +15,7 @@ import java.util.Optional;
 import javax.sql.DataSource;
 
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.api.quality.DataQualityRule;
@@ -81,9 +82,10 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
     private static final String SQL_INSERT_RESULT =
             "INSERT INTO quality_check_results (result_id, rule_id, rule_name, table_name, "
                     + "severity, check_time, passed, total_rows, failed_rows, "
-                    + "execution_time_ms, error_message, table_id) "
+                    + "execution_time_ms, error_message, table_id, rule_definition, rule_sha256, "
+                    + "source_snapshots, includes_append) "
                     + "VALUES (COALESCE(NULLIF(?,0),nextval(pg_get_serial_sequence("
-                    + "'quality_check_results','result_id'))),?,?,?,?,?,?,?,?,?,?,?)";
+                    + "'quality_check_results','result_id'))),?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?)";
 
     // ── Fields ───────────────────────────────────────────────────────
 
@@ -282,6 +284,10 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
     private static final int RULE_TENANT_PARAM = 14;
     private static final int RULE_TABLE_ID_PARAM = 15;
     private static final int RESULT_TABLE_ID_PARAM = 12;
+    private static final int RESULT_DEFINITION_PARAM = 13;
+    private static final int RESULT_DIGEST_PARAM = 14;
+    private static final int RESULT_SOURCES_PARAM = 15;
+    private static final int RESULT_APPEND_PARAM = 16;
 
     private static List<DataQualityRule> collectRules(PreparedStatement ps) throws SQLException {
         try (ResultSet rs = ps.executeQuery()) {
@@ -339,6 +345,12 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
         ps.setLong(10, result.executionTimeMs());
         ps.setString(RESULT_ERROR_MESSAGE_PARAM, result.errorMessage());
         ps.setObject(RESULT_TABLE_ID_PARAM, result.tableId());
+        var measurement = result.measurement();
+        ps.setString(RESULT_DEFINITION_PARAM, measurement == null ? null : measurement.definition());
+        ps.setString(RESULT_DIGEST_PARAM, measurement == null ? null : measurement.definitionSha256());
+        ps.setString(RESULT_SOURCES_PARAM, measurement == null ? null
+                : CanonicalJsonMapper.writeValueAsStringUnchecked(measurement.sources()));
+        ps.setObject(RESULT_APPEND_PARAM, measurement == null ? null : measurement.includesAppend());
     }
 
     static DataQualityRule mapRule(ResultSet rs) throws SQLException {

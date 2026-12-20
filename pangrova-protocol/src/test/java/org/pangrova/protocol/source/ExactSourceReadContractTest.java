@@ -18,6 +18,7 @@ import org.pangrova.protocol.v2.DeleteFileType;
 import org.pangrova.protocol.v2.IcebergEqualityDependency;
 import org.pangrova.protocol.v2.IcebergEqualityPhysicalField;
 import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.SystemTableSplitDetail;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergReadMode;
 import org.pangrova.protocol.v2.IcebergSplitDetail;
@@ -48,6 +49,35 @@ class ExactSourceReadContractTest {
     private static final String KEY = "warehouse/file.parquet";
     private static final String SCOPE = "a".repeat(64);
     private static final long SIZE = 200;
+
+    @Test
+    void acceptedMetadataBindsOneCompleteCatalogJsonAndItsDeclaredTableKind() {
+        var root = "s3://bucket/warehouse";
+        var location = root + "/metadata/00002.metadata.json";
+        var version = new ExactObjectRevision(StorageType.S3, SCOPE,
+                "warehouse/metadata/00002.metadata.json", "original", SIZE);
+        var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_METADATA_JSON)
+                .setSystemTable(SystemTableSplitDetail.newBuilder()
+                        .setKind(SystemTableSplitDetail.Kind.ICEBERG_HISTORY)).build();
+        var raw = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "iceberg", "lake.db.records$history", location, location, location, 0, SIZE, Map.of(), detail))
+                .toBuilder().setCatalog(split(URI).getCatalog()).build();
+        var exact = ExactSourceReadContract.attachIceberg(raw, version, root);
+        assertThat(ExactSourceReadContract.require(exact)).isEqualTo(version);
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(raw, version))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(exact))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var changed : List.of(exact.toBuilder().setLength(SIZE - 1).build(),
+                exact.toBuilder().setSourceId("lake.db.records$refs").build(),
+                exact.toBuilder().setFileDetail(detail.toBuilder().setSystemTable(
+                        detail.getSystemTable().toBuilder().setSnapshotId(21))).build(),
+                exact.toBuilder().setFileDetail(detail.toBuilder().setSystemTable(
+                        detail.getSystemTable().toBuilder().setKind(SystemTableSplitDetail.Kind.ICEBERG_REFS))).build())) {
+            assertThatThrownBy(() -> ExactSourceReadContract.require(changed))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
 
     @Test
     void typedPublicationScopeSelectsOnlyItsCanonicalProfile() {

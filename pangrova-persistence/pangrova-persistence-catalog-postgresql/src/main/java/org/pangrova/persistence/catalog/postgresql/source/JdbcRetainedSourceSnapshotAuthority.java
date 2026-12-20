@@ -49,7 +49,7 @@ final class JdbcRetainedSourceSnapshotAuthority {
     /** Existing physical-table selector. Acquisition locks its live incarnation before the publication. */
     static SourceSnapshot byTable(Connection c, SourceCatalogDeployment deployment, Hold hold, long version,
             TableIdentity identity, ReadAccess reads) throws SQLException {
-        JdbcSourceNamespace.requireCurrent(c, deployment, identity.location());
+        requireRetainedNamespace(c, deployment, hold, identity.location());
         var live = hold.releasing() ? null : reads.head().read(c, hold.key());
         if (!hold.releasing()) {
             requireVisible(live, identity.formatTableUuid(), identity.location());
@@ -172,7 +172,7 @@ final class JdbcRetainedSourceSnapshotAuthority {
         var table = accepted.table();
         if (!hold.releasing()) {
             if (selection == PublicationSelection.ORDINARY) {
-                JdbcSourceNamespace.requireCurrent(c, deployment, table.datasetUri());
+                requireRetainedNamespace(c, deployment, hold, table.datasetUri());
             } else if (!table.datasetUri().startsWith("oss://")
                     || (selection == PublicationSelection.CURRENT_OSS_BLOB
                         && (live == null || live.version() != table.version()))) {
@@ -184,6 +184,16 @@ final class JdbcRetainedSourceSnapshotAuthority {
         // Exact owner release is metadata-only after upper-level drain. The original accepted
         // membership and guarded catalog/tenant remain authoritative even if its route changed.
         return applyScoped(c, hold, accepted, reads);
+    }
+
+    private static void requireRetainedNamespace(Connection c, SourceCatalogDeployment deployment,
+            Hold hold, String datasetUri) throws SQLException {
+        if (hold.owner().isTrainingDataset() && datasetUri.startsWith("oss://")) {
+            // Scope verification still requires the original ordinary seal before a pin can be used.
+            JdbcSourceNamespace.projectManagedOssWriteLocation(c, deployment, hold.key().tenant(), datasetUri);
+            return;
+        }
+        JdbcSourceNamespace.requireCurrent(c, deployment, datasetUri);
     }
 
     private static void requireVisible(SourceTableState live, String tableId, String location) {

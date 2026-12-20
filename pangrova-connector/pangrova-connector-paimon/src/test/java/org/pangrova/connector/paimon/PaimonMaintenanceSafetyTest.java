@@ -157,6 +157,29 @@ class PaimonMaintenanceSafetyTest {
     }
 
     @Test
+    void sdkQuietBranchRemovalCannotReportSuccessWhileTheDirectoryRemains() throws Exception {
+        var original = (FileStoreTable) catalog.getTable(tableId);
+        original.createBranch("historical");
+        var handle = org.pangrova.connector.paimon.handle.PaimonTableHandleFactory.fromTable("db", "safety", original);
+        for (boolean throwFailure : new boolean[] {false, true}) {
+            var blocked = new org.apache.paimon.fs.local.LocalFileIO() {
+                @Override public boolean delete(org.apache.paimon.fs.Path path, boolean recursive)
+                        throws java.io.IOException {
+                    if (throwFailure) throw new java.io.IOException("Branch directory is read-only");
+                    return false;
+                }
+            };
+            var table = org.apache.paimon.table.FileStoreTableFactory.create(blocked,
+                    original.location(), original.schema(), original.catalogEnvironment());
+            assertThatThrownBy(() -> PaimonBranchTagOperations.dropBranch(table, handle, "historical"))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("still present");
+            assertThat(original.branchManager().branchExists("historical")).isTrue();
+        }
+        PaimonBranchTagOperations.dropBranch(original, handle, "historical");
+        assertThat(original.branchManager().branchExists("historical")).isFalse();
+    }
+
+    @Test
     void sdkQuietDeleteCannotConfirmAStillHeldTag() throws Exception {
         commitData(0);
         var original = (FileStoreTable) catalog.getTable(tableId);

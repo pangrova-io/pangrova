@@ -20,6 +20,14 @@ final class CommittedEventHistory {
 
     private record Partition(String topic, int partition) {}
 
+    /** A bounded range can require several journal reads. Reopen current policy before exposing any result. */
+    static <T> T authorizedMetadata(Runnable requireCurrent, java.util.function.Supplier<T> observe) {
+        requireCurrent.run();
+        var selected = observe.get();
+        requireCurrent.run();
+        return selected;
+    }
+
     static Optional<TrainingDatasetReadService.CommittedProgress> progress(QuerySession caller,
             QualifiedTableName table, String stream, String epoch, WriteCommitJournal.CdcEventProgress progress,
             Function<String, Optional<WriteCommitReceipt>> lookup) {

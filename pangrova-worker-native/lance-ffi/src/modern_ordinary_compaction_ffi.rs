@@ -95,16 +95,22 @@ impl LanceCRecordedBTreeSource {
         if self.roster_version != 1 || self.roster_count != 1 || contributor.is_nil() || self.field_id < 0 {
             return Err("A recorded BTree planner requires its original contributor and stable field".into());
         }
-        let prefix = format!("_indices/{contributor}/");
+        // One logical BTree may have three independently retained physical segments.
+        // The anchor is the lexicographically first UUID; the digest binds every path and version.
+        let mut segments = std::collections::BTreeSet::new();
         let mut index_members = Vec::new();
         let mut bytes = 0u64;
         for member in source_members {
             if !member.relative_path.starts_with("_indices/") { continue; }
-            let name = member.relative_path.strip_prefix(&prefix)
-                .ok_or("Recorded BTree source contains another contributor")?;
-            if name.contains('/') || !name.ends_with(".lance") {
+            let (id, name) = member.relative_path["_indices/".len()..].split_once('/')
+                .ok_or("Recorded BTree source lacks an SDK segment path")?;
+            let segment = uuid::Uuid::parse_str(id).map_err(|_| "Invalid BTree segment UUID")?;
+            if segment.is_nil() || segment.hyphenated().to_string() != id
+                || name.contains('/') || !name.ends_with(".lance")
+            {
                 return Err("Recorded BTree source contains an unsupported member".into());
             }
+            segments.insert(segment);
             let revision = member.revision.as_ref().ok_or("Missing original BTree version")?;
             let extent = revision.size_bytes.ok_or("Missing original BTree version extent")?;
             bytes = bytes.checked_add(extent).ok_or("Recorded BTree source extent overflow")?;
@@ -113,7 +119,8 @@ impl LanceCRecordedBTreeSource {
             }
             index_members.push(member.clone());
         }
-        if index_members.is_empty() || lance_object_membership_digest(
+        if !matches!(segments.len(), 1 | 3) || segments.first() != Some(&contributor)
+            || lance_object_membership_digest(
                 &accepted.dataset_uri, &accepted.exact_revision_scope_sha256, &index_members)? != self.membership_sha256 {
             return Err("Recorded BTree source differs from its original versioned member roster".into());
         }
@@ -971,6 +978,24 @@ mod tests {
         let two = LanceCRecordedBTreeSource { roster_count: 2, ..proof };
         assert!(unknown.require_membership(&accepted, std::slice::from_ref(&member)).is_err());
         assert!(two.require_membership(&accepted, std::slice::from_ref(&member)).is_err());
+        let mut three = (1..=3).map(|id| {
+            let mut file = member.clone();
+            file.relative_path = format!("_indices/{}/pages.lance", uuid::Uuid::from_bytes([id; 16]));
+            file.revision.as_mut().unwrap().object_key = format!("table.lance/{}", file.relative_path);
+            file
+        }).collect::<Vec<_>>();
+        let bind = |entries: &[LanceReadObjectReceipt]| LanceCRecordedBTreeSource {
+            membership_sha256: lance_object_membership_digest(
+                &accepted.dataset_uri, &accepted.exact_revision_scope_sha256, entries).unwrap(), ..proof
+        };
+        let complete = bind(&three);
+        assert_eq!(complete.require_membership(&accepted, &three).unwrap(), contributor);
+        assert!(bind(&three[..2]).require_membership(&accepted, &three[..2]).is_err());
+        assert!(complete.require_membership(&accepted, &three[..1]).is_err());
+        let wrong = LanceCRecordedBTreeSource { contributor_uuid: [2; 16], ..complete };
+        assert!(wrong.require_membership(&accepted, &three).is_err());
+        three[2].revision.as_mut().unwrap().version_id = "other".into();
+        assert!(complete.require_membership(&accepted, &three).is_err());
         member.revision.as_mut().unwrap().version_id = "replacement".into();
         assert!(proof.require_membership(&accepted, std::slice::from_ref(&member)).is_err());
         member.relative_path = format!("_indices/{}/pages.lance", uuid::Uuid::from_bytes([2; 16]));

@@ -272,8 +272,7 @@ final class PaimonProcedureExecutor {
     private List<TypedRow> executeDeleteBranchProcedure(String tableName, Map<String, String> args) {
         Table table = loadFreshTableByName(tableName);
         String branchName = args.getOrDefault("arg1", "");
-        PaimonBranchTagOperations.requireOrdinaryBranch(branchName);
-        table.deleteBranch(branchName);
+        PaimonBranchTagOperations.deleteBranchAndConfirm(table, branchName);
         LOG.info("event=procedure_delete_branch table={} branch={}", tableName, branchName);
         return List.of(TypedRow.builder()
                 .putString("result", "delete_branch succeeded")

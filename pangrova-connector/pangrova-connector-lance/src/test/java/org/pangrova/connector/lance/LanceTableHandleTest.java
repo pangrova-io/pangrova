@@ -13,7 +13,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceTableHandleTest {
     @Test
-    void onlyAnOrdinaryPublishedS3TablePlansStableSelection() {
+    void onlyPublishedRemoteTablesCanRequireStableDeletion() {
         var id = LanceColumn.from(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(
                 "id", PangrovaType.BIGINT));
         var name = new SchemaTableName("db", "items");
@@ -29,14 +29,18 @@ class LanceTableHandleTest {
     }
 
     @Test
-    void ordinaryOssReplacementCannotStandInForStableRowMutation() {
+    void ordinaryOssDeletionRequiresStableSelectionWithoutGrantingTakeOrIndexAccess() {
         var id = LanceColumn.from(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(
                 "id", PangrovaType.BIGINT));
         var table = new LanceTableHandle("catalog", "tenant", new SchemaTableName("db", "items"), "table-id",
                 "oss://bucket/items", List.of(id), Map.of(), new byte[32], 1, 2, 5);
 
         assertThat(table.requiresStableRowIdentity()).isTrue();
-        assertThat(table.plannedDeleteMode()).isEqualTo(DeleteMutationMode.COPY_ON_WRITE);
+        assertThat(table.plannedDeleteMode()).isEqualTo(DeleteMutationMode.STABLE_ROWS);
+        assertThat(table.supportsStableRowTake()).isFalse();
+        var draft = new LanceTableHandle("catalog", "tenant", table.table(), "table-id",
+                table.datasetUri(), table.columns(), Map.of(), new byte[32], 0, 1, 0);
+        assertThat(draft.plannedDeleteMode()).isEqualTo(DeleteMutationMode.COPY_ON_WRITE);
         var session = LanceSplitManagerTest.session("tenant");
         var metadata = new LanceMetadata("catalog", "oss://bucket", () -> {
             throw new AssertionError("Unexpected access to S3 index authority");

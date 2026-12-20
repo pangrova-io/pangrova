@@ -99,10 +99,31 @@ pub(crate) async fn open_mutation_source(
     source_manifest_sha256: [u8; 32],
 ) -> Result<AcceptedMutationSource, String> {
     let reference = source.accepted_snapshot.as_ref().ok_or("Mutation lacks accepted source")?;
+    validate(reference, dataset_uri, version)?;
+    storage.require_binding(catalog, &security.tenant_id)?;
+    storage.require_uri(dataset_uri, None)?;
+    storage.require_source_revision_scope(dataset_uri, &reference.exact_revision_scope_sha256)?;
+    let (store, base) = storage.ordinary_object_store(dataset_uri).await?;
+    open_complete_selection(source, catalog, security, version, source_manifest_sha256, base.clone(),
+        async |member| open_receipt(&store, &base, &reference.exact_revision_scope_sha256,
+            member, source.metadata_budget_bytes as usize).await).await
+}
+
+/// Both callers have validated the deployment, provider and version. Joining a
+/// V4 reader never grants a generic SDK object store access to the OSS root.
+pub(crate) async fn open_complete_selection(
+    source: &LanceMutationSource,
+    catalog: &CatalogExecutionBinding,
+    security: &SecurityContext,
+    version: u64,
+    source_manifest_sha256: [u8; 32],
+    base: Path,
+    mut open: impl AsyncFnMut(&LanceReadObjectReceipt) -> Result<ExactObject, String>,
+) -> Result<AcceptedMutationSource, String> {
+    let reference = source.accepted_snapshot.as_ref().ok_or("Mutation lacks accepted source")?;
     let receipts = source.exact_receipts.as_ref().ok_or("Mutation lacks original receipt selection")?;
     let intent = source.intent.as_ref().ok_or("Mutation lacks its caller-owned intent")?;
     let transaction_id = validate_intent(intent)?;
-    validate(reference, dataset_uri, version)?;
     if reference.catalog.as_ref() != Some(catalog)
         || reference.tenant_id != security.tenant_id
         || reference.exact_revision_scope_sha256.len() != 32
@@ -118,9 +139,6 @@ pub(crate) async fn open_mutation_source(
     {
         return Err("Mutation source differs from its complete original accepted selection".into());
     }
-    storage.require_binding(catalog, &security.tenant_id)?;
-    storage.require_uri(dataset_uri, None)?;
-    storage.require_source_revision_scope(dataset_uri, &reference.exact_revision_scope_sha256)?;
     let original_manifest = receipts.manifest.as_ref().ok_or("Mutation lacks original manifest receipt")?;
     if original_manifest.relative_path != reference.manifest_relative_path
         || digest32(original_manifest.content_sha256.as_ref())? != source_manifest_sha256
@@ -129,18 +147,14 @@ pub(crate) async fn open_mutation_source(
         return Err("Mutation manifest differs from its accepted original receipt".into());
     }
 
-    let (store, base) = storage.ordinary_object_store(dataset_uri).await?;
-    let range_bound = source.metadata_budget_bytes as usize;
-    let manifest = open_receipt(&store, &base, &reference.exact_revision_scope_sha256,
-        original_manifest, range_bound).await?;
+    let manifest = open(original_manifest).await?;
     let mut objects = HashMap::with_capacity(receipts.objects.len());
     let mut path_bytes = 0usize;
     for receipt in &receipts.objects {
         path_bytes = path_bytes.checked_add(receipt.relative_path.len())
             .filter(|bytes| *bytes <= MAX_PARTITION_REQUIREMENT_BYTES)
             .ok_or("Mutation complete selection exceeds its path metadata bound")?;
-        let object = open_receipt(&store, &base, &reference.exact_revision_scope_sha256,
-            receipt, range_bound).await?;
+        let object = open(receipt).await?;
         if object.location() == manifest.location()
             || objects.insert((None, object.location().clone()), object).is_some()
         {

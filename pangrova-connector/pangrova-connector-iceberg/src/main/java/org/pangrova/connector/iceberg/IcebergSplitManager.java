@@ -123,10 +123,22 @@ public class IcebergSplitManager implements ConnectorSplitManager {
                     : List.of(new IcebergManifestTableSplit(catalogName, manifests)));
         }
         if (table instanceof IcebergSystemTableHandle system) {
-            return ConnectorSplitSource.fixed(List.of(new IcebergSystemTableSplit(
+            var planned = new IcebergSystemTableSplit(
                     catalogName + "." + system.baseTable().schemaName() + "." + system.tableName(),
                     system.kind(), system.metadataLocation(),
-                    system.metadataLength())));
+                    system.metadataLength());
+            if (system.acceptedMembership().isPresent()) {
+                var owner = acceptedReads.requireMetadata(session, system);
+                var source = planned.toDataSplit().toBuilder()
+                        .setCatalog(IcebergRetainedFileScan.retainedBinding(owner.catalog())).build();
+                var exact = org.pangrova.protocol.source.ExactSourceReadContract.attachIceberg(
+                        source, owner.metadata().revision(), system.baseTable().tableLocation());
+                return ConnectorSplitSource.fixed(List.of(new IcebergRetainedFileScan.SelectedSplit(planned, exact)));
+            }
+            acceptedReads.requireOrdinarySystemTable(session,
+                    new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                            system.baseTable().schemaName(), system.baseTable().tableName()));
+            return ConnectorSplitSource.fixed(List.of(planned));
         }
         IcebergTableHandle icebergTable = (IcebergTableHandle) table;
         var accepted = acceptedReads.lookup(session, icebergTable);

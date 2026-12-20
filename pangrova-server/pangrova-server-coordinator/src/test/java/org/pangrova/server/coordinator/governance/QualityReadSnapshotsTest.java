@@ -48,6 +48,24 @@ class QualityReadSnapshotsTest {
                 .isInstanceOf(GovernanceQueryException.class);
     }
 
+    @Test
+    void zeroCountsRequireAnExplicitOwnedEmptyTargetAndItsExactCompletedLineage() {
+        var target = java.util.Optional.of(new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                COUNT.catalog(), COUNT.schema(), COUNT.table()));
+        var zero = new org.pangrova.governance.api.quality.QualityQueryResult(0, 0, List.of(), Map.of());
+        var fact = completed(new Dataset("pangrova", TARGET.name(), List.of(), null));
+        assertThat(QualityReadSnapshots.observed("query", COUNT, fact, target, zero)).isEmpty();
+        assertThatThrownBy(() -> QualityReadSnapshots.observed("query", COUNT, fact, java.util.Optional.empty(), zero))
+                .isInstanceOf(GovernanceQueryException.class);
+        for (var invalid : List.of(completed(), completed(OTHER), completed(TARGET), completed(TARGET, OTHER))) {
+            assertThatThrownBy(() -> QualityReadSnapshots.observed("query", COUNT, invalid, target, zero))
+                    .isInstanceOf(GovernanceQueryException.class);
+        }
+        var one = new org.pangrova.governance.api.quality.QualityQueryResult(1, 0, List.of(), Map.of());
+        assertThatThrownBy(() -> QualityReadSnapshots.observed("query", COUNT, fact, target, one))
+                .isInstanceOf(GovernanceQueryException.class);
+    }
+
     private static QueryLineageFact completed(Dataset... datasets) {
         return new QueryLineageFact("ns", "query", LineageEventType.COMPLETE, 1, null, null,
                 new QueryLineageMetadata(List.of(datasets), List.of()));

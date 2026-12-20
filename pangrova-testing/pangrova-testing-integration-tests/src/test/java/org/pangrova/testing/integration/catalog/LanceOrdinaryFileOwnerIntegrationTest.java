@@ -62,12 +62,16 @@ import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryAcknowledgement;
+import org.pangrova.protocol.http.TaskFileCustodyRequest;
+import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
 import org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
@@ -97,6 +101,8 @@ import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
+import org.postgresql.ds.PGSimpleDataSource;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.types.enums.PangrovaType;
@@ -115,8 +121,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Actual PG original owner plus independent ordinary SDK encoding and original OSS version ACK. */
 public class LanceOrdinaryFileOwnerIntegrationTest {
@@ -135,6 +144,108 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
     @Test
     void ordinarySdkFileUsesTheOriginalDurableSlotAndEncryptionPolicy() throws Exception {
         exercise(MigratedPostgres.create(), temporary, localSdkFile(temporary));
+    }
+
+    @Test
+    void lostOrdinaryCommitReplyReopensTheSameWorkerSlotWithoutAnotherPut() throws Exception {
+        exerciseLostCommit(false);
+    }
+
+    @Test
+    void lostOrdinaryCommitReplyCannotBeRecoveredByAReplacementWorker() throws Exception {
+        exerciseLostCommit(true);
+    }
+
+    private void exerciseLostCommit(boolean replaceWorker) throws Exception {
+        var db = (PGSimpleDataSource) MigratedPostgres.create();
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        var file = localSdkFile(temporary);
+        try (var ca = new TestTlsAuthority(temporary);
+                var store = new OssVersionedObjectFixture(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("lance-ordinary-file", "localhost", false)), bytes -> {
+                    var crc = new CRC64();
+                    crc.update(bytes, 0, bytes.length);
+                    return crc.getValue();
+                })) {
+            var original = original(db, store.endpoint());
+            var stage = original.catalog().openOrdinaryFile(original.task());
+            var output = new LanceOrdinaryFileAuthority.Output(LanceOrdinaryFileRole.DATA, 0,
+                    Files.size(file), digest(file));
+            var slot = stage.reserve(output).slot();
+            stage.start(slot);
+            var root = original.location();
+            var target = slot.target();
+            var path = target.objectKey().substring(root.baseKey().length() + 1);
+            var custody = new TaskFileCustodyWire(TaskRequest.parseFrom(original.task().task()),
+                    TaskFileCustodyRequest.Role.DATA, target, digest(file));
+            var worker = org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(
+                    original.worker().identity());
+            try (var provider = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
+                    TestHttpsEndpoint.trustContext(ca.root())); var body = Files.newInputStream(file)) {
+                var revision = provider.accessor(root.profile()).putReservedRevision(
+                        root, path, body, output.bytes(), "application/octet-stream");
+                var evidence = LanceOrdinaryAcknowledgement.from(worker, custody.acknowledge(revision));
+                loseCommitReply(db, original.worker(), stage, slot, evidence, replaceWorker);
+                if (!replaceWorker) {
+                    var changed = LanceOrdinaryAcknowledgement.from(worker,
+                            custody.acknowledge(target.acknowledged("different-version")));
+                    assertThatThrownBy(() -> new JdbcLanceOrdinaryAcknowledgements(db).retain(changed))
+                            .isInstanceOf(IllegalStateException.class).hasMessageContaining("retained version");
+                    assertThat(stage.acknowledged(slot)).isEqualTo(revision);
+                    assertThatThrownBy(() -> stage.start(slot)).isInstanceOf(IllegalStateException.class);
+                }
+            }
+            assertThat(store.requests().stream().filter(request -> request.method().equals("PUT")).count()).isOne();
+        }
+    }
+
+    static PGSimpleDataSource relay(PGSimpleDataSource db, PostgresCommitWireFault wire) {
+        var relayed = new PGSimpleDataSource();
+        relayed.setURL(db.getURL());
+        relayed.setServerNames(new String[]{java.net.InetAddress.getLoopbackAddress().getHostAddress()});
+        relayed.setPortNumbers(new int[]{wire.port()});
+        relayed.setUser(db.getUser());
+        relayed.setPassword(db.getPassword());
+        relayed.setCurrentSchema(db.getCurrentSchema());
+        relayed.setSslMode("disable");
+        relayed.setGssEncMode("disable");
+        return relayed;
+    }
+
+    private static void loseCommitReply(PGSimpleDataSource db, Worker worker, LanceOrdinaryFileAuthority.Session stage,
+            LanceOrdinaryFileAuthority.Slot slot, LanceOrdinaryAcknowledgement evidence, boolean replaceWorker)
+            throws Exception {
+        try (var wire = new PostgresCommitWireFault(db.getServerNames()[0], db.getPortNumbers()[0])) {
+            var owner = new JdbcLanceOrdinaryAcknowledgements(relay(db, wire));
+            var caller = Executors.newSingleThreadExecutor();
+            try {
+                wire.armCommitResponseLoss();
+                var result = caller.submit(() -> owner.retain(evidence));
+                try {
+                    assertThat(wire.awaitActualCommit()).isTrue();
+                    assertThat(stage.acknowledged(slot)).isEqualTo(evidence.revision());
+                    if (replaceWorker) {
+                        try (var connection = db.getConnection(); var change = connection.prepareStatement(
+                                "UPDATE worker_registry SET incarnation_id=? WHERE worker_id=? AND incarnation_id=?")) {
+                            change.setString(1, UUID.randomUUID().toString());
+                            change.setString(2, worker.id());
+                            change.setString(3, worker.identity().getIncarnationId());
+                            assertThat(change.executeUpdate()).isOne();
+                        }
+                    }
+                } finally {
+                    wire.allowReconciliation();
+                }
+                if (replaceWorker) {
+                    assertThatThrownBy(() -> result.get(10, TimeUnit.SECONDS))
+                            .hasRootCauseMessage("No retained original ordinary acknowledgement slot");
+                } else {
+                    assertThat(result.get(10, TimeUnit.SECONDS)).isEqualTo(evidence.revision());
+                }
+            } finally {
+                caller.shutdownNow();
+            }
+        }
     }
 
     @Test
@@ -914,7 +1025,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var exchange = new OrdinaryFileCustodyExchange(tasks, tracker, sources, (attempt, candidate) -> {
             if (finalTransfer == null) throw new IllegalStateException("No original final fixture owner");
             finalTransfer.transfer(descriptor, attempt, candidate);
-        }, new org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements(db)::retain);
+        }, new JdbcLanceOrdinaryAcknowledgements(db)::retain);
         return new Original(descriptor, output, catalog, original, location, exchange, worker, actor);
     }
 

@@ -50,6 +50,14 @@ public final class TableRegistrations {
         store.find(catalog, schema, table).ifPresent(this::requireNoPendingRegistration);
     }
 
+    /** Check a physical SDK target before connector I/O, including pending rename destinations. */
+    public void requireSdkTarget(String catalog, String schema, String table) {
+        requireCreatableName(catalog, schema, table);
+        if (store.hasExternalSdkName(catalog, schema, table)) {
+            throw new AccessDeniedException("SDK table name already reserved");
+        }
+    }
+
     private void requireNoPendingRegistration(TableControlRecord record) {
         if (record.state() == TableControlState.RENAMING) {
             throw new AccessDeniedException("CREATE rejected: name is reserved by pending rename " + record.tableId());

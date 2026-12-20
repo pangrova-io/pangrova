@@ -237,15 +237,28 @@ fn official_update_preserves_deleted_ids_and_retires_the_last_original_file() {
 }
 
 #[test]
-#[allow(deprecated)]
 fn official_stable_mutation_retires_one_complete_btree_without_changing_history() {
+    exercise_index_retirement(false);
+}
+
+#[test]
+fn official_stable_mutation_retires_exactly_three_sdk_segments_without_changing_history() {
+    exercise_index_retirement(true);
+}
+
+#[allow(deprecated)]
+fn exercise_index_retirement(three: bool) {
     use lance::index::DatasetIndexExt;
     use lance_index::{IndexType, scalar::{BuiltinIndexType, ScalarIndexParams}};
     use lance_table::{format::ManifestBuildConfig, io::commit::write_manifest_file_to_path};
     use crate::modern_snapshot_change::read_ordinary_write_base;
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
         let fixture = Fixture::new();
-        let original = fixture.winner(0, &[&[10, 11], &[12]]).await;
+        let original = if three {
+            fixture.winner(0, &[&[10], &[11], &[12]]).await
+        } else {
+            fixture.winner(0, &[&[10, 11], &[12]]).await
+        };
         let initial = prepare_initial_from_original_winners(&fixture.root, &[original], fixture.fence,
             &"a".repeat(64), Uuid::new_v4(), TIME, BUDGET).await.unwrap();
         let (base, _, _) = fixture.reopen(initial).await;
@@ -254,11 +267,21 @@ fn official_stable_mutation_retires_one_complete_btree_without_changing_history(
             .with_object_store(fixture.store.clone(), url::Url::parse(uri).unwrap(), Arc::new(RenameCommitHandler))
             .with_version(1).load().await.unwrap();
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
-        let index = dataset.create_index_builder(&["value"], IndexType::BTree, &params)
-            .name("by_value".to_owned()).execute_uncommitted().await.unwrap();
+        let mut indices = Vec::new();
+        if three {
+            for id in 0..3 {
+                indices.push(dataset.create_index_builder(&["value"], IndexType::BTree, &params)
+                    .name("by_value".to_owned()).fragments(vec![id]).execute_uncommitted().await.unwrap());
+            }
+            indices.sort_unstable_by_key(|segment| segment.uuid);
+        } else {
+            indices.push(dataset.create_index_builder(&["value"], IndexType::BTree, &params)
+                .name("by_value".to_owned()).execute_uncommitted().await.unwrap());
+        }
+        let index = indices[0].clone();
         let member = "b".repeat(64);
         let txn = TransactionBuilder::new(1, Operation::CreateIndex {
-            new_indices: vec![index.clone()], removed_indices: vec![],
+            new_indices: indices, removed_indices: vec![],
         }).tag(Some(member.clone())).build();
         let config = ManifestBuildConfig::new().with_timestamp_nanos(TIME + 1)
             .with_use_stable_row_ids(true).with_disable_transaction_file(false);
@@ -292,11 +315,24 @@ fn official_stable_mutation_retires_one_complete_btree_without_changing_history(
         let mut missing = roster.clone();
         missing[0].fragment_bitmap = None;
         assert!(InvalidatedBtree::from_original(&mut indexed.clone(), &missing).is_err());
+        if three {
+            let mut bad = roster.clone();
+            bad[1].fragment_bitmap = bad[0].fragment_bitmap.clone();
+            assert!(InvalidatedBtree::from_original(&mut indexed.clone(), &bad).is_err());
+            let mut bad = roster.clone();
+            bad[2].name.push_str("_other");
+            assert!(InvalidatedBtree::from_original(&mut indexed.clone(), &bad).is_err());
+            let mut bad = roster.clone();
+            bad[1].uuid = bad[0].uuid;
+            assert!(InvalidatedBtree::from_original(&mut indexed.clone(), &bad).is_err());
+            assert!(InvalidatedBtree::from_original(&mut indexed.clone(), &roster[..2]).is_err());
+        }
+        let covered = roster[0].fragment_bitmap.as_ref().unwrap().iter().next().unwrap();
         let mut partial = roster.clone();
-        partial[0].fragment_bitmap.as_mut().unwrap().remove(0);
+        partial[0].fragment_bitmap.as_mut().unwrap().remove(covered);
         assert!(InvalidatedBtree::from_original(&mut indexed.clone(), &partial).is_err());
         let mut foreign = roster.clone();
-        foreign[0].fragment_bitmap.as_mut().unwrap().remove(0);
+        foreign[0].fragment_bitmap.as_mut().unwrap().remove(covered);
         foreign[0].fragment_bitmap.as_mut().unwrap().insert(42);
         assert!(InvalidatedBtree::from_original(&mut indexed.clone(), &foreign).is_err());
         let (base, retired) = read_ordinary_write_base(&bytes, &reference, true).await.unwrap();
@@ -311,7 +347,16 @@ fn official_stable_mutation_retires_one_complete_btree_without_changing_history(
         let properties = sealed.transaction_properties.unwrap();
         let status: serde_json::Value = serde_json::from_str(&properties["pangrova.invalidated_index"]).unwrap();
         assert_eq!(status.get("name").unwrap(), "by_value");
-        assert_eq!(status.get("uuid").unwrap(), index.uuid.to_string().as_str());
+        if three {
+            assert!(status.get("uuid").is_none());
+            let expected = roster.iter().map(|segment| serde_json::json!({
+                "uuid": segment.uuid.to_string(),
+                "fragment": segment.fragment_bitmap.as_ref().unwrap().iter().next().unwrap(),
+            })).collect::<Vec<_>>();
+            assert_eq!(status.get("segments").unwrap().as_array().unwrap(), &expected);
+        } else {
+            assert_eq!(status.get("uuid").unwrap(), index.uuid.to_string().as_str());
+        }
         assert_eq!(status.get("status").unwrap(), "INVALIDATED");
         assert_eq!(status.get("coveredRows").unwrap(), 0);
         let (current, _, _) = fixture.reopen(result).await;

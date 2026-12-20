@@ -347,17 +347,18 @@ public final class TrainingDatasetReadService {
         public List<CommittedBatch> committedBatches(QuerySession caller,
                 org.pangrova.connector.api.metadata.table.QualifiedTableName table, String stream, String epoch,
                 Supplier<List<org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint>> lookup) {
-            statements.authorizeHistorySource(caller, table);
-            return CommittedEventHistory.verify(caller, table, stream, epoch, lookup.get(), originalHistoryReceipts);
+            return CommittedEventHistory.authorizedMetadata(() -> statements.authorizeHistorySource(caller, table),
+                    () -> CommittedEventHistory.verify(caller, table, stream, epoch, lookup.get(),
+                            originalHistoryReceipts));
         }
 
         /** Exact journal evidence stays inside the same authorization boundary as ordinary head discovery. */
         public Optional<CommittedProgress> committedProgress(QuerySession caller,
                 org.pangrova.connector.api.metadata.table.QualifiedTableName table, String stream, String epoch,
                 Supplier<Optional<CdcEventProgress>> lookup) {
-            statements.authorizeHistorySource(caller, table);
-            return lookup.get().flatMap(progress -> CommittedEventHistory.progress(
-                    caller, table, stream, epoch, progress, originalHistoryReceipts));
+            return CommittedEventHistory.authorizedMetadata(() -> statements.authorizeHistorySource(caller, table),
+                    () -> lookup.get().flatMap(progress -> CommittedEventHistory.progress(
+                            caller, table, stream, epoch, progress, originalHistoryReceipts)));
         }
 
         public CompletionStage<TrainingDatasetLifecycleStore.Version> enroll(
@@ -1075,12 +1076,8 @@ public final class TrainingDatasetReadService {
         }
         return runDatasetMetadataQuery(caller, "DATASET RETAINED HISTORY ENROLL", submitMetadataWrite,
                 (session, expiry) -> {
-                    var original = originalHistoryReceipts.apply(originalCommitExecutionId).orElseThrow(
-                            () -> new IllegalStateException("Original committed event receipt is unavailable"));
-                    if (!originalCommitExecutionId.equals(original.queryId())) {
-                        throw new IllegalStateException("Original committed event receipt differs");
-                    }
-                    var defined = statements.createRealtimeHistoryCandidate(statement, session, original);
+                    var defined = statements.createRealtimeHistoryCandidate(statement, session,
+                            originalCommitExecutionId, originalHistoryReceipts);
                     var key = defined.definition().key();
                     var planner = historyPlanner(statements.retainedHistoryDescriptor(key, session));
                     long deadline = Math.min(clock.instant().plus(timeout).toEpochMilli(), expiry.toEpochMilli());

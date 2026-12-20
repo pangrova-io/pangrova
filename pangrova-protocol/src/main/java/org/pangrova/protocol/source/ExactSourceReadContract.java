@@ -558,23 +558,41 @@ public final class ExactSourceReadContract {
         return PhysicalLocatorDomain.forFormat(ConnectorFormat.fromConnectorId(split.getConnectorId()));
     }
 
-    // Both domains use the already version-aware DWIO whole-file reader. The
-    // Paimon canonical cohort additionally has exactly one append Parquet file,
-    // complete physical rows and immutable schema, without merge/deletes.
+    // Metadata uses the version-aware byte reader but never a Parquet reader or cache.
     private static void requireWholeObject(
             PhysicalLocatorDomain domain, DataSplit split, ExactObjectRevision revision) {
         BiConsumer<DataSplit, ExactObjectRevision> validator = switch (domain) {
-            case ICEBERG_SNAPSHOT -> ExactSourceReadContract::requireWholeParquet;
+            case ICEBERG_SNAPSHOT -> ExactSourceReadContract::requireIcebergObject;
             case PAIMON_APPEND -> PaimonExactSourceFileContract::requireShape;
         };
         validator.accept(split, revision);
     }
 
-    private static void requireWholeParquet(DataSplit split, ExactObjectRevision revision) {
+    private static void requireIcebergObject(DataSplit split, ExactObjectRevision revision) {
         if (!split.hasFileDetail()) {
             throw new IllegalArgumentException("Exact source-file receipt requires its typed whole-file detail");
         }
         var detail = split.getFileDetail();
+        if (detail.hasSystemTable()) {
+            var kind = detail.getSystemTable().getKind();
+            String suffix = switch (kind) {
+                case ICEBERG_SNAPSHOTS -> "$snapshots";
+                case ICEBERG_REFS -> "$refs";
+                case ICEBERG_HISTORY -> "$history";
+                default -> throw new IllegalArgumentException("Unsupported exact Iceberg metadata table");
+            };
+            var expected = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_METADATA_JSON);
+            expected.getSystemTableBuilder().setKind(kind);
+            if (!split.hasIcebergExactTableRoot() || revision.provider() != StorageType.S3
+                    || !split.getSourceId().endsWith(suffix) || !detail.equals(expected.build())
+                    || !split.getOpaqueLocation().equals(split.getDataObjectId())
+                    || !split.getOpaqueLocation().equals(split.getSourceSnapshot())
+                    || split.getPartitionValuesCount() != 0 || split.getStartOffset() != 0
+                    || split.getLength() <= 0 || split.getLength() != revision.sizeBytes()) {
+                throw new IllegalArgumentException("Exact Iceberg metadata requires the complete accepted JSON object");
+            }
+            return;
+        }
         requireSupportedFileDetail(detail);
         var iceberg = detail.getIceberg();
         requireSingleSnapshot(split, iceberg);
@@ -642,8 +660,13 @@ public final class ExactSourceReadContract {
         if (split.hasIcebergExactTableRoot()) {
             field(digest, ICEBERG_REVISION_PROFILE);
             field(digest, split.getIcebergExactTableRoot());
-            field(digest, split.getFileDetail().getIceberg().toByteArray());
-            field(digest, split.getFileDetail().getSchemaEvolution().toByteArray());
+            if (split.getFileDetail().hasSystemTable()) {
+                field(digest, "iceberg-metadata-json-v1");
+                field(digest, split.getFileDetail().toByteArray());
+            } else {
+                field(digest, split.getFileDetail().getIceberg().toByteArray());
+                field(digest, split.getFileDetail().getSchemaEvolution().toByteArray());
+            }
         }
         if (split.hasExternalIcebergRead()) {
             var external = split.getExternalIcebergRead();

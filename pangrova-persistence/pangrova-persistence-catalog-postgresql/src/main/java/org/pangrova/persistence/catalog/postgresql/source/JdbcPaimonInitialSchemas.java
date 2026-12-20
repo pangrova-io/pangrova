@@ -121,35 +121,86 @@ final class JdbcPaimonInitialSchemas {
         }
     }
 
-    /** Accepted metadata must carry exactly the original immutable SDK schema bytes. */
-    static void requireAcceptedSeed(Connection c, PaimonRetainedPublication publication, PaimonInitialSchema seed)
+    /** Resolve the immutable declaration from this publication's sealed ordinal, never the current head. */
+    static PaimonInitialSchema acceptedSeed(Connection c, PaimonRetainedPublication publication)
             throws SQLException {
+        var root = publication.root();
         try (var query = c.prepareStatement("""
-                SELECT bytes,sha256 FROM paimon_catalog_members WHERE fingerprint=? AND uri=? LIMIT 2
+                SELECT schema_uri,schema_wire,schema_sha256 FROM paimon_publication_schema_receipts
+                WHERE fingerprint=? AND table_uuid=? AND branch=? AND selected_revision=? AND selected_snapshot=?
+                  AND schema_id=? AND schema_fingerprint=? AND schema_member_ordinal<?
                 """)) {
             query.setString(1, publication.fingerprint());
-            query.setString(2, seed.objectUri());
+            query.setObject(2, root.tableUuid());
+            query.setString(3, root.branch());
+            query.setObject(4, publication.revision());
+            query.setLong(5, publication.snapshot());
+            query.setLong(6, root.schemaId());
+            query.setString(7, root.schemaFingerprint());
+            query.setLong(8, publication.memberCount());
             try (var rows = query.executeQuery()) {
-                if (!rows.next() || rows.getLong("bytes") != seed.wire().length
-                        || !java.util.Arrays.equals(rows.getBytes("sha256"), HexFormat.of().parseHex(seed.sha256()))
-                        || rows.next()) {
-                    throw new IllegalStateException(
-                            "Paimon accepted publication lacks the exact immutable initial schema");
+                if (!rows.next()) {
+                    throw new IllegalStateException("Paimon accepted publication lacks its exact SDK declaration");
                 }
+                var seed = PaimonInitialSchema.restore(root.schemaFingerprint(), rows.getString("schema_uri"),
+                        rows.getBytes("schema_wire"), HexFormat.of().formatHex(rows.getBytes("schema_sha256")));
+                if (rows.next()) throw new IllegalStateException("Ambiguous Paimon publication schema membership");
+                return seed;
+            }
+        }
+    }
+
+    static void requireAcceptedSeed(Connection c, PaimonRetainedPublication publication, PaimonInitialSchema seed)
+            throws SQLException {
+        if (!seed.equals(acceptedSeed(c, publication))) {
+            throw new IllegalStateException("Paimon accepted publication lacks the exact immutable initial schema");
+        }
+    }
+
+    static void advance(Connection c, Head parent, String executionId, String actor, PaimonInitialSchema next)
+            throws SQLException {
+        var root = parent.root();
+        if (!next.objectUri().equals(root.scope().tableRoot() + "/schema/schema-1")) {
+            throw new IllegalArgumentException("Paimon schema successor belongs to another object");
+        }
+        try (var insert = c.prepareStatement("""
+                INSERT INTO paimon_unpublished_schema_additions
+                    (table_uuid,branch,parent_revision,reference_revision,parent_fingerprint,schema_id,
+                     schema_fingerprint,schema_uri,schema_wire,schema_sha256,execution_id,principal)
+                VALUES(?,?,?,?,?,1,?,?,?,?,?,?)
+                """)) {
+            int parameter = 1;
+            insert.setObject(parameter++, root.tableUuid());
+            insert.setString(parameter++, root.branch());
+            insert.setObject(parameter++, parent.revision());
+            UUID revision = UUID.randomUUID();
+            insert.setObject(parameter++, revision);
+            insert.setString(parameter++, root.schemaFingerprint());
+            insert.setString(parameter++, next.fingerprint());
+            insert.setString(parameter++, next.objectUri());
+            insert.setBytes(parameter++, next.wire());
+            insert.setBytes(parameter++, HexFormat.of().parseHex(next.sha256()));
+            insert.setString(parameter++, executionId);
+            insert.setString(parameter, actor);
+            if (insert.executeUpdate() != 1) throw new IllegalStateException("Paimon schema was not registered");
+            var observed = head(c, root.deployment(), root.tenant(), root.tableUuid(), true);
+            if (observed.root().schemaId() != 1 || observed.snapshot() != 0 || !observed.revision().equals(revision)
+                    || !observed.seed().equals(next)) {
+                throw new IllegalStateException("Paimon schema registration lost its original statement");
             }
         }
     }
 
     static PaimonInitialSchema require(Connection c, Root root) throws SQLException {
         return selected(c, root.tableUuid(), root.branch()).filter(seed ->
-                root.schemaId() == 0 && root.schemaFingerprint().equals(seed.fingerprint())).orElseThrow(
+                root.schemaFingerprint().equals(seed.fingerprint())).orElseThrow(
                         () -> new IllegalStateException("Paimon head has no exact authoritative initial schema"));
     }
 
     private static Optional<PaimonInitialSchema> selected(Connection c, UUID table, String branch)
             throws SQLException {
         try (var query = c.prepareStatement("SELECT schema_fingerprint,schema_uri,schema_wire,schema_sha256 "
-                + "FROM paimon_catalog_initial_schemas WHERE table_uuid=? AND branch=?")) {
+                + "FROM paimon_authoritative_schema_heads WHERE table_uuid=? AND branch=?")) {
             query.setObject(1, table);
             query.setString(2, branch);
             try (var row = query.executeQuery()) {
@@ -164,7 +215,17 @@ final class JdbcPaimonInitialSchemas {
     /** Newly enrolled roots may only publish the original schema bytes, never a field-equivalent alternate. */
     static void verifyIfEnrolled(Connection c, PaimonCatalogProposal proposal) throws SQLException {
         var seed = selected(c, proposal.tableUuid(), proposal.branch());
-        if (seed.isEmpty()) return; // Older isolated authority fixtures have no enrollment, not a factory capability.
+        if (seed.isEmpty()) {
+            try (var enrolled = c.prepareStatement("SELECT 1 FROM paimon_catalog_initial_schemas "
+                    + "WHERE table_uuid=? AND branch=?")) {
+                enrolled.setObject(1, proposal.tableUuid());
+                enrolled.setString(2, proposal.branch());
+                try (var row = enrolled.executeQuery()) {
+                    if (row.next()) throw new IllegalStateException("Paimon enrolled schema is not current");
+                }
+            }
+            return;
+        }
         try (var member = c.prepareStatement("SELECT bytes,sha256 FROM paimon_catalog_members "
                 + "WHERE fingerprint=? AND uri=?")) {
             member.setString(1, proposal.fingerprint());

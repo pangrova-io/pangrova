@@ -74,6 +74,13 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "oss-stable-mutation");
     }
 
+    @Test void ordinaryOssStableDeletionRetainsHistoryAndNeedsItsOwnGrant(@TempDir Path directory)
+            throws Exception {
+        assertThat(System.getProperty("pangrova.e2e.local.isolated-connector-candidate"))
+                .as("OSS deletion requires the isolated OSS-linked Native classifier").isEqualTo("true");
+        run(directory, "oss-stable-delete");
+    }
+
     @Test void ordinaryOssCompactionUsesTwoPackagedNativeWorkers(@TempDir Path directory) throws Exception {
         assertThat(System.getProperty("pangrova.e2e.local.isolated-connector-candidate"))
                 .as("Ordinary OSS compaction must execute against the isolated linked classifier")
@@ -86,14 +93,15 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         var log = directory.resolve("ordinary-native-worker.log");
-        boolean packaged = "oss-compaction".equals(scenario) || "oss-stable-mutation".equals(scenario);
+        boolean mutation = "oss-stable-mutation".equals(scenario) || "oss-stable-delete".equals(scenario);
+        boolean packaged = "oss-compaction".equals(scenario) || mutation;
         var command = new java.util.ArrayList<>(java.util.List.of(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xms128m", "-Xmx768m", "-XX:MaxDirectMemorySize=256m", "-Dio.netty.maxDirectMemory=0",
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", roles.workerClasspath() + File.pathSeparator + test));
-        if ("oss-stable-mutation".equals(scenario)) {
+        if (mutation) {
             command.add("-Dpangrova.e2e.lance.python=" + System.getProperty("pangrova.e2e.lance.python", "python3"));
         }
         if (packaged) {

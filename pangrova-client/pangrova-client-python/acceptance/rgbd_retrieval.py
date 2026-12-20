@@ -1,6 +1,8 @@
 """Verify frozen sensor data, versioned FILE ranges and exact Lance feature retrieval."""
 
 import hashlib
+import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -41,6 +43,66 @@ def verify_sample(check, sample):
     check.assertEqual(struct.unpack("<48H", frame.depth_mm_le), depth)
     check.assertEqual(sample.center_feature(), (base + 84, base + 85, base + 86, base + 3741))
     return hashlib.sha256(bytes(frame.rgb8) + bytes(frame.depth_mm_le)).digest()
+
+
+def verify_drive(origins, capture):
+    """Cross-check real media and telemetry against the producer's independent three-frame export."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/python"))
+    from pangrova.dataset_client import iter_dataset_range
+    from rgbd_episode import COLUMNS, read_frame
+    from rgbd_observations import insert_features, nearest_frames
+
+    check = TestCase()
+    source = (capture / "drive.json").read_bytes()
+    frames = json.loads(source)
+    check.assertEqual(len(frames), 3)
+    fields = ("frame_id", "camera_id", "depth_timestamp_ns", "imu_timestamp_ns", "label",
+              "forward_mm_s", "turn_mrad_s", "heading_mrad", "ax_mm_s2", "ay_mm_s2", "az_mm_s2",
+              "gx_mrad_s", "gy_mrad_s", "gz_mrad_s", "fx_mpx", "fy_mpx", "cx_mpx", "cy_mpx")
+    columns = COLUMNS + fields
+    with connect() as client:
+        files = FileClient(client, worker_origins=origins.split(","), allow_insecure=True)
+        space = FileSpace("stages", "spec_catalog", "default", "landing")
+        manifest = get_materialized_dataset_manifest(client, "spec_catalog", "default", "drive_training", 1)
+        check.assertEqual(manifest.row_count, len(frames))
+        features = {}
+        with iter_dataset_range(connect, DatasetRangeRequest(manifest, 0, len(frames), columns)) as batches:
+            for _, _, batch in batches:
+                for row in batch.to_pylist():
+                    key = row["frame_id"]
+                    check.assertIn(key, range(3))
+                    check.assertNotIn(key, features)
+                    expected = frames[key]
+                    check.assertEqual({name: row[name] for name in expected}, expected)
+                    check.assertEqual(row["object_path"], f"drive/{key}.rgbd")
+                    check.assertEqual(row["frame_offset"], 0)
+                    for clock in ("imu_timestamp_ns", "depth_timestamp_ns"):
+                        check.assertLess(abs(row["timestamp_ns"] - row[clock]), 50_000_000)
+                    frame = read_frame(files, space, *(row[name] for name in COLUMNS))
+                    original = (capture / f"{key}.rgbd").read_bytes()
+                    pixels = frame.width * frame.height
+                    check.assertEqual(frame.rgb8, original[:3 * pixels])
+                    check.assertEqual(frame.depth_mm_le, original[3 * pixels:])
+                    # Sparse range images use zero for unobserved pixels. Choose a measured return.
+                    cx, cy = row["cx_mpx"], row["cy_mpx"]
+                    def distance(pixel):
+                        y, x = divmod(pixel, frame.width)
+                        return (x * 1000 - cx) ** 2 + (y * 1000 - cy) ** 2
+                    valid = (i for i, (mm,) in enumerate(struct.iter_unpack("<H", frame.depth_mm_le)) if mm)
+                    pixel = min(valid, key=distance)
+                    depth, = struct.unpack_from("<H", frame.depth_mm_le, 2 * pixel)
+                    features[key] = (*frame.rgb8[3 * pixel:3 * pixel + 3], depth)
+        check.assertEqual(set(features), {0, 1, 2})
+        check.assertEqual(len(set(features.values())), 3)
+        table = ("lance_pilot", "default", "drive_features")
+        insert_features(client, table, features)
+        query, result = nearest_frames(client, table, features[1], 3)
+        expected = sorted((math.dist(features[1], feature), key) for key, feature in features.items())
+        check.assertEqual([key for key, _ in result], [key for _, key in expected])
+        for (_, actual), (distance_value, _) in zip(result, expected):
+            check.assertTrue(math.isclose(actual, distance_value, rel_tol=1e-5))
+        print(f"Drive manifest={manifest.manifest_sha256} source={hashlib.sha256(source).hexdigest()} "
+              f"frames=3 query={query}")
 
 
 def main(origins, lerobot_python=None):
@@ -90,4 +152,7 @@ def main(origins, lerobot_python=None):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    if len(sys.argv) == 4 and sys.argv[2] == "--drive":
+        verify_drive(sys.argv[1], Path(sys.argv[3]))
+    else:
+        main(*sys.argv[1:])

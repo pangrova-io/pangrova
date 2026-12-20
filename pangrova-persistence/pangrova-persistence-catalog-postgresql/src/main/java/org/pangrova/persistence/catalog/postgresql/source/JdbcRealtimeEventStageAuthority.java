@@ -41,11 +41,15 @@ public final class JdbcRealtimeEventStageAuthority implements RealtimeEventStage
 
     /** Preserve only the joined original provider ACK after the same task has drained or lost its lease. */
     public ExactObjectRevision retainAcknowledgement(RealtimeEventAcknowledgement acknowledgement) {
-        return transaction(c -> retainAcknowledgement(c, acknowledgement));
+        return JdbcObjectAcknowledgement.record(recorded -> transaction(c -> {
+            var revision = originalAcknowledgement(c, acknowledgement, true);
+            recorded.accept(revision);
+            return revision;
+        }), () -> transaction(c -> originalAcknowledgement(c, acknowledgement, false)));
     }
 
-    private static ExactObjectRevision retainAcknowledgement(Connection c, RealtimeEventAcknowledgement a)
-            throws SQLException {
+    private static ExactObjectRevision originalAcknowledgement(Connection c, RealtimeEventAcknowledgement a,
+            boolean allowTransition) throws SQLException {
         try (var lock = c.prepareStatement("SELECT fingerprint FROM iceberg_object_owners "
                 + "WHERE fingerprint=? AND worker_realtime_event FOR SHARE")) {
             lock.setString(1, a.fingerprint());
@@ -77,7 +81,7 @@ public final class JdbcRealtimeEventStageAuthority implements RealtimeEventStage
                 String state = row.getString("state");
                 String version = row.getString("object_version");
                 if (row.next()) throw new IllegalStateException("Ambiguous retained original event ACK");
-                if (state.equals("STARTED")) {
+                if (allowTransition && state.equals("STARTED")) {
                     try (var update = c.prepareStatement("""
                             UPDATE write_commit_reserved_objects SET state='ACKNOWLEDGED',object_version=?
                             WHERE reservation=? AND state='STARTED'

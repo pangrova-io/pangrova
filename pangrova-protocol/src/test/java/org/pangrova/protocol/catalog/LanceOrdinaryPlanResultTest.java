@@ -347,12 +347,85 @@ class LanceOrdinaryPlanResultTest {
     @Test
     void recordedIndexedPlanningSurvivesAuthenticatedWireReopenWithoutReusingTheOrdinaryCommand() throws IOException {
         var contributor = UUID.randomUUID();
-        var fixture = sourceFixture(Optional.of(contributor));
-        var receipt = exact("_indices/" + contributor + "/pages.lance", 40, MANIFEST);
+        verifyIndexedPlanning(List.of(exact("_indices/" + contributor + "/pages.lance", 40, MANIFEST)),
+                contributor);
+    }
+
+    @Test
+    void threeSegmentBTreeUsesOneUnsignedAnchorAndReconcilesOnlyTheNewIndex() throws IOException {
+        var anchor = new UUID(0, 5);
+        var second = new UUID(Long.MIN_VALUE, 10);
+        var last = new UUID(-1, 12);
+        var members = List.of(exact("_indices/" + anchor + "/pages.lance", 40, MANIFEST),
+                exact("_indices/" + second + "/lookup.lance", 15, MANIFEST),
+                exact("_indices/" + second + "/pages.lance", 22, SCHEMA),
+                exact("_indices/" + last + "/pages.lance", 40, MANIFEST));
+        verifyIndexedPlanning(members, anchor);
+
+        var source = sourceFixture(members).source();
+        var digest = indexDigest(members);
+        assertThatThrownBy(() -> source.reopenOriginalBTree(
+                new LanceCompactionAuthority.StageSource.BTreeContributor(second, 17, digest)))
+                .hasMessageContaining("sealed original");
+        assertThatThrownBy(() -> source.reopenOriginalBTree(
+                new LanceCompactionAuthority.StageSource.BTreeContributor(
+                        anchor, 17, indexDigest(members.subList(0, 3)))))
+                .hasMessageContaining("sealed original");
+        var pair = members.subList(0, 3);
+        assertThatThrownBy(() -> sourceFixture(pair).source().reopenOriginalBTree(
+                new LanceCompactionAuthority.StageSource.BTreeContributor(anchor, 17, indexDigest(pair))))
+                .hasMessageContaining("one or three");
+        for (var name : List.of(last.toString().toUpperCase(java.util.Locale.ROOT), "0-0-0-0-5",
+                anchor + "/nested", new UUID(0, 0).toString())) {
+            var invalid = List.of(exact("_indices/" + name + "/pages.lance", 40, MANIFEST));
+            assertThatThrownBy(() -> sourceFixture(invalid).source().reopenOriginalBTree(
+                    new LanceCompactionAuthority.StageSource.BTreeContributor(anchor, 17, indexDigest(invalid))))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void remappedSingleFileCanSettleOnlyItsOwnEmptyPlan() {
+        var id = UUID.randomUUID();
+        var receipt = exact("_indices/" + id + "/page.lance", 40, MANIFEST);
+        var members = List.of(receipt);
+        var digest = indexDigest(members);
+        var fixture = sourceFixture(members, 1);
+        var snapshot = SourceSnapshotCodec.decode(fixture.source().accepted(), fixture.request().catalog());
+        var roster = new LanceCompactionFinalJoin.RemappedIndex(id, 17, List.of(
+                new MaintenanceStageObjectAuthority.Output(receipt.uri(), 40, MANIFEST)));
+        var coverage = LanceScalarIndexEvidence.acceptedRemappedCoverage(snapshot, roster, members, digest);
+        var indexed = LanceScalarIndexEvidence.bindOriginalBTree(fixture.source(), coverage);
+        var result = new LanceOrdinaryPlanResult(PLAN, List.of(), indexed.btreeContributor().orElseThrow());
+        var prepared = result.prepare(fixture.request(), indexed, profile());
+        assertThat(prepared.indexed()).isTrue();
+        assertThat(prepared.pages()).hasSize(1);
+        prepared.requireNoRewrite(prepared.plan(), prepared.pages().get(0));
+        prepared.requireOriginal(fixture.request(), indexed);
+        assertThatThrownBy(() -> prepared.requireOriginal(fixture.request(), fixture.source()))
+                .hasMessageContaining("source changed");
+        var larger = sourceFixture(members);
+        assertThatThrownBy(() -> result.prepare(larger.request(),
+                LanceScalarIndexEvidence.bindOriginalBTree(larger.source(), coverage), profile()))
+                .hasMessageContaining("one bounded rewrite group");
+        assertThatThrownBy(() -> LanceScalarIndexEvidence.acceptedRemappedCoverage(snapshot, roster, members,
+                "0".repeat(64))).hasMessageContaining("observed successor revisions");
+        var other = new LanceCompactionFinalJoin.RemappedIndex(UUID.randomUUID(), 17, roster.members());
+        assertThatThrownBy(() -> LanceScalarIndexEvidence.acceptedRemappedCoverage(snapshot, other, members, digest))
+                .hasMessageContaining("successor directory");
+    }
+
+    private static String indexDigest(List<CatalogObjectMembership.ExactReceipt> members) {
         var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
-        var member = new CatalogObjectMembership.Required(receipt.uri(), receipt.revision().sizeBytes());
-        var digest = CatalogObjectMembership.verifyExact(scope, List.of(member).iterator(),
-                List.of(receipt).iterator()).digest(scope);
+        var required = members.stream().map(m ->
+                new CatalogObjectMembership.Required(m.uri(), m.revision().sizeBytes()));
+        return CatalogObjectMembership.verifyExact(scope, required.iterator(), members.iterator()).digest(scope);
+    }
+
+    private static void verifyIndexedPlanning(List<CatalogObjectMembership.ExactReceipt> members, UUID contributor)
+            throws IOException {
+        var fixture = sourceFixture(members);
+        var digest = indexDigest(members);
         var evidence = new LanceCompactionAuthority.StageSource.BTreeContributor(contributor, 17, digest);
         var indexed = fixture.source().reopenOriginalBTree(evidence);
         assertThat(indexed.btreeContributor()).contains(evidence);
@@ -648,6 +721,14 @@ class LanceOrdinaryPlanResultTest {
         var receipt = exact("_indices/" + successor + "/pages.lance", 75, MANIFEST);
         var metadata = new MaintenanceStageObjectAuthority.Output(receipt.uri(), 75, receipt.sha256());
         var frozen = LanceCompactionIndexCandidate.freeze(source, identity, successor, 17, List.of(metadata));
+        for (var member : source.orderedReceipts()) {
+            if (!member.getRelativePath().startsWith("_indices/")) continue;
+            var old = UUID.fromString(member.getRelativePath().split("/")[1]);
+            var forged = new MaintenanceStageObjectAuthority.Output(
+                    ROOT + "/_indices/" + old + "/different.lance", 75, MANIFEST);
+            assertThatThrownBy(() -> LanceCompactionIndexCandidate.freeze(source, identity, old, 17, List.of(forged)))
+                    .hasMessageContaining("original publication and BTree field");
+        }
         var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
         var sole = new CatalogObjectMembership.Required(receipt.uri(), 75);
         var expected = CatalogObjectMembership.verifyExact(scope, List.of(sole).iterator(),
@@ -751,10 +832,14 @@ class LanceOrdinaryPlanResultTest {
     }
 
     private static Fixture sourceFixture() {
-        return sourceFixture(Optional.empty());
+        return sourceFixture(List.of());
     }
 
-    private static Fixture sourceFixture(Optional<UUID> index) {
+    private static Fixture sourceFixture(List<CatalogObjectMembership.ExactReceipt> index) {
+        return sourceFixture(index, 5);
+    }
+
+    private static Fixture sourceFixture(List<CatalogObjectMembership.ExactReceipt> index, int files) {
         var deployment = new SourceCatalogDeployment("source", "instance", 1);
         var binding = CatalogExecutionBinding.newBuilder().setCatalogName(deployment.catalog())
                 .setCatalogIncarnationId(deployment.incarnation()).setCatalogRevision(deployment.revision())
@@ -773,10 +858,10 @@ class LanceOrdinaryPlanResultTest {
         var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
         var manifest = exact(source.manifestRelativePath(), 256, MANIFEST);
         var data = new java.util.ArrayList<CatalogObjectMembership.ExactReceipt>();
-        index.ifPresent(id -> data.add(exact("_indices/" + id + "/pages.lance", 40, MANIFEST)));
+        data.addAll(index);
         data.addAll(List.of(exact("data/a.lance", 569, "d".repeat(64)),
                 exact("data/b.lance", 569, "e".repeat(64)), exact("data/c.lance", 569, "f".repeat(64)),
-                exact("data/d.lance", 569, "a".repeat(64)), exact("data/e.lance", 569, "b".repeat(64))));
+                exact("data/d.lance", 569, "a".repeat(64)), exact("data/e.lance", 569, "b".repeat(64))).subList(0, files));
         var seal = CatalogObjectMembership.verifyExact(scope, data.stream()
                 .map(v -> new CatalogObjectMembership.Required(v.uri(), v.revision().sizeBytes())).iterator(),
                 data.iterator());

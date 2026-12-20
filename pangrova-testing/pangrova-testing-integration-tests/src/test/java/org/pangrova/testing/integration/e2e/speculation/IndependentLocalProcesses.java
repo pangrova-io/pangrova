@@ -110,6 +110,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private String compactionProvider;
     private String artifactRoot;
     private boolean automaticScalarRefresh;
+    private boolean enforceExternalOwnership;
     private boolean exactParquetCheckpoints;
     private long artifactTenantBytes;
     private String indexReadCredential;
@@ -145,6 +146,20 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig functions,
                                       boolean speculation) throws Exception {
         this(functions, speculation, ShuffleMode.NATIVE);
+    }
+
+    private long ordinaryWorkerBudgetMiB = 512L;
+    private boolean limitedVeloxSpill;
+
+    static IndependentLocalProcesses limitedForSpill() throws Exception {
+        var cluster = new IndependentLocalProcesses(false);
+        cluster.ordinaryWorkerBudgetMiB = 192L;
+        cluster.limitedVeloxSpill = true;
+        return cluster;
+    }
+
+    List<Path> workerSpillRoots() {
+        return List.of(workspace.resolve(workerId(1) + "-spill"), workspace.resolve(workerId(2) + "-spill"));
     }
 
     static IndependentLocalProcesses diskShuffle() throws Exception {
@@ -819,9 +834,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     /** The two private reports and signed roles belong to the new, actually staged Worker process. */
     void restartWithOssStableMutation(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot input,
-            Path readReport, Path writeReport) throws Exception {
-        String id = workerId(1);
-        var original = acceptedWorkers.get(id).request();
+            Path readReport, Path writeReport, boolean deleteOnly) throws Exception {
+        var previous = Map.copyOf(acceptedWorkers);
+        var original = previous.get(workerId(1)).request();
         byte[] inventory = CapabilityInventoryCodec.decode(original.capabilityInventory()).toByteArray();
         var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(metadataDataSource())
                 .getCatalogDescriptor(input.deployment().catalog()).orElseThrow());
@@ -839,40 +854,66 @@ final class IndependentLocalProcesses implements AutoCloseable {
         stopWorkers();
         ordinaryReceiptPort = availablePort();
         workerReleaseArguments = List.copyOf(workerArgs);
-        var ledger = workspace.resolve("admission-" + id);
-        var source = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
-        startWorker(id, process -> {
-            var identity = org.awaitility.Awaitility.await("OSS target incarnation").atMost(Duration.ofSeconds(60))
-                    .until(() -> {
-                        requireAlive(process);
-                        return org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
-                    }, value -> !value.incarnationId().equals(original.workerExecutionIdentity().incarnationId()));
-            var staged = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
-                    identity.ownershipDomainId(), identity.incarnationId());
-            if (!staged.admissionDomainId().equals(original.workerExecutionIdentity().admissionDomainId())) {
-                throw new IllegalStateException("OSS target Worker changed admission domains");
+        AfterWorkerLaunch sign = ignored -> {
+            var source = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
+            var readers = new java.util.HashSet<String>();
+            var writers = new java.util.HashSet<String>();
+            for (var id : workers.keySet()) {
+                var staged = stagedOssWorker(id, previous.get(id).request());
+                readers.add(org.pangrova.protocol.catalog.LanceOssSelectedReadQualification
+                        .cohort(input, binding, staged));
+                if (deleteOnly) {
+                    writers.add(org.pangrova.protocol.catalog.LanceOssStableMutationQualification
+                            .deleteCohort(input, binding, id, staged));
+                } else {
+                    writers.add(org.pangrova.protocol.catalog.LanceOssStableMutationQualification.cohort(input,
+                            binding, org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE,
+                            id, staged));
+                    writers.add(org.pangrova.protocol.catalog.LanceOssStableMutationQualification.cohort(input,
+                            binding, org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_MERGE,
+                            id, staged));
+                }
             }
-            var selected = org.pangrova.protocol.catalog.LanceOssSelectedReadQualification
-                    .cohort(input, binding, staged);
-            var update = org.pangrova.protocol.catalog.LanceOssStableMutationQualification.cohort(input, binding,
-                    org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE, id, staged);
-            var merge = org.pangrova.protocol.catalog.LanceOssStableMutationQualification.cohort(input, binding,
-                    org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_MERGE, id, staged);
-            // Publishing the selected reader release unblocks the phased startup. Install the writer first.
-            writer.signedCohorts(write, artifacts, source, role -> java.util.Set.of(update, merge),
+            // Both participants wait on the same signed roster. Publish the reader signal last.
+            org.assertj.core.api.Assertions.assertThat(readers).hasSize(deleteOnly ? 2 : 1);
+            org.assertj.core.api.Assertions.assertThat(writers).hasSize(2);
+            writer.signedCohorts(write, artifacts, source, role -> writers,
                     Map.of(TrustedReleaseRole.LANCE_OSS_STABLE_ROW_MUTATION, writeReport), inventory);
-            reader.signedArguments(read, artifacts, source, role -> selected,
+            reader.signedCohorts(read, artifacts, source, role -> readers,
                     Map.of(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ, readReport), inventory);
-        });
-        var registered = acceptedWorkers.get(id).request();
-        var published = org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
-        if (!registered.workerExecutionIdentity().incarnationId().equals(published.incarnationId())
-                || !Arrays.equals(inventory,
-                        CapabilityInventoryCodec.decode(registered.capabilityInventory()).toByteArray())) {
-            throw new IllegalStateException("OSS mutation registration differs from the signed process");
+        };
+        if (deleteOnly) {
+            startWorker(workerId(1), first -> startWorker(workerId(2), sign));
+        } else {
+            startWorker(workerId(1), sign);
+        }
+        for (var id : workers.keySet()) {
+            var registered = acceptedWorkers.get(id).request();
+            var expected = stagedOssWorker(id, previous.get(id).request());
+            if (!registered.workerExecutionIdentity().incarnationId().equals(expected.incarnationId())
+                    || !Arrays.equals(inventory,
+                            CapabilityInventoryCodec.decode(registered.capabilityInventory()).toByteArray())) {
+                throw new IllegalStateException("OSS mutation registration differs from the signed process");
+            }
         }
         coordinatorReleaseArguments = List.copyOf(common);
         enrollOrdinaryWorkers();
+    }
+
+    private org.pangrova.protocol.execution.identity.WorkerExecutionIdentity stagedOssWorker(
+            String id, WorkerRegistrationRequest original) {
+        var ledger = workspace.resolve("admission-" + id);
+        var identity = org.awaitility.Awaitility.await("OSS target incarnation").atMost(Duration.ofSeconds(60))
+                .until(() -> {
+                    requireAlive(workers.get(id));
+                    return org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+                }, value -> !value.incarnationId().equals(original.workerExecutionIdentity().incarnationId()));
+        var staged = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                identity.ownershipDomainId(), identity.incarnationId());
+        if (!staged.admissionDomainId().equals(original.workerExecutionIdentity().admissionDomainId())) {
+            throw new IllegalStateException("OSS target Worker changed admission domains");
+        }
+        return staged;
     }
 
     /** Signs distinct test-only observations for the selected OSS cohort of the starting Worker. */
@@ -1404,6 +1445,25 @@ final class IndependentLocalProcesses implements AutoCloseable {
         externalRegistrationEnvironment = Map.copyOf(environment);
     }
 
+    void restartForExternalPaimonRegistration(Path report, long observationBytes) throws Exception {
+        var role = org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort.PAIMON_OSS;
+        var original = stageWorkerRegistration();
+        var inventory = CapabilityInventoryCodec.decode(original.capabilityInventory()).toByteArray();
+        if (coordinatorReleaseArguments.contains("--external-metadata-release")) {
+            throw new IllegalStateException("Fixture already has an external metadata release");
+        }
+        var root = Files.createDirectory(workspace.resolve("external-paimon-registration-release")).toRealPath();
+        var args = LocalReleaseEvidence.EXTERNAL_METADATA.signedArguments(root, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), role.name(), Map.of(role.role(), report), inventory);
+        var budget = Files.writeString(root.resolve("observation-budget"), Long.toString(observationBytes));
+        restartStageCoordinatorKeepingWorkers(() -> {
+            var existing = new ArrayList<>(coordinatorReleaseArguments);
+            existing.addAll(args);
+            existing.addAll(List.of("--external-metadata-observation-budget", budget.toString()));
+            coordinatorReleaseArguments = List.copyOf(existing);
+        });
+    }
+
     void restartForExternalIcebergRegistration(byte[] canonicalInventory, Path measuredReport,
             ArtifactIdentity artifact, int observationBytes) throws Exception {
         var registration = stageWorkerRegistration();
@@ -1637,6 +1697,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 || first.resultServerPort() == second.resultServerPort()) {
             throw new IllegalStateException("Two live Workers registered overlapping endpoints");
         }
+    }
+
+    void enforceExternalOwnership() {
+        if (coordinator != null) throw new IllegalStateException("Configure ownership before starting");
+        enforceExternalOwnership = true;
     }
 
     void createSourceCatalog() throws Exception {
@@ -2026,6 +2091,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                     "--result-tls-private-key", clientIdentity.privateKey().toString()));
     }
 
+    void verifyCapturedDrive(Path capture) throws Exception {
+        var workers = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
+        runArrowAcceptance("rgbd_retrieval.py", "--rgbd-retrieval",
+                "Drive manifest=[a-f0-9]{64} source=[a-f0-9]{64} frames=3 query=.+",
+                String.join(",", workers), "--drive", capture.toString());
+    }
+
     void verifyRgbdObservations() throws Exception {
         var workerEndpoints = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
         String evidence = "RGB-D manifest=[a-f0-9]{64} digest=[a-f0-9]{64} frames=12 nearest=7 query=.+";
@@ -2308,6 +2380,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         List<String> command = new ArrayList<>();
         command.add(javaExecutable.toString());
         command.addAll(Arrays.asList(jvmArgs));
+        if (enforceExternalOwnership && "coordinator".equals(name)) {
+            command.add("-Dpangrova.table-control.external-readonly=true");
+        }
         if (originalOssHeldRead != null && name.equals(originalOssHeldRead.workerId())) {
             command.add("-D" + org.pangrova.server.worker.bootstrap.OssRetainedMediaQualificationWorkerMain
                     .EVIDENCE_PROPERTY + "=" + originalOssHeldRead.qualification().acceptanceEvidenceSha256());
@@ -2445,7 +2520,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                   enabled: %s
                   base-path: "%s"
                 """.formatted(coordinatorId(), COORDINATOR_HOST, coordinatorPort, role,
-                originalInputTasks ? "  task:\n    spill:\n      max-bytes: 268435456\n" : "",
+                limitedVeloxSpill ? "  task:\n    spill:\n      max-bytes: 536870912\n"
+                        : originalInputTasks ? "  task:\n    spill:\n      max-bytes: 268435456\n" : "",
                 workspace.resolve("coordinator-admission"), internalSecret, security.queryPeerKey(),
                 speculation, COORDINATOR_HOST,
                 coordinatorIdentity.certificateChain(), coordinatorIdentity.privateKey(),
@@ -2537,7 +2613,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 reports.workerUrl(), internalSecret, identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
                 artifactRoot == null
-                        ? (originalSdkWrites || cdcKafkaBootstrap != null ? 768L : 512L) << 20 : 1280L << 20,
+                        ? (originalSdkWrites || cdcKafkaBootstrap != null ? 768L : ordinaryWorkerBudgetMiB) << 20
+                        : 1280L << 20,
                 artifactRoot == null ? 1024L << 20 : 1280L << 20,
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), artifactTenantBytes, cdcKafkaBootstrap != null)

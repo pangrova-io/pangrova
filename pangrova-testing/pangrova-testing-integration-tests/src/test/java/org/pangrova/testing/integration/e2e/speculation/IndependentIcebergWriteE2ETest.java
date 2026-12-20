@@ -277,6 +277,9 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     sql.execute("INSERT INTO lake.db.docs VALUES (11)");
                     var second = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                     assertThat(second.identity().sequence()).isEqualTo(2);
+                    if (fleet == Fleet.ICEBERG) {
+                        verifyMetadata(sql, first.identity().snapshot(), second.identity().snapshot());
+                    }
                     verifySdk(endpoint, catalog.properties(), second, 7L, 9L, 11L);
                     verifySql(sql, "", 7L, 9L, 11L);
                     verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
@@ -593,6 +596,21 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
         assertThat(filled).isNotEmpty();
         assertThat(reused).isGreaterThanOrEqualTo(4096);
+    }
+
+    private static void verifyMetadata(java.sql.Statement sql, long first, long second) throws Exception {
+        for (String suffix : java.util.List.of("$snapshots", "$history")) {
+            try (var rows = sql.executeQuery("SELECT snapshot_id FROM lake.db.docs" + suffix)) {
+                var ids = new java.util.ArrayList<Long>();
+                while (rows.next()) ids.add(rows.getLong(1));
+                assertThat(ids).containsExactlyInAnyOrder(first, second);
+            }
+        }
+        try (var rows = sql.executeQuery("SELECT snapshot_id FROM lake.db.docs$refs WHERE name = 'main'")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(second);
+            assertThat(rows.next()).isFalse();
+        }
     }
 
     private static void verifySql(java.sql.Statement sql, String version, Long... expected) throws Exception {

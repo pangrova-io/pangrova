@@ -93,7 +93,7 @@ class IcebergReadSelectionIntegrationTest {
                     (proxy, method, args) -> switch (method.getName()) {
                         case "deployment" -> seed.catalog().deployment();
                         case "retainedIcebergSnapshot" -> Optional.empty();
-                        case "initialIcebergWriteSeed" -> {
+                        case "initialIcebergWriteSeed", "retainedIcebergInitialSeed" -> {
                             assertThat(args[0]).isEqualTo(seed.key());
                             yield Optional.of(seed);
                         }

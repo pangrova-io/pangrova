@@ -184,8 +184,16 @@ final class IndependentStageStorage implements AutoCloseable {
         }
     }
 
-    void requireExactTraffic() {
+    void requireOriginalTraffic() {
         exact.requireOriginalTraffic();
+    }
+
+    void allowRetirement(String key, String version) {
+        exact.allowRetirement(key, version);
+    }
+
+    void requireExactTraffic() {
+        exact.requireRetirementTraffic();
     }
 
     org.pangrova.testing.testkit.security.TestJvmTrustStore trustSdkInIsolatedJvm() {

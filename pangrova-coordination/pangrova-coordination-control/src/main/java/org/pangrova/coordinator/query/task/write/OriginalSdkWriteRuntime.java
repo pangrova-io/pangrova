@@ -17,6 +17,18 @@ public interface OriginalSdkWriteRuntime {
     /** Deployment qualification alone never authorizes an INSERT or CREATE. */
     boolean qualifies(CatalogDescriptor catalog, String tenant);
 
+    /** A separately installed host may advance its own catalog declaration under the admitted ALTER. */
+    @FunctionalInterface
+    interface ColumnAddition {
+        /** Validate without changing storage. Run the returned mutation only under the index evolution fence. */
+        Runnable prepare(StatementExecutionContext statement,
+                org.pangrova.connector.api.metadata.table.TableIdentity table);
+    }
+
+    default java.util.Optional<ColumnAddition> columnAddition(CatalogDescriptor catalog, String tenant) {
+        return java.util.Optional.empty();
+    }
+
     /** Some qualified original SDK roles cover accepted writes but do not replace ordinary CREATE. */
     default boolean supportsCreate(CatalogDescriptor catalog, String tenant) {
         return qualifies(catalog, tenant);

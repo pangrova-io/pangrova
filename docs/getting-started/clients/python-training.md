@@ -734,6 +734,27 @@ descriptor and the following columns together from each Arrow row.
 | `gx_mrad_s`, `gy_mrad_s`, `gz_mrad_s` | Integer angular velocity in milliradians per second |
 | `fx_mpx`, `fy_mpx`, `cx_mpx`, `cy_mpx` | Positive focal lengths and in-frame principal point in millipixels |
 
+For a vehicle recording, keep the RGB, depth and IMU clocks separately as
+`timestamp_ns`, `depth_timestamp_ns` and `imu_timestamp_ns`. The drive example
+uses measured forward speed (`forward_mm_s`), yaw rate (`turn_mrad_s`) and
+heading (`heading_mrad`) in place of a joint and a commanded action. These
+measurements describe the motion the vehicle executed. Preserve controller
+commands separately when available. With a projected lidar image, zero depth
+means no return. Select the nearest measured pixel to the principal point
+before deriving the four-component RGB and depth feature.
+
+For example, the [KITTI raw data](https://www.cvlibs.net/datasets/kitti/raw_data.php)
+sequence `2011_09_26_drive_0005_sync` pairs rectified `image_02` frames with
+Velodyne returns, OXTS measurements and tracklet labels. Use the calibration
+for the recording date. Transform forward points to rectified camera
+coordinates, project through `P_rect_02` and retain the closest positive
+camera depth at each pixel. Store millimeters in the second plane, discarding
+out-of-frame and unrepresentable returns. Keep the original sensor timestamps
+at nanosecond precision and the time zone used for conversion. Record OXTS
+forward velocity and angular velocity about the up axis as the measured
+motion. Associate each frame with the set of active tracklet classes.
+Obtain the data directly from KITTI under its terms.
+
 Create an empty Lance table with `frame_id BIGINT, embedding VECTOR(4)`
 dedicated to this Dataset version. Use a unique frame ID across all cameras.
 The example below writes a single batch. Repeating an insert appends rows.

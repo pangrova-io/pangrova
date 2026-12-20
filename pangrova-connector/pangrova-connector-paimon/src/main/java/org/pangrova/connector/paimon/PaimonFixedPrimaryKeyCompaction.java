@@ -46,7 +46,9 @@ final class PaimonFixedPrimaryKeyCompaction {
     static boolean supports(org.apache.paimon.schema.TableSchema schema) {
         org.apache.paimon.schema.SchemaValidation.validateTableSchema(schema);
         var options = new CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
-        return schema.id() == 0 && options.bucket() > 0
+        // An enrolled schema-1 root is created before its first physical publication. Every
+        // manifest and data member still has to match the one selected schema exactly.
+        return (schema.id() == 0 || schema.id() == 1) && options.bucket() > 0
                 && options.bucket() <= PaimonFixedIssuedOutputs.MAX_SLOTS
                 && schema.partitionKeys().isEmpty() && !schema.primaryKeys().isEmpty()
                 && options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE

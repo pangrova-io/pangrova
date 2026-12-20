@@ -4,6 +4,8 @@ import org.pangrova.coordinator.exception.MaintenancePostSettlementException;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.coordinator.clustering.WorkerReclusterDispatcher;
+import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator;
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.query.session.SessionTableNames;
 import org.pangrova.metadata.resolution.ConnectorTableLookup;
@@ -541,8 +543,9 @@ public final class ControlledTableMaintenance {
             // Failures after issuance keep their original durable outcome and always propagate.
             return List.of();
         }
-        Map<String, String> connectorArguments = connectorArguments(
-                ref, metadata, session, handle, operation, policy, arguments, minimumAge);
+        Instant admittedAt = clock.instant();
+        var connectorArguments = connectorArguments(
+                ref, metadata, session, handle, operation, policy, arguments, minimumAge, admittedAt);
         String actor = context.userIdentity() == null ? "" : context.userIdentity().principal();
         var host = workerCompaction;
         requireActive.run();
@@ -614,11 +617,28 @@ public final class ControlledTableMaintenance {
                 executionStarted = true;
                 var selectedRun = new ConnectorMaintenanceRun(record.tableId(), run.runId(), held.holderId(),
                         held.epoch(), versionBefore);
-                rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun, handle,
-                        admittedIdentity.orElseThrow(), () -> {
-                            requireActive.run();
-                            ownership.requireHeld();
-                        });
+                Runnable requireAuthority = () -> {
+                    requireActive.run();
+                    if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS || operation.isOrphanCleanup()) {
+                        control.requireActiveIdentity(record, admittedIdentity, operation.name());
+                        requireRetentionPolicy(operation, policy, policyService.policyFor(record));
+                    }
+                    ownership.requireHeld();
+                };
+                if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
+                    var fence = new UnifiedGcCoordinator.ScheduledFence(GcDomain.SNAPSHOT, held.epoch(), epoch -> {
+                        requireAuthority.run();
+                        return epoch == selectedRun.epoch();
+                    });
+                    rows = UnifiedGcCoordinator.runSnapshotExpiration(selectedRun.runId(),
+                            connectorArguments.snapshotCutoff(), fence,
+                            gc -> metadata.executeRetention(session, "expire_snapshots", connectorArguments.values(),
+                                    selectedRun, gc.requireCurrent()));
+                    if (rows == null) rows = List.of();
+                } else {
+                    rows = executeConnector(metadata, session, operation, connectorArguments.values(), selectedRun,
+                            handle, admittedIdentity.orElseThrow(), requireAuthority);
+                }
                 if (operation.isCompaction()) {
                     durable = policyService.confirmedTerminal(run).orElse(null);
                 }
@@ -839,22 +859,38 @@ public final class ControlledTableMaintenance {
         }
     }
 
-    private Instant cutoff(Duration policy, Optional<Duration> minimumAge) {
-        return clock.instant().minus(minimumAge.filter(age -> age.compareTo(policy) > 0).orElse(policy));
+    private static void requireRetentionPolicy(MaintenanceOperation operation, TableMaintenancePolicy admitted,
+            TableMaintenancePolicy current) {
+        // Default policies are materialized on every lookup. Compare the grant, not its lookup time.
+        boolean changed = operation.isOrphanCleanup()
+                ? !admitted.orphanFileAge().equals(current.orphanFileAge())
+                : admitted.retainLast() != current.retainLast()
+                    || !admitted.snapshotRetention().equals(current.snapshotRetention());
+        if (!current.allows(operation) || !current.tableId().equals(admitted.tableId()) || changed
+                || current.requireStableExternalVersion() != admitted.requireStableExternalVersion()) {
+            throw new AccessDeniedException(operation + " rejected: retention policy changed after admission");
+        }
     }
 
-    private Map<String, String> connectorArguments(QualifiedTableName ref,
+    private static Instant cutoff(Instant admittedAt, Duration policy, Optional<Duration> minimumAge) {
+        return admittedAt.minus(minimumAge.filter(age -> age.compareTo(policy) > 0).orElse(policy));
+    }
+
+    private record ConnectorArguments(Map<String, String> values, Instant snapshotCutoff) {}
+
+    private ConnectorArguments connectorArguments(QualifiedTableName ref,
             ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle,
             MaintenanceOperation operation, TableMaintenancePolicy policy, Map<String, String> requested,
-            Optional<Duration> minimumAge) {
+            Optional<Duration> minimumAge, Instant admittedAt) {
         Map<String, String> args = new LinkedHashMap<>();
         args.put("arg0", ref.schema() + "." + ref.table());
+        Instant snapshotCutoff = cutoff(admittedAt, policy.snapshotRetention(), minimumAge);
         List<RetentionBound> bounds = List.of();
         Optional<SnapshotExpirationArgumentPolicy.CountWindow> countWindow = Optional.empty();
         int maximumArguments = 1;
         if (operation.isOrphanCleanup()) {
             bounds = List.of(RetentionBound.MAXIMUM_EXPIRATION_CUTOFF);
-            Instant cutoff = cutoff(policy.orphanFileAge(), minimumAge);
+            Instant cutoff = cutoff(admittedAt, policy.orphanFileAge(), minimumAge);
             args.put("arg1", String.valueOf(cutoff.toEpochMilli()));
             args.put("arg2", "false");
             maximumArguments = 3;
@@ -873,7 +909,7 @@ public final class ControlledTableMaintenance {
                 String policyLimit = switch (bounds.get(i)) {
                     case MINIMUM_RETAIN_COUNT -> String.valueOf(policy.retainLast());
                     case MAXIMUM_EXPIRATION_CUTOFF ->
-                        String.valueOf(cutoff(policy.snapshotRetention(), minimumAge).toEpochMilli());
+                        String.valueOf(snapshotCutoff.toEpochMilli());
                 };
                 args.put("arg" + (i + 1), policyLimit);
             }
@@ -907,7 +943,12 @@ public final class ControlledTableMaintenance {
                 throw new IllegalArgumentException("retain_max must be at least retain_min");
             }
         });
-        return args;
+        // Use the exact bound accepted from the caller, including a stricter cutoff.
+        int position = bounds.indexOf(RetentionBound.MAXIMUM_EXPIRATION_CUTOFF);
+        if (position >= 0) {
+            snapshotCutoff = Instant.ofEpochMilli(Long.parseLong(args.get("arg" + (position + 1))));
+        }
+        return new ConnectorArguments(Map.copyOf(args), snapshotCutoff);
     }
 
     private List<TypedRow> executeConnector(ConnectorMetadata metadata, ConnectorSession session,
@@ -929,8 +970,6 @@ public final class ControlledTableMaintenance {
             }
         } else if (operation.isOrphanCleanup()) {
             rows = metadata.executeRetention(session, "remove_orphan_files", args, run, requireAuthority);
-        } else if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
-            rows = metadata.executeRetention(session, "expire_snapshots", args, run, requireAuthority);
         } else if (operation == MaintenanceOperation.REWRITE_MANIFESTS) {
             rows = metadata.executeProcedure(session, "rewrite_manifests", args);
         } else {

@@ -566,6 +566,27 @@ public final class LanceScalarIndexEvidence {
         return acceptedCoverage(accepted, fieldId, field, observationBytes, resultBytes, true);
     }
 
+    /** Reconcile the terminal maintenance seal with the independently reopened successor receipts. */
+    public static AcceptedCoverage acceptedRemappedCoverage(AcceptedSourceSnapshot accepted,
+            LanceCompactionFinalJoin.RemappedIndex roster, List<ExactReceipt> retained, String digest) {
+        var scope = new CatalogObjectMembership.Scope(accepted.exactRevisionScopeSha256(), accepted.datasetUri());
+        var members = LanceCompactionIndexCandidate.orderedMembers(accepted.datasetUri(),
+                roster.successor(), roster.members());
+        var actual = retained.stream().map(receipt -> new MaintenanceStageObjectAuthority.Output(
+                receipt.uri(), receipt.revision().sizeBytes(), receipt.sha256())).toList();
+        if (!accepted.datasetUri().startsWith("s3://") || roster.successor().equals(new UUID(0, 0))
+                || !members.equals(actual)) {
+            throw new IllegalArgumentException("Remapped BTree differs from its original reserved members");
+        }
+        var required = members.stream().map(member -> new Required(member.uri(), member.bytes()));
+        var verified = CatalogObjectMembership.verifyExact(scope, required.iterator(), retained.iterator());
+        if (!Sha256Digests.equalSha256(digest, verified.digest(scope))) {
+            throw new IllegalStateException("Remapped BTree differs from the observed successor revisions");
+        }
+        return new AcceptedCoverage(SourceRetentionIdentity.from(accepted), roster.fieldId(),
+                List.of(roster.successor()), ByteString.EMPTY, retained);
+    }
+
     public static final class AcceptedCoverage {
         private final SourceRetentionIdentity publication;
         private final int fieldId;
@@ -583,7 +604,7 @@ public final class LanceScalarIndexEvidence {
         }
 
         SourceRetentionIdentity publication() { return publication; }
-        int fieldId() { return fieldId; }
+        public int fieldId() { return fieldId; }
         public List<UUID> segments() { return segments; }
         public ByteString residualSha256() { return residualSha256; }
         public List<ExactReceipt> indexMembers() { return indexMembers; }

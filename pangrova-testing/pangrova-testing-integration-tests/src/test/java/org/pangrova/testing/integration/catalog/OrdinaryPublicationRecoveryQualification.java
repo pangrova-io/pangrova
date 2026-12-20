@@ -15,6 +15,7 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects.Slot;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.http.OrdinaryInitialCandidate;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 
 import javax.sql.DataSource;
@@ -29,11 +30,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 final class OrdinaryPublicationRecoveryQualification {
     private final DataSource db;
     private final OrdinaryPublicationStorage physical;
+    private final PostgresCommitWireFault fault;
     private final AtomicReference<ExecutionAnchor> yielded = new AtomicReference<>();
 
-    OrdinaryPublicationRecoveryQualification(DataSource db, OrdinaryPublicationStorage physical) {
+    OrdinaryPublicationRecoveryQualification(DataSource db, OrdinaryPublicationStorage physical,
+            PostgresCommitWireFault fault) {
         this.db = db;
         this.physical = physical;
+        this.fault = fault;
     }
 
     void transfer(CatalogDescriptor catalog, LanceOrdinaryFinalObjects.Session original,
@@ -52,8 +56,14 @@ final class OrdinaryPublicationRecoveryQualification {
             @Override public List<Recorded> reserve() { return original.reserve(); }
             @Override public void start(Slot slot) { original.start(slot); }
             @Override public void acknowledge(Slot slot, ExactObjectRevision revision) {
+                boolean finalManifest = slot.output().relativePath().equals(manifest);
+                if (finalManifest) {
+                    fault.armCommitResponseLoss();
+                    fault.allowReconciliation();
+                }
                 original.acknowledge(slot, revision);
-                if (slot.output().relativePath().equals(manifest)) {
+                if (finalManifest) {
+                    assertThat(original.acknowledged(slot)).isEqualTo(revision);
                     assertThat(yielded.compareAndSet(null, owner)).isTrue();
                     assertThat(anchors.yield(owner)).isTrue();
                 }

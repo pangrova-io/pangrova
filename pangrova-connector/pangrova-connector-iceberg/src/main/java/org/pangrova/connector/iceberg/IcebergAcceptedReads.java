@@ -9,12 +9,15 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
+import org.pangrova.connector.iceberg.enums.IcebergSystemTableKind;
+import org.pangrova.connector.iceberg.handle.IcebergSystemTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 
@@ -186,6 +189,56 @@ final class IcebergAcceptedReads {
         if (lookup(session, table, OptionalLong.empty()).isPresent() || initialWriteSeed(session, table).isPresent()) {
             throw new UnsupportedOperationException(
                     "Iceberg mutation requires receipt-backed publication for an accepted table");
+        }
+    }
+
+    Optional<IcebergSystemTableHandle> metadata(ConnectorSession session, SchemaTableName table,
+            IcebergSystemTableKind kind) {
+        var selected = lookup(session, table, OptionalLong.empty());
+        if (selected.isPresent()) {
+            var parent = selected.orElseThrow();
+            return Optional.of(new IcebergSystemTableHandle(retainedHandle(parent), kind,
+                    parent.tableUuid().toString(), parent.metadataUri(),
+                    parent.members().get(parent.metadataUri()).revision().sizeBytes(),
+                    Optional.of(parent.membershipDigest())));
+        }
+        return initialWriteSeed(session, table).map(seed -> new IcebergSystemTableHandle(
+                initialHandle(seed).asRetainedReadOnly(), kind, seed.tableUuid().toString(), seed.metadataUri(),
+                seed.metadata().revision().sizeBytes(), Optional.of(seed.membershipDigest())));
+    }
+
+    record MetadataOwner(TableIdentity identity, SourceCatalogDeclaration catalog,
+            RetainedIcebergSnapshot.Member metadata) {}
+
+    /** Reopen the selected publication under the caller's authority, including a pre-append CREATE. */
+    MetadataOwner requireMetadata(ConnectorSession session, IcebergSystemTableHandle system) {
+        var base = system.baseTable();
+        if (base.snapshotId().isEmpty()) {
+            var seed = initialWriteSeed(session, base).orElseThrow(() ->
+                    new SecurityException("Original empty Iceberg metadata is unavailable"));
+            requireMetadataOwner(system, seed.tableUuid(), seed.tableRoot(), seed.metadataUri(),
+                    seed.membershipDigest(), seed.metadata());
+            return withInitialTable(seed, sdk -> new MetadataOwner(
+                    IcebergReadBinder.liveIdentity(sdk.operations().current()), seed.catalog(), seed.metadata()));
+        }
+        var parent = lookup(session, base).orElseThrow(() ->
+                new SecurityException("Selected Iceberg metadata is no longer retained"));
+        var member = parent.members().get(parent.metadataUri());
+        requireMetadataOwner(system, parent.tableUuid(), parent.tableRoot(), parent.metadataUri(),
+                parent.membershipDigest(), member);
+        return withTable(parent, sdk -> new MetadataOwner(
+                IcebergReadBinder.liveIdentity(sdk.operations().current()), parent.catalog(), member));
+    }
+
+    private static void requireMetadataOwner(IcebergSystemTableHandle system, java.util.UUID uuid,
+            String root, String uri, String membership, RetainedIcebergSnapshot.Member member) {
+        var base = system.baseTable();
+        if (!uuid.toString().equals(system.tableUuid()) || !root.equals(base.tableLocation())
+                || !uri.equals(base.metadataFileLocation()) || !uri.equals(system.metadataLocation())
+                || !membership.equals(system.acceptedMembership().orElseThrow())
+                || member.revision().sizeBytes() != system.metadataLength()
+                || member.revision().provider() != org.pangrova.common.enums.StorageType.S3) {
+            throw new SecurityException("Iceberg metadata differs from the original accepted S3 object");
         }
     }
 

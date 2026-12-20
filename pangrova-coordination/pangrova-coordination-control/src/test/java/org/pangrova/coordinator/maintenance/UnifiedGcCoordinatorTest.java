@@ -31,6 +31,29 @@ class UnifiedGcCoordinatorTest {
     private static final Instant NOW = Instant.parse("2026-12-10T00:00:00Z");
 
     @Test
+    void snapshotPassKeepsTheTableRunAndLosesAuthorityDuringPlanning() {
+        var run = java.util.UUID.randomUUID();
+        var current = new java.util.concurrent.atomic.AtomicLong(19L);
+        var snapshot = new ScheduledFence(GcDomain.SNAPSHOT, 19, epoch -> epoch == current.get());
+        var cutoff = NOW.minus(Duration.ofDays(10));
+        assertThrows(IllegalArgumentException.class, () -> UnifiedGcCoordinator.runSnapshotExpiration(
+                run, cutoff, new ScheduledFence(GcDomain.FILE, 19, epoch -> true), context -> 1));
+        assertThrows(java.util.concurrent.CancellationException.class, () ->
+                UnifiedGcCoordinator.runSnapshotExpiration(run, cutoff, snapshot, context -> {
+                    assertEquals(run.toString(), context.cycleId());
+                    assertEquals(cutoff, context.cutoff());
+                    assertEquals(19L, context.leaderEpoch().orElseThrow());
+                    current.incrementAndGet();
+                    context.requireCurrent().run();
+                    throw new AssertionError("Replacement maintenance owner admitted");
+                }));
+        assertThrows(java.util.concurrent.CancellationException.class, () ->
+                UnifiedGcCoordinator.runSnapshotExpiration(run, cutoff, snapshot, context -> {
+                    throw new AssertionError("Stale execution reached the SDK");
+                }));
+    }
+
+    @Test
     void onlyDrainedDatasetRetirementCanAcknowledgeItsArtifact() {
         var clock = Clock.fixed(NOW, ZoneOffset.UTC);
         var dataset = executor(GcDomain.DATASET, () -> new Result(1, 0, 0));

@@ -16,15 +16,18 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.task.TestConnectorQuery;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.AttemptId;
@@ -33,6 +36,7 @@ import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.IncarnationId;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.materialization.api.domain.MaterializationId;
+import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.PhysicalIdentity;
 import org.pangrova.materialization.api.domain.OutputSchema;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.QualifiedName;
@@ -70,7 +74,10 @@ class CoordinatorGenerationOutputRetentionTest {
             new OutputSchema(List.of(new ColumnDefinition("id", "BIGINT", true, 0))),
             Set.of(), RefreshKind.FULL, new SourceVector(Map.of(), 1), Instant.EPOCH);
     private static final GenerationOutput CAPTURE = new GenerationOutput(
-            UUID.fromString("7a6b190e-86a8-44c9-ae89-e39c8c688e92"), "lance", 41, "a".repeat(64), "b".repeat(64));
+            UUID.fromString("7a6b190e-86a8-44c9-ae89-e39c8c688e92"), "lance", 41, "a".repeat(64), "b".repeat(64),
+            Optional.empty());
+    private static final TableIdentity ICEBERG = new TableIdentity("ICEBERG", UUID.randomUUID().toString(),
+            "s3://bucket/generation", "c".repeat(64));
 
     @Test
     void plannerBindsTheCommittedHeldVersionAfterTheProviderAdvances() {
@@ -129,7 +136,7 @@ class CoordinatorGenerationOutputRetentionTest {
     void automaticRetirementRequiresMetadataOptInWithOrWithoutReadRetention() {
         var owner = new HeldOutput(Optional.of(new RetainedGenerationOutput.Selection(41, "version-41")));
         var paimon = new GenerationOutput(CAPTURE.attemptId(), "paimon", CAPTURE.version(),
-                CAPTURE.fingerprint(), CAPTURE.manifestSha256());
+                CAPTURE.fingerprint(), CAPTURE.manifestSha256(), Optional.empty());
         for (var retention : List.of(Optional.<RetainedGenerationOutput>empty(),
                 Optional.<RetainedGenerationOutput>of(owner))) {
             try (var fixture = new Fixture(retention, "paimon")) {
@@ -154,7 +161,7 @@ class CoordinatorGenerationOutputRetentionTest {
             assertThat(owner.trace).containsExactly("restore");
             assertThat(fixture.metadata.dropped).isEmpty();
             var wrongConnector = new GenerationOutput(CAPTURE.attemptId(), "iceberg", CAPTURE.version(),
-                    CAPTURE.fingerprint(), CAPTURE.manifestSha256());
+                    CAPTURE.fingerprint(), CAPTURE.manifestSha256(), Optional.empty());
             assertThatThrownBy(() -> fixture.retire(wrongConnector)).isInstanceOf(MaterializationException.class);
             assertThat(owner.trace).containsExactly("restore");
             assertThat(fixture.metadata.dropped).isEmpty();
@@ -192,13 +199,68 @@ class CoordinatorGenerationOutputRetentionTest {
     }
 
     @Test
-    void ordinaryCapturedFormatKeepsItsExistingDropWhenConnectorMatches() {
+    void ordinaryRetirementRequiresTheCurrentSnapshotAndAnActualHandle() {
         try (var fixture = new Fixture(Optional.empty(), "iceberg")) {
-            var ordinary = new GenerationOutput(CAPTURE.attemptId(), "iceberg", CAPTURE.version(),
-                    CAPTURE.fingerprint(), CAPTURE.manifestSha256());
-            fixture.retire(ordinary);
-            assertThat(fixture.metadata.dropped).containsExactly(44L);
+            var output = fixture.ordinaryOutput();
+            assertThatThrownBy(() -> fixture.retire(output)).isInstanceOf(MaterializationException.class);
+            assertThat(fixture.metadata.bound).containsExactly(44L);
+            fixture.metadata.live = null;
+            assertThatThrownBy(() -> fixture.retire(output)).isInstanceOf(MaterializationException.class)
+                    .hasMessageContaining("no retirement receipt");
+            assertThat(fixture.metadata.dropped).isEmpty();
+            fixture.metadata.live = 41;
+            assertThatThrownBy(() -> fixture.retire(output)).isInstanceOf(MaterializationException.class)
+                    .hasMessageContaining("registration is missing");
+            assertThat(fixture.metadata.dropped).isEmpty();
+            var descriptor = fixture.catalog.getCatalog("lake").getDescriptor();
+            fixture.catalog.tableControl().registrations().registerCreatedFromConnector(
+                    fixture.metadata, fixture.session(), "lake", PHYSICAL.schema(), PHYSICAL.table(), "reader",
+                    new org.pangrova.table.api.identity.CatalogDeploymentIdentity(
+                            descriptor.incarnationId(), descriptor.revision())).orElseThrow();
+            assertThatThrownBy(() -> fixture.retire(output, Instant.EPOCH))
+                    .isInstanceOf(MaterializationException.class)
+                    .hasMessageContaining("original managed CREATE");
+            assertThat(fixture.metadata.dropped).isEmpty();
+            fixture.retire(output);
+            assertThat(fixture.metadata.dropped).containsExactly(41L);
         }
+    }
+
+    @Test
+    void sameVersionCannotReplaceTheAdmittedPhysicalTableOrDeployment() {
+        try (var fixture = new Fixture(Optional.empty(), "iceberg")) {
+            fixture.metadata.live = 41;
+            var output = fixture.ordinaryOutput();
+            assertThatThrownBy(() -> fixture.retire(ordinary(Optional.empty())))
+                    .isInstanceOf(MaterializationException.class);
+            var original = output.physicalIdentity().orElseThrow();
+            var other = new PhysicalIdentity("d".repeat(64), original.tableUuid(),
+                    original.location(), original.schemaSha256());
+            assertThatThrownBy(() -> fixture.retire(ordinary(Optional.of(other))))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("deployment");
+            for (var drift : List.of(
+                    new TableIdentity("ICEBERG", UUID.randomUUID().toString(), ICEBERG.location(), "c".repeat(64)),
+                    new TableIdentity("ICEBERG", ICEBERG.formatTableUuid(), "s3://bucket/replaced", "c".repeat(64)),
+                    new TableIdentity("ICEBERG", ICEBERG.formatTableUuid(), ICEBERG.location(), "a".repeat(64)))) {
+                fixture.metadata.current = drift;
+                assertThatThrownBy(() -> fixture.retire(output)).isInstanceOf(MaterializationException.class);
+                fixture.metadata.current = ICEBERG;
+                fixture.metadata.selected = drift;
+                assertThatThrownBy(() -> fixture.retire(output)).isInstanceOf(MaterializationException.class);
+                fixture.metadata.selected = ICEBERG;
+            }
+            fixture.metadata.current = null;
+            assertThatThrownBy(() -> fixture.retire(output)).isInstanceOf(MaterializationException.class);
+            fixture.metadata.current = ICEBERG;
+            fixture.metadata.selected = null;
+            assertThatThrownBy(() -> fixture.retire(output)).isInstanceOf(MaterializationException.class);
+            assertThat(fixture.metadata.dropped).isEmpty();
+        }
+    }
+
+    private static GenerationOutput ordinary(Optional<PhysicalIdentity> identity) {
+        return new GenerationOutput(CAPTURE.attemptId(), "iceberg", CAPTURE.version(),
+                CAPTURE.fingerprint(), CAPTURE.manifestSha256(), identity);
     }
 
     private static final class Fixture implements AutoCloseable {
@@ -213,19 +275,33 @@ class CoordinatorGenerationOutputRetentionTest {
 
         private Fixture(Optional<RetainedGenerationOutput> retention, String connector) {
             metadata = new VersionedMetadata(retention);
+            if ("iceberg".equals(connector)) {
+                metadata.current = ICEBERG;
+                metadata.selected = ICEBERG;
+            }
             catalog = new CatalogRegistry(memoryTableStores(), new CatalogDeclaration(),
                     descriptor -> new ConnectorCatalogHandle(descriptor, new ReadConnector(metadata)), null, null);
             catalog.register(new CatalogDescriptor("lake", CatalogType.CONNECTOR, connector,
                     CatalogState.ACTIVE, Map.of(), "", Set.of("tenant")));
         }
 
+        GenerationOutput ordinaryOutput() {
+            var deployment = RetainedCatalogDeployment.open(catalog, PHYSICAL.catalog(), "tenant");
+            return ordinary(Optional.of(new PhysicalIdentity(deployment.fingerprint(),
+                    UUID.fromString(ICEBERG.formatTableUuid()), ICEBERG.location(), ICEBERG.schemaFingerprint())));
+        }
+
         void retire(GenerationOutput output) {
+            retire(output, Instant.now());
+        }
+
+        void retire(GenerationOutput output, Instant committedAt) {
             var generation = Generation.candidate(PUBLICATION.generation(), PUBLICATION.object(),
                     new IncarnationId(UUID.randomUUID()), 1, new AttemptId(output.attemptId()), Optional.empty(),
                     PHYSICAL, RefreshKind.FULL, new SourceVector(Map.of(), 1), Instant.EPOCH)
                     .commit(new CommitEvidence(output.connectorId(), output.fingerprint(), output.manifestSha256(),
-                            "fixture", Instant.EPOCH), Instant.EPOCH)
-                    .publish(Instant.EPOCH).retire();
+                            "fixture", committedAt), committedAt)
+                    .publish(committedAt).retire();
             new CoordinatorGenerationOutputRetention(catalog).retire(generation, output);
         }
 
@@ -307,6 +383,8 @@ class CoordinatorGenerationOutputRetentionTest {
             return automaticRetirement;
         }
 
+        private TableIdentity current;
+        private TableIdentity selected;
         private Integer live = 44;
         private String identityPrefix = "version-";
 
@@ -318,28 +396,47 @@ class CoordinatorGenerationOutputRetentionTest {
             return retention;
         }
 
+        @Override public Optional<TableIdentity> getTableIdentity(
+                ConnectorSession session, ConnectorTableHandle handle) {
+            return Optional.ofNullable(current);
+        }
+
         @Override public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle handle) {
             long version = ((Version) handle).snapshot();
             bound.add(version);
+            var declaration = getTableMetadata(session, handle);
+            var schema = Optional.ofNullable(selected).map(identity -> new ConnectorReadSchemaIdentity(
+                    identity, "iceberg.table-fields.v1", declaration.typedColumns(),
+                    org.pangrova.connector.api.enums.FieldIdStability.NON_REUSABLE_NAMESPACE));
             return new ConnectorReadSelection(handle, new ConnectorTableReadMetadata(
-                    getTableMetadata(session, handle), TableDeclarationEvidence.EXACT),
+                    declaration, TableDeclarationEvidence.EXACT),
                     TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(version),
-                    identityPrefix + version,
-                    Optional.empty(), Optional.empty(), Optional.empty());
+                    identityPrefix + version, schema, Optional.empty(), Optional.empty());
         }
 
         @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName table) {
             return table.equals(TABLE) && live != null ? new Version(live) : null;
         }
 
+        @Override public void retireMaterializationOutput(ConnectorSession session, ConnectorTableHandle handle,
+                TableIdentity allocation, OptionalLong snapshot) {
+            assertThat(allocation).isEqualTo(ICEBERG);
+            assertThat(snapshot).hasValue(CAPTURE.version());
+            dropped.add(((Version) handle).snapshot());
+        }
+
         @Override public void dropTable(ConnectorSession session, ConnectorTableHandle handle) {
+            assertThat(retention).isPresent();
             dropped.add(((Version) handle).snapshot());
             retention.filter(HeldOutput.class::isInstance).map(HeldOutput.class::cast)
                     .ifPresent(owner -> owner.trace.add("drop"));
         }
 
         @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-            return new ConnectorTableMetadata(TABLE, List.of("id"), List.of(), Map.of());
+            var fields = selected == null ? List.<ConnectorTableMetadata.Column>of()
+                    : List.of(new ConnectorTableMetadata.Column("id", org.pangrova.types.enums.PangrovaType.BIGINT,
+                            java.util.OptionalInt.of(1)));
+            return new ConnectorTableMetadata(TABLE, List.of("id"), fields, Map.of());
         }
 
         @Override public Map<String, ColumnHandle> getColumnHandles(

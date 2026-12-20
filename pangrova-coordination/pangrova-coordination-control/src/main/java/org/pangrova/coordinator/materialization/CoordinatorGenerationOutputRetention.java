@@ -2,6 +2,9 @@ package org.pangrova.coordinator.materialization;
 
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.materialization.api.domain.Generation;
@@ -12,6 +15,7 @@ import org.pangrova.materialization.api.port.PublishedMaterialization;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.connector.DefaultConnectorSession;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits.Capture;
 import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits.GenerationOutput;
 import org.pangrova.planner.metadata.catalog.PlanningReadBindingResolver.PinnedPublication;
@@ -19,6 +23,7 @@ import org.pangrova.planner.metadata.catalog.PlanningReadBindingResolver.PinnedP
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /** Bridges the actual producer and no-reader retirement to the connector-owned immutable output hold. */
 final class CoordinatorGenerationOutputRetention {
@@ -39,7 +44,7 @@ final class CoordinatorGenerationOutputRetention {
             requireConnector(scope, verification.evidence().connectorId());
             var output = new GenerationOutput(generation.producingAttempt().value(),
                     verification.evidence().connectorId(), capture.publishedVersion(),
-                    capture.fingerprint(), capture.manifestSha256());
+                    capture.fingerprint(), capture.manifestSha256(), Optional.empty());
             retention.acquire(output.receipt(generation.id(), table));
         });
         scope.verifyCurrent();
@@ -81,6 +86,14 @@ final class CoordinatorGenerationOutputRetention {
     }
 
     void retire(Generation generation, GenerationOutput output) {
+        var evidence = generation.evidence().orElseThrow(() ->
+                MaterializationException.evidenceMismatch("Generation lacks original commit evidence"));
+        if (!generation.producingAttempt().value().equals(output.attemptId())
+                || !evidence.connectorId().equals(output.connectorId())
+                || !evidence.commitFingerprint().equals(output.fingerprint())
+                || !evidence.manifestHash().equals(output.manifestSha256())) {
+            throw MaterializationException.evidenceMismatch("Generation differs from its original commit capture");
+        }
         var table = generation.physicalTable();
         var tenant = generation.object().tenant().value();
         var scope = RetainedCatalogDeployment.open(catalogs, table.catalog(), tenant);
@@ -90,7 +103,7 @@ final class CoordinatorGenerationOutputRetention {
         requireAutomaticRetirement(metadata);
         var receipt = output.receipt(generation.id(), table);
         var retention = metadata.generationOutputRetention(session);
-        var handle = metadata.getTableHandle(session, receipt.table());
+        var handle = metadata.getPhysicalTableHandle(session, receipt.table());
         if (retention.isPresent()) {
             var owner = retention.orElseThrow();
             if (handle == null) {
@@ -113,13 +126,91 @@ final class CoordinatorGenerationOutputRetention {
                 throw MaterializationException.evidenceMismatch("Live table is not the captured generation");
             }
             owner.requireSelection(receipt, live);
+        } else {
+            var allocated = requireAllocatedOutput(scope, metadata, session, handle, output);
+            var registration = catalogs.tableControl().find(table.catalog(), table.schema(), table.table())
+                    .orElseThrow(() -> MaterializationException.evidenceMismatch("Output registration is missing"));
+            if (!registration.isUsable() || !tenant.equals(registration.observationTenant())
+                    || registration.createdAt().isAfter(evidence.committedAt())
+                    || registration.provenance() != org.pangrova.table.api.enums.TableControlProvenance.CREATED) {
+                throw MaterializationException.evidenceMismatch("Output lacks its original managed CREATE");
+            }
+            catalogs.tableControl().requireActiveIdentity(registration, Optional.of(allocated), "output retirement");
+            scope.verifyCurrent();
+            metadata.retireMaterializationOutput(session, handle, allocated, OptionalLong.of(output.version()));
+            scope.verifyCurrent();
+            catalogs.tableControl().registrations().markDropped(registration);
+            return;
         }
-        // A captured ordinary output, e.g. Iceberg, keeps its existing format's ordinary lifecycle.
         scope.verifyCurrent();
-        if (handle != null) metadata.dropTable(session, handle);
+        metadata.dropTable(session, handle);
         scope.verifyCurrent();
         retention.ifPresent(owner -> owner.release(receipt));
         scope.verifyCurrent();
+    }
+
+    private static TableIdentity requireAllocatedOutput(RetainedCatalogDeployment scope,
+            ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle,
+            GenerationOutput output) {
+        var allocation = output.physicalIdentity().orElseThrow(() ->
+                MaterializationException.evidenceMismatch("Generation lacks its original physical allocation"));
+        scope.requireExpected(allocation.catalogSha256());
+        if (handle == null) {
+            throw MaterializationException.evidenceMismatch("Missing physical output has no retirement receipt");
+        }
+        // Bind the current head, never the old time-travel selector. A schema-only change can keep the snapshot.
+        var live = metadata.bindReadWithIdentityCheck(session, handle, handle, identity -> {
+            var current = identity.orElseThrow(() ->
+                    MaterializationException.evidenceMismatch("Generation live identity is missing"));
+            if (!allocation.equals(MaterializationAdmissionEvidence.physical(scope.fingerprint(), current))) {
+                throw MaterializationException.evidenceMismatch("Live generation differs from its physical allocation");
+            }
+        });
+        var selected = live.schemaIdentity().orElseThrow(() ->
+                MaterializationException.evidenceMismatch("Generation selected identity is missing"));
+        if (live.snapshotId().orElse(-1L) != output.version()
+                || !allocation.equals(MaterializationAdmissionEvidence.physical(
+                        scope.fingerprint(), selected.tableIdentity()))) {
+            throw MaterializationException.evidenceMismatch("Current generation differs from its captured output");
+        }
+        return selected.tableIdentity();
+    }
+
+    /** Before plan admission, only a pristine managed CREATE within the original reservation can be retired. */
+    void retireUnused(Generation generation, NativeMaterializationCommits commits) {
+        var table = generation.physicalTable();
+        String tenant = generation.object().tenant().value();
+        var scope = RetainedCatalogDeployment.open(catalogs, table.catalog(), tenant);
+        var registration = catalogs.tableControl().find(table.catalog(), table.schema(), table.table())
+                .orElseThrow(() -> MaterializationException.evidenceMismatch("Candidate registration is missing"));
+        if (!registration.isUsable() || registration.metadataRevision() != 1
+                || registration.provenance() != org.pangrova.table.api.enums.TableControlProvenance.CREATED
+                || !tenant.equals(registration.observationTenant())
+                || !commits.unusedCandidate(generation, registration.createdAt(), registration.ownerPrincipal())) {
+            throw MaterializationException.evidenceMismatch("Candidate lacks its unused original CREATE");
+        }
+        var session = scopedSession(table, tenant, "system:materialization-gc");
+        var metadata = scope.serving().getMetadata(session);
+        requireAutomaticRetirement(metadata);
+        var name = new org.pangrova.connector.api.metadata.table.SchemaTableName(table.schema(), table.table());
+        var handle = metadata.getPhysicalTableHandle(session, name);
+        if (handle == null) {
+            throw MaterializationException.evidenceMismatch("Missing candidate has no retirement receipt");
+        }
+        var selected = metadata.bindRead(session, handle);
+        var version = metadata.observeVersion(session, handle).orElseThrow(() ->
+                MaterializationException.evidenceMismatch("Candidate has no immutable version"));
+        if (selected.state() != ReadSnapshotState.EMPTY || !registration.format().equals(version.format())
+                || !version.token().equals(registration.versionToken())) {
+            throw MaterializationException.evidenceMismatch("Candidate changed after its original CREATE");
+        }
+        var original = selected.schemaIdentity().orElseThrow(() ->
+                MaterializationException.evidenceMismatch("Candidate lacks its physical schema")).tableIdentity();
+        catalogs.tableControl().requireActiveIdentity(registration, Optional.of(original), "candidate retirement");
+        scope.verifyCurrent();
+        metadata.retireMaterializationOutput(session, handle, original, OptionalLong.empty());
+        scope.verifyCurrent();
+        catalogs.tableControl().registrations().markDropped(registration);
     }
 
     static void requireAutomaticRetirement(ConnectorMetadata metadata) {

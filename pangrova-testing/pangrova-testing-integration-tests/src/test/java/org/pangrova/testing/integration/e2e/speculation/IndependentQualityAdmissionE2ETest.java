@@ -25,9 +25,61 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
                 processes.startSecondWorker();
                 verifyTenantRules(processes);
                 verifyNullableCandidates(processes);
+                verifyEmptyFirstWrite(processes);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Tenant diagnostics: " + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    private static void verifyEmptyFirstWrite(IndependentLocalProcesses processes) throws Exception {
+        String name = "quality_empty_" + UUID.randomUUID().toString().replace("-", "");
+        String table = "spec_catalog.default." + name;
+        processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+        long ruleId;
+        String digest;
+        try (var connection = processes.openJdbc(); var writer = connection.createStatement()) {
+            try (var rule = writer.executeQuery("CREATE DATA QUALITY RULE first_positive ON " + table
+                    + " CHECK (id > 0) SEVERITY ERROR")) {
+                assertThat(rule.next()).isTrue();
+                ruleId = rule.getLong("rule_id");
+            }
+            try (var measured = writer.executeQuery("RUN DATA QUALITY CHECK ON " + table)) {
+                assertThat(measured.next()).isTrue();
+                assertThat(measured.getBoolean("passed")).isTrue();
+                assertThat(measured.getLong("total_rows")).isZero();
+                assertThat(measured.getString("source_version")).isNull();
+                digest = measured.getString("rule_sha256");
+                assertThat(digest).matches("[a-f0-9]{64}");
+            }
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    writer.execute("INSERT INTO " + table + " VALUES (-1)"))
+                    .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules");
+            writer.execute("INSERT INTO " + table + " VALUES (7)");
+        }
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT total_rows, failed_rows, includes_append FROM quality_check_results
+                        WHERE rule_id=? AND rule_sha256=? AND source_snapshots='{}'::jsonb ORDER BY result_id
+                        """)) {
+            query.setLong(1, ruleId);
+            query.setString(2, digest);
+            try (var rows = query.executeQuery()) {
+                for (int index = 0; index < 3; index++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).isEqualTo(index == 0 ? 0 : 1);
+                    assertThat(rows.getLong(2)).isEqualTo(index == 1 ? 1 : 0);
+                    assertThat(rows.getBoolean(3)).isEqualTo(index != 0);
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+            var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
+                    .useSnapshot(source.currentSnapshot().snapshotId()).build()) {
+                assertThat(rows).extracting(row -> row.get(0, Long.class)).containsExactly(7L);
             }
         }
     }
@@ -53,7 +105,7 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
                     + "(6,'no',TRUE),(7,'ok',FALSE)");
             try (var control = processes.metadataDataSource().getConnection();
                     var statement = control.prepareStatement("""
-                            SELECT passed,total_rows,failed_rows,error_message
+                            SELECT passed,total_rows,failed_rows,error_message,includes_append
                             FROM quality_check_results WHERE table_id=? AND rule_id=?
                             """)) {
                 statement.setObject(1, tableId);
@@ -64,6 +116,7 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
                     assertThat(result.getLong("total_rows")).isEqualTo(7);
                     assertThat(result.getLong("failed_rows")).as("NULL, 99, no, false").isEqualTo(4);
                     assertThat(result.getString("error_message")).startsWith("scope=COMMITTED_AND_APPEND");
+                    assertThat(result.getBoolean("includes_append")).isTrue();
                     assertThat(result.next()).isFalse();
                 }
             }
@@ -101,6 +154,12 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
         long localId;
         long peerId;
         UUID tableId;
+        String peerDigest;
+        long originalVersion;
+        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+            var original = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            originalVersion = original.currentSnapshot().snapshotId();
+        }
         try (var first = processes.openJdbc(); var second = processes.openSecondTenantJdbc();
                 var local = first.createStatement(); var peer = second.createStatement()) {
             try (var rule = local.executeQuery(create + " CHECK (id > 0) SEVERITY ERROR")) {
@@ -117,8 +176,9 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
                 assertThat(peerId).isNotEqualTo(localId);
                 assertThat(rule.getString("table_id")).isEqualTo(tableId.toString());
             }
-            verifyOwnedRule(local, table, localId, true);
-            verifyOwnedRule(peer, table, peerId, false);
+            var localDigest = verifyOwnedRule(local, table, localId, true, originalVersion);
+            peerDigest = verifyOwnedRule(peer, table, peerId, false, originalVersion);
+            assertThat(peerDigest).isNotEqualTo(localDigest);
             var write = processes.command("INSERT INTO " + table + " VALUES (2)", ResultProtocol.GRPC_TLS);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> peer.execute("INSERT INTO " + table + " VALUES (3)"))
                     .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules");
@@ -176,6 +236,31 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
         verifyCandidateRejection(processes, name, tableId, localId,
                 "SELECT CAST(9 AS BIGINT) UNION ALL SELECT CAST(-712345 AS BIGINT)", 2);
         verifyRuleRemoval(processes, name, tableId, localId, peerId);
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT rule_sha256, encode(sha256(convert_to(rule_definition,'UTF8')),'hex'),
+                               rule_definition::jsonb->'executionIdentity'->>'tenantId',
+                               rule_definition::jsonb->>'checkExpression', source_snapshots -> ? ->> 'identity',
+                               includes_append
+                        FROM quality_check_results WHERE table_id=? AND rule_id=? ORDER BY result_id
+                        """)) {
+            query.setString(1, table);
+            query.setObject(2, tableId);
+            query.setLong(3, peerId);
+            try (var rows = query.executeQuery()) {
+                for (int check = 0; check < 3; check++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo(peerDigest);
+                    assertThat(rows.getString(2)).isEqualTo(peerDigest);
+                    assertThat(rows.getString(3)).isEqualTo(ProcessSecurityAuthority.SECOND_TENANT);
+                    assertThat(rows.getString(4)).contains("100");
+                    if (check == 0) assertThat(rows.getString(5)).isEqualTo(Long.toString(originalVersion));
+                    else assertThat(rows.getString(5)).isNotBlank().isNotEqualTo(Long.toString(originalVersion));
+                    assertThat(rows.getObject(6)).isEqualTo(false);
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
     }
 
     private static void verifyCandidateRejection(IndependentLocalProcesses processes, String name,
@@ -272,8 +357,8 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyOwnedRule(java.sql.Statement statement, String table, long id, boolean passed)
-            throws Exception {
+    private static String verifyOwnedRule(java.sql.Statement statement, String table, long id, boolean passed,
+            long version) throws Exception {
         try (var rules = statement.executeQuery("SHOW DATA QUALITY RULES ON " + table)) {
             assertThat(rules.next()).isTrue();
             assertThat(rules.getString("rule_name")).isEqualTo("positive");
@@ -284,7 +369,11 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             assertThat(results.next()).isTrue();
             assertThat(results.getLong("rule_id")).isEqualTo(id);
             assertThat(results.getBoolean("passed")).isEqualTo(passed);
+            assertThat(results.getString("source_version")).isEqualTo(Long.toString(version));
+            var digest = results.getString("rule_sha256");
+            assertThat(digest).matches("[a-f0-9]{64}");
             assertThat(results.next()).isFalse();
+            return digest;
         }
     }
 

@@ -6,7 +6,7 @@ use std::path::Path as FsPath;
 use lance::index::DatasetIndexExt;
 use lance_table::{
     format::{ManifestBuildConfig, is_detached_version, pb},
-    transaction::{Operation, TransactionBuilder, validate_operation},
+    transaction::{Operation, RewrittenIndex, TransactionBuilder, validate_operation},
 };
 use prost::Message;
 use uuid::Uuid;
@@ -31,7 +31,8 @@ pub(crate) struct PrivateBTreeRemapStage {
     pub(crate) field_id: i32,
     pub(super) group: lance_table::transaction::RewriteGroup,
     pub(super) expected_coverage: Vec<(Uuid, roaring::RoaringBitmap)>,
-    pub(crate) index: lance_table::transaction::RewrittenIndex,
+    pub(crate) index: RewrittenIndex,
+    predecessors: Vec<Uuid>,
     pub(crate) outputs: Vec<OfficialIndexOutput>,
     stage: Arc<GeneratedStageStore>,
 }
@@ -61,7 +62,7 @@ pub(super) struct PrivateBTreeRewriteSeal {
     source_sha256: [u8; 32],
     plan_sha256: [u8; 32],
     attempt: Uuid,
-    original_index: Uuid,
+    predecessors: Vec<Uuid>,
     successor: Uuid,
     expected_coverage: Vec<(Uuid, roaring::RoaringBitmap)>,
     manifest_sha256: [u8; 32],
@@ -72,6 +73,10 @@ pub(super) struct PrivateBTreeRewriteSeal {
 
 #[allow(dead_code)]
 impl PrivateBTreeRemapStage {
+    fn replacements(&self) -> Vec<RewrittenIndex> {
+        self.predecessors.iter().map(|id| RewrittenIndex { old_id: *id, ..self.index.clone() }).collect()
+    }
+
     pub(super) fn seal_for_observation(&self, frozen: &FrozenSnapshotCandidate) -> Result<PrivateBTreeRewriteSeal> {
         if frozen.source_manifest_sha256 != self.source_sha256 || self.outputs.is_empty() {
             return Err(invalid("BTree rewrite metadata does not belong to its original staged owner"));
@@ -82,14 +87,14 @@ impl PrivateBTreeRemapStage {
         if !matches!(&transaction.operation, Operation::Rewrite { groups, rewritten_indices, frag_reuse_index }
             if groups.len() == 1 && groups[0].old_fragments == self.group.old_fragments
                 && groups[0].new_fragments == self.group.new_fragments
-                && rewritten_indices.as_slice() == std::slice::from_ref(&self.index)
+                && rewritten_indices == &self.replacements()
                 && frag_reuse_index.is_none())
         {
             return Err(invalid("BTree rewrite frozen transaction differs from its original exact stage"));
         }
         Ok(PrivateBTreeRewriteSeal {
             source_sha256: self.source_sha256, plan_sha256: self.plan_sha256, attempt: self.attempt,
-            original_index: self.index.old_id, successor: self.index.new_id,
+            predecessors: self.predecessors.clone(), successor: self.index.new_id,
             expected_coverage: self.expected_coverage.clone(), manifest_sha256: frozen.candidate_manifest_sha256,
             transaction_sha256: frozen.transaction_sha256, index_members: self.closed_members(),
             data_members: self.data_members.clone(),
@@ -133,9 +138,8 @@ pub(super) async fn observe_private_btree_rewrite(
     let Operation::Rewrite { groups, rewritten_indices, frag_reuse_index: None } = transaction.operation else {
         return Err(invalid("Indexed rewrite sidecar differs from its original transaction kind"));
     };
-    if groups.len() != 1 || rewritten_indices.len() != 1
-        || rewritten_indices[0].old_id != seal.original_index
-        || rewritten_indices[0].new_id != seal.successor
+    if groups.len() != 1
+        || require_replacements(&seal.predecessors, &rewritten_indices)? != seal.successor
         || transaction.read_version != original.manifest.version
         || Some(manifest.version) != original.manifest.version.checked_add(1)
         || manifest.version != candidate.manifest.version || manifest.tag != candidate.manifest.tag
@@ -146,7 +150,7 @@ pub(super) async fn observe_private_btree_rewrite(
         seal.source_sha256, 0, index_query::MAX_QUERY_FRAGMENTS,
     ).await?;
     let original_field = original_inventory.segments.iter()
-        .find(|index| index.uuid == seal.original_index)
+        .find(|index| Some(&index.uuid) == seal.predecessors.first())
         .filter(|index| original_inventory.next_offset.is_none()
             && index.results_are_row_addrs() && index.supports_eager_remap() && index.base_id.is_none())
         .and_then(|index| match index.fields.as_slice() { [field] => Some(*field), _ => None })
@@ -194,7 +198,7 @@ pub(super) async fn observe_private_btree_rewrite(
     let mut expected = BTreeMap::new();
     let mut covered = roaring::RoaringBitmap::new();
     for (id, bitmap) in &seal.expected_coverage {
-        let successor = if *id == seal.original_index { seal.successor } else { *id };
+        let successor = if seal.predecessors.contains(id) { seal.successor } else { *id };
         if !covered.is_disjoint(bitmap) || expected.insert(successor, bitmap).is_some() {
             return Err(invalid("Indexed rewrite observation has conflicting successor coverage"));
         }
@@ -227,47 +231,93 @@ pub(super) async fn observe_private_btree_rewrite(
     Ok(())
 }
 
-/// Reopen the single fully covered BTree using the independently bound candidate receipts.
-pub(super) async fn observe_exact_indexed_successor(
-    original: &SnapshotReadSession, candidate: &SnapshotReadSession, predecessor: Uuid, successor: Uuid,
-    members: &[(String, u64, [u8; 32])],
-) -> Result<()> {
-    if predecessor.is_nil() || successor.is_nil() || predecessor == successor {
-        return Err(invalid("Indexed observation requires a distinct original BTree successor"));
+/// Every replaced segment must appear exactly once, in canonical order, and
+/// all replacements must reference the very same generated SDK object inventory.
+pub(crate) fn require_replacements(predecessors: &[Uuid], replacements: &[RewrittenIndex]) -> Result<Uuid> {
+    let first = replacements.first().ok_or_else(|| invalid("Missing BTree replacement"))?;
+    if !matches!(predecessors.len(), 1 | 3) || predecessors.len() != replacements.len()
+        || predecessors.windows(2).any(|pair| pair[0] >= pair[1])
+        || first.new_id.is_nil() || predecessors.contains(&first.new_id)
+        || first.new_index_files.as_ref().is_none_or(Vec::is_empty)
+        || first.new_index_details.to_msg::<lance_index::pbold::BTreeIndexDetails>().is_err()
+        || predecessors.iter().zip(replacements).any(|(old, entry)|
+            old.is_nil() || *old != entry.old_id || entry.new_id != first.new_id
+            || entry.new_index_version != first.new_index_version
+            || entry.new_index_details != first.new_index_details || entry.new_index_files != first.new_index_files)
+    {
+        return Err(invalid("BTree replacement differs from its complete original or successor roster"));
     }
+    Ok(first.new_id)
+}
+
+/// Independently reconstruct the SDK's one-to-one remap or atomic many-to-one replacement.
+/// Coverage is always derived from the actual physical row domain of the successor.
+fn expected_successor(original: &[IndexMetadata], predecessors: &[Uuid], replacements: &[RewrittenIndex],
+    coverage: roaring::RoaringBitmap,
+) -> Result<IndexMetadata> {
+    let successor = require_replacements(predecessors, replacements)?;
+    let mut ids = original.iter().map(|index| index.uuid).collect::<Vec<_>>();
+    ids.sort_unstable();
+    if ids != predecessors || coverage.is_empty() {
+        return Err(invalid("BTree rewrite changed the original raw index roster"));
+    }
+    let mut expected = original[0].clone();
+    let replacement = &replacements[0];
+    expected.uuid = successor;
+    expected.fragment_bitmap = Some(coverage);
+    expected.files = replacement.new_index_files.clone();
+    if predecessors.len() > 1 {
+        expected.index_details = Some(Arc::new(replacement.new_index_details.clone()));
+        expected.index_version = i32::try_from(replacement.new_index_version)
+            .map_err(|_| invalid("BTree successor version exceeds the SDK metadata domain"))?;
+        expected.dataset_version = original.iter().map(|index| index.dataset_version).min()
+            .ok_or_else(|| invalid("BTree replacement lacks original segments"))?;
+        expected.clustering_id = None;
+        expected.metadata.clear();
+    }
+    Ok(expected)
+}
+
+pub(super) async fn observe_exact_indexed_successor(
+    original: &SnapshotReadSession, candidate: &SnapshotReadSession, predecessors: &[Uuid],
+    replacements: &[RewrittenIndex], members: &[(String, u64, [u8; 32])],
+) -> Result<()> {
+    let successor = require_replacements(predecessors, replacements)?;
     let original_inventory = original.index_inventory_page(
         original.manifest_sha256, 0, index_query::MAX_QUERY_FRAGMENTS,
     ).await?;
-    let [old] = original_inventory.segments else {
-        return Err(invalid("Indexed observation requires one retained BTree"));
-    };
-    let [field] = old.fields.as_slice() else {
-        return Err(invalid("Indexed observation requires its original stable field"));
-    };
-    if original_inventory.next_offset.is_some() || old.uuid != predecessor
-        || !old.results_are_row_addrs() || !old.supports_eager_remap() || old.base_id.is_some()
-    {
-        return Err(invalid("Indexed observation differs from its retained BTree contributor"));
-    }
-    original.observe_scalar_i64_admitted_coverage(original.manifest_sha256, *field, &[predecessor], &[])
-        .await?;
     let candidate_inventory = candidate.index_inventory_page(
         candidate.manifest_sha256, 0, index_query::MAX_QUERY_FRAGMENTS,
     ).await?;
-    let [new] = candidate_inventory.segments else {
-        return Err(invalid("Indexed observation requires exactly one successor BTree"));
+    let coverage = candidate.manifest.fragments.iter().map(|fragment| u32::try_from(fragment.id)
+        .map_err(|_| invalid("BTree successor fragment ID overflow"))).collect::<Result<roaring::RoaringBitmap>>()?;
+    let expected_index = expected_successor(original_inventory.segments, predecessors, replacements, coverage)?;
+    let [field] = expected_index.fields.as_slice() else {
+        return Err(invalid("Indexed observation requires its original stable field"));
     };
-    if candidate_inventory.next_offset.is_some() || new.uuid != successor || new.fields.as_slice() != [*field] {
-        return Err(invalid("Indexed successor changed the original stable field or segment"));
+    if original_inventory.next_offset.is_some() || candidate_inventory.next_offset.is_some()
+        || candidate_inventory.segments != std::slice::from_ref(&expected_index)
+        || original_inventory.segments.iter().any(|entry| entry.fields != expected_index.fields
+            || entry.name != expected_index.name || !entry.results_are_row_addrs()
+            || !entry.supports_eager_remap() || entry.base_id.is_some())
+    {
+        return Err(invalid("Indexed observation differs from its complete retained BTree or successor"));
     }
+    let before = original.observe_scalar_i64_population(
+        original.manifest_sha256, *field, predecessors, &[],
+    ).await?;
     let expected = members.iter().map(|(relative, bytes, sha256)| ClosedBTreeRemapMember {
         relative: relative.clone(), bytes: *bytes, sha256: *sha256,
     }).collect::<Vec<_>>();
     let budget = expected.iter().try_fold(0u64, |total, member| total.checked_add(member.bytes))
         .ok_or_else(|| invalid("Indexed successor observation byte count overflow"))?;
     observe_btree_remap_members(candidate, candidate.manifest_sha256, successor, &expected, budget).await?;
-    candidate.observe_scalar_i64_admitted_coverage(candidate.manifest_sha256, *field, &[successor], &[])
-        .await?;
+    let after = candidate.observe_scalar_i64_population(
+        candidate.manifest_sha256, *field, &[successor], &[],
+    ).await?;
+    if predecessors.len() == 3 && before != after {
+        return Err(invalid("Consolidated BTree changed a stable row identity or its original key"));
+    }
     Ok(())
 }
 
@@ -363,7 +413,11 @@ impl SnapshotReadSession {
         let original = page.segments.iter().find(|index| index.uuid == source)
             .ok_or_else(|| invalid("Missing original BTree contributor in the retained snapshot"))?;
         let proof = self.prove_btree_rewrite_group(original, plan, reopened)?;
-        let mut staged = self.stage_private_compaction_btree_remap(proof, spill, output_bytes, output_objects).await?;
+        let mut staged = if page.segments.len() == 3 {
+            self.consolidate_btree_segments(proof, page.segments, spill, output_bytes, output_objects).await?
+        } else {
+            self.stage_private_compaction_btree_remap(proof, spill, output_bytes, output_objects).await?
+        };
         let candidate = async {
             let (prepared, indices) =
                 self.prepare_private_btree_rewrite_manifest(&staged, intent, transaction, timestamp_nanos).await?;
@@ -376,6 +430,117 @@ impl SnapshotReadSession {
                 Err(error)
             }
         }
+    }
+
+    /// The SDK remapper only merges compatible vector segments. Independent scalar
+    /// remaps would assign the same output fragment to multiple BTree segments.
+    /// Instead, build one official BTree over the exact already-settled DATA,
+    /// then bind every predecessor to it in the same SDK Rewrite operation.
+    async fn consolidate_btree_segments(
+        &self, proof: super::ordinary_compaction::IndexedBTreeRewriteProof, original: &[IndexMetadata],
+        spill: &FsPath, output_bytes: u64, output_objects: usize,
+    ) -> Result<PrivateBTreeRemapStage> {
+        use lance_index::{IndexType, scalar::{BuiltinIndexType, ScalarIndexParams}};
+        let mut predecessors = original.iter().map(|item| item.uuid).collect::<Vec<_>>();
+        predecessors.sort_unstable();
+        if predecessors.len() != 3 || predecessors[0] != proof.original_index
+            || proof.group.old_fragments.as_slice() != self.manifest.fragments.as_slice()
+            || proof.source_sha256 != self.manifest_sha256 || proof.plan_sha256 == [0; 32]
+            || proof.attempt.is_nil() || proof.group.new_fragments.is_empty()
+        {
+            return Err(invalid("BTree consolidation requires all original segments and allocated fragments"));
+        }
+        let [field] = original[0].fields.as_slice() else {
+            return Err(invalid("BTree consolidation requires a single indexed field"));
+        };
+        let name = &self.manifest.schema.field_by_id(*field)
+            .ok_or_else(|| invalid("BTree consolidation lost its original field"))?.name;
+        // Read all original scalar populations under the same installed exact owners.
+        self.observe_scalar_i64_admitted_coverage(self.manifest_sha256, *field, &predecessors, &[]).await?;
+        let mut projection = Manifest::new_from_previous(&self.manifest, self.manifest.schema.clone(),
+            Arc::new(proof.group.new_fragments.clone()));
+        // This private view is never serialized or published. Keep the same pinned
+        // session/version while the SDK evaluates the allocated physical addresses.
+        projection.version = self.manifest.version;
+        projection.tag = self.manifest.tag.clone();
+        projection.reader_feature_flags = self.manifest.reader_feature_flags;
+        projection.writer_feature_flags = self.manifest.writer_feature_flags;
+        projection.update_max_fragment_id();
+        let mut inputs = HashMap::new();
+        for file in &proof.rewritten_files {
+            if inputs.insert(file.location().clone(), file.clone()).is_some() {
+                return Err(invalid("BTree consolidation repeats a settled DATA owner"));
+            }
+        }
+        let mut required = HashSet::new();
+        let mut coverage = roaring::RoaringBitmap::new();
+        for fragment in &proof.group.new_fragments {
+            let id = u32::try_from(fragment.id).map_err(|_| invalid("BTree replacement fragment overflow"))?;
+            if !coverage.insert(id) { return Err(invalid("Repeated BTree successor fragment")); }
+            let before = required.len();
+            for file in fragment.files.iter().filter(|file| file.fields.contains(field)) {
+                let path = self.objects.file_path(&projection, file)?;
+                if !inputs.contains_key(&path) || !required.insert(path) {
+                    return Err(invalid("BTree consolidation lacks its unique settled field carrier"));
+                }
+            }
+            if required.len() == before {
+                return Err(invalid("BTree consolidation lacks a field carrier for every fragment"));
+            }
+        }
+        let (mut dataset, read, output) = self.open_sdk_index_overlay(
+            projection, inputs, spill, output_bytes, output_objects,
+        ).await?;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let physical = dataset.create_index_builder(&[name.as_str()], IndexType::BTree, &params)
+            .name(original[0].name.clone()).execute_uncommitted().await?;
+        drop(dataset);
+        for path in &required {
+            if !read.read_selected_bytes(path)? {
+                return Err(invalid("SDK did not consume every settled BTree field carrier"));
+            }
+        }
+        let details = physical.index_details.as_ref().filter(|details|
+            details.to_msg::<lance_index::pbold::BTreeIndexDetails>().is_ok())
+            .ok_or_else(|| invalid("Consolidation did not produce an official BTree"))?;
+        if physical.uuid.is_nil() || predecessors.contains(&physical.uuid)
+            || physical.fields.as_slice() != [*field] || physical.name != original[0].name
+            || !physical.covering_fields.is_empty() || physical.base_id.is_some() || physical.clustering_id.is_some()
+            || !physical.metadata.is_empty() || !physical.results_are_row_addrs() || !physical.supports_eager_remap()
+            || physical.dataset_version != self.manifest.version || physical.fragment_bitmap.as_ref() != Some(&coverage)
+            || Arc::strong_count(&output) != 1
+        {
+            return Err(invalid("SDK BTree does not match the exact allocated successor row domain"));
+        }
+        let index = RewrittenIndex {
+            old_id: predecessors[0], new_id: physical.uuid,
+            new_index_details: details.as_ref().clone(),
+            new_index_version: u32::try_from(physical.index_version)
+                .map_err(|_| invalid("Invalid consolidated BTree version"))?,
+            new_index_files: physical.files,
+        };
+        let expected_coverage = vec![(index.old_id, coverage)];
+        let outputs = self.seal_replacement(&output, &index).await?;
+        Ok(PrivateBTreeRemapStage {
+            source_sha256: proof.source_sha256, plan_sha256: proof.plan_sha256, attempt: proof.attempt,
+            data_members: proof.data_members, field_id: *field, group: proof.group, predecessors,
+            expected_coverage, index, outputs, stage: output,
+        })
+    }
+
+    async fn seal_replacement(&self, output: &Arc<GeneratedStageStore>, index: &RewrittenIndex)
+        -> Result<Vec<OfficialIndexOutput>> {
+        let sealed = seal_exact_sdk_btree_members(output, index.new_id, index.new_index_files.as_deref())?;
+        if sealed.len().checked_add(self.objects.receipts.len())
+            .is_none_or(|count| count >= MAX_PARTITION_REQUIREMENTS)
+        {
+            return Err(invalid("BTree remap exceeds the joined original and output receipt limit"));
+        }
+        let mut outputs = Vec::with_capacity(sealed.len());
+        for (path, bytes) in sealed {
+            outputs.push(closed_index_output(output, &path, bytes).await?);
+        }
+        Ok(outputs)
     }
 
     /// Stage a replacement of one exact SDK BTree contributor. The original
@@ -453,23 +618,15 @@ impl SnapshotReadSession {
         if !consumed {
             return Err(invalid("Official BTree remap did not read its original index members"));
         }
-        let sealed = seal_exact_sdk_btree_members(&output, replacement.new_id, replacement.files.as_deref())?;
-        if sealed.len().checked_add(self.objects.receipts.len())
-            .is_none_or(|count| count >= MAX_PARTITION_REQUIREMENTS)
-        {
-            return Err(invalid("BTree remap exceeds the joined original and output receipt limit"));
-        }
-        let mut outputs = Vec::with_capacity(sealed.len());
-        for (path, bytes) in sealed {
-            outputs.push(closed_index_output(&output, &path, bytes).await?);
-        }
         let index = lance_table::transaction::RewrittenIndex {
             old_id: replacement.old_id, new_id: replacement.new_id,
             new_index_details: replacement.index_details, new_index_version: replacement.index_version,
             new_index_files: replacement.files,
         };
+        let outputs = self.seal_replacement(&output, &index).await?;
         Ok(PrivateBTreeRemapStage {
             source_sha256: proof.source_sha256, plan_sha256: proof.plan_sha256, attempt: proof.attempt,
+            predecessors: vec![index.old_id],
             data_members: proof.data_members, field_id: *original.fields.first()
                 .ok_or_else(|| invalid("Missing original BTree field"))?,
             group: proof.group, expected_coverage, index, outputs, stage: output,
@@ -495,31 +652,16 @@ impl SnapshotReadSession {
         let original_page = self.index_inventory_page(self.manifest_sha256, 0,
             index_query::MAX_QUERY_FRAGMENTS).await?;
         let original = original_page.segments;
-        if original_page.next_offset.is_some() || original.len() != staged.expected_coverage.len()
-            || original.iter().any(|index| !staged.expected_coverage.iter().any(|(id, _)| *id == index.uuid))
-        {
+        let replacements = staged.replacements();
+        let [(anchor, coverage)] = staged.expected_coverage.as_slice() else {
+            return Err(invalid("BTree replacement requires exactly one successor coverage"));
+        };
+        if original_page.next_offset.is_some() || *anchor != staged.index.old_id {
             return Err(invalid("BTree rewrite changed the original raw index roster"));
         }
-        let expected = original.iter().map(|index| -> Result<IndexMetadata> {
-            let mut expected = index.clone();
-            if index.uuid == staged.index.old_id {
-                let (_, bitmap) = staged.expected_coverage.iter().find(|(id, _)| *id == index.uuid)
-                    .ok_or_else(|| invalid("BTree rewrite lacks the admitted replacement coverage"))?;
-                // A one-to-one SDK remap preserves its original historical
-                // index details; only UUID, file inventory and coverage change.
-                expected.uuid = staged.index.new_id;
-                expected.fragment_bitmap = Some(bitmap.clone());
-                expected.files = staged.index.new_index_files.clone();
-            }
-            Ok(expected)
-        }).collect::<Result<Vec<_>>>()?;
-        if expected.iter().filter(|index| index.uuid == staged.index.new_id).count() != 1
-            || expected.iter().any(|index| index.uuid == staged.index.old_id)
-        {
-            return Err(invalid("BTree rewrite failed to replace exactly its original contributor"));
-        }
+        let expected = [expected_successor(original, &staged.predecessors, &replacements, coverage.clone())?];
         let operation = Operation::Rewrite {
-            groups: vec![staged.group.clone()], rewritten_indices: vec![staged.index.clone()], frag_reuse_index: None,
+            groups: vec![staged.group.clone()], rewritten_indices: replacements, frag_reuse_index: None,
         };
         validate_operation(Some(&self.manifest), &operation)?;
         let uuid = transaction_id.hyphenated().to_string();

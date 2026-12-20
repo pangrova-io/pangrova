@@ -83,6 +83,12 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
                 deploy(storage, processes);
                 RgbdEpisodeFixture.publish(processes, directory);
                 processes.verifyRgbdObservations();
+                String drive = System.getProperty("pangrova.e2e.rgbd.drive");
+                if (drive != null) {
+                    var capture = java.nio.file.Path.of(drive).toRealPath();
+                    RgbdEpisodeFixture.publishDrive(processes, capture);
+                    processes.verifyCapturedDrive(capture);
+                }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "RGB-D diagnostics retained at " + processes.retainDiagnostics()));

@@ -42,10 +42,10 @@ def artifact_s3_fixture(native):
         service.artifact_originals = {}
         service.artifact_keys = set()
 
-    with tls.server(wire.VersionedArtifactS3, configure) as (port, ca):
+    with tls.server(wire.VersionedArtifactS3, configure, s3=True) as (port, ca):
         yield {
             "PANGROVA_NATIVE_TEST_ARTIFACT_S3": f"https://127.0.0.1:{port}",
-            "PANGROVA_NATIVE_S3_CA_BUNDLE": ca,
+            **tls.s3_environment(ca),
         }
 
 

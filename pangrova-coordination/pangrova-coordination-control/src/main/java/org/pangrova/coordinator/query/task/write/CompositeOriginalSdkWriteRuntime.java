@@ -40,6 +40,11 @@ public final class CompositeOriginalSdkWriteRuntime implements OriginalSdkWriteR
         return matching(role -> role.qualifies(catalog, tenant)).isPresent();
     }
 
+    @Override public Optional<ColumnAddition> columnAddition(CatalogDescriptor catalog, String tenant) {
+        return matching(role -> role.qualifies(catalog, tenant))
+                .flatMap(role -> role.columnAddition(catalog, tenant));
+    }
+
     @Override public boolean supportsCreate(CatalogDescriptor catalog, String tenant) {
         return matching(role -> role.supportsCreate(catalog, tenant)).isPresent();
     }

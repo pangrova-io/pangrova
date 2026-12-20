@@ -1,6 +1,7 @@
 #include "lance/LanceOssBlobRead.h"
 
 #include <stdexcept>
+#include <vector>
 
 #if defined(PANGROVA_LINK_OSS_READER)
 #include <atomic>
@@ -39,7 +40,7 @@ static std::string runOriginalJoinedOssRead(
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
     const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes, bool selected,
     const std::shared_ptr<resource::TaskObjectReadBudget>& originalTaskBudget = {},
-    bool retainedResult = false) {
+    bool retainedResult = false, bool rowDelete = false) {
 #if !defined(PANGROVA_LINK_OSS_READER)
   (void)accepted;
   (void)members;
@@ -54,6 +55,7 @@ static std::string runOriginalJoinedOssRead(
   (void)selected;
   (void)originalTaskBudget;
   (void)retainedResult;
+  (void)rowDelete;
   throw std::invalid_argument("Original OSS Blob requires the explicitly linked V4 read owner");
 #else
   pb::ObjectStoreExecutionBinding storage;
@@ -65,7 +67,8 @@ static std::string runOriginalJoinedOssRead(
       && !storage.has_ordinary_oss_write_policy()
       && storage.has_oss() && !storage.has_s3() && accepted.has_catalog()
       && security.tenant_id() == accepted.tenant_id() && !security.principal().empty()
-      && !members.empty() && members.size() <= 5 && members.front()
+      && (!rowDelete || (selected && !retainedResult && !originalTaskBudget))
+      && !members.empty() && members.size() <= (rowDelete ? 259u : 5u) && members.front()
       && readBytes > 0 && readBytes <= kMaxReadBytes && requestSha256.size() == 32
       && !canonicalRequest.empty() && canonicalRequest.size() <= kMaxResponseBytes && call);
   const auto& blob = storage.qualified_lance_oss_blob_read();
@@ -115,7 +118,7 @@ static std::string runOriginalJoinedOssRead(
     auto owners = selected
         ? std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssSelectedReadTag{}, accepted,
               members, storage, security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
-              factory, requestSha256, true)
+              factory, requestSha256, true, rowDelete)
         : retainedResult
           ? std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssBlobResultTag{}, accepted,
                 members, storage, security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
@@ -169,6 +172,37 @@ std::string runQualifiedOssSelectedMetadata(
     const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes) {
   return runOriginalJoinedOssRead(accepted, members, security, deadlineEpochMs, readBytes, canonicalRequest,
       requestSha256, localStorage, call, requestedBytes, true);
+}
+
+// A DELETE command binds every original member to its own exact canonical request.
+// The observer additionally owns the two PG-reserved, verified candidate versions.
+std::string runQualifiedOssRowDelete(protocol::v2::RuntimeCommandType operation,
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    const protocol::v2::LancePartitionReadReceipts& receipts, const protocol::v2::SecurityContext& security,
+    uint64_t deadlineEpochMs, uint64_t readBytes, std::string_view canonicalRequest,
+    std::string_view requestSha256, const std::string& localStorage, uint64_t* requestedBytes,
+    const protocol::v2::ObserveRowDeletionRequest* observer) {
+  using namespace protocol::v2;
+  if ((operation != RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS &&
+       operation != RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE &&
+       operation != RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION) ||
+      (operation == RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION) != (observer != nullptr) ||
+      !receipts.has_manifest() || receipts.objects_size() > 256 ||
+      receipts.complete_data_objects() != static_cast<uint64_t>(receipts.objects_size()) ||
+      readBytes == 0 || readBytes > 8ULL * 1024 * 1024) {
+    throw std::invalid_argument("Expected the original bounded OSS DELETE receipt roster");
+  }
+  std::vector<const LanceReadObjectReceipt*> members{&receipts.manifest()};
+  for (const auto& object : receipts.objects()) members.push_back(&object);
+  if (observer) {
+    members.push_back(&observer->candidate_manifest());
+    members.push_back(&observer->candidate_transaction());
+  }
+  return runOriginalJoinedOssRead(accepted, members, security, deadlineEpochMs, readBytes, canonicalRequest,
+      requestSha256, localStorage,
+      [operation](const uint8_t* input, size_t len, LanceCJoinedReadOwner* owners, size_t count, LanceCBuffer* output) {
+        return lance_ffi_oss_row_delete_from_joined(operation, input, len, owners, count, output);
+      }, requestedBytes, true, {}, false, true);
 }
 
 std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateObserveRequest& request,

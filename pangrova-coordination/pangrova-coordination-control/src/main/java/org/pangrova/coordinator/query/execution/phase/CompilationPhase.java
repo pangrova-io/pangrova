@@ -119,8 +119,10 @@ public final class CompilationPhase implements QueryExecutionPhase {
     public PhaseResult execute(QueryExecutionContext context) {
         var compiled = compile(context);
         verifySnapshotReadFence(context.session(), compiled.compiledPlan(), compiled.compiler());
-        context.stateMachine().bindLineageMetadata(lineageCapture.captureLineageInfo(
-                context.session().queryId(), compiled.compiledPlan()));
+        var lineage = lineageCapture.captureLineageInfo(context.session().queryId(), compiled.compiledPlan());
+        var emptyTarget = lineage.inputs().size() == 1 && lineage.outputs().isEmpty()
+                ? emptyReadTarget(compiled.compiledPlan()) : java.util.Optional.<QualifiedTableName>empty();
+        context.stateMachine().bindLineageMetadata(lineage, emptyTarget);
         lineageCapture.captureColumnNames(
                 context.session().queryId(), compiled.preOptColumnNames(), compiled.compiledPlan());
         return new PhaseResult.Continue(compiled);
@@ -221,6 +223,19 @@ public final class CompilationPhase implements QueryExecutionPhase {
         if (hasOriginalExternalSelect) bindProtectedExternalReads(context, plannedQuery);
         return context.withCompilation(currentCompiler, plannedQuery, preOptNames,
                 timeTravel == null ? null : timeTravel.parsedSql(), overrides, protectedPlan.policies());
+    }
+
+    // SplitFetcher validates this exact selection and skips enumeration only for a connector-declared EMPTY
+    // (or an unsatisfiable scan constraint, which by itself proves nothing about the selected source).
+    private static java.util.Optional<QualifiedTableName> emptyReadTarget(PlannedQuery plan) {
+        var sources = plan.splitSources();
+        if (sources.size() != 1) return java.util.Optional.empty();
+        var source = sources.get(0);
+        if (source.relationAuthority().relation().metadataKind().isPresent()) return java.util.Optional.empty();
+        return source.readBinding().filter(binding ->
+                binding.state() == org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY
+                        && binding.physicalOwner().isPresent() && binding.snapshotId().isEmpty())
+                .map(ignored -> source.relationAuthority().base());
     }
 
     private static void bindProtectedExternalReads(QueryExecutionContext context, PlannedQuery protectedPlan) {

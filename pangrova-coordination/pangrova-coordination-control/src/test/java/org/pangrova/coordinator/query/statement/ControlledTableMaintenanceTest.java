@@ -463,6 +463,22 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
+    void changedRetentionWhileTheSdkPlansPreventsSnapshotMutation() {
+        TableControlRecord record = adopt("external");
+        policies.applyAdoptionProperties(record, Map.of("maintenance_operations", "EXPIRE_SNAPSHOTS"), "alice");
+        metadata.beforeRetentionCommit = () -> policies.applyAdoptionProperties(record,
+                Map.of("maintenance_operations", "EXPIRE_SNAPSHOTS", "retain_last", "30"), "alice");
+
+        assertThatThrownBy(() -> maintenance.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName("test_cat", "default", "external")))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy changed");
+        assertThat(metadata.procedureCalls).isEmpty();
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.FAILED));
+        assertThat(lease.released).isTrue();
+    }
+
+    @Test
     void automaticExpirationUsesConnectorDeclaredCountAndCutoff() {
         registry.tableControl().registrations().registerCreated("test_cat", "default", "orders", "alice",
                 Optional.of(identity("orders")), Optional.of(version()));
@@ -916,6 +932,7 @@ class ControlledTableMaintenanceTest {
         private Optional<SnapshotExpirationArgumentPolicy> expirationPolicy =
                 Optional.of(SnapshotExpirationArgumentPolicy.countAndCutoff());
         private Runnable onExecute = () -> { };
+        private Runnable beforeRetentionCommit = () -> { };
         private Optional<CompactionMaintenance> compaction = Optional.empty();
         private int compactionCalls;
         private boolean workerOnlyCompaction;
@@ -1049,6 +1066,13 @@ class ControlledTableMaintenanceTest {
                 ConnectorTableHandle table, ConnectorMaintenanceRun run) {
             compactionCalls++;
             return compaction;
+        }
+
+        @Override
+        public List<TypedRow> executeRetention(ConnectorSession session, String procedure,
+                Map<String, String> arguments, ConnectorMaintenanceRun run, Runnable requireAuthority) {
+            beforeRetentionCommit.run();
+            return ConnectorMetadata.super.executeRetention(session, procedure, arguments, run, requireAuthority);
         }
 
         @Override

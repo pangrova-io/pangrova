@@ -12,8 +12,9 @@ authority. The connector never opens its own JDBC connection.
 
 > **Status.** The adapter supports catalog/schema/table creation, snapshot-pinned reads,
 > `INSERT`, `INSERT OVERWRITE`, distributed writes with abort, and time travel to a published
-> version. Published column DDL and stable-row DELETE require an ordinary managed S3 table with exact revision
-> receipts and two independent Workers. `MERGE`, `UPDATE` and `COMPACT` require qualified
+> version. Published column DDL requires ordinary managed S3. Stable-row DELETE uses an
+> ordinary table on S3 or a separately qualified OSS deployment. Both require exact
+> revision receipts and two independent Workers. `MERGE`, `UPDATE` and `COMPACT` require qualified
 > Worker deployments and have additional snapshot restrictions. Views and
 > system tables are unavailable. See the
 > [Lance compatibility matrix](lance-compatibility.md) for pinned SDK and file-format boundaries.
@@ -253,7 +254,7 @@ SELECT * FROM lake_iceberg.sales.orders;
 | `INSERT OVERWRITE` | Yes | Replaces table contents with a new version |
 | Distributed write commit | Yes | Reserved through the shared authority, finalized through the Native publication barrier, and idempotent per attempt |
 | Abort | Yes | An uncommitted attempt can be aborted with its exact durable journal context |
-| `DELETE` | Conditional | Published ordinary S3 tables with a bounded exact snapshot and stable IDs |
+| `DELETE` | Conditional | Published ordinary S3 tables and separately qualified OSS targets with bounded snapshots and stable IDs |
 | Insert-only `MERGE` | Conditional | Published ordinary S3 target with independent source and target reads |
 | `UPDATE` and matched `MERGE` | Conditional | Bounded replacements on published ordinary scalar S3 tables with no index or one eligible B-tree, or independently qualified unindexed OSS targets |
 | Column DDL before the first write | Yes | ADD, DROP, RENAME and exact CHANGE TYPE |
@@ -278,9 +279,24 @@ The Coordinator limits the run to the earlier of the configured timeout
 and the initial execution lease expiry. Renewals do not extend that deadline.
 When the signed producer and observer qualify for BTree remapping, planning
 requires the accepted BTree coverage for the exact source snapshot.
-The single rewrite group must identify the same index segment, field and
-object inventory throughout execution. A different contributor or an
-unqualified finalizer prevents publication.
+The single rewrite group must retain the same field and exact object
+inventory throughout execution. One physical B-tree segment can be remapped
+directly. For three segments of one fully covered B-tree, the SDK must be
+able to compact the entire table in one group within the original limits.
+The producer builds one new B-tree over the verified compacted files.
+The independent observer checks every original segment and compares the
+stable row IDs and nullable keys against the new index and data before
+publication. The previous snapshot keeps its three original segments.
+
+Partial coverage, a different set of segments or an unqualified finalizer
+prevents publication. To serve indexed equality queries on the compacted
+snapshot, enroll a reader for a single segment.
+
+You can run `COMPACT` again on the resulting single-fragment table. The
+planner reopens the accepted index files and checks the original producer
+and observer receipts. If the SDK finds no rewrite work, the run records
+`SKIPPED` and the snapshot stays unchanged. A blocked source budget fails
+the run.
 
 ### Inserting missing rows on versioned S3
 
@@ -358,6 +374,12 @@ source still require their own read authorization. A missing exact object
 version or a changed parent prevents publication. The reader is limited to
 the current target of the authorized mutation execution. These roles confer
 no general SQL `SELECT`, stable TAKE, `CREATE TABLE` or `INSERT` on OSS.
+
+A training Dataset may retain an accepted ordinary OSS publication only
+within the original managed Lance warehouse. Both acquisition by publication
+and revalidation by table version check the owner and the sealed storage
+route. The hold preserves the selected objects. Reading them still requires
+the separately signed Dataset reader.
 Use an independently readable source for `MERGE`.
 
 ### Replacing all rows on versioned S3
@@ -373,7 +395,7 @@ apply to indexed datasets, vectors, managed Blobs or realtime event tables.
 On both S3 and OSS, a whole-table replacement allocates fresh row IDs.
 Permission to replace an OSS table therefore cannot authorize the engine
 to implement a row-level `DELETE`, `UPDATE` or matched `MERGE` through an
-overwrite. The stable-row `DELETE` path requires versioned S3.
+overwrite. See [deleting rows](#deleting-rows) for the required read and mutation grants.
 
 ### Managed Blob v2 on S3
 
@@ -598,9 +620,20 @@ index grant. A failure during selected metadata planning fails the query.
 
 An ordinary S3 `UPDATE` or matched `MERGE` can follow a directly published,
 independently observed B-tree on one BIGINT column. The index must have
-one segment covering every source fragment. The operation rejects
-partial coverage, remapped segments, multiple segments and other index
-types. This capability does not extend to appends or table replacements.
+one segment covering every source fragment or three SDK-assigned segments
+covering one distinct fragment each. The three segments must belong to
+the same index, field and source version. The Coordinator checks the exact
+object versions against the original observed files. Lance checks the
+physical segment IDs and coverage in the parent manifest.
+
+Stable mutations can also follow one `COMPACT` of that indexed version.
+The resulting B-tree must have one segment covering all current fragments.
+The catalog must still hold the original index publication and the
+independently observed rewrite in the same table generation. Lance checks
+the embedded rewrite transaction against the accepted manifest, including
+the new segment UUID and its files. A second `COMPACT` that returns
+`SKIPPED` leaves this eligibility intact. Partial coverage, overlapping
+fragments, additional published remaps and other index types are ineligible.
 
 The new version has no active index coverage, including when an update
 matches no rows. The old version keeps its original B-tree and row
@@ -626,14 +659,17 @@ or a later write has moved the head, use `CREATE INDEX` against the resulting
 snapshot once it meets the build requirements. The explicit rebuild only
 recognizes the immediate invalidating version.
 
-The new Lance transaction records the original name, field, segment UUID
-and version in `pangrova.invalidated_index`. Operators with access to the
+The new Lance transaction records the original name, field and version in
+`pangrova.invalidated_index`. A single segment uses `uuid`. A three-segment
+index records every physical UUID and fragment ID in `segments` and retires
+all three together, even if the statement changes only one fragment.
+Operators with access to the
 metadata database can inspect the corresponding publication transitions.
 For example, in PostgreSQL, bind the tenant, catalog, schema and table
 to a prepared query.
 
 ```sql
-SELECT indexed_version, invalidated_version, index_name, index_uuid,
+SELECT indexed_version, invalidated_version, index_name, index_uuid, physical_segments,
        status, covered_rows
 FROM managed_lance_btree_invalidations
 WHERE tenant_id = $1 AND catalog_name = $2
@@ -642,7 +678,11 @@ ORDER BY invalidated_version;
 ```
 
 Each transition reports `INVALIDATED` and zero covered rows for that
-successor version. Rebuilding the same name publishes a new snapshot
+successor version. `index_uuid` identifies the logical reservation.
+Use `physical_segments` to identify the SDK directories retired by the
+mutation. After a remap this is the single successor directory, while
+`index_uuid` still identifies the original build reservation.
+Rebuilding the same name publishes a new snapshot
 and leaves earlier transitions intact.
 
 An S3 release with the three-fragment SDK B-tree build and independent
@@ -720,7 +760,7 @@ ignores the version 1 B-tree metadata.
 
 ### Deleting rows
 
-For a published ordinary S3 table, use an unqualified BIGINT column and an integer
+For a qualified ordinary table, use an unqualified BIGINT column and an integer
 literal for equality. For example, the following statement removes all matching
 rows, including duplicate values in different files.
 
@@ -734,7 +774,18 @@ manifest and its exact object revisions. A separate Worker checks the frozen
 transaction and surviving rows before the catalog publishes the new version.
 Earlier snapshots retain their original objects.
 
-A subsequent `INSERT INTO` uses the accepted deletion manifest. It counts
+On versioned OSS, install the selected-partition and stable-mutation releases
+described above on both the producer and an independent observer. Both Workers
+must have their own `DELETE_ROWS` signature for the same table, generation,
+tenant, schema, storage scope and Native inventory. Each signature is bound
+to the registered Worker identity. An UPDATE or MERGE signature cannot
+authorize deletion. The DELETE grant permits first-page metadata planning
+and the bounded predicate scan. It grants no general SELECT, stable-ID take
+or index access. The observer reads the exact candidate manifest and
+transaction versions. Repeating an unfiltered DELETE against a published
+empty snapshot reads the retained manifest and leaves its version unchanged.
+
+On S3 a subsequent `INSERT INTO` uses the accepted deletion manifest. It counts
 only visible rows and keeps all previously allocated row IDs reserved,
 including after deleting the entire table contents. For example, after
 the delete above, inserting another row with score 20 makes only that new

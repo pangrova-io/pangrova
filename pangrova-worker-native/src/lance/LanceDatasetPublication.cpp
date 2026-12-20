@@ -1,3 +1,4 @@
+#include <type_traits>
 #include "lance/LanceDatasetPublication.h"
 #include "lance/RetainedBlobWindowPlan.h"
 #include "lance/LanceBlobCandidateVersion.h"
@@ -707,10 +708,12 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
         "OSS Blob location requires its original owned first manifest and fragment budget");
   }
   require((!request.include_original_fields() && !request.has_delete_selection()) ||
-        (retained && accepted.dataset_uri().starts_with("s3://")
-        && !request.has_original_oss_blob_owner() && !request.has_original_oss_selected_owner() && request.page_size() == 1
+        (retained && ((accepted.dataset_uri().starts_with("s3://") && !request.has_original_oss_selected_owner())
+            || (accepted.dataset_uri().starts_with("oss://") && request.has_original_oss_selected_owner()
+                && request.has_delete_selection()))
+        && !request.has_original_oss_blob_owner() && request.page_size() == 1
         && !request.has_cursor() && request.after_partition_id() == 0),
-        "Original observation requires its retained first S3 manifest page");
+        "Original observation requires its authorized first retained manifest page");
   if (request.has_delete_selection()) {
     const auto& selection = request.delete_selection();
     const auto& receipts = selection.receipts();
@@ -736,7 +739,15 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   const auto bytes = canonical(request);
   proto::DatasetScanPartitionsResult result;
   bool parsed = false;
-  if (request.has_original_oss_selected_owner()) {
+  if (request.has_original_oss_selected_owner() && request.has_delete_selection()) {
+    requireOssSelectedMetadataOwner(request.original_oss_selected_owner());
+    uint64_t consumed = 0;
+    const auto response = runQualifiedOssRowDelete(proto::RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS,
+        accepted, request.delete_selection().receipts(), request.security(), request.deadline_epoch_ms(),
+        request.metadata_budget_bytes(), bytes, sha256(bytes), storageBinding, &consumed, nullptr);
+    parsed = result.ParseFromString(response) && !result.has_retained_metadata_read_bytes();
+    if (parsed) result.set_retained_metadata_read_bytes(consumed);
+  } else if (request.has_original_oss_selected_owner()) {
     require(retained && !request.has_original_oss_blob_owner() && !request.include_original_fields()
         && accepted.dataset_uri().starts_with("oss://")
         && (request.has_cursor() || request.after_partition_id() == 0)
@@ -916,6 +927,17 @@ proto::PrepareRowDeleteResult LanceDatasetPublication::prepareRowDelete(
   require(request.stable_row_ids_size() > 0 && request.stable_row_ids_size() <= 4096,
       "Row deletion requires its bounded stable row selection");
   ensureRuntime();
+  if (request.dataset_uri().starts_with("oss://")) {
+    const auto bytes = canonical(request);
+    const auto& source = request.source();
+    const auto response = runQualifiedOssRowDelete(proto::RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE,
+        source.accepted_snapshot(), source.exact_receipts(), request.security(), request.deadline_epoch_ms(),
+        source.metadata_budget_bytes(), bytes, sha256(bytes), storageBinding, nullptr, nullptr);
+    proto::PrepareRowDeleteResult result;
+    require(result.ParseFromString(response), "Invalid OSS deletion preparation");
+    validateMutationCandidate(request, result);
+    return result;
+  }
   LanceStorageContext storage(storageBinding);
   const auto bytes = canonical(request);
   LanceCBuffer response{};
@@ -991,21 +1013,32 @@ Result observeMutation(const Request& request, const std::string& storageBinding
       checksum(request.candidate_transaction().content_sha256()),
       "Mutation observation requires the original exact retained snapshot");
   ensureRuntime();
-  LanceStorageContext storage(storageBinding);
   const auto bytes = canonical(request);
-  LanceCBuffer response{};
-  const int32_t rc = observe(storage.get(),
-      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
-  if (rc != 0) {
-    lance_ffi_buffer_free(response);
-    const char* error = lance_ffi_last_error();
-    throw std::runtime_error(std::string("Mutation observation failed: ") +
-        (error ? error : "no FFI diagnostic"));
-  }
   Result result;
-  const bool parsed = response.len <= 8 * 1024 * 1024 &&
-      result.ParseFromArray(response.data, response.len);
-  lance_ffi_buffer_free(response);
+  bool parsed = false;
+  if (original.dataset_uri().starts_with("oss://")) {
+    if constexpr (std::is_same_v<Request, proto::ObserveRowDeletionRequest>) {
+      const auto& source = original.source();
+      const auto response = runQualifiedOssRowDelete(proto::RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION,
+          source.accepted_snapshot(), source.exact_receipts(), original.security(), request.deadline_epoch_ms(),
+          source.metadata_budget_bytes(), bytes, sha256(bytes), storageBinding, nullptr, &request);
+      parsed = response.size() <= 8 * 1024 * 1024 && result.ParseFromString(response);
+    }
+  } else {
+    LanceStorageContext storage(storageBinding);
+    LanceCBuffer response{};
+    const int32_t rc = observe(storage.get(),
+        reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+    if (rc != 0) {
+      lance_ffi_buffer_free(response);
+      const char* error = lance_ffi_last_error();
+      throw std::runtime_error(std::string("Mutation observation failed: ") +
+          (error ? error : "no FFI diagnostic"));
+    }
+    parsed = response.len <= 8 * 1024 * 1024 &&
+        result.ParseFromArray(response.data, response.len);
+    lance_ffi_buffer_free(response);
+  }
   require(parsed, "Mutation observation returned an invalid bounded envelope");
   validateKnownFields(result);
   const auto& base = result.base();

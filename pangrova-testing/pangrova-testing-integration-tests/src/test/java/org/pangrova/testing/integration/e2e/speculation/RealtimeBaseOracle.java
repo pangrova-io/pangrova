@@ -6,6 +6,8 @@ import com.lancedb.lance.ipc.ScanOptions;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
@@ -21,6 +23,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import java.io.ByteArrayInputStream;
@@ -121,12 +124,18 @@ final class RealtimeBaseOracle {
             throws Exception {
         var hashes = new HashMap<String, String>();
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT w.kind,w.relative_path,w.object_key,w.version_id,w.bytes,w.sha256
+                SELECT w.kind,w.relative_path,w.object_key,w.version_id,w.bytes,w.sha256,w.scope_sha256,
+                       a.request_bytes,a.response_bytes,a.worker_id,a.worker_sha256
                 FROM managed_source_publications p
                 JOIN managed_realtime_merge_plans m USING(fingerprint)
                 JOIN managed_source_exact_closure_seals s USING(fingerprint)
                 JOIN managed_realtime_merge_outputs w USING(fingerprint)
-                WHERE p.execution_id=? AND p.catalog_name='events_catalog' AND p.schema_name='default'
+                JOIN managed_realtime_merge_calls a USING(fingerprint)
+                JOIN managed_source_prepare_invocations i ON i.invocation_id=a.invocation_id
+                  AND i.fingerprint=a.fingerprint AND i.execution_id=p.execution_id
+                  AND i.state='DRAINED' AND i.request_sha256=sha256(a.request_bytes)
+                  AND i.response_sha256=sha256(a.response_bytes)
+                WHERE a.phase=2 AND p.execution_id=? AND p.catalog_name='events_catalog' AND p.schema_name='default'
                   AND p.table_name='orders' AND p.state='ACCEPTED' AND p.naming_scheme='V2'
                   AND p.base_version=2 AND p.published_version=? AND p.row_count=1 AND s.data_count=1
                   AND w.state='VERIFIED' AND w.provider='S3' AND w.scope_sha256=p.exact_revision_scope_sha256
@@ -153,6 +162,16 @@ final class RealtimeBaseOracle {
                     assertThat(version).isNotBlank().isNotEqualTo("null");
                     int size = outputs.getInt("bytes");
                     assertThat(size).isBetween(1, 8 << 20);
+                    if ("DATA".equals(kind)) {
+                        var command = RealtimeMergeAuthority.Command.retained(outputs.getBytes("request_bytes"));
+                        assertThat(command.writing()).isTrue();
+                        assertThat(command.executionId()).isEqualTo(executionId);
+                        assertThat(command.workerId()).isEqualTo(outputs.getString("worker_id"));
+                        assertThat(command.workerDigest()).containsExactly(outputs.getBytes("worker_sha256"));
+                        var reply = command.retainedReply(outputs.getBytes("response_bytes"));
+                        assertThat(reply.acknowledgedRevision()).isEqualTo(new ExactObjectRevision(
+                                StorageType.S3, outputs.getString("scope_sha256"), key, version, size));
+                    }
                     try (var object = s3.getObject(r -> r.bucket(BUCKET).key(key).versionId(version))) {
                         assertThat(object.response().versionId()).isEqualTo(version);
                         var bytes = object.readNBytes(size + 1);

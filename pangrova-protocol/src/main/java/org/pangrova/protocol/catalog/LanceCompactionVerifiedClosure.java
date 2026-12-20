@@ -152,9 +152,8 @@ public final class LanceCompactionVerifiedClosure {
     private static Map<String, ExactReceipt> retainedData(LanceCompactionAuthority.StageSource original,
             CatalogObjectMembership.Scope scope, LanceCompactionAuthority.IndexedFinalReceipts index) {
         var data = new HashMap<String, ExactReceipt>();
-        var oldIndex = index == null ? null : "_indices/" + index.originalContributor().segment() + "/";
         for (var wire : original.orderedReceipts().subList(1, original.orderedReceipts().size())) {
-            if (oldIndex != null && wire.getRelativePath().startsWith(oldIndex)) continue;
+            if (index != null && original.originalIndexMember(wire.getRelativePath())) continue;
             put(data, NativeDatasetReadReceiptCodec.decodeObject(scope.tableRoot(), wire), scope);
         }
         return data;

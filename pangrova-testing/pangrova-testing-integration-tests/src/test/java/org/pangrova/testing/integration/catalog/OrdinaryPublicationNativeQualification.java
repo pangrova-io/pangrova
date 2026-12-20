@@ -25,11 +25,13 @@ import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
+import org.postgresql.ds.PGSimpleDataSource;
 import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.worker.dataset.NativeDatasetControlService;
 import org.pangrova.worker.jni.NativeRuntime;
@@ -174,21 +176,28 @@ public final class OrdinaryPublicationNativeQualification {
                             verifyRows(cohort, append, first, directory.resolve("historical-first-oracle"), 2);
                             // A third independently issued original task loses its Coordinator only after the
                             // genuine final manifest ACK, before exact verification or visibility.
-                            var recovery = new OrdinaryPublicationRecoveryQualification(db, physical);
-                            var thirdTask = LanceOrdinaryFileOwnerIntegrationTest.appendOriginalWithTransfer(db, append,
-                                    second.accepted(), worker, OrdinaryPublicationNativeProducer.inputPlan(
-                                            OrdinaryPublicationNativeProducer.APPENDED_ROWS), 192L * 1024 * 1024,
-                                    recovery::transfer);
-                            try (var recoveryCa = new TestTlsAuthority(directory);
-                                    var recoveryControl = new OrdinaryFileCustodyTestTransport(recoveryCa,
-                                            new JdbcWorkerRegistry(db), enrollment, thirdTask.exchange())) {
-                                var third = publish(cohort, thirdTask, recoveryControl,
-                                        OrdinaryPublicationNativeProducer.APPENDED_ROWS, Optional.of(second),
-                                        Optional.of(recovery));
-                                assertThat(third.accepted().version()).isEqualTo(3L);
-                                assertThat(third.members()).containsAll(second.members());
-                                verifyRows(cohort, thirdTask, third, directory.resolve("recovered-third-oracle"), 0);
-                                verifyRows(cohort, thirdTask, second, directory.resolve("historical-second-oracle"), 0);
+                            var source = (PGSimpleDataSource) db;
+                            try (var fault = new PostgresCommitWireFault(
+                                    source.getServerNames()[0], source.getPortNumbers()[0])) {
+                                var recovery = new OrdinaryPublicationRecoveryQualification(
+                                        db, physical, fault);
+                                var thirdTask = LanceOrdinaryFileOwnerIntegrationTest.appendOriginalWithTransfer(
+                                        LanceOrdinaryFileOwnerIntegrationTest.relay(source, fault), append,
+                                        second.accepted(), worker, OrdinaryPublicationNativeProducer.inputPlan(
+                                                OrdinaryPublicationNativeProducer.APPENDED_ROWS), 192L * 1024 * 1024,
+                                        recovery::transfer);
+                                try (var recoveryCa = new TestTlsAuthority(directory);
+                                        var recoveryControl = new OrdinaryFileCustodyTestTransport(recoveryCa,
+                                                new JdbcWorkerRegistry(db), enrollment, thirdTask.exchange())) {
+                                    var third = publish(cohort, thirdTask, recoveryControl,
+                                            OrdinaryPublicationNativeProducer.APPENDED_ROWS, Optional.of(second),
+                                            Optional.of(recovery));
+                                    assertThat(fault.awaitActualCommit()).isTrue();
+                                    assertThat(third.accepted().version()).isEqualTo(3L);
+                                    assertThat(third.members()).containsAll(second.members());
+                                    verifyRows(cohort, thirdTask, third, directory.resolve("recovered-third-oracle"), 0);
+                                    verifyRows(cohort, thirdTask, second, directory.resolve("historical-second-oracle"), 0);
+                                }
                             }
                         }
                     }
@@ -295,6 +304,10 @@ public final class OrdinaryPublicationNativeQualification {
         assertThat(accepted.generation()).isEqualTo(current.generation());
         assertThat(accepted.exactRevisionScopeSha256()).isEqualTo(current.exactRevisionScopeSha256());
         authority.requireCurrentOssMutationTarget(accepted);
+        requireOssParentScope(db, accepted);
+        var parent = authority.reopenOrdinaryAppendBase(source.table());
+        assertThat(parent.snapshot().reference().membershipId()).isEqualTo(accepted.membershipId());
+        assertThat(parent.manifest()).isEqualTo(authority.acceptedExactClosure(accepted).orElseThrow().manifest());
         if (version != current.version()) {
             assertThatThrownBy(() -> authority.requireCurrentOssMutationTarget(current))
                     .isInstanceOf(IllegalStateException.class);
@@ -305,6 +318,34 @@ public final class OrdinaryPublicationNativeQualification {
             var root = OrdinaryAcceptedReadQualification.reopen(authority, accepted, data, location,
                     provider.accessor(location.profile()), oracleDirectory);
             return OrdinaryAcceptedReadQualification.stableRows(root, version, expectedRows);
+        }
+    }
+
+    private static void requireOssParentScope(DataSource db, AcceptedSourceSnapshot accepted) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT oss_lance_row_parent(p), ordinary_append_mutation_parent(p),
+                    EXISTS (SELECT 1 FROM managed_source_mutation_preparations m
+                        JOIN managed_source_mutation_intents i USING (execution_id)
+                        WHERE m.fingerprint=p.fingerprint AND i.operation='DELETE_ROWS'),
+                    oss_lance_row_parent(jsonb_populate_record(p, '{"state":"PREPARED"}')),
+                    oss_lance_row_parent(jsonb_populate_record(p,
+                        jsonb_build_object('published_version',p.published_version+1))),
+                    oss_lance_row_parent(jsonb_populate_record(p,
+                        jsonb_build_object('exact_revision_scope_sha256',repeat('0',64)))),
+                    oss_lance_row_parent(jsonb_populate_record(p,
+                        jsonb_build_object('dataset_uri',replace(p.dataset_uri,'oss://','s3://'))))
+                FROM managed_source_publications p WHERE p.fingerprint=?
+                """)) {
+            query.setString(1, accepted.membershipId());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getObject(1)).isEqualTo(true);
+                assertThat(row.getObject(2)).isEqualTo(row.getObject(3));
+                for (int column = 4; column <= 7; column++) {
+                    assertThat(row.getObject(column)).isEqualTo(false);
+                }
+                assertThat(row.next()).isFalse();
+            }
         }
     }
 
@@ -605,6 +646,11 @@ public final class OrdinaryPublicationNativeQualification {
         var owner = SnapshotPinOwner.forTrainingDataset(snapshot.membershipId());
         var table = new TableIdentity("LANCE", snapshot.tableId(), snapshot.datasetUri(), publication.schemaSha256());
         var catalog = original.catalog();
+        var other = SnapshotPinOwner.forBlobRead(snapshot.membershipId());
+        assertThatThrownBy(() -> catalog.pinRetainedSnapshot(key, publication, other))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> catalog.validateRetainedSnapshot(key, snapshot.version(), table, other))
+                .isInstanceOf(SecurityException.class);
         var held = catalog.pinRetainedSnapshot(key, publication, owner);
         assertThat(SourceRetentionIdentity.from(held.reference())).isEqualTo(publication);
         try {

@@ -102,7 +102,13 @@ enum LocalReleaseEvidence {
                 TrustedReleaseRole.FILE_RETAINED_STAGE_QUERY_READ, release, hashes, "retained-stage-query-fixture",
                 LocalRuntimeArtifacts.hash(retainedReport), Set.of("FILE:RETAINED_STAGE_QUERY_READ_V1:" + backend)),
                 retainedReport);
+        var retirementReport = root.resolve("displaced-retirement-candidate.json");
+        var retirement = stageProof(signer, new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.FILE_STAGE_DISPLACED_RETIREMENT, release, hashes, "stage-retirement-fixture",
+                LocalRuntimeArtifacts.hash(retirementReport), Set.of("FILE:DISPLACED_RETIREMENT_V1:" + backend)),
+                retirementReport);
         for (var bundle : Map.of("worker-release.json", List.of(prepare, read),
+                "retirement-release.json", List.of(retirement),
                 "retained-release.json", List.of(retained),
                 "coordinator-release.json", List.of(prepare, read, child)).entrySet()) {
             mapper.writeValue(root.resolve(bundle.getKey()).toFile(), Map.of("version", 1, "release", release,

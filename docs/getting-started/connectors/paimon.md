@@ -84,6 +84,19 @@ same warehouse. While writers are idle, add the nullable column through SQL.
 ALTER TABLE spec_catalog.default.evolved ADD COLUMN score BIGINT;
 ```
 
+After a full compaction, you can rename a non-key column. The SDK keeps the
+field ID, so values from older files remain attached to the renamed field.
+
+```sql
+ALTER TABLE spec_catalog.default.evolved RENAME COLUMN score TO rating;
+```
+
+After appending with the new schema, compare `$files.schema_id` and
+`$partitions.record_count` for the chosen snapshot. These views describe
+physical records. A merge can reduce the number of visible primary keys.
+`ANALYZE TABLE` counts data bytes without adding changelog files.
+A historical query selects the field names from the requested snapshot.
+
 The connector applies the change through the official Paimon SDK. The existing
 snapshot keeps its original schema. After new writes, run `ANALYZE TABLE`
 and `COMPACT` on the original table. The Coordinator holds the maintenance lease while
@@ -109,6 +122,46 @@ The snapshot summary can count several physical versions of one key.
 
 These ordinary SDK operations do not authorize changelog writes through
 the separate receipt-backed S3 service.
+
+### Adding a field before the first managed S3 publication
+
+An enrolled S3 table with a fixed primary key and ordinary deduplication can
+add one nullable `BIGINT` field before its first publication. Use a fully
+qualified table name under the signed write role with `ALTER` permission.
+
+```sql
+CREATE TABLE lake.db.docs (id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED)
+WITH ('file.format'='parquet','bucket'='1');
+ALTER TABLE lake.db.docs ADD COLUMN score BIGINT;
+INSERT INTO lake.db.docs VALUES (1,10,11),(2,20,21);
+INSERT INTO lake.db.docs VALUES (1,30,31),(3,40,41);
+COMPACT lake.db.docs;
+ANALYZE TABLE lake.db.docs;
+INSERT INTO lake.db.docs VALUES (2,50,51),(4,60,61);
+ANALYZE TABLE lake.db.docs;
+COMPACT lake.db.docs;
+SELECT id,payload,score FROM lake.db.docs ORDER BY id;
+```
+
+The first compaction yields three keys. The next insert updates key 2
+and adds key 4. Before the second compaction the two files contain five
+physical records. The merge yields four logical rows. `ANALYZE TABLE` can
+report an unknown row count while overlapping keys need a merge.
+
+The catalog records both SDK declarations and changes the revision atomically.
+A write planned against the old revision cannot publish. The first data
+snapshot and subsequent compactions use schema 1. A pending write or sealed
+preparation blocks the change. This path excludes defaults, generated
+expressions, deletion vectors, changelog producers and already published
+tables. It does not rewrite existing objects or confer read access.
+
+Every managed append and compaction records the schema ID, fingerprint and
+exact schema object in that publication's sealed membership. Historical
+reads and dataset admission check the original schema bytes and object
+version for each selected snapshot. A newer S3 version at the same key
+cannot supply a missing schema. With separate grants for `$files` and
+`$partitions`, compare the pre-compaction snapshot using `FOR VERSION AS OF`
+with the current snapshot to inspect the physical file and record counts.
 
 ## Inserting into a managed LOOKUP table
 
@@ -387,6 +440,24 @@ filesystem branch manager and local file URIs. The `$snapshots` schema follows P
 `writer_version` columns come from the selected snapshot JSON. Older snapshots
 that omit either field return NULL for that column. See the
 [metadata query support matrix](../../sql-reference/versioning.md#metadata-queries).
+
+In an ordinary filesystem catalog, pin a snapshot with
+`CREATE TAG pinned_release ON lake.sales.orders`. After further writes,
+`SELECT * FROM lake.sales.orders VERSION AS OF TAG 'pinned_release'` reads
+the tagged snapshot. Use `CREATE BRANCH historical ON lake.sales.orders FROM TAG pinned_release`
+to copy the tagged snapshot and schema to a separate SDK branch. SQL branch
+scans are unsupported. `SHOW BRANCHES ON lake.sales.orders` lists named branch
+directories with `branch_name` and `create_time`. It has no synthetic main
+row or snapshot ID. `SHOW TAGS ON lake.sales.orders` returns `tag_name` and
+`snapshot_id` among its metadata columns. These names also apply to catalog
+listings in the HTTP, JDBC, CLI and Python clients.
+
+`DROP BRANCH historical ON lake.sales.orders` and the `delete_branch`
+procedure check that the SDK no longer finds the branch directory before
+reporting success. A failed check leaves the result unconfirmed. Inspect
+the branch and its contents before issuing another deletion. Removing the
+branch leaves the main table's original tag in place. To remove that tag
+separately, use `DROP TAG pinned_release ON lake.sales.orders`.
 
 For authority-managed publications, a snapshot document is virtual: it comes
 from the catalog's original accepted SDK request, not a mutable
@@ -768,3 +839,31 @@ uses the new name even when the DDL did not create a new data snapshot.
 Evidence hashing streams the original wire transcript rather than copying
 all manifest contexts into a second aggregate buffer. Planning still retains
 active file identifiers; this is not a constant-memory planning guarantee.
+
+### Registering an external Paimon snapshot on OSS
+
+A catalog with a separate `external_read_root` and explicit OSS credentials
+can register a fixed main-branch snapshot under the signed
+`PAIMON_OSS_EXTERNAL_METADATA` role. Use the snapshot object path and the
+same numeric version in both places.
+
+```sql
+REGISTER TABLE lake.db.events
+LOCATION 'oss://paimon-external/external/events/snapshot/snapshot-1' VERSION 1;
+UNREGISTER TABLE lake.db.events;
+```
+
+The Coordinator uses the Paimon SDK to identify the snapshot UUID and its
+schema. Budget for two reads of both metadata objects, including independent
+verification of their original OSS versions. A replay requires both original
+versions even if a newer object has identical bytes. Keep those versions
+available at the provider for the lifetime of the registration.
+
+This registration grants no SQL row access and copies no table data.
+Unregistering releases the catalog name and leaves the provider's snapshots,
+schemas, manifests and data files intact.
+
+A registered name remains reserved against managed CREATE and rename targets
+until unregister. Registering over an existing physical table is rejected.
+The catalog serializes conflicting registration commits across Coordinators.
+Direct changes made outside Pangrova by another SDK require separate coordination.

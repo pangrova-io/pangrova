@@ -134,14 +134,32 @@ public class QueryStateMachine {
     private org.pangrova.query.api.lineage.QueryLineageMetadata lineageMetadata =
             org.pangrova.query.api.lineage.QueryLineageMetadata.empty();
 
+    @GuardedBy("this")
+    private java.util.Optional<org.pangrova.connector.api.metadata.table.QualifiedTableName> emptyReadTarget =
+            java.util.Optional.empty();
+
     /** Holds authorized plan lineage for the full query lifetime, independent of diagnostic cache eviction. */
     public synchronized void bindLineageMetadata(
             org.pangrova.query.api.lineage.QueryLineageMetadata metadata) {
+        bindLineageMetadata(metadata, java.util.Optional.empty());
+    }
+
+    /** Bind any explicitly empty, physically owned single target with the same authorized plan. */
+    public synchronized void bindLineageMetadata(
+            org.pangrova.query.api.lineage.QueryLineageMetadata metadata,
+            java.util.Optional<org.pangrova.connector.api.metadata.table.QualifiedTableName> emptyTarget) {
         java.util.Objects.requireNonNull(metadata, "metadata");
         if (connectorAdmissionClosed() || lineageTerminal.get() != null) {
             throw new java.util.concurrent.CancellationException("Query lineage admission has closed");
         }
+        emptyReadTarget = java.util.Objects.requireNonNull(emptyTarget);
         lineageMetadata = metadata;
+    }
+
+    /** The original connector's explicit empty selection, independent of whether any split reported a revision. */
+    public synchronized java.util.Optional<org.pangrova.connector.api.metadata.table.QualifiedTableName>
+            emptyReadTarget() {
+        return emptyReadTarget;
     }
 
     /** Returns the immutable authorized plan lineage retained by this query owner. */

@@ -18,7 +18,8 @@ final class QualityRuleEvaluation {
         long start = System.nanoTime();
         try {
             QualityCheckResult result = Objects.requireNonNull(executor.execute(rule), "Missing quality result");
-            if (result.ruleId() != rule.ruleId() || !Objects.equals(result.tableId(), rule.tableId())
+            if ((result.measurement() != null && !rule.equals(result.measurement().rule()))
+                    || result.ruleId() != rule.ruleId() || !Objects.equals(result.tableId(), rule.tableId())
                     || !Objects.equals(result.ruleName(), rule.ruleName())
                     || !Objects.equals(result.tableName(), rule.tableName()) || result.severity() != rule.severity()) {
                 throw new IllegalStateException("Quality result does not match the evaluated rule");

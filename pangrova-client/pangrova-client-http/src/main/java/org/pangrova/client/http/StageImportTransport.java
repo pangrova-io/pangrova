@@ -39,7 +39,7 @@ final class StageImportTransport {
 
     <T> T exchange(StageImportHttpOperation operation, String path, Object body, Duration timeout, Class<T>
             responseType) {
-        if ((operation == StageImportHttpOperation.SUBMIT) != (body != null)) {
+        if ("POST".equals(operation.method()) != (body != null)) {
             throw new IllegalArgumentException("Stage import request body differs from operation");
         }
         var selection = routing.current();

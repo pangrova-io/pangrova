@@ -66,6 +66,10 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
 
     PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot);
 
+    /** Generate a successor for an unpublished ordinary fixed primary-key declaration only. */
+    PaimonInitialSchema addUnpublishedBigint(PaimonRetainedPublication.Root root, PaimonInitialSchema current,
+            String column);
+
     /** The installed format validates the exact typed original SDK compact request before catalog publication. */
     default void verifyCompactionProposal(PaimonCompactionAuthority.Recorded recorded, PaimonCatalogProposal proposal) {
         throw new UnsupportedOperationException("Paimon compact proposal is not supported by this format");

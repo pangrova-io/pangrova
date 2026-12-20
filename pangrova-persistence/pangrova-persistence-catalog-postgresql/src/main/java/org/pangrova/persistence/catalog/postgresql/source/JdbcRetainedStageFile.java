@@ -71,9 +71,12 @@ final class JdbcRetainedStageFile {
                   ON (p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.published_version,p.fingerprint)
                    = (h.catalog_name,h.catalog_incarnation,h.tenant_id,h.table_id,h.published_version,h.fingerprint)
                 WHERE r.issuance_event_id=? AND r.execution_id=? AND r.source_format='LANCE' AND r.fingerprint=?
+                  AND r.execution_drained_at IS NULL
                   AND p.catalog_name=? AND p.catalog_incarnation=? AND p.catalog_revision=? AND p.tenant_id=?
                   AND p.schema_name=? AND p.table_name=? AND p.table_id=? AND p.generation=? AND p.dataset_uri=?
                   AND p.published_version=? AND p.exact_revision_scope_sha256=? AND p.state='ACCEPTED'
+                  AND p.manifest_relative_path=? AND p.manifest_sha256=? AND p.schema_sha256=?
+                  AND p.manifest_size=? AND p.naming_scheme=?
                   AND h.owner_namespace=? AND h.owner_generation=0 AND h.owner_attempt=h.fingerprint
                   AND h.released_at IS NULL
                 FOR SHARE OF p,h
@@ -93,6 +96,11 @@ final class JdbcRetainedStageFile {
             statement.setString(index++, snapshot.datasetUri());
             statement.setLong(index++, snapshot.version());
             statement.setString(index++, snapshot.exactRevisionScopeSha256());
+            statement.setString(index++, snapshot.manifestRelativePath());
+            statement.setBytes(index++, snapshot.manifestSha256());
+            statement.setBytes(index++, snapshot.schemaSha256());
+            statement.setLong(index++, snapshot.manifestSize());
+            statement.setString(index++, snapshot.namingScheme());
             statement.setString(index, file.holdId());
             try (var result = statement.executeQuery()) {
                 if (!result.next() || result.next()) {

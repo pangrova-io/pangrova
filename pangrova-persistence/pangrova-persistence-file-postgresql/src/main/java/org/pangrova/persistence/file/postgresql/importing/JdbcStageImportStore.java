@@ -116,6 +116,40 @@ public final class JdbcStageImportStore implements StageImportStore {
         return transaction(anchor, connection -> lockedState(connection, id, digest, identity, anchor));
     }
 
+    /** Resolve one logical source only under a terminal original job. This never grants provider access. */
+    public UUID requireDisplacedCandidate(StageImportManifest manifest, String sourceSha256, UserIdentity actor,
+            ExecutionAnchor owner) {
+        if (exactDestination.isEmpty() || manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED) {
+            throw denied();
+        }
+        manifest.requireSource(sourceSha256);
+        return transaction(owner, connection -> {
+            requireIdentity(connection, manifest, actor, owner);
+            // A sealed JOIN is immutable. Reject ambiguous sources even when only one attempt appears disposable.
+            try (var statement = connection.prepareStatement("""
+                    SELECT w.candidate_publication_id, w.selected_publication_id
+                    FROM stage_import_jobs j
+                    JOIN stage_import_exact_publication_reservations r USING(import_id,tenant_id)
+                    JOIN stage_import_exact_joined_selections w ON w.candidate_publication_id=r.publication_id
+                    WHERE j.tenant_id=? AND j.principal=? AND j.import_id=? AND j.terminal='PUBLISHED'
+                      AND j.manifest_sha256=? AND r.source_sha256=?
+                    LIMIT 2 FOR SHARE OF j
+                    """)) {
+                statement.setString(1, manifest.tenantId());
+                statement.setString(2, actor.principal());
+                statement.setObject(3, manifest.importId());
+                statement.setString(4, manifest.sha256());
+                statement.setString(5, sourceSha256);
+                try (var rows = statement.executeQuery()) {
+                    if (!rows.next()) throw denied();
+                    var candidate = rows.getObject(1, UUID.class);
+                    if (candidate.equals(rows.getObject(2, UUID.class)) || rows.next()) throw denied();
+                    return candidate;
+                }
+            }
+        });
+    }
+
     @Override
     public Optional<DisplacedVersion> inspectDisplacedVersion(UUID importId, String manifestSha256, UUID candidate,
             UserIdentity actor, ExecutionAnchor owner) {

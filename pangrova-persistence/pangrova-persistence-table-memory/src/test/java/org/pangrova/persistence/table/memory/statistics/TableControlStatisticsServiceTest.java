@@ -165,6 +165,11 @@ class TableControlStatisticsServiceTest {
         delegate.save(record);
         TableControlStore retiring = new TableControlStore() {
             @Override
+            public boolean hasExternalSdkName(String catalog, String schema, String table) {
+                return delegate.hasExternalSdkName(catalog, schema, table);
+            }
+
+            @Override
             public java.util.Optional<TableControlRecord> find(String catalog,
                     String schema, String table) {
                 return delegate.find(catalog, schema, table);

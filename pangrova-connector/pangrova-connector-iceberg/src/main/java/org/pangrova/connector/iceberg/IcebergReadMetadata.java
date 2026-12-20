@@ -159,13 +159,11 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
 
     @Override
     public ConnectorReadDiscovery discoverRelation(ConnectorSession session, String schema, RelationName relation) {
-        if (relation.metadataKind().isPresent() && supportsNativeMetadata(relation.metadataKind().orElseThrow())) {
-            acceptedReads.requireOrdinarySystemTable(session, new SchemaTableName(schema, relation.base()));
-        }
         if (relation.metadataKind().isEmpty() || !usesManifestSnapshot(relation.metadataKind().orElseThrow())) {
             return ConnectorMetadata.super.discoverRelation(session, schema, relation);
         }
         var kind = relation.metadataKind().orElseThrow();
+        acceptedReads.requireOrdinarySystemTable(session, new SchemaTableName(schema, relation.base()));
         final Table frozen;
         try {
             frozen = IcebergFileReadSelector.frozen(IcebergCatalogTables.resolveTable(
@@ -239,6 +237,9 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
     @Override
     public Optional<TableIdentity> getTableIdentity(
             ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof IcebergSystemTableHandle system && system.acceptedMembership().isPresent()) {
+            return Optional.of(acceptedReads.requireMetadata(session, system).identity());
+        }
         if (table instanceof IcebergTableHandle handle) {
             var accepted = acceptedReads.lookup(session, new SchemaTableName(handle.schemaName(), handle.tableName()),
                     OptionalLong.empty());
@@ -319,6 +320,11 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
         if (baseName.table().indexOf('$') >= 0 || !supportsNativeMetadata(kind)) {
             return ConnectorMetadata.super.getMetadataTableHandle(session, baseName, kind);
         }
+        if (!usesManifestSnapshot(kind)) {
+            var system = acceptedReads.metadata(session, baseName,
+                    IcebergSystemTableKind.fromSuffix(kind.suffix()).orElseThrow());
+            if (system.isPresent()) return system.orElseThrow();
+        }
         acceptedReads.requireOrdinarySystemTable(session, baseName);
         final Table table;
         try {
@@ -358,7 +364,7 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
         String metadataLocation = selected.metadataFileLocation();
         long metadataLength = operations.operations().io().newInputFile(metadataLocation).getLength();
         return new IcebergSystemTableHandle(base, IcebergSystemTableKind.fromSuffix(kind.suffix()).orElseThrow(),
-                selected.uuid(), metadataLocation, metadataLength);
+                selected.uuid(), metadataLocation, metadataLength, Optional.empty());
     }
 
     @Override
@@ -443,6 +449,10 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
 
     @Override
     public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof IcebergSystemTableHandle system && system.acceptedMembership().isPresent()) {
+            acceptedReads.requireMetadata(session, system);
+            return IcebergReadBinder.bindSystem(system);
+        }
         if (table instanceof IcebergTableHandle handle) {
             var initial = acceptedReads.initialWriteSeed(session, handle);
             if (initial.isPresent()) return acceptedReads.bindInitial(initial.orElseThrow(), handle, handle, null);
@@ -478,6 +488,13 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
     @Override
     public void validateReadBinding(ConnectorSession session,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding) {
+        if (binding.handle() instanceof IcebergSystemTableHandle system && system.acceptedMembership().isPresent()) {
+            acceptedReads.requireMetadata(session, system);
+            if (!system.sourceIdentity().equals(binding.sourceIdentity())) {
+                throw new IllegalStateException("Selected Iceberg metadata membership differs");
+            }
+            return;
+        }
         if (binding.handle() instanceof IcebergTableHandle handle) {
             var selected = acceptedReads.lookup(session, handle);
             if (selected.isPresent()) {

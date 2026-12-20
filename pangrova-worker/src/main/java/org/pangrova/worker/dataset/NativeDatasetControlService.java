@@ -198,6 +198,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
             }
             RuntimeCommand command = parse(bytes);
             if (NativeLanceOssSelectedPlanningControl.isOriginal(command)) {
+                requireMetadataEnvelope(command);
+                if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE
+                        || command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION) {
+                    validate(command);
+                }
                 if (ossSelectedPlanning == null) {
                     throw new IllegalStateException("No qualified original OSS Dataset metadata owner");
                 }
@@ -626,7 +631,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
         }
     }
 
-    private Intent validate(RuntimeCommand command) throws InvalidProtocolBufferException {
+    private static void requireMetadataEnvelope(RuntimeCommand command) {
         if (!CanonicalProtocolIdentity.current().equals(command.getProtocol())
                 || command.hasAttempt()) {
             throw new IllegalArgumentException(
@@ -636,6 +641,10 @@ public final class NativeDatasetControlService implements AutoCloseable {
             throw new SecurityException(
                     "HTTP metadata control must not contain Worker-local storage settings");
         }
+    }
+
+    private Intent validate(RuntimeCommand command) throws InvalidProtocolBufferException {
+        requireMetadataEnvelope(command);
         return switch (command.getCommandType()) {
             case RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT -> validateSchema(command);
             case RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE -> validatePrepare(command);

@@ -53,6 +53,7 @@ public final class FrozenStageCoordinatorFixtureMain {
         var stage = CoordinatorExactStageReleaseDeployment.load(new String[] {
                 "--exact-stage-coordinator-trust-key", root.resolve("trust-key").toString(),
                 "--exact-stage-coordinator-release", root.resolve("coordinator-release.json").toString(),
+                "--exact-stage-retirement-release", root.resolve("retirement-release.json").toString(),
                 "--exact-stage-coordinator-settings", root.resolve("deployment.json").toString()},
                 VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class)).orElseThrow();
         var release = new TrustedCoordinatorRelease(Optional.empty(), TrustedDatasetRelease.unavailable(),

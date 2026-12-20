@@ -156,7 +156,7 @@ public final class DdlExecutor {
                 && !(metadata instanceof RealtimeCdcTableInitialization)) {
             throw new UnsupportedOperationException("Connector does not support an explicit realtime event CREATE");
         }
-        catalogRegistry.tableControl().registrations().requireCreatableName(ref.catalog(), ref.schema(), ref.table());
+        catalogRegistry.tableControl().registrations().requireSdkTarget(ref.catalog(), ref.schema(), ref.table());
         if (stmt.ifNotExists() && ConnectorTableLookup.tableExists(metadata, session, ref)) {
             LOG.info("event=table_exists_skip table={}", ref);
             return Optional.empty();
@@ -296,6 +296,12 @@ public final class DdlExecutor {
                 if (!metadata.listSchemaNames(session).contains(name.schema())) {
                     throw new org.pangrova.connector.api.exception.SchemaNotFoundException(name.schema());
                 }
+                var provider = scope.descriptor().provider();
+                if (("iceberg".equals(provider) || "paimon".equals(provider))
+                        && (catalogRegistry.tableControl().find(ref.catalog(), ref.schema(), ref.table()).isPresent()
+                        || metadata.getPhysicalTableHandle(session, name) != null)) {
+                    throw new IllegalStateException("SDK table name already reserved");
+                }
                 service.register(session, name, register.location(), register.version());
             } else {
                 service.unregister(session, name);
@@ -307,8 +313,19 @@ public final class DdlExecutor {
     }
 
     /** Alters a table using the resolved catalog and session. */
-    public List<TypedRow> executeAlterTable(
-            AlterTableStatement stmt, QuerySession context) {
+    public List<TypedRow> executeAlterTable(AlterTableStatement stmt, QuerySession context) {
+        return executeAlterTable(stmt, context, Optional.empty(), null);
+    }
+
+    public List<TypedRow> executeAlterTable(AlterTableStatement stmt,
+            org.pangrova.query.dispatch.StatementExecutionContext statement,
+            Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> roles) {
+        return executeAlterTable(stmt, statement.session(), roles, statement);
+    }
+
+    private List<TypedRow> executeAlterTable(AlterTableStatement stmt, QuerySession context,
+            Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> roles,
+            org.pangrova.query.dispatch.StatementExecutionContext statement) {
         if (stmt instanceof AlterTableStatement.Adopt adopt) {
             return tableControlOperations.adopt(adopt, context);
         }
@@ -332,7 +349,16 @@ public final class DdlExecutor {
                     metadata.getTableIdentity(session, handle));
         }
         validateGeneratedColumnEvolution(metadata, session, handle, stmt);
+        var addition = roles.filter(role -> stmt instanceof AlterTableStatement.AddColumn)
+                .flatMap(role -> role.columnAddition(catalogRegistry.getCatalog(ref.catalog()).getDescriptor(),
+                        context.tenantId()))
+                .map(role -> java.util.Objects.requireNonNull(role.prepare(java.util.Objects.requireNonNull(statement),
+                        metadata.getTableIdentity(session, handle).orElseThrow())));
         var renameTarget = resolveRenameTarget(stmt, ref);
+        if (renameTarget != null) {
+            tableControl.registrations().requireSdkTarget(
+                    renameTarget.catalog(), renameTarget.schema(), renameTarget.table());
+        }
         List<String> columns = renameTarget == null ? List.of() : tableColumns(metadata, session, handle);
         java.util.UUID schemaOperation = prepareSchemaChangeEvent(
                 context.tenantId(), ref, stmt, metadata, session, handle);
@@ -352,7 +378,11 @@ public final class DdlExecutor {
             throw failure;
         }
         try {
-            applyAlterOperation(metadata, session, handle, stmt);
+            if (addition.isPresent()) {
+                addition.orElseThrow().run();
+            } else {
+                applyAlterOperation(metadata, session, handle, stmt);
+            }
         } catch (RuntimeException | Error failure) {
             unknownSchemaChange(schemaOperation, failure);
             throw failure;

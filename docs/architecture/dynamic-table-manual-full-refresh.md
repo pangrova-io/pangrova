@@ -481,6 +481,30 @@ metadata pages (at most 1,024 potential collection rows per page), subject to
 the configured collection count. A durable cursor advances even through protected
 rows or ordinary failed drops; it revisits them next sweep. Every physical drop
 still uses the original retention, reference, ledger and collection checks.
+
+For a committed Iceberg output, collection requires the original commit capture
+and its matching plan admission. The original tenant must have an active
+`MANAGED` creation record for the physical table that predates or coincides
+with the commit. Linked and observed tables remain outside automatic
+collection. The live catalog deployment, table UUID,
+root, schema and current snapshot must match the admitted output. The only
+Iceberg reference must be the `main` branch at that snapshot. A tag or another
+branch protects the table even when it names the same snapshot as `main`.
+
+A missing table, changed head or protected reference leaves the generation
+uncollected and records a failed attempt. The connector refreshes metadata
+after checking retained manifests and rejects a concurrent metadata change.
+The catalog purge uses the table name and cannot atomically compare metadata
+at deletion time. Keep external writers and reference updates out of the
+reserved materialization namespace during collection.
+
+A failed or abandoned candidate that never reached plan admission follows a
+separate path. Its original write capability and managed creation record must
+identify the same reserved table, creator, tenant, deployment and attempt
+window. Any execution history, missing registration, changed version or prior
+Iceberg metadata prevents automatic cleanup. Connectors with a retained output
+hold still require their own exact selection and release evidence.
+
 The maintenance log distinguishes visited rows from eligible generations. It shares the
 existing per-tick capacity with ordinary source-pin reclamation (alternating
 the extra slot for an odd capacity). The retained member cursor is bounded

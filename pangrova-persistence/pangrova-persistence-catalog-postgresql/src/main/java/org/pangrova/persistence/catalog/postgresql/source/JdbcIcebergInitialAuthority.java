@@ -31,6 +31,7 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /** Exact original CREATE owner; ordinary ACTIVE Iceberg write authority is never used for isolated preparation. */
 @Internal
@@ -177,10 +178,11 @@ public final class JdbcIcebergInitialAuthority {
 
         @Override public void acknowledge(CatalogWriteObjectReservation slot, ExactObjectRevision revision) {
             slot.requireRevision(revision);
-            executeSlot(slot, c -> {
+            JdbcObjectAcknowledgement.record(recorded -> execute(c -> {
+                requireSlot(c, slot);
                 JdbcWriteReservedObjectRows.acknowledge(c, slot, revision);
-                return null;
-            });
+                return revision;
+            }, recorded), () -> acknowledged(slot));
         }
 
         @Override public ExactObjectRevision acknowledged(CatalogWriteObjectReservation slot) {
@@ -194,19 +196,28 @@ public final class JdbcIcebergInitialAuthority {
 
         private <T> T executeSlot(CatalogWriteObjectReservation slot, Work<T> action) {
             return execute(c -> {
-                if (!onlySlot(c, original).slot().equals(slot)) {
-                    throw new IllegalArgumentException("Initial Iceberg slot differs from its original seed");
-                }
+                requireSlot(c, slot);
                 return action.run(c);
             });
         }
 
+        private void requireSlot(Connection c, CatalogWriteObjectReservation slot) throws SQLException {
+            if (!onlySlot(c, original).slot().equals(slot)) {
+                throw new IllegalArgumentException("Initial Iceberg slot differs from its original seed");
+            }
+        }
+
         private <T> T execute(Work<T> action) {
+            return execute(action, ignored -> {});
+        }
+
+        private <T> T execute(Work<T> action, Consumer<T> recorded) {
             return transaction(c -> {
                 AuthorizationTransactionGate.lockMutation(c);
                 requireCurrent(c, owner, original, registration, sdk);
                 T result = action.run(c);
                 requireFence(c, owner);
+                recorded.accept(result);
                 return result;
             });
         }

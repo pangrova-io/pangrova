@@ -116,10 +116,12 @@ public final class NativeRetainedManifestScan {
                 throw new IllegalArgumentException("OSS Blob location needs its registered read owner and budget");
             }
         }
-        if ((request.getIncludeOriginalFields() || request.hasDeleteSelection()) && (qualifiedOss
-                || original.exactRevisionScopeSha256().isEmpty() || !original.datasetUri().startsWith("s3://")
+        boolean ossDelete = mode == NativeDatasetReadMode.OSS_SELECTED && request.hasDeleteSelection();
+        if ((request.getIncludeOriginalFields() || request.hasDeleteSelection()) && ((qualifiedOss && !ossDelete)
+                || original.exactRevisionScopeSha256().isEmpty()
+                || !original.datasetUri().startsWith(ossDelete ? "oss://" : "s3://")
                 || request.getPageSize() != 1 || request.getHasCursor() || request.getAfterPartitionId() != 0)) {
-            throw new IllegalArgumentException("Original observation requires the retained first S3 page");
+            throw new IllegalArgumentException("Original observation requires the qualified first retained page");
         }
         if (request.hasDeleteSelection()) {
             var selection = request.getDeleteSelection();

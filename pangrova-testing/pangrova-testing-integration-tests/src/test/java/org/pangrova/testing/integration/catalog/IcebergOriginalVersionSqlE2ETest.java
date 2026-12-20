@@ -109,6 +109,11 @@ class IcebergOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                         .containsExactly(b);
                 assertThat(sqlRunner.execute(oldQuery)).extracting(r -> r.getLong("id")).containsExactly(7L);
                 assertThat(sqlRunner.execute(newQuery)).extracting(r -> r.getLong("id")).containsExactly(7L, 9L);
+                assertThat(sqlRunner.execute("SELECT snapshot_id FROM lake.db.docs$snapshots"))
+                        .extracting(r -> r.getLong("snapshot_id"))
+                        .containsExactlyInAnyOrder(snapshots.first(), snapshots.second());
+                assertThat(sqlRunner.execute("SELECT snapshot_id FROM lake.db.docs$refs WHERE name='main'"))
+                        .extracting(r -> r.getLong("snapshot_id")).containsExactly(snapshots.second());
             }
         }
     }

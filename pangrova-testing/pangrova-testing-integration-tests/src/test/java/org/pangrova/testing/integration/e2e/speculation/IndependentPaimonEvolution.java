@@ -35,12 +35,16 @@ final class IndependentPaimonEvolution {
     private static final List<Value> UPDATED = List.of(
             new Value(1, 11, 101L), new Value(3, 30, null), new Value(4, 40, 104L));
 
+    private static final List<Value> RENAMED = List.of(
+            new Value(1, 12, 201L), UPDATED.get(1), UPDATED.get(2));
+
     private final java.util.Set<String> participating = new java.util.HashSet<>();
 
     private IndependentPaimonEvolution() {}
 
     private record Value(long id, long payload, Long score) {}
     private record Change(String kind, Value value) {}
+    private record Member(String name, long schema, long rows, long bytes) {}
 
     static void exercise(IndependentLocalProcesses processes) throws Exception {
         var experiment = new IndependentPaimonEvolution();
@@ -110,22 +114,83 @@ final class IndependentPaimonEvolution {
             assertThat(read(table, compacted, ScanMode.CHANGELOG)).containsExactlyInAnyOrder(
                     new Change("UPDATE_BEFORE", INITIAL.get(0)), new Change("UPDATE_AFTER", UPDATED.get(0)),
                     new Change("DELETE", INITIAL.get(1)), new Change("INSERT", UPDATED.get(2)));
+            verifyInventory(sql, table, mixed);
+            var score = table.schema().fields().get(2);
+            sql.execute("ALTER TABLE " + TABLE + " RENAME COLUMN score TO rating");
+            var renamed = reopen(sdk);
+            assertThat(renamed.uuid()).isEqualTo(table.uuid());
+            assertThat(renamed.schema().id()).isEqualTo(2L);
+            assertThat(renamed.schema().fields().get(2).name()).isEqualTo("rating");
+            assertThat(renamed.schema().fields().get(2).id()).isEqualTo(score.id());
+            assertThat(renamed.latestSnapshot().orElseThrow().uuid()).isEqualTo(compacted.uuid());
+            sql.execute("INSERT INTO " + TABLE + " VALUES (1,12,201)");
+            var combined = reopen(sdk).latestSnapshot().orElseThrow();
+            assertThat(combined.commitKind()).isEqualTo(Snapshot.CommitKind.APPEND);
+            assertThat(combined.schemaId()).isEqualTo(2L);
+            verifyRows(processes, sql, sdk, combined, RENAMED, false);
+            var third = compact(processes, sql, sdk, 2);
+            verifyRows(processes, sql, sdk, third, RENAMED, false);
+            verifyRows(processes, sql, sdk, compacted, UPDATED, true);
+            verifyRows(processes, sql, sdk, original, INITIAL, true);
+            assertThat(third.changelogRecordCount()).isEqualTo(2L);
+            var latest = reopen(sdk);
+            assertThat(read(latest, third, ScanMode.CHANGELOG)).containsExactlyInAnyOrder(
+                    new Change("UPDATE_BEFORE", UPDATED.get(0)), new Change("UPDATE_AFTER", RENAMED.get(0)));
+            verifyInventory(sql, latest, combined);
+            verifyInventory(sql, latest, third);
             var schemas = new ArrayList<Long>();
             try (var rows = sql.executeQuery("SELECT schema_id FROM " + TABLE + "$schemas")) {
                 while (rows.next()) schemas.add(rows.getLong(1));
             }
-            assertThat(schemas).containsExactlyInAnyOrder(0L, 1L);
+            assertThat(schemas).containsExactlyInAnyOrder(0L, 1L, 2L);
 
             sql.execute("DELETE FROM " + TABLE + " WHERE id=4");
             var overwritten = reopen(sdk).latestSnapshot().orElseThrow();
-            assertThat(overwritten.id()).isEqualTo(compacted.id() + 1);
-            assertThat(overwritten.schemaId()).isOne();
+            assertThat(overwritten.id()).isEqualTo(third.id() + 1);
+            assertThat(overwritten.schemaId()).isEqualTo(2L);
             assertThat(overwritten.commitKind()).isEqualTo(Snapshot.CommitKind.OVERWRITE);
             assertThat(overwritten.totalRecordCount()).isEqualTo(2L);
             assertThat(overwritten.deltaRecordCount()).isEqualTo(-1L);
             assertThat(overwritten.changelogManifestList()).isNull();
-            verifyRows(processes, sql, sdk, overwritten, List.of(UPDATED.get(0), UPDATED.get(1)), false);
+            verifyRows(processes, sql, sdk, overwritten, RENAMED.subList(0, 2), false);
+            verifyRows(processes, sql, sdk, third, RENAMED, true);
             verifyRows(processes, sql, sdk, compacted, UPDATED, true);
+        }
+    }
+
+    private static List<Member> members(FileStoreTable table, Snapshot snapshot) throws Exception {
+        var result = new ArrayList<Member>();
+        for (var split : table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL).read().dataSplits()) {
+            assertThat(split.snapshotId()).isEqualTo(snapshot.id());
+            for (var file : split.dataFiles()) {
+                result.add(new Member(file.fileName(), file.schemaId(), file.rowCount(), file.fileSize()));
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private static void verifyInventory(Statement sql, FileStoreTable table, Snapshot snapshot) throws Exception {
+        var expected = members(table, snapshot);
+        String version = " FOR VERSION AS OF " + snapshot.id();
+        var actual = new ArrayList<Member>();
+        try (var rows = sql.executeQuery("SELECT file_path, schema_id, record_count, file_size_in_bytes FROM "
+                + TABLE + "$files" + version)) {
+            while (rows.next()) {
+                var uri = java.net.URI.create(rows.getString(1));
+                long schema = rows.getLong(2);
+                assertThat(rows.wasNull()).isFalse();
+                actual.add(new Member(java.nio.file.Path.of(uri.getPath()).getFileName().toString(),
+                        schema, rows.getLong(3), rows.getLong(4)));
+            }
+        }
+        assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+        try (var rows = sql.executeQuery("SELECT record_count, file_count, file_size_in_bytes FROM "
+                + TABLE + "$partitions" + version)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(expected.stream().mapToLong(Member::rows).sum());
+            assertThat(rows.getLong(2)).isEqualTo(expected.size());
+            assertThat(rows.getLong(3)).isEqualTo(expected.stream().mapToLong(Member::bytes).sum());
+            assertThat(rows.next()).isFalse();
         }
     }
 
@@ -148,7 +213,7 @@ final class IndependentPaimonEvolution {
     private static Snapshot compact(IndependentLocalProcesses processes, Statement sql, FileSystemCatalog sdk,
             long schema) throws Exception {
         var before = reopen(sdk).latestSnapshot().orElseThrow();
-        String input = analyze(sql, schema == 0 ? null : -1L);
+        String input = analyze(sql, schema == 0 ? null : -1L, members(reopen(sdk), before));
         UUID run;
         Snapshot after;
         try (var rows = sql.executeQuery("COMPACT " + TABLE)) {
@@ -164,7 +229,7 @@ final class IndependentPaimonEvolution {
             assertThat(after.schemaId()).isEqualTo(schema);
             assertThat(rows.next()).isFalse();
         }
-        String output = analyze(sql, 3L);
+        String output = analyze(sql, 3L, members(reopen(sdk), after));
         assertThat(output).isNotBlank().isNotEqualTo(input);
         try (var db = processes.metadataDataSource().getConnection(); var query = db.prepareStatement("""
                 SELECT version_before, version_after, actor, state FROM table_control_maintenance_run
@@ -185,14 +250,15 @@ final class IndependentPaimonEvolution {
         return after;
     }
 
-    private static String analyze(Statement sql, Long expected) throws Exception {
+    private static String analyze(Statement sql, Long expected, List<Member> files) throws Exception {
         try (var rows = sql.executeQuery("ANALYZE TABLE " + TABLE)) {
             assertThat(rows.next()).isTrue();
             if (expected != null) {
                 assertThat(rows.getLong("row_count")).isEqualTo(expected.longValue());
                 assertThat(rows.wasNull()).isFalse();
             }
-            assertThat(rows.getLong("data_size")).isPositive();
+            assertThat(rows.getLong("data_size")).isPositive()
+                    .isEqualTo(files.stream().mapToLong(Member::bytes).sum());
             String token = rows.getString("version_token");
             assertThat(token).isNotBlank();
             assertThat(rows.next()).isFalse();
@@ -216,7 +282,7 @@ final class IndependentPaimonEvolution {
             while (rows.next()) {
                 Long score = null;
                 if (schema.id() > 0) {
-                    long value = rows.getLong("score");
+                    long value = rows.getLong(schema.id() == 1 ? "score" : "rating");
                     if (!rows.wasNull()) score = value;
                 }
                 actual.add(new Value(rows.getLong("id"), rows.getLong("payload"), score));
@@ -254,9 +320,9 @@ final class IndependentPaimonEvolution {
                 }
             }
         }
-        if (mode == ScanMode.ALL && snapshot.schemaId() == 1
+        if (mode == ScanMode.ALL && snapshot.schemaId() > 0
                 && snapshot.commitKind() == Snapshot.CommitKind.APPEND) {
-            assertThat(schemas).containsExactlyInAnyOrder(0L, 1L);
+            assertThat(schemas).containsExactlyInAnyOrder(snapshot.schemaId() - 1, snapshot.schemaId());
         }
         return rows;
     }

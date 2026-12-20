@@ -83,6 +83,13 @@ of that age and the table policy. A count-only snapshot procedure cannot
 enforce a requested time horizon and rejects that call before starting a run.
 Periodic Paimon snapshot expiration continues to use its retain-count window.
 
+Snapshot expiration uses the original table maintenance run and lease throughout
+SDK planning. Before a retention mutation the Coordinator rechecks the active
+table identity, the operation grant and its retention limits. A new lease holder,
+a revoked grant or a change to those limits invalidates the pending operation.
+Dry-run estimates and expired snapshot counts do not certify deletion of an
+object version. Physical reclamation requires separate storage evidence.
+
 Controlled Iceberg expiration checks the admitted version and rechecks the
 original maintenance lease just before the SDK metadata commit. Orphan cleanup
 checks the original metadata and lease again before each file removal.

@@ -416,6 +416,15 @@ impl SnapshotReadSession {
         let mut inputs = self.objects.receipts.values()
             .map(|object| (object.location().clone(), object.clone())).collect::<HashMap<_, _>>();
         inputs.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
+        self.open_sdk_index_overlay(self.manifest.clone(), inputs, spill, output_bytes, output_objects).await
+    }
+
+    /// A private rewrite scans only the settled DATA objects of its new physical row domain.
+    /// No opening by table URI, discovery, or write outside the existing SDK index stage.
+    pub(super) async fn open_sdk_index_overlay(
+        &self, projection: Manifest, inputs: HashMap<Path, ExactObject>, spill: &FsPath,
+        output_bytes: u64, output_objects: usize,
+    ) -> Result<(Dataset, Arc<ExactReadOnlyStore>, Arc<GeneratedStageStore>)> {
         let selected = inputs.keys().cloned().collect();
         let source = Arc::new(ExactReadOnlyStore::with_inventory(inputs, self.metadata_budget)?);
         let base = self.objects.root(None)?.clone();
@@ -432,7 +441,7 @@ impl SnapshotReadSession {
         }));
         let dataset = DatasetBuilder::load_by_uri(
             Arc::new(Session::new(0, self.metadata_budget as usize, Default::default())),
-            Some(self.manifest.clone()), Some(FileReaderOptions::default()),
+            Some(projection), Some(FileReaderOptions::default()),
             "pangrova-exact://selected/".to_owned(), Some(self.manifest.version),
             Arc::new(crate::storage_sdk::scoped_lance_store(overlay)), base, resolver, None, None,
         ).await?;

@@ -21,7 +21,9 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
@@ -65,6 +67,45 @@ class JdbcSourceRevisionReceiptIntegrationTest {
         var changed = authority(source, new SourceCatalogDeployment(deployment.catalog(), deployment.incarnation(), 2));
         assertThatThrownBy(() -> changed.snapshot(changed.load(key).orElseThrow()))
                 .hasMessageContaining("original scope");
+    }
+
+    @Test
+    void mediaRequiresTheEntireAcceptedSnapshotBeforeResolvingAnyRetainedObject() throws Exception {
+        var source = MigratedPostgres.create();
+        var deployment = new SourceCatalogDeployment("source-scope", "source-instance", 1);
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
+        seedFrozenScope(source, deployment, key);
+        var reader = authority(source, deployment);
+        var accepted = reader.snapshot(reader.load(key).orElseThrow()).reference();
+        var changed = new AcceptedSourceSnapshot(deployment, accepted.tenant(), accepted.tableId(),
+                accepted.generation() + 1, accepted.datasetUri(), accepted.version(), accepted.manifestRelativePath(),
+                accepted.manifestSha256(), accepted.schemaSha256(), accepted.manifestSize(), accepted.namingScheme(),
+                accepted.membershipId(), accepted.acceptedOriginRevision(), accepted.exactRevisionScopeSha256());
+        var identity = SourceRetentionIdentity.from(accepted);
+        assertThat(SourceRetentionIdentity.from(changed)).isEqualTo(identity);
+        var anchors = new JdbcExecutionAnchorStore(source);
+        var owner = anchors.tryAcquire(UUID.randomUUID().toString(), "media-owner", "original",
+                java.time.Duration.ofMinutes(1)).orElseThrow();
+        try {
+            var forged = new StageFileSnapshotAuthority.Selection(key, changed, owner, "attachment",
+                    UUID.randomUUID(), "a".repeat(64), "b".repeat(64), 20, "application/octet-stream");
+            assertThatThrownBy(() -> reader.pinRetainedStageFile(forged))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact accepted snapshot");
+            assertThatThrownBy(() -> reader.validateRetainedSnapshot(key, identity, forged.pin()))
+                    .hasMessageContaining("no active pin");
+            reader.pinRetainedSnapshot(key, identity, forged.pin());
+            assertThatThrownBy(() -> reader.requireRetainedStageFile(forged))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact accepted snapshot");
+            assertThatThrownBy(() -> reader.retainedBlobField(key, forged.pin(), changed))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact accepted snapshot");
+            var absent = new StageFileSnapshotAuthority.Selection(key, accepted, owner, forged.field(),
+                    forged.publicationId(), forged.locatorSha256(), forged.contentSha256(), forged.bytes(),
+                    forged.mimeType());
+            assertThatThrownBy(() -> reader.requireRetainedStageFile(absent))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("no matching Stage FILE root");
+        } finally {
+            assertThat(anchors.release(owner)).isTrue();
+        }
     }
 
     @Test

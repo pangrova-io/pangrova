@@ -49,6 +49,12 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                 && deployment.qualification().test(CatalogExecutionBindingFactory.from(catalog), tenant);
     }
 
+    @Override public java.util.Optional<ColumnAddition> columnAddition(CatalogDescriptor descriptor, String tenant) {
+        if (!qualifies(descriptor, tenant)) return java.util.Optional.empty();
+        return java.util.Optional.of((context, identity) ->
+                catalog(descriptor, tenant).prepareColumnAddition(context, identity));
+    }
+
     @Override public OriginalSdkWritePlan prepare(ExecutionAnchor owner, String tenant, CatalogDescriptor descriptor,
             ConnectorOutputTableHandle handle, WriteOutputBinding output) {
         var catalog = catalog(descriptor, tenant);

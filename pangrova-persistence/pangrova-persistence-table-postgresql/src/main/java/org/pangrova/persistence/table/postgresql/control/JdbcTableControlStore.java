@@ -153,6 +153,21 @@ public final class JdbcTableControlStore
     }
 
     @Override
+    public boolean hasExternalSdkName(String catalog, String schema, String table) {
+        return query("""
+                SELECT 1 FROM external_source_registrations e
+                JOIN catalog_definitions d ON d.name=e.catalog_name AND d.incarnation_id=e.catalog_incarnation
+                WHERE e.catalog_name=? AND e.schema_name=? AND e.table_name=?
+                  AND d.provider IN ('paimon','iceberg')
+                LIMIT 1
+                """, ps -> {
+                ps.setString(1, catalog);
+                ps.setString(2, schema);
+                ps.setString(3, table);
+            }, ResultSet::next);
+    }
+
+    @Override
     public Optional<TableControlRecord> findById(UUID tableId) {
         return query(FIND_BY_ID, ps -> ps.setObject(1, tableId),
                 rs -> rs.next() ? Optional.of(map(rs)) : Optional.empty());

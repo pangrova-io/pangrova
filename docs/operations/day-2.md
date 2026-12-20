@@ -110,10 +110,31 @@ Use [observability configuration](../configuration/observability.md) and the [ob
 
 ## Conditional Iceberg branch TTL cleanup
 
-Tables with `branch.ttl` use conditional branch removal against the observed
-snapshot. `main` and tags are never cleanup candidates. A conflict or unknown
-commit result defers work until a later fresh scan; it does not replay an
-unconditional drop or continue acting on the stale ref listing.
+The maintenance leader scans the table control registry in pages. An automatic
+drop requires an active `MANAGED` registration in the maintenance tenant's scope,
+a catalog visible to `system`, and the original deployment and physical table
+identity. An `OBSERVED` table or a `LINKED` table with a compaction or expiration
+grant cannot enter this cleanup. Losing leadership invalidates the old scan,
+including when the same process becomes leader again.
+
+Set a positive `branch.ttl` such as `7d12h` on the table to opt in. Age is
+measured from the branch head snapshot's commit timestamp. Invalid and overflowing
+durations are ignored. `main`, tags and internal pins are excluded. A branch
+with an explicit Iceberg reference lifetime remains protected until both
+intervals have elapsed. The Coordinator records `reason=reference_lifetime`
+when that interval prevents a drop and continues with other branches.
+
+The conditional removal checks the original metadata file, table UUID, location,
+reference type and head snapshot. After a successful drop the next decision
+requires a fresh metadata base and the same TTL. A changed base, conflict or
+unknown commit result stops work on that table until a later fresh scan.
+The Coordinator never retries with an unconditional drop. Paimon has no
+qualified conditional branch removal and cannot take this automatic path.
+
+Standalone `CREATE` and `DROP` operations on branches and tags require table
+`ALTER` and current catalog visibility for the caller's tenant. With
+`pangrova.table-control.external-readonly=true` they use the same managed
+ownership and physical identity checks as `ALTER TABLE` before changing a reference.
 
 PostgreSQL-backed SDK `JdbcCatalog` instances support this operation through an
 atomic SQL comparison of the complete old metadata location. This also protects

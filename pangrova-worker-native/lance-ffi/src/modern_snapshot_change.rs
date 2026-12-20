@@ -145,7 +145,16 @@ pub(crate) async fn read_ordinary_write_base(
             identity: Some(reference.membership_id.clone()), last_modified: None,
         };
         let indices = lance_table::io::manifest::read_manifest_indexes(&sdk, &location, &original).await?;
-        Some(ordinary_row_update::InvalidatedBtree::from_original(&mut original, &indices)?)
+        use ordinary_row_update::InvalidatedBtree;
+        if matches!(indices.as_slice(), [segment] if segment.dataset_version.checked_add(2) == Some(original.version)) {
+            let position = original.transaction_section.filter(|position| *position < bytes.len())
+                .ok_or_else(|| invalid("Remapped BTree requires its embedded SDK transaction"))?;
+            let reader = sdk.open_with_size(&location.path, bytes.len()).await?;
+            let embedded: pb::Transaction = lance_io::utils::read_message(reader.as_ref(), position).await?;
+            Some(InvalidatedBtree::from_remap(&mut original, &indices, &Transaction::try_from(embedded)?)?)
+        } else {
+            Some(InvalidatedBtree::from_original(&mut original, &indices)?)
+        }
     } else { None };
     ordinary_append_rows(&original)?;
     Ok((original, retirement))
@@ -521,7 +530,7 @@ pub(crate) mod initial_ordinary_tests {
         OriginalInitialWinner { data: Vec::new(), transaction, transaction_sha256, expected_uuid, rows: 0 }
     }
 
-    pub(super) fn accepted_ref(uri: &str, version: u64, member: &str, schema: [u8; 32],
+    pub(crate) fn accepted_ref(uri: &str, version: u64, member: &str, schema: [u8; 32],
             candidate: &FrozenSnapshotCandidate)
             -> crate::canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef {
         use crate::canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, Checksum, checksum};

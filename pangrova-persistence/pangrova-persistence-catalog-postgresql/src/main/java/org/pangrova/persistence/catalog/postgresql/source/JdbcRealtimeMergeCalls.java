@@ -162,6 +162,28 @@ final class JdbcRealtimeMergeCalls {
         return receipt;
     }
 
+    /** Observe the same joined Worker response and physical DATA receipt without issuing another command. */
+    static ExactObjectRevision acknowledged(Connection c, Generation generation, Reply expected) throws SQLException {
+        var current = lookup(c, expected.command()).orElseThrow();
+        if (!current.reply().equals(Optional.of(expected))) {
+            throw new IllegalStateException("Missing or conflicting realtime merge PUT response");
+        }
+        return requireData(c, generation, expected);
+    }
+
+    private static ExactObjectRevision requireData(Connection c, Generation generation, Reply reply)
+            throws SQLException {
+        var original = prepared(c, generation);
+        if (!original.writeCommand().equals(reply.command())) {
+            throw new IllegalStateException("Realtime merge PUT differs from its sealed preparation");
+        }
+        var revision = SLOTS.acknowledged(c, original.data());
+        if (!revision.equals(reply.acknowledgedRevision())) {
+            throw new IllegalStateException("Realtime merge PUT differs from the retained DATA version");
+        }
+        return revision;
+    }
+
     static void join(Connection c, Generation generation, Reply result) throws SQLException {
         var request = result.command();
         var current = lookup(c, request).orElseThrow();
@@ -169,6 +191,7 @@ final class JdbcRealtimeMergeCalls {
             if (!current.reply().orElseThrow().equals(result)) {
                 throw new IllegalStateException("Original realtime merge response conflicts with retained evidence");
             }
+            if (request.writing()) requireData(c, generation, result);
             return;
         }
         JdbcSourcePreparationInvocations.acknowledge(c, generation.reservation(), current.invocation(),

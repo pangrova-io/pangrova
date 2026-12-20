@@ -33,7 +33,7 @@ pub(crate) enum Mutation {
 }
 
 /// No old row-address segment can remain active after a row moves. Keep
-/// its declaration and exact UUID in the successor's official transaction.
+/// its declaration and all physical UUIDs in the successor's official transaction.
 /// The source manifest and its INDEX receipts remain immutable.
 pub(crate) struct InvalidatedBtree {
     version: u64,
@@ -43,31 +43,97 @@ pub(crate) struct InvalidatedBtree {
 impl InvalidatedBtree {
     pub(super) fn from_original(base: &mut Manifest, roster: &[lance_table::format::IndexMetadata])
             -> Result<Self> {
+        let created = base.version;
+        Self::retire(base, roster, created)
+    }
+
+    /// A Rewrite preserves the index's original build version. Only the immediately
+    /// preceding CREATE and its one independently accepted remap qualify here.
+    /// Reopen the actual transaction embedded in the pinned manifest, never a
+    /// caller-supplied replacement for the missing direct CREATE evidence.
+    pub(crate) fn from_remap(base: &mut Manifest, roster: &[lance_table::format::IndexMetadata],
+            transaction: &lance_table::transaction::Transaction) -> Result<Self> {
+        let [index] = roster else { return Err(invalid("Expected one remapped index")); };
+        let Operation::Rewrite { groups, rewritten_indices, frag_reuse_index: None } = &transaction.operation
+            else { return Err(invalid("Expected an embedded BTree rewrite")); };
+        let [group] = groups.as_slice() else { return Err(invalid("Expected one BTree rewrite group")); };
+        let predecessors = rewritten_indices.iter().map(|replacement| replacement.old_id).collect::<Vec<_>>();
+        let successor = crate::modern_read::indexed_compaction::require_replacements(&predecessors, rewritten_indices)?;
+        let sidecar = format!("{}-{}.txn", transaction.read_version, transaction.uuid);
+        if transaction.read_version.checked_add(1) != Some(base.version) || transaction.read_version < 2
+            || transaction.tag.is_none() || transaction.tag != base.tag
+            || !Uuid::parse_str(&transaction.uuid).is_ok_and(|id| !id.is_nil() && id.to_string() == transaction.uuid)
+            || base.transaction_file.as_ref() != Some(&sidecar) || base.transaction_section.is_none()
+            || successor != index.uuid || rewritten_indices[0].new_index_files != index.files
+            || group.old_fragments.is_empty() || group.new_fragments.is_empty()
+            || group.old_fragments.iter().any(|old| base.fragments.iter().any(|actual| old.id == actual.id))
+            || group.new_fragments.iter().any(|new| !base.fragments.contains(new))
+        {
+            return Err(invalid("BTree rewrite differs from its exact manifest, field or successor"));
+        }
+        Self::retire(base, roster, transaction.read_version)
+    }
+
+    fn retire(base: &mut Manifest, roster: &[lance_table::format::IndexMetadata], created: u64) -> Result<Self> {
         use lance_table::feature_flags::FLAG_ROW_ADDR_INDICES;
-        let [index] = roster else { return Err(invalid("Expected a single BTree segment")); };
+        let multidirectory = match roster.len() {
+            1 => false,
+            3 if base.fragments.len() == 3 => true,
+            _ => return Err(invalid("Expected a complete ordinary or three-segment SDK BTree")),
+        };
+        let index = &roster[0];
         let [field] = index.fields.as_slice() else { return Err(invalid("Missing BTree field")); };
         let column = base.schema.fields.iter().find(|column| column.id == *field)
             .ok_or_else(|| invalid("BTree field is absent from the original schema"))?;
-        let coverage = index.fragment_bitmap.as_ref().ok_or_else(|| invalid("Unknown BTree coverage"))?;
         if base.index_section.is_none() || base.writer_feature_flags & FLAG_ROW_ADDR_INDICES == 0
-            || column.data_type() != arrow_schema::DataType::Int64 || index.uuid.is_nil()
-            || index.name.is_empty() || index.name.len() > 128 || !index.results_are_row_addrs()
-            || index.dataset_version.checked_add(1) != Some(base.version)
-            || !index.covering_fields.is_empty() || !index.metadata.is_empty()
-            || index.base_id.is_some() || index.clustering_id.is_some()
-            || coverage.is_empty() || coverage.len() != base.fragments.len() as u64
-            || base.fragments.iter().any(|fragment| fragment.deletion_file.is_some()
-                || !u32::try_from(fragment.id).is_ok_and(|id| coverage.contains(id)))
+            || column.data_type() != arrow_schema::DataType::Int64
+            || index.name.is_empty() || index.name.len() > 128 || base.fragments.is_empty()
+            || base.fragments.iter().any(|fragment| fragment.deletion_file.is_some())
+            || roster.windows(2).any(|pair| pair[0].uuid >= pair[1].uuid)
         {
-            return Err(invalid("Stable mutation requires one original complete BIGINT BTree"));
+            return Err(invalid("Stable mutation requires a complete BIGINT BTree"));
         }
-        index.index_details.as_ref().ok_or_else(|| invalid("Missing BTree details"))?
-            .to_msg::<lance_index::pbold::BTreeIndexDetails>().map_err(|_| invalid("Expected BTree SDK details"))?;
-        let declaration = serde_json::json!({
-            "status": "INVALIDATED", "type": "BTREE", "uuid": index.uuid.to_string(),
+        let mut segments = Vec::with_capacity(roster.len());
+        let mut assigned = HashSet::with_capacity(roster.len());
+        for segment in roster {
+            if segment.name != index.name || segment.fields != index.fields
+                || segment.uuid.is_nil() || !segment.results_are_row_addrs()
+                || segment.dataset_version.checked_add(1) != Some(created)
+                || !segment.covering_fields.is_empty() || !segment.metadata.is_empty()
+                || segment.base_id.is_some() || segment.clustering_id.is_some()
+            {
+                return Err(invalid("BTree contributors differ from the original index"));
+            }
+            segment.index_details.as_ref().ok_or_else(|| invalid("Missing BTree details"))?
+                .to_msg::<lance_index::pbold::BTreeIndexDetails>().map_err(|_| invalid("Expected BTree SDK details"))?;
+            let coverage = segment.fragment_bitmap.as_ref().filter(|ids| !ids.is_empty())
+                .ok_or_else(|| invalid("Unknown BTree coverage"))?;
+            if multidirectory {
+                let fragment = coverage.iter().next().ok_or_else(|| invalid("Missing BTree fragment"))?;
+                if coverage.len() != 1 || !assigned.insert(fragment) {
+                    return Err(invalid("Each SDK BTree contributor must cover one distinct fragment"));
+                }
+                segments.push(serde_json::json!({"uuid": segment.uuid.to_string(), "fragment": fragment}));
+            } else if coverage.len() != base.fragments.len() as u64 || base.fragments.iter().any(|fragment|
+                !u32::try_from(fragment.id).is_ok_and(|id| coverage.contains(id))) {
+                return Err(invalid("Incomplete BTree coverage"));
+            }
+        }
+        let mut declaration = serde_json::json!({
+            "status": "INVALIDATED", "type": "BTREE",
             "name": index.name, "field": column.name, "fieldId": field, "coveredRows": 0,
             "indexedSnapshot": base.version,
-        }).to_string();
+        });
+        if multidirectory {
+            if base.fragments.iter().any(|fragment|
+                !u32::try_from(fragment.id).is_ok_and(|id| assigned.remove(&id))) || !assigned.is_empty() {
+                return Err(invalid("SDK BTree coverage differs from the original fragment roster"));
+            }
+            declaration["segments"] = serde_json::Value::Array(segments);
+        } else {
+            declaration["uuid"] = serde_json::Value::String(index.uuid.to_string());
+        }
+        let declaration = declaration.to_string();
         // This is a private working copy only. The caller must attach the
         // retirement before closing the new transaction and manifest.
         base.index_section = None;

@@ -36,10 +36,13 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -183,16 +186,20 @@ public interface LanceCompactionAuthority {
         private final List<LanceReadObjectReceipt> orderedReceipts;
         private final String completeMembershipSha256;
         private final IndexRoster indexRoster;
+        private final Set<UUID> originalSegments;
+        private final Set<String> originalIndexPaths;
 
         private StageSource(AcceptedSourceSnapshotRef accepted, List<LanceReadObjectReceipt> orderedReceipts,
-                String completeMembershipSha256, IndexRoster indexRoster) {
+                String completeMembershipSha256, IndexRoster indexRoster, OriginalMembers original) {
             this.accepted = accepted;
             this.orderedReceipts = List.copyOf(orderedReceipts);
             this.completeMembershipSha256 = completeMembershipSha256;
             this.indexRoster = Objects.requireNonNull(indexRoster);
+            this.originalSegments = Set.copyOf(original.segments());
+            this.originalIndexPaths = original.paths();
         }
 
-        /** Original single covered BTree input, not a Worker admission or an output reservation. */
+        /** One covered logical BTree. Its first canonical UUID anchors the digest of all physical members. */
         public record BTreeContributor(UUID segment, int fieldId, String membershipSha256) {
             private static final int DIGEST_BYTES = 32;
             private static final int NATIVE_EVIDENCE_BYTES = 2 * Long.BYTES + Integer.BYTES + DIGEST_BYTES;
@@ -226,10 +233,7 @@ public interface LanceCompactionAuthority {
             }
         }
 
-        /**
-         * Internal canonical source inventory. Native evidence and installed eligibility remain
-         * unchanged until both cross-process owners can validate the same whole-roster contract.
-         */
+        /** The Native count is the number of logical indices, independent of physical segment count. */
         record IndexRoster(List<BTreeContributor> entries) {
             IndexRoster {
                 entries = List.copyOf(entries);
@@ -260,46 +264,70 @@ public interface LanceCompactionAuthority {
             var source = SourceSnapshotCodec.decode(accepted, accepted.getCatalog());
             if (btreeContributor().isPresent() || !source.datasetUri().startsWith("s3://")
                     || !SourceRetentionIdentity.from(source).equals(coverage.publication())
-                    || coverage.segments().size() != 1 || !coverage.residualSha256().isEmpty()) {
-                throw new IllegalArgumentException("BTree rewrite requires the original fully covered single segment");
+                    || !coverage.residualSha256().isEmpty()) {
+                throw new IllegalArgumentException("BTree rewrite requires the original fully covered publication");
             }
-            var selected = coverage.segments().get(0);
-            var members = retainedBTreeMembers(selected);
-            coverage.requireOriginalMembers(members);
-            return withBTree(new BTreeContributor(selected, coverage.fieldId(), btreeDigest(source, members)));
+            var original = retainedBTreeMembers();
+            if (!original.segments().equals(coverage.segments())) {
+                throw new IllegalArgumentException("BTree segments differ from the original accepted coverage");
+            }
+            coverage.requireOriginalMembers(original.members());
+            return withBTree(original.contributor(source, coverage.fieldId()), original);
         }
 
         /** Reopen an authenticated planning projection; the sealed locator checks its full scope separately. */
         StageSource reopenOriginalBTree(BTreeContributor evidence) {
             var source = SourceSnapshotCodec.decode(accepted, accepted.getCatalog());
+            var original = retainedBTreeMembers();
             if (btreeContributor().isPresent() || !source.datasetUri().startsWith("s3://")
-                    || !Sha256Digests.equalSha256(evidence.membershipSha256(),
-                            btreeDigest(source, retainedBTreeMembers(evidence.segment())))) {
+                    || !original.contributor(source, evidence.fieldId()).equals(evidence)) {
                 throw new IllegalArgumentException("BTree receipt roster differs from its sealed original");
             }
-            return withBTree(evidence);
+            return withBTree(evidence, original);
         }
 
-        private StageSource withBTree(BTreeContributor contributor) {
+        private StageSource withBTree(BTreeContributor contributor, OriginalMembers original) {
             return new StageSource(accepted, orderedReceipts,
-                    completeMembershipSha256, new IndexRoster(List.of(contributor)));
+                    completeMembershipSha256, new IndexRoster(List.of(contributor)), original);
         }
 
-        private List<CatalogObjectMembership.ExactReceipt> retainedBTreeMembers(UUID contributor) {
-            var prefix = "_indices/" + contributor + "/";
+        boolean singleIndexSegment() { return originalSegments.size() == 1; }
+        boolean ownsOriginalSegment(UUID id) { return originalSegments.contains(id); }
+        boolean originalIndexMember(String path) { return originalIndexPaths.contains(path); }
+
+        private record OriginalMembers(List<UUID> segments, List<CatalogObjectMembership.ExactReceipt> members,
+                Set<String> paths) {
+            BTreeContributor contributor(AcceptedSourceSnapshot source, int fieldId) {
+                return new BTreeContributor(segments.get(0), fieldId, btreeDigest(source, members));
+            }
+        }
+
+        private OriginalMembers retainedBTreeMembers() {
             var scoped = new ArrayList<CatalogObjectMembership.ExactReceipt>();
+            var segments = new HashSet<UUID>();
+            var paths = new HashSet<String>();
             for (var member : orderedReceipts.subList(1, orderedReceipts.size())) {
                 var path = member.getRelativePath();
                 if (!path.startsWith("_indices/")) continue;
-                if (!path.startsWith(prefix) || path.indexOf('/', prefix.length()) >= 0 || !path.endsWith(".lance")) {
-                    throw new IllegalArgumentException("BTree rewrite has a separate unqualified index member");
+                int end = path.indexOf('/', "_indices/".length());
+                if (end < 0 || !path.substring(end + 1).matches("[A-Za-z0-9_.=-]+[.]lance")
+                        || !paths.add(path) || paths.size() > LanceCompactionIndexCandidate.MAX_FILES) {
+                    throw new IllegalArgumentException("BTree rewrite has an unqualified index member");
                 }
+                var spelling = path.substring("_indices/".length(), end);
+                var segment = UUID.fromString(spelling);
+                if (!segment.toString().equals(spelling) || segment.equals(new UUID(0, 0))) {
+                    throw new IllegalArgumentException("BTree rewrite has a noncanonical physical segment");
+                }
+                segments.add(segment);
                 scoped.add(NativeDatasetReadReceiptCodec.decodeObject(accepted.getDatasetUri(), member));
             }
-            if (scoped.isEmpty()) {
-                throw new IllegalArgumentException("BTree rewrite has no original versioned index members");
+            if (segments.size() != 1 && segments.size() != 3) {
+                throw new IllegalArgumentException("BTree rewrite requires one or three original physical segments");
             }
-            return List.copyOf(scoped);
+            // UUID.compareTo orders signed longs and can select the wrong Native anchor.
+            return new OriginalMembers(segments.stream().sorted(Comparator.comparing(UUID::toString)).toList(),
+                    List.copyOf(scoped), Set.copyOf(paths));
         }
 
         private static String btreeDigest(AcceptedSourceSnapshot source,
@@ -363,7 +391,8 @@ public interface LanceCompactionAuthority {
             if (accepted.getSerializedSize() > MAX_WIRE_BYTES) {
                 throw new IllegalArgumentException("Ordinary maintenance wire source exceeds its bound");
             }
-            return new StageSource(accepted, ordered, closure.dataMembershipSha256(), new IndexRoster(List.of()));
+            return new StageSource(accepted, ordered, closure.dataMembershipSha256(), new IndexRoster(List.of()),
+                    new OriginalMembers(List.of(), List.of(), Set.of()));
         }
 
         private static List<LanceReadObjectReceipt> encodeOrdered(AcceptedSourceSnapshot reference,

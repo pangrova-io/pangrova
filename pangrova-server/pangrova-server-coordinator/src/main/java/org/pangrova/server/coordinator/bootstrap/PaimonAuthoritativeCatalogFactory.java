@@ -468,6 +468,58 @@ public final class PaimonAuthoritativeCatalogFactory {
             }
         }
 
+        Runnable prepareColumnAddition(StatementExecutionContext context, TableIdentity identity) {
+            var session = Objects.requireNonNull(context.session(), "live statement session");
+            var state = Objects.requireNonNull(context.stateMachine(), "live statement state");
+            var owner = state.journalGrant();
+            var actor = session.userIdentity();
+            if (!foregroundCreate(session) || !state.isOwnedBy(actor.principal()) || !state.hasJournalOwnership()
+                    || owner == null || !context.queryId().equals(session.queryId())
+                    || !context.queryId().equals(owner.executionId())
+                    || !session.tenantId().equals(state.getTenantId()) || !state.hasConnectorAuthority()
+                    || session.queryAuthority().orElse(null) != state.connectorAuthority()
+                    || !TableControlSettings.fromSystemProperties().enabled()
+                    || !ConnectorFormat.PAIMON.formatName().equals(identity.format())) {
+                throw new SecurityException("Paimon ADD COLUMN requires its original live foreground owner");
+            }
+            try (var operation = state.connectorAuthority().enterOperation()) {
+                String sql = state.getSql();
+                if (sql == null || !(createParser.parse(sql)
+                        instanceof org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn add)
+                        || add.tableName().parts().size() != 3 || add.defaultValue().isPresent()
+                        || add.embeddingSpec().isPresent() || !canonicalName(add.columnName())
+                        || !"BIGINT".equals(add.columnTypeAsString())) {
+                    throw new IllegalArgumentException("Expected a fully qualified Paimon ADD COLUMN name BIGINT");
+                }
+                var target = SessionTableNames.resolveTableRef(add.tableName().parts(), session);
+                if (!deployment.catalog().equals(target.catalog())) {
+                    throw new SecurityException("Paimon ALTER belongs to another catalog");
+                }
+                var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(),
+                        new SchemaTableName(target.schema(), target.table()));
+                // A rejected statement must not leave an UNKNOWN index operation interlocking this table.
+                var planned = jdbc.planningInput(key.tenant(), UUID.fromString(identity.formatTableUuid()));
+                var root = planned.root();
+                if (planned.snapshot() != 0 || root.schemaId() != 0 || !root.schema().equals(target.schema())
+                        || !root.table().equals(target.table()) || !root.scope().tableRoot().equals(identity.location())
+                        || !root.schemaFingerprint().equals(identity.schemaFingerprint())
+                        || !root.scope().equals(format.scope(planned.declaration().properties(),
+                                root.scope().tableRoot()))) {
+                    throw new IllegalArgumentException("Paimon ADD COLUMN requires its original unpublished root");
+                }
+                var next = format.addUnpublishedBigint(root, planned.seed(), add.columnName());
+                return () -> {
+                    try (var mutation = state.connectorAuthority().enterOperation()) {
+                        jdbc.evolveUnpublished(owner, actor, sql, key, identity, planned, next, connection -> {
+                            var subject = JdbcRoleStore.read(connection, actor.principal(), actor.groups());
+                            DynamicRbacAccessControl.requireTableGrant(actor, subject.grants(), deployment.catalog(),
+                                    root.schema(), root.table(), Privilege.ALTER);
+                        });
+                    }
+                };
+            }
+        }
+
         private static boolean foregroundCreate(org.pangrova.query.api.session.QuerySession session) {
             return session.userIdentity() != null && session.tenantId() != null && !session.tenantId().isBlank()
                     && !session.internalMaterializationExecution() && session.stageImportWrite().isEmpty()

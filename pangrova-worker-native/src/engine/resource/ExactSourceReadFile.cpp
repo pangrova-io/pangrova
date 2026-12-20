@@ -42,7 +42,9 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
   // Only the whole-file Iceberg open above can reach this path. Group members and
   // delete dependencies are opened separately and never acquire range cache IDs.
-  original->range_cache_ = ExactParquetRangeCache::forOriginal(source, tenant, *original->budget_);
+  if (!selected.file_detail().has_system_table()) {
+    original->range_cache_ = ExactParquetRangeCache::forOriginal(source, tenant, *original->budget_);
+  }
 #endif
   return original;
 }

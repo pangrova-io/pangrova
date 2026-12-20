@@ -39,6 +39,10 @@ class SqlQualityRuleExecutorTest {
         assertThat(result.totalRows()).isEqualTo(4);
         assertThat(result.failedRows()).isEqualTo(2);
         assertThat(result.errorMessage()).contains("Sample violations: 2 rows");
+        assertThat(result.measurement().rule()).isEqualTo(rule);
+        assertThat(result.measurement().sources()).isEqualTo(SOURCES);
+        assertThat(result.measurement().definitionSha256()).matches("[a-f0-9]{64}");
+        assertThat(result.measurement().includesAppend()).isFalse();
         assertThat(calls.get(0).sources()).isEmpty();
         assertThat(calls.get(1).sources()).isEqualTo(SOURCES);
         assertThat(calls).hasSize(2).allSatisfy(request -> {

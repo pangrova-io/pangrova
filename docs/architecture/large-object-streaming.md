@@ -58,6 +58,17 @@ version precondition checks the current object before opening the pinned
 stream, and **is not arbitrary historical-version access**. Historical
 FILE/Blob data requires an actual retained source-version route.
 
+A managed FILE copied into a Lance Blob must resolve to a positive Stage
+publication in the original authorized table, field and accepted snapshot.
+The retained pin identifies that exact generation, including its dataset
+URI, manifest path, size and digest, schema, naming scheme, origin revision
+and storage scope. Each write keeps its own execution hold through physical
+drain. The producer checks the original task, the held FILE revision and
+the unmasked source read permission again before preparing the candidate.
+A later table version or replacement at the same object key cannot supply
+bytes for that selection. The Blob owns a copy. An arbitrary external URI
+cannot become a persistent Blob reference through this operation.
+
 A local consumer may write chunks directly to a sink or a temporary file.
 Downloading to disk is not proof that a complete object is in memory.
 Publish a local completed file only after exact receipt/checksum validation.
@@ -99,6 +110,22 @@ verifies a recorded acknowledgement and never retries an uncertain upload.
 This contract does not by itself publish a table. A managed Lance Blob
 CREATE also needs a durable owner for every generated data, media and
 metadata object and an atomic transition to the accepted table version.
+
+### Recover a lost database acknowledgement
+
+After an output receives an exact provider revision, persisting that
+receipt can still lose its database commit reply. Iceberg initial output,
+ordinary Lance data and final files, realtime event staging and realtime
+merge replies reopen the original durable reservation or command under
+current authority. Recovery accepts only the same committed evidence,
+including the original revision and the recorded reply where applicable.
+A different version at the same key, a missing acknowledgement or lost
+ownership leaves the caller without a confirmed result.
+
+These checks do not authorize another PUT, multipart completion, task
+dispatch or publication. They also cannot infer a provider version from a
+key's current contents when the initial storage response itself is missing.
+Paimon retains its own original sealed task and object evidence.
 
 ## Exact provider object revisions
 
@@ -162,6 +189,37 @@ The FILE pass keeps the same fencing token through provider checks and
 confirmation. Reentry can report that the version was already absent without
 counting another reclamation. There is no periodic FILE sweep. Neither an
 ordinary SQL deletion nor a table snapshot expiration grants this authority.
+
+### Retire one displaced Stage FILE
+
+A Coordinator with exact Stage clients enabled also needs an independent
+`FILE_STAGE_DISPLACED_RETIREMENT` proof installed with
+`--exact-stage-retirement-release`. Its release, artifacts and managed storage
+scope must agree with the installed preparation role. The submitting
+principal uses the original tenant and current permissions. The Java and
+JDBC Stage client exposes the same explicit operation.
+
+```java
+var imports = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).stageImports();
+var page = imports.sourcePage(importId, offset, 1);
+var receipt = imports.retireDisplaced(importId, page.status().manifestSha256(),
+        page.sources().get(0).sourceSha256());
+```
+
+Use the specific published source whose duplicate upload you intend to
+retire. The client sends `POST /v1/stage-imports/{importId}/retire-displaced`
+with exactly `manifestSha256` and `sourceSha256`. The server requires a
+published job, a fresh exclusive execution lease and a unique original
+single-PUT candidate that lost the immutable selection. The selected FILE,
+an open job, an ambiguous result and an unacknowledged upload are ineligible.
+No request can name a provider key, object version or URL.
+
+The receipt includes the import ID, both digests and either
+`AFTER_DELETE_REQUEST` or `ALREADY_ABSENT`. Both require an exact absence
+observation. The client sends one request. If the outcome is unknown, an
+operator can explicitly repeat the same selection under fresh authorization.
+The audit event records the principal, tenant, import, digests and outcome
+without storage credentials. An unconfirmed attempt does not prove deletion.
 
 Existing Training Dataset artifact retirement adapts its persisted
 S3-only write receipt only after the stored catalog deployment,

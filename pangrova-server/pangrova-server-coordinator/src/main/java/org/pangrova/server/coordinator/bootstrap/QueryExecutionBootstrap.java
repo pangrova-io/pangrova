@@ -459,7 +459,8 @@ final class QueryExecutionBootstrap {
         var createTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.CreateTableTask(
                 ddlExecutor, originalSdkWrites, dmlDispatch);
         var dropTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.DropTableTask(ddlExecutor);
-        var alterTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.AlterTableTask(ddlExecutor);
+        var alterTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.AlterTableTask(
+                ddlExecutor, originalSdkWrites);
         var createSchemaTask = new CreateSchemaTask(ddlExecutor);
         tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class, createTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.DropTableStatement.class, dropTableTask);

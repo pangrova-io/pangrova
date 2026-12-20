@@ -136,6 +136,10 @@ public	managed_file_write_blob_roots	table	file	object-manifest
 public	managed_file_write_coverage	view	file	derived-view
 public	managed_lance_blob_stage_members	table	catalog	object-manifest
 public	managed_lance_blob_stages	table	catalog	control
+public	managed_lance_btree_invalidations	view	catalog	derived-view
+public	managed_realtime_merge_calls	table	catalog	control
+public	managed_realtime_merge_outputs	table	catalog	object-manifest
+public	managed_realtime_merge_plans	table	catalog	control
 public	managed_source_cleanup_absence_members	table	catalog	object-manifest
 public	managed_source_cleanup_absence_proofs	table	catalog	control
 public	managed_source_cleanup_batches	table	catalog	control
@@ -167,6 +171,8 @@ public	metadata_sync_progress	table	catalog	control
 public	metadata_sync_runs	table	catalog	history-export
 public	orphaned_queries	table	migration-legacy	legacy-review
 public	paimon_accepted_publication_inventory	view	catalog	derived-view
+public	paimon_authoritative_schema_heads	view	catalog	derived-view
+public	paimon_publication_schema_receipts	view	catalog	derived-view
 public	paimon_catalog_heads	table	catalog	format-authority
 public	paimon_catalog_initial_schemas	table	catalog	format-authority
 public	paimon_catalog_members	table	catalog	format-authority
@@ -174,11 +180,13 @@ public	paimon_catalog_membership_seals	table	catalog	format-authority
 public	paimon_catalog_owners	table	catalog	format-authority
 public	paimon_catalog_preparations	table	catalog	format-authority
 public	paimon_catalog_publications	table	catalog	format-authority
+public	paimon_publication_schemas	table	catalog	format-authority
 public	paimon_compaction_admissions	table	catalog	format-authority
 public	paimon_compaction_preparation_starts	table	catalog	format-authority
 public	paimon_compaction_stage_executions	table	catalog	format-authority
 public	paimon_reserved_append_objects	table	catalog	format-authority
 public	paimon_retained_publication_owners	table	catalog	format-authority
+public	paimon_unpublished_schema_additions	table	catalog	format-authority
 public	pangrova_authorization_revision	table	security	control
 public	pangrova_embedding_models	table	model-provenance	model-provenance
 public	pangrova_group_roles	table	security	control

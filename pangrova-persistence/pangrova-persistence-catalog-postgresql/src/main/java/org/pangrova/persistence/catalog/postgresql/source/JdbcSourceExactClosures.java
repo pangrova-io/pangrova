@@ -133,27 +133,32 @@ final class JdbcSourceExactClosures {
             requireOrdinaryOssParent(connection, base);
             return List.of();
         }
-        var original = JdbcAcceptedLanceIndex.find(connection, publication.reservation().base().key(), base,
-                Optional.empty(), "CREATE_SCALAR_INDEX");
+        var original = JdbcAcceptedLanceIndex.completeBtree(connection, publication.reservation().base().key(), base);
         if (original.isEmpty()) return List.of();
-        var coverage = original.orElseThrow().coverage(base, false);
-        if (coverage.segments().size() != 1 || coverage.indexMembers().isEmpty()) {
-            throw new IllegalStateException("Stable mutation requires one full original BTree");
+        var coverage = original.orElseThrow();
+        int segments = coverage.segments().size();
+        if ((segments != 1 && segments != 3) || !coverage.residualSha256().isEmpty()
+                || coverage.indexMembers().isEmpty()) {
+            throw new IllegalStateException(
+                    "Stable mutation requires one fully covered single- or three-segment BTree");
         }
         var retained = selectAcceptedMembers(connection, base, coverage.requiredMembers());
         coverage.requireOriginalMembers(retained.receipts());
         return coverage.indexMembers().stream().map(member -> relativePath(base.datasetUri(), member)).toList();
     }
 
-    private static void requireOrdinaryOssParent(Connection connection, AcceptedSourceSnapshot base)
+    static void requireOrdinaryOssParent(Connection connection, AcceptedSourceSnapshot base)
             throws SQLException {
         try (var query = connection.prepareStatement("""
-                SELECT 1 FROM iceberg_object_owners o
-                WHERE o.fingerprint=? AND o.ordinary_publication_fingerprint=o.fingerprint
-                    AND NOT EXISTS (SELECT 1 FROM managed_source_exact_closure_members m
-                        WHERE m.fingerprint=o.fingerprint AND m.relative_path NOT LIKE 'data/%.lance')
+                SELECT 1 FROM managed_source_publications p
+                WHERE p.fingerprint=? AND p.dataset_uri=? AND p.exact_revision_scope_sha256=?
+                    AND p.catalog_revision=? AND p.published_version=? AND oss_lance_row_parent(p)
                 """)) {
             query.setString(1, base.membershipId());
+            query.setString(2, base.datasetUri());
+            query.setString(3, base.exactRevisionScopeSha256());
+            query.setLong(4, base.deployment().revision());
+            query.setLong(5, base.version());
             try (var row = query.executeQuery()) {
                 if (!row.next()) {
                     throw new IllegalStateException("Stable OSS mutation requires an ordinary DATA-only parent");

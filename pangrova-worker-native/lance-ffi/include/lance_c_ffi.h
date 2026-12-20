@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 45u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 46u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -962,6 +962,17 @@ int32_t lance_ffi_prepare_write(
  */
 int32_t lance_ffi_cleanup_objects(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+
+/**
+ * OSS stable DELETE uses only the authenticated V4 callbacks from this command.
+ * command_type is the canonical scan, row delete preparation or observation type.
+ * Supply manifest, DATA in receipt order and (only for observation) the candidate
+ * manifest and transaction. A consumed slot is cleared, even on failure. The
+ * caller closes remaining slots and accounts actual reads before any response.
+ */
+int32_t lance_ffi_oss_row_delete_from_joined(
+    int32_t command_type, const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
 
 /**
  * Prepare a bounded stable-row-ID deletion against the accepted manifest.

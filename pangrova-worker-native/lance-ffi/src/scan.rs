@@ -113,7 +113,8 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
     let result = async {
         let input = manifest_input(&source, reference, receipt).await?;
         if let Some(selection) = request.delete_selection.as_ref() {
-            let (page, rows) = select_rows(&source, input, receipt, selection, request.metadata_budget_bytes).await?;
+            let (page, rows) = select_rows(input, receipt, selection, request.metadata_budget_bytes,
+                async |member| source.open(member).await).await?;
             Ok((page, Vec::new(), None, Some(rows)))
         } else if request.include_original_fields {
             SnapshotReadSession::retained_partition_page_with_fields(input, request.metadata_budget_bytes)
@@ -157,12 +158,13 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
 /// One bounded selection over the complete immutable receipt set. The same joined
 /// owner charges the manifest, data and deletion reads to one provider grant.
 #[cfg(feature = "official-candidate")]
-async fn select_rows(
-    source: &crate::modern_retained_source::RetainedSource<'_>,
+pub(crate) async fn select_rows(
     mut input: crate::modern_read::SnapshotReadInput,
     manifest: &crate::canonical::pangrova::protocol::v2::LanceReadObjectReceipt,
     selection: &crate::canonical::pangrova::protocol::v2::LanceDeleteSelection,
     budget: u64,
+    mut open: impl AsyncFnMut(&crate::canonical::pangrova::protocol::v2::LanceReadObjectReceipt)
+        -> Result<crate::exact_object::ExactObject, String>,
 ) -> Result<(crate::modern_read::ManifestPartitionPage,
     crate::canonical::pangrova::protocol::v2::LanceSelectedStableRows), String> {
     use crate::{
@@ -188,7 +190,7 @@ async fn select_rows(
     let mut paths = MAX_PARTITION_REQUIREMENT_BYTES;
     for receipt in &receipts.objects {
         paths = paths.checked_sub(receipt.relative_path.len()).ok_or("Row selection exceeds path budget")?;
-        let object = source.open(receipt).await?;
+        let object = open(receipt).await?;
         if object.location() == input.manifest.location()
             || input.objects.insert((None, object.location().clone()), object).is_some()
         {

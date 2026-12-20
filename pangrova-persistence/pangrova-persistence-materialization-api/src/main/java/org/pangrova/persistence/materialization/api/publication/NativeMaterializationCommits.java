@@ -7,6 +7,7 @@ import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.BaseEvidence;
+import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.PhysicalIdentity;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.port.PublishedMaterialization;
 import org.pangrova.materialization.api.domain.ReaderId;
@@ -53,7 +54,11 @@ public interface NativeMaterializationCommits {
 
     /** Original atomic capture and its producing generation owner; no source selection or authority in isolation. */
     record GenerationOutput(java.util.UUID attemptId, String connectorId, long version, String fingerprint,
-            String manifestSha256) {
+            String manifestSha256, Optional<PhysicalIdentity> physicalIdentity) {
+        public GenerationOutput {
+            java.util.Objects.requireNonNull(physicalIdentity, "physicalIdentity");
+        }
+
         /** Bind the immutable capture to its exact generation and physical table. */
         public RetainedGenerationOutput.Receipt receipt(GenerationId generation, PhysicalTableRef table) {
             return new RetainedGenerationOutput.Receipt(
@@ -70,6 +75,9 @@ public interface NativeMaterializationCommits {
 
     /** Original output for a generation being collected under the existing no-reader decision. */
     Optional<GenerationOutput> generationOutput(Generation generation);
+
+    /** True only for an unused reserved candidate created during the original fenced attempt. */
+    boolean unusedCandidate(Generation generation, Instant registeredAt, String creator);
 
     /** Only a positive abort or independent evidence of absence may settle an uncaptured write. */
     Optional<String> journalState(String anchor);

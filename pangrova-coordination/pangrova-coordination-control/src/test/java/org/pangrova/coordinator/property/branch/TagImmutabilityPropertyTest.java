@@ -31,6 +31,9 @@ import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTagStatement;
+import org.pangrova.parser.api.ast.statement.DropTagStatement;
+import org.pangrova.parser.api.ast.statement.DropBranchStatement;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
@@ -164,6 +167,53 @@ class TagImmutabilityPropertyTest {
         assertThat(reader.selectBranch(statement, TEST_SESSION).branch()).isNull();
     }
 
+    @org.junit.jupiter.api.Test
+    void alterDoesNotAuthorizeAnInvisibleCatalog() {
+        var connector = new TagTrackingConnector(SCHEMA, TABLE);
+        var executor = buildExecutor(connector);
+        var name = Identifier.of(CATALOG, SCHEMA, TABLE);
+        var other = TEST_SESSION.withTenantId("other");
+        assertThatThrownBy(() -> executor.executeCreateTag(new CreateTagStatement("tag", name), other))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogAccessDeniedException.class);
+        assertThatThrownBy(() -> executor.executeDropBranch(new DropBranchStatement("dev", name), other))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogAccessDeniedException.class);
+        assertThat(connector.lookups).isZero();
+    }
+
+    @org.junit.jupiter.api.Test
+    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
+    void externalReadOnlyAppliesToStandaloneReferenceMutations() {
+        var connector = new TagTrackingConnector(SCHEMA, TABLE);
+        var name = Identifier.of(CATALOG, SCHEMA, TABLE);
+        String property = "pangrova.table-control.external-readonly";
+        String previous = System.setProperty(property, "true");
+        try {
+            var executor = buildExecutor(connector);
+            assertThatThrownBy(() -> executor.executeDropTag(new DropTagStatement("tag", name), TEST_SESSION))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
+                    .hasMessageContaining("OBSERVED");
+            var registrations = connector.registry.tableControl().registrations();
+            var evidence = Optional.of(connector.identity);
+            registrations.adopt(CATALOG, SCHEMA, TABLE, "owner", evidence, Optional.empty());
+            assertThatThrownBy(() -> executor.executeDropBranch(new DropBranchStatement("dev", name), TEST_SESSION))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
+                    .hasMessageContaining("LINKED");
+            assertThat(connector.lookups).isZero();
+
+            registrations.unlink(CATALOG, SCHEMA, TABLE);
+            registrations.registerCreated(CATALOG, SCHEMA, TABLE, "owner", evidence, Optional.empty()).orElseThrow();
+            executor.executeCreateTag(new CreateTagStatement("original", name), TEST_SESSION);
+            assertThat(connector.tagExists("original")).isTrue();
+            connector.identity = new TableIdentity("ICEBERG", "replacement", "file:/managed", "schema");
+            assertThatThrownBy(() -> executor.executeCreateTag(new CreateTagStatement("changed", name), TEST_SESSION))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+            assertThat(connector.tagExists("changed")).isFalse();
+        } finally {
+            if (previous == null) System.clearProperty(property);
+            else System.setProperty(property, previous);
+        }
+    }
+
     // --- Test infrastructure ---
 
     private static BranchDdlExecutor buildExecutor(TagTrackingConnector connector) {
@@ -182,6 +232,7 @@ class TagImmutabilityPropertyTest {
                 null,
                 null);
         registry.register(descriptor);
+        connector.registry = registry;
 
         var roles = new org.pangrova.testing.testkit.security.policy.InMemoryRoleStore();
         roles.createRole(org.pangrova.security.api.policy.Role.of("owner"));
@@ -210,6 +261,9 @@ class TagImmutabilityPropertyTest {
         private final String schema;
         private final String table;
         private long snapshotCounter = 1;
+        private CatalogRegistry registry;
+        private int lookups;
+        private TableIdentity identity = new TableIdentity("ICEBERG", "registered", "file:/managed", "schema");
 
         TagTrackingConnector(String schema, String table) {
             this.schema = schema;
@@ -244,7 +298,13 @@ class TagImmutabilityPropertyTest {
          */
         final class TagTrackingMetadata implements ConnectorMetadata {
             @Override
+            public Optional<TableIdentity> getTableIdentity(ConnectorSession session, ConnectorTableHandle handle) {
+                return Optional.of(identity);
+            }
+
+            @Override
             public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
+                lookups++;
                 if (tableName.schema().equals(schema) && tableName.table().equals(table)) {
                     return new TestTableHandle(schema, table);
                 }

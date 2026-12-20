@@ -44,7 +44,7 @@ public record ManagedSourceReadSet(String attemptSha256, List<Membership> member
     @Override public List<Membership> memberships() { return List.copyOf(memberships); }
     @Override public List<PaimonMembership> paimonMemberships() { return List.copyOf(paimonMemberships); }
 
-    /** Paimon authority is the exact V178 publication and V215 SDK seed, not a Lance manifest alias. */
+    /** Paimon authority binds the exact publication to its immutable SDK schema. */
     public record PaimonMembership(String catalog, String incarnation, long revision, String tenant,
             UUID tableUuid, String branch, String schema, String table, String tableRoot, String storageNamespace,
             long schemaId, String schemaFingerprint, UUID referenceRevision, long snapshot, String fingerprint,
@@ -52,7 +52,9 @@ public record ManagedSourceReadSet(String attemptSha256, List<Membership> member
         public PaimonMembership {
             Objects.requireNonNull(tableUuid);
             Objects.requireNonNull(referenceRevision);
-            if (revision <= 0 || snapshot <= 0 || schemaId != 0 || memberCount <= 0
+            if (revision <= 0 || snapshot <= 0 || schemaId < 0 || schemaId > 1 || memberCount <= 0
+                    || (schemaId == 1 && (!tableRoot.startsWith("s3://")
+                        || !schemaUri.equals(tableRoot + "/schema/schema-1")))
                     || !"main".equals(branch)) {
                 throw new IllegalArgumentException("Invalid Paimon task source revision");
             }

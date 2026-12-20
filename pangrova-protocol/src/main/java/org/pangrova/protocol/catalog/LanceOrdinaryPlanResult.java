@@ -74,9 +74,6 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups,
         if (!Objects.equals(original.btreeContributor().orElse(null), btreeContributor)) {
             throw new IllegalArgumentException("Native SDK plan differs from its original BTree source");
         }
-        if (btreeContributor != null && groups.size() != 1) {
-            throw new IllegalArgumentException("Recorded BTree SDK plan requires exactly one bounded rewrite group");
-        }
         if (!request.table().format().equals("LANCE") || !request.table().formatTableUuid().equals(source.getTableId())
                 || !request.table().location().equals(source.getDatasetUri())
                 || !source.getCatalog().equals(request.catalog()) || !source.getTenantId().equals(request.tenant())
@@ -93,6 +90,10 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups,
         }
         var data = original.orderedReceipts().stream().skip(1)
                 .filter(member -> btreeContributor == null || member.getRelativePath().startsWith("data/")).toList();
+        boolean idle = groups.isEmpty() && data.size() == 1 && original.singleIndexSegment();
+        if (btreeContributor != null && groups.size() != 1 && !idle) {
+            throw new IllegalArgumentException("Recorded BTree SDK plan requires exactly one bounded rewrite group");
+        }
         long retainedBytes = data.stream().mapToLong(v -> v.getRevision().getSizeBytes()).reduce(0, Math::addExact);
         if (files > data.size() || bytes > retainedBytes) {
             throw new IllegalArgumentException("Ordinary SDK plan exceeds the complete original source inventory");
@@ -141,6 +142,7 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups,
             this.observation = observation;
         }
 
+        public boolean indexed() { return original.btreeContributor().isPresent(); }
         public CompactionPlan plan() { return plan; }
         public List<CompactionPlanPage> pages() { return pages; }
 

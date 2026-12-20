@@ -17,7 +17,6 @@ import org.pangrova.connector.api.metadata.SplitConstraint;
 import org.pangrova.connector.api.metadata.SplitProperties;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
-import org.pangrova.connector.iceberg.handle.IcebergSplit;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.connector.api.metadata.table.ColumnMapping;
 import org.pangrova.connector.iceberg.read.IcebergExpressionToSubstrait;
@@ -332,7 +331,7 @@ public final class IcebergRetainedFileScan {
                 .toList();
     }
 
-    record SelectedSplit(IcebergSplit source, DataSplit toDataSplit) implements CanonicalConnectorSplit {
+    record SelectedSplit(CanonicalConnectorSplit source, DataSplit toDataSplit) implements CanonicalConnectorSplit {
         @Override public Map<String, String> splitProperties() { return source.splitProperties(); }
         @Override public SplitProperties typedSplitProperties() { return source.typedSplitProperties(); }
         @Override public SplitConstraint splitConstraint() { return source.splitConstraint(); }

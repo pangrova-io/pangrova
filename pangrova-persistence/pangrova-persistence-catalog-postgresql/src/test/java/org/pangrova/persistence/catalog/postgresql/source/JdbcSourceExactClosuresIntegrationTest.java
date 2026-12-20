@@ -75,6 +75,76 @@ class JdbcSourceExactClosuresIntegrationTest {
     private static final CatalogObjectMembership.Scope EXACT = new CatalogObjectMembership.Scope(SCOPE, ROOT);
 
     @Test
+    void maintenanceBTreeRequiresTheFullAcceptedRosterAndAnUnusedDirectory() throws Exception {
+        var segments = List.of("10000000-0000-0000-0000-000000000001", "80000000-0000-0000-0000-000000000002",
+                "f0000000-0000-0000-0000-000000000003");
+        String fresh = "90000000-0000-0000-0000-000000000004";
+        try (var connection = MigratedPostgres.create().getConnection()) {
+            connection.setAutoCommit(false);
+            for (int count = 1; count <= segments.size(); count++) {
+                var index = segments.subList(0, count).stream()
+                        .map(id -> receipt("_indices/" + id + "/page_data.lance", "version-" + id, 7)).toList();
+                var fingerprint = acceptIndexFixture(connection, index);
+                var anchor = segments.get(0);
+                var digest = membership(index);
+                assertThat(matchesIndexSource(connection, fingerprint, anchor, digest, fresh)).isEqualTo(count != 2);
+                for (var previous : segments.subList(0, count)) {
+                    assertThat(matchesIndexSource(connection, fingerprint, anchor, digest, previous)).isFalse();
+                }
+                assertThat(matchesIndexSource(connection, fingerprint, segments.get(1), digest, fresh)).isFalse();
+                var changed = new ArrayList<>(index);
+                changed.set(count - 1, receipt(index.get(count - 1).uri().substring(ROOT.length() + 1),
+                        "different-version", 7));
+                assertThat(matchesIndexSource(connection, fingerprint, anchor, membership(changed), fresh)).isFalse();
+                connection.rollback();
+            }
+        }
+    }
+
+    private static String acceptIndexFixture(Connection connection, List<ExactReceipt> index) throws Exception {
+        var draft = candidate(0, Optional.empty(), "a");
+        var objects = new ArrayList<SourceObjectPage.ObjectReference>();
+        for (var member : index) {
+            objects.add(new SourceObjectPage.ObjectReference(member.uri().substring(ROOT.length() + 1),
+                    member.revision().sizeBytes(), SourceObjectPurpose.SOURCE));
+        }
+        objects.addAll(draft.objects());
+        var data = new ArrayList<>(index);
+        data.add(receipt(DATA, "fixture-data-v1", 13));
+        var reservation = draft.reservation();
+        var header = new PreparedSourcePublication(draft.header().candidate(), 2,
+                objects.size(), SourceObjectPage.digest(objects), "");
+        var original = new Candidate(reservation, header, objects);
+        insertReservation(connection, reservation);
+        JdbcSourceExactClosures.enroll(connection, DEPLOYMENT, reservation);
+        var issued = issue(connection, reservation);
+        var page = new SourceObjectPage(0, "", objects, SourceObjectPage.digest(objects), true);
+        JdbcSourceObjectRegistrar.register(connection, DEPLOYMENT, reservation, header, page);
+        var manifest = manifest(original);
+        var digest = membership(data);
+        acknowledge(connection, original, issued, manifest, data, digest);
+        admit(connection, original, issued, manifest, data, digest);
+        acceptFixture(connection, reservation.fingerprint());
+        return reservation.fingerprint();
+    }
+
+    private static boolean matchesIndexSource(Connection connection, String fingerprint, String anchor,
+            String digest, String successor) throws Exception {
+        try (var query = connection.prepareStatement("SELECT lance_maintenance_btree_source_matches(?,?,?,?)")) {
+            query.setString(1, fingerprint);
+            query.setString(2, anchor);
+            query.setString(3, digest);
+            query.setString(4, successor);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                var matches = rows.getBoolean(1);
+                assertThat(rows.wasNull()).isFalse();
+                return matches;
+            }
+        }
+    }
+
+    @Test
     void originalAckSealsAndNormalizesInheritedReceipts() throws Exception {
         try (var connection = MigratedPostgres.create().getConnection()) {
             connection.setAutoCommit(false);

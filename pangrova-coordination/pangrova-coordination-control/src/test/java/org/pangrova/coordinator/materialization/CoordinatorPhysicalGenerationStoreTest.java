@@ -12,7 +12,15 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.pangrova.materialization.api.domain.AttemptId;
+import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.GenerationId;
+import org.pangrova.materialization.api.domain.IncarnationId;
 import org.pangrova.materialization.api.domain.InternalNamespace;
+import org.pangrova.materialization.api.domain.SourceVector;
+import org.pangrova.materialization.api.enums.RefreshKind;
+import org.pangrova.materialization.api.exception.MaterializationException;
+import org.pangrova.connector.api.materialization.CommitEvidence;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.QualifiedName;
@@ -69,6 +77,24 @@ class CoordinatorPhysicalGenerationStoreTest {
 
         assertThat(metadata.dropped).isEqualTo(List.of(
                 TABLE.schema() + "." + TABLE.table()));
+    }
+
+    @Test
+    void generationCannotFallBackToNameOnlyWhenEvidenceAuthorityIsUnavailable() {
+        var metadata = new FakeMetadata();
+        metadata.present = true;
+        var store = store(metadata);
+        var now = java.time.Instant.now();
+        var candidate = Generation.candidate(GenerationId.random(), OBJECT, IncarnationId.random(), 1,
+                AttemptId.random(), Optional.empty(), TABLE, RefreshKind.FULL, new SourceVector(Map.of(), 1), now);
+        var committed = candidate.commit(new CommitEvidence("iceberg", "a".repeat(64), "b".repeat(64),
+                "native-commit-v1", now), now);
+        for (var generation : List.of(candidate, committed, committed.publish(now).retire())) {
+            assertThatThrownBy(() -> store.drop(generation)).isInstanceOf(MaterializationException.class)
+                    .hasMessageContaining("commit authority");
+        }
+        assertThat(metadata.lookups).isEmpty();
+        assertThat(metadata.dropped).isEmpty();
     }
 
     @Test

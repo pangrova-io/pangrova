@@ -41,6 +41,37 @@ class JdbcQualityRuleStoreIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void delayedMeasurementRetainsTheExecutedDefinitionAfterDelete() throws SQLException {
+        var store = initializedStore(dataSource);
+        var table = java.util.UUID.randomUUID();
+        var rule = new DataQualityRule(517, "positive", "cat", "schema", "orders", "amount > 0",
+                Severity.ERROR, null, true, null, Instant.EPOCH, Instant.EPOCH,
+                new QualityExecutionIdentity("owner", "tenant"), table);
+        store.createRule(rule);
+        var observed = new org.pangrova.governance.api.lineage.SourceSnapshot("iceberg", "81");
+        var measured = new QualityCheckResult.Measurement(rule, java.util.Map.of("cat.schema.orders", observed), false);
+        assertThat(store.deleteRule(rule)).isTrue();
+        new JdbcQualityRuleStore(dataSource).saveResult(new QualityCheckResult(0, rule.ruleId(), rule.ruleName(),
+                rule.tableName(), rule.severity(), Instant.now(), true, 3, 0, 15, null, table, measured));
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
+            try (var result = statement.executeQuery("""
+                    SELECT rule_sha256, rule_definition::jsonb->>'checkExpression',
+                           source_snapshots->'cat.schema.orders'->>'identity', includes_append
+                    FROM quality_check_results WHERE rule_id=517
+                    """)) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getString(1)).isEqualTo(measured.definitionSha256());
+                assertThat(result.getString(2)).isEqualTo(rule.checkExpression());
+                assertThat(result.getString(3)).isEqualTo(observed.identity());
+                assertThat(result.getObject(4)).isEqualTo(false);
+            }
+            assertThatThrownBy(() -> statement.executeUpdate(
+                    "UPDATE quality_check_results SET source_snapshots='{}' WHERE rule_id=517"))
+                    .isInstanceOf(SQLException.class).hasMessageContaining("cannot be rewritten");
+        }
+    }
+
+    @Test
     void persistsRulesAndResultsAcrossStoreRestart() throws SQLException {
         JdbcQualityRuleStore first = initializedStore(dataSource);
         Instant createdAt = Instant.parse("2026-01-01T00:00:00Z");

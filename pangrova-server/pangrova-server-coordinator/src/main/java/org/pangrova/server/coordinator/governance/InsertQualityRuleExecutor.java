@@ -67,9 +67,11 @@ public final class InsertQualityRuleExecutor implements QualityRuleExecutor {
         LOG.info("event=write_quality_measured queryId={} ruleId={} scope={} totalRows={} failedRows={}",
                 queryId, original.ruleId(), scope, total, failed);
         String diagnostic = "scope=" + scope + (detail == null ? "" : " " + detail);
+        var evidence = original.measurement();
+        if (evidence != null && "COMMITTED_AND_APPEND".equals(scope)) evidence = evidence.withAppend();
         return new QualityCheckResult(original.resultId(), original.ruleId(), original.ruleName(),
                 original.tableName(), original.severity(), Instant.now(), original.passed() && failed == 0,
-                total, failed, elapsed, diagnostic, original.tableId());
+                total, failed, elapsed, diagnostic, original.tableId(), evidence);
     }
 
     /** Admit the entire tree before testing even one row, including short-circuited branches. */

@@ -34,6 +34,13 @@ class IcebergMetadataJsonReader final {
       facebook::velox::RowTypePtr outputType,
       facebook::velox::memory::MemoryPool* pool,
       const MetadataReadContext& reads = MetadataReadContext::unscoped());
+  IcebergMetadataJsonReader(
+      std::shared_ptr<facebook::velox::ReadFile> file,
+      uint64_t expectedLength,
+      split::SystemTableKind kind,
+      facebook::velox::RowTypePtr outputType,
+      facebook::velox::memory::MemoryPool* pool,
+      const MetadataReadContext& reads);
   ~IcebergMetadataJsonReader();
 
   facebook::velox::RowVectorPtr next(uint64_t maxRows);

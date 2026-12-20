@@ -21,6 +21,7 @@ import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.FieldEvi
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.ManifestEvidence;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceObservedMutationManifest;
@@ -63,6 +64,49 @@ class NativeDatasetMutationCodecTest {
             .setTenantId("tenant").setPrincipal("user").build();
     private static final ExecutionOwnerIdentity OWNER = ExecutionOwnerIdentity.newBuilder().setOwnerId("coord")
             .setOwnerIncarnation("instance-1").setFencingToken(7).build();
+
+    @Test
+    void emptyOssDeleteStillRequiresItsExactManifestAndOneOwnedPage() {
+        String root = "oss://bucket/db/t";
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 3),
+                "tenant", "table", 1, root, 3, MANIFEST_PATH,
+                HexFormat.of().parseHex(Sha256Digests.sha256Hex("manifest")),
+                HexFormat.of().parseHex(Sha256Digests.sha256Hex("schema")),
+                8, "V2", MEMBERSHIP, 3, ROUTE);
+        var scope = new CatalogObjectMembership.Scope(ROUTE, root);
+        var manifest = new ExactReceipt(root + "/" + MANIFEST_PATH, new ExactObjectRevision(
+                StorageType.OSS, ROUTE, "db/t/" + MANIFEST_PATH, "original-version", 8),
+                Sha256Digests.sha256Hex("manifest"));
+        var digest = CatalogObjectMembership.retained(scope, java.util.Collections.emptyIterator()).digest(scope);
+        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(snapshot), manifest, 0, digest);
+        var selected = NativeDatasetMutationCodec.bind(snapshot, CATALOG, closure, List.of(), source().getIntent());
+        var identity = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                "53f99c69-0f47-442f-8054-403f5c969c38", "53622793-1ae1-4039-9c9f-f41b984fa007");
+        var owner = org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner.newBuilder()
+                .setExecutionId("owned-delete").setControlEpoch(1).setExecutionOwner(OWNER)
+                .setWorkerId("worker").setWorker(identity.toProto());
+        var selection = org.pangrova.protocol.v2.LanceDeleteSelection.newBuilder()
+                .setAllVisible(true).setReceipts(selected.getExactReceipts());
+        var builder = org.pangrova.protocol.v2.DatasetScanPartitionsRequest.newBuilder().setCatalog(CATALOG)
+                .setSecurity(SECURITY).setDatasetUri(root).setVersion(snapshot.version()).setPageSize(1)
+                .setAcceptedSnapshot(selected.getAcceptedSnapshot()).setDeadlineEpochMs(Long.MAX_VALUE)
+                .setPhysicalSchemaSha256(selected.getAcceptedSnapshot().getPhysicalSchemaSha256())
+                .setOriginalOssSelectedOwner(owner).setDeleteSelection(selection);
+        NativeRetainedManifestScan.attachQualifiedOssSelected(builder, snapshot, closure, 4096);
+        var request = builder.build();
+        var reopened = NativeRetainedManifestScan.requireQualifiedOssSelectedMode(request);
+        assertThat(SourceSnapshotCodec.encode(reopened, CATALOG)).isEqualTo(SourceSnapshotCodec.encode(snapshot, CATALOG));
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireMode(request, snapshot))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var malformed : List.of(request.toBuilder().clearOriginalOssSelectedOwner().build(),
+                request.toBuilder().setHasCursor(true).build(), request.toBuilder().setPageSize(2).build(),
+                request.toBuilder().setIncludeOriginalFields(true).build(),
+                request.toBuilder().setSecurity(SECURITY.toBuilder().setTenantId("other")).build(),
+                request.toBuilder().setDeleteSelection(selection.setReceipts(source().getExactReceipts())).build())) {
+            assertThatThrownBy(() -> NativeRetainedManifestScan.requireQualifiedOssSelectedMode(malformed))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
 
     @Test
     void stableSelectionBindsTheWholeSourceAndRejectsUnrequestedOrDuplicateIds() {

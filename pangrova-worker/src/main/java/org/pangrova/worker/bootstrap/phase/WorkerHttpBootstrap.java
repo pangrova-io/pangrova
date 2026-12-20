@@ -341,7 +341,8 @@ public final class WorkerHttpBootstrap {
                     new org.pangrova.worker.dataset.NativeLanceOssSelectedPlanningControl(
                             config.workerId(), refs.taskManager(), qualification,
                             org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
-                                    refs.nativeCapabilityInventory()))).orElse(null);
+                                    refs.nativeCapabilityInventory()),
+                            refs.originalOssMutationQualification())).orElse(null);
             return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary,
                     scalarIndex, scalarRead,
                     realtime, officialIndex, officialRead, ossBlobRead, history, selectedOss);

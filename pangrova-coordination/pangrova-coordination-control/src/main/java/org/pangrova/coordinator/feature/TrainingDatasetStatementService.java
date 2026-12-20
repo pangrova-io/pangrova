@@ -314,7 +314,8 @@ public final class TrainingDatasetStatementService {
 
     /** Only the original read owner can resolve the actual journal receipt into an immutable history definition. */
     Version createRealtimeHistoryCandidate(CreateTrainingDatasetStatement statement, QuerySession session,
-            org.pangrova.persistence.query.api.commit.WriteCommitReceipt receipt) {
+            String executionId, java.util.function.Function<String,
+                    Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>> receipts) {
         var owner = session.queryAuthority().orElseThrow();
         try (var operation = owner.enterOperation()) {
             var key = key(statement.datasetName(), statement.version(), session);
@@ -327,8 +328,13 @@ public final class TrainingDatasetStatementService {
             }
             var selectedSession = sourceSession(session, requested);
             var pinOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
-            var original = requireOriginalHistoryReceipt(session, requested.primary(), receipt);
             var context = retention.historyContext(selectedSession, requested.primary(), pinOwner);
+            // A caller-supplied execution ID must not probe the global journal before source authorization.
+            // Compile the exact protected projection first. Enrollment adds only the private receipt selector.
+            var relation = compileHistory(requested, selectedSession, context);
+            var output = validator.verifyCompiled(requested, relation);
+            var receipt = enrollmentReceipt(session, requested.primary(), executionId, receipts);
+            var original = requireOriginalHistoryReceipt(session, requested.primary(), receipt);
             var sourceName = requested.primary().name();
             var selected = new RealtimeEventHistoryAuthority.Selection(
                     new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(),
@@ -339,8 +345,6 @@ public final class TrainingDatasetStatementService {
             var selector = TrainingDatasetSourceRetention.historySelector(selected);
             context.restore(selector);
             var definition = validator.enrollRealtimeHistory(statement.definitionJson(), selector).definition();
-            var relation = compileHistory(definition, selectedSession, context);
-            var output = validator.verifyCompiled(definition, relation);
             var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
                     definition.sourceSnapshots(), Map.of(), null, relation.planBytes(),
                     Sha256Digests.sha256Hex(relation.planBytes()), FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
@@ -354,6 +358,17 @@ public final class TrainingDatasetStatementService {
             return lifecycle.createWithSources(candidate, durable, List.of(hold), statement.ifNotExists(),
                     clock.instant());
         }
+    }
+
+    static org.pangrova.persistence.query.api.commit.WriteCommitReceipt enrollmentReceipt(QuerySession caller,
+            TrainingDatasetDefinitionValidator.SourceSelector source, String executionId,
+            java.util.function.Function<String,
+                    Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>> receipts) {
+        return receipts.apply(executionId)
+                .filter(receipt -> executionId.equals(receipt.queryId())
+                        && receipt.baseSnapshotId() == source.snapshotId()
+                        && matchesHistorySource(caller, source.name(), receipt))
+                .orElseThrow(() -> invalid("Original committed event receipt is unavailable"));
     }
 
     static org.pangrova.connector.api.commit.CdcSourceCommitIdentity requireOriginalHistoryReceipt(
@@ -384,8 +399,9 @@ public final class TrainingDatasetStatementService {
 
     void authorizeHistorySource(QuerySession caller,
             org.pangrova.connector.api.metadata.table.QualifiedTableName name) {
-        access.checkCanSelectFromTable(caller.userIdentity(), name.catalog(), name.schema(), name.table());
-        access.checkCanReadTableMetadata(caller.userIdentity(), name.catalog(), name.schema(), name.table());
+        var authorization = access.beginReadAuthorization(caller.userIdentity());
+        authorization.requireSelect(name.catalog(), name.schema(), name.table());
+        authorization.requireUnfilteredMetadata(name.catalog(), name.schema(), name.table());
     }
 
     private AuthorizedRelation compileHistory(TrainingDatasetDefinitionValidator.Definition definition,

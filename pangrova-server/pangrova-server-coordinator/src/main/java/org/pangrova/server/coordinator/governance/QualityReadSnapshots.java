@@ -8,12 +8,32 @@ import org.pangrova.governance.api.quality.QualityReadRequest;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.query.api.lineage.QueryLineageFact;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.governance.api.quality.QualityQueryResult;
+
 import java.util.HashMap;
+import java.util.Optional;
 import java.util.Map;
 
 /** Converts the completed read's actual split identities to selectors, never to authorization grants. */
 final class QualityReadSnapshots {
     private QualityReadSnapshots() {}
+
+    static Map<String, SourceSnapshot> observed(String queryId, QualityReadRequest request, QueryLineageFact fact,
+            Optional<QualifiedTableName> emptyTarget, QualityQueryResult result) {
+        if (emptyTarget.isEmpty()) return observed(queryId, request, fact);
+        var inputs = fact.lineage().inputs();
+        var table = new QualifiedTableName(request.catalog(), request.schema(), request.table());
+        if (!emptyTarget.orElseThrow().equals(table) || request.type() != QualityQueryType.COUNTS
+                || !queryId.equals(fact.queryId()) || fact.phase() != LineageEventType.COMPLETE
+                || inputs.size() != 1 || !inputs.get(0).name().equals(table.toString())
+                || inputs.get(0).sourceSnapshot() != null || !fact.lineage().outputs().isEmpty()
+                || result.totalRows() != 0 || result.failedRows() != 0 || !result.failingSamples().isEmpty()
+                || !result.sources().isEmpty()) {
+            throw new GovernanceQueryException("", "Empty quality source differs from the completed read");
+        }
+        return Map.of();
+    }
 
     static Map<String, SourceSnapshot> observed(String queryId, QualityReadRequest request,
             QueryLineageFact fact) {

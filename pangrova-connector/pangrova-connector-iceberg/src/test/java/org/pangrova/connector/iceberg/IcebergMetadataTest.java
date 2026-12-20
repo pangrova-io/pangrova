@@ -375,6 +375,10 @@ class IcebergMetadataTest {
                 .isEqualTo(ConditionalBranchDropResult.REF_CHANGED);
         assertThat(metadata.dropBranchIfSnapshotMatches(
                 SESSION, handle, "feature", advancedSnapshotId))
+                .isEqualTo(ConditionalBranchDropResult.RETRYABLE_CONFLICT);
+        var fresh = metadata.getTableHandle(SESSION, new SchemaTableName("db", "orders"));
+        assertThat(metadata.dropBranchIfSnapshotMatches(
+                SESSION, fresh, "feature", advancedSnapshotId))
                 .isEqualTo(ConditionalBranchDropResult.DROPPED);
         assertThat(catalog.loadTable(identifier).refs()).containsKey("release").doesNotContainKey("feature");
     }

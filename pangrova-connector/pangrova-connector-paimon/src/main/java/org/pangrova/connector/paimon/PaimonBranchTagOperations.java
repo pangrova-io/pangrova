@@ -52,10 +52,21 @@ final class PaimonBranchTagOperations {
     }
 
     static void dropBranch(Table table, PaimonTableHandle handle, String branchName) {
-        requireOrdinaryBranch(branchName);
-        table.deleteBranch(branchName);
+        deleteBranchAndConfirm(table, branchName);
         LOG.info("event=branch_dropped table={}.{} branch={}",
                 handle.schemaName(), handle.tableName(), branchName);
+    }
+
+    /** FileSystemBranchManager can swallow I/O errors and ignore a false delete result. */
+    static void deleteBranchAndConfirm(Table table, String branchName) {
+        requireOrdinaryBranch(branchName);
+        if (!(table instanceof FileStoreTable files)) {
+            throw new UnsupportedOperationException("Paimon branch removal requires verifiable file store metadata");
+        }
+        files.deleteBranch(branchName);
+        if (files.branchManager().branchExists(branchName)) {
+            throw new IllegalStateException("Paimon branch removal is unconfirmed: the directory is still present");
+        }
     }
 
     static void createTag(Table table, PaimonTableHandle handle, String tagName) {

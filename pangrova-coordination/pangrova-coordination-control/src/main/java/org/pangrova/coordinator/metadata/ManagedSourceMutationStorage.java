@@ -32,7 +32,14 @@ final class ManagedSourceMutationStorage {
         return execute(location(catalog, source), operation, false);
     }
 
-    /** Only the independently qualified empty-event role uses the original S3/OSS two-slot provider route. */
+    /** A signed exact DELETE may only stage PG-reserved metadata objects in its original provider. */
+    <T> T executeRowDeletion(CatalogDescriptor catalog, AcceptedSourceSnapshot source, Operation<T> operation)
+            throws IOException {
+        if (!source.datasetUri().startsWith("oss://")) return execute(catalog, source, operation);
+        return execute(location(catalog, source), operation, true);
+    }
+
+    /** Independently qualified empty-event initialization uses its own two-slot provider route. */
     <T> T executeRealtime(CatalogDescriptor catalog, AcceptedSourceSnapshot source, Operation<T> operation)
             throws IOException {
         return execute(location(catalog, source), operation, true);

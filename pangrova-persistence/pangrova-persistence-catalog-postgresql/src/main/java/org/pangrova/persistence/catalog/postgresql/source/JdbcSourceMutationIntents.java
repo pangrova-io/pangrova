@@ -48,6 +48,14 @@ final class JdbcSourceMutationIntents {
     private record Intent(String executionId, SourceSnapshot base, SourceTableState target,
             String operation, Integer fieldId, String sourceName, String targetName, List<Long> stableIds,
             byte[] fieldSchema, String fieldAllocationId, Integer allocatedFieldId) {
+        Intent {
+            if (base.table().datasetUri().startsWith("oss://")
+                    && (!"DELETE_ROWS".equals(operation) || base.reference().exactRevisionScopeSha256().isEmpty()
+                        || base.reference().acceptedOriginRevision() != base.reference().deployment().revision())) {
+                throw new IllegalArgumentException("OSS mutation requires original stable row deletion");
+            }
+        }
+
         static Intent schema(SourceSchemaEvolutionIntent source) {
             var change = source.change();
             if (change instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {

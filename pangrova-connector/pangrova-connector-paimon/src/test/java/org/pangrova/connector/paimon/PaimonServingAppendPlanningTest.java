@@ -152,6 +152,37 @@ class PaimonServingAppendPlanningTest {
                 "oss://fixture-bucket/warehouse/events")).hasMessageContaining("S3 LOOKUP");
     }
 
+    @Test
+    void sdkAdditionPreservesTheUnpublishedFixedKeyAndBindsTheNewPhysicalDeclaration() {
+        var format = new PaimonSdkCatalogFormat();
+        var original = selected(Map.of("primary-key", "id", "bucket", "1"));
+        var root = original.publication().root();
+        var seed = original.seed();
+        var next = format.addUnpublishedBigint(root, seed, "score");
+        var prior = org.apache.paimon.schema.TableSchema.fromJson(seed.json());
+        var schema = org.apache.paimon.schema.TableSchema.fromJson(next.json());
+        assertThat(schema.id()).isOne();
+        assertThat(schema.fields()).hasSize(2).startsWith(prior.fields().get(0));
+        assertThat(schema.fields().get(1).name()).isEqualTo("score");
+        assertThat(schema.fields().get(1).type()).isEqualTo(org.apache.paimon.types.DataTypes.BIGINT());
+        assertThat(schema.primaryKeys()).containsExactly("id");
+        assertThat(next.fingerprint()).isNotEqualTo(seed.fingerprint());
+        var evolved = new PaimonRetainedPublication.Root(root.deployment(), root.tenant(), root.tableUuid(),
+                root.branch(), root.schema(), root.table(), root.scope(), 1, next.fingerprint());
+        var current = new PaimonServingCatalog.Initial(evolved, UUID.randomUUID(), next, original.declaration());
+        assertThat(format.metadataInitial(current).handle().tableIdentity().orElseThrow().schemaFingerprint())
+                .isEqualTo(next.fingerprint());
+        assertThatThrownBy(() -> format.addUnpublishedBigint(root, seed, "ID"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> format.addUnpublishedBigint(evolved, next, "later"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> format.addUnpublishedBigint(root, next, "another"))
+                .isInstanceOf(IllegalStateException.class);
+        var append = selected();
+        assertThatThrownBy(() -> format.addUnpublishedBigint(append.publication().root(), append.seed(), "score"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static PaimonServingCatalog.Selected selected() {
         return selected(Map.of("bucket", "2", "bucket-key", "id"));
     }

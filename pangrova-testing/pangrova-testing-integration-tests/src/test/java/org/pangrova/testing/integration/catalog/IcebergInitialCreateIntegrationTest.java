@@ -109,13 +109,21 @@ public final class IcebergInitialCreateIntegrationTest {
         var role = new IcebergOriginalSdkWriteDeployment(
                 (binding, tenant) -> qualifier.equals(binding) && "tenant".equals(tenant), drafts, 16L * 1024 * 1024);
         try {
-            var original = role.open(inventory, ignored -> "fixture", models, db, catalogs::getCatalogDescriptor);
+            var loss = new IcebergAcknowledgementLoss();
+            var original = role.open(inventory, ignored -> "fixture", models, restart ? db : loss.wrap(db),
+                    catalogs::getCatalogDescriptor);
             String sql = "CREATE TABLE lake.db.docs (id BIGINT) WITH ('format-version'='2')";
             try (var query = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
                 var context = query.context();
                 assertThat(original.supportsCreate(descriptor, "tenant", context)).isTrue();
-                if (restart) recoverInitial(db, descriptor, original, query, puts);
-                else original.create(descriptor, context);
+                if (restart) {
+                    recoverInitial(db, descriptor, original, query, puts);
+                } else {
+                    long before = puts.getAsLong();
+                    original.create(descriptor, context);
+                    loss.requireInitialRecovered();
+                    assertThat(puts.getAsLong() - before).isOne();
+                }
                 var terminal = new JdbcWriteCommitJournal(db).getReceipt(context.queryId()).orElseThrow();
                 assertThat(terminal.publication()).isNull();
             }

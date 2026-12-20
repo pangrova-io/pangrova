@@ -99,8 +99,18 @@ selected snapshot’s rows. Missing receipts or a changed managed table identity
 fail the query. This read path covers whole Parquet data files without delete
 files. This enrolled exact-version cohort exposes read-only capabilities.
 Ordinary SDK data and metadata mutations are not supported on it; incremental
-scans, index-assisted reads and system tables require separate support. A
-logical Dataset definition does not establish a retained dataset version.
+scans and index-assisted reads require separate support.
+
+For this managed S3 cohort, query `docs$snapshots`, `docs$history` or
+`docs$refs` to inspect the accepted metadata. The Worker opens the exact
+version of the complete Iceberg metadata JSON pinned by the catalog. The
+Coordinator verifies the table UUID, root and retained membership before
+issuing that read. Replacing the object at the same key cannot redirect it.
+A missing version or mismatched ownership fails the query. The grant covers
+only the selected metadata table. It does not authorize manifest reads for
+`docs$files` or `docs$manifests`.
+
+A logical Dataset definition does not establish a retained dataset version.
 Publishing a reference-backed Dataset from this cohort requires a
 receipt-backed hold, which is not yet available. Legacy SDK-tag retention for
 Dataset publication, scalar-index construction and materialization is not
@@ -111,6 +121,21 @@ This capability boundary does not qualify a concurrent first enrollment,
 migration of previously acquired holds, already-issued asynchronous writes,
 or physical reclamation.
 
+
+### Managed writes on versioned OSS
+
+Use a JDBC catalog with a canonical `oss://` warehouse and the catalog's
+`native.storage.oss.*` settings. The signed Iceberg writer must cover the
+authenticated tenant and this catalog revision. Create the namespace before
+issuing `CREATE TABLE`. Each subsequent `INSERT` must use the accepted
+parent and preserve the exact OSS versions of the data and metadata objects.
+A later upload to the same key cannot replace a retained object in that
+publication. Keep versioning enabled and retain the referenced versions.
+
+The signed writer grants no ordinary Worker scan or metadata-table access
+to the managed OSS warehouse. Reading a registered external OSS snapshot
+requires an independent registration, a separate read grant and its own
+immutable object inventory.
 
 ### Scalar index snapshots on managed S3 tables
 
@@ -319,11 +344,12 @@ last-update fields are NULL and `spec_id` is zero, matching the Iceberg SDK.
 The same base-table SELECT privilege and row/column policy protections apply to
 both metadata SQL forms.
 
-Equality-delete reads remain unsupported until cross-engine qualification passes.
-Split planning rejects them with the table, snapshot and delete-file identity,
-for both row projections and aggregates. Native split admission also rejects
-unqualified equality deletes and unknown delete types; they cannot silently skip
-filtering or enter the experimental equality reader through a direct split.
+Ordinary scans reject equality deletes unless an independently qualified
+reader covers the selected snapshot and every delete dependency. A registered
+external OSS snapshot can use the signed mixed-delete path for its exact
+data, position-delete and equality-delete versions. Registration alone does
+not grant that access. Unqualified projections and aggregates fail during
+planning. Native admission also rejects unqualified or unknown delete types.
 
 Iceberg v3 deletion-vector reads select the Puffin blob by its referenced data
 file and preserve 64-bit row positions. Native reads the header, fixed tail,

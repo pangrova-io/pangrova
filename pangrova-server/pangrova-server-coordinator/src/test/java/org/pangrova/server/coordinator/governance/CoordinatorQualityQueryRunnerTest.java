@@ -77,6 +77,16 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     @Test
+    void successfulCountKeepsItsActualDispatchedSource() {
+        cursor = new FakeCursor(List.of(countColumn("total_rows"), countColumn("failed_rows")),
+                List.of(List.of(5L, 0L)));
+        var result = runner.execute(request("amount > 0", QualityQueryType.COUNTS),
+                new QualityExecutionIdentity("quality-user", TENANT));
+        assertThat(result.failedRows()).isZero();
+        assertThat(result.sources()).isEqualTo(SOURCES);
+    }
+
+    @Test
     void countsQueryRunsThroughOrdinaryQueryPipelineAndReadsWorkerResult() {
         QualityQueryResult result = runner.execute(request("amount > 0", QualityQueryType.COUNTS),
                 new QualityExecutionIdentity("quality-user", TENANT));
@@ -371,7 +381,8 @@ class CoordinatorQualityQueryRunnerTest {
         Map<String, SourceSnapshot> observed = SOURCES;
 
         @Override
-        public Map<String, SourceSnapshot> sources(String queryId, QualityReadRequest request) {
+        public Map<String, SourceSnapshot> sources(String queryId, QualityReadRequest request,
+                QualityQueryResult result) {
             return observed;
         }
 

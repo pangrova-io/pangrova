@@ -109,6 +109,11 @@ final class JdbcSourceMutationPreparations {
         var original = wire.orElseThrow();
         if (!"DELETE_ROWS".equals(original.operation())) throw new IllegalArgumentException("Expected row deletion");
         var request = Request.reopenRow(intent, original.request());
+        if (!original.principal().equals(request.principal())) {
+            throw new SecurityException("Original row mutation principal changed");
+        }
+        request.requireOriginalClosure(JdbcSourceExactClosures.accepted(connection, intent.base().reference())
+                .orElseThrow(() -> new IllegalStateException("Original row deletion lost its accepted closure")));
         var issued = new Issuance(reservation, original.invocation(), request, joined(original, request), false);
         return Optional.of(new RowDeletionStored(issued, original.principal(), original.authorizationScope()));
     }

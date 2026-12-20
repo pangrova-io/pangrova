@@ -358,6 +358,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                             java.nio.channels.Channels.newChannel(bytes), timeout)).isEqualTo(historical);
                     verifyFrozenRows(bytes.toByteArray(), wal.eventId());
                 }
+                if (scenario == Scenario.MERGE_BASE) {
+                    verifyHistoryPolicies(processes, api, datasets, version, next, timeout, wal.eventId());
+                }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 return;
             }
@@ -447,6 +450,59 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     .info("Frozen event execution={} wal={} manifest={} plan={} member={}", original.execution(),
                             wal.sha256(), version.manifestSha256(), replay.planSha256(), replay.memberId());
         }
+    }
+
+    private static void verifyHistoryPolicies(IndependentLocalProcesses processes,
+            IndependentDatasetSnapshotE2ETest.Api api, DatasetClient datasets, DatasetClient.RetainedHistory version,
+            DatasetClient.HistoryProgress latest, Duration timeout, String eventId) throws Exception {
+        var db = processes.metadataDataSource();
+        var table = new org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore(db)
+                .find("events_catalog", "default", "orders").orElseThrow().tableId();
+        var filters = new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(db);
+        var masks = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(db);
+        filters.savePolicy(new org.pangrova.security.api.rowfilter.RowPolicy(0, "hide_events", "events_catalog",
+                "default", "orders", "FALSE", List.of(), true, 1, table));
+        var policy = filters.getPolicies(table).stream().filter(item -> item.policyName().equals("hide_events"))
+                .findFirst().orElseThrow();
+        try {
+            requireHistoryDenied(api, datasets, version, latest.source(), timeout);
+        } finally {
+            filters.deletePolicy(policy.policyId());
+        }
+        masks.saveColumnMask(new org.pangrova.security.api.mask.ColumnMask(0, "mask_events", "events_catalog",
+                "default", "orders", "event_id", "'masked'", List.of(), List.of(), true, table));
+        var mask = masks.getTableMasks("events_catalog", "default", "orders").stream()
+                .filter(item -> item.maskName().equals("mask_events")).findFirst().orElseThrow();
+        try {
+            requireHistoryDenied(api, datasets, version, latest.source(), timeout);
+        } finally {
+            masks.deleteMask(mask.maskId());
+        }
+        assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(latest);
+        var restored = new java.io.ByteArrayOutputStream();
+        var original = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),
+                java.nio.channels.Channels.newChannel(restored), timeout);
+        assertThat(original.indexProgress().baseVersion()).isEqualTo(2);
+        verifyFrozenRows(restored.toByteArray(), eventId);
+    }
+
+    private static void requireHistoryDenied(IndependentDatasetSnapshotE2ETest.Api api, DatasetClient datasets,
+            DatasetClient.RetainedHistory version, DatasetClient.HistorySource latest, Duration timeout)
+            throws Exception {
+        String path = "/v1/training-datasets/retained-history/sources/orders_stream";
+        var bounds = org.pangrova.common.json.JsonMapperFactory.shared().createObjectNode()
+                .put("lastExecutionId", latest.originalCommitExecutionId());
+        for (var rejection : List.of(api.request("GET", path, null), api.request("GET", path + "/progress", null),
+                api.request("POST", path + "/range", bounds))) {
+            assertThat(rejection.statusCode()).as(rejection.body()).isEqualTo(403);
+            assertThat(rejection.body()).doesNotContain(latest.originalCommitExecutionId(),
+                    "committedRows", "committedBytes", "baseRowCount");
+        }
+        var denied = new java.io.ByteArrayOutputStream();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> datasets.exportHistoryStageArrowIpc(
+                version, java.util.Optional.empty(), java.nio.channels.Channels.newChannel(denied), timeout))
+                .isInstanceOf(org.pangrova.common.client.exception.PangrovaClientException.class);
+        assertThat(denied.size()).isZero();
     }
 
     private static String mergeBase(org.pangrova.client.http.PangrovaRestClient client,

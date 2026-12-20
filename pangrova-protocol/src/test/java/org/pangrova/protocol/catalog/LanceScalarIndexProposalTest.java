@@ -297,8 +297,80 @@ class LanceScalarIndexProposalTest {
         assertThat(reopened.candidate().sdkRoster().orElseThrow().segments()).hasSize(3);
         assertThat(reopened.bytes()).isEqualTo(prepared.bytes());
         assertThat(reopened.candidate().outputs()).hasSize(5);
+        verifyThreeSegmentBinding(proposal, reopened, lease);
         assertThatIllegalArgumentException().isThrownBy(() ->
                 LanceScalarIndexEvidence.prepared(request, result.clearSdkSegments().build()));
+    }
+
+    private static void verifyThreeSegmentBinding(LanceScalarIndexProposal proposal,
+            LanceScalarIndexEvidence.Prepared prepared, LanceScalarIndexEvidence.Lease lease) {
+        var outputs = prepared.candidate().outputs().stream()
+                .map(o -> o.verified(ROOT, o.target().acknowledged("original-version"), o.sha256())).toList();
+        var verified = LanceScalarIndexEvidence.requireVerified(prepared, outputs);
+        var observer = new LanceScalarIndexEvidence.Worker("observer",
+                "00000000-0000-0000-0000-000000000010", "00000000-0000-0000-0000-000000000011");
+        var observation = LanceScalarIndexEvidence.observe(prepared, verified, lease, observer, 1024);
+        var wire = observation.wire();
+        var roster = prepared.candidate().sdkRoster().orElseThrow();
+        var members = new java.util.ArrayList<>(verified.indexMembers());
+        members.addAll(proposal.sourceData());
+        var digest = digest(members);
+        var reply = LanceScalarIndexObserveResult.newBuilder().setProposalFingerprint(proposal.fingerprint())
+                .setObserveRequestSha256(sum(ByteString.copyFrom(observation.bytes())))
+                .setPrepareResponseSha256(wire.getPrepareResponseSha256())
+                .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
+                .setStableFieldId(proposal.fieldId()).setFieldName(proposal.fieldName())
+                .setIndexName(proposal.indexName())
+                .setKind(LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE).setIndexedRows(proposal.indexedRows())
+                .setCompleteCoverage(true).setSdkJoined(true).setManifestSha256(wire.getManifest().getContentSha256())
+                .setTransactionSha256(wire.getTransaction().getContentSha256())
+                .setCompleteMembershipSha256(wire.getPrepareResponseSha256().toBuilder()
+                        .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(digest))))
+                .setSdkRosterSha256(wire.getPrepareResponseSha256().toBuilder()
+                        .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(roster.sha256()))))
+                .addAllOriginalDataMembers(wire.getOriginal().getExactReceipts().getObjectsList())
+                .addAllIndexMembers(wire.getIndexMembersList()).build();
+        var result = LanceScalarIndexEvidence.observed(observation, reply);
+        var parent = proposal.source().reference();
+        var accepted = new AcceptedSourceSnapshot(parent.deployment(), parent.tenant(), parent.tableId(),
+                parent.generation(), ROOT, parent.version() + 1, wire.getManifest().getRelativePath(),
+                wire.getManifest().getContentSha256().getDigest().toByteArray(), parent.schemaSha256(),
+                verified.manifest().revision().sizeBytes(), "V2", proposal.fingerprint(),
+                parent.acceptedOriginRevision(), SCOPE);
+        var coverage = LanceScalarIndexEvidence.acceptedCompleteCoverage(accepted, 17, "id",
+                observation.bytes(), result.bytes());
+        var run = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(
+                UUID.randomUUID(), UUID.randomUUID(), "maintenance", 1,
+                LanceCompactionAuthority.version(accepted.tableId(), accepted.version(), 6).token());
+        var table = new org.pangrova.connector.api.metadata.table.TableIdentity("LANCE", accepted.tableId(),
+                ROOT, HexFormat.of().formatHex(accepted.schemaSha256()));
+        var budget = new org.pangrova.connector.api.compaction.CompactionPlan.Budget(1, 4096, 8, 4096, 4096, 8, 4096);
+        var planning = new CompactionPlanningRequest(run, proposal.source().table().key(), table, budget,
+                wire.getOriginal().getCatalog(), wire.getOriginal().getSecurity(), 1);
+        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(accepted), verified.manifest(),
+                members.size(), digest);
+        var source = LanceCompactionAuthority.StageSource.complete(accepted, planning, closure, members);
+        var anchor = LanceScalarIndexEvidence.bindOriginalBTree(source, coverage).btreeContributor().orElseThrow();
+        assertThat(anchor.segment()).isEqualTo(new UUID(0, 2));
+        assertThat(anchor.membershipSha256()).isEqualTo(digest(verified.indexMembers()));
+
+        var member = members.get(2);
+        var target = prepared.candidate().outputs().get(2).target();
+        members.set(2, new CatalogObjectMembership.ExactReceipt(
+                member.uri(), target.acknowledged("different-version"), member.sha256()));
+        var changed = new AcceptedSourceClosure(SourceRetentionIdentity.from(accepted), verified.manifest(),
+                members.size(), digest(members));
+        var replaced = LanceCompactionAuthority.StageSource.complete(accepted, planning, changed, members);
+        org.assertj.core.api.Assertions.assertThatIllegalStateException()
+                .isThrownBy(() -> LanceScalarIndexEvidence.bindOriginalBTree(replaced, coverage))
+                .withMessageContaining("original observed versions");
+    }
+
+    private static String digest(List<CatalogObjectMembership.ExactReceipt> members) {
+        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        var required = members.stream()
+                .map(r -> new CatalogObjectMembership.Required(r.uri(), r.revision().sizeBytes()));
+        return CatalogObjectMembership.verifyExact(scope, required.iterator(), members.iterator()).digest(scope);
     }
 
     private static Checksum sum(ByteString payload) {

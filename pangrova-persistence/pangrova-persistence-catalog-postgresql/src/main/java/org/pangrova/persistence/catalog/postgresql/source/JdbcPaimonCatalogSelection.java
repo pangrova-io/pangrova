@@ -48,8 +48,11 @@ final class JdbcPaimonCatalogSelection {
         if (snapshot.isEmpty() && !head.revision().equals(accepted.revision())) {
             throw new IllegalStateException("Paimon current accepted publication differs from the locked head");
         }
-        JdbcPaimonInitialSchemas.requireAcceptedSeed(c, accepted, head.seed());
-        return Optional.of(new PaimonServingCatalog.Selected(accepted, head.seed(), catalog));
+        var seed = JdbcPaimonInitialSchemas.acceptedSeed(c, accepted);
+        if (head.snapshot() == accepted.snapshot() && !head.seed().equals(seed)) {
+            throw new IllegalStateException("Paimon current SDK declaration differs from the locked head");
+        }
+        return Optional.of(new PaimonServingCatalog.Selected(accepted, seed, catalog));
     }
 
     Optional<PaimonServingCatalog.Initial> initial(Connection c, SourceTableKey key,

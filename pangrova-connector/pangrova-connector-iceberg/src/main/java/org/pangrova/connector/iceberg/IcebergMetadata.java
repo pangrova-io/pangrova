@@ -469,6 +469,13 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public void retireMaterializationOutput(ConnectorSession session, ConnectorTableHandle table,
+            org.pangrova.connector.api.metadata.table.TableIdentity allocation, java.util.OptionalLong snapshot) {
+        requireOrdinaryMutation(session, table);
+        IcebergDdlOperations.retireMaterialization(catalog, (IcebergTableHandle) table, allocation, snapshot);
+    }
+
+    @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
         requireOrdinaryMutation(session, table);
         IcebergDdlOperations.dropTable(catalog, (IcebergTableHandle) table);

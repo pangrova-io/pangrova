@@ -90,37 +90,33 @@ final class JdbcAcceptedLanceIndex {
     /** One full-coverage BTree remap of a directly observed CREATE, tied to the accepted maintenance seal. */
     static Optional<Integer> selectRemappedField(Connection connection, SourceTableKey key,
             AcceptedSourceSnapshot source, String field) throws SQLException {
+        return remapped(connection, key, source, Optional.of(field))
+                .map(LanceScalarIndexEvidence.AcceptedCoverage::fieldId);
+    }
+
+    static Optional<LanceScalarIndexEvidence.AcceptedCoverage> completeBtree(Connection connection,
+            SourceTableKey key, AcceptedSourceSnapshot source) throws SQLException {
+        var direct = find(connection, key, source, Optional.empty(), "CREATE_SCALAR_INDEX");
+        if (direct.isPresent()) return Optional.of(direct.orElseThrow().coverage(source, false));
+        return remapped(connection, key, source, Optional.empty());
+    }
+
+    private static Optional<LanceScalarIndexEvidence.AcceptedCoverage> remapped(Connection connection,
+            SourceTableKey key, AcceptedSourceSnapshot source, Optional<String> field) throws SQLException {
         try (var statement = connection.prepareStatement("""
                 SELECT o.lance_maintenance_index_roster::text AS roster,i.field_id,
                        r.details->>'lance_compaction_index_members_sha256' AS members_sha256
                 FROM managed_source_publications p
-                JOIN managed_source_exact_closure_seals s ON s.fingerprint=p.fingerprint
-                JOIN table_control_maintenance_run r ON r.run_id=CASE
-                    WHEN p.execution_id ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-                    THEN p.execution_id::uuid END
-                JOIN managed_source_prepare_invocations a ON a.invocation_id=s.invocation_id
-                    AND a.fingerprint=p.fingerprint AND a.execution_id=p.execution_id
+                JOIN table_control_maintenance_run r ON r.run_id::text=p.execution_id
                 JOIN iceberg_object_owners o ON o.fingerprint=p.fingerprint
-                    AND o.maintenance_publication_fingerprint=p.fingerprint
                 JOIN managed_source_publications b ON b.fingerprint=p.inherited_membership
-                    AND b.table_id=p.table_id AND b.tenant_id=p.tenant_id AND b.dataset_uri=p.dataset_uri
-                    AND b.catalog_name=p.catalog_name AND b.catalog_incarnation=p.catalog_incarnation
-                    AND b.generation=p.generation
-                    AND b.published_version=p.base_version AND b.state='ACCEPTED'
                 JOIN managed_source_mutation_intents i ON i.execution_id=b.execution_id
-                    AND i.table_id=b.table_id AND i.tenant_id=b.tenant_id AND i.target_version=b.published_version
-                WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.tenant_id=? AND p.schema_name=? AND p.table_name=?
+                WHERE p.fingerprint=? AND p.tenant_id=? AND p.schema_name=? AND p.table_name=?
                     AND p.table_id=? AND p.published_version=? AND p.exact_revision_scope_sha256=?
-                    AND r.state='SUCCEEDED' AND r.details->>'lance_compaction_membership'=p.fingerprint
-                    AND r.details->>'lance_compaction_observer_invocation'=a.invocation_id
-                    AND a.state='DRAINED' AND a.page_index=2
-                    AND a.after_path='_pangrova/maintenance/finalization/observer'
-                    AND a.response_sha256=s.response_sha256
-                    AND o.maintenance_scope_sha256=p.exact_revision_scope_sha256
-                    AND r.details->>'lance_compaction_index_segment'=o.lance_maintenance_index_roster->>'successor'
-                    AND r.details->>'lance_compaction_index_field'=i.field_id::text
-                    AND o.lance_maintenance_index_roster->>'fieldId'=i.field_id::text
-                    AND i.operation='CREATE_SCALAR_INDEX' AND i.source_name=?
+                    AND i.source_name=COALESCE(?,i.source_name) AND p.catalog_name=? AND p.catalog_incarnation=?
+                    AND p.catalog_revision=? AND p.dataset_uri=? AND p.generation=? AND p.manifest_sha256=?
+                    AND p.manifest_relative_path=? AND p.manifest_size=? AND p.schema_sha256=?
+                    AND ordinary_remapped_btree_parent(p)
                 """)) {
             statement.setString(1, source.membershipId());
             statement.setString(2, key.tenant());
@@ -129,7 +125,16 @@ final class JdbcAcceptedLanceIndex {
             statement.setString(5, source.tableId());
             statement.setLong(6, source.version());
             statement.setString(7, source.exactRevisionScopeSha256());
-            statement.setString(8, field);
+            statement.setString(8, field.orElse(null));
+            statement.setString(9, source.deployment().catalog());
+            statement.setString(10, source.deployment().incarnation());
+            statement.setLong(11, source.acceptedOriginRevision());
+            statement.setString(12, source.datasetUri());
+            statement.setLong(13, source.generation());
+            statement.setBytes(14, source.manifestSha256());
+            statement.setString(15, source.manifestRelativePath());
+            statement.setLong(16, source.manifestSize());
+            statement.setBytes(17, source.schemaSha256());
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
                 var roster = decodeRemappedRoster(rows.getString("roster"));
@@ -144,7 +149,8 @@ final class JdbcAcceptedLanceIndex {
                 if (!Sha256Digests.equalSha256(membersSha256, retained.selectedMembershipSha256())) {
                     throw new IllegalStateException("Accepted Lance successor members differ from the sealed digest");
                 }
-                return Optional.of(fieldId);
+                return Optional.of(LanceScalarIndexEvidence.acceptedRemappedCoverage(
+                        source, roster, retained.receipts(), membersSha256));
             }
         }
     }

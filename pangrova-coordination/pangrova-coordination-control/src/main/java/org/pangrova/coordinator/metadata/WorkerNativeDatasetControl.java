@@ -842,7 +842,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, AcceptedSourceSnapshot snapshot,
             java.util.OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
         if (snapshot.datasetUri().startsWith("oss://")) {
-            return withOssMutationRead(session, snapshot, (execution, context, worker) ->
+            return withOssMutationRead(session, snapshot, true, (execution, context, worker) ->
                     scanOriginalOssSelectedManifest(snapshot, afterPartitionId, pageSize, budget,
                             execution, context, worker));
         }
@@ -939,6 +939,16 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
                 .setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent())
                 .setIncludeOriginalFields(includeOriginalFields);
+        if (selection.isPresent() && snapshot.datasetUri().startsWith("oss://")) {
+            var worker = observer.orElseThrow();
+            var query = session.getQueryAuthority().orElseThrow();
+            var owner = mutationLease(query, query.queryId());
+            request.setOriginalOssSelectedOwner(org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner
+                    .newBuilder().setExecutionId(query.queryId()).setExecutionOwner(owner.owner())
+                    .setControlEpoch(owner.epoch()).setWorkerId(worker.workerId())
+                    .setWorker(worker.workerExecutionIdentity().toProto()));
+            request.setDeadlineEpochMs(owner.deadline());
+        }
         selection.ifPresent(request::setDeleteSelection);
         afterPartitionId.ifPresent(request::setAfterPartitionId);
         return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, observer);
@@ -962,9 +972,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     throw new ConnectorException(PangrovaErrorCode.CONNECTOR_SPLIT_LIMIT_REACHED,
                             "Lance retained manifest exceeds the remaining stage metadata byte grant");
                 }
-                NativeRetainedManifestScan.attach(request, snapshot, closure, grant);
+                if (request.hasOriginalOssSelectedOwner()) {
+                    request.setDeadlineEpochMs(Math.min(request.getDeadlineEpochMs(), scanDeadline(budget)));
+                    NativeRetainedManifestScan.attachQualifiedOssSelected(request, snapshot, closure, grant);
+                } else {
+                    NativeRetainedManifestScan.attach(request, snapshot, closure, grant);
+                }
             }
-            long deadline = scanDeadline(budget);
+            long deadline = request.hasOriginalOssSelectedOwner() ? request.getDeadlineEpochMs() : scanDeadline(budget);
             var scan = request.setDeadlineEpochMs(deadline).build();
             var command = command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, scan);
             var worker = observer.map(WorkerNativeDatasetControl::workerEndpoint)
@@ -1005,7 +1020,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     org.pangrova.connector.api.metadata.table.ConnectorTableHandle.STABLE_ROW_ID)) {
                 throw new IllegalArgumentException("Original OSS mutation requires its protected stable target scan");
             }
-            return withOssMutationRead(session, snapshot, (execution, context, worker) ->
+            return withOssMutationRead(session, snapshot, false, (execution, context, worker) ->
                     planOriginalOssSelectedPartition(session, execution, context, worker, partition,
                             snapshot, physicalProjection, limits));
         }
@@ -1500,11 +1515,44 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var query = session.getQueryAuthority().orElseThrow();
         try (var permit = query.enterOperation()) {
             return original.currentOssMutationTarget(key)
-                    .filter(source -> mutationReadWorker(source.reference()).isPresent() && !query.isClosed());
+                    .filter(source -> !query.isClosed() && mutationReadWorker(source.reference(), true).isPresent());
         }
     }
 
-    private Optional<WorkerInfo> mutationReadWorker(AcceptedSourceSnapshot snapshot) {
+    // A selected read or an UPDATE grant alone cannot select a deletion producer or observer.
+    private List<WorkerInfo> ossDeletionWorkers(AcceptedSourceSnapshot snapshot) {
+        if (ossMutation == null || ossSelectedRead == null || rowMutationAuthority.isEmpty()
+                || mutationStorage.isEmpty() || readReceiptAuthority.isEmpty()) return List.of();
+        var mutations = ossMutation.get();
+        var selected = ossSelectedRead.get();
+        if (mutations.isEmpty() || selected.isEmpty()) return List.of();
+        var binding = catalogBinding();
+        return dependencies.workers().get().stream()
+                .filter(worker -> worker.healthState() == HealthState.ACTIVE
+                        && worker.workerExecutionIdentity() != null
+                        && selected.orElseThrow().supports(snapshot, binding, worker.workerExecutionIdentity(),
+                                worker.capabilityInventory())
+                        && mutations.orElseThrow().supportsDeletion(snapshot, binding, worker.workerId(),
+                                worker.workerExecutionIdentity(), worker.capabilityInventory()))
+                .sorted(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .toList();
+    }
+
+    private WorkerInfo ossDeletionProducer(AcceptedSourceSnapshot snapshot) {
+        var workers = ossDeletionWorkers(snapshot);
+        var producer = workers.stream().findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        selectIndependentObserverWorker(workers, workerEndpoint(producer));
+        return producer;
+    }
+
+    private void requireOssDeletionSource(AcceptedSourceSnapshot snapshot) {
+        if (!(sourceCatalog instanceof LanceOrdinaryFileAuthority original)) {
+            throw new IllegalStateException("OSS deletion requires its original catalog authority");
+        }
+        original.requireCurrentOssMutationTarget(snapshot);
+    }
+
+    private Optional<WorkerInfo> mutationReadWorker(AcceptedSourceSnapshot snapshot, boolean metadataOnly) {
         if (ossMutation == null || ossSelectedRead == null) return Optional.empty();
         var write = ossMutation.get();
         var read = ossSelectedRead.get();
@@ -1514,8 +1562,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .filter(worker -> worker.healthState() == HealthState.ACTIVE
                         && read.orElseThrow().supports(snapshot, binding, worker.workerExecutionIdentity(),
                                 worker.capabilityInventory())
-                        && write.orElseThrow().supportsTarget(snapshot, binding, worker.workerId(),
-                                worker.workerExecutionIdentity(), worker.capabilityInventory()))
+                        && (write.orElseThrow().supportsTarget(snapshot, binding, worker.workerId(),
+                                worker.workerExecutionIdentity(), worker.capabilityInventory())
+                            || (metadataOnly && write.orElseThrow().supportsDeletion(snapshot, binding,
+                                    worker.workerId(), worker.workerExecutionIdentity(),
+                                    worker.capabilityInventory()))))
                 .min(Comparator.comparing(WorkerInfo::workerId));
     }
 
@@ -1525,20 +1576,21 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     private <T> T withOssMutationRead(ConnectorSession session, AcceptedSourceSnapshot snapshot,
-            OssMutationRead<T> operation) {
+            boolean metadataOnly, OssMutationRead<T> operation) {
         var query = session.getQueryAuthority().orElseThrow();
         try (var permit = query.enterOperation()) {
             if (!security(session).getTenantId().equals(snapshot.tenant())
                     || !(sourceCatalog instanceof LanceOrdinaryFileAuthority original)) {
                 throw new SecurityException("Original OSS mutation requires its tenant and current catalog");
             }
-            var worker = mutationReadWorker(snapshot).orElseThrow(NativeDatasetWorkerUnavailableException::new);
+            var worker = mutationReadWorker(snapshot, metadataOnly)
+                    .orElseThrow(NativeDatasetWorkerUnavailableException::new);
             var current = original.requireCurrentOssMutationTarget(snapshot);
             var context = readOwner(query.queryId(), security(session), snapshot, current);
             var result = operation.apply(query.queryId(), context, worker);
             requireOwner(context.fencer(), context.anchor(), query.queryId());
             currentOriginalReadWorker(worker);
-            if (query.isClosed() || mutationReadWorker(snapshot).filter(candidate ->
+            if (query.isClosed() || mutationReadWorker(snapshot, metadataOnly).filter(candidate ->
                     candidate.workerExecutionIdentity().equals(worker.workerExecutionIdentity())).isEmpty()) {
                 throw new IllegalStateException("Original OSS mutation reader changed during planning");
             }
@@ -1558,7 +1610,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var authority = session.getQueryAuthority().orElseThrow();
         try (var lease = authority.enterOperation()) {
             var role = ossMutation.get();
-            return role.isPresent() && mutationReadWorker(accepted).isPresent()
+            return role.isPresent() && mutationReadWorker(accepted, false).isPresent()
                     && dependencies.workers().get().stream().anyMatch(worker ->
                     worker.healthState() == HealthState.ACTIVE && role.orElseThrow().supports(accepted,
                             catalogBinding(), LanceWriteOperationCodec.encode(operation), worker.workerId(),
@@ -3250,10 +3302,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         try (var ignored = query.enterOperation()) {
             var principal = security(session);
             var table = base.table().key().table();
+            boolean oss = base.reference().datasetUri().startsWith("oss://");
             if (!principal.getTenantId().equals(base.table().key().tenant())
                     || !receipt.declaration().table().equals(new QualifiedTableName(
                             catalog.name(), table.schema(), table.table()))
-                    || !base.reference().datasetUri().startsWith("s3://")
+                    || (!oss && !base.reference().datasetUri().startsWith("s3://"))
                     || base.reference().exactRevisionScopeSha256().isEmpty()) {
                 throw new IllegalArgumentException("Stable DELETE differs from its original admitted table");
             }
@@ -3274,13 +3327,23 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     throw new IllegalStateException("Original row preparation outcome unknown; no redispatch");
                 }
             } else {
-                var producer = mutationProducer();
+                if (oss) requireOssDeletionSource(base.reference());
+                var producer = oss ? ossDeletionProducer(base.reference()) : mutationProducer();
                 var selection = selection(predicate).setReceipts(
                         NativeDatasetMutationCodec.completeReceipts(base.reference(), sources)).build();
                 lease.requireCurrent().run();
                 var rows = scan(session, base.reference(), OptionalLong.empty(), 1, SplitPlanningBudget.standard(),
                         Optional.of(producer), Optional.of(selection), false).rows().orElseThrow();
                 currentOriginalReadWorker(producer);
+                if (oss) {
+                    requireOssDeletionSource(base.reference());
+                    var active = ossDeletionWorkers(base.reference());
+                    if (active.stream().noneMatch(worker -> workerEndpoint(worker).equals(workerEndpoint(producer))
+                            && worker.workerExecutionIdentity().equals(producer.workerExecutionIdentity()))) {
+                        throw new NativeDatasetWorkerUnavailableException();
+                    }
+                    selectIndependentObserverWorker(active, workerEndpoint(producer));
+                }
                 lease.requireCurrent().run();
                 if (rows.getVisibleRows() != base.table().rows()) {
                     throw new IllegalStateException("Stable DELETE observed another row population");
@@ -3296,9 +3359,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 issued = authority.issueRowDeletion(deletion, request, endpoint.toString(), scope);
             }
             var dispatcher = new RowMutationDispatcher(authority, sources, client);
-            var published = storage.execute(catalog, base.reference(),
+            java.util.function.Function<URI, URI> observer = oss
+                    ? producer -> selectIndependentObserver(ossDeletionWorkers(base.reference()), producer)
+                    : this::independentObservationEndpoint;
+            var published = storage.executeRowDeletion(catalog, base.reference(),
                     (accessor, location) -> dispatcher.complete(deletion, issued, accessor, location,
-                            () -> mutationLease(query, deletion.executionId()), this::independentObservationEndpoint));
+                            () -> mutationLease(query, deletion.executionId()), observer));
             return new StableRowDelete.Completion(URI.create(issued.invocation().workerEndpoint()).getHost(),
                     issued.invocation().invocationId(), published);
         } catch (java.io.IOException failure) {

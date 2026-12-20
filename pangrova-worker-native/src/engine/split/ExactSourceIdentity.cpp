@@ -89,8 +89,13 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     }
     frame(input, "iceberg-warehouse");
     frame(input, split.iceberg_exact_table_root());
-    frame(input, split.file_detail().iceberg().SerializeAsString());
-    frame(input, split.file_detail().schema_evolution().SerializeAsString());
+    if (split.file_detail().has_system_table()) {
+      frame(input, "iceberg-metadata-json-v1");
+      frame(input, split.file_detail().SerializeAsString());
+    } else {
+      frame(input, split.file_detail().iceberg().SerializeAsString());
+      frame(input, split.file_detail().schema_evolution().SerializeAsString());
+    }
   }
   if (split.has_external_iceberg_read()) {
     const auto& external = split.external_iceberg_read();
@@ -495,6 +500,30 @@ ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
       "Exact source receipt requires its Iceberg storage deployment");
   const auto& catalog = split.catalog();
   const auto& detail = split.file_detail();
+  if (detail.has_system_table()) {
+    const auto kind = detail.system_table().kind();
+    std::string_view suffix;
+    switch (kind) {
+      case SystemTableSplitDetail::ICEBERG_SNAPSHOTS: suffix = "$snapshots"; break;
+      case SystemTableSplitDetail::ICEBERG_HISTORY: suffix = "$history"; break;
+      case SystemTableSplitDetail::ICEBERG_REFS: suffix = "$refs"; break;
+      default: throw std::invalid_argument("Unsupported exact Iceberg metadata table");
+    }
+    FileSplitDetail expectedDetail;
+    expectedDetail.set_file_format(FILE_FORMAT_METADATA_JSON);
+    expectedDetail.mutable_system_table()->set_kind(kind);
+    if (!split.has_iceberg_exact_table_root() || receipt.provider() != ExactObjectRevisionRef::PROVIDER_S3 ||
+        !split.source_id().ends_with(suffix) || detail.SerializeAsString() != expectedDetail.SerializeAsString() ||
+        split.data_object_id() != split.opaque_location() || split.source_snapshot() != split.opaque_location() ||
+        split.partition_values_size() != 0 || split.start_offset() != 0 || split.length() == 0 ||
+        split.length() > INT64_MAX || split.length() != receipt.size_bytes()) {
+      throw std::invalid_argument("Exact Iceberg metadata requires the complete accepted JSON object");
+    }
+    const auto expected = requireReceiptIdentity(split, receipt);
+    return {receipt.provider(), split.opaque_location(), receipt.object_key(), receipt.version_id(),
+        receipt.scope_sha256(), catalog.SerializeAsString(), expected, receipt.size_bytes(),
+        split.iceberg_exact_table_root()};
+  }
   const auto& iceberg = detail.iceberg();
   if (!split.has_file_detail() || !detail.has_iceberg() || detail.has_scan_partition()
       || detail.has_physical_file_scan() || detail.has_schema_descriptor_ref() || detail.index_eval_hints_size() != 0

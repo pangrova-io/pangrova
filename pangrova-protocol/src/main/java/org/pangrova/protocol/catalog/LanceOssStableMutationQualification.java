@@ -41,6 +41,18 @@ public record LanceOssStableMutationQualification(Set<String> cohorts, String na
     public boolean supports(AcceptedSourceSnapshot source, CatalogExecutionBinding catalog,
             LanceWriteOperation operation, String workerId, WorkerExecutionIdentity worker,
             CapabilityInventory inventory) {
+        if (!LanceOrdinaryPublication.updatesStableRows(operation)) return false;
+        return supports(source, catalog, operation.name(), workerId, worker, inventory);
+    }
+
+    /** Stable DELETE needs its own release. UPDATE and MERGE never imply it. */
+    public boolean supportsDeletion(AcceptedSourceSnapshot source, CatalogExecutionBinding catalog,
+            String workerId, WorkerExecutionIdentity worker, CapabilityInventory inventory) {
+        return supports(source, catalog, "DELETE_ROWS", workerId, worker, inventory);
+    }
+
+    private boolean supports(AcceptedSourceSnapshot source, CatalogExecutionBinding catalog, String operation,
+            String workerId, WorkerExecutionIdentity worker, CapabilityInventory inventory) {
         if (worker == null || inventory == null
                 || !CanonicalProtocolIdentity.current().equals(inventory.getProtocol())
                 || !Sha256Digests.equalSha256(nativeInventorySha256,
@@ -57,9 +69,23 @@ public record LanceOssStableMutationQualification(Set<String> cohorts, String na
     /** Version itself is sealed per task by the original manifest receipt and publication CAS. */
     public static String cohort(AcceptedSourceSnapshot source, CatalogExecutionBinding catalog,
             LanceWriteOperation operation, String workerId, WorkerExecutionIdentity worker) {
+        if (!LanceOrdinaryPublication.updatesStableRows(operation)) {
+            throw new IllegalArgumentException("Expected UPDATE or MERGE");
+        }
+        return cohort(source, catalog, operation.name(), workerId, worker);
+    }
+
+    /** Bind the qualified deletion producer or its independent observer to one live Worker. */
+    public static String deleteCohort(AcceptedSourceSnapshot source, CatalogExecutionBinding catalog,
+            String workerId, WorkerExecutionIdentity worker) {
+        return cohort(source, catalog, "DELETE_ROWS", workerId, worker);
+    }
+
+    private static String cohort(AcceptedSourceSnapshot source, CatalogExecutionBinding catalog, String operation,
+            String workerId, WorkerExecutionIdentity worker) {
         SourceSnapshotCodec.encode(source, catalog);
         var root = StorageObjectScope.canonical("oss", source.datasetUri());
-        if (!LanceOrdinaryPublication.updatesStableRows(operation) || source.version() <= 0
+        if (source.version() <= 0
                 || workerId.isBlank() || root.getRawPath().length() <= 1 || source.datasetUri().endsWith("/")
                 || !Sha256Digests.isSha256Hex(source.exactRevisionScopeSha256())
                 || source.acceptedOriginRevision() != catalog.getCatalogRevision()
@@ -70,7 +96,7 @@ public record LanceOssStableMutationQualification(Set<String> cohorts, String na
         for (var value : List.of("pangrova-lance-oss-stable-row-mutation-v1",
                 Sha256Digests.sha256Hex(catalog.toByteArray()), source.tenant(), source.tableId(),
                 Long.toString(source.generation()), source.datasetUri(), source.exactRevisionScopeSha256(),
-                operation.name(), HexFormat.of().formatHex(source.schemaSha256()), workerId,
+                operation, HexFormat.of().formatHex(source.schemaSha256()), workerId,
                 worker.admissionDomainId(), worker.incarnationId())) {
             Sha256Digests.updateUtf8Frame(digest, value);
         }

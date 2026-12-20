@@ -199,6 +199,45 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             throw new IllegalArgumentException("Expected fixed write-only append or primary-key MOW declaration");
         }
         requireIssuedSchema(schema, tableRoot);
+        return declaration(schema, tableRoot);
+    }
+
+    @Override public PaimonInitialSchema addUnpublishedBigint(PaimonRetainedPublication.Root root,
+            PaimonInitialSchema current, String column) {
+        var before = metadataSchema(root, current, false);
+        if (before.id() != 0 || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(before)
+                || !"s3".equals(java.net.URI.create(root.scope().tableRoot()).getScheme())
+                || !column.matches("[A-Za-z_][A-Za-z0-9_]{0,127}")
+                || before.fields().stream().anyMatch(field -> field.name().equalsIgnoreCase(column))) {
+            throw new IllegalArgumentException("Expected an unpublished S3 fixed primary-key schema and a new field");
+        }
+        TableSchema next;
+        try {
+            next = org.apache.paimon.schema.SchemaManager.generateTableSchema(before,
+                    List.of(org.apache.paimon.schema.SchemaChange.addColumn(column,
+                            org.apache.paimon.types.DataTypes.BIGINT())),
+                    new org.apache.paimon.utils.LazyField<>(() -> false),
+                    new org.apache.paimon.utils.LazyField<>(
+                            () -> org.apache.paimon.catalog.Identifier.create(root.schema(), root.table())));
+        } catch (org.apache.paimon.catalog.Catalog.ColumnAlreadyExistException
+                | org.apache.paimon.catalog.Catalog.ColumnNotExistException invalid) {
+            throw new IllegalArgumentException("Paimon rejected the new field", invalid);
+        }
+        int width = before.fields().size();
+        if (next.id() != 1 || !next.options().equals(before.options())
+                || !next.primaryKeys().equals(before.primaryKeys())
+                || !next.partitionKeys().equals(before.partitionKeys())
+                || next.fields().size() != width + 1 || !next.fields().subList(0, width).equals(before.fields())
+                || !next.fields().get(width).name().equals(column)
+                || !next.fields().get(width).type().equals(org.apache.paimon.types.DataTypes.BIGINT())
+                || next.fields().get(width).id() <= before.highestFieldId()) {
+            throw new IllegalStateException("Paimon successor is not an additive nullable field");
+        }
+        requireIssuedSchema(next, root.scope().tableRoot());
+        return declaration(next, root.scope().tableRoot());
+    }
+
+    private static PaimonInitialSchema declaration(TableSchema schema, String tableRoot) {
         // The SDK builder and decoder can iterate options in different orders. Freeze
         // the SDK-reopenable wire once, before enrollment, never rewrite a retained seed.
         String json = JsonSerdeUtil.toJson(TableSchema.fromJson(JsonSerdeUtil.toJson(schema)));

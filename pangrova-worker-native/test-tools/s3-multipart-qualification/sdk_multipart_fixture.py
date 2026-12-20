@@ -1,13 +1,11 @@
 """Ordinary positive S3 multipart wire fixture for the actual pinned AWS C++ SDK."""
 import base64
 import http.server
+import importlib.util
 import os
 from pathlib import Path
-import ssl
 import subprocess
 import sys
-import tempfile
-import threading
 from urllib.parse import parse_qs, urlsplit
 import xml.etree.ElementTree as ET
 import zlib
@@ -189,68 +187,48 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
 
 def main(binary, readback):
-    with tempfile.TemporaryDirectory(prefix="pangrova-s3-multipart-") as directory:
-        cert = Path(directory) / "certificate.pem"
-        ca = Path(directory) / "ca.pem"
-        ca_key = Path(directory) / "ca.key"
-        csr = Path(directory) / "server.csr"
-        ext = Path(directory) / "server.ext"
-        key = Path(directory) / "key.pem"
-        # A private trust root and a normal signed endpoint certificate are
-        # trusted by both actual SDKs only for this fixture process.
-        ext.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\n"
-                       "basicConstraints=critical,CA:FALSE\n"
-                       "keyUsage=critical,digitalSignature,keyEncipherment\n"
-                       "extendedKeyUsage=serverAuth\n")
-        for command in [
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-             "-subj", "/CN=Pangrova local fixture CA", "-addext", "basicConstraints=critical,CA:TRUE",
-             "-keyout", str(ca_key), "-out", str(ca)],
-            ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
-             "-keyout", str(key), "-out", str(csr)],
-            ["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
-             "-CAcreateserial", "-days", "1", "-extfile", str(ext), "-out", str(cert)]]:
-            subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    path = Path(__file__).resolve().parents[1] / "oss-range-qualification" / "loopback_tls.py"
+    spec = importlib.util.spec_from_file_location("multipart_loopback_tls", path)
+    tls = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tls)
+
+    server = None
+
+    def configure(service):
+        nonlocal server
+        server = service
         server.operations = []
         server.errors = []
         server.parts = {}
         server.part_bodies = {}
         server.versions = {}
         server.canceled = False
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            # Both production clients use the same Worker process trust setting.
-            env = dict(os.environ, AWS_EC2_METADATA_DISABLED="true", PANGROVA_NATIVE_S3_CA_BUNDLE=str(ca))
-            command = [binary, f"https://127.0.0.1:{server.server_port}"]
-            invalid = subprocess.run(command, env=dict(env, PANGROVA_NATIVE_S3_CA_BUNDLE="relative.pem"),
-                                     capture_output=True, timeout=15)
-            check(invalid.returncode == 2 and b"Invalid Native S3 Worker CA bundle" in invalid.stderr,
-                  "SDK accepted an invalid Worker trust path")
-            result = subprocess.run(command, env=env, timeout=45)
-            check(not server.errors, server.errors)
-            check(result.returncode == 0, f"actual SDK returned {result.returncode}")
-            expected = ["versioning", f"init:{FIRST}", f"part:{FIRST}:1", f"part:{FIRST}:2", f"complete:{FIRST}",
-                        f"policy:{FIRST}:original-provider-version",
-                        "versioning", f"init:{KMS}", f"part:{KMS}:1", f"complete:{KMS}",
-                        f"policy:{KMS}:kms-provider-version",
-                        f"policy:{KMS}:kms-provider-version",
-                        "versioning", f"init:{CANCELED}", "abort", "observe-aborted"]
-            if readback:
-                expected += [f"head:{FIRST}:original-provider-version",
-                             f"get:{FIRST}:original-provider-version:0-{8 * 1024 * 1024 - 1}",
-                             f"get:{FIRST}:original-provider-version:{8 * 1024 * 1024}-{8 * 1024 * 1024 + 136}",
-                             f"head:{KMS}:kms-provider-version", f"get:{KMS}:kms-provider-version:0-136"]
-            check(server.operations == expected, f"actual ordered SDK operations: {server.operations}")
-            print("PASS actual S3 wire operations: versioning3 init3 parts3 complete2 abort1 observe1 (AES256 and KMS)")
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join()
+
+    with tls.server(Fixture, configure, s3=True) as (port, ca):
+        env = dict(os.environ, AWS_EC2_METADATA_DISABLED="true", **tls.s3_environment(ca))
+        command = [binary, f"https://127.0.0.1:{port}"]
+        invalid = subprocess.run(command, env=dict(env, PANGROVA_NATIVE_S3_CA_BUNDLE="relative.pem"),
+                                 capture_output=True, timeout=15)
+        check(invalid.returncode == 2 and b"Invalid Native S3 Worker CA bundle" in invalid.stderr,
+              "SDK accepted an invalid Worker trust path")
+        check(server.handshakes == 0 and not server.operations, "invalid CA reached loopback storage")
+        result = subprocess.run(command, env=env, timeout=45)
+        check(not server.errors, server.errors)
+        check(result.returncode == 0, f"actual SDK returned {result.returncode}, "
+              f"TLS handshakes={server.handshakes}, operations={server.operations}")
+        expected = ["versioning", f"init:{FIRST}", f"part:{FIRST}:1", f"part:{FIRST}:2", f"complete:{FIRST}",
+                    f"policy:{FIRST}:original-provider-version",
+                    "versioning", f"init:{KMS}", f"part:{KMS}:1", f"complete:{KMS}",
+                    f"policy:{KMS}:kms-provider-version",
+                    f"policy:{KMS}:kms-provider-version",
+                    "versioning", f"init:{CANCELED}", "abort", "observe-aborted"]
+        if readback:
+            expected += [f"head:{FIRST}:original-provider-version",
+                         f"get:{FIRST}:original-provider-version:0-{8 * 1024 * 1024 - 1}",
+                         f"get:{FIRST}:original-provider-version:{8 * 1024 * 1024}-{8 * 1024 * 1024 + 136}",
+                         f"head:{KMS}:kms-provider-version", f"get:{KMS}:kms-provider-version:0-136"]
+        check(server.operations == expected, f"actual ordered SDK operations: {server.operations}")
+        print("PASS actual S3 wire operations: versioning3 init3 parts3 complete2 abort1 observe1 (AES256 and KMS)")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,8 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.coordinator.file.importing.StageImportJobService;
 import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.common.client.stage.StageImportRetirement;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -39,9 +41,25 @@ public final class StageImportsResource {
     private static final TypeReference<Map<String, Object>> REQUEST = new TypeReference<>() {};
     private final StageImportJobService service;
     private final TenantResolver tenants;
+    private final Retirement retirement;
+
+    /** Bound only by the installation with a separate signed FILE retirement role. */
+    @FunctionalInterface
+    public interface Retirement {
+        StageImportRetirement retire(UUID importId, String manifestSha256, String sourceSha256, String tenant,
+                UserIdentity actor) throws java.io.IOException;
+    }
 
     /** Only governed imports or an explicitly enabled, fully qualified exact writer may serve clients. */
     public StageImportsResource(StageImportJobService service, TenantResolver tenants) {
+        this(service, tenants, (id, manifest, source, tenant, actor) -> {
+            throw new AuthorizationDeniedException("Stage retirement is unavailable");
+        });
+    }
+
+    /** Bind the current import service to its separately qualified, owner-only retirement operation. */
+    public StageImportsResource(StageImportJobService service, TenantResolver tenants, Retirement retirement) {
+        this.retirement = Objects.requireNonNull(retirement);
         this.service = Objects.requireNonNull(service);
         if (!service.publicImportEnabled()) {
             throw new IllegalArgumentException("Private exact Stage cannot expose a public import resource");
@@ -78,6 +96,27 @@ public final class StageImportsResource {
         var actor = actor(context);
         return response(Response.ok(service.describeSources(uuid(id), actor.tenantId(), actor.identity(),
                 offset, limit)));
+    }
+
+    /** Request one displaced candidate by its original logical receipt. A selected FILE is never eligible. */
+    @POST
+    @Path("/{importId}/retire-displaced")
+    public Response retireDisplaced(@PathParam("importId") String id, JsonNode body,
+            @Context ContainerRequestContext context) {
+        var actor = actor(context);
+        if (body == null || !body.isObject() || body.size() != 2) {
+            throw new IllegalArgumentException("Expected original Stage manifest and source digests");
+        }
+        String manifest = body.path("manifestSha256").textValue();
+        String source = body.path("sourceSha256").textValue();
+        Sha256Digests.requireSha256(manifest, "Stage manifest");
+        Sha256Digests.requireSha256(source, "Stage source");
+        try {
+            return response(Response.ok(retirement.retire(uuid(id), manifest, source, actor.tenantId(),
+                    actor.identity())));
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("Exact Stage retirement outcome is unconfirmed", failure);
+        }
     }
 
     /** Records cancellation intent; an accepted response is not a physical-drain acknowledgement. */

@@ -15,6 +15,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.function.Consumer;
 
 /** Stores only an already-started original ordinary provider version, including after its execution lease. */
 public final class JdbcLanceOrdinaryAcknowledgements {
@@ -26,10 +28,42 @@ public final class JdbcLanceOrdinaryAcknowledgements {
 
     /** The existing verified Worker transport is the caller; never reserve, START, VERIFY or publish here. */
     public ExactObjectRevision retain(LanceOrdinaryAcknowledgement evidence) {
+        Receipt retained = JdbcObjectAcknowledgement.record(
+                recorded -> transact(evidence, (c, slot) -> {
+                    if (slot.state() == CatalogWriteObjectState.STARTED) {
+                        acknowledge(c, slot.id(), evidence.revision());
+                    } else {
+                        slot.requireRetained(evidence.revision());
+                    }
+                }, recorded),
+                () -> transact(evidence, (c, slot) -> slot.requireRetained(evidence.revision()), ignored -> {}));
+        return retained.revision();
+    }
+
+    private record Receipt(UUID slot, ExactObjectRevision revision) {}
+
+    private record Slot(UUID id, CatalogWriteObjectState state, String version) {
+        void requireRetained(ExactObjectRevision revision) {
+            if ((state != CatalogWriteObjectState.ACKNOWLEDGED && state != CatalogWriteObjectState.VERIFIED)
+                    || !revision.versionId().equals(version)) {
+                throw new IllegalStateException("Original provider acknowledgement differs from its retained version");
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface SlotAction {
+        void apply(Connection connection, Slot slot) throws SQLException;
+    }
+
+    private Receipt transact(LanceOrdinaryAcknowledgement evidence, SlotAction action, Consumer<Receipt> recorded) {
         try (var c = connections.open()) {
             c.setAutoCommit(false);
             try {
-                var result = retain(c, evidence);
+                var slot = original(c, evidence);
+                action.apply(c, slot);
+                var result = new Receipt(slot.id(), evidence.revision());
+                recorded.accept(result);
                 c.commit();
                 return result;
             } catch (SQLException | RuntimeException failure) {
@@ -45,7 +79,18 @@ public final class JdbcLanceOrdinaryAcknowledgements {
         }
     }
 
-    private static ExactObjectRevision retain(Connection c, LanceOrdinaryAcknowledgement evidence) throws SQLException {
+    private static void acknowledge(Connection c, UUID slot, ExactObjectRevision revision) throws SQLException {
+        try (var update = c.prepareStatement("UPDATE write_commit_reserved_objects "
+                + "SET state='ACKNOWLEDGED',object_version=? WHERE reservation=? AND state='STARTED'")) {
+            update.setString(1, revision.versionId());
+            update.setObject(2, slot);
+            if (update.executeUpdate() != 1) {
+                throw new IllegalStateException("Original started acknowledgement lost its reservation");
+            }
+        }
+    }
+
+    private static Slot original(Connection c, LanceOrdinaryAcknowledgement evidence) throws SQLException {
         // Preserve the existing physical owner-before-slot lock order.
         try (var owner = c.prepareStatement("SELECT fingerprint FROM iceberg_object_owners "
                 + "WHERE fingerprint=? AND worker_write_issuance_event IS NOT NULL FOR SHARE")) {
@@ -76,26 +121,10 @@ public final class JdbcLanceOrdinaryAcknowledgements {
             try (var row = read.executeQuery()) {
                 if (!row.next()) throw new IllegalStateException("No retained original ordinary acknowledgement slot");
                 requireOriginal(row, evidence);
-                var slot = row.getObject("reservation", java.util.UUID.class);
-                var state = CatalogWriteObjectState.valueOf(row.getString("state"));
-                String retainedVersion = row.getString("object_version");
+                var slot = new Slot(row.getObject("reservation", UUID.class),
+                        CatalogWriteObjectState.valueOf(row.getString("state")), row.getString("object_version"));
                 if (row.next()) throw new IllegalStateException("Ambiguous original ordinary acknowledgement");
-                if (state == CatalogWriteObjectState.STARTED) {
-                    try (var update = c.prepareStatement("UPDATE write_commit_reserved_objects "
-                            + "SET state='ACKNOWLEDGED',object_version=? WHERE reservation=? AND state='STARTED'")) {
-                        update.setString(1, evidence.revision().versionId());
-                        update.setObject(2, slot);
-                        if (update.executeUpdate() != 1) {
-                            throw new IllegalStateException("Original started acknowledgement lost its reservation");
-                        }
-                    }
-                } else if (!(state == CatalogWriteObjectState.ACKNOWLEDGED
-                        || state == CatalogWriteObjectState.VERIFIED)
-                        || !evidence.revision().versionId().equals(retainedVersion)) {
-                    throw new IllegalStateException(
-                            "Original provider acknowledgement differs from its retained version");
-                }
-                return evidence.revision();
+                return slot;
             }
         }
     }

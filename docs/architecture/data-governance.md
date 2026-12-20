@@ -35,8 +35,8 @@ UUID currently found at its name is not a supported migration.
 These ownership checks do not qualify actual data evaluation or candidate-write
 validation. Production bootstrap rejects attempted checks without an authorized
 data-plane query runner; definition validity cannot produce a passing result.
-The installed Native runner reads committed data. Validation against an unpublished
-write candidate remains open.
+The Native runner reads committed data. The write gate can also check the
+literal append inputs described in the write validation section below.
 
 ## Quality read contract and execution identity
 
@@ -340,6 +340,20 @@ rule and a rule owned by someone else produce the same error. New checks
 stop and any previously started check can finish recording its results.
 Creating the same name again assigns a new rule ID.
 
+RUN also returns two VARCHAR columns. `rule_sha256` identifies the executed
+definition, including its owner, stable table UUID and timestamps. `source_version`
+is the numeric target revision observed by the completed count query, including
+when the count finds no violations. A nonnumeric metadata location stays private
+and this column is NULL. Sampling requires the same source revisions.
+
+An explicitly empty table has no numeric snapshot before its first insert.
+The count must return zero rows evaluated and no samples. The authorized plan
+must bind the same single physical target as empty, and completed lineage
+must identify that target without any dispatched revision. Only then can
+the runner record an empty source map and a NULL version. A missing revision
+on an ordinary scan still rejects the check. The first literal insert remains
+subject to the candidate check.
+
 ### 4.3 Quality Rule Storage
 
 `org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore` owns the
@@ -348,6 +362,16 @@ single owner of the store, while metadata decorates it with the stable
 table-identity projection (`org.pangrova.metadata.governance`). V53 converges the old
 CDC-prefixed tables into this authority. Rule definitions may be updated;
 execution results append history. During Coordinator assembly, the PostgreSQL provider checks that the canonical rule, identity and result relations resolve before exposing the store. The check reads no rows and creates no schema objects.
+
+V382 records each measured SQL result with its exact UTF-8 JSON
+`rule_definition`, `rule_sha256`, the complete `source_snapshots` map from the
+read and an `includes_append` flag. A true flag includes the additional verified
+literal input in the counts. The version still describes the committed read.
+A delayed result keeps its captured definition even if DROP completes first.
+The database checks the digest and identifiers and rejects updates to versioned
+rows. Results without SQL evidence carry NULL in all four fields. Restrict access
+to this audit table because it contains predicates, principal names and physical
+source identities. RUN only returns measurements authorized for its caller.
 
 V363 scopes rule-name uniqueness to the stable table UUID and execution tenant.
 Two tenants sharing a table can each define a rule named `positive`. Within
@@ -391,7 +415,12 @@ CREATE TABLE IF NOT EXISTS quality_check_results (
     total_rows         BIGINT        NOT NULL DEFAULT 0,
     failed_rows        BIGINT        NOT NULL DEFAULT 0,
     execution_time_ms  BIGINT        NOT NULL DEFAULT 0,
-    error_message      TEXT
+    error_message      TEXT,
+    table_id           UUID,
+    rule_definition    TEXT,
+    rule_sha256        TEXT,
+    source_snapshots   JSONB,
+    includes_append    BOOLEAN
 );
 ```
 

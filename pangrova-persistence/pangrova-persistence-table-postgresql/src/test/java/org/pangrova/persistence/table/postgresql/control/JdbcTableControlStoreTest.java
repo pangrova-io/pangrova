@@ -167,6 +167,45 @@ class JdbcTableControlStoreTest extends ContainerTestBase {
         assertThat(store.matchesCurrentReadOwner(owner)).isFalse();
     }
 
+    @Test
+    void externalAndPhysicalNamesAreMutuallyExclusiveAcrossStoreReopens() throws SQLException {
+        var owner = readOwner();
+        var newcomer = managed("events").toBuilder().catalogIncarnationId(owner.catalogIncarnationId())
+                .catalogRevision(7L).build();
+        try (var connection = dataSource.getConnection(); var sql = connection.createStatement();
+                var external = connection.prepareStatement("""
+                        INSERT INTO external_source_registrations
+                        SELECT name,incarnation_id,'team_a','db',?,?,'oss://bucket/external/table',1,
+                            decode(repeat('00',32),'hex'),decode(repeat('11',32),'hex'),decode('ab','hex'),revision
+                        FROM catalog_definitions WHERE name='cat'
+                        """)) {
+            sql.executeUpdate("""
+                    UPDATE catalog_definitions SET properties='{"external_read_root":"oss://bucket/external"}'
+                    WHERE name='cat'
+                    """);
+            sql.executeUpdate("""
+                    INSERT INTO managed_source_schemas
+                    SELECT name,incarnation_id,'team_a','db' FROM catalog_definitions WHERE name='cat'
+                    """);
+            external.setString(1, "orders");
+            external.setString(2, "prior");
+            assertThatThrownBy(external::executeUpdate).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("conflicting registration");
+            external.setString(1, "events");
+            external.setString(2, "next");
+            assertThat(external.executeUpdate()).isOne();
+            var reopened = new JdbcTableControlStore(dataSource);
+            assertThat(reopened.hasExternalSdkName("cat", "db", "events")).isTrue();
+            assertThatThrownBy(() -> reopened.save(newcomer))
+                    .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
+            assertThat(store.findById(newcomer.tableId())).isEmpty();
+            sql.executeUpdate("DELETE FROM external_source_registrations WHERE registration_id='next'");
+            assertThat(reopened.hasExternalSdkName("cat", "db", "events")).isFalse();
+            store.save(newcomer);
+            assertThat(reopened.find("cat", "db", "events")).contains(newcomer);
+        }
+    }
+
     private TableControlRecord readOwner() throws SQLException {
         String incarnation = UUID.randomUUID().toString();
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""

@@ -25,6 +25,9 @@ public interface TableControlStore {
 
     Optional<TableControlRecord> findById(UUID tableId);
 
+    /** Checks the current shared SDK name against all tenant-scoped external registrations. */
+    boolean hasExternalSdkName(String catalog, String schema, String table);
+
     /** Existing durable original CREATE intent protects its isolated name against ordinary re-registration. */
     default boolean hasPendingOriginalCreate(UUID tableId) { return false; }
 

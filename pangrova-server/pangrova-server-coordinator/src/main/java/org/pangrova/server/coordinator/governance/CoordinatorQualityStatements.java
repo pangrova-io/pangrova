@@ -3,6 +3,8 @@ package org.pangrova.server.coordinator.governance;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import java.util.function.Function;
 import org.pangrova.governance.api.quality.QualityRuleExecutor;
+import org.pangrova.governance.api.quality.QualityCheckResult;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.PermissionChecker;
 import org.pangrova.governance.api.enums.QualityQueryType;
@@ -43,11 +45,13 @@ public final class CoordinatorQualityStatements {
             "check_expression", PangrovaType.VARCHAR, "severity", PangrovaType.VARCHAR,
             "message", PangrovaType.VARCHAR, "enabled", PangrovaType.BOOLEAN, "schedule", PangrovaType.VARCHAR);
     private static final List<String> CHECK_COLUMNS = List.of("rule_id", "rule_name", "table_id", "passed",
-            "total_rows", "failed_rows", "execution_time_ms", "error_message");
+            "total_rows", "failed_rows", "execution_time_ms", "error_message",
+            "rule_sha256", "source_version");
     private static final Map<String, PangrovaType> CHECK_TYPES = Map.of("rule_id", PangrovaType.BIGINT,
             "rule_name", PangrovaType.VARCHAR, "table_id", PangrovaType.VARCHAR, "passed", PangrovaType.BOOLEAN,
             "total_rows", PangrovaType.BIGINT, "failed_rows", PangrovaType.BIGINT,
-            "execution_time_ms", PangrovaType.BIGINT, "error_message", PangrovaType.VARCHAR);
+            "execution_time_ms", PangrovaType.BIGINT, "error_message", PangrovaType.VARCHAR,
+            "rule_sha256", PangrovaType.VARCHAR, "source_version", PangrovaType.VARCHAR);
 
     private final GovernanceContext governance;
     private final CatalogRegistry catalogs;
@@ -114,8 +118,20 @@ public final class CoordinatorQualityStatements {
                         .put("passed", new ColumnValue.BooleanValue(result.passed()))
                         .putLong("total_rows", result.totalRows()).putLong("failed_rows", result.failedRows())
                         .putLong("execution_time_ms", result.executionTimeMs())
-                        .putString("error_message", result.errorMessage()).build()).toList();
+                        .putString("error_message", result.errorMessage())
+                        .putString("rule_sha256", result.measurement() == null
+                                ? null : result.measurement().definitionSha256())
+                        .putString("source_version", sourceVersion(result.measurement())).build()).toList();
         return new StatementResult(rows, CHECK_COLUMNS, null, StatementCategory.MAINTENANCE, CHECK_TYPES);
+    }
+
+    private static String sourceVersion(QualityCheckResult.Measurement measured) {
+        if (measured == null) return null;
+        var rule = measured.rule();
+        var key = PlanningSnapshotSelectors.tableKey(rule.catalogName(), rule.schemaName(), rule.tableName());
+        var source = measured.sources().get(key);
+        // SourceSnapshot can also carry a private metadata location. Only expose numeric selectors.
+        return source != null && source.identity().matches("[1-9][0-9]{0,18}") ? source.identity() : null;
     }
 
     private RuleScope authorize(DataQualityStatement statement, QuerySession session) {

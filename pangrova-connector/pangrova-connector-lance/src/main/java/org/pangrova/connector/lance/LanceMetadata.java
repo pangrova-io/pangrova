@@ -688,7 +688,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
             StableRowDelete predicate, org.pangrova.connector.api.commit.WriteAuthorizationReceipt authority) {
         var selected = requireTable(session, table);
         if (selected.plannedDeleteMode() != org.pangrova.connector.api.enums.DeleteMutationMode.STABLE_ROWS) {
-            throw new UnsupportedOperationException("Stable DELETE requires a published ordinary S3 table");
+            throw new UnsupportedOperationException("Stable DELETE requires a qualified published ordinary table");
         }
         if (predicate instanceof StableRowDelete.BigintEquality eq
                 && selected.columns().stream().noneMatch(c -> c.name().equals(eq.field())
@@ -697,25 +697,30 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         }
         var owner = session.getQueryAuthority().orElseThrow();
         try (var ignored = owner.enterOperation()) {
-            var accepted = store.get().loadSnapshot(selected);
-            if (!selected.equals(accepted.table()) || accepted.reference().exactRevisionScopeSha256().isEmpty()) {
+            var accepted = selected.datasetUri().startsWith("oss://")
+                    ? snapshots.currentOssMutationTarget(session, selected.table())
+                            .map(current -> new LanceCatalogStore.Snapshot(
+                                    current.table(), current.publication().orElseThrow())).orElseThrow()
+                    : store.get().loadSnapshot(selected);
+            var original = accepted.reference();
+            if (!selected.equals(accepted.table()) || original.exactRevisionScopeSha256().isEmpty()) {
                 throw new IllegalStateException("DELETE requires the original exact retained table");
             }
-            var base = new SourceSnapshot(LanceCatalogStore.state(selected), accepted.reference());
+            var base = new SourceSnapshot(LanceCatalogStore.state(selected), original);
             var completed = nativeControl().deleteStableRows(session, base, predicate, authority,
                     remaining -> LanceCatalogStore.state(afterDelete(selected, remaining)));
             var observed = LanceCatalogStore.decode(completed.snapshot().table());
             var expected = observed.rowCount() == selected.rowCount() ? selected
                     : afterDelete(selected, observed.rowCount());
             var reference = completed.snapshot().reference();
-            if (!observed.equals(expected) || !reference.deployment().equals(accepted.reference().deployment())
+            if (!observed.equals(expected) || !reference.deployment().equals(original.deployment())
                     || !reference.tableId().equals(selected.tableId()) || reference.version() != observed.version()
                     || reference.generation() != base.table().generation()
                     || !reference.datasetUri().equals(selected.datasetUri())
                     || !reference.tenant().equals(selected.tenantId())
-                    || !reference.exactRevisionScopeSha256().equals(accepted.reference().exactRevisionScopeSha256())
+                    || !reference.exactRevisionScopeSha256().equals(original.exactRevisionScopeSha256())
                     || !java.security.MessageDigest.isEqual(reference.schemaSha256(), selected.schemaFence())
-                    || (observed.version() == selected.version()) != reference.equals(accepted.reference())) {
+                    || (observed.version() == selected.version()) != reference.equals(original)) {
                 throw new IllegalStateException("Stable DELETE did not return its accepted revision");
             }
             return completed;

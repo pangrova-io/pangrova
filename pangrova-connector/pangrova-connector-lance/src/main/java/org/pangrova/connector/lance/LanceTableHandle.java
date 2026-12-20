@@ -60,7 +60,7 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
                 && !LanceRealtimeTableDeclaration.declared(properties);
     }
 
-    // Exact row deletion and index publication have a narrower scope than identity protection.
+    // Stable row take and index publication have a narrower scope than identity protection.
     boolean publishedOrdinaryS3() {
         return datasetUri.startsWith("s3://") && requiresStableRowIdentity();
     }
@@ -78,7 +78,8 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
     }
 
     @Override public DeleteMutationMode plannedDeleteMode() {
-        return publishedOrdinaryS3() ? DeleteMutationMode.STABLE_ROWS : DeleteMutationMode.COPY_ON_WRITE;
+        return publishedOrdinaryS3() || (datasetUri.startsWith("oss://") && stableIdentityProjection())
+                ? DeleteMutationMode.STABLE_ROWS : DeleteMutationMode.COPY_ON_WRITE;
     }
 
     @Override public List<LanceColumn> columns() { return List.copyOf(columns); }

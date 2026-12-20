@@ -231,7 +231,54 @@ class StageImportClientTest {
                     IMPORT, STAGE, TABLE, StageSourceSelection.discoverCurrent(List.of("a.txt")))))
                     .isInstanceOf(PangrovaClientException.class);
             assertThatThrownBy(() -> stage.cancel(IMPORT)).isInstanceOf(PangrovaClientException.class);
-            assertThat(calls).containsExactly("POST", "DELETE");
+            assertThatThrownBy(() -> stage.retireDisplaced(IMPORT, MANIFEST, "b".repeat(64)))
+                    .isInstanceOf(PangrovaClientException.class);
+            assertThat(calls).containsExactly("POST", "DELETE", "POST");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void displacedRetirementRequiresTheOriginalLogicalIdentityAndAbsenceObservation() throws Exception {
+        String source = "b".repeat(64);
+        var requests = new CopyOnWriteArrayList<Request>();
+        var server = server(exchange -> {
+            requests.add(capture(exchange));
+            var reply = new HashMap<String, String>();
+            reply.put("importId", IMPORT.toString());
+            reply.put("sourceSha256", source);
+            reply.put("manifestSha256", MANIFEST);
+            reply.put("observation", "AFTER_DELETE_REQUEST");
+            switch (requests.size()) {
+                case 2 -> reply.put("sourceSha256", MANIFEST);
+                case 3 -> reply.put("manifestSha256", source);
+                case 4 -> reply.put("importId", UUID.randomUUID().toString());
+                case 5 -> reply.put("observation", "PENDING");
+                case 6 -> reply.put("locator", "unexpected");
+                default -> { }
+            }
+            send(exchange, 200, reply);
+        });
+        try (var client = client(server, Duration.ofSeconds(4))) {
+            var stage = client.stageImports();
+            assertThatThrownBy(() -> stage.retireDisplaced(IMPORT, MANIFEST, "object-key"))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(requests).isEmpty();
+            assertThat(stage.retireDisplaced(IMPORT, MANIFEST, source).observation())
+                    .isEqualTo(org.pangrova.common.enums.ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+            for (int i = 0; i < 5; i++) {
+                assertThatThrownBy(() -> stage.retireDisplaced(IMPORT, MANIFEST, source))
+                        .isInstanceOf(PangrovaProtocolException.class);
+            }
+            assertThat(requests).hasSize(6).allSatisfy(request -> {
+                assertThat(request.method()).isEqualTo("POST");
+                assertThat(request.path()).isEqualTo(PATH + "/" + IMPORT + "/retire-displaced");
+                assertThat(request.authorization()).isEqualTo("Bearer stage-fixture");
+                assertThat(JsonMapperFactory.create().readTree(request.body())).isEqualTo(
+                        JsonMapperFactory.create().valueToTree(Map.of("manifestSha256", MANIFEST,
+                                "sourceSha256", source)));
+            });
         } finally {
             server.stop(0);
         }

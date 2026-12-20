@@ -57,6 +57,12 @@ final class FrozenStageS3Route implements AutoCloseable {
     private final AtomicInteger denied = new AtomicInteger();
     private final AtomicInteger writes = new AtomicInteger();
     private final AtomicInteger reads = new AtomicInteger();
+    private final Set<String> writeTargets = ConcurrentHashMap.newKeySet();
+    private final AtomicReference<Displaced> displaced = new AtomicReference<>();
+    private final AtomicInteger deletes = new AtomicInteger();
+    private final AtomicInteger retirementReads = new AtomicInteger();
+
+    private record Displaced(String path, String version) {}
 
     FrozenStageS3Route(Path directory, URI minio, String bucket, String prefix) throws Exception {
         if (!"localhost".equals(minio.getHost()) || !"https".equals(minio.getScheme()) || minio.getPort() < 1) {
@@ -90,7 +96,26 @@ final class FrozenStageS3Route implements AutoCloseable {
         assertThat(failure.get()).as("TLS Stage route").isNull();
         assertThat(denied.get()).as("missing and mismatched owner probes").isEqualTo(2);
         assertThat(writes.get()).as("one original managed PUT, even after restart").isOne();
+        assertThat(writeTargets).hasSize(1);
+        assertThat(deletes.get()).isZero();
         assertThat(reads.get()).as("version-bound managed GET").isPositive();
+    }
+
+    void allowRetirement(String key, String version) {
+        var path = bucketPath + "/" + key;
+        assertThat(path).startsWith(root);
+        assertThat(writeTargets).hasSize(2).contains(path);
+        assertThat(version).matches("[a-zA-Z0-9-]+");
+        assertThat(displaced.compareAndSet(null, new Displaced(path, version))).isTrue();
+    }
+
+    void requireRetirementTraffic() {
+        assertThat(failure.get()).as("TLS Stage route").isNull();
+        assertThat(denied.get()).as("missing and mismatched owner probes").isEqualTo(2);
+        assertThat(writes.get()).as("original FILE and one distinct displaced candidate").isEqualTo(2);
+        assertThat(writeTargets).hasSize(2);
+        assertThat(deletes.get()).as("one exact version delete including replay").isOne();
+        assertThat(retirementReads.get()).as("verification, confirmed absence and replay").isGreaterThanOrEqualTo(3);
     }
 
     private void accept() {
@@ -166,11 +191,22 @@ final class FrozenStageS3Route implements AutoCloseable {
         }
         if (!path.startsWith(root) || path.contains("%")) return false;
         if ("PUT".equals(parts[0]) && "AES256".equals(fields.get("x-amz-server-side-encryption"))) {
+            writeTargets.add(path);
             writes.incrementAndGet();
             return true;
         }
         if (query.stream().noneMatch(value -> value.matches("versionId=.+"))) return false;
         if ("HEAD".equals(parts[0])) return true;
+        var allowed = displaced.get();
+        if (allowed != null && allowed.path().equals(path)
+                && query.stream().filter(value -> value.startsWith("versionId=")).toList()
+                        .equals(List.of("versionId=" + allowed.version()))) {
+            if ("DELETE".equals(parts[0])) return deletes.compareAndSet(0, 1);
+            if ("GET".equals(parts[0]) && !fields.containsKey("Range")) {
+                retirementReads.incrementAndGet();
+                return true;
+            }
+        }
         if (!"GET".equals(parts[0]) || !fields.containsKey("Range")) return false;
         reads.incrementAndGet();
         return true;

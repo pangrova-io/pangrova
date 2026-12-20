@@ -118,6 +118,16 @@ final class IcebergAcknowledgementLoss {
         }
     }
 
+    synchronized void requireInitialRecovered() {
+        assertThat(lost).hasSize(1);
+        var batch = lost.get(0);
+        assertThat(batch).hasSize(1);
+        var actual = batch.get(0);
+        assertThat(actual.kind()).isEqualTo(Kind.METADATA);
+        assertThat(actual.reservation()).isNotNull();
+        assertThat(verified).containsExactly(actual.reservation());
+    }
+
     synchronized void requireRecovered(boolean compaction) {
         var all = lost.stream().flatMap(List::stream).toList();
         assertThat(all).extracting(Change::kind).contains(Kind.ADOPTION, Kind.METADATA);

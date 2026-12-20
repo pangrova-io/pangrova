@@ -69,6 +69,18 @@ public final class ImmutableFilterBoundary {
         command(jitter, policy, "delayForAttemptWithJitter", "(I)Ljava/lang/String;", "PREDICTABLE_RANDOM", false);
         command(jitter, policy, "delayForAttemptWithJitter", "(I)Ljava/time/Duration;", "HARD_CODE_KEY", false);
         Filter full = Filter.parseFilter(args[6]);
+        // The policy scope digest is part of the callback identity. Only the generated
+        // immutable attempt may be retained, and only by the current canonical constructor.
+        String aiOwner = "org.pangrova.ai.worker.context.AiExecutionContext";
+        String attemptType = "Lorg/pangrova/protocol/v2/TaskAttemptId;";
+        String grantAndAttempt = "JIJJJJJ" + attemptType;
+        String aiParameters = "Ljava/lang/String;".repeat(6) + grantAndAttempt;
+        check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", attemptType, "EI_EXPOSE_REP2", true);
+        check(full, aiOwner, "<init>", "Ljava/lang/String;".repeat(5) + grantAndAttempt,
+                "V", "taskAttempt", attemptType, "EI_EXPOSE_REP2", false);
+        check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", "[B", "EI_EXPOSE_REP2", false);
+        check(full, aiOwner, "<init>", aiParameters, "V", "other", attemptType, "EI_EXPOSE_REP2", false);
+        check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", attemptType, "EI_EXPOSE_REP", false);
         verifyCandidatePaths(Filter.parseFilter(args[10]));
         verifyCandidatePaths(full);
         for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(args[4]))) {

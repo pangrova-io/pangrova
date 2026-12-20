@@ -51,7 +51,8 @@ public final class PackagedLanceOssCompactionQualification {
             TestHttpsEndpoint.writeTrustStore(trustStore, caFile, "test-fixture".toCharArray());
             processes.configureOrdinaryOssCompactionTls(caFile, trustStore);
             processes.allowCatalog("lake", "db");
-            boolean mutation = "oss-stable-mutation".equals(args[2]);
+            boolean deleteOnly = "oss-stable-delete".equals(args[2]);
+            boolean mutation = deleteOnly || "oss-stable-mutation".equals(args[2]);
             if (mutation) {
                 processes.allowCatalog("lance_physical", "default");
                 processes.enableOrdinaryWriteReceipts();
@@ -63,7 +64,7 @@ public final class PackagedLanceOssCompactionQualification {
                         processes.metadataDataSource(), root, ca, wire, ProcessSecurityAuthority.TENANT,
                         processes.authenticatedFixtureActor().principal());
                 if (mutation) {
-                    stableMutation(root, processes, input, ca, wire);
+                    stableMutation(root, processes, input, ca, wire, deleteOnly);
                     return;
                 }
                 var reports = observedInput(root, input);
@@ -94,7 +95,7 @@ public final class PackagedLanceOssCompactionQualification {
 
     private static void stableMutation(Path root, IndependentLocalProcesses processes,
             OrdinaryPublicationNativeQualification.CompactionInput input, TestTlsAuthority ca,
-            OssVersionedObjectFixture wire) throws Exception {
+            OssVersionedObjectFixture wire, boolean deleteOnly) throws Exception {
         var db = processes.metadataDataSource();
         long initial = input.current().version();
         var before = OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("target-before"), ca,
@@ -109,7 +110,15 @@ public final class PackagedLanceOssCompactionQualification {
         JsonMapperFactory.shared().writeValue(writeReport.toFile(), Map.of("testOnly", true,
                 "originalMembership", input.original().membershipId(), "appendedMembership",
                 input.current().membershipId(), "exactObjects", input.currentData().size()));
-        processes.restartWithOssStableMutation(input.current(), readReport, writeReport);
+        String delete = "DELETE FROM lake.db.docs";
+        assertThat(processes.executeSql(delete, ResultProtocol.GRPC_TLS).exitCode()).isNotZero();
+        processes.restartWithOssStableMutation(input.current(), readReport, writeReport, deleteOnly);
+        if (deleteOnly) {
+            assertThat(processes.executeSql(update, ResultProtocol.GRPC_TLS).exitCode()).isNotZero();
+            stableDeletion(root, processes, input, ca, wire, delete);
+            return;
+        }
+        assertThat(processes.executeSql(delete, ResultProtocol.GRPC_TLS).exitCode()).isNotZero();
         assertThat(processes.executeSql("SELECT id FROM lake.db.docs", ResultProtocol.GRPC_TLS).exitCode())
                 .isNotZero();
         assertThat(processes.executeSql("INSERT INTO lake.db.docs VALUES (77)", ResultProtocol.GRPC_TLS)
@@ -144,6 +153,49 @@ public final class PackagedLanceOssCompactionQualification {
                 expected.put(java.util.Collections.max(before.keySet()) + 1, 1900);
                 assertThat(merged).isEqualTo(expected);
                 requireOrdinaryMutationChain(db, input);
+            }
+        }
+        verifyHistoricalVersions(input, wire);
+        OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(db, root, ca, wire.endpoint(), input);
+    }
+
+    private static void stableDeletion(Path root, IndependentLocalProcesses processes,
+            OrdinaryPublicationNativeQualification.CompactionInput input, TestTlsAuthority ca,
+            OssVersionedObjectFixture wire, String delete) throws Exception {
+        var db = processes.metadataDataSource();
+        assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
+                processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
+        long version = input.current().version() + 1;
+        wire.clearRequests();
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            sql.execute(delete);
+            assertThat(OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("deleted"), ca,
+                    wire.endpoint(), input, version, 0)).isEmpty();
+            sql.execute(delete);
+            assertThat(OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("unchanged"), ca,
+                    wire.endpoint(), input, version, 0)).isEmpty();
+        }
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.published_version, p.inherited_membership, s.data_count, i.operation
+                FROM managed_source_publications p
+                JOIN managed_source_exact_closure_seals s USING (fingerprint)
+                JOIN managed_source_mutation_preparations m USING (fingerprint)
+                JOIN managed_source_mutation_intents i ON i.execution_id=m.execution_id
+                WHERE p.tenant_id=? AND p.table_id=? AND p.dataset_uri=? AND p.exact_revision_scope_sha256=?
+                    AND p.state='ACCEPTED' AND p.published_version>=?
+                """)) {
+            query.setString(1, input.current().tenant());
+            query.setString(2, input.current().tableId());
+            query.setString(3, input.current().datasetUri());
+            query.setString(4, input.current().exactRevisionScopeSha256());
+            query.setLong(5, version);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isEqualTo(version);
+                assertThat(rows.getString(2)).isEqualTo(input.current().membershipId());
+                assertThat(rows.getLong(3)).isZero();
+                assertThat(rows.getString(4)).isEqualTo("DELETE_ROWS");
+                assertThat(rows.next()).isFalse();
             }
         }
         verifyHistoricalVersions(input, wire);

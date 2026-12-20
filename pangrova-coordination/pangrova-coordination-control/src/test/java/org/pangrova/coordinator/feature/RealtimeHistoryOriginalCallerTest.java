@@ -69,6 +69,57 @@ class RealtimeHistoryOriginalCallerTest {
     }
 
     @Test
+    void historyMetadataCannotReturnAfterRevocationOrReadBeforeAuthorization() {
+        var steps = new ArrayList<String>();
+        var allowed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Runnable require = () -> {
+            steps.add("authorize");
+            if (!allowed.get()) throw new org.pangrova.security.api.exception.AuthorizationDeniedException("denied");
+        };
+        org.junit.jupiter.api.Assertions.assertThrows(org.pangrova.security.api.exception.AccessDeniedException.class,
+                () -> CommittedEventHistory.authorizedMetadata(require, () -> {
+                    steps.add("journal");
+                    allowed.set(false);
+                    return "committed";
+                }));
+        assertEquals(List.of("authorize", "journal", "authorize"), steps);
+        steps.clear();
+        org.junit.jupiter.api.Assertions.assertThrows(org.pangrova.security.api.exception.AccessDeniedException.class,
+                () -> CommittedEventHistory.authorizedMetadata(require, () -> steps.add("journal")));
+        assertEquals(List.of("authorize"), steps);
+    }
+
+    @Test
+    void historyEnrollmentDoesNotDistinguishMissingFromForeignReceiptIdentities() {
+        var caller = new QuerySession("pin", Map.of(),
+                new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant", Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        var name = new QualifiedTableName("lake", "raw", "events");
+        var source = new TrainingDatasetDefinitionValidator.SourceSelector(name, "2");
+        var own = batch("first", 0, 1, "source", "tenant");
+        assertEquals(own, TrainingDatasetStatementService.enrollmentReceipt(caller, source, "first",
+                ignored -> Optional.of(own)));
+        var missing = rejectedReceipt(caller, source, Optional.empty());
+        assertEquals(missing, rejectedReceipt(caller, source,
+                Optional.of(batch("first", 0, 1, "source", "other"))));
+        assertEquals(missing, rejectedReceipt(caller, source,
+                Optional.of(batch("different", 0, 1, "source", "tenant"))));
+        assertEquals(missing, rejectedReceipt(caller,
+                new TrainingDatasetDefinitionValidator.SourceSelector(name, "3"), Optional.of(own)));
+        assertEquals(missing, rejectedReceipt(caller, new TrainingDatasetDefinitionValidator.SourceSelector(
+                new QualifiedTableName("lake", "raw", "different"), "2"), Optional.of(own)));
+    }
+
+    private static String rejectedReceipt(QuerySession caller,
+            TrainingDatasetDefinitionValidator.SourceSelector source, Optional<WriteCommitReceipt> observation) {
+        return org.junit.jupiter.api.Assertions.assertThrows(org.pangrova.common.exception.PangrovaException.class,
+                () -> TrainingDatasetStatementService.enrollmentReceipt(caller, source, "first",
+                        ignored -> observation)).getMessage();
+    }
+
+    @Test
     void committedIntervalRequiresOnePhysicalSourceAndContiguousOffsetsEvenWithInterleavedPartitions() {
         var caller = new QuerySession("history-range", Map.of(),
                 new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant", Optional.empty(),

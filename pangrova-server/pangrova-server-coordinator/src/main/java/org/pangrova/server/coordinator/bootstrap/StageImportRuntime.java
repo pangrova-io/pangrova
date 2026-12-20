@@ -7,6 +7,11 @@ import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthorit
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.common.client.stage.StageImportRetirement;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
+import org.pangrova.security.api.audit.AuditEvent;
+import org.pangrova.security.api.enums.AuditEventType;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.file.api.FileCapabilityKeys;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -205,6 +210,12 @@ final class StageImportRuntime implements AutoCloseable {
     /** Reentry after a sent delete or lost response resolves the same private candidate and original Stage job. */
     synchronized Optional<ExactObjectReclaimEvidence> retireDisplaced(TrustedExactStageRelease release,
             UUID importId, UUID candidate, String tenant, UserIdentity actor) throws IOException {
+        return retireDisplaced(release, importId, tenant, actor, (manifest, owner) -> candidate);
+    }
+
+    private Optional<ExactObjectReclaimEvidence> retireDisplaced(TrustedExactStageRelease release, UUID importId,
+            String tenant, UserIdentity actor,
+            java.util.function.BiFunction<StageImportManifest, ExecutionAnchor, UUID> selection) throws IOException {
         if (closed || service == null || publicationMode != StagePublicationMode.EXACT_VERSIONED) {
             throw new IllegalStateException("Displaced FILE retirement requires a live private Stage owner");
         }
@@ -222,9 +233,42 @@ final class StageImportRuntime implements AutoCloseable {
                 deps.coordination().getLocalIncarnation(), DISPLACED_RETIREMENT_LEASE)
                 .orElseThrow(() -> new IllegalStateException("Original Stage job already has a live owner"));
         try {
+            UUID candidate = selection.apply(manifest, owner);
             return reclaimDisplaced(role, manifest, candidate, actor, owner);
         } finally {
             anchors.release(owner);
+        }
+    }
+
+    private synchronized StageImportRetirement retireClientSource(UUID importId, String manifestSha256,
+            String sourceSha256, String tenant, UserIdentity actor) throws IOException {
+        var release = frozenNativeChild.orElseThrow().preparation();
+        ExactObjectReclaimObservation observation = null;
+        try {
+            // Reuse the public owner, signed target and current durable permissions, including after restart.
+            var status = requireLiveService().describe(importId, tenant, actor);
+            if (!StageImportTerminal.PUBLISHED.name().equals(status.state())
+                    || !Sha256Digests.equalSha256(manifestSha256, status.manifestSha256())) {
+                throw new AuthorizationDeniedException("Stage retirement requires the original published manifest");
+            }
+            var receipt = retireDisplaced(release, importId, tenant, actor, (manifest, owner) -> {
+                if (!Sha256Digests.equalSha256(manifestSha256, manifest.sha256())) {
+                    throw new AuthorizationDeniedException("Stage retirement manifest changed");
+                }
+                return imports.requireDisplacedCandidate(manifest, sourceSha256, actor, owner);
+            }).orElseThrow(() -> new AuthorizationDeniedException("No eligible displaced FILE"));
+            observation = receipt.observation();
+            return new StageImportRetirement(importId, manifestSha256, sourceSha256, observation);
+        } finally {
+            var event = observation == ExactObjectReclaimObservation.ALREADY_ABSENT
+                    ? AuditEventType.FILE_METADATA_READ : AuditEventType.FILE_DELETED;
+            var properties = java.util.Map.of("operation", "STAGE_RETIRE_DISPLACED", "tenant_id", tenant,
+                    "import_id", importId.toString(), "manifest_sha256", manifestSha256,
+                    "source_sha256", sourceSha256, "observation",
+                    observation == null ? "UNCONFIRMED" : observation.name());
+            deps.audit().emit(new AuditEvent(UUID.randomUUID().toString(), event, java.time.Instant.now(),
+                    actor.principal(), null, null, null, null, null, null, null, java.util.List.of(),
+                    observation != null, observation == null ? "No confirmed retirement" : null, 0, 0, 0, properties));
         }
     }
 
@@ -471,6 +515,9 @@ final class StageImportRuntime implements AutoCloseable {
 
     synchronized StageImportsResource publicResource() {
         if (publicationMode == StagePublicationMode.EXACT_VERSIONED && !exactClientEnabled) return null;
+        if (exactClientEnabled && frozenNativeChild.orElseThrow().preparation().displacedRetirement().isPresent()) {
+            return new StageImportsResource(requireLiveService(), deps.tenants(), this::retireClientSource);
+        }
         return new StageImportsResource(requireLiveService(), deps.tenants());
     }
 

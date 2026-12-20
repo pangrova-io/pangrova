@@ -442,6 +442,16 @@ and install the current Worker mTLS file-custody roster. The tenant must be
 active. The selected S3 object versions need Object Lock in COMPLIANCE mode
 through the requested retention deadline. Bucket versioning alone is insufficient.
 
+Source discovery, range selection and progress expose unfiltered batch
+metadata. The Coordinator checks the current table and metadata permissions
+before reading the journal and again before returning results. An applicable
+row filter or column mask blocks those metadata operations. Direct
+enrollment first authorizes and compiles the protected source query. An
+unknown execution ID and one belonging to a different tenant, table or base
+snapshot return the same unavailable-receipt error. Frozen reads remain
+bound to the original authorized plan and manifest. Discard any partial
+output if a policy change prevents reopening that plan.
+
 1. Call `client.trainingDatasets().retainedHistorySource("orders_stream")`
    or `GET /v1/training-datasets/retained-history/sources/orders_stream`.
    The caller needs table read and metadata access. Keep the returned

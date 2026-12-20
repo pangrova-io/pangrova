@@ -176,6 +176,41 @@ final class PublishedLanceSchemaOracle {
         return new BtreeSnapshot(checkedManifest(root, report, process, segments > 0), observed);
     }
 
+    /** Compare the transaction embedded by Lance 15 with the historical SDK's own physical index roster. */
+    static void verifyBtreeRetirement(DataSource db, String catalog, long indexed, S3Client s3, Path parent,
+            String remapped) throws Exception {
+        verifyTransactions(db, catalog, indexed, indexed + 1, s3);
+        var python = System.getProperty("pangrova.e2e.lance.python", "python3");
+        var report = parent.resolve("retired-" + indexed + ".log");
+        var successor = parent.resolve(Long.toString(indexed + 1));
+        var process = new ProcessBuilder(python, "-I", "-c", """
+                import json, lance, sys
+                assert lance.__version__ == "15.0.0"
+                before, after = lance.dataset(sys.argv[1]), lance.dataset(sys.argv[2])
+                assert after.version == before.version + 1 and not after.list_indices()
+                tx = after.read_transaction(after.version)
+                assert isinstance(tx.operation, lance.LanceOperation.Update) and tx.read_version == before.version
+                status = json.loads(tx.transaction_properties["pangrova.invalidated_index"])
+                if sys.argv[3]:
+                    segment, = before.list_indices()
+                    assert str(segment["uuid"]) == sys.argv[3] == status["uuid"]
+                    assert "segments" not in status
+                else:
+                    expected = []
+                    for index in before.list_indices():
+                        fragment, = index["fragment_ids"]
+                        expected.append({"uuid": str(index["uuid"]), "fragment": fragment})
+                    assert len(expected) == 3 and "uuid" not in status
+                    assert status["segments"] == sorted(expected, key=lambda entry: entry["uuid"])
+                assert status["type"] == "BTREE" and status["status"] == "INVALIDATED"
+                assert status["field"] == "id" and status["name"] == "by_id"
+                assert status["coveredRows"] == 0 and status["indexedSnapshot"] == before.version
+                print("Lance SDK", lance.__version__, tx.uuid, status)
+                """, parent.resolve(Long.toString(indexed)).toString(), successor.toString(), remapped)
+                .redirectErrorStream(true).redirectOutput(report.toFile()).start();
+        checkedManifest(successor, report, process, false);
+    }
+
     static Path verifySearch(DataSource database, String catalog, long version, S3Client s3,
             Path parent, int dimensions, boolean indexed) throws Exception {
         var root = Files.createDirectory(parent.resolve(Long.toString(version)));
@@ -505,6 +540,12 @@ final class PublishedLanceSchemaOracle {
                 SELECT p.published_version,p.invocation_id,t.object_key,t.object_version,t.bytes,encode(t.sha256,'hex')
                 FROM published p JOIN write_commit_reserved_objects t USING(fingerprint)
                 WHERE t.uri=p.dataset_uri||'/'||ordinary_final_transaction_relative(p.fingerprint)
+                    AND t.provider='S3' AND t.storage_scope=p.exact_revision_scope_sha256 AND t.state='VERIFIED'
+                UNION ALL
+                SELECT p.published_version,p.invocation_id,t.object_key,t.object_version,t.bytes,encode(t.sha256,'hex')
+                FROM published p JOIN write_commit_reserved_objects t USING(fingerprint)
+                JOIN iceberg_object_owners o ON o.maintenance_publication_fingerprint=p.fingerprint
+                WHERE t.uri=p.dataset_uri||'/_transactions/'||(p.published_version-1)::text||'-'||p.execution_id||'.txn'
                     AND t.provider='S3' AND t.storage_scope=p.exact_revision_scope_sha256 AND t.state='VERIFIED'
                 UNION ALL
                 SELECT p.published_version,p.invocation_id,t.object_key,t.version_id,t.bytes,t.sha256

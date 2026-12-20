@@ -57,17 +57,21 @@ final class IcebergReadBinder {
         }
         if (selector instanceof IcebergSystemTableHandle system) {
             IcebergMetadataBase.captured(system).orElseThrow().requireCurrent(tables);
-            var columns = system.typedColumns();
-            var metadata = new ConnectorTableMetadata(
-                    new SchemaTableName(system.baseTable().schemaName(), system.tableName()),
-                    columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of());
-            return new ConnectorReadSelection(system, new ConnectorTableReadMetadata(metadata,
-                    TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
-                    ReadSnapshotState.METADATA, OptionalLong.empty(),
-                    system.metadataLocation(), Optional.empty(), Optional.empty(), Optional.empty());
+            return bindSystem(system);
         }
         var handle = (IcebergTableHandle) selector;
         return bindData(tables.resolveTable(handle), handle, null);
+    }
+
+    static ConnectorReadSelection bindSystem(IcebergSystemTableHandle system) {
+        var columns = system.typedColumns();
+        var metadata = new ConnectorTableMetadata(
+                new SchemaTableName(system.baseTable().schemaName(), system.tableName()),
+                columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of());
+        return new ConnectorReadSelection(system, new ConnectorTableReadMetadata(metadata,
+                TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
+                ReadSnapshotState.METADATA, OptionalLong.empty(),
+                system.sourceIdentity(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     static ConnectorReadSelection bindData(Table table, IcebergTableHandle handle,

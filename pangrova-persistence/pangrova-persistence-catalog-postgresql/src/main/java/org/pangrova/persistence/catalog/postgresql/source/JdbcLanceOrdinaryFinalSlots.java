@@ -87,6 +87,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
         var closure = JdbcSourceExactClosures.accepted(c, reference).orElseThrow();
         try (var query = c.prepareStatement("""
                 SELECT ordinary_append_mutation_parent(p) OR ordinary_direct_btree_parent(p)
+                    OR ordinary_remapped_btree_parent(p)
                 FROM managed_source_publications p WHERE p.fingerprint=?
                 """)) {
             query.setString(1, reference.membershipId());
@@ -150,7 +151,8 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                                     WHERE bo.ordinary_publication_fingerprint=b.fingerprint
                                         AND bo.fingerprint=b.fingerprint)
                                     OR ordinary_append_mutation_parent(b)
-                                    OR (p.inherited_membership=b.fingerprint AND ordinary_direct_btree_parent(b)
+                                    OR (p.inherited_membership=b.fingerprint
+                                        AND (ordinary_direct_btree_parent(b) OR ordinary_remapped_btree_parent(b))
                                         AND (EXISTS (SELECT 1 FROM managed_lance_btree_invalidations v
                                                 WHERE v.invalidated_membership=p.fingerprint)
                                             OR (p.state='PREPARED' AND EXISTS (
@@ -256,15 +258,16 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     @Override
     public void acknowledge(Slot slot, ExactObjectRevision revision) {
         requireRevision(slot, revision);
-        acknowledgements.run(c -> {
+        JdbcObjectAcknowledgement.record(recorded -> acknowledgements.run(c -> {
             var current = requireSlot(c, slot);
             if (current.state() == CatalogWriteObjectState.STARTED) {
                 advance(c, slot, CatalogWriteObjectState.ACKNOWLEDGED, revision.versionId());
             } else if (!current.revision().equals(Optional.of(revision))) {
                 throw new IllegalStateException("Final metadata differs from the original provider acknowledgement");
             }
+            recorded.accept(revision);
             return null;
-        });
+        }), () -> acknowledged(slot));
     }
 
     @Override

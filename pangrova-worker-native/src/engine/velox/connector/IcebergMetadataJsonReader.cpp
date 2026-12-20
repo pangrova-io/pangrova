@@ -192,8 +192,15 @@ IcebergMetadataJsonReader::IcebergMetadataJsonReader(
     const std::string& uri, uint64_t expectedLength,
     split::SystemTableKind kind, facebook::velox::RowTypePtr outputType,
     facebook::velox::memory::MemoryPool* pool, const MetadataReadContext& reads)
+    : IcebergMetadataJsonReader(reads.open(uri), expectedLength, kind, std::move(outputType), pool, reads) {}
+
+IcebergMetadataJsonReader::IcebergMetadataJsonReader(
+    std::shared_ptr<facebook::velox::ReadFile> file, uint64_t expectedLength,
+    split::SystemTableKind kind, facebook::velox::RowTypePtr outputType,
+    facebook::velox::memory::MemoryPool* pool, const MetadataReadContext& reads)
     : reads_(reads), kind_(kind), output_type_(std::move(outputType)), pool_(pool) {
-  file_ = reads_.open(uri);
+  if (!file) throw std::invalid_argument("Iceberg metadata requires its opened file");
+  file_ = std::move(file);
   cursor_ = std::make_unique<MetadataJsonCursor>(file_);
   if (expectedLength == 0 || cursor_->size() != expectedLength) {
     throw std::runtime_error("Pinned Iceberg metadata object length changed");

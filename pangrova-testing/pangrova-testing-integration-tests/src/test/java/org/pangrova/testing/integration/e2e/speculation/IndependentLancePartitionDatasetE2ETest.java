@@ -163,6 +163,16 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     @Test
     void threeSdkAssignedBtreeSegmentsServeOnlyTheirOriginalExactCoverage(
             @org.junit.jupiter.api.io.TempDir Path oracle) throws Exception {
+        verifyThreeSdkSegments(oracle, false);
+    }
+
+    @Test
+    void threeSdkSegmentsCompactIntoOneCheckedIndexAndRetainTheOriginalRows(
+            @org.junit.jupiter.api.io.TempDir Path oracle) throws Exception {
+        verifyThreeSdkSegments(oracle, true);
+    }
+
+    private static void verifyThreeSdkSegments(Path oracle, boolean compact) throws Exception {
         var target = new AtomicReference<URI>();
         var peerTarget = new AtomicReference<URI>();
         var observe = new java.util.concurrent.atomic.AtomicBoolean();
@@ -199,6 +209,29 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(indexed.contents()).isEqualTo(original.contents());
                 var report = oracle.resolve("btree-" + selected + ".log");
                 var segments = threeSdkSegments(report, indexed);
+                if (compact) {
+                    var successor = compactIndexedBtree(processes, indexed.manifest(), selected, oracle);
+                    assertThat(segments).doesNotContain(successor.segment());
+                    long rewritten = selected + 1;
+                    assertThat(acceptedVersion(db)).isEqualTo(rewritten);
+                    var current = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, rewritten, s3, oracle,
+                            1, scores, 5);
+                    assertThat(current.rows()).isEqualTo(indexed.rows());
+                    assertThat(current.address(5)).isNotEqualTo(indexed.address(5));
+                    assertThat(btreeFragmentCount(oracle, rewritten)).isOne();
+                    var history = Files.createDirectory(oracle.resolve("before-compaction"));
+                    var retained = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, selected, s3, history,
+                            3, scores, 5);
+                    assertThat(retained.contents()).isEqualTo(indexed.contents());
+                    assertThat(threeSdkSegments(history.resolve("btree-" + selected + ".log"), retained))
+                            .isEqualTo(segments);
+                    observe.set(true);
+                    processes.restartWithScalarReader(oracle.resolve("btree-" + rewritten + ".log"));
+                    verifyBtreeQueries(processes, reader, peer, db, rewritten, Optional.of(successor), 5, scores);
+                    assertThat(processes.reports().forwardingFailures()).isEmpty();
+                    assertThat(acceptedVersion(db)).isEqualTo(rewritten);
+                    return;
+                }
                 observe.set(true);
                 // A valid single-segment release cannot claim this three-segment publication.
                 // Before task issuance, the ordinary read must remain available without an index pin.
@@ -223,6 +256,156 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 failure.addSuppressed(new IllegalStateException("Three-segment B-tree diagnostics retained at "
                         + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"UPDATE", "MERGE"})
+    void threeSdkSegmentsRetireTogetherAndRetainTheirOriginalSnapshot(String operation,
+            @org.junit.jupiter.api.io.TempDir Path oracle) throws Exception {
+        verifySegmentsRetire(operation, oracle, false);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"UPDATE", "MERGE"})
+    void remappedBtreeSettlesSecondCompactThenRetiresAndRebuilds(String operation,
+            @org.junit.jupiter.api.io.TempDir Path oracle) throws Exception {
+        verifySegmentsRetire(operation, oracle, true);
+    }
+
+    private static void verifySegmentsRetire(String operation, Path oracle, boolean remap) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try (var s3 = client(endpoint)) {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100), (8, 80, 100)", FLIGHT);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (3, 30, 100), (9, 90, 100)", FLIGHT);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (5, 50, 100), (10, 100, 100)", FLIGHT);
+                var db = processes.metadataDataSource();
+                var scores = Map.of(1L, 10L, 8L, 80L, 3L, 30L, 9L, 90L, 5L, 50L, 10L, 100L);
+                long source = acceptedVersion(db);
+                var original = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, source, s3, oracle, false, scores, 5);
+                processes.restartWithThreeSegmentScalarIndexPair(original.manifest());
+                publishBtree(processes, source);
+                long created = source + 1;
+                var initial = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, created, s3, oracle, 3, scores, 5);
+                var segments = threeSdkSegments(oracle.resolve("btree-" + created + ".log"), initial);
+                long indexed = remap ? created + 1 : created;
+                var before = initial;
+                var physical = segments;
+                if (remap) {
+                    var successor = compactIndexedBtree(processes, initial.manifest(), created, oracle);
+                    assertThat(segments).doesNotContain(successor.segment());
+                    physical = java.util.Set.of(successor.segment());
+                    before = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, indexed, s3, oracle, 1, scores, 5);
+                    assertThat(before.rows()).isEqualTo(initial.rows());
+                    assertThat(btreeFragmentCount(oracle, indexed)).isOne();
+                    requireNoRemap(processes, indexed, successor);
+                    processes.restartWithScalarReader(oracle.resolve("btree-" + indexed + ".log"));
+                    verifyScalarClients(processes, 5L, 50L);
+                }
+                var expected = new java.util.HashMap<Long, Long>();
+                scores.forEach((id, score) -> expected.put(id, score + 100));
+                try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement()) {
+                    if ("UPDATE".equals(operation)) {
+                        sql.execute("UPDATE " + SOURCE + " SET score = score + 100");
+                    } else {
+                        String changes = CATALOG + ".default.changes";
+                        processes.command("CREATE TABLE " + changes + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
+                        processes.command("INSERT INTO " + changes + " VALUES (1, 110, 100), (3, 130, 100),"
+                                + " (5, 150, 100), (8, 180, 100), (9, 190, 100), (10, 200, 100), (11, 210, 100)", FLIGHT);
+                        sql.execute("MERGE INTO " + SOURCE + " t USING " + changes + " s ON t.id = s.id "
+                                + "WHEN MATCHED THEN UPDATE SET score = s.score "
+                                + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
+                        expected.put(11L, 210L);
+                    }
+                }
+                long changed = indexed + 1;
+                assertThat(acceptedVersion(db)).isEqualTo(changed);
+                verifyBtreeInvalidation(db, indexed, physical);
+                var moved = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, changed, s3, oracle, false, expected, 5);
+                for (long id : scores.keySet()) {
+                    assertThat(moved.rows().get(id).stableId()).isEqualTo(before.rows().get(id).stableId());
+                    assertThat(moved.address(id)).isNotEqualTo(before.address(id));
+                }
+                if ("MERGE".equals(operation)) {
+                    assertThat(moved.rows().get(11L).stableId()).isEqualTo((long) scores.size());
+                }
+                PublishedLanceSchemaOracle.verifyBtreeRetirement(db, CATALOG, indexed, s3, oracle,
+                        remap ? physical.iterator().next().toString() : "");
+                verifyScalarClients(processes, 5L, 150L);
+                processes.restartWithScalarIndexPair(moved.manifest());
+                assertThat(processes.query("ALTER INDEX by_id ON " + SOURCE + " REBUILD "
+                        + "WITH ('storage'='format','snapshot'='" + changed + "')", FLIGHT).output())
+                        .contains("by_id", "PUBLISHED");
+                verifyBtreePublication(db, changed);
+                var rebuilt = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, changed + 1, s3, oracle, true,
+                        expected, 5);
+                assertThat(rebuilt.contents()).isEqualTo(moved.contents());
+                var history = Files.createDirectory(oracle.resolve("history"));
+                var retained = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, created, s3, history, 3, scores, 5);
+                assertThat(retained.contents()).isEqualTo(initial.contents());
+                assertThat(threeSdkSegments(history.resolve("btree-" + created + ".log"), retained)).isEqualTo(segments);
+                if (remap) {
+                    var prior = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, indexed, s3, history, 1, scores, 5);
+                    assertThat(prior.contents()).isEqualTo(before.contents());
+                }
+                verifyBtreeInvalidation(db, indexed, physical);
+                verifyScalarClients(processes, "SELECT score FROM " + SOURCE
+                        + " FOR VERSION AS OF " + indexed + " WHERE id = ?", 5, 50);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("SDK segment retirement diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void requireNoRemap(IndependentLocalProcesses processes, long indexed,
+            AcceptedBtreeRemap successor) throws Exception {
+        processes.command("COMPACT " + SOURCE, FLIGHT);
+        var database = processes.metadataDataSource();
+        assertThat(acceptedVersion(database)).isEqualTo(indexed);
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
+                SELECT r.details->>'lance_no_rewrite_plan', r.version_before, r.version_after,
+                       ordinary_remapped_btree_parent(p),
+                       ordinary_remapped_btree_parent(jsonb_populate_record(p,
+                           jsonb_build_object('tenant_id',p.tenant_id||'-other'))),
+                       ordinary_remapped_btree_parent(jsonb_populate_record(p,
+                           jsonb_build_object('generation',p.generation+1)))
+                FROM managed_source_publications p
+                JOIN table_control_maintenance_run first ON first.run_id::text=p.execution_id
+                JOIN table_control_maintenance_run r ON r.table_id=first.table_id AND r.run_id<>first.run_id
+                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                    AND p.state='ACCEPTED' AND p.published_version=? AND first.state='SUCCEEDED'
+                    AND first.details->>'lance_compaction_index_segment'=?
+                    AND first.details->>'lance_compaction_index_members_sha256'=?
+                    AND r.state='SKIPPED' AND r.operation='COMPACT' AND r.version_before=first.version_after
+                    AND r.details->>'lance_no_rewrite_source'=p.fingerprint
+                    AND NOT EXISTS (SELECT 1 FROM managed_source_publications s WHERE s.execution_id=r.run_id::text)
+                    AND NOT EXISTS (SELECT 1 FROM compaction_group_worker_issuances w WHERE w.run_id=r.run_id)
+                """)) {
+            statement.setString(1, CATALOG);
+            statement.setLong(2, indexed);
+            statement.setString(3, successor.segment().toString());
+            statement.setString(4, successor.membersSha256());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).matches("[0-9a-f]{64}");
+                assertThat(rows.getString(2)).isNotBlank().isEqualTo(rows.getString(3));
+                assertThat(rows.getObject(4)).isEqualTo(true);
+                assertThat(rows.getObject(5)).isEqualTo(false);
+                assertThat(rows.getObject(6)).isEqualTo(false);
+                assertThat(rows.next()).isFalse();
             }
         }
     }
@@ -475,10 +658,16 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     private static void verifyBtreeInvalidation(DataSource db, long version) throws java.sql.SQLException {
+        verifyBtreeInvalidation(db, version, java.util.Set.of());
+    }
+
+    private static void verifyBtreeInvalidation(DataSource db, long version, java.util.Set<UUID> physicalSegments)
+            throws java.sql.SQLException {
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                 SELECT status, covered_rows, invalidated_version,
                     (SELECT count(*) FROM managed_source_exact_closure_members m
-                     WHERE m.fingerprint=i.invalidated_membership AND starts_with(m.relative_path, '_indices/'))
+                     WHERE m.fingerprint=i.invalidated_membership AND starts_with(m.relative_path, '_indices/')),
+                    index_uuid, array_to_string(physical_segments, ',')
                 FROM managed_lance_btree_invalidations i
                 WHERE catalog_name=? AND schema_name='default' AND table_name='records'
                     AND index_name='by_id' AND indexed_column='id' AND indexed_version=?
@@ -491,6 +680,13 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(result.getLong(2)).isZero();
                 assertThat(result.getLong(3)).isEqualTo(version + 1);
                 assertThat(result.getLong(4)).isZero();
+                var logical = result.getObject(5, UUID.class);
+                var ids = java.util.Arrays.stream(result.getString(6).split(",")).map(UUID::fromString).toList();
+                if (physicalSegments.isEmpty()) {
+                    assertThat(ids).containsExactly(logical);
+                } else {
+                    assertThat(ids).containsExactlyInAnyOrderElementsOf(physicalSegments).doesNotContain(logical);
+                }
                 assertThat(result.next()).isFalse();
             }
         }

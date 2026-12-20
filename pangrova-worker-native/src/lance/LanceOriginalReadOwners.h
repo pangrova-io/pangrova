@@ -120,9 +120,10 @@ class LanceOriginalReadOwners final {
       std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant,
       std::shared_ptr<Lease> lease, uint64_t deadlineEpochMs, Lease::Deadline until,
-      Factory factory, std::string_view admissionSha256, bool metadata) {
+      Factory factory, std::string_view admissionSha256, bool metadata, bool rowDelete = false) {
     using namespace protocol::v2;
-    if (!lease || !factory || deadlineEpochMs == 0 || members.empty() || (metadata && members.size() != 1)
+    if (!lease || !factory || deadlineEpochMs == 0 || members.empty()
+        || (rowDelete ? (!metadata || members.size() > 259) : (metadata && members.size() != 1))
         || std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })
         || accepted.tenant_id() != tenant || !accepted.has_catalog()
         || !accepted.dataset_uri().starts_with("oss://") || accepted.exact_revision_scope_sha256().size() != 32

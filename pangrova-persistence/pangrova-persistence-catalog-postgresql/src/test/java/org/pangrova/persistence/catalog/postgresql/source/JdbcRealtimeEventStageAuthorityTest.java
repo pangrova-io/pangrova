@@ -53,8 +53,10 @@ import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.postgresql.ds.PGSimpleDataSource;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
@@ -65,6 +67,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -81,6 +85,97 @@ class JdbcRealtimeEventStageAuthorityTest {
 
     @Test void originalEventFragmentsKeepExactVersionsAndReplayWithoutSecondPut() throws Exception {
         verify(MigratedPostgres.create(), directory);
+    }
+
+    @Test
+    void lostEventCommitReplyRechecksTheOriginalWorkerBeforeReturningItsVersion() throws Exception {
+        var db = (PGSimpleDataSource) MigratedPostgres.create();
+        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", "");
+                var trusted = fixture.trustInIsolatedJvm();
+                var stores = new S3ObjectStoreAccessorProvider(
+                        StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")))) {
+            var base = seed(db, fixture.endpoint());
+            var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, ROOT,
+                    fixture.endpoint(), "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+            var request = issue(db, base, true);
+            var peer = WorkerExecutionIdentity.from(request.getAttempt().getWorkerExecutionIdentity());
+            var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), ROOT);
+            var authority = new JdbcRealtimeEventStageAuthority(db);
+            var source = new CdcSourceIncarnation("fixture", "actual-source-incarnation");
+            var accessor = stores.accessor(location.profile());
+            try (var session = authority.open(RealtimeEventTaskContract.issued(request, peer, scope))) {
+                for (int offset = 10; offset < 12; offset++) {
+                    byte[] payload = {(byte) offset};
+                    var batch = new RealtimeCdcEventStage.Batch(source, "orders", 0,
+                            CdcEventIdentity.shardId(source, "orders", 0), offset, offset + 1, 1, payload);
+                    var template = RealtimeEventStageReceipts.template(request, batch);
+                    var path = template.getRelativePath();
+                    var intent = ReservedObjectTransfer.preflight(accessor, location, path, payload.length, batch.sha256());
+                    var slot = session.reserve(RealtimeEventStageReceipts.fragment(template), intent.target()).slot();
+                    session.start(slot);
+                    var revision = ReservedObjectTransfer.putOriginal(accessor, location, path, slot.target(),
+                            new ByteArrayInputStream(payload), "application/octet-stream");
+                    var wire = new RealtimeEventCustodyWire(request, slot.original(), slot.target());
+                    var evidence = RealtimeEventAcknowledgement.from(peer, wire.acknowledge(slot, revision));
+                    loseEventCommitReply(db, evidence, offset == 11);
+                    if (offset == 10) {
+                        var changed = RealtimeEventAcknowledgement.from(peer,
+                                wire.acknowledge(slot, slot.target().acknowledged("another-version")));
+                        assertThatThrownBy(() -> authority.retainAcknowledgement(changed))
+                                .isInstanceOf(IllegalStateException.class).hasMessageContaining("retained provider version");
+                        var observed = ReservedObjectTransfer.recoverAcknowledged(accessor, location, path,
+                                new Original(session, slot, authority, request, peer));
+                        assertThat(observed.revision()).isEqualTo(revision);
+                    }
+                }
+            }
+            assertThat(fixture.requests().stream().filter(req -> "PUT".equals(req.method())).count()).isEqualTo(2);
+        }
+    }
+
+    private static void loseEventCommitReply(PGSimpleDataSource db, RealtimeEventAcknowledgement evidence,
+            boolean replaceWorker) throws Exception {
+        try (var fault = new PostgresCommitWireFault(db.getServerNames()[0], db.getPortNumbers()[0])) {
+            var relayed = new PGSimpleDataSource();
+            relayed.setURL(db.getURL());
+            relayed.setServerNames(new String[]{java.net.InetAddress.getLoopbackAddress().getHostAddress()});
+            relayed.setPortNumbers(new int[]{fault.port()});
+            relayed.setUser(db.getUser());
+            relayed.setPassword(db.getPassword());
+            relayed.setCurrentSchema(db.getCurrentSchema());
+            relayed.setSslMode("disable");
+            relayed.setGssEncMode("disable");
+            var owner = new JdbcRealtimeEventStageAuthority(relayed);
+            var caller = Executors.newSingleThreadExecutor();
+            try {
+                fault.armCommitResponseLoss();
+                var result = caller.submit(() -> owner.retainAcknowledgement(evidence));
+                try {
+                    assertThat(fault.awaitActualCommit()).isTrue();
+                    if (replaceWorker) {
+                        try (var connection = db.getConnection(); var change = connection.prepareStatement("""
+                                UPDATE worker_registry SET incarnation_id=?
+                                WHERE admission_domain_id=? AND incarnation_id=?
+                                """)) {
+                            change.setString(1, UUID.randomUUID().toString());
+                            change.setString(2, evidence.workerAdmissionDomainId());
+                            change.setString(3, evidence.workerIncarnationId());
+                            assertThat(change.executeUpdate()).isOne();
+                        }
+                    }
+                } finally {
+                    fault.allowReconciliation();
+                }
+                if (replaceWorker) {
+                    assertThatThrownBy(() -> result.get(10, TimeUnit.SECONDS))
+                            .hasRootCauseMessage("No retained original event ACK slot");
+                } else {
+                    assertThat(result.get(10, TimeUnit.SECONDS)).isEqualTo(evidence.revision());
+                }
+            } finally {
+                caller.shutdownNow();
+            }
+        }
     }
 
     @Test

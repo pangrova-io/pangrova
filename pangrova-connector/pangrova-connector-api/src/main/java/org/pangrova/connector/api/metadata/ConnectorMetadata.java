@@ -204,6 +204,16 @@ public interface ConnectorMetadata
         return false;
     }
 
+    /**
+     * Rechecks the exact allocation in the format owner immediately before physical retirement.
+     * An absent snapshot requires a pristine allocation with no previous metadata or data history.
+     */
+    default void retireMaterializationOutput(ConnectorSession session, ConnectorTableHandle table,
+            TableIdentity allocation, java.util.OptionalLong snapshot) {
+        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                "Connector cannot retire an exact materialization output");
+    }
+
     // --- Write operations inherited from ConnectorWriteMetadata ---
     // createTable, beginInsert, beginDelete, supportsTargetedDelete,
     // beginOverwrite, dropTable, finishDistributedWrite defaults are

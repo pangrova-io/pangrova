@@ -18,7 +18,9 @@ public record PaimonAppendSelection(PaimonRetainedPublication.Root root, UUID re
         Objects.requireNonNull(revision);
         Objects.requireNonNull(seed);
         parent = Objects.requireNonNull(parent);
-        if (snapshot < 0 || snapshot == Long.MAX_VALUE || root.schemaId() != 0
+        if (snapshot < 0 || snapshot == Long.MAX_VALUE || root.schemaId() > 1
+                || (root.schemaId() == 1 && (!root.scope().tableRoot().startsWith("s3://")
+                    || !seed.objectUri().equals(root.scope().tableRoot() + "/schema/schema-1")))
                 || !Sha256Digests.equalSha256(root.schemaFingerprint(), seed.fingerprint())
                 || !Sha256Digests.isSha256Hex(root.scope().namespaceId())
                 || (snapshot == 0) != parent.isEmpty()) {

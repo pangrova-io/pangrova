@@ -70,6 +70,7 @@ final class IndependentFrozenStageNativePublication {
         var read = fixtureObservation(root, "read", scope, registration);
         var child = fixtureObservation(root, "native-child", cohort, registration);
         var retained = fixtureObservation(root, "retained-file", scope, registration);
+        fixtureObservation(root, "displaced-retirement", scope, registration);
         processes.writeFrozenStageBundles(root, prepare, read, child, retained, scope, cohort);
         var generation = UUID.randomUUID();
         var keys = new FileCapabilityKeys(generation, Map.of(generation,
@@ -209,6 +210,10 @@ final class IndependentFrozenStageNativePublication {
         var reference = PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
                 root.resolve("reopened-stage-snapshot"), replay);
         assertThat(observeOutputObjects(storage)).isEqualTo(objectsBeforeRestart);
+        FrozenStageRetirementAssertions.exercise(storage, processes, request, reference.publicationId(),
+                input, updatedInput);
+        requireExactBytes(storage, scope, input, replay);
+        // Both copy paths must reopen the historical FILE even after a newer import and physical retirement.
         copyRetainedFile(root, storage, processes, replay, reference, input, updatedInput);
     }
 

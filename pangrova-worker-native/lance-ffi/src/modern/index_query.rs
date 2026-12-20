@@ -1833,6 +1833,19 @@ impl SnapshotReadSession {
         &self, manifest_sha256: [u8; 32], field_id: i32, expected_segments: &[uuid::Uuid],
         expected_uncovered: &[(u32, u64)],
     ) -> Result<(u64, Option<[u8; 32]>)> {
+        let (covered, residual, _) = self.observe_scalar_i64_population(
+            manifest_sha256, field_id, expected_segments, expected_uncovered,
+        ).await?;
+        Ok((covered, residual))
+    }
+
+    /// Bind the original stable identities and nullable values in physical order.
+    /// A complete rewrite preserves that order while allocating new addresses.
+    #[cfg(feature = "official-candidate")]
+    pub(super) async fn observe_scalar_i64_population(
+        &self, manifest_sha256: [u8; 32], field_id: i32, expected_segments: &[uuid::Uuid],
+        expected_uncovered: &[(u32, u64)],
+    ) -> Result<(u64, Option<[u8; 32]>, [u8; 32])> {
         let count = require_scalar_observation_roster(expected_segments)?;
         let plan = if !expected_uncovered.is_empty() {
             self.plan_scalar_exact_residual(manifest_sha256, field_id).await?
@@ -1850,6 +1863,11 @@ impl SnapshotReadSession {
         let residual_digest = plan.residual_coverage_sha256();
         let scope = self.open_planned_index(plan).await?;
         let (population, row_ids) = self.original_index_population(&scope).await?;
+        let mut logical = Sha256::new();
+        logical.update(b"pangrova.lance.btree-rewrite-population.v1\0");
+        logical.update(field_id.to_be_bytes());
+        logical.update((row_ids.len() as u64).to_be_bytes());
+        for id in &row_ids { logical.update(id.to_be_bytes()); }
         let projection = select_schema(scope.dataset.manifest(), &[scope.field_name.as_str()])?;
         let batch = TakeBuilder::try_new_from_ids(Arc::new(scope.dataset.clone()),
             row_ids, projection.into())?.with_row_address(true).execute().await?;
@@ -1879,6 +1897,8 @@ impl SnapshotReadSession {
             let fragment = (*address >> 32) as u32;
             if let Some(&ordinal) = contributor_by_fragment.get(&fragment) {
                 let value = (!values.is_null(offset)).then(|| values.value(offset));
+                logical.update([u8::from(value.is_some())]);
+                if let Some(key) = value { logical.update(key.to_be_bytes()); }
                 expected[ordinal].entry(value).or_default().push(*address);
             } else {
                 let remaining = residual.get_mut(&fragment)
@@ -1925,7 +1945,7 @@ impl SnapshotReadSession {
         if covered.checked_add(uncovered) != Some(scope.rows) {
             return Err(invalid("Scalar candidate coverage differs from the original accepted population"));
         }
-        Ok((covered, residual_digest))
+        Ok((covered, residual_digest, logical.finalize().into()))
     }
 
     /// Official exact named/UUID-scoped integer scalar count.
@@ -1966,6 +1986,15 @@ impl SnapshotReadSession {
         value: i64,
     ) -> Result<IndexedRowAddresses> {
         let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
+        self.collect_indexed_i64_addresses(manifest_sha256, scope, value).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn original_three_segment_matches(
+        &self, manifest_sha256: [u8; 32], field_id: i32, value: i64,
+    ) -> Result<IndexedRowAddresses> {
+        let original = self.plan_scalar_contributors(manifest_sha256, field_id, 3).await?;
+        let scope = self.open_planned_index(original).await?;
         self.collect_indexed_i64_addresses(manifest_sha256, scope, value).await
     }
 

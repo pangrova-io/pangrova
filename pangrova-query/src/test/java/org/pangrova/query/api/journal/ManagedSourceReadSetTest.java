@@ -43,6 +43,27 @@ class ManagedSourceReadSetTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("OSS source identity");
     }
 
+    @Test
+    void paimonWriteParentAdmitsOnlyTheExactEvolvedS3Schema() {
+        String root = "s3://bucket/table";
+        assertThat(paimon(root, 0, root + "/schema/schema-0").schemaId()).isZero();
+        assertThat(paimon(root, 1, root + "/schema/schema-1").schemaId()).isOne();
+        assertThatThrownBy(() -> paimon(root, 1, root + "/schema/schema-0"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paimon(root, 1, "s3://bucket/other/schema/schema-1"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paimon(root, 2, root + "/schema/schema-2"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> paimon("oss://bucket/table", 1, "oss://bucket/table/schema/schema-1"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static ManagedSourceReadSet.PaimonMembership paimon(String root, long schemaId, String uri) {
+        return new ManagedSourceReadSet.PaimonMembership("lake", "incarnation", 1, "tenant",
+                java.util.UUID.randomUUID(), "main", "db", "orders", root, ATTEMPT, schemaId, ATTEMPT,
+                java.util.UUID.randomUUID(), 1, ATTEMPT, ATTEMPT, ATTEMPT, 2, uri, ATTEMPT);
+    }
+
     private static ManagedSourceReadSet.Membership membership(String fingerprint) {
         return new ManagedSourceReadSet.Membership("lake", "incarnation", 1, "tenant", "table", 1,
                 "/data", 1, fingerprint.repeat(64), 1, "manifest", "d".repeat(64), "e".repeat(64),

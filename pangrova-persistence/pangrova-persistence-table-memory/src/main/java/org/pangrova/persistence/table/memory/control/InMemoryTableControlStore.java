@@ -43,6 +43,12 @@ public final class InMemoryTableControlStore implements TableControlStore {
     // All access is guarded by this store's monitor, including the record write.
     private final List<TableVersionObservation> observations = new ArrayList<>();
 
+    /** This isolated store cannot register external SDK assets. */
+    @Override
+    public boolean hasExternalSdkName(String catalog, String schema, String table) {
+        return false;
+    }
+
     @Override
     public synchronized Optional<TableControlRecord> find(String catalog, String schema, String table) {
         UUID id = liveByName.get(key(catalog, schema, table));

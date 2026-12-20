@@ -44,7 +44,7 @@ public final class LanceCompactionIndexCandidate {
                 new IllegalArgumentException("Indexed result has no original BTree contributor"));
         var retained = source.accepted();
         var scopeSha = HexFormat.of().formatHex(retained.getExactRevisionScopeSha256().toByteArray());
-        if (successor == null || successor.equals(NIL) || successor.equals(original.segment())
+        if (successor == null || successor.equals(NIL) || source.ownsOriginalSegment(successor)
                 || fieldId != original.fieldId() || !retained.getDatasetUri().equals(identity.root())
                 || !Sha256Digests.equalSha256(scopeSha, identity.scopeSha256()) || !identity.root().startsWith("s3://")
                 || outputs.isEmpty() || outputs.size() > MAX_FILES) {
@@ -55,14 +55,15 @@ public final class LanceCompactionIndexCandidate {
                 identity, original, successor, members);
     }
 
-    private static List<Output> orderedMembers(String root, UUID successor, List<Output> outputs) {
+    static List<Output> orderedMembers(String root, UUID successor, List<Output> outputs) {
         var members = outputs.stream().sorted(Comparator.comparing(Output::uri)).toList();
         String prefix = root + "/_indices/" + successor + "/";
         long bytes = 0;
         String prior = "";
         for (var member : members) {
             String uri = member.uri();
-            if (!uri.startsWith(prefix) || uri.indexOf('/', prefix.length()) >= 0 || !uri.endsWith(".lance")
+            if (!uri.startsWith(prefix)
+                    || !uri.substring(prefix.length()).matches("[A-Za-z0-9][A-Za-z0-9._-]*[.]lance")
                     || uri.equals(prior) || member.bytes() <= 0
                     || member.bytes() > LanceScalarIndexProposal.MAX_INDEX_BYTES - bytes) {
                 throw new IllegalArgumentException("Indexed output exceeds its exact successor directory or bound");

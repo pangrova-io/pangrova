@@ -370,6 +370,16 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         assertThat(published.newlyPublished()).isTrue();
         baseTable.refresh();
         assertThat(baseTable.currentSnapshot().snapshotId()).isEqualTo(nativePublication.finalization().publishedVersion());
+        if (runtime == MaterializationRuntimeQualification.ORIGINAL_BASE_LINKED) {
+            PinnedPublishedOutputFixture.preserveLinked(fixture, repository, published.generation());
+            provider.unpin(initial);
+            return;
+        }
+        if (runtime == MaterializationRuntimeQualification.ORIGINAL_BASE_RETIREMENT) {
+            PinnedPublishedOutputFixture.retireOriginal(fixture, repository, published.generation());
+            provider.unpin(initial);
+            return;
+        }
         if (runtime == MaterializationRuntimeQualification.ORIGINAL_BASE_REOPEN) {
             long originalSnapshot = nativePublication.finalization().publishedVersion();
             baseTable.newAppend().appendFile(aggregateFile(baseTable, "second", 1, 8)).commit();
@@ -461,16 +471,25 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var resultSchema = runtime.appendRetained() ? RAW : AGG;
         var baseTable = fixture.sdk().createTable(TableIdentifier.of(base.schema(), base.table()), resultSchema,
                 PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
-        fixture.sdk().createTable(TableIdentifier.of(destination.schema(), destination.table()), resultSchema,
-                PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+        if (runtime != MaterializationRuntimeQualification.DURABLE_HOLDS) {
+            fixture.sdk().createTable(TableIdentifier.of(destination.schema(), destination.table()), resultSchema,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+        }
         var initialFiles = runtime.partitionRetained() ? PartitionRetainedReadFixture.initialSource(sourceTable)
                 : List.of(rawFile(sourceTable, 1, "x", 4));
         var append = sourceTable.newAppend();
         initialFiles.forEach(append::appendFile);
         append.commit();
         fixture.adopt("raw", "events");
-        fixture.adopt(base.schema(), base.table());
-        fixture.adopt(destination.schema(), destination.table());
+        if (runtime == MaterializationRuntimeQualification.ORIGINAL_BASE_RETIREMENT
+                || runtime == MaterializationRuntimeQualification.ORIGINAL_BASE_REOPEN) {
+            fixture.registerCreated(base);
+        } else {
+            fixture.adopt(base.schema(), base.table());
+        }
+        if (runtime != MaterializationRuntimeQualification.DURABLE_HOLDS) {
+            fixture.adopt(destination.schema(), destination.table());
+        }
         var tenants = new JdbcTenantStore(fixture.db());
         tenants.createTenant(new Tenant(TENANT, TENANT, TenantStatus.ACTIVE, null,
                 List.of(), List.of(), null, Map.of(), Instant.EPOCH, USER));
@@ -550,6 +569,10 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 repository.pinReader(new ReaderPin(published.id(), ReaderId.refreshAttempt(id),
                         "materialization-attempt:" + id.value(), Instant.now().plusSeconds(900), Instant.now()));
                 if (runtime == MaterializationRuntimeQualification.DURABLE_HOLDS) {
+                    // The candidate CREATE belongs to this reservation and precedes any plan or task.
+                    fixture.sdk().createTable(TableIdentifier.of(destination.schema(), destination.table()), AGG,
+                            PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+                    fixture.registerCreated(destination);
                     MaterializationRetainedReadHoldFixture.exercise(fixture, next, published, provider,
                             target, before, basePin);
                     return;
@@ -887,6 +910,15 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             var selected = connector.getPhysicalTableHandle(session, new SchemaTableName(schema, name))
                     .withTimeTravelSnapshot(Long.toString(snapshot));
             return connector.bindRead(session, selected);
+        }
+
+        void registerCreated(PhysicalTableRef table) {
+            var descriptor = registry.getCatalog(LAKE).getDescriptor();
+            var session = connectorSession(table.schema());
+            registry.tableControl().registrations().registerCreatedFromConnector(
+                    registry.metadataForQuery(LAKE, session), session, LAKE, table.schema(), table.table(), USER,
+                    new org.pangrova.table.api.identity.CatalogDeploymentIdentity(
+                            descriptor.incarnationId(), descriptor.revision())).orElseThrow();
         }
 
         void adopt(String schema, String name) {

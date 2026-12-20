@@ -396,6 +396,13 @@ void PangrovaVeloxDataSource::addSplit(
           splitConfig.system_table_schema_id,
           *splitConfig.system_table == split::SystemTableKind::PAIMON_SCHEMAS};
       paimon_snapshot_reader_ = std::make_unique<PaimonSnapshotJsonReader>(unit, output_type_, pool_, reads);
+    } else if (splitConfig.exact_source) {
+      const auto& exact = *splitConfig.exact_source;
+      auto file = resource::ExactSourceReadFile::open(exact.split, *exact.storage,
+          exact.storage->tenant_id(), exact.deadline_epoch_ms, read_budget_,
+          pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_, scoped_source_reader_factory_);
+      metadata_reader_ = std::make_unique<IcebergMetadataJsonReader>(
+          std::move(file), splitConfig.length, *splitConfig.system_table, output_type_, pool_, reads);
     } else {
       metadata_reader_ = std::make_unique<IcebergMetadataJsonReader>(
           splitConfig.file_path, splitConfig.length, *splitConfig.system_table,
