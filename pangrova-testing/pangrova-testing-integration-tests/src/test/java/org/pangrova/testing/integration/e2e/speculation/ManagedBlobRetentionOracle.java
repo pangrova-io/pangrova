@@ -66,6 +66,104 @@ final class ManagedBlobRetentionOracle {
         }
     }
 
+    /**
+     * Use logical time for the first publication only, in this scenario's disposable PostgreSQL database.
+     * The archive trigger samples the clock at INSERT. No ledger row, policy, lease or trigger body is edited.
+     * Restore the database clock before publishing descendants, admitting readers or invoking maintenance.
+     */
+    static AutoCloseable firstPublicationClock(javax.sql.DataSource db) throws java.sql.SQLException {
+        try (var connection = db.getConnection(); var sql = connection.createStatement()) {
+            assertThat(connection.getCatalog()).matches("spec_[0-9a-f]{32}");
+            connection.setAutoCommit(false);
+            sql.execute("CREATE SCHEMA blob_fixture_time");
+            sql.execute("""
+                    CREATE FUNCTION blob_fixture_time.clock_timestamp() RETURNS timestamptz
+                    LANGUAGE sql VOLATILE AS $$ SELECT pg_catalog.clock_timestamp() - interval '14 days' $$
+                    """);
+            sql.execute("""
+                    ALTER FUNCTION public.archive_managed_lance_blob()
+                    SET search_path = blob_fixture_time, pg_catalog, public
+                    """);
+            connection.commit();
+        }
+        return () -> {
+            try (var connection = db.getConnection(); var sql = connection.createStatement()) {
+                connection.setAutoCommit(false);
+                sql.execute("ALTER FUNCTION public.archive_managed_lance_blob() RESET search_path");
+                sql.execute("DROP FUNCTION blob_fixture_time.clock_timestamp()");
+                sql.execute("DROP SCHEMA blob_fixture_time");
+                connection.commit();
+            }
+        };
+    }
+
+    private record Original(String key, String version, String role) {
+        boolean exists(S3Client s3) {
+            var entries = s3.listObjectVersions(r -> r.bucket(BUCKET).prefix(key));
+            assertThat(entries.isTruncated()).isFalse();
+            return entries.versions().stream().anyMatch(v -> v.key().equals(key) && v.versionId().equals(version));
+        }
+    }
+
+    static void requireExpired(IndependentLocalProcesses processes, String catalog, S3Client s3, byte[] source)
+            throws Exception {
+        var members = new java.util.ArrayList<Original>();
+        try (var connection = processes.metadataDataSource().getConnection(); var sql = connection.createStatement();
+                var rows = sql.executeQuery("""
+                        SELECT m.object_key,m.version_id,m.role,t.terminal_at<clock_timestamp()-interval '13 days'
+                        FROM managed_lance_blob_stage_members m JOIN managed_lance_blob_retention t USING(fingerprint)
+                        JOIN managed_source_publications p USING(fingerprint)
+                        WHERE p.published_version=1 AND p.state='ACCEPTED'
+                        """)) {
+            while (rows.next()) {
+                assertThat(rows.getBoolean(4)).isTrue();
+                members.add(new Original(rows.getString(1), rows.getString(2), rows.getString(3)));
+            }
+        }
+        assertThat(members).extracting(Original::role).contains("MANIFEST", "TRANSACTION", "MEDIA", "DATA");
+        var cutoff = System.currentTimeMillis() - Duration.ofDays(8).toMillis();
+        try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement()) {
+            var client = jdbc.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+            for (boolean dry : List.of(true, false)) {
+                assertThat(client.mediaRef(catalog, "default", "records", "payload", 1, 0).orElseThrow()
+                        .readAt(23, 47)).containsExactly(Arrays.copyOfRange(source, 23, 70));
+                assertThat(members).allMatch(m -> m.exists(s3));
+                try (var result = sql.executeQuery("CALL " + catalog
+                        + ".expire_snapshots('default.records', 10, " + cutoff + ", " + dry + ")")) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getBoolean("dry_run")).isEqualTo(dry);
+                    assertThat(result.getLong("eligible_objects")).isEqualTo(2);
+                    assertThat(result.getLong("confirmed_absent")).isEqualTo(dry ? 0 : 2);
+                    assertThat(result.next()).isFalse();
+                }
+            }
+            for (var member : members) {
+                assertThat(member.exists(s3)).as("Old %s version", member.role())
+                        .isEqualTo(List.of("DATA", "MEDIA").contains(member.role()));
+            }
+            assertThatThrownBy(() -> sql.executeQuery("CALL " + catalog
+                    + ".read_blob('default.records', 'payload', 1, 0, 23, 47)"))
+                    .isInstanceOf(java.sql.SQLException.class);
+            var window = client.mediaRef(catalog, "default", "records", "payload", 11, 1).orElseThrow();
+            assertThat(window.size()).isEqualTo(70001);
+            assertThat(window.readAt(0, 47)).containsExactly(Arrays.copyOfRange(source, 23, 70));
+            assertThat(window.readAt(65536, 4465)).containsExactly(Arrays.copyOfRange(source, 65559, 70024));
+        }
+        try (var connection = processes.metadataDataSource().getConnection(); var sql = connection.createStatement();
+                var rows = sql.executeQuery("""
+                        SELECT t.fingerprint,t.retirement_run,count(*)
+                        FROM managed_lance_blob_retention t JOIN managed_lance_blob_absences a USING(fingerprint)
+                        WHERE t.retired_at IS NOT NULL AND t.confirmed_at IS NOT NULL AND t.retirement_run=a.observed_run
+                        GROUP BY t.fingerprint,t.retirement_run
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getInt(3)).isEqualTo(2);
+            org.slf4j.LoggerFactory.getLogger(ManagedBlobRetentionOracle.class)
+                    .info("event=blob_expired fixtureClock=true fingerprint={} run={}", rows.getString(1), rows.getString(2));
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
     static void requireExactReclaim(URI endpoint, S3Client s3) throws Exception {
         String manifest = "_pangrova/prepared/" + "ab".repeat(32) + ".manifest";
         String transaction = "_transactions/0-8313455e-33cb-45fd-9c68-1a41857a8c39.txn";
