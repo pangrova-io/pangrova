@@ -18,6 +18,13 @@ public interface ConnectorHandleFactory {
         return java.util.Optional.empty();
     }
 
+    /** The exact registration read is independent of managed metadata and Worker permissions. */
+    @Internal
+    default java.util.Optional<org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery>
+            externalRegistrationReadDiscovery(CatalogDescriptor descriptor) {
+        return java.util.Optional.empty();
+    }
+
     /** Derives a new durable declaration from the installed role before publication. */
     @Internal
     default CatalogDescriptor sealForPublication(CatalogDescriptor descriptor) {

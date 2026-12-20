@@ -22,11 +22,17 @@ record ExternalIcebergOssReadRoute(String root, ExternalOssMetadataRoute route) 
 
     static ExternalIcebergOssReadRoute requireOriginal(TaskRequest original, DataSplit selected,
             Map<String, String> raw) {
+        if (selected.getFileDetail().getScanPartition().hasExternalLance()) {
+            return requireLance(original, selected, raw);
+        }
+        boolean paimon = selected.hasExternalPaimonRead();
         var registration = selected.getExternalIcebergRead();
+        var external = selected.getExternalPaimonRead();
+        if (paimon) org.pangrova.protocol.catalog.ExternalPaimonReadQualification.requireShape(original);
         String root = raw.get("external_read_root");
-        if (!"iceberg".equals(selected.getCatalog().getConnectorProvider())
+        if (!(paimon ? "paimon" : "iceberg").equals(selected.getCatalog().getConnectorProvider())
                 || original.getSecurity().getTenantId().isBlank() || original.getSecurity().getPrincipal().isBlank()
-                || !registration.getExternalRoot().equals(root)) {
+                || !(paimon ? external.getExternalRoot() : registration.getExternalRoot()).equals(root)) {
             throw new SecurityException("External Iceberg read differs from its original catalog or tenant scope");
         }
         var route = CatalogStorageRoutingContract.externalOssMetadataRoute(raw);
@@ -35,9 +41,19 @@ record ExternalIcebergOssReadRoute(String root, ExternalOssMetadataRoute route) 
         }
         var location = ObjectLocation.forRoot(PROFILE, StorageType.OSS, root,
                 route.endpoint(), route.region(), Map.of(), route.options());
-        String table = selected.getIcebergExactTableRoot();
+        String table = paimon ? selected.getPaimonExactTableRoot() : selected.getIcebergExactTableRoot();
         StorageObjectScope.contained("oss", root, table);
         for (var split : original.getSplitsList()) {
+            if (paimon) {
+                var data = ExactSourceReadContract.inspectExternalPaimon(split);
+                StorageObjectScope.object("oss", table, split.getOpaqueLocation());
+                if (!external.equals(split.getExternalPaimonRead()) || !selected.getCatalog().equals(split.getCatalog())
+                        || !table.equals(split.getPaimonExactTableRoot())) {
+                    throw new SecurityException("External Paimon read requires its original selected deployment");
+                }
+                location.requireRevisionPath(StorageType.OSS, data);
+                continue;
+            }
             if (!split.getCatalog().equals(selected.getCatalog())
                     || !split.getExternalIcebergRead().equals(registration)
                     || !split.getSourceId().equals(selected.getSourceId())
@@ -55,6 +71,27 @@ record ExternalIcebergOssReadRoute(String root, ExternalOssMetadataRoute route) 
                         : file.getEqualityDependency().getOriginalRevision());
                 location.requireRevisionPath(StorageType.OSS, revision);
             }
+        }
+        return new ExternalIcebergOssReadRoute(root, route);
+    }
+
+    private static ExternalIcebergOssReadRoute requireLance(TaskRequest task, DataSplit selected,
+            Map<String, String> raw) {
+        var checked = org.pangrova.protocol.catalog.ExternalLanceReadQualification.requireShape(task);
+        var partition = selected.getFileDetail().getScanPartition();
+        var marker = partition.getExternalLance();
+        String root = raw.get("external_read_root");
+        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(raw);
+        if (!selected.equals(checked) || !marker.getExternalRoot().equals(root)
+                || !route.endpoint().startsWith("https://")) {
+            throw new SecurityException("External Lance lost its original OSS route");
+        }
+        StorageObjectScope.contained("oss", root, marker.getDatasetUri());
+        var location = ObjectLocation.forRoot("lance-external-observation-v1", StorageType.OSS, marker.getDatasetUri(),
+                route.endpoint(), route.region(), Map.of(), route.options());
+        var receipts = partition.getExactReadReceipts();
+        for (var member : java.util.List.of(receipts.getManifest(), receipts.getObjects(0))) {
+            location.requireRevisionPath(StorageType.OSS, ObjectRevisionCodec.decode(member.getRevision()));
         }
         return new ExternalIcebergOssReadRoute(root, route);
     }

@@ -837,6 +837,90 @@ bool qualifiedPaimonOssLogicalRead(const proto::TaskRequest& request, std::strin
   return true;
 }
 
+void requireExternalLanceRead(const proto::TaskRequest& request, std::string_view originalDigest) {
+  const auto& splits = request.splits();
+  const auto& bindings = request.worker_local_storage_bindings();
+  const bool enrolled = std::any_of(bindings.begin(), bindings.end(),
+      [](const auto& local) { return local.has_qualified_external_lance_read(); });
+  const bool external = std::any_of(splits.begin(), splits.end(),
+      [](const auto& split) { return split.file_detail().scan_partition().has_external_lance(); });
+  if (!external && !enrolled) return;
+  const auto& grant = request.resource_grant();
+  if (!external || !enrolled || bindings.size() != 1 || splits.size() != 1 || originalDigest.size() != 32 ||
+      request.task_kind() != proto::TASK_KIND_READ || request.has_worker_local_copy_input() ||
+      request.has_cdc_ingest() || request.has_compaction_stage() || request.execution_options().has_write() ||
+      request.operator_bindings_size() != 0 || grant.native_memory_bytes() <= 0 ||
+      grant.object_store_read_bytes() <= 0 || grant.object_store_write_bytes() != 0) {
+    throw std::invalid_argument("External Lance requires its single authorized read task");
+  }
+  const auto& split = splits.Get(0);
+  const auto& part = split.file_detail().scan_partition();
+  const auto& observed = part.external_lance();
+  const auto& receipts = part.exact_read_receipts();
+  const auto& local = bindings.Get(0);
+  if (split.file_detail().file_format() != proto::FILE_FORMAT_LANCE || part.has_accepted_snapshot() ||
+      split.has_exact_source_revision() || split.has_external_iceberg_read() || split.has_external_paimon_read() ||
+      split.has_lance_exact_table_root() || split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root() ||
+      split.partition_values_size() || part.physical_rows() == 0 || part.physical_rows() > 1'048'576 ||
+      !part.has_visible_rows() || part.visible_rows() != part.physical_rows() || receipts.objects_size() != 1 ||
+      receipts.complete_data_objects() != 1 || receipts.physical_projection_size() == 0 ||
+      observed.dataset_uri() != split.opaque_location() || std::to_string(observed.version()) != split.source_snapshot() ||
+      observed.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+      split.data_object_id() != observed.registration_id() + ":" + split.source_snapshot() + ":" +
+          std::to_string(part.partition_id()) || receipts.manifest().revision().size_bytes() > grant.object_store_read_bytes() ||
+      receipts.objects(0).revision().size_bytes() > grant.object_store_read_bytes() - receipts.manifest().revision().size_bytes()) {
+    throw std::invalid_argument("External Lance partition differs from its frozen observation or grant");
+  }
+  for (const auto* member : {&receipts.manifest(), &receipts.objects(0)}) {
+    (void)pangrova::resource::requireExternalLanceReadRoute(observed, *member, local,
+        request.security().tenant_id(), originalDigest);
+  }
+}
+
+void requireExternalPaimonRead(const proto::TaskRequest& request, std::string_view originalDigest) {
+  const auto& splits = request.splits();
+  const auto& bindings = request.worker_local_storage_bindings();
+  const bool enrolled = std::any_of(bindings.begin(), bindings.end(),
+      [](const auto& local) { return local.has_qualified_external_paimon_read(); });
+  const bool external = std::any_of(splits.begin(), splits.end(),
+      [](const auto& split) { return split.has_external_paimon_read(); });
+  if (!external && !enrolled) return;
+  const auto& grant = request.resource_grant();
+  if (!external || !enrolled || bindings.size() != 1 || splits.size() > 256 || originalDigest.size() != 32 ||
+      request.task_kind() != proto::TASK_KIND_READ || request.has_worker_local_copy_input() ||
+      request.has_cdc_ingest() || request.has_compaction_stage() || request.execution_options().has_write() ||
+      request.operator_bindings_size() != 0 || grant.native_memory_bytes() <= 0 || grant.object_store_read_bytes() <= 0) {
+    throw std::invalid_argument("External Paimon requires the original registered READ and its resource grant");
+  }
+  const auto& local = bindings.Get(0);
+  const auto& marker = local.qualified_external_paimon_read();
+  if (!local.has_oss() || local.has_s3() || local.has_ordinary_oss_write_policy() ||
+      local.has_qualified_lance_oss_blob_read() || local.has_qualified_lance_oss_blob_write() ||
+      local.has_qualified_lance_scalar_read() || local.has_qualified_lance_official_index_read() ||
+      local.has_qualified_lance_realtime_history_read() || local.has_qualified_lance_oss_selected_read() ||
+      local.has_qualified_iceberg_equality_read() || local.has_qualified_paimon_oss_logical_read() ||
+      local.has_qualified_native_index_output() || local.qualified_native_index_reads_size() != 0 ||
+      local.has_qualified_lance_retained_blob_result() || !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+      !constantTimeEqual(marker.task_sha256(), std::string(originalDigest))) {
+    throw std::invalid_argument("External Paimon Worker role is missing or not bound to this original task");
+  }
+  const auto& first = splits.Get(0);
+  const auto registration = first.external_paimon_read().SerializeAsString();
+  uint64_t remaining = grant.object_store_read_bytes();
+  std::unordered_set<std::string> paths;
+  for (const auto& split : splits) {
+    if (!split.has_external_paimon_read() || !split.has_paimon_exact_table_root() ||
+        !paths.emplace(split.opaque_location()).second || split.source_id() != first.source_id() ||
+        split.source_snapshot() != first.source_snapshot() || split.paimon_exact_table_root() != first.paimon_exact_table_root() ||
+        registration != split.external_paimon_read().SerializeAsString() || split.length() > remaining) {
+      throw std::invalid_argument("External Paimon task exceeds its signed registration or grant");
+    }
+    const auto source = pangrova::split::requireExactSourceIdentity(split);
+    (void)pangrova::split::requireExactSourceStorageRoute(source, local, request.security().tenant_id());
+    remaining -= split.length();
+  }
+}
+
 bool isIcebergEqualityCandidate(const proto::DataSplit& split) {
   const auto& deletes = split.file_detail().iceberg().delete_files();
   return split.has_iceberg_exact_table_root() && std::any_of(deletes.begin(), deletes.end(),
@@ -945,6 +1029,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       ((request.task_kind() != proto::TASK_KIND_READ && !retainedExportStage(request)) ||
        !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
        (split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 &&
+           !split.has_external_paimon_read() &&
            !(paimonOssLogicalRead && isPaimonOssLogicalRead(split)) && !icebergEqualityRead))) {
     throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
   }
@@ -1070,13 +1155,33 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
           if (!accepted.table_root().starts_with("s3://") || !system.has_paimon_files() ||
               receipt.uri() != "paimon-receipt:" + hex(snapshotDigest) || receipt.sha256() != snapshotDigest ||
               receipt.length() != json.size() || context.read_schema_id() != system.schema_id() ||
-              context.schemas_size() != 1 || context.schemas(0).schema_id() != system.schema_id() ||
+              !(context.schemas_size() == 1 || (!context.has_partition_index() && system.schema_id() == 1 &&
+                  context.schemas_size() == 2 && context.schemas(1).schema_id() == 0 &&
+                  !context.schemas(1).schema_json().empty())) ||
+              context.schemas(0).schema_id() != system.schema_id() ||
               context.files_size() > 32768 || context.files().empty() != context.has_partition_index() ||
               (context.has_partition_index() && (!partitions ||
                   context.partition_index().snapshot_schema_id() != system.schema_id()))) {
             throw std::runtime_error("Accepted Paimon manifest lacks its original snapshot or schema");
           }
           const auto declaration = folly::parseJson(context.schemas(0).schema_json());
+          if (context.schemas_size() == 2) {
+            auto prior = folly::parseJson(context.schemas(1).schema_json());
+            if (!prior.isObject() || !declaration.isObject() || prior.at("id") != 0 || declaration.at("id") != 1 ||
+                !prior.at("fields").isArray() || prior.at("fields").empty() ||
+                !declaration.at("fields").isArray() ||
+                declaration.at("fields").size() != prior.at("fields").size() + 1 ||
+                !prior.at("primaryKeys").isArray() || prior.at("primaryKeys").empty() ||
+                !prior.at("partitionKeys").isArray() || !prior.at("partitionKeys").empty()) {
+              throw std::runtime_error("Paimon schema addition lacks its original fixed key");
+            }
+            const auto& added = declaration.at("fields").at(prior.at("fields").size());
+            prior["id"] = 1;
+            prior["fields"].push_back(added);
+            if (prior != declaration || added.at("type") != "BIGINT") {
+              throw std::runtime_error("Paimon declaration changed more than the last nullable BIGINT");
+            }
+          }
           const auto* naming = declaration.isObject() ? declaration.get_ptr("partitionDefaultName") : nullptr;
           if (!declaration.isObject() || (naming != nullptr) != partitions || (naming && !naming->isString())) {
             throw std::runtime_error("Accepted Paimon manifest metadata relation differs");
@@ -1263,6 +1368,23 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         }
         for (const auto& schema : context.schemas()) {
           const auto declaration = folly::parseJson(schema.schema_json());
+          if (context.schemas_size() == 2) {
+            auto prior = folly::parseJson(context.schemas(1).schema_json());
+            if (!prior.isObject() || !declaration.isObject() || prior.at("id") != 0 || declaration.at("id") != 1 ||
+                !prior.at("fields").isArray() || prior.at("fields").empty() ||
+                !declaration.at("fields").isArray() ||
+                declaration.at("fields").size() != prior.at("fields").size() + 1 ||
+                !prior.at("primaryKeys").isArray() || prior.at("primaryKeys").empty() ||
+                !prior.at("partitionKeys").isArray() || !prior.at("partitionKeys").empty()) {
+              throw std::runtime_error("Paimon schema addition lacks its original fixed key");
+            }
+            const auto& added = declaration.at("fields").at(prior.at("fields").size());
+            prior["id"] = 1;
+            prior["fields"].push_back(added);
+            if (prior != declaration || added.at("type") != "BIGINT") {
+              throw std::runtime_error("Paimon declaration changed more than the last nullable BIGINT");
+            }
+          }
           const auto* naming = declaration.isObject() ? declaration.get_ptr("partitionDefaultName") : nullptr;
           if (!declaration.isObject() || (naming != nullptr) != partitions || (naming && !naming->isString())) {
             throw std::runtime_error("Paimon manifest projection differs from its selected metadata relation");
@@ -1515,6 +1637,9 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         || detail.scan_partition().physical_schema_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256
         || detail.scan_partition().physical_schema_sha256().digest().size() != 32) {
       throw std::runtime_error("Lance DataSplit requires exact catalog and manifest partition, not a byte range");
+    }
+    if (detail.has_scan_partition() && detail.scan_partition().has_external_lance()) {
+      config.selected_oss_qualified = true;
     }
     if (detail.has_scan_partition() && detail.scan_partition().has_accepted_snapshot()
         && detail.scan_partition().accepted_snapshot().dataset_uri().starts_with("oss://")) {
@@ -2854,6 +2979,8 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       request.substrait_plan().begin(), request.substrait_plan().end());
 
   requireRetainedExportReadBudget(request);
+  requireExternalLanceRead(request, originalAdmissionDigest);
+  requireExternalPaimonRead(request, originalAdmissionDigest);
   const bool paimonOssLogicalRead = qualifiedPaimonOssLogicalRead(request, originalAdmissionDigest);
   size_t icebergDependentSplits = 0;
   const auto* icebergEqualityStorage = qualifiedIcebergEqualityRead(
@@ -2912,7 +3039,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       const auto source = pangrova::split::requireExactSourceIdentity(split);
       const auto& tenant = request.security().tenant_id();
       const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
-          split.catalog(), tenant, source.table_root);
+          split.catalog(), tenant, split.has_external_paimon_read() ? source.uri : source.table_root);
       (void)pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
       if (pangrova::split::isPaimonMow(split) && detail.physical_file_scan().has_deletion_vector()) {
         const auto vector = pangrova::split::requirePaimonExactDeletionVectorIdentity(split);

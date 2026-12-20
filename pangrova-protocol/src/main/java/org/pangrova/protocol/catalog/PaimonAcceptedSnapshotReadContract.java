@@ -155,7 +155,11 @@ public final class PaimonAcceptedSnapshotReadContract {
                 || system.getObjectSha256().size() != 32 || !receipt.getUri().equals(locator)
                 || !MessageDigest.isEqual(receipt.getSha256().toByteArray(), digest)
                 || receipt.getLength() != accepted.getSnapshotJson().size()
-                || context.getReadSchemaId() != system.getSchemaId() || context.getSchemasCount() != 1
+                || context.getReadSchemaId() != system.getSchemaId()
+                || !(context.getSchemasCount() == 1 || (!index && system.getSchemaId() == 1
+                        && context.getSchemasCount() == 2 && context.getSchemas(1).getSchemaId() == 0
+                        && !context.getSchemas(1).getSchemaJson().isEmpty()
+                        && context.getSchemas(1).getUnknownFields().asMap().isEmpty()))
                 || context.getSchemas(0).getSchemaId() != system.getSchemaId()
                 || index != (context.getFilesCount() == 0)
                 || context.getFilesCount() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) {

@@ -88,10 +88,12 @@ final class PaimonAcceptedManifestReads {
         if (!table.tenant().equals(tenant)) throw new SecurityException("Paimon metadata tenant changed");
         var selected = host.select(table, OptionalLong.of(requested.version())).orElseThrow();
         var observed = requested.boundary();
-        if (!selected.publication().root().equals(observed.publication().root())
+        if ((!selected.publication().root().equals(observed.publication().root())
+                && !observed.publication().root().followsOriginal(selected.publication().root()))
                 || !selected.declaration().equals(observed.declaration())
                 || selected.publication().snapshot() != requested.version()
-                || (requested.version() == observed.publication().snapshot() && !selected.equals(observed))) {
+                || (requested.version() == observed.publication().snapshot()
+                    && !selected.equals(observed.physical()))) {
             throw new IllegalStateException("Paimon metadata changed since discovery");
         }
         var input = qualify(host, catalog, table, selected, requested.kind());

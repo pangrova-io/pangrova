@@ -99,6 +99,30 @@ class OriginalInputInsertAdmissionTest {
     }
 
     @Test
+    void externalModeCannotBeSubstitutedAfterAdmission() {
+        var target = new QualifiedTableName("lake", "default", "frames");
+        var limits = new NativeOriginalInputLimits(1, 64, 64, 1);
+        var reference = new BlobSlice("image", 4, 29, 2, java.util.OptionalLong.of(8), 1, true);
+        var admission = new OriginalInputInsertAdmission("query", "tenant", target, limits, reference);
+        var copy = new OriginalInputInsertAdmission("query", "tenant", target, limits,
+                new BlobSlice("image", 4, 29, 2, 8, 1));
+        var snapshot = AcceptedSourceSnapshotRef.newBuilder().setTenantId("tenant").setVersion(4)
+                .setDatasetUri("s3://bucket/frames").build();
+        var selection = LanceBlobSelection.newBuilder().setFieldName("image").setPartitionId(1)
+                .setPhysicalOffset(3).setStableRowId(29).setFieldId(7).setAcceptedSnapshot(snapshot).build();
+        var input = OriginalArrowRetainedMediaInput.newBuilder().setSelection(selection).setDestinationColumn("image")
+                .setExecutionId("query").setRangeOffset(2).setRangeLength(8)
+                .setOriginalPlan(plan(selection, 10)).setExternalReference(true).build();
+        assertThat(admission.withResolvedMedia(input).resolvedMedia()).contains(input);
+        assertThatIllegalArgumentException().isThrownBy(() -> copy.withResolvedMedia(input));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                admission.withResolvedMedia(input.toBuilder().clearExternalReference().build()));
+        var other = selection.toBuilder().setAcceptedSnapshot(snapshot.toBuilder()
+                .setDatasetUri("oss://bucket/frames")).build();
+        assertThat(reference.resolve(other, plan(other, 10))).isEmpty();
+    }
+
+    @Test
     void logicalSliceRequiresTheExactAcceptedVersionAndStableRow() {
         var admission = new OriginalInputInsertAdmission("query", "tenant",
                 new QualifiedTableName("lake", "default", "frames"), new NativeOriginalInputLimits(1, 64, 64, 1),

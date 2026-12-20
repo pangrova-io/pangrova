@@ -158,6 +158,22 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         icebergEqualityRead = java.util.Objects.requireNonNull(qualification);
     }
 
+    private volatile org.pangrova.worker.catalog.NativeExternalLanceRead externalLanceRead;
+
+    /** Installs the external registration reader separately from managed Lance publications. */
+    public synchronized void installExternalLanceRead(org.pangrova.worker.catalog.NativeExternalLanceRead reader) {
+        if (externalLanceRead != null) throw new IllegalStateException("External Lance already installed");
+        externalLanceRead = java.util.Objects.requireNonNull(reader);
+    }
+
+    private volatile org.pangrova.worker.catalog.NativeExternalPaimonRead externalPaimonRead;
+
+    /** Installs the external registration reader separately from managed Paimon publications. */
+    public synchronized void installExternalPaimonRead(org.pangrova.worker.catalog.NativeExternalPaimonRead reader) {
+        if (externalPaimonRead != null) throw new IllegalStateException("External Paimon already installed");
+        externalPaimonRead = java.util.Objects.requireNonNull(reader);
+    }
+
     /** Independently installs the original version-two Iceberg mixed delete reader. */
     public synchronized void installIcebergMixedRead(
             org.pangrova.worker.catalog.NativeIcebergEqualityReadQualification qualification) {
@@ -277,6 +293,17 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private TaskRequest prepareLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
+        if (request.getSplitsList().stream().anyMatch(split ->
+                split.getFileDetail().getScanPartition().hasExternalLance())) {
+            return java.util.Optional.ofNullable(externalLanceRead).orElseThrow(() ->
+                    new IllegalStateException("Missing original external Lance Worker qualification"))
+                    .prepare(admission, catalogRuntime);
+        }
+        if (request.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())) {
+            return java.util.Optional.ofNullable(externalPaimonRead).orElseThrow(() ->
+                    new IllegalStateException("Missing original external Paimon Worker qualification"))
+                    .prepare(admission, catalogRuntime);
+        }
         if (request.getSplitsList().stream().anyMatch(split -> split.hasExternalIcebergRead())) {
             return java.util.Optional.ofNullable(icebergMixedRead).orElseThrow(() ->
                     new IllegalStateException("Missing original external Iceberg Worker qualification"))

@@ -25,7 +25,7 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<Str
     private static final String BUCKET = "fixture-bucket";
     private static final String PREFIX = "warehouse/indexes/";
 
-    private static final List<String> TYPES = List.of("BLOOM_FILTER", "HASH", "BTREE", "BITMAP");
+    private static final List<String> TYPES = List.of("BLOOM_FILTER", "HASH", "BTREE", "BITMAP", "NGRAM_BLOOM_FILTER");
 
     private record Artifact(String uri, String digest, String version, String snapshot, long rows) {}
 
@@ -36,7 +36,10 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<Str
         var builder = new IcebergScalarCompactionAssertions(database, sql);
         var original = new HashMap<String, Generation>();
         for (var type : TYPES) {
-            if ("BTREE".equals(type)) {
+            if ("NGRAM_BLOOM_FILTER".equals(type)) {
+                sql.execute("CREATE INDEX " + name(type) + " ON lake.db.docs (label) USING " + type);
+                builder.verifyBuild(name(type), snapshot);
+            } else if ("BTREE".equals(type)) {
                 var denied = org.junit.jupiter.api.Assertions.assertThrows(SQLException.class,
                         () -> sql.execute("CREATE INDEX " + name(type) + " ON lake.db.docs (id) USING BTREE"));
                 assertThat(denied.getMessage()).contains("METADATA-0013", "native MIN_MAX");
@@ -69,6 +72,15 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<Str
         }
         for (long id : new long[]{9, newest, 19}) {
             try (var rows = sql.executeQuery("SELECT id FROM lake.db.docs WHERE id=" + id)) {
+                if (id != 19) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).isEqualTo(id);
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        for (long id : new long[]{7, newest, 19}) {
+            try (var rows = sql.executeQuery("SELECT id FROM lake.db.docs WHERE label LIKE '%try-" + id + "%'")) {
                 if (id != 19) {
                     assertThat(rows.next()).isTrue();
                     assertThat(rows.getLong(1)).isEqualTo(id);

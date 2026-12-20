@@ -151,7 +151,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             return new Handle(observed, target, schema, true);
         }
         @Override public DeleteMutationMode plannedDeleteMode() {
-            return !timeTravel && PaimonFixedPrimaryKeyWriteEffect.supportsInsert(
+            return !timeTravel && observed.pendingAddition().isEmpty()
+                    && PaimonFixedPrimaryKeyWriteEffect.supportsInsert(
                     org.apache.paimon.schema.TableSchema.fromJson(observed.seed().json()))
                     ? DeleteMutationMode.MATCHED_ROWS : DeleteMutationMode.COPY_ON_WRITE;
         }
@@ -231,6 +232,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var metadataFormat = qualifiedLookupMor(selected) || qualifiedLookupRead(selected)
                 ? lookupCompactionFormat : servingFormat(selected);
         var schema = metadataFormat.metadataSelection(selected.publication(), selected.seed());
+        if (selected.pendingAddition().isPresent()) {
+            schema = PaimonRetainedReadSelection.afterAddition(selected, TableStatistics.UNKNOWN);
+        }
         return new Handle(selected, selected.publication().snapshot(), schema, timeTravel);
     }
 
@@ -286,7 +290,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         }
         var boundary = handle.boundary().publication();
         var verified = host.select(handle.table(), OptionalLong.of(boundary.snapshot())).orElseThrow();
-        if (!verified.equals(handle.boundary())) {
+        if (!verified.equals(handle.boundary().physical())) {
             throw new IllegalStateException("Paimon history changed since discovery");
         }
         var bound = qualifiedHistory(handle.table(), verified);
@@ -305,10 +309,17 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var original = requested.observed().publication().root();
         var key = new SourceTableKey(tenant(session), new SchemaTableName(original.schema(), original.table()));
         var selection = host.select(key, OptionalLong.of(requested.version())).orElseThrow();
-        if (!selection.publication().root().equals(original)
+        if ((!selection.publication().root().equals(original)
+                && !(requested.timeTravel() && original.followsOriginal(selection.publication().root())))
                 || (requested.version() == requested.observed().publication().snapshot()
                     && !selection.publication().equals(requested.observed().publication()))) {
             throw new IllegalStateException("Paimon source changed since discovery");
+        }
+        if (!requested.timeTravel() && requested.observed().pendingAddition().isPresent()) {
+            if (!selection.equals(requested.observed().physical())) {
+                throw new IllegalStateException("Paimon pending schema lost its original publication");
+            }
+            return handle(requested.observed(), false);
         }
         return handle(selection, requested.timeTravel());
     }
@@ -389,7 +400,11 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         try (var operation = authority.enterOperation()) {
             var publication = chosen.observed().publication();
             var owner = hold(authority, publication);
-            if (keyed) {
+            // Fixed append manifests carry per-bucket sequence intervals. Reconcile the exact SDK
+            // inventory under the same query hold as SELECT before publishing bytes and file counts.
+            boolean fixedAppend = publication.root().scope().tableRoot().startsWith("s3://")
+                    && PaimonFixedSequenceCompaction.managed(schema);
+            if (keyed || fixedAppend) {
                 Runnable checkpoint = () -> {
                     if (authority.isClosed()) throw new IllegalStateException("Paimon query admission closed");
                 };
@@ -445,7 +460,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public Optional<CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
-        if (compaction.isEmpty() || !(table instanceof Handle requested) || requested.timeTravel()) {
+        if (compaction.isEmpty() || !(table instanceof Handle requested) || requested.timeTravel()
+                || requested.observed().pendingAddition().isPresent()) {
             return Optional.empty();
         }
         boolean lookup = isLookupMor(requested.observed());
@@ -542,8 +558,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         }
         var current = currentTarget(session, requested.observed());
         var parent = current.publication();
-        return format.planAppendHandle(current.declaration(), new PaimonAppendSelection(parent.root(),
-                parent.revision(), parent.snapshot(), current.seed(), Optional.of(parent)));
+        return format.planAppendHandle(current.declaration(), new PaimonAppendSelection(current.targetRoot(),
+                parent.revision(), parent.snapshot(), current.pendingAddition().orElse(current.seed()),
+                Optional.of(parent), current.seed().sha256()));
     }
 
     private static boolean isLookupMor(Selected selected) {
@@ -726,7 +743,12 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                 start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
         try {
             ConnectorReadSelection checked;
-            if (isLookupMor(selected)) {
+            if (selected.pendingAddition().isPresent()) {
+                var location = PaimonObjectStoreCatalog.retainedRoute(config, publication.root().scope().tableRoot());
+                checked = PaimonRetainedMergeScan.inspectAddition(accepted, members, location,
+                        () -> compactionProviders.apply(location.profile()), selected,
+                        value -> host.validate(value, owner), checkpoint, visitor);
+            } else if (isLookupMor(selected)) {
                 var location = PaimonObjectStoreCatalog.retainedRoute(config, publication.root().scope().tableRoot());
                 checked = PaimonRetainedMergeScan.inspectLookup(accepted, members, location,
                         () -> compactionProviders.apply(location.profile()), selected.declaration(), value -> {

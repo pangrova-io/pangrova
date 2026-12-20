@@ -21,6 +21,7 @@ public final class VerifiedDatasetDeployment {
             TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON, TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT,
             TrustedReleaseRole.DATASET_TERMINAL_EXPORT, TrustedReleaseRole.DATASET_COMPUTE_EXPORT,
             TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ,
+            TrustedReleaseRole.PAIMON_V161_OSS_READ, TrustedReleaseRole.LANCE_V241_OSS_READ,
             TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ, TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY,
             TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ, TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ,
             TrustedReleaseRole.OSS_RETAINED_BLOB_READ, TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ,

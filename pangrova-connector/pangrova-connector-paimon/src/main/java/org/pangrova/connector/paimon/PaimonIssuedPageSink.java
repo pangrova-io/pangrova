@@ -225,9 +225,15 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink,
                     ResourceCloser.closeOnFailure(failure, reader);
                     throw failure;
                 }
-                var proven = PaimonRetainedSchema.open(head, allocation.root().schemaFingerprint(),
+                var original = parent.orElseThrow().accepted().root();
+                var proven = PaimonRetainedSchema.open(head, original.schemaFingerprint(),
                         selected.load().orElseThrow(), historical, PaimonManifestClosure.Budget.maximum());
-                if (!seed.json().equals(org.apache.paimon.utils.JsonSerdeUtil.toJson(proven.schema()))) {
+                if (allocation.root().followsOriginal(original)) {
+                    if (fixed == null || fixed.slots().primaryKeyDelete() || fixed.slots().primaryKeyMerge()) {
+                        throw new IllegalArgumentException("Expected original fixed INSERT after ADD COLUMN");
+                    }
+                    PaimonPublishedAddition.require(head.tableRoot(), proven.schema(), schema);
+                } else if (!seed.json().equals(org.apache.paimon.utils.JsonSerdeUtil.toJson(proven.schema()))) {
                     throw new IllegalArgumentException(
                             "Paimon Worker original parent schema differs from enrolled seed");
                 }

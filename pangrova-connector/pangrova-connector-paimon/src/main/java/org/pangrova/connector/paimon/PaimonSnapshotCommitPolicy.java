@@ -594,7 +594,8 @@ public final class PaimonSnapshotCommitPolicy {
         var target = originalParent(proposal);
         var snapshot = Objects.requireNonNull(request.getSnapshot());
         var parent = originalParent.map(prior -> PaimonOriginalAppendParent.from(target,
-                prior.accepted().root(), schemaFingerprint, originalParent));
+                handle.authoritativeAppend().map(org.pangrova.protocol.catalog.PaimonAppendSelection::root)
+                        .orElse(prior.accepted().root()), schemaFingerprint, originalParent));
         String expectedBase = parent.map(PaimonOriginalAppendParent::snapshotUuid).orElse(null);
         requireSdkBase(target, expectedBase, request.getBaseSnapshotUuid(), snapshot);
         requireCompactionHistory(snapshot, parent.filter(PaimonOriginalAppendParent::compactionHistory).isPresent());

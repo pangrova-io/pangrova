@@ -417,6 +417,16 @@ public final class JdbcExternalLanceEvidence {
         });
     }
 
+    /** Require the exact immutable registration and current catalog in the same transaction, without a Dataset pin. */
+    public ExternalLanceObservation selectActive(Reference ref) {
+        requireReference(ref);
+        return transaction(c -> {
+            var observed = requireStored(c, ref);
+            requireActive(c, observed);
+            return observed;
+        });
+    }
+
     /** Reattach the original external observation after unregister or same-name replacement under current scope. */
     public ExternalLanceObservation restore(Reference ref, SnapshotPinOwner owner) {
         requireReference(ref);

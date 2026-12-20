@@ -4,6 +4,7 @@ import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.write.LanceWriteOperationCodec;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.LanceBlobRetention;
 import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
@@ -155,7 +156,7 @@ import org.slf4j.LoggerFactory;
 /** Catalog-owner metadata control implemented by authenticated Native Worker RPC. */
 public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane, NativeDatasetReadReceiptPort,
         org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl, RealtimeEventHistoryAuthority.ReadPlanner,
-        RealtimeMergeAuthority.Publisher {
+        RealtimeMergeAuthority.Publisher, LanceBlobRetention.Controller {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerNativeDatasetControl.class);
 
     /** Late-bound process services, unavailable until query ownership and discovery have started. */
@@ -1416,7 +1417,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     throw new IllegalArgumentException(
                             "BLOB_SLICE requires a retained managed or inline value and exact range");
                 }
-                var input = cell.originalInput(session, resolved.orElseThrow());
+                var input = cell.originalInput(session, resolved.orElseThrow()).toBuilder()
+                        .setExternalReference(slice.externalReference()).build();
                 attempt.joined();
                 return input;
             }
@@ -2513,6 +2515,24 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         return new RetainedReadOwner(security, ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
                 .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build(),
                 fencer, anchor, epoch, deadline);
+    }
+
+    @Override
+    public LanceBlobRetention.Outcome expireBlobs(ConnectorSession session, LanceBlobRetention.Request request,
+            Runnable requireAuthority) {
+        var security = security(session);
+        var current = request.current().reference();
+        if (!security.getTenantId().equals(current.tenant()) || !security.getPrincipal().equals(request.actor())
+                || !current.deployment().equals(sourceCatalog.deployment())
+                || !(sourceCatalog instanceof LanceBlobRetention.Ledger ledger)) {
+            throw new SecurityException("Blob retirement requires its original principal and storage deployment");
+        }
+        requireAuthority.run();
+        try {
+            return ordinaryStorage.orElseThrow().expireBlobs(catalog, request, ledger, requireAuthority);
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException("Blob retirement lacks complete absence evidence", failure);
+        }
     }
 
     @Override public void cleanupSourceObjects(ConnectorSession session, SourcePublicationReservation reservation) {

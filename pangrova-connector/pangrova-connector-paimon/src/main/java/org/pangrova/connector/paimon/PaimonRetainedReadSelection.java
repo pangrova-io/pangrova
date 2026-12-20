@@ -43,6 +43,14 @@ final class PaimonRetainedReadSelection {
                 OptionalLong.of(publication.snapshot()), publication.reference().readIdentity());
     }
 
+    static ConnectorReadSelection afterAddition(org.pangrova.protocol.catalog.PaimonServingCatalog.Selected view,
+            TableStatistics statistics) {
+        var publication = view.publication();
+        return fromDeclaration(view.targetRoot(), PaimonPublishedAddition.declared(view), statistics,
+                ReadSnapshotState.SNAPSHOT, OptionalLong.of(publication.snapshot()),
+                publication.reference().readIdentity());
+    }
+
     static ConnectorReadSelection fromInitial(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial,
             TableSchema schema) {
         var root = initial.root();

@@ -237,6 +237,16 @@ final class NativePartitionReadPlanner {
     }
 
     List<QuerySplit> plan(QuerySession session, BoundExecutionPlan boundPlan, List<QuerySplit> splits) {
+        if (splits.stream().anyMatch(item -> item.data().getFileDetail().getScanPartition().hasExternalLance())) {
+            if (splits.size() != 1 || boundPlan == null || !boundPlan.operatorBindings().isEmpty()
+                    || session == null || session.snapshotReadFence().isPresent()) {
+                throw new SecurityException("External Lance requires a single protected SELECT");
+            }
+            var split = splits.get(0);
+            var projected = org.pangrova.protocol.catalog.ExternalLanceReadQualification.project(split.data(),
+                    com.google.protobuf.ByteString.copyFrom(boundPlan.planBytes()));
+            return List.of(new QuerySplit(projected, split.filePaths(), split.estimatedPlacementWeight()));
+        }
         if (session == null || boundPlan == null || splits.isEmpty()
                 || splits.stream().noneMatch(split -> requiresPartitionReceiptPlanning(split.data()))) {
             return splits;

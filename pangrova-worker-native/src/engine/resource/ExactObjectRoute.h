@@ -29,7 +29,9 @@ struct ExactObjectRoute {
 // source uses the catalog warehouse itself; other profiles require a child root.
 enum class ExactObjectRouteProfile {
   OrdinarySource, IcebergWarehouse, PaimonRetainedSource, ArtifactGeneration, ManagedSource,
-  IcebergExternalRead
+  IcebergExternalRead,
+  PaimonExternalRead,
+  LanceExternalRead
 };
 
 struct ExactObjectRouteIdentity {
@@ -104,6 +106,10 @@ ExactObjectRoute requireQualifiedOssBlobResultRoute(
 
 // Independently qualified Dataset READ. The caller supplies the original
 // canonical metadata or task digest, not a Blob or ordinary provider lease.
+ExactObjectRoute requireExternalLanceReadRoute(const protocol::v2::ExternalLanceReadRegistration& observed,
+    const protocol::v2::LanceReadObjectReceipt& receipt, const protocol::v2::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, std::string_view admission);
+
 ExactObjectRoute requireQualifiedOssSelectedReadRoute(
     const protocol::v2::ExactObjectRevisionRef& original, std::string_view uri,
     const protocol::v2::CatalogExecutionBinding& catalog, std::string_view root,

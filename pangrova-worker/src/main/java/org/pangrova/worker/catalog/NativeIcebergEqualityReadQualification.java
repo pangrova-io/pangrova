@@ -125,7 +125,7 @@ public final class NativeIcebergEqualityReadQualification {
         var seal = CanonicalTaskAdmissionSeals.create(original);
         externalProof.orElseThrow().accept(seal);
         requireCurrent(original);
-        try (var lease = catalogs.leaseExternalIcebergOssRead(original, source, () -> requireCurrent(original))) {
+        try (var lease = catalogs.leaseExternalOssRead(original, source, () -> requireCurrent(original))) {
             var storage = lease.storageBinding();
             requireReadOnly(storage);
             requireCurrent(original);

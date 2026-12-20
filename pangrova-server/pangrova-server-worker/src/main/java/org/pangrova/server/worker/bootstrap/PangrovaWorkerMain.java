@@ -95,6 +95,14 @@ public final class PangrovaWorkerMain {
                         .ifPresent(bootstrap::installQualifiedPaimonSnapshotHistory);
                 datasets.icebergEqualityRead().map(PangrovaWorkerMain::icebergEqualityReadQualification)
                         .ifPresent(bootstrap::installQualifiedIcebergEqualityRead);
+                datasets.externalLanceRead().map(role -> org.pangrova.protocol.catalog.ExternalLanceReadQualification
+                        .decode(role.externalLanceReadReport(), role.acceptance().cohorts(),
+                                role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256()))
+                        .ifPresent(bootstrap::installQualifiedExternalLanceRead);
+                datasets.externalPaimonRead().map(role -> org.pangrova.protocol.catalog.ExternalPaimonReadQualification
+                        .decode(role.externalPaimonReadReport(), role.acceptance().cohorts(),
+                                role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256()))
+                        .ifPresent(bootstrap::installQualifiedExternalPaimonRead);
                 datasets.icebergMixedRead().map(PangrovaWorkerMain::icebergMixedReadQualification)
                         .ifPresent(bootstrap::installQualifiedIcebergMixedRead);
                 nativeIndexWrite.ifPresent(bootstrap::installQualifiedNativeIndexWrite);

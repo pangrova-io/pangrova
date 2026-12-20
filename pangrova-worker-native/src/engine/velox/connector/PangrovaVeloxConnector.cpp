@@ -1210,10 +1210,9 @@ void PangrovaVeloxDataSource::openLanceReader(
       // Consume only the original process-local occurrence and exact frozen
       // projection. Never delegate it to the ordinary file/path reader.
       const auto& unit = *split.selected_lance;
-      const auto& accepted = unit.accepted();
       protocol::v2::FileSplitDetail original;
       if (!unit.storage || split.start_offset != 0 || split.length != 0 || split.table_name.empty() ||
-          accepted.dataset_uri() != filePath || accepted.version() != version ||
+          unit.datasetUri() != filePath || unit.version() != version ||
           split.data_object_id != unit.dataObjectId() ||
           unit.storage->SerializeAsString() != split.storage_binding ||
           !original.ParseFromString(split.lance_read_unit) || !unit.matches(original)) {

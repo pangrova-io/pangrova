@@ -283,7 +283,7 @@ fn actual_fixture() -> (Vec<u8>, Vec<Arc<[u8]>>, Schema) {
             size_bytes: manifest_bytes.len() as u64, naming_scheme: "V1".into(), membership_id: membership,
             accepted_origin_catalog_revision: 1, exact_revision_scope_sha256: SCOPE.to_vec(),
         };
-        let partition = ScanPartitionDetail {
+        let partition = ScanPartitionDetail { external_lance: None,
             partition_id, physical_rows, manifest_sha256: source.manifest_sha256.clone(),
             physical_schema_sha256: Some(schema_hash), accepted_snapshot: Some(source),
             exact_read_receipts: Some(LancePartitionReadReceipts {

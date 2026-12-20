@@ -336,6 +336,18 @@ final class PaimonSharedObjectFileIO implements FileIO {
         }
     }
 
+    /** A historical declaration must be read from the original parent, even during an issued append. */
+    void requireSchemaDigest(Path schema, byte[] bytes) throws IOException {
+        if (retained == null && stage == null) throw unsupported("No accepted Paimon schema membership");
+        try (Lease ignored = acquire()) {
+            var receipt = verified(schema, object(schema)).member();
+            if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(receipt.sha256(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes))) {
+                throw new IOException("Paimon historical schema differs from its accepted digest");
+            }
+        }
+    }
+
     PaimonRetainedObjects.Member admittedMember(String uri) throws IOException {
         requireRetainedInput();
         var path = new Path(uri);

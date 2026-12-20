@@ -1148,9 +1148,15 @@ void validateBlobPlan(const proto::LanceBlobSelection& selection, const proto::L
       plan.is_null() == !plan.has_blob_descriptor(), "Blob plan differs from exact selected identity");
   if (!plan.has_blob_descriptor()) return;
   const auto& descriptor = plan.blob_descriptor();
+  const bool external = descriptor.placement() == proto::LANCE_BLOB_PLACEMENT_EXTERNAL;
+  require(external == descriptor.has_retained_receipt_sha256() &&
+      (!external || (selection.accepted_snapshot().dataset_uri().starts_with("s3://") &&
+          descriptor.relative_path().starts_with("_blobs/") && descriptor.length() > 0 &&
+          !descriptor.has_expected_object_bytes() && checksum(descriptor.retained_receipt_sha256()))),
+      "External Blob requires its original Managed S3 receipt");
   require(!descriptor.has_base_id() && text(descriptor.relative_path(), 8192) &&
-      descriptor.placement() >= proto::LANCE_BLOB_PLACEMENT_INLINE &&
-      descriptor.placement() <= proto::LANCE_BLOB_PLACEMENT_MANAGED &&
+      (external || (descriptor.placement() >= proto::LANCE_BLOB_PLACEMENT_INLINE &&
+          descriptor.placement() <= proto::LANCE_BLOB_PLACEMENT_MANAGED)) &&
       descriptor.length() <= std::numeric_limits<uint64_t>::max() - descriptor.object_offset() &&
       (!descriptor.has_expected_object_bytes() ||
        descriptor.object_offset() + descriptor.length() <= descriptor.expected_object_bytes()),
@@ -1292,6 +1298,8 @@ proto::LanceBlobReadResult LanceDatasetPublication::readBlob(
   const auto& descriptor = request.original_plan().blob_descriptor();
   require(!request.original_plan().is_null() && request.has_payload() &&
       request.payload().relative_path() == descriptor.relative_path() &&
+      (!descriptor.has_retained_receipt_sha256() ||
+          equal(sha256(canonical(request.payload())), descriptor.retained_receipt_sha256().digest())) &&
       request.range_length() <= kMaxBlobPageBytes &&
       request.range_length() <= request.selection().decoded_byte_budget() &&
       request.range_offset() <= descriptor.length() &&
@@ -1372,6 +1380,9 @@ std::optional<RetainedBlobWindowValue> LanceDatasetPublication::readRetainedBlob
   proto::LanceBlobReadRequest request;
   bind(request);
   *request.mutable_original_plan() = original;
+  require(!original.blob_descriptor().has_retained_receipt_sha256() ||
+      equal(sha256(canonical(read.payload())), original.blob_descriptor().retained_receipt_sha256().digest()),
+      "External Blob result differs from its original retained receipt");
   *request.mutable_payload() = read.payload();
   request.set_range_offset(read.range_offset());
   request.set_range_length(read.range_length());

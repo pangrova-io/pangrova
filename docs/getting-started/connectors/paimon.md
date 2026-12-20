@@ -123,10 +123,10 @@ The snapshot summary can count several physical versions of one key.
 These ordinary SDK operations do not authorize changelog writes through
 the separate receipt-backed S3 service.
 
-### Adding a field before the first managed S3 publication
+### Adding a field to a managed S3 primary-key table
 
 An enrolled S3 table with a fixed primary key and ordinary deduplication can
-add one nullable `BIGINT` field before its first publication. Use a fully
+add one nullable `BIGINT` field before or after publishing data. Use a fully
 qualified table name under the signed write role with `ALTER` permission.
 
 ```sql
@@ -148,12 +148,30 @@ and adds key 4. Before the second compaction the two files contain five
 physical records. The merge yields four logical rows. `ANALYZE TABLE` can
 report an unknown row count while overlapping keys need a merge.
 
-The catalog records both SDK declarations and changes the revision atomically.
-A write planned against the old revision cannot publish. The first data
-snapshot and subsequent compactions use schema 1. A pending write or sealed
-preparation blocks the change. This path excludes defaults, generated
-expressions, deletion vectors, changelog producers and already published
-tables. It does not rewrite existing objects or confer read access.
+For a table that already has data, run the following sequence on a separate
+fixed-key table with the same two original columns.
+
+```sql
+INSERT INTO lake.db.events VALUES (1,10),(2,20);
+ALTER TABLE lake.db.events ADD COLUMN score BIGINT;
+SELECT id,score FROM lake.db.events ORDER BY id;
+INSERT INTO lake.db.events VALUES (1,30,31),(3,40,41);
+COMPACT lake.db.events;
+SELECT id,payload,score FROM lake.db.events ORDER BY id;
+```
+
+The catalog records the new SDK declaration without changing the original
+data snapshot. Current reads return null for the new field on older rows.
+An explicit historical snapshot keeps its original column set. The first
+nonempty insert seals the new declaration and the exact old schema objects
+together. Until that insert, run no compaction, delete or merge. After
+compaction, key 2 still has a null score. Both inputs and the rewritten
+output are checked with the SDK under the original object versions.
+
+A pending write, a sealed preparation or an admitted compaction on the same
+parent blocks the change. Defaults, generated expressions, deletion vectors,
+changelog producers and a second addition are excluded. Adding a field does
+not grant read access.
 
 Every managed append and compaction records the schema ID, fingerprint and
 exact schema object in that publication's sealed membership. Historical
@@ -796,8 +814,19 @@ acceptance work.
 ### Retained scan statistics
 
 Schema discovery alone leaves statistics unknown for a published snapshot.
-An authorized statistics request for a retained append table can use the
-original accepted snapshot's row estimate without opening object storage.
+On a managed S3 append table with fixed buckets, an explicit bucket key,
+Parquet and `write-only=true`, `ANALYZE TABLE` reopens the accepted SDK
+manifest lists and data file metadata at their original versions. It checks
+the complete file inventory and per-bucket sequence ranges. The result
+reports rows and primary data bytes. The statistics catalog records one work
+unit for each primary data file, even when the SDK groups files into splits.
+For example, compacting four pairs of adjacent files across two buckets
+reduces eight files to four while preserving the row count. A subsequent
+append to both buckets produces six files. Each collection is bound to the
+selected publication, including after a new version replaces a manifest key.
+
+Other retained append tables can use the original accepted snapshot's row
+estimate without opening object storage.
 The statistics reader and the retained SDK snapshot loader both verify the
 original commit kind, parent, and member digest before consuming the summary.
 Byte size, work units, and column statistics are not inferred from that summary;
@@ -859,9 +888,33 @@ verification of their original OSS versions. A replay requires both original
 versions even if a newer object has identical bytes. Keep those versions
 available at the provider for the lifetime of the registration.
 
-This registration grants no SQL row access and copies no table data.
-Unregistering releases the catalog name and leaves the provider's snapshots,
-schemas, manifests and data files intact.
+Registration alone grants no SQL row access and copies no table data.
+To enable an ordinary `SELECT`, independently qualify `PAIMON_V161_OSS_READ`
+on both the Coordinator and the original Worker. This role supports an
+unpartitioned, append-only Parquet snapshot with schema ID 0 and no primary
+key, deletion vectors, dependent files or schema evolution. Keep the metadata
+role installed so the Coordinator can verify the original isolated SDK.
+The signed read inventory binds the tenant, deployment, registration ID and
+payload digest to the exact snapshot, schema, manifests and DATA versions.
+It also names the original Worker incarnation and Native inventory. The
+inventory allows at most 256 objects and 8 MiB of metadata. The signed
+report must fit within 1 MiB.
+
+Use the Dataset release manifest and the Worker's phased startup flag
+`--dataset-await-signed-release=PAIMON_V161_OSS_READ`. Sign the report for
+the newly published Worker identity before starting queries. A replacement
+Worker needs its own fresh qualification. Once the registration and reader
+are both active, a user with the required table and column permissions can
+run `SELECT id FROM lake.db.events`. The Coordinator applies query policies
+and checks the SDK manifest against the signed inventory. The Worker proves
+the exact original task over mTLS before opening the authorized OSS versions.
+A missing original version fails the read even when a newer object exists at
+the same key. Keep the original versions for the full query lifetime.
+
+Unregistering releases the catalog name and prevents new reads through the
+old registration. It leaves the provider's snapshots, schemas, manifests and
+data files intact. The read qualification grants no writes, maintenance,
+retention or garbage collection rights.
 
 A registered name remains reserved against managed CREATE and rename targets
 until unregister. Registering over an existing physical table is rejected.

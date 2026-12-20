@@ -49,6 +49,13 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
     const auto& accepted = scalar ? lookup.accepted_snapshot()
         : official ? ranked.accepted_snapshot() : history ? events.stage().accepted_base()
         : partition.accepted_snapshot();
+    const auto& external = partition.external_lance();
+    const bool observed = partition.has_external_lance();
+    const auto& catalog = observed ? external.catalog() : accepted.catalog();
+    const auto& tenant = observed ? external.tenant_id() : accepted.tenant_id();
+    const auto& uri = observed ? external.dataset_uri() : accepted.dataset_uri();
+    const auto& id = observed ? external.registration_id() : accepted.table_id();
+    const auto version = observed ? external.version() : accepted.version();
     const bool read = config.task_type == TASK_KIND_READ && config.operator_bindings.empty();
     // Durable claims start at attempt zero. Authority comes from the owner and both fences.
     const bool retainedCompute = config.task_type == TASK_KIND_SHUFFLE_WRITE &&
@@ -69,11 +76,12 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
                     || !ranked.has_accepted_snapshot() || !ranked.has_exact_read_receipts())
                 : history ? (!read || !split.selected_realtime_history_qualified ||
                     !events.has_stage() || !events.stage().has_accepted_base() || !events.has_manifest())
+                : observed ? (!read || !split.selected_oss_qualified || partition.has_accepted_snapshot())
                 : ((!read && !exportPartition && !retainedCompute) || !partition.has_accepted_snapshot()))
-        || split.selected_lance || !accepted.has_catalog() ||
-        accepted.tenant_id() != config.tenant_id || config.tenant_id.empty() ||
-        accepted.dataset_uri() != split.file_path || std::to_string(accepted.version()) != split.source_snapshot ||
-        (!scalar && !official && !history && split.data_object_id != accepted.table_id() + ":" + std::to_string(accepted.version()) + ":" +
+        || split.selected_lance || !(observed ? external.has_catalog() : accepted.has_catalog()) ||
+        tenant != config.tenant_id || config.tenant_id.empty() ||
+        uri != split.file_path || std::to_string(version) != split.source_snapshot ||
+        (!scalar && !official && !history && split.data_object_id != id + ":" + std::to_string(version) + ":" +
             std::to_string(partition.partition_id())) || split.start_offset != 0 || split.length != 0 ||
         config.deadline_epoch_ms <= 0 || config.resource_limit.max_object_store_read_bytes <= 0 ||
         config.resource_limit.max_memory_bytes <= 0 || config.owner_id.empty() ||
@@ -97,7 +105,7 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
       }
       found = owners.emplace(split.storage_binding, StorageOwner{std::move(storage), std::move(authority)}).first;
     }
-    if (found->second.storage->catalog().SerializeAsString() != accepted.catalog().SerializeAsString()) {
+    if (found->second.storage->catalog().SerializeAsString() != catalog.SerializeAsString()) {
       throw std::invalid_argument("Selected Lance read differs from its original resolved catalog");
     }
     if (scalar) {

@@ -98,6 +98,7 @@ impl BlobReadSource for RetainedSource<'_> {
     fn relative(&self, path: &Path) -> Result<String, String> { RetainedSource::relative(self, path) }
     async fn open(&self, receipt: &LanceReadObjectReceipt) -> Result<ExactObject, String> {
         RetainedSource::open(self, receipt).await
+            .map(|object| object.with_blob_receipt(Sha256::digest(receipt.encode_to_vec()).into()))
     }
 }
 
@@ -194,7 +195,11 @@ impl BlobReadSource for NativeJoinedBlobSource {
         let (original, source) = self.members.get(&receipt.relative_path)
             .ok_or("OSS Blob SDK selected an object outside the original read roster")?;
         if original != receipt { return Err("OSS Blob selected a different original receipt".into()); }
-        ExactObject::from_joined(source.clone(), JOINED_RANGE_BYTES).await.map_err(|error| error.to_string())
+        let object = ExactObject::from_joined(source.clone(), JOINED_RANGE_BYTES).await
+            .map_err(|error| error.to_string())?;
+        Ok(if receipt.revision.as_ref().is_some_and(|revision| revision.provider == Provider::S3 as i32) {
+            object.with_blob_receipt(Sha256::digest(receipt.encode_to_vec()).into())
+        } else { object })
     }
 }
 
@@ -286,18 +291,26 @@ async fn plan(
         if requirement.base_id.is_some() {
             return Err("Blob explicit base requires separate original base authority".to_owned());
         }
+        let mut retained_receipt_sha256 = None;
         let placement = match requirement.placement {
             BlobPlacement::Inline => LanceBlobPlacement::Inline,
             BlobPlacement::Packed => LanceBlobPlacement::Packed,
             BlobPlacement::Dedicated => LanceBlobPlacement::Dedicated,
             BlobPlacement::Managed => LanceBlobPlacement::Managed,
+            BlobPlacement::External(digest) => {
+                if !accepted.dataset_uri.starts_with("s3://") {
+                    return Err("Retained external Blob requires its original S3 table".into());
+                }
+                retained_receipt_sha256 = Some(Checksum { algorithm: Algorithm::Sha256 as i32, digest: digest.to_vec() });
+                LanceBlobPlacement::External
+            }
             BlobPlacement::ManagedWithBase => return Err("Blob explicit base is not qualified".into()),
         };
         Ok(LanceBlobDescriptor {
             placement: placement as i32, base_id: None,
             relative_path: source.relative(&requirement.object_path)?,
             object_offset: requirement.offset, length: requirement.length,
-            expected_object_bytes: requirement.expected_object_bytes,
+            expected_object_bytes: requirement.expected_object_bytes, retained_receipt_sha256,
         })
     }).transpose()?;
     Ok((LanceBlobPlanResult {
@@ -360,6 +373,7 @@ async fn read_selected(source: &impl BlobReadSource, request: &LanceBlobReadRequ
     }
     let payload = request.payload.as_ref().ok_or("Missing original selected Blob payload receipt")?;
     if payload.relative_path != descriptor.relative_path
+        || descriptor.retained_receipt_sha256.as_ref().is_some_and(|seal| seal != &checksum(&payload.encode_to_vec()))
         || descriptor.expected_object_bytes.is_some_and(|bytes|
             payload.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(bytes))
     {
@@ -457,9 +471,17 @@ async fn resolve_exact_retained_append_input(
     if offset.checked_add(media.range_length).is_none_or(|end| end > object.size()) {
         return Err("Retained media exceeds its exact carrier".into());
     }
-    let budget = crate::exact_object::MetadataReadBudget::new(media.range_length * 2);
+    let external_path = if media.external_reference {
+        if !parent.dataset_uri.starts_with("s3://") || descriptor.placement != LanceBlobPlacement::Managed as i32
+            || object.blob_receipt() != Some(Sha256::digest(payload.encode_to_vec()).into()) {
+            return Err("External Blob requires its retained same-table Managed S3 receipt".into());
+        }
+        Some(payload.relative_path.clone())
+    } else { None };
+    let budget = crate::exact_object::MetadataReadBudget::new(
+        if media.external_reference { media.range_length } else { media.range_length * 2 });
     Ok(RetainedBlobAppendInput { source: ResolvedManagedBlobSource {
-        row: 0, object, offset, length: media.range_length, sha256: digest32(media.range_sha256.as_ref())?,
+        external_path, row: 0, object, offset, length: media.range_length, sha256: digest32(media.range_sha256.as_ref())?,
     }, budget })
 }
 
@@ -498,7 +520,7 @@ pub(crate) async fn reopen_blob_append_parent(
         if !receipt.relative_path.starts_with("data/") && !receipt.relative_path.starts_with("_blobs/") {
             return Err("Blob APPEND parent contains a non-media ordinary member".into());
         }
-        let exact = source.open(receipt).await?;
+        let exact = BlobReadSource::open(source, receipt).await?;
         total = total.checked_add(exact.size()).filter(|bytes| *bytes < 256 * 1024 * 1024)
             .ok_or("Blob APPEND parent exceeds its existing read cohort")?;
         if digest_object_window(&exact, 1024 * 1024).await.map_err(|e| e.to_string())?
@@ -723,7 +745,15 @@ async fn run_candidate(
             || observed_inventory != sha(&inventory.inventory_sha256)? {
             return Err("Actual retained closure differs from original SDK stage inventory".into());
         }
+        // Independently reselect the original SDK source before comparing
+        // the candidate External descriptor, including its exact byte offset.
+        let external = if let Some(media) = selection.retained_media.as_ref().filter(|value| value.external_reference) {
+            let base = selection.append_base.as_ref().ok_or("Missing retained external Blob parent")?;
+            resolve_retained_append_input(&source, base, media).await?.source.external_requirement()
+                .map_err(|error| error.to_string())?
+        } else { None };
         let original = ManagedBlobCandidateExpectation {
+            external,
             intent: &intent, transaction_id, timestamp_nanos: u128::from(inventory.timestamp_nanos),
             rows: inventory.rows, manifest_sha256: manifest_sha.ok_or("Missing observed manifest hash")?,
             transaction_sha256: transaction_sha.ok_or("Missing observed transaction hash")?,
@@ -967,7 +997,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         return Err("Actual retained closure differs from original SDK stage inventory".into());
     }
     let original = ManagedBlobCandidateExpectation {
-        intent: &intent, transaction_id, timestamp_nanos: u128::from(inventory.timestamp_nanos),
+        external: None, intent: &intent, transaction_id, timestamp_nanos: u128::from(inventory.timestamp_nanos),
         rows: inventory.rows, manifest_sha256: manifest_sha.ok_or("Missing observed manifest hash")?,
         transaction_sha256: transaction_sha.ok_or("Missing observed transaction hash")?,
         physical_schema_sha256: sha(&inventory.physical_schema_sha256)?,
@@ -983,7 +1013,7 @@ async fn observe_oss_candidate(source: &NativeJoinedBlobSource, request: &LanceB
         let base = selection.append_base.as_ref().ok_or("Missing original retained media parent")?;
         let source_cell = media.selection.as_ref().ok_or("Missing original retained media candidate cell")?;
         let receipts = base.receipts.as_ref().ok_or("Missing original retained parent receipts")?;
-        if media.execution_id != stage.execution_id || source_cell.accepted_snapshot != base.snapshot
+        if media.external_reference || media.execution_id != stage.execution_id || source_cell.accepted_snapshot != base.snapshot
             || source_cell.field_id != base.blob_field_id.ok_or("Missing original retained media field")?
             || !receipts.objects.contains(media.payload.as_ref().ok_or("Missing original payload")?)
             || media.range_length == 0 || media.range_length > 64 * MIB - 64 * 1024 {
@@ -1301,7 +1331,7 @@ unsafe fn scan_original_oss_manifest_from_joined(
                 let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail {
                     partition_id: entry.partition_id, physical_rows: entry.physical_rows,
                     manifest_sha256: observed.clone(), physical_schema_sha256: accepted.physical_schema_sha256.clone(),
-                    accepted_snapshot: Some(accepted.clone()), exact_read_receipts: None, visible_rows: entry.visible_rows,
+                    accepted_snapshot: Some(accepted.clone()), exact_read_receipts: None, external_lance: None, visible_rows: entry.visible_rows,
                 }).collect();
                 Ok(DatasetScanPartitionsResult { version: page.version, manifest_sha256: observed,
                     physical_schema_sha256: accepted.physical_schema_sha256.clone(),
@@ -1684,7 +1714,7 @@ mod original_append_owner_tests {
                     .unwrap().clone();
                 let length = expected.len() as u64;
                 let execution = "fixture-original-oss-held-append";
-                let media = OriginalArrowRetainedMediaInput { selection: Some(selected_cell), original_plan: Some(plan),
+                let media = OriginalArrowRetainedMediaInput { external_reference: false, selection: Some(selected_cell), original_plan: Some(plan),
                     payload: Some(payload), destination_column: "payload".into(), execution_id: execution.into(),
                     source_hold_id: format!("original-blob-write:{execution}:generation:0:attempt:retained-media"),
                     range_offset: if inline { 1 } else { 17 }, range_length: length,
@@ -1746,7 +1776,7 @@ mod original_append_owner_tests {
                 }
                 let observed = observe_managed_blob_candidate_with_parent(candidate.root(),
                     candidate.open(&roster[0]).await.unwrap(), candidate.open(&roster[1]).await.unwrap(), objects,
-                    &ManagedBlobCandidateExpectation { intent: &intent, transaction_id: transaction,
+                    &ManagedBlobCandidateExpectation { external: None, intent: &intent, transaction_id: transaction,
                         timestamp_nanos: 2000, rows: 5, manifest_sha256: next.manifest_sha256,
                         transaction_sha256: next.transaction_sha256, physical_schema_sha256: next.physical_schema_sha256,
                         semantic_schema_sha256: next.semantic_schema_sha256,

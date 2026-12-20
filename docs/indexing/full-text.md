@@ -37,8 +37,12 @@ WITH ('analyzer' = 'standard-v1');
 ## Query Behavior — MATCH()
 
 `MATCH(column, 'query')` returns BOOLEAN and acts as a filter. Use
-`BM25_SCORE(column, 'query')` when a DOUBLE score is needed; in `SELECT` it
-exposes a materialized score for an eligible bound retrieval plan. BM25_SCORE requires a compatible positive MATCH conjunct, identical literal text and a qualified index/retrieval binding.
+`BM25_SCORE(column, 'query')` to project or sort by the DOUBLE score from
+a bound retrieval plan. Use the same column and literal text in a positive
+`MATCH` condition. The planner binds the score to the retrieval output.
+After an append, the refreshed text index uses corpus statistics for the
+entire published snapshot. Documents in both the original and appended
+files compete in the same ranking.
 
 ```sql
 -- Keyword filter

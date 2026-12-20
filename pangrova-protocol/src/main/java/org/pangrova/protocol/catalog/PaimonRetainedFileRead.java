@@ -109,12 +109,16 @@ public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Cand
         var split = candidate.descriptor();
         var catalog = split.getCatalog();
         var source = new QualifiedTableName(deployment.catalog(), root.schema(), root.table()).toString();
+        var scan = split.getFileDetail().getPhysicalFileScan();
+        boolean mixed = root.schemaId() == 1 && scan.getFileSchemaId() == 0
+                && scan.getSchemaEvolution().getColumnMappingsCount() > 0
+                && ExactSourceReadContract.isPaimonLogicalRead(split);
         if (candidate.ordinals().stream().anyMatch(ordinal -> ordinal >= publication.memberCount())
                 || !deployment.catalog().equals(catalog.getCatalogName())
                 || !deployment.incarnation().equals(catalog.getCatalogIncarnationId())
                 || deployment.revision() != catalog.getCatalogRevision() || !source.equals(split.getSourceId())
                 || !Long.toString(publication.snapshot()).equals(split.getSourceSnapshot())
-                || root.schemaId() != split.getFileDetail().getPhysicalFileScan().getFileSchemaId()) {
+                || (!mixed && root.schemaId() != scan.getFileSchemaId())) {
             throw new IllegalArgumentException("Paimon selected file differs from accepted publication");
         }
     }

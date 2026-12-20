@@ -2400,7 +2400,21 @@ file {
     field { name: "physical_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalSchemaSha256" }
     field { name: "exact_read_receipts" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReadReceipts" }
     field { name: "visible_rows" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "visibleRows" proto3_optional: true }
+    field { name: "external_lance" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExternalLanceReadRegistration" json_name: "externalLance" }
     oneof_decl { name: "_visible_rows" }
+  }
+  message_type {
+    name: "ExternalLanceReadRegistration"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "tenant_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenantId" }
+    field { name: "external_root" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "externalRoot" }
+    field { name: "dataset_uri" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetUri" }
+    field { name: "version" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "registration_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "registrationId" }
+    field { name: "registration_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
+    field { name: "evidence_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "evidenceSha256" }
+    field { name: "closure_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "closureSha256" }
+    field { name: "exact_revision_scope_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactRevisionScopeSha256" }
   }
   message_type {
     name: "LanceReadObjectReceipt"
@@ -2646,6 +2660,7 @@ file {
     field { name: "object_offset" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectOffset" }
     field { name: "length" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "length" }
     field { name: "expected_object_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "expectedObjectBytes" proto3_optional: true }
+    field { name: "retained_receipt_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "retainedReceiptSha256" }
     oneof_decl { name: "_base_id" }
     oneof_decl { name: "_expected_object_bytes" }
   }
@@ -2713,6 +2728,7 @@ file {
     value { name: "LANCE_BLOB_PLACEMENT_DEDICATED" number: 3 }
     value { name: "LANCE_BLOB_PLACEMENT_MANAGED" number: 4 }
     value { name: "LANCE_BLOB_PLACEMENT_MANAGED_WITH_BASE" number: 5 }
+    value { name: "LANCE_BLOB_PLACEMENT_EXTERNAL" number: 6 }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"
@@ -3229,11 +3245,19 @@ file {
     field { name: "paimon_exact_table_root" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "paimonExactTableRoot" proto3_optional: true }
     field { name: "lance_exact_table_root" number: 16 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 2 json_name: "lanceExactTableRoot" proto3_optional: true }
     field { name: "external_iceberg_read" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExternalIcebergReadRegistration" json_name: "externalIcebergRead" }
+    field { name: "external_paimon_read" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExternalPaimonReadRegistration" json_name: "externalPaimonRead" }
     oneof_decl { name: "_iceberg_exact_table_root" }
     oneof_decl { name: "_paimon_exact_table_root" }
     oneof_decl { name: "_lance_exact_table_root" }
     reserved_range { start: 10 end: 11 }
     reserved_name: "connector_detail"
+  }
+  message_type {
+    name: "ExternalPaimonReadRegistration"
+    field { name: "external_root" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "externalRoot" }
+    field { name: "registration_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "registrationId" }
+    field { name: "registration_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
+    field { name: "closure_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "closureSha256" }
   }
   message_type {
     name: "ExternalIcebergReadRegistration"
@@ -3404,6 +3428,23 @@ file {
     field { name: "qualified_native_index_output" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedNativeIndexOutput" json_name: "qualifiedNativeIndexOutput" }
     field { name: "qualified_native_index_reads" number: 16 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedNativeIndexRead" json_name: "qualifiedNativeIndexReads" }
     field { name: "qualified_lance_retained_blob_result" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceRetainedBlobResult" json_name: "qualifiedLanceRetainedBlobResult" }
+    field { name: "qualified_external_paimon_read" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedExternalPaimonRead" json_name: "qualifiedExternalPaimonRead" }
+    field { name: "qualified_external_lance_read" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedExternalLanceRead" json_name: "qualifiedExternalLanceRead" }
+  }
+  message_type {
+    name: "QualifiedExternalLanceRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "registration_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
+    field { name: "evidence_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "evidenceSha256" }
+    field { name: "closure_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "closureSha256" }
+  }
+  message_type {
+    name: "QualifiedExternalPaimonRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "registration_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
+    field { name: "closure_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "closureSha256" }
   }
   message_type {
     name: "QualifiedLanceRetainedBlobResult"
@@ -3636,6 +3677,7 @@ file {
     field { name: "destination_column" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "destinationColumn" }
     field { name: "source_hold_id" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceHoldId" }
     field { name: "execution_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "external_reference" number: 10 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "externalReference" }
   }
   message_type {
     name: "OriginalArrowInputTaskIssuance"
@@ -5226,6 +5268,20 @@ file {
     field { name: "physical_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalSchemaSha256" }
     field { name: "row_count" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
     field { name: "required_relative_paths" number: 6 label: LABEL_REPEATED type: TYPE_STRING json_name: "requiredRelativePaths" }
+    field { name: "read_declaration" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceExternalReadDeclaration" json_name: "readDeclaration" }
+  }
+  message_type {
+    name: "LanceExternalReadDeclaration"
+    field { name: "partition_id" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "partitionId" }
+    field { name: "data_relative_path" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "dataRelativePath" }
+    field { name: "fields" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceExternalReadField" json_name: "fields" }
+  }
+  message_type {
+    name: "LanceExternalReadField"
+    field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "fieldId" }
+    field { name: "name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "sql_type" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sqlType" }
+    field { name: "nullable" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "nullable" }
   }
   message_type {
     name: "FunctionCatalogFinalizeRequest"

@@ -99,6 +99,36 @@ public final class CoordinatorBootstrap {
     @javax.annotation.concurrent.GuardedBy("this")
     private IcebergEqualityReadQualification icebergEqualityRead;
     private org.pangrova.protocol.catalog.IcebergMixedReadQualification icebergMixedRead;
+    private org.pangrova.protocol.catalog.ExternalLanceReadQualification externalLanceRead;
+
+    synchronized void configureExternalLanceRead(org.pangrova.protocol.catalog.ExternalLanceReadQualification role) {
+        if (!lifecycle.canConfigureStartup() || externalLanceRead != null || !config.role().isQuery()
+                || !config.metadataEnabled()) {
+            throw new IllegalStateException("External Lance requires its durable Coordinator at startup");
+        }
+        if (!config.tenantEnabled() || config.shuffleTlsConfig() == null
+                || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalArgumentException("External Lance requires authenticated private task custody");
+        }
+        config.requireAuthenticatedTenancy();
+        externalLanceRead = java.util.Objects.requireNonNull(role);
+    }
+    private org.pangrova.protocol.catalog.ExternalPaimonReadQualification externalPaimonRead;
+
+    synchronized void configureExternalPaimonRead(org.pangrova.protocol.catalog.ExternalPaimonReadQualification role) {
+        if (!lifecycle.canConfigureStartup() || externalPaimonRead != null || !config.role().isQuery()
+                || !config.metadataEnabled()) {
+            throw new IllegalStateException("External Paimon requires its durable Coordinator at startup");
+        }
+        if (!config.tenantEnabled() || config.shuffleTlsConfig() == null
+                || config.transport().fileCustodyPeerRoster().isEmpty()
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalArgumentException("External Paimon requires authenticated private task custody");
+        }
+        config.requireAuthenticatedTenancy();
+        externalPaimonRead = java.util.Objects.requireNonNull(role);
+    }
     private org.pangrova.protocol.catalog.LanceOssOverwriteQualification lanceOssOverwrite;
     private org.pangrova.protocol.catalog.LanceOssStableMutationQualification lanceOssStableMutation;
     private java.util.Optional<IcebergCompactionCatalogs> icebergCompactionCatalogs = java.util.Optional.empty();
@@ -621,7 +651,10 @@ public final class CoordinatorBootstrap {
                 java.time.Duration.ofSeconds(config.queryTimeoutSeconds()), java.time.Clock.systemUTC());
         var dependencies = new ExternalTableMetadataControl.Dependencies(
                 () -> connectorHandleFactory, nativeDatasetControl::catalogAuthority, secretResolver, originalQueries);
-        return java.util.Optional.of(roles.control(dependencies));
+        var control = roles.control(dependencies);
+        if (externalLanceRead != null) control.installLanceRead(externalLanceRead);
+        if (externalPaimonRead != null) control.installPaimonRead(externalPaimonRead);
+        return java.util.Optional.of(control);
     }
 
     private void startMetadata(IcebergEqualityReadQualification equalityRead,
@@ -667,6 +700,8 @@ public final class CoordinatorBootstrap {
             if (equalityRead != null) {
                 nativeDatasetControl.installIcebergEqualityRead(equalityRead, nativeReadReceiptPorts);
             }
+            if (externalLanceRead != null) nativeReadReceiptPorts.bindExternalLanceRead(externalLanceRead);
+            if (externalPaimonRead != null) nativeReadReceiptPorts.bindExternalPaimonRead(externalPaimonRead);
             if (mixedRead != null) {
                 nativeDatasetControl.installIcebergMixedRead(mixedRead, nativeReadReceiptPorts);
             }
@@ -695,7 +730,8 @@ public final class CoordinatorBootstrap {
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,
                     config.core().pluginDirectory(),
                     catalog -> externalMetadata.flatMap(role -> role.forCatalog(catalog)),
-                    catalog -> externalMetadata.flatMap(role -> role.forReadDiscovery(catalog)));
+                    catalog -> externalMetadata.flatMap(role -> role.forReadDiscovery(catalog)),
+                    catalog -> externalMetadata.flatMap(role -> role.forLanceRead(catalog)));
             externalMetadata.ifPresent(ExternalTableMetadataControl::requireInstalledArtifacts);
             if (compactionDeployment != null && !compactionDeployment.ordinaryIceberg().isEmpty()) {
                 icebergCompactionCatalogs = java.util.Optional.of(new IcebergCompactionCatalogs(
@@ -1534,8 +1570,9 @@ public final class CoordinatorBootstrap {
         synchronized (this) {
             installed = icebergMixedRead;
         }
-        if (installed == null || !installed.hasExternalCohorts()) return java.util.Optional.empty();
-        if (releasePolicies.externalMetadata().readPlanning().isEmpty()) {
+        boolean iceberg = installed != null && installed.hasExternalCohorts();
+        if (!iceberg && externalPaimonRead == null && externalLanceRead == null) return java.util.Optional.empty();
+        if (iceberg && releasePolicies.externalMetadata().readPlanning().isEmpty()) {
             throw new IllegalStateException("External Iceberg reads require signed frozen planning");
         }
         var verifier = query.externalIcebergVerifier(installed, externalMetadataControl().orElseThrow());

@@ -83,7 +83,7 @@ final class PaimonIssuedDraft implements FileIO {
 
     @Override public synchronized SeekableInputStream newInputStream(Path path) throws IOException {
         requireOpen();
-        if (parent == null && path.equals(schemaPath)) {
+        if (path.equals(schemaPath) && (parent == null || !admitted.contains(path.toString()))) {
             return new ByteArraySeekableStream(seed.clone()) {
                 @Override public void seek(long at) throws IOException {
                     if (at < 0 || at > seed.length) throw new IOException("Seek outside original Paimon schema");
@@ -140,7 +140,9 @@ final class PaimonIssuedDraft implements FileIO {
     @Override public synchronized FileStatus getFileStatus(Path path) throws IOException {
         requireOpen();
         if (path.equals(schemaPath.getParent())) return new Status(path, 0, true);
-        if (parent == null && path.equals(schemaPath)) return new Status(path, seed.length, false);
+        if (path.equals(schemaPath) && (parent == null || !admitted.contains(path.toString()))) {
+            return new Status(path, seed.length, false);
+        }
         var local = locals.get(path);
         if (local != null && local.digest != null) return new Status(path, local.position, false);
         if (parent != null) return parent.getFileStatus(path);

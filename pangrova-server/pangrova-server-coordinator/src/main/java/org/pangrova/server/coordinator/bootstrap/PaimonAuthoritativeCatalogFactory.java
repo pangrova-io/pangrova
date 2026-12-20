@@ -144,6 +144,12 @@ public final class PaimonAuthoritativeCatalogFactory {
                 return serving.externalIcebergReadDiscovery(descriptor);
             }
 
+            @Override
+            public Optional<org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery>
+                    externalRegistrationReadDiscovery(CatalogDescriptor descriptor) {
+                return serving.externalRegistrationReadDiscovery(descriptor);
+            }
+
             @Override public void verifyPrivateMetadata(CatalogDescriptor descriptor) {
                 if (descriptor.storageContract() != null) serving.sealForPublication(descriptor);
                 authoritative.orElseThrow(() -> new IllegalStateException("No installed Paimon metadata authority"))
@@ -500,12 +506,12 @@ public final class PaimonAuthoritativeCatalogFactory {
                 // A rejected statement must not leave an UNKNOWN index operation interlocking this table.
                 var planned = jdbc.planningInput(key.tenant(), UUID.fromString(identity.formatTableUuid()));
                 var root = planned.root();
-                if (planned.snapshot() != 0 || root.schemaId() != 0 || !root.schema().equals(target.schema())
+                if (root.schemaId() != 0 || !root.schema().equals(target.schema())
                         || !root.table().equals(target.table()) || !root.scope().tableRoot().equals(identity.location())
                         || !root.schemaFingerprint().equals(identity.schemaFingerprint())
                         || !root.scope().equals(format.scope(planned.declaration().properties(),
                                 root.scope().tableRoot()))) {
-                    throw new IllegalArgumentException("Paimon ADD COLUMN requires its original unpublished root");
+                    throw new IllegalArgumentException("Paimon ADD COLUMN requires its original enrolled root");
                 }
                 var next = format.addUnpublishedBigint(root, planned.seed(), add.columnName());
                 return () -> {
@@ -735,7 +741,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         /** Explicit durable owner admission. It grants no GC or Native execution authority. */
         public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
             requireDeployment(publication.root().deployment());
-            requireEnrolled(publication.root());
+            requireEnrolled(publication);
             retained.pin(publication, owner);
         }
 
@@ -748,7 +754,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 SnapshotPinOwner owner) {
             requireDeployment(reference.deployment());
             var publication = retained.restore(reference, owner);
-            requireEnrolled(publication.root());
+            requireEnrolled(publication);
             current(deployment);
             return publication;
         }
@@ -833,7 +839,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 Runnable checkpoint, boolean forInspection) {
             checkpoint.run();
             var publication = restore(reference, owner);
-            var declaration = requireEnrolled(publication.root());
+            var declaration = requireEnrolled(publication);
             if (publication.memberCount() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) {
                 throw new IllegalStateException("Paimon retained membership exceeds SDK limits");
             }
@@ -855,16 +861,17 @@ public final class PaimonAuthoritativeCatalogFactory {
             }
             var publication = input.accepted().accepted();
             retained.validate(publication, owner);
-            if (!input.declaration().equals(requireEnrolled(publication.root()))) {
+            if (!input.declaration().equals(requireEnrolled(publication))) {
                 throw new IllegalStateException("Paimon retained catalog declaration changed during inspection");
             }
             current(deployment);
         }
 
-        private SourceCatalogDeclaration requireEnrolled(PaimonRetainedPublication.Root expected) {
-            // The head lookup proves immutable enrollment only, not which snapshot to read.
-            var enrolled = jdbc.planningInput(expected.tenant(), expected.tableUuid());
-            if (!expected.equals(enrolled.root())) {
+        private SourceCatalogDeclaration requireEnrolled(PaimonRetainedPublication publication) {
+            var expected = publication.root();
+            var enrolled = jdbc.observeExactMetadata(expected.tenant(), expected.schema(), expected.table(),
+                    publication.snapshot());
+            if (!publication.equals(enrolled.publication())) {
                 throw new IllegalStateException("Paimon retained root has no exact authoritative enrollment");
             }
             return enrolled.declaration();

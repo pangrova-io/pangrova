@@ -109,7 +109,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean originalSdkWrites;
     private String compactionProvider;
     private String artifactRoot;
-    private boolean automaticScalarRefresh;
+    private boolean automaticIndexRefresh;
     private boolean enforceExternalOwnership;
     private boolean exactParquetCheckpoints;
     private long artifactTenantBytes;
@@ -427,7 +427,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void enableIcebergScalarRefresh() {
         configureIcebergScalarArtifacts();
-        automaticScalarRefresh = true;
+        automaticIndexRefresh = true;
     }
 
     void configureIcebergScalarArtifacts() {
@@ -1047,6 +1047,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void configureNativeIndex(IndependentStageStorage storage) throws Exception {
+        configureNativeIndex(storage, false);
+    }
+
+    void configureNativeIndex(IndependentStageStorage storage, boolean refresh) throws Exception {
+        automaticIndexRefresh = refresh;
         configureVersionedArtifacts(storage, NativeIndexFixture.PREFIX);
     }
 
@@ -1447,6 +1452,25 @@ final class IndependentLocalProcesses implements AutoCloseable {
         externalRegistrationEnvironment = Map.copyOf(environment);
     }
 
+    void restartForExternalLanceRegistration(Path report, long observationBytes) throws Exception {
+        var role = TrustedReleaseRole.LANCE_OSS_EXTERNAL_REGISTRATION;
+        var original = stageWorkerRegistration();
+        var inventory = CapabilityInventoryCodec.decode(original.capabilityInventory()).toByteArray();
+        if (coordinatorReleaseArguments.contains("--external-lance-release")) {
+            throw new IllegalStateException("Fixture already has an external metadata release");
+        }
+        var root = Files.createDirectory(workspace.resolve("external-lance-registration-release")).toRealPath();
+        var args = LocalReleaseEvidence.EXTERNAL_LANCE.signedArguments(root, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), "OSS", Map.of(role, report), inventory);
+        var budget = Files.writeString(root.resolve("observation-budget"), Long.toString(observationBytes));
+        enrollOrdinaryWorkers(() -> {
+            var existing = new ArrayList<>(coordinatorReleaseArguments);
+            existing.addAll(args);
+            existing.addAll(List.of("--external-lance-observation-budget", budget.toString()));
+            coordinatorReleaseArguments = List.copyOf(existing);
+        });
+    }
+
     void restartForExternalPaimonRegistration(Path report, long observationBytes) throws Exception {
         var role = org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort.PAIMON_OSS;
         var original = stageWorkerRegistration();
@@ -1484,6 +1508,77 @@ final class IndependentLocalProcesses implements AutoCloseable {
             existing.addAll(args);
             coordinatorReleaseArguments = List.copyOf(existing);
         });
+    }
+
+    void restartForExternalPaimonRead(
+            org.pangrova.connector.api.metadata.ExternalPaimonReadSnapshot.Inventory selected, Path ca)
+            throws Exception {
+        restartForExternalRead(TrustedReleaseRole.PAIMON_V161_OSS_READ, "PAIMON:EXTERNAL_V161_READ_V1:", ca,
+                staged -> new org.pangrova.protocol.catalog.ExternalPaimonReadQualification.Report(
+                        selected, staged.admissionDomainId(), staged.incarnationId()));
+    }
+
+    void restartForExternalLanceRead(
+            org.pangrova.protocol.catalog.ExternalLanceReadQualification.Inventory selected, Path ca) throws Exception {
+        restartForExternalRead(TrustedReleaseRole.LANCE_V241_OSS_READ, "LANCE:EXTERNAL_V241_READ_V1:", ca,
+                staged -> new org.pangrova.protocol.catalog.ExternalLanceReadQualification.Report(
+                        selected, staged.admissionDomainId(), staged.incarnationId()));
+    }
+
+    private void restartForExternalRead(TrustedReleaseRole readerRole, String cohortPrefix, Path ca,
+            java.util.function.Function<org.pangrova.protocol.execution.identity.WorkerExecutionIdentity,
+                    Object> reportBody) throws Exception {
+        var original = stageWorkerRegistration();
+        var inventory = CapabilityInventoryCodec.decode(original.capabilityInventory()).toByteArray();
+        String source = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
+        var root = Files.createDirectory(workspace.resolve("external-registration-read-release"),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))).toRealPath();
+        var issuer = LocalReleaseEvidence.DATASET;
+        var reader = issuer.prepare(root);
+        var args = issuer.arguments(reader);
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.addAll(List.of("--dataset-coordinator-artifact", artifacts.roleArtifact("coordinator").toString(),
+                "--dataset-await-signed-release=" + readerRole.name()));
+        stopWorkers();
+        ordinaryReceiptPort = availablePort();
+        workerReleaseArguments = List.copyOf(workerArgs);
+        externalReaderCa = ca.toRealPath();
+        String id = workerId(1);
+        var ledger = workspace.resolve("admission-" + id);
+        startWorker(id, process -> {
+            var published = org.awaitility.Awaitility.await("external reader incarnation")
+                    .atMost(Duration.ofSeconds(60))
+                    .until(() -> {
+                        requireAlive(process);
+                        return org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+                    }, value -> !value.incarnationId().equals(original.workerExecutionIdentity().incarnationId()));
+            var staged = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    published.ownershipDomainId(), published.incarnationId());
+            if (!staged.admissionDomainId().equals(original.workerExecutionIdentity().admissionDomainId())) {
+                throw new IllegalStateException("External reader changed its Worker admission domain");
+            }
+            var body = reportBody.apply(staged);
+            var report = Files.write(root.resolve("external-registration-read.json"),
+                    org.pangrova.common.json.JsonMapperFactory.shared().writeValueAsBytes(body));
+            String cohort = cohortPrefix + LocalRuntimeArtifacts.hash(report);
+            issuer.signedArguments(reader, artifacts, source, role -> cohort,
+                    Map.of(readerRole, report), inventory);
+        });
+        var current = stageWorkerRegistration();
+        if (current.copyTaskTlsPort() != 0) {
+            throw new IllegalStateException("External READ must be qualified independently of the COPY listener");
+        }
+        if (!Arrays.equals(CapabilityInventoryCodec.decode(current.capabilityInventory()).toByteArray(), inventory)
+                || !current.workerExecutionIdentity().incarnationId().equals(
+                        org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger)
+                                .incarnationId())) {
+            throw new IllegalStateException("External read registration differs from the issued release");
+        }
+        var coordinatorArgs = new ArrayList<>(coordinatorReleaseArguments);
+        coordinatorArgs.addAll(args);
+        coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
+        enrollOrdinaryWorkers();
     }
 
     void restartForExternalIcebergRead(ExternalIcebergRegistrationEvidence.Plan plan, Path ca) throws Exception {
@@ -2537,7 +2632,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 + (functions.configForPlugin("ai-inference").isEmpty() ? "" : "embedding.enabled: true\n")
                 + (indexRetirementCredential == null ? ""
                         : "indexing.gc.interval-minutes: 1\nindexing.gc.grace-period-minutes: 0\n")
-                + (automaticScalarRefresh ? "indexing.consistency.auto-rebuild-enabled: true\n"
+                + (automaticIndexRefresh ? "indexing.consistency.auto-rebuild-enabled: true\n"
                         + "indexing.consistency.check-interval-minutes: 1\n" : "")
                 + (indexing && !functions.configForPlugin("ai-inference").isEmpty()
                         ? "indexing.commit-listener.enabled: true\n" : "")

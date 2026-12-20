@@ -23,6 +23,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndexSnapshotEvaluationTest {
 
     @Test
+    void ngramExclusionRequiresAWholeCaseStableLiteral() {
+        var provider = new NGramBloomStrategyProvider();
+        var values = List.<List<Comparable<?>>>of(List.of("ΟΣΑ"));
+        org.assertj.core.api.Assertions.assertThatIllegalArgumentException()
+                .isThrownBy(() -> provider.build(values.iterator(), Map.of("ngram.size", "0")));
+        var data = provider.build(values.iterator(), Map.of("ngram.size", "2"));
+        // Lowercasing the literal gives final sigma. The same substring in the row has medial sigma.
+        assertThat(provider.evaluate(data, new LikePattern("key", "ΟΣ%"))).isEqualTo(IndexEvalResult.UNKNOWN);
+    }
+
+    @Test
     void ngramSnapshotMutationCannotIntroduceFalseNegatives() {
         var provider = new NGramBloomStrategyProvider();
         var codec = new NGramBloomSerializer();

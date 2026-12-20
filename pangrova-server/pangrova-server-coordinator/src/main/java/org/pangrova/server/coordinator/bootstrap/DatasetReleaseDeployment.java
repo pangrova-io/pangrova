@@ -66,6 +66,8 @@ final class DatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_V161_OSS_READ)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.LANCE_V241_OSS_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ)),

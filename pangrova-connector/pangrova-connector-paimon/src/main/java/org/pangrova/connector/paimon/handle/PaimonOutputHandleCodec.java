@@ -26,7 +26,7 @@ import java.util.UUID;
 public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec {
 
     public static final String TYPE_URL = "pangrova.io/connector/paimon/output-handle";
-    public static final int VERSION = 6;
+    public static final int VERSION = 7;
     private static final int MAX_STRING_BYTES = 16 * 1024 * 1024;
     private static final int MAX_ENTRIES = 100_000;
     private static final int MAX_ALLOCATION_BYTES = 32 * 1024 * 1024;
@@ -169,6 +169,9 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
         writeString(out, seed.sha256());
         if (append.parent().isPresent()) {
             var parent = append.parent().orElseThrow();
+            out.writeLong(parent.root().schemaId());
+            writeString(out, parent.root().schemaFingerprint());
+            writeString(out, append.parentSeedSha256());
             writeString(out, parent.fingerprint());
             writeString(out, parent.requestSha256());
             writeString(out, parent.membershipSha256());
@@ -185,10 +188,16 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
         long snapshot = in.readLong();
         var seed = new PaimonInitialSchema(root.schemaFingerprint(), readString(in),
                 readString(in, PaimonInitialSchema.MAX_BYTES), readString(in));
-        Optional<PaimonRetainedPublication> parent = snapshot > 0
-                ? Optional.of(new PaimonRetainedPublication(root, revision, snapshot, readString(in),
-                        readString(in), readString(in), in.readLong())) : Optional.empty();
-        return new PaimonAppendSelection(root, revision, snapshot, seed, parent);
+        Optional<PaimonRetainedPublication> parent = Optional.empty();
+        String parentSeed = seed.sha256();
+        if (snapshot > 0) {
+            var original = new PaimonRetainedPublication.Root(root.deployment(), root.tenant(), root.tableUuid(),
+                    root.branch(), root.schema(), root.table(), root.scope(), in.readLong(), readString(in));
+            parentSeed = readString(in);
+            parent = Optional.of(new PaimonRetainedPublication(original, revision, snapshot, readString(in),
+                    readString(in), readString(in), in.readLong()));
+        }
+        return new PaimonAppendSelection(root, revision, snapshot, seed, parent, parentSeed);
     }
 
     private static void writeUuid(DataOutputStream out, UUID value) throws IOException {

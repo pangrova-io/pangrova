@@ -55,7 +55,9 @@ final class PaimonSnapshotHistorySplitSource implements ConnectorSplitSource {
             var splits = new ArrayList<ConnectorSplit>(width);
             for (int ordinal = 0; ordinal < width; ordinal++) {
                 var publication = publications.get(ordinal);
-                if (!publication.root().equals(boundary.root()) || publication.snapshot() != after + ordinal + 1
+                if ((!publication.root().equals(boundary.root())
+                        && !boundary.root().followsOriginal(publication.root()))
+                        || publication.snapshot() != after + ordinal + 1
                         || (publication.snapshot() == boundary.snapshot() && !publication.equals(boundary))) {
                     throw new IllegalStateException("Paimon history differs from its frozen split boundary");
                 }

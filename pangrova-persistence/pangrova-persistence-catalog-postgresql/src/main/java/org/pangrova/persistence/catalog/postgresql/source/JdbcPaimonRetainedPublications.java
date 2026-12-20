@@ -274,10 +274,18 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         var parent = selection.parent().orElseThrow();
         requireCurrent(c, parent.root());
         requireExpected(c, parent);
-        if (!selection.seed().equals(JdbcPaimonInitialSchemas.require(c, parent.root()))) {
+        if (!selection.seed().equals(JdbcPaimonInitialSchemas.require(c, selection.root()))) {
             throw new IllegalStateException("Paimon task source differs from original enrolled SDK schema");
         }
-        JdbcPaimonInitialSchemas.requireAcceptedSeed(c, parent, selection.seed());
+        if (selection.root().followsOriginal(parent.root())) {
+            var prior = JdbcPaimonInitialSchemas.acceptedSeed(c, parent);
+            if (!selection.parentSeedSha256().equals(prior.sha256())
+                    || !selection.parentSchemaUri().equals(prior.objectUri())) {
+                throw new IllegalStateException("Paimon parent declaration differs from its exact task admission");
+            }
+        } else {
+            JdbcPaimonInitialSchemas.requireAcceptedSeed(c, parent, selection.seed());
+        }
         try (var read = c.prepareStatement("""
                 SELECT 1 FROM managed_source_task_read_roots r
                 JOIN managed_source_task_drain_evidence e ON e.issuance_event_id=r.issuance_event_id

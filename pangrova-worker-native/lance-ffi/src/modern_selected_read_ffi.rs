@@ -231,12 +231,11 @@ impl OfficialCursor {
 
 struct Selection {
     root: Path,
-    membership: String,
+    membership: ReadMembership,
     version: u64,
     physical_rows: u64,
     partition_id: u64,
     manifest: OriginalObject,
-    schema_sha256: [u8; 32],
     objects: Vec<OriginalObject>,
     projection: Vec<String>,
 }
@@ -293,6 +292,39 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
     if partition.encode_to_vec().as_slice() != bytes {
         return Err("Selected partition bytes are not canonical".into());
     }
+    if let Some(external) = &partition.external_lance {
+        let root = crate::managed_reference::exact_oss_root(&external.dataset_uri)?;
+        let scope = external.exact_revision_scope_sha256.as_slice();
+        let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing observed exact receipts")?;
+        let selected = digest32(receipts.selected_membership_sha256.as_ref())?;
+        if provider != Provider::Oss || partition.accepted_snapshot.is_some()
+            || external.tenant_id.is_empty() || external.registration_id.is_empty() || external.version == 0
+            || external.catalog.is_none() || external.registration_sha256.len() != 32
+            || external.evidence_sha256.len() != 32 || external.closure_sha256.len() != 32
+            || !external.dataset_uri.starts_with(&format!("{}/", external.external_root))
+            || partition.physical_rows == 0 || partition.physical_rows > task.row_bound
+            || partition.visible_rows != Some(partition.physical_rows)
+            || partition.partition_id >= u64::from(u32::MAX) || receipts.objects.len() != 1
+            || receipts.complete_data_objects != 1 || !receipts.objects[0].relative_path.starts_with("data/")
+            || digest32(receipts.complete_membership_sha256.as_ref())? != selected
+            || membership_digest(&external.dataset_uri, scope, &receipts.objects)? != selected
+            || receipts.physical_projection.iter().any(|s| s.starts_with('$')) {
+            return Err("External projection differs from its original single-file admission".into());
+        }
+        require_projection(&receipts.physical_projection)?;
+        let manifest = original_managed_object_for(&root, scope,
+            receipts.manifest.as_ref().ok_or("Missing observed manifest")?, provider)?;
+        if manifest.bytes == 0 || manifest.bytes > task.metadata_bytes
+            || manifest.sha256 != digest32(partition.manifest_sha256.as_ref())? {
+            return Err("Original external manifest digest or size differs".into());
+        }
+        let object = original_managed_object_for(&root, scope, &receipts.objects[0], provider)?;
+        return Ok(Selection { root, version: external.version, manifest,
+            membership: ReadMembership::Observed { id: external.registration_id.clone(),
+                version: external.version, schema_sha256: digest32(partition.physical_schema_sha256.as_ref())? },
+            physical_rows: partition.physical_rows, partition_id: partition.partition_id,
+            objects: vec![object], projection: receipts.physical_projection.clone() });
+    }
     let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original accepted snapshot")?;
     let root = match provider {
         Provider::S3 => exact_managed_root(accepted)?,
@@ -339,9 +371,10 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
     {
         return Err("Selected membership differs from its original immutable object set".into());
     }
-    Ok(Selection { root, membership: accepted.membership_id.clone(), version: accepted.version,
+    Ok(Selection { root, membership: ReadMembership::CatalogV1 { id: accepted.membership_id.clone(),
+            schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())? }, version: accepted.version,
         physical_rows: partition.physical_rows, partition_id: partition.partition_id, manifest,
-        schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())?, objects,
+        objects,
         projection: receipts.physical_projection.clone() })
 }
 
@@ -355,11 +388,11 @@ async fn open_owned(task: &LanceCSelectedReadTask, original: OriginalObject,
 async fn open_partition(task: &LanceCSelectedReadTask, selected: Selection, provider: Provider,
     owners: &mut [LanceCJoinedReadOwner]) -> Result<JoinedPartitionReader> {
     let Selection { root, membership, version, physical_rows, partition_id, manifest,
-        schema_sha256, objects, projection } = selected;
+        objects, projection } = selected;
     let manifest_sha256 = manifest.sha256;
     let manifest = open_owned(task, manifest, &mut owners[0]).await?;
     let mut reader = SnapshotReadSession::open_projection(SnapshotReadInput {
-        membership: ReadMembership::CatalogV1 { id: membership, schema_sha256 },
+        membership,
         version, manifest_sha256, manifest, dataset_root: root, bases: HashMap::new(),
         objects: HashMap::new(),
     }, Some(&task.task), provider == Provider::S3, task.row_bound, task.metadata_bytes,

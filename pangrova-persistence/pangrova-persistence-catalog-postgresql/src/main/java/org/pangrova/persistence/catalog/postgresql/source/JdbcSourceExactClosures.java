@@ -942,6 +942,7 @@ final class JdbcSourceExactClosures {
             try (var row = query.executeQuery()) {
                 if (!row.next()) return Optional.empty();
                 requireAcceptedIdentity(reference, row);
+                JdbcLanceBlobRetention.requireReadable(connection, reference.membershipId());
                 var receipt = readReceipt(row, reference.datasetUri());
                 receipt.toMembershipReceipt(new CatalogObjectMembership.Scope(reference.exactRevisionScopeSha256(),
                         reference.datasetUri()));

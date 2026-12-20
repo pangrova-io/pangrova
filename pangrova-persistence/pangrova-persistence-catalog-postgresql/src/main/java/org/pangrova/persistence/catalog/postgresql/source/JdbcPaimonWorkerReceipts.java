@@ -190,7 +190,7 @@ final class JdbcPaimonWorkerReceipts {
         String handle = OriginalSdkWriteIssuance.originalOutputHandleSha256(intent.writeOutputBinding());
         var root = plan.root();
         var seed = JdbcPaimonInitialSchemas.head(c, root.deployment(), root.tenant(), root.tableUuid(), false).seed();
-        String parent = plan.parentSnapshot() == 0 ? null : JdbcPaimonAcceptedRequests.requirePublication(
+        String parent = plan.parentSnapshot() == 0 ? null : JdbcPaimonAcceptedRequests.appendParent(
                 c, root, plan.parentRevision(), plan.parentSnapshot()).fingerprint();
         var workers = new ArrayList<FixedWorker>();
         var tasks = new HashSet<String>();
@@ -241,7 +241,7 @@ final class JdbcPaimonWorkerReceipts {
             throws SQLException {
         var fragments = recognizedOriginal(intent, JdbcPaimonWorkerReceipts::singleEnvelope);
         String originalHandle = OriginalSdkWriteIssuance.originalOutputHandleSha256(intent.writeOutputBinding());
-        String parent = plan.parentSnapshot() == 0 ? null : JdbcPaimonAcceptedRequests.requirePublication(
+        String parent = plan.parentSnapshot() == 0 ? null : JdbcPaimonAcceptedRequests.appendParent(
                 c, plan.root(), plan.parentRevision(), plan.parentSnapshot()).fingerprint();
         var result = new ArrayList<Worker>(fragments.size());
         var tasks = new HashSet<String>();

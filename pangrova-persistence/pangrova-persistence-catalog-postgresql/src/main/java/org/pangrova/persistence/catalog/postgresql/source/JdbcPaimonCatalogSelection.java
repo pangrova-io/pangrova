@@ -49,7 +49,15 @@ final class JdbcPaimonCatalogSelection {
             throw new IllegalStateException("Paimon current accepted publication differs from the locked head");
         }
         var seed = JdbcPaimonInitialSchemas.acceptedSeed(c, accepted);
-        if (head.snapshot() == accepted.snapshot() && !head.seed().equals(seed)) {
+        if (head.snapshot() == accepted.snapshot() && head.root().followsOriginal(accepted.root())) {
+            if (!head.revision().equals(accepted.revision())) {
+                throw new IllegalStateException("Paimon schema declaration differs from its original revision");
+            }
+            if (snapshot.isEmpty()) {
+                return Optional.of(new PaimonServingCatalog.Selected(
+                        accepted, seed, catalog, Optional.of(head.seed())));
+            }
+        } else if (head.snapshot() == accepted.snapshot() && !head.seed().equals(seed)) {
             throw new IllegalStateException("Paimon current SDK declaration differs from the locked head");
         }
         return Optional.of(new PaimonServingCatalog.Selected(accepted, seed, catalog));

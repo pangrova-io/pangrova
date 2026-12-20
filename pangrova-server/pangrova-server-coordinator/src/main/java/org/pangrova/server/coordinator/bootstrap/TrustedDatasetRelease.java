@@ -34,6 +34,8 @@ public record TrustedDatasetRelease(
         Optional<TrustedReleaseEvidence.VerifiedRole> paimonSnapshotHistory,
         Optional<TrustedReleaseEvidence.VerifiedRole> icebergEqualityRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> icebergMixedRead,
+        Optional<TrustedReleaseEvidence.VerifiedRole> externalPaimonRead,
+        Optional<TrustedReleaseEvidence.VerifiedRole> externalLanceRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> physicalSingleton,
         Optional<TrustedReleaseEvidence.VerifiedRole> singletonTerminalExport,
         Optional<TrustedReleaseEvidence.VerifiedRole> publicS3BlobRead,
@@ -66,6 +68,8 @@ public record TrustedDatasetRelease(
         Objects.requireNonNull(icebergEqualityRead);
         icebergEqualityRead.ifPresent(TrustedDatasetRelease::icebergEqualityQualification);
         Objects.requireNonNull(icebergMixedRead);
+        Objects.requireNonNull(externalPaimonRead);
+        Objects.requireNonNull(externalLanceRead);
         icebergMixedRead.ifPresent(TrustedDatasetRelease::icebergMixedQualification);
         paimonSnapshotHistory.ifPresent(CoordinatorBootstrap::paimonSnapshotHistoryProof);
         Objects.requireNonNull(scalarPublication);
@@ -91,7 +95,7 @@ public record TrustedDatasetRelease(
         this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
                 paimonOssLogicalRead, retainedOssBlob, scalarPublication, scalarRead, searchPublication, searchRead,
                 paimonSnapshotHistory, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityPolicy(

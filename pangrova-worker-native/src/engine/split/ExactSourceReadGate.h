@@ -38,7 +38,7 @@ inline bool hasPaimonExactDeletionVector(const protocol::v2::DataSplit& split) {
   return scan.has_deletion_vector() && scan.deletion_vector().has_exact_revision();
 }
 inline bool requiresExactSourceReader(const protocol::v2::DataSplit& split) {
-  return hasPaimonExactMembers(split) || hasPaimonExactDeletionVector(split) ||
+  return split.has_external_paimon_read() || hasPaimonExactMembers(split) || hasPaimonExactDeletionVector(split) ||
       split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root() ||
       requiresExactSourceReader(split.has_exact_source_revision(), split.split_id());
 }

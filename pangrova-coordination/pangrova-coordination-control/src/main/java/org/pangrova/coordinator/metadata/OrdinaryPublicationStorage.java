@@ -15,6 +15,7 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
+import org.pangrova.protocol.catalog.LanceBlobRetention;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.security.secret.resolution.SecretTemplates;
@@ -145,6 +146,49 @@ public final class OrdinaryPublicationStorage {
                     path, retained);
             case STARTED -> throw new IllegalStateException("Original final metadata submission remains unconfirmed");
             default -> throw new IllegalStateException("Unexpected ordinary final metadata state");
+        }
+    }
+
+    /** The provider is fixed by the admitted deployment. A failed operation leaves the durable claim open. */
+    LanceBlobRetention.Outcome expireBlobs(CatalogDescriptor catalog, LanceBlobRetention.Request request,
+            LanceBlobRetention.Ledger ledger, Runnable requireAuthority) throws IOException {
+        var snapshot = request.current().reference();
+        var route = exactManagedLocation(catalog, snapshot.deployment(), snapshot.tenant(), snapshot.datasetUri(),
+                snapshot.exactRevisionScopeSha256(), secrets);
+        try (var provider = Objects.requireNonNull(providers.apply(StorageType.S3))) {
+            if (provider.storageType() != StorageType.S3 || route.profile().type() != StorageType.S3) {
+                throw new SecurityException("Blob expiration requires the original S3 provider");
+            }
+            var access = provider.accessor(route.profile());
+            if (!access.supportsExactVersionReads()) {
+                throw new UnsupportedOperationException("Blob expiration requires exact original version access");
+            }
+            requireAuthority.run();
+            var selected = ledger.reserveBlobRetirement(request);
+            if (selected.isEmpty()) return new LanceBlobRetention.Outcome(request.dryRun(), 0, 0);
+            var claim = selected.orElseThrow();
+            for (var member : claim.members()) {
+                var revision = member.revision();
+                if (!route.exactRevision(member.path(), revision.versionId(), revision.sizeBytes()).equals(revision)) {
+                    throw new SecurityException("Blob retirement differs from the original route");
+                }
+            }
+            int count = claim.members().size();
+            if (request.dryRun()) return new LanceBlobRetention.Outcome(true, count, 0);
+            Runnable fence = () -> {
+                requireAuthority.run();
+                ledger.requireBlobRetirement(request, claim);
+            };
+            var receipts = new ArrayList<org.pangrova.common.file.ExactObjectReclaimEvidence>(count);
+            for (var member : claim.members()) {
+                fence.run();
+                var receipt = access.reclaimRevisionWithEvidence(route, member.revision(), member.sha256(), fence);
+                member.requireEvidence(receipt);
+                receipts.add(receipt);
+            }
+            requireAuthority.run();
+            ledger.confirmBlobRetirement(request, claim, List.copyOf(receipts));
+            return new LanceBlobRetention.Outcome(false, count, receipts.size());
         }
     }
 

@@ -73,7 +73,7 @@ impl Inputs<'_> {
         let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail {
             partition_id: entry.partition_id, physical_rows: entry.physical_rows, visible_rows: entry.visible_rows,
             manifest_sha256: accepted.manifest_sha256.clone(), physical_schema_sha256: accepted.physical_schema_sha256.clone(),
-            accepted_snapshot: Some(accepted.clone()), exact_read_receipts: None,
+            accepted_snapshot: Some(accepted.clone()), exact_read_receipts: None, external_lance: None,
         }).collect();
         Ok(DatasetScanPartitionsResult {
             version: page.version, manifest_sha256: accepted.manifest_sha256.clone(),

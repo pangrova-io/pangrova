@@ -18,7 +18,30 @@ public interface PaimonServingCatalog {
     }
 
     record Selected(PaimonRetainedPublication publication, PaimonInitialSchema seed,
-            SourceCatalogDeclaration declaration) {}
+            SourceCatalogDeclaration declaration, Optional<PaimonInitialSchema> pendingAddition) {
+        public Selected(PaimonRetainedPublication publication, PaimonInitialSchema seed,
+                SourceCatalogDeclaration declaration) {
+            this(publication, seed, declaration, Optional.empty());
+        }
+
+        public Selected physical() {
+            return pendingAddition.isEmpty() ? this : new Selected(publication, seed, declaration);
+        }
+
+        /** Binds the next writer to an admitted addition while preserving the parent's physical schema. */
+        public PaimonRetainedPublication.Root targetRoot() {
+            var root = publication.root();
+            if (pendingAddition.isEmpty()) return root;
+            var next = pendingAddition.orElseThrow();
+            var target = new PaimonRetainedPublication.Root(root.deployment(), root.tenant(), root.tableUuid(),
+                    root.branch(), root.schema(), root.table(), root.scope(), 1, next.fingerprint());
+            if (!target.followsOriginal(root) || !root.schemaFingerprint().equals(seed.fingerprint())
+                    || !next.objectUri().equals(root.scope().tableRoot() + "/schema/schema-1")) {
+                throw new IllegalStateException("Paimon schema declaration differs from its accepted parent");
+            }
+            return target;
+        }
+    }
 
     /** An original registered schema and empty head, not a manufactured publication or object owner. */
     record Initial(PaimonRetainedPublication.Root root, java.util.UUID revision,

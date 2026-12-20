@@ -199,7 +199,8 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     processes.enrollIcebergWrites("lake", icebergReport);
                 }
                 var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
-                processes.command(CREATE, ResultProtocol.GRPC_TLS);
+                processes.command(fleet == Fleet.REFRESH
+                        ? CREATE.replace("id BIGINT", "id BIGINT, label VARCHAR") : CREATE, ResultProtocol.GRPC_TLS);
                 var empty = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                 assertThat(empty.initial()).isTrue();
                 verifySdk(endpoint, catalog.properties(), empty);
@@ -258,20 +259,22 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     return;
                 }
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-                    sql.execute("INSERT INTO lake.db.docs VALUES (7), (9)");
+                    sql.execute(fleet == Fleet.REFRESH
+                            ? "INSERT INTO lake.db.docs VALUES (7, 'entry-7'), (9, 'entry-9')"
+                            : "INSERT INTO lake.db.docs VALUES (7), (9)");
                     var first = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                     assertThat(first.identity().sequence()).isEqualTo(1);
                     var firstFiles = verifySdk(endpoint, catalog.properties(), first, 7L, 9L);
                     if (fleet == Fleet.REFRESH) {
                         var refresh = IcebergScalarRefreshAssertions.build(
                                 db, sql, endpoint, first.identity().snapshot(), firstFiles);
-                        sql.execute("INSERT INTO lake.db.docs VALUES (11)");
+                        sql.execute("INSERT INTO lake.db.docs VALUES (11, 'entry-11')");
                         var next = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                         var files = verifySdk(endpoint, catalog.properties(), next, 7L, 9L, 11L);
                         var second = refresh.verify(sql, next.identity().snapshot(), files, 11);
                         verifySql(sql, "", 7L, 9L, 11L);
                         verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
-                        sql.execute("INSERT INTO lake.db.docs VALUES (13)");
+                        sql.execute("INSERT INTO lake.db.docs VALUES (13, 'entry-13')");
                         var last = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                         var latest = verifySdk(endpoint, catalog.properties(), last, 7L, 9L, 11L, 13L);
                         second.verify(sql, last.identity().snapshot(), latest, 13);
@@ -685,7 +688,13 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                             .project(table.schema())
                             .createReaderFunc(schema -> GenericParquetReaders.buildReader(table.schema(), schema))
                             .<Record>build()) {
-                        for (var row : records) found.add((Long) row.getField("id"));
+                        for (var row : records) {
+                            var id = (Long) row.getField("id");
+                            found.add(id);
+                            if (table.schema().findField("label") != null) {
+                                assertThat(row.getField("label").toString()).isEqualTo("entry-" + id);
+                            }
+                        }
                     }
                 }
             }

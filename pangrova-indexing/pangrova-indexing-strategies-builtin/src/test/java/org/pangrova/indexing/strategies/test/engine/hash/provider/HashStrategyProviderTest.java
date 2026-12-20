@@ -30,6 +30,15 @@ class HashStrategyProviderTest {
     private final HashStrategyProvider provider = new HashStrategyProvider();
 
     @Test
+    void invalidLoadFactorsCannotPublishIncompleteMembership() {
+        for (var value : List.of("NaN", "0", "0.001", "1.1", "Infinity")) {
+            org.assertj.core.api.Assertions.assertThatIllegalArgumentException()
+                    .isThrownBy(() -> provider.build(Collections.emptyIterator(), Map.of("hash.load_factor", value)))
+                    .withMessageContaining("hash.load_factor");
+        }
+    }
+
+    @Test
     void supportedTypeIsHash() {
         assertThat(provider.supportedType()).isEqualTo(IndexType.HASH);
     }

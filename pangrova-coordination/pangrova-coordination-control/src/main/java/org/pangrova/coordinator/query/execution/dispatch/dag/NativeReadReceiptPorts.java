@@ -175,6 +175,37 @@ public final class NativeReadReceiptPorts {
         boolean supports(org.pangrova.protocol.v2.DataSplit split, String tenant, WorkerInfo worker);
     }
 
+    private volatile org.pangrova.protocol.catalog.ExternalLanceReadQualification externalLanceRead;
+
+    /** The private read cohort identifies a single Worker incarnation and signed Native inventory. */
+    public synchronized void bindExternalLanceRead(org.pangrova.protocol.catalog.ExternalLanceReadQualification role) {
+        if (externalLanceRead != null) throw new IllegalStateException("External Lance placement already bound");
+        externalLanceRead = Objects.requireNonNull(role);
+    }
+
+    boolean supportsExternalLanceRead(String tenant, WorkerInfo worker) {
+        var role = externalLanceRead;
+        return role != null && role.inventory().registration().key().tenant().equals(tenant)
+                && role.worker().equals(worker.workerExecutionIdentity())
+                && role.inventoryMatches(worker.capabilityInventory());
+    }
+
+    private volatile org.pangrova.protocol.catalog.ExternalPaimonReadQualification externalPaimonRead;
+
+    /** The private read cohort identifies a single Worker incarnation and signed Native inventory. */
+    public synchronized void bindExternalPaimonRead(
+            org.pangrova.protocol.catalog.ExternalPaimonReadQualification role) {
+        if (externalPaimonRead != null) throw new IllegalStateException("External Paimon placement already bound");
+        externalPaimonRead = Objects.requireNonNull(role);
+    }
+
+    boolean supportsExternalPaimonRead(String tenant, WorkerInfo worker) {
+        var role = externalPaimonRead;
+        return role != null && role.selected().inventory().key().tenant().equals(tenant)
+                && role.worker().equals(worker.workerExecutionIdentity())
+                && role.inventoryMatches(worker.capabilityInventory());
+    }
+
     private volatile IcebergEqualityPlacement icebergEqualityRead;
 
     /** Only an independent same-version acceptance can enroll the original retained candidate placement. */

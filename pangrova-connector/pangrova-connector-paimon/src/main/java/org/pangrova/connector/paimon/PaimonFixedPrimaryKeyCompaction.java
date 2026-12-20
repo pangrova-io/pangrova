@@ -46,8 +46,6 @@ final class PaimonFixedPrimaryKeyCompaction {
     static boolean supports(org.apache.paimon.schema.TableSchema schema) {
         org.apache.paimon.schema.SchemaValidation.validateTableSchema(schema);
         var options = new CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
-        // An enrolled schema-1 root is created before its first physical publication. Every
-        // manifest and data member still has to match the one selected schema exactly.
         return (schema.id() == 0 || schema.id() == 1) && options.bucket() > 0
                 && options.bucket() <= PaimonFixedIssuedOutputs.MAX_SLOTS
                 && schema.partitionKeys().isEmpty() && !schema.primaryKeys().isEmpty()
@@ -120,7 +118,10 @@ final class PaimonFixedPrimaryKeyCompaction {
 
     private static void requireFile(FileStoreTable table, DataFileMeta file) throws IOException {
         int keys = table.schema().trimmedPrimaryKeys().size();
-        if (!"parquet".equals(file.fileFormat()) || file.schemaId() != table.schema().id()
+        // Manifest closure has already opened and proved each prior schema against this same retained view.
+        boolean historical = table.schema().id() == 1 && file.schemaId() == 0
+                && table.location().toString().startsWith("s3://");
+        if (!"parquet".equals(file.fileFormat()) || (!historical && file.schemaId() != table.schema().id())
                 || file.fileSize() <= 0 || file.rowCount() <= 0 || file.level() < 0
                 || file.minSequenceNumber() < 0 || file.maxSequenceNumber() < file.minSequenceNumber()
                 || file.minKey() == null || file.maxKey() == null
@@ -188,6 +189,9 @@ final class PaimonFixedPrimaryKeyCompaction {
         Set<String> newObjects = objects(layout, effects.compactAfter(), checkpoint);
         if (!java.util.Collections.disjoint(oldObjects, newObjects)) {
             throw new IOException("Fixed primary-key reused or promoted files are not qualified for new output");
+        }
+        if (effects.compactAfter().stream().anyMatch(file -> file.schemaId() != table.schema().id())) {
+            throw new IOException("Paimon compact output must use the selected declaration");
         }
         descriptors(table, partition, bucket, totalBuckets, effects.compactAfter(), checkpoint);
         checkpoint.run();

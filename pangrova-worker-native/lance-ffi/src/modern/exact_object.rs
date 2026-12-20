@@ -44,6 +44,9 @@ enum ExactReadSource {
 #[derive(Debug, Clone)]
 pub(crate) struct ExactObject {
     source: ExactReadSource,
+    // Present only for authenticated, versioned S3 Blob members. Includes
+    // scope, key, exact revision, length and content digest.
+    blob_receipt_sha256: Option<[u8; 32]>,
     receipt: ObjectMeta,
     bound: usize,
 }
@@ -60,6 +63,7 @@ impl ExactObject {
         }
         Ok(Self {
             source: ExactReadSource::Sdk(store),
+            blob_receipt_sha256: None,
             receipt,
             bound,
         })
@@ -73,7 +77,17 @@ impl ExactObject {
             return Err(denied("Joined physical range exceeds its admitted bound"));
         }
         let receipt = source.observe(None).await?;
-        Ok(Self { source: ExactReadSource::Joined(source), receipt, bound })
+        Ok(Self { source: ExactReadSource::Joined(source), receipt, bound, blob_receipt_sha256: None })
+    }
+
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn with_blob_receipt(mut self, digest: [u8; 32]) -> Self {
+        self.blob_receipt_sha256 = Some(digest);
+        self
+    }
+
+    pub(crate) fn blob_receipt(&self) -> Option<[u8; 32]> {
+        self.blob_receipt_sha256
     }
 
     pub(crate) fn belongs_to_joined_task(&self, task: &Arc<JoinedReadTask>) -> bool {

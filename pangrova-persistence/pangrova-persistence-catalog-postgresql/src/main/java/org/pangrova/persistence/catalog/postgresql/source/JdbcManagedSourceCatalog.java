@@ -130,10 +130,11 @@ import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
 import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
 import org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof;
 import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
+import org.pangrova.protocol.catalog.LanceBlobRetention;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
-        HostSourceMutationAuthority, LanceBlobStageAuthority,
+        HostSourceMutationAuthority, LanceBlobStageAuthority, LanceBlobRetention.Ledger,
         org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
         LanceCompactionAuthority, LanceCompactionAuthority.Provider, LanceOrdinaryFileAuthority,
@@ -5573,6 +5574,47 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override
+    public Optional<LanceBlobRetention.Claim> reserveBlobRetirement(LanceBlobRetention.Request request) {
+        return blobRetentionTransaction(request, c -> JdbcLanceBlobRetention.reserve(c, request));
+    }
+
+    @Override
+    public void requireBlobRetirement(LanceBlobRetention.Request request, LanceBlobRetention.Claim original) {
+        blobRetentionTransaction(request, c -> {
+            JdbcLanceBlobRetention.requireOriginal(c, request, original);
+            return null;
+        });
+    }
+
+    @Override
+    public void confirmBlobRetirement(LanceBlobRetention.Request request, LanceBlobRetention.Claim original,
+            List<org.pangrova.common.file.ExactObjectReclaimEvidence> evidence) {
+        blobRetentionTransaction(request, c -> {
+            JdbcLanceBlobRetention.confirm(c, request, original, evidence);
+            return null;
+        });
+    }
+
+    private <T> T blobRetentionTransaction(LanceBlobRetention.Request request, SqlOperation<T> action) {
+        return transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            var current = request.current();
+            var table = current.table();
+            guard.requireCatalog(c, table.key().tenant());
+            JdbcLanceBlobRetention.requireAdmission(c, request);
+            requireBase(head(c, table.key(), true), table);
+            var selected = exactSnapshot(c, table);
+            if (!sameReference(selected.reference(), current.reference())
+                    || !deployment.equals(current.reference().deployment())) {
+                throw new SecurityException("Blob expiration differs from its original admitted head");
+            }
+            JdbcLanceBlobStages.acceptedField(c, selected.reference());
+            JdbcSourceExactClosures.accepted(c, selected.reference()).orElseThrow();
+            return action.execute(c);
+        });
+    }
+
     @Override public Optional<org.pangrova.connector.api.metadata.SourceCleanupBatch> reserveCleanup(
         SourcePublicationReservation reservation) {
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
@@ -5840,6 +5882,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     private void requireSnapshotScope(Connection connection, SourceSnapshot snapshot) throws SQLException {
+        JdbcLanceBlobRetention.requireReadable(connection, snapshot.reference().membershipId());
         JdbcSourceNamespace.requireCurrentScope(connection, deployment, snapshot.reference().datasetUri(),
                 snapshot.reference().exactRevisionScopeSha256());
     }

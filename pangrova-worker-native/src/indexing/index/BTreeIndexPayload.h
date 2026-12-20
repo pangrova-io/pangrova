@@ -38,7 +38,6 @@ struct Predicate {
 };
 
 /// Pure value and payload contracts shared with the protocol adapter.
-std::u16string readUtf8(std::string_view bytes);
 std::optional<CompositeComponent> compositeComponent(const Key& key);
 bool sameKeyType(const Key& left, const Key& right);
 BTreeIndexReader::Result evaluatePayload(std::string_view payload, Predicate predicate);

@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 /** Bind a single logical slice in a literal-row INSERT. No storage identity comes from SQL. */
@@ -70,12 +71,18 @@ record BlobSliceInsert(InsertSelectStatement statement, Optional<BlobSlice> slic
                 }
                 if (call.arguments().size() == 4) {
                     file = stageFile(call, i);
-                } else if (call.arguments().size() == 3 || call.arguments().size() == 5) {
+                } else if (call.arguments().size() == 3 || call.arguments().size() == 5
+                        || call.arguments().size() == 6) {
+                    boolean external = call.arguments().size() == 6;
+                    if (external && !"external".equals(string(call, 5))) {
+                        throw new IllegalArgumentException("BLOB_SLICE reference mode must be 'external'");
+                    }
                     var column = string(call, 0);
                     long version = integer(call, 1);
                     long rowId = integer(call, 2);
                     slice = call.arguments().size() == 3 ? new BlobSlice(column, version, rowId, i)
-                            : new BlobSlice(column, version, rowId, integer(call, 3), integer(call, 4), i);
+                            : new BlobSlice(column, version, rowId, integer(call, 3),
+                                    OptionalLong.of(integer(call, 4)), i, external);
                 } else {
                     throw new IllegalArgumentException("Invalid BLOB_SLICE argument count");
                 }

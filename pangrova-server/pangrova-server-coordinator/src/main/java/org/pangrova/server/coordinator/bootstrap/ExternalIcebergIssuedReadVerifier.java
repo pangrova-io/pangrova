@@ -41,7 +41,10 @@ final class ExternalIcebergIssuedReadVerifier {
         this.tracker = Objects.requireNonNull(tracker);
         this.registeredWorkers = Objects.requireNonNull(registeredWorkers);
         this.controlEpoch = Objects.requireNonNull(controlEpoch);
-        this.qualification = Objects.requireNonNull(qualification);
+        this.qualification = qualification;
+        if (qualification == null && metadata.paimonReader().isEmpty() && metadata.lanceReader().isEmpty()) {
+            throw denied();
+        }
         this.catalogs = Objects.requireNonNull(catalogs);
         this.metadata = Objects.requireNonNull(metadata);
     }
@@ -99,7 +102,19 @@ final class ExternalIcebergIssuedReadVerifier {
         }
         var original = entered.request().taskRequest();
         requireExactLocator(original, locator);
-        qualification.requireOriginalExternalTask(original, worker.workerExecutionIdentity());
+        if (original.getSplitsList().stream().anyMatch(split ->
+                split.getFileDetail().getScanPartition().hasExternalLance())) {
+            var role = metadata.lanceReader().orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
+            if (!role.inventoryMatches(worker.capabilityInventory())) throw denied();
+            role.requireTask(original, worker.workerExecutionIdentity());
+        } else if (original.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())) {
+            var role = metadata.paimonReader().orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
+            if (!role.inventoryMatches(worker.capabilityInventory())) throw denied();
+            role.requireTask(original, worker.workerExecutionIdentity());
+        } else {
+            if (qualification == null || !qualification.inventoryMatches(worker.capabilityInventory())) throw denied();
+            qualification.requireOriginalExternalTask(original, worker.workerExecutionIdentity());
+        }
         return entered;
     }
 
@@ -114,7 +129,11 @@ final class ExternalIcebergIssuedReadVerifier {
         // Its optional inbound COPY listener is unrelated to the original READ.
         if (!NativeDatasetControlBootstrap.matchesRegisteredPeer(peer, worker)
                 || worker.healthState() != HealthState.ACTIVE
-                || !qualification.inventoryMatches(worker.capabilityInventory())) {
+                || ((qualification == null || !qualification.inventoryMatches(worker.capabilityInventory()))
+                        && metadata.lanceReader().filter(reader -> reader.inventoryMatches(
+                                worker.capabilityInventory())).isEmpty()
+                        && metadata.paimonReader().filter(reader -> reader.inventoryMatches(
+                                worker.capabilityInventory())).isEmpty())) {
             throw denied();
         }
         return worker;

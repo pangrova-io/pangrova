@@ -91,7 +91,7 @@ class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
                 reject(processes, register);
                 assertThat(registration(processes)).isEmpty();
                 processes.restartForExternalPaimonRegistration(report, seed.budget());
-                exercise(processes, wire, location, accessor, seed, register);
+                exercise(processes, wire, location, accessor, seed, register, ca.root());
                 restoreWithSdk(location, accessor, seed);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Local diagnostics: " + processes.retainDiagnostics()));
@@ -142,7 +142,7 @@ class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
         try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
             catalog.createDatabase("db", false);
             catalog.createTable(NAME, Schema.newBuilder().column("id", DataTypes.INT())
-                    .primaryKey("id").option("bucket", "1").option("file.format", "parquet").build(), false);
+                    .option("file.format", "parquet").build(), false);
             var builder = ((FileStoreTable) catalog.getTable(NAME)).newBatchWriteBuilder();
             try (var io = new IOManagerImpl(directory.resolve("spill").toString());
                     var writer = builder.newWrite(); var commit = builder.newCommit()) {
@@ -219,7 +219,8 @@ class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
     }
 
     private static void exercise(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
-            ObjectLocation location, ObjectStoreAccessor accessor, Seed seed, String register) throws Exception {
+            ObjectLocation location, ObjectStoreAccessor accessor, Seed seed, String register, Path ca)
+            throws Exception {
         wire.clearRequests();
         var first = processes.command(register, ResultProtocol.GRPC_TLS);
         var registered = registration(processes).orElseThrow();
@@ -257,7 +258,10 @@ class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
         reject(processes, create);
         reject(processes, "SELECT id FROM " + TABLE);
         assertThat(wire.requests()).isEmpty();
+        exerciseRead(processes, wire, location, accessor, seed, ca, registered);
+        wire.clearRequests();
         var released = processes.command("UNREGISTER TABLE " + TABLE, ResultProtocol.GRPC_TLS);
+        reject(processes, "SELECT id FROM " + TABLE);
         assertThat(registration(processes)).isEmpty();
         assertThat(wire.requests()).isEmpty();
         processes.command(create, ResultProtocol.GRPC_TLS);
@@ -268,6 +272,88 @@ class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
                 "event=paimon_external_registration register={} replay={} unregister={} snapshot={} uuid={} objects={}",
                 first.queryId(), replay.queryId(), released.queryId(), seed.snapshot(), seed.uuid(),
                 seed.objects().size());
+    }
+
+    private static void exerciseRead(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
+            ObjectLocation location, ObjectStoreAccessor accessor, Seed seed, Path ca, byte[] payload)
+            throws Exception {
+        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
+                .getCatalogDescriptor(CATALOG).orElseThrow();
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                CATALOG, descriptor.incarnationId(), descriptor.revision());
+        var catalog = new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(deployment,
+                descriptor.provider(), descriptor.properties(), descriptor.allowedTenants(),
+                descriptor.storageContract());
+        var binding = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                .setConnectorProvider(descriptor.provider()).setCatalogName(CATALOG)
+                .setCatalogRevision(deployment.revision()).setCatalogIncarnationId(deployment.incarnation())
+                .setConfigurationFingerprint(
+                        org.pangrova.protocol.catalog.CatalogDeploymentFingerprint.checksum(catalog))
+                .build();
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(ProcessSecurityAuthority.TENANT,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "events"));
+        String registrationId;
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT registration_id FROM external_source_registrations
+                        WHERE catalog_name=? AND tenant_id=? AND schema_name='db' AND table_name='events'
+                        """)) {
+            query.setString(1, CATALOG);
+            query.setString(2, ProcessSecurityAuthority.TENANT);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                registrationId = rows.getString(1);
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        var meta = new ArrayList<MetadataReceipt>();
+        var data = new ArrayList<MetadataReceipt>();
+        var paths = new ArrayList<>(List.of(seed.path(), seed.schema()));
+        paths.addAll(seed.objects().keySet().stream()
+                .filter(path -> path.startsWith(PREFIX + "manifest/") || path.endsWith(".parquet")).sorted().toList());
+        for (var path : paths) {
+            var revision = seed.objects().get(path);
+            var receipt = new MetadataReceipt(ROOT + "/" + path, revision,
+                    Sha256Digests.sha256Hex(read(accessor, location, revision)));
+            (path.endsWith(".parquet") ? data : meta).add(receipt);
+        }
+        assertThat(data).hasSize(1);
+        var inventory = new org.pangrova.connector.api.metadata.ExternalPaimonReadSnapshot.Inventory(
+                deployment, key, Sha256Digests.sha256Hex(binding.toByteArray()), registrationId,
+                Sha256Digests.sha256Hex(payload), ROOT, ROOT + "/events", seed.snapshot(), seed.uuid(),
+                JsonMapperFactory.shared().readTree(payload).path("schemaSha256").asText(), meta, data);
+        processes.restartForExternalPaimonRead(inventory, ca);
+        var member = data.get(0);
+        var original = member.revision();
+        String path = wire.currentObjects().stream().filter(item -> item.version().equals(original.versionId()))
+                .findFirst().orElseThrow().path();
+        String local = member.uri().substring(ROOT.length() + 1);
+        var changed = accessor.putReservedRevision(location, local, new java.io.ByteArrayInputStream(new byte[16]),
+                16, "application/octet-stream");
+        assertThat(changed.versionId()).isNotEqualTo(original.versionId());
+        wire.clearRequests();
+        String sql = "SELECT id FROM " + TABLE;
+        var result = processes.query(sql, ResultProtocol.GRPC_TLS);
+        assertThat(IndependentLocalProcesses.outputRows(result.output())).containsExactlyInAnyOrder(
+                List.of("17"), List.of("29"));
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement();
+                var rows = statement.executeQuery(sql)) {
+            var ids = new ArrayList<Integer>();
+            while (rows.next()) ids.add(rows.getInt(1));
+            assertThat(ids).containsExactlyInAnyOrder(17, 29);
+        }
+        assertThat(wire.requests()).filteredOn(request -> request.path().equals(path)).isNotEmpty()
+                .allSatisfy(request -> {
+                    assertThat(request.authorization()).isEqualTo("NATIVE_OSS_PRESIGNED");
+                    assertThat(request.query()).isEqualTo("versionId=" + original.versionId());
+                });
+        wire.clearRequests();
+        try (var missing = wire.withdraw(path, original.versionId())) {
+            reject(processes, sql);
+            assertThat(wire.requests()).filteredOn(request -> request.path().equals(path)).isNotEmpty()
+                    .allSatisfy(request -> assertThat(request.query()).isEqualTo("versionId=" + original.versionId()));
+        }
+        assertThat(registration(processes).orElseThrow()).isEqualTo(payload);
     }
 
     private static void assertMetadataOnly(OssVersionedObjectFixture wire, Seed seed) {

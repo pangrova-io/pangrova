@@ -101,7 +101,7 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
         return Optional.of(new Enrollment(verified, budget, document));
     }
 
-    private static long readObservationBudget(Path file) throws IOException {
+    static long readObservationBudget(Path file) throws IOException {
         if (!Files.isRegularFile(file)) throw new IOException("Missing external metadata observation budget");
         try (var input = Files.newInputStream(file)) {
             var bytes = input.readNBytes(MAX_BUDGET_FILE_BYTES + 1);

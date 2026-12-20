@@ -200,6 +200,7 @@ pub(crate) enum BlobPlacement {
     Dedicated,
     Managed,
     ManagedWithBase,
+    External([u8; 32]),
 }
 
 /// Exact format-selected dependency (not an ownership or provider receipt).
@@ -228,6 +229,11 @@ impl BlobTarget {
     /// A format requirement never authorizes a current-path observation.
     pub(crate) fn resolve(&self, objects: &AcceptedObjects) -> Result<ResolvedBlob> {
         let object = objects.require(self.requirement.base_id, &self.requirement.object_path)?;
+        if let BlobPlacement::External(expected) = self.requirement.placement {
+            if object.blob_receipt() != Some(expected) {
+                return Err(invalid("External Blob requires its original retained S3 receipt"));
+            }
+        }
         if self.range.start > self.range.end || self.range.end > object.size()
             || self.requirement.expected_object_bytes.is_some_and(|size| size != object.size())
         {
@@ -235,6 +241,30 @@ impl BlobTarget {
         }
         Ok(ResolvedBlob { object: object.clone(), range: self.range.clone() })
     }
+}
+
+// A private locator, never a provider URL. Decode only the spelling emitted by
+// the retained writer. Resolution still requires the same accepted receipt.
+pub(crate) const RETAINED_PREFIX: &str = "pangrova-retained://v1/";
+
+fn retained_locator(uri: &str, offset: u64, size: u64) -> Result<([u8; 32], Path)> {
+    let (seal, path) = uri.strip_prefix(RETAINED_PREFIX).and_then(|value| value.split_once('/'))
+        .ok_or_else(|| invalid("External Blob requires separate exact external read authority"))?;
+    if size == 0 || seal.len() != 64 || !seal.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !path.starts_with("_blobs/")
+        || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/=".contains(&b)) {
+        return Err(invalid("Invalid retained Blob receipt or path"));
+    }
+    let relative = validate_managed_reference(path, offset, size)?;
+    if relative.as_ref() != path {
+        return Err(invalid("Retained Blob path must be canonical"));
+    }
+    let mut digest = [0_u8; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&seal[index * 2..index * 2 + 2], 16)
+            .map_err(|_| invalid("Invalid retained Blob receipt"))?;
+    }
+    Ok((digest, relative))
 }
 
 /// The exact file must be selected by the manifest field-ID mapping before
@@ -293,8 +323,13 @@ pub(crate) fn select_from_file(
                 else { BlobPlacement::Managed };
             (placement, base, path, range.clone(), None)
         }
-        Descriptor::External { .. } => {
-            return Err(invalid("External Blob requires separate exact external read authority"));
+        Descriptor::External { base_id, uri, position, size } => {
+            if *base_id != 0 || file.base.is_some() {
+                return Err(invalid("External Blob requires separate exact external read authority"));
+            }
+            let (digest, relative) = retained_locator(uri, *position, *size)?;
+            let path = Path::from_iter(objects.root(None)?.parts().chain(relative.parts()));
+            (BlobPlacement::External(digest), None, path, checked_range(*position, *size)?, None)
         }
     };
     let length = range.end.checked_sub(range.start)

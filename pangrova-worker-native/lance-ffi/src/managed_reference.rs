@@ -134,10 +134,15 @@ pub(crate) fn exact_managed_oss_root(
 ) -> Result<object_store::path::Path, String> {
     use crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider;
     validate_joined_ordinary(accepted, &accepted.dataset_uri, accepted.version, Provider::Oss)?;
-    let url = url::Url::parse(&accepted.dataset_uri).map_err(|error| error.to_string())?;
+    exact_oss_root(&accepted.dataset_uri)
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) fn exact_oss_root(dataset_uri: &str) -> Result<object_store::path::Path, String> {
+    let url = url::Url::parse(dataset_uri).map_err(|error| error.to_string())?;
     if url.scheme() != "oss" || url.host_str().is_none() || url.port().is_some()
         || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
-        || url.fragment().is_some() || accepted.dataset_uri.contains('%') || accepted.dataset_uri.ends_with('/') {
+        || url.fragment().is_some() || url.as_str() != dataset_uri || dataset_uri.contains('%') || dataset_uri.ends_with('/') {
         return Err("Selected OSS partition requires its original root-local namespace".into());
     }
     let key = url.path().strip_prefix('/').ok_or("Original OSS Dataset root lacks a key")?;

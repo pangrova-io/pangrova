@@ -1207,7 +1207,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             var allocation = admission.original();
             assertThat(handle.authoritativeAppend()).contains(admission.selection());
             var codec = new PaimonOutputHandleCodec();
-            assertThat(output.getCodecVersion()).isEqualTo(6);
+            assertThat(output.getCodecVersion()).isEqualTo(7);
             assertThat(codec.serialize(handle)).containsExactly(output.getPayload().toByteArray());
             assertThatThrownBy(() -> codec.deserialize(5, output.getPayload().toByteArray()))
                     .hasMessageContaining("Unsupported Paimon output handle version");

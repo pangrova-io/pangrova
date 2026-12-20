@@ -204,8 +204,10 @@ public final class SplitFetcher {
             QuerySession context, SplitSink sink, SplitPlanningBudget stage,
             Optional<MaterializationScanScope> materialization) {
         var protectedBinding = desc.readBinding();
-        if (protectedBinding.isPresent() && org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot
-                .isExternalRead(protectedBinding.orElseThrow())) {
+        if (protectedBinding.isPresent() && (org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot
+                .isExternalRead(protectedBinding.orElseThrow())
+                || org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery
+                        .isExternalRead(protectedBinding.orElseThrow()))) {
             var session = SessionContextConverter.toConnectorSession(context, desc.catalogName(), desc.schemaName());
             var owner = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(
                     session.getQueryAuthority().orElseThrow());

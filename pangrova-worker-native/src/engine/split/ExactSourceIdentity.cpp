@@ -74,6 +74,14 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     }
     frame(input, "paimon-retained-source-v1");
     frame(input, split.paimon_exact_table_root());
+    if (split.has_external_paimon_read()) {
+      const auto& marker = split.external_paimon_read();
+      frame(input, "paimon-external-v161-read-v1");
+      frame(input, marker.external_root());
+      frame(input, marker.registration_id());
+      frame(input, marker.registration_sha256());
+      frame(input, marker.closure_sha256());
+    }
   }
   if (split.connector_id() == "paimon") {
     frame(input, requiresPaimonExactMorReader(split) ? "paimon-primary-key-mor-v1"
@@ -117,7 +125,7 @@ const ExactObjectRevisionRef& requireSourceReceipt(const DataSplit& split,
   const auto& catalog = split.catalog();
   const auto& fingerprint = catalog.configuration_fingerprint();
   const auto& receipt = split.exact_source_revision();
-  if (split.has_external_iceberg_read() ||
+  if (split.has_external_iceberg_read() || (split.has_external_paimon_read() && connector != "paimon") ||
       !split.has_catalog() || !split.has_exact_source_revision()
       || split.connector_id() != connector || catalog.connector_provider() != connector
       || !nonblank(catalog.catalog_name()) || !nonblank(catalog.catalog_incarnation_id())
@@ -386,13 +394,40 @@ bool canonicalMorFileBefore(const PhysicalFileReference& previous, const Physica
   return unsignedUriBefore(previous.opaque_location(), current.opaque_location());
 }
 
+uint64_t morTargetSchema(const PhysicalFileScanDetail& scan) {
+  return scan.schema_evolution().column_mappings().empty() ? scan.file_schema_id() : 1;
+}
+
+void requireMorAddition(const PhysicalFileScanDetail& scan, const PaimonSplitDetail& paimon,
+    const ExactObjectRevisionRef& primary) {
+  const auto& evolution = scan.schema_evolution();
+  const int count = evolution.column_mappings_size();
+  if (count < 2 || scan.file_schema_id() != 0 || paimon.deletion_vectors_enabled()
+      || primary.provider() != ExactObjectRevisionRef::PROVIDER_S3) unsupportedPaimonMor();
+  SchemaEvolution expected;
+  std::unordered_set<std::string> names;
+  for (int i = 0; i < count; ++i) {
+    const auto& name = evolution.column_mappings(i).target_name();
+    if (javaBlank(name) || !names.insert(name).second) unsupportedPaimonMor();
+    auto* mapping = expected.add_column_mappings();
+    mapping->set_source_field_id(i == count - 1 ? -1 : i);
+    mapping->set_target_field_id(i);
+    mapping->set_source_name(name);
+    mapping->set_target_name(name);
+  }
+  for (const auto& key : paimon.primary_keys()) {
+    if (!names.contains(key) || evolution.column_mappings(count - 1).target_name() == key) unsupportedPaimonMor();
+  }
+  if (!sameShape(evolution, expected)) unsupportedPaimonMor();
+}
+
 void requireMorFileShape(const PhysicalFileReference& file, const ExactObjectRevisionRef& primary,
-    uint64_t schemaId) {
+    const FileSplitDetail& detail, const SchemaEvolution*& addition) {
   const auto& receipt = file.exact_revision();
   if (!file.has_exact_revision() || !resource::validExactObjectRevisionEnvelope(receipt)
       || receipt.provider() != primary.provider()
       || CRYPTO_memcmp(receipt.scope_sha256().data(), primary.scope_sha256().data(), 32) != 0
-      || !file.has_scan() || file.scan().file_schema_id() != schemaId
+      || !file.has_scan() || morTargetSchema(file.scan()) != morTargetSchema(detail.physical_file_scan())
       || file.file_size() == 0 || file.file_size() > INT64_MAX || file.file_size() != receipt.size_bytes()
       || file.min_sequence_number() > INT64_MAX || file.max_sequence_number() > INT64_MAX
       || file.max_sequence_number() < file.min_sequence_number()) {
@@ -400,6 +435,12 @@ void requireMorFileShape(const PhysicalFileReference& file, const ExactObjectRev
   }
   auto physical = file.scan();
   physical.clear_deletion_vector();
+  if (!file.scan().schema_evolution().column_mappings().empty()) {
+    requireMorAddition(file.scan(), detail.paimon(), primary);
+    if (addition && !sameShape(*addition, file.scan().schema_evolution())) unsupportedPaimonMor();
+    addition = &file.scan().schema_evolution();
+    physical.mutable_schema_evolution()->Clear();
+  }
   requirePaimonScan(physical);
   const auto [bucket, key] = resource::requireExactObjectLocation(receipt.provider(), file.opaque_location(), false);
   (void)bucket;
@@ -428,6 +469,7 @@ std::vector<ExactSourceIdentity> requirePaimonMorMembers(const DataSplit& split)
   if (static_cast<size_t>(detail.paimon().lsm_levels_size()) > kMaximumGroupMembers) unsupportedPaimonMor();
   const auto& first = detail.paimon().lsm_levels(0);
   if (first.files().empty()) unsupportedPaimonMor();
+  const SchemaEvolution* addition = nullptr;
   const auto& primaryFile = first.files(0);
   if (primaryFile.opaque_location() != split.opaque_location()
       || !sameShape(primaryFile.exact_revision(), primary)
@@ -447,7 +489,7 @@ std::vector<ExactSourceIdentity> requirePaimonMorMembers(const DataSplit& split)
     for (const auto& file : level.files()) {
       if (members.size() >= kMaximumGroupMembers || !files.emplace(file.opaque_location()).second
           || (previousFile && !canonicalMorFileBefore(*previousFile, file))) unsupportedPaimonMor();
-      requireMorFileShape(file, primary, detail.physical_file_scan().file_schema_id());
+      requireMorFileShape(file, primary, detail, addition);
       if (indexes.contains(file.opaque_location())) unsupportedPaimonMor();
       if (file.scan().has_deletion_vector()) {
         if (!detail.paimon().deletion_vectors_enabled() || level.level() == 0) unsupportedPaimonMor();
@@ -490,11 +532,24 @@ std::vector<ExactSourceIdentity> requirePaimonMorMembers(const DataSplit& split)
 
 ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
   if (split.has_paimon_exact_table_root()) {
+    if (split.has_external_paimon_read()) {
+      const auto& marker = split.external_paimon_read();
+      const auto& id = marker.registration_id();
+      if (!known(marker) || id.empty() || id.size() > 128 ||
+          id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos ||
+          marker.registration_sha256().size() != 32 || marker.closure_sha256().size() != 32 ||
+          marker.external_root().empty() || !split.partition_values().empty() ||
+          split.exact_source_revision().provider() != ExactObjectRevisionRef::PROVIDER_OSS ||
+          split.file_detail().paimon().read_mode() != PAIMON_READ_MODE_APPEND) {
+        throw std::invalid_argument("Expected the original external Paimon OSS APPEND registration");
+      }
+    }
     const auto expected = inspectPaimonExactSourceIdentity(split);
     const auto& receipt = split.exact_source_revision();
     return {receipt.provider(), split.opaque_location(), receipt.object_key(), receipt.version_id(),
         receipt.scope_sha256(), split.catalog().SerializeAsString(), expected, receipt.size_bytes(),
-        split.paimon_exact_table_root(), true};
+        split.paimon_exact_table_root(), true, split.external_paimon_read().external_root(),
+        split.external_paimon_read().registration_sha256(), split.external_paimon_read().closure_sha256()};
   }
   const auto& receipt = requireSourceReceipt(split, "iceberg",
       "Exact source receipt requires its Iceberg storage deployment");
@@ -864,18 +919,31 @@ ExactIcebergEqualityReadContext::ExactIcebergEqualityReadContext(ExactSourceIden
 resource::ExactObjectRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
   using Profile = resource::ExactObjectRouteProfile;
+  const bool externalPaimon = source.paimon && !source.external_root.empty();
+  const auto& local = storage.qualified_external_paimon_read();
+  if (externalPaimon != storage.has_qualified_external_paimon_read() ||
+      (externalPaimon && (local.registration_sha256() != source.external_registration_sha256 ||
+          local.closure_sha256() != source.external_closure_sha256 || local.scope_sha256() != source.scope_sha256 ||
+          source.external_closure_sha256.size() != 32 || local.task_sha256().size() != 32))) {
+    throw std::invalid_argument("External Paimon file differs from the local original Worker read");
+  }
   if (!source.external_root.empty()) {
-    if (source.external_registration_sha256.size() != 32 || source.paimon || source.table_root.empty()) {
+    if (source.external_registration_sha256.size() != 32 || source.table_root.empty()) {
       throw std::invalid_argument("External Iceberg original receipt lacks its registration identity");
     }
     const auto [tableBucket, tablePrefix] =
         resource::requireExactObjectLocation(source.provider, source.table_root, true);
     const auto [objectBucket, key] = resource::requireExactObjectLocation(source.provider, source.uri, false);
-    if (tableBucket != objectBucket || tablePrefix.empty() || !key.starts_with(std::string(tablePrefix) + "/")) {
+    const auto [rootBucket, rootPrefix] =
+        resource::requireExactObjectLocation(source.provider, source.external_root, true);
+    if (tableBucket != objectBucket || tablePrefix.empty() || !key.starts_with(std::string(tablePrefix) + "/") ||
+        (externalPaimon && (rootBucket != tableBucket || rootPrefix.empty() ||
+            !tablePrefix.starts_with(std::string(rootPrefix) + "/")))) {
       throw std::invalid_argument("External Iceberg object escapes its original table");
     }
     return resource::requireExactObjectRoute({source.provider, source.uri, source.object_key,
-        source.scope_sha256, source.catalog, source.external_root, Profile::IcebergExternalRead}, storage, tenant);
+        source.scope_sha256, source.catalog, source.external_root,
+        externalPaimon ? Profile::PaimonExternalRead : Profile::IcebergExternalRead}, storage, tenant);
   }
   if (!source.external_registration_sha256.empty()) {
     throw std::invalid_argument("External Iceberg registration lacks its original route");

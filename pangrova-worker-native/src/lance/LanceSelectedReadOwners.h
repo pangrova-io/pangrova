@@ -26,7 +26,8 @@ class LanceSelectedReadOwners final {
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
       std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
       Factory originalFactory) {
-    if (!partition.has_accepted_snapshot() || !partition.has_exact_read_receipts()) {
+    if (partition.has_accepted_snapshot() == partition.has_external_lance() || !partition.has_exact_read_receipts()
+        || storage.has_qualified_external_lance_read() != partition.has_external_lance()) {
       throw std::invalid_argument("Selected Lance read requires its original admitted owner");
     }
     const auto& receipts = partition.exact_read_receipts();
@@ -36,6 +37,11 @@ class LanceSelectedReadOwners final {
     std::vector<const protocol::v2::LanceReadObjectReceipt*> members{&receipts.manifest()};
     members.reserve(static_cast<size_t>(receipts.objects_size()) + 1);
     for (const auto& receipt : receipts.objects()) members.push_back(&receipt);
+    if (partition.has_external_lance()) {
+      owners_ = std::make_unique<LanceOriginalReadOwners>(partition.external_lance(), members, storage,
+          originalTenant, std::move(originalLease), originalDeadlineEpochMs, until, std::move(originalFactory));
+      return;
+    }
     if (storage.has_qualified_lance_oss_selected_read()) {
       owners_ = std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssSelectedReadTag{},
           partition.accepted_snapshot(), members, storage, originalTenant, std::move(originalLease),

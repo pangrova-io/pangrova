@@ -27,6 +27,12 @@ public interface CatalogReadAccess {
         return java.util.Optional.empty();
     }
 
+    /** Read the protected immutable Paimon declaration before any catalog lookup. */
+    default java.util.Optional<ConnectorReadSelection> externalRegistrationDeclaration(
+            QualifiedTableName key, ConnectorSession session, SelectCheck check) {
+        return java.util.Optional.empty();
+    }
+
     /** Resolve the original V161 declaration without ordinary serving metadata. */
     default ConnectorReadSelection bindExternalIcebergDeclaration(QualifiedTableName key, ConnectorSession session,
             SelectCheck check, ExternalIcebergReadSnapshot selected) {

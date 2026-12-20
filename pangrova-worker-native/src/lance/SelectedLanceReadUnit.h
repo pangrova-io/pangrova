@@ -33,7 +33,21 @@ struct SelectedLanceReadUnit final {
   bool isOfficial() const noexcept { return std::holds_alternative<Official>(selection); }
   bool isIndexedRead() const noexcept { return isScalar() || isOfficial(); }
   bool isRetainedHistory() const noexcept { return std::holds_alternative<History>(selection); }
-  bool hasOriginalReceipts() const { return originalReceipts(selection); }
+  const protocol::v2::ExternalLanceReadRegistration* observed() const {
+    const auto* p = std::get_if<Partition>(&selection);
+    return p && p->has_external_lance() ? &p->external_lance() : nullptr;
+  }
+  const std::string& tenant() const { return observed() ? observed()->tenant_id() : accepted().tenant_id(); }
+  const std::string& datasetUri() const { return observed() ? observed()->dataset_uri() : accepted().dataset_uri(); }
+  uint64_t version() const { return observed() ? observed()->version() : accepted().version(); }
+  bool hasOriginalReceipts() const {
+    if (observed()) {
+      const auto& part = std::get<Partition>(selection);
+      return !part.has_accepted_snapshot() && part.has_exact_read_receipts() && storage
+          && storage->has_qualified_external_lance_read();
+    }
+    return originalReceipts(selection);
+  }
   const protocol::v2::AcceptedSourceSnapshotRef& accepted() const { return originalSnapshot(selection); }
   const protocol::v2::LancePartitionReadReceipts& receipts() const {
     return std::visit([](const auto& value) -> const protocol::v2::LancePartitionReadReceipts& {
@@ -49,7 +63,8 @@ struct SelectedLanceReadUnit final {
   // invented partition numbers. This map-free canonical protobuf uses the
   // same original wire bytes as NativeScalarIndexReadCodec.dataObjectId.
   std::string dataObjectId() const {
-    const auto prefix = accepted().table_id() + ":" + std::to_string(accepted().version()) + ":";
+    const auto& id = observed() ? observed()->registration_id() : accepted().table_id();
+    const auto prefix = id + ":" + std::to_string(version()) + ":";
     if (const auto* partition = std::get_if<Partition>(&selection)) {
       return prefix + std::to_string(partition->partition_id());
     }
@@ -93,7 +108,10 @@ struct SelectedLanceReadUnit final {
 
   static std::shared_ptr<const SelectedLanceReadUnit> fromOriginalOss(
       Partition partition, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage) {
-    if (!storage || !storage->has_qualified_lance_oss_selected_read() || !partition.has_exact_read_receipts()) {
+    if (!storage || !partition.has_exact_read_receipts()
+        || storage->has_qualified_external_lance_read() != partition.has_external_lance()
+        || storage->has_qualified_lance_oss_selected_read() != partition.has_accepted_snapshot()
+        || partition.has_accepted_snapshot() == partition.has_external_lance()) {
       throw std::invalid_argument("Selected OSS read requires its original admitted task");
     }
     auto factory = resource::makeScopedLanceOssSelectedReader(partition, storage);

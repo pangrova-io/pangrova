@@ -183,6 +183,39 @@ class PaimonServingAppendPlanningTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void mixedAppendBindsThePriorReceiptAndTheNewDeclarationIndependently() {
+        var format = new PaimonSdkCatalogFormat();
+        var original = selected(Map.of("primary-key", "id", "bucket", "1"));
+        var publication = original.publication();
+        var seed = original.seed();
+        var next = format.addUnpublishedBigint(publication.root(), seed, "score");
+        var pending = new PaimonServingCatalog.Selected(publication, seed, original.declaration(), Optional.of(next));
+        var connector = connector(new AtomicReference<>(pending));
+        var caller = session();
+        var metadata = connector.getMetadata(caller);
+        var table = metadata.getTableHandle(caller, TABLE);
+        var output = (PaimonOutputTableHandle) metadata.beginInsert(caller, table);
+        var codec = connector.getOutputHandleCodec();
+        var reopened = (PaimonOutputTableHandle) codec.deserialize(codec.codecVersion(), codec.serialize(output));
+        assertThat(reopened).isEqualTo(output);
+        var append = reopened.authoritativeAppend().orElseThrow();
+        assertThat(append.parent()).contains(publication);
+        assertThat(append.parentSeedSha256()).isEqualTo(seed.sha256());
+        assertThat(append.parentSchemaUri()).isEqualTo(seed.objectUri());
+        assertThat(append.root().schemaId()).isOne();
+        assertThat(append.seed()).isEqualTo(next);
+        assertThat(pending.physical()).isEqualTo(original);
+        assertThatThrownBy(() -> new org.pangrova.protocol.catalog.PaimonAppendSelection(append.root(),
+                append.revision(), append.snapshot(), next, append.parent(), next.sha256()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var wrong = new PaimonRetainedPublication.Root(append.root().deployment(), "other", append.root().tableUuid(),
+                "main", TABLE.schema(), TABLE.table(), append.root().scope(), 1, next.fingerprint());
+        assertThatThrownBy(() -> new org.pangrova.protocol.catalog.PaimonAppendSelection(wrong,
+                append.revision(), append.snapshot(), next, append.parent(), seed.sha256()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static PaimonServingCatalog.Selected selected() {
         return selected(Map.of("bucket", "2", "bucket-key", "id"));
     }

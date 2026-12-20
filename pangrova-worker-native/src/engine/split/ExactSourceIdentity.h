@@ -39,6 +39,7 @@ struct ExactSourceIdentity {
   bool paimon{false};
   std::string external_root{};
   std::string external_registration_sha256{};
+  std::string external_closure_sha256{};
 };
 
 // Private Native qualification: only the exact whole Iceberg Parquet shape

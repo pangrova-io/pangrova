@@ -18,6 +18,11 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableCapabilities;
+import org.pangrova.types.value.TypedRow;
+import org.pangrova.protocol.catalog.LanceBlobRetention;
 import org.pangrova.connector.api.metadata.RealtimeCdcWriteMetadata;
 import org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
@@ -142,6 +147,47 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         String tenant = LanceSessionIdentity.tenant(session);
         return store.get().list(catalog, tenant, schemaName);
     }
+    @Override
+    public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return supportsBlobExpiration(requireDefinition(session, table))
+                ? Optional.of(SnapshotExpirationArgumentPolicy.countAndCutoff()) : Optional.empty();
+    }
+
+    private boolean supportsBlobExpiration(LanceTableHandle selected) {
+        return selected.version() > 0 && selected.datasetUri().startsWith("s3://")
+                && LanceManagedBlobDeclaration.declared(selected.properties())
+                && controlPlane.orElse(null) instanceof LanceBlobRetention.Controller;
+    }
+
+    @Override
+    public List<TypedRow> executeRetention(ConnectorSession session, String procedureName,
+            Map<String, String> arguments, ConnectorMaintenanceRun run,
+            Runnable requireAuthority) {
+        requireAuthority.run();
+        if (!"expire_snapshots".equals(procedureName)
+                || !arguments.keySet().equals(Set.of("arg0", "arg1", "arg2", "arg3"))
+                || !("true".equalsIgnoreCase(arguments.get("arg3")) || "false".equalsIgnoreCase(arguments.get("arg3")))
+                || !(nativeControl() instanceof LanceBlobRetention.Controller controller)) {
+            throw new IllegalArgumentException("Blob expiration requires a controlled maintenance invocation");
+        }
+        String[] names = arguments.get("arg0").split("\\.", -1);
+        if (names.length != 2) throw new IllegalArgumentException("Expected one qualified Blob table");
+        var table = store.get().load(catalog, LanceSessionIdentity.tenant(session),
+                new SchemaTableName(names[0], names[1]));
+        if (table == null || snapshotExpirationArgumentPolicy(session, table).isEmpty()) {
+            throw new IllegalArgumentException("Only managed S3 Blob history supports expiration");
+        }
+        var current = new SourceSnapshot(LanceCatalogStore.state(table), store.get().loadSnapshot(table).reference());
+        var request = new LanceBlobRetention.Request(current, run, session.getUser(),
+                Long.parseLong(arguments.get("arg1")), Long.parseLong(arguments.get("arg2")),
+                Boolean.parseBoolean(arguments.get("arg3")));
+        var result = controller.expireBlobs(session, request, requireAuthority);
+        return List.of(TypedRow.fromRawMap(Map.of(
+                "dry_run", result.dryRun(), "eligible_objects", result.eligible(),
+                "confirmed_absent", result.absent())));
+    }
+
     /** Managed source heads are resolved by the exact catalog, tenant, schema and table key. */
     @Override public boolean supportsExactTableNameLookup() { return true; }
 
@@ -381,9 +427,12 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     @Override
     public org.pangrova.connector.api.metadata.table.TableCapabilities getTableCapabilities(
             ConnectorSession session, ConnectorTableHandle table) {
-        return table instanceof LanceTableHandle
-                ? LanceTableHandle.CAPABILITIES
-                : org.pangrova.connector.api.metadata.table.TableCapabilities.UNSUPPORTED;
+        if (!(table instanceof LanceTableHandle handle)) return TableCapabilities.UNSUPPORTED;
+        var base = LanceTableHandle.CAPABILITIES;
+        if (!supportsBlobExpiration(handle)) return base;
+        return new TableCapabilities(base.supportsWrite(), base.supportsDelete(), base.supportsEqualityDeleteRead(),
+                base.supportsSnapshotIsolation(), base.supportsAbort(), base.supportsStatistics(), base.systemTables(),
+                Set.of("EXPIRE_SNAPSHOTS"), base.writerFenceKind());
     }
     @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
         return declaration(snapshots.resolve(session, requireTable(session, table)));

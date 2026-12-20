@@ -211,5 +211,13 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
                 throw new IllegalArgumentException("Incomplete Paimon retained root");
             }
         }
+
+        /** Structural scope only. The accepted publication and each schema receipt must still be checked. */
+        public boolean followsOriginal(Root original) {
+            return schemaId == 1 && original.schemaId == 0 && scope.tableRoot().startsWith("s3://")
+                    && !schemaFingerprint.equals(original.schemaFingerprint)
+                    && original.equals(new Root(deployment, tenant, tableUuid, branch, schema, table,
+                            scope, 0, original.schemaFingerprint));
+        }
     }
 }

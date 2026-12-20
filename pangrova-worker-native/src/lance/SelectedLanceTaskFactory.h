@@ -44,7 +44,7 @@ class SelectedLanceTaskFactory final {
       const std::shared_ptr<resource::TaskObjectReadBudget>& originalBudget) const {
     if (originalBudget != budget_ || !unit.storage || !unit.retainedFactory ||
         !unit.hasOriginalReceipts() ||
-        unit.accepted().tenant_id() != tenant_ || unit.storage->tenant_id() != tenant_) {
+        unit.tenant() != tenant_ || unit.storage->tenant_id() != tenant_) {
       throw std::invalid_argument("Selected Lance source differs from its original task read unit");
     }
     std::shared_ptr<Slot> charge;

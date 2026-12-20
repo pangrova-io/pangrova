@@ -208,6 +208,19 @@ public class CatalogRegistry implements CatalogReadAccess {
     }
 
     @Override
+    public java.util.Optional<org.pangrova.connector.api.metadata.table.ConnectorReadSelection>
+            externalRegistrationDeclaration(org.pangrova.connector.api.metadata.table.QualifiedTableName key,
+            org.pangrova.connector.api.session.ConnectorSession session,
+            org.pangrova.connector.api.metadata.ConnectorReadDiscovery.SelectCheck check) {
+        if (connectorHandleFactory == null) return java.util.Optional.empty();
+        var descriptor = requireVisibleDescriptor(key.catalog(), session.getProperties().get("tenant_id"));
+        return connectorHandleFactory.externalRegistrationReadDiscovery(descriptor).flatMap(discovery ->
+                discovery.declaration(session,
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                                key.schema(), key.table()), check));
+    }
+
+    @Override
     public org.pangrova.connector.api.metadata.table.ConnectorReadSelection bindExternalIcebergDeclaration(
             org.pangrova.connector.api.metadata.table.QualifiedTableName key,
             org.pangrova.connector.api.session.ConnectorSession session,
@@ -240,11 +253,14 @@ public class CatalogRegistry implements CatalogReadAccess {
         check.require(session, key);
         var descriptor = requireVisibleDescriptor(key.catalog(), session.getProperties().get("tenant_id"));
         if (connectorHandleFactory == null) throw new IllegalStateException("Missing external Iceberg planner");
-        var discovery = connectorHandleFactory.externalIcebergReadDiscovery(descriptor).orElseThrow(
-                () -> new IllegalStateException("Selected Iceberg catalog no longer exposes its original role"));
-        var plan = discovery.plan(session,
-                new org.pangrova.connector.api.metadata.table.SchemaTableName(key.schema(), key.table()),
-                check, selection, budget);
+        var table = new org.pangrova.connector.api.metadata.table.SchemaTableName(key.schema(), key.table());
+        var plan = org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery.isExternalRead(selection)
+                ? connectorHandleFactory.externalRegistrationReadDiscovery(descriptor).orElseThrow(
+                        () -> new IllegalStateException("Selected external registration role is unavailable"))
+                        .plan(session, table, check, selection, budget)
+                : connectorHandleFactory.externalIcebergReadDiscovery(descriptor).orElseThrow(
+                        () -> new IllegalStateException("Selected Iceberg catalog no longer exposes its original role"))
+                        .plan(session, table, check, selection, budget);
         check.require(session, key);
         var actual = plan.selection();
         if (!selection.sourceIdentity().equals(actual.sourceIdentity())

@@ -109,7 +109,8 @@ public final class TrustedReleaseEvidence {
                 case LANCE_OSS_SELECTED_PARTITION_READ, LANCE_OSS_ORDINARY_OVERWRITE,
                         LANCE_OSS_STABLE_ROW_MUTATION -> 32;
                 case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA,
-                        ICEBERG_OSS_EXTERNAL_METADATA, PAIMON_OSS_EXTERNAL_METADATA -> 1;
+                        ICEBERG_OSS_EXTERNAL_METADATA, PAIMON_OSS_EXTERNAL_METADATA,
+                        PAIMON_V161_OSS_READ, LANCE_V241_OSS_READ -> 1;
             };
             if (cohorts.isEmpty() || cohorts.size() > maximum || cohorts.stream().anyMatch(
                     cohort -> !validToken(cohort))) {
@@ -177,6 +178,14 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("ICEBERG112:EQUALITY_READ_V1:[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Expected independent retained Iceberg equality cohorts");
+            }
+            if (role == TrustedReleaseRole.LANCE_V241_OSS_READ
+                    && !cohorts.equals(Set.of("LANCE:EXTERNAL_V241_READ_V1:" + acceptanceSha256))) {
+                throw new IllegalArgumentException("Expected the independent external Lance OSS read inventory");
+            }
+            if (role == TrustedReleaseRole.PAIMON_V161_OSS_READ
+                    && !cohorts.equals(Set.of("PAIMON:EXTERNAL_V161_READ_V1:" + acceptanceSha256))) {
+                throw new IllegalArgumentException("Expected the independent external Paimon OSS read inventory");
             }
             if (role == TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches(
@@ -286,6 +295,23 @@ public final class TrustedReleaseEvidence {
     /** A verified, immutable role statement; no public constructor or unchecked conversion. */
     public static final class VerifiedRole {
         private final Acceptance acceptance;
+        private final byte[] externalReadReport;
+
+        /** Only this independent signed role may provide an external Lance reader inventory. */
+        public byte[] externalLanceReadReport() {
+            if (acceptance.role() != TrustedReleaseRole.LANCE_V241_OSS_READ) {
+                throw new IllegalStateException("No external Lance read role");
+            }
+            return externalReadReport.clone();
+        }
+
+        /** Only this independent signed role may provide an external Paimon reader inventory. */
+        public byte[] externalPaimonReadReport() {
+            if (acceptance.role() != TrustedReleaseRole.PAIMON_V161_OSS_READ) {
+                throw new IllegalStateException("No external Paimon read role");
+            }
+            return externalReadReport.clone();
+        }
         private final Artifacts observed;
         private final Optional<ExternalMetadataArtifact> externalMetadataArtifact;
         private final Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace;
@@ -298,6 +324,13 @@ public final class TrustedReleaseEvidence {
         private VerifiedRole(Acceptance acceptance, Artifacts observed,
                 Optional<ExternalMetadataArtifact> externalMetadataArtifact,
                 Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace) {
+            this(acceptance, observed, externalMetadataArtifact, officialIndexJointTrace, new byte[0]);
+        }
+
+        private VerifiedRole(Acceptance acceptance, Artifacts observed,
+                Optional<ExternalMetadataArtifact> externalMetadataArtifact,
+                Optional<OfficialIndexJointRelease.Trace> officialIndexJointTrace, byte[] report) {
+            this.externalReadReport = report.clone();
             this.acceptance = acceptance;
             this.observed = observed;
             this.externalMetadataArtifact = externalMetadataArtifact;
@@ -423,6 +456,19 @@ public final class TrustedReleaseEvidence {
         }
         if (acceptance.role() == TrustedReleaseRole.OFFICIAL_INDEX_RETAINED_CREATE_PAIR) {
             return verifyOfficialIndexJointReport(acceptance, observed, observation.acceptanceReport());
+        }
+        if (acceptance.role() == TrustedReleaseRole.PAIMON_V161_OSS_READ
+                || acceptance.role() == TrustedReleaseRole.LANCE_V241_OSS_READ) {
+            try (var input = java.nio.file.Files.newInputStream(observation.acceptanceReport(),
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                int limit = 1024 * 1024;
+                var report = input.readNBytes(limit + 1);
+                if (report.length > limit || !org.pangrova.common.crypto.Sha256Digests.matchesSha256(
+                        report, acceptance.acceptanceSha256())) {
+                    throw new GeneralSecurityException("Invalid signed external read inventory");
+                }
+                return new VerifiedRole(acceptance, observed, Optional.empty(), Optional.empty(), report);
+            }
         }
         var externalCohort = ExternalMetadataReleaseCohort.forRole(acceptance.role());
         if (externalCohort.isEmpty()) {

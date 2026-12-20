@@ -182,6 +182,15 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
             // Registered external tables are absent from the serving connector's ordinary catalog.
             // Check the protected registration before asking that catalog for exact spelling.
             if (authority.relation().metadataKind().isEmpty() && externalSelectCheck.isPresent()) {
+                var registration = catalogs.externalRegistrationDeclaration(
+                        authority.base(), session, externalSelectCheck.orElseThrow());
+                if (registration.isPresent()) {
+                    var bound = resolveAdmitted(authority, null, Optional.empty(), registration);
+                    if (!bound.binding().equals(registration)) {
+                        throw new SecurityException("External registration selection changed");
+                    }
+                    return MetadataResolvedTable.fromReadBinding(this, authority, null);
+                }
                 var frozen = catalogs.externalIcebergHint(authority.base(), session, externalSelectCheck.orElseThrow());
                 if (frozen.isPresent()) {
                     var admitted = resolveAdmitted(authority, null, frozen);
@@ -347,6 +356,11 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
 
     private AdmittedRead resolveAdmitted(PlanningRelationAuthority authority, ConnectorReadDiscovery discovery,
             Optional<ExternalIcebergReadSnapshot> frozen) {
+        return resolveAdmitted(authority, discovery, frozen, Optional.empty());
+    }
+
+    private AdmittedRead resolveAdmitted(PlanningRelationAuthority authority, ConnectorReadDiscovery discovery,
+            Optional<ExternalIcebergReadSnapshot> frozen, Optional<ConnectorReadSelection> registration) {
         var key = authority.display();
         if (!allows(authority)) {
             throw new IllegalArgumentException("Source is outside the exact selected vector: " + key);
@@ -358,7 +372,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         if (existing != null) return requirePinnedPublication(authority, await(existing));
         try {
             proposed.complete(withSession(authority.base(), session ->
-                    loadAdmitted(authority, session, discovery, frozen)));
+                    loadAdmitted(authority, session, discovery, frozen, registration)));
         } catch (RuntimeException e) {
             proposed.completeExceptionally(
                     new MetadataResolutionException(key.catalog(), key.schema(), key.table(), e));
@@ -410,12 +424,31 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     }
 
     private AdmittedRead loadAdmitted(PlanningRelationAuthority authority,
-            ConnectorSession session, ConnectorReadDiscovery discovery, Optional<ExternalIcebergReadSnapshot> hint) {
+            ConnectorSession session, ConnectorReadDiscovery discovery, Optional<ExternalIcebergReadSnapshot> hint,
+            Optional<ConnectorReadSelection> registrationHint) {
         var key = authority.display();
         var metadataRelation = authority.relation().metadataKind().isPresent();
         var check = externalSelectCheck;
         if (!metadataRelation && check.isPresent()) {
             var acl = check.orElseThrow();
+            var registration = registrationHint.or(() ->
+                    catalogs.externalRegistrationDeclaration(authority.base(), session, acl));
+            if (registration.isPresent()) {
+                var binding = registration.orElseThrow();
+                var override = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
+                if (!exactSelections.isEmpty() || pinnedPublications.apply(key).isPresent()
+                        || PlanningIncrementalSelectors.range(session, key.catalog(), key.schema(), key.table())
+                                .isPresent()
+                        || (override.isPresent() && !override.equals(binding.snapshotId()))
+                        || !org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery
+                                .isExternalRead(binding)
+                        || binding.physicalOwner().isPresent() || binding.snapshotId().isEmpty()) {
+                    throw new IllegalArgumentException("External SELECT differs from its V161 registration");
+                }
+                acl.require(session, authority.base());
+                requireCurrentOwnership(authority.base(), Optional.empty());
+                return new AdmittedRead(registration, Optional.empty(), false);
+            }
             var frozen = hint.or(() -> catalogs.externalIcebergHint(authority.base(), session, acl));
             if (frozen.isPresent()) {
                 var original = frozen.orElseThrow();

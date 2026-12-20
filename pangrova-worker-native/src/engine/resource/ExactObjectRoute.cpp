@@ -42,6 +42,8 @@ std::string_view profileName(ExactObjectRouteProfile profile) {
     case ExactObjectRouteProfile::PaimonRetainedSource: return "paimon-retained-source-v1";
     case ExactObjectRouteProfile::ArtifactGeneration: return "artifact-generation-v2";
     case ExactObjectRouteProfile::ManagedSource: return "managed-source-v2";
+    case ExactObjectRouteProfile::LanceExternalRead: return "lance-external-observation-v1";
+    case ExactObjectRouteProfile::PaimonExternalRead:
     case ExactObjectRouteProfile::IcebergExternalRead: return "external-table-metadata-observation-v1";
   }
   throw std::invalid_argument("Unknown exact object route profile");
@@ -228,7 +230,8 @@ static std::pair<ExactObjectRoute, std::string> resolveExactObjectRoute(const Ex
     throw std::invalid_argument("Exact source requires a nonempty version scope");
   }
   std::string_view prefix = warehousePrefix;
-  if (source.profile == ExactObjectRouteProfile::IcebergExternalRead) {
+  if (source.profile == ExactObjectRouteProfile::IcebergExternalRead ||
+      source.profile == ExactObjectRouteProfile::PaimonExternalRead) {
     if (source.provider != ExactObjectRevisionRef::PROVIDER_OSS || !storage.has_oss() ||
         !storage.oss().tls_enabled() || source.root_uri != storage.warehouse_uri() || warehousePrefix.empty()) {
       throw std::invalid_argument("External Iceberg requires its literal original OSS route");
@@ -301,7 +304,7 @@ static ExactObjectRoute requireExactObjectRouteImpl(const ExactObjectRouteIdenti
 
 ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
-  if (storage.has_qualified_lance_oss_selected_read()) {
+  if (storage.has_qualified_lance_oss_selected_read() || storage.has_qualified_external_lance_read()) {
     throw std::invalid_argument("Original OSS Dataset read requires its exact selected admission");
   }
   return requireExactObjectRouteImpl(source, storage, tenant, {}, {});
@@ -407,6 +410,38 @@ ExactObjectRoute requireQualifiedOssBlobResultRoute(const ExactObjectRevisionRef
   return requireExactObjectRouteImpl({original.provider(), uri, original.object_key(), original.scope_sha256(),
       catalogBytes, root, ExactObjectRouteProfile::ManagedSource}, storage, tenant,
       encryption, policy.kms_key_id());
+}
+
+ExactObjectRoute requireExternalLanceReadRoute(const protocol::v2::ExternalLanceReadRegistration& observed,
+    const protocol::v2::LanceReadObjectReceipt& receipt, const ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, std::string_view admission) {
+  const auto& marker = storage.qualified_external_lance_read();
+  const auto& revision = receipt.revision();
+  if (!storage.has_qualified_external_lance_read() || !storage.has_oss() || storage.has_s3()
+      || storage.has_ordinary_oss_write_policy() || storage.has_qualified_lance_oss_selected_read()
+      || storage.has_qualified_lance_oss_blob_read() || storage.has_qualified_lance_oss_blob_write()
+      || storage.has_qualified_paimon_oss_logical_read() || storage.has_qualified_lance_scalar_read()
+      || storage.has_qualified_lance_official_index_read() || storage.has_qualified_lance_realtime_history_read()
+      || storage.has_qualified_external_paimon_read() || storage.has_qualified_iceberg_equality_read()
+      || storage.has_qualified_native_index_output() || storage.qualified_native_index_reads_size() != 0
+      || storage.has_qualified_lance_retained_blob_result() || !storage.oss().tls_enabled()
+      || !known(marker) || !known(observed) || admission.size() != 32 || marker.task_sha256() != admission
+      || !observed.has_catalog() || !known(observed.catalog()) || observed.catalog().connector_provider() != "lance"
+      || observed.external_root() != storage.warehouse_uri() || observed.tenant_id() != tenant
+      || observed.registration_id().empty() || observed.version() == 0
+      || marker.registration_sha256().size() != 32 || marker.registration_sha256() != observed.registration_sha256()
+      || marker.evidence_sha256().size() != 32 || marker.evidence_sha256() != observed.evidence_sha256()
+      || marker.closure_sha256().size() != 32 || marker.closure_sha256() != observed.closure_sha256()
+      || !known(receipt) || !validExactObjectRevisionEnvelope(revision) || !revision.size_bytes()
+      || revision.provider() != ExactObjectRevisionRef::PROVIDER_OSS
+      || marker.scope_sha256() != observed.exact_revision_scope_sha256()
+      || marker.scope_sha256() != revision.scope_sha256()) {
+    throw std::invalid_argument("External Lance read requires its own immutable observation and original OSS grant");
+  }
+  const auto uri = observed.dataset_uri() + "/" + receipt.relative_path();
+  const auto catalog = observed.catalog().SerializeAsString();
+  return requireExactObjectRouteImpl({revision.provider(), uri, revision.object_key(), revision.scope_sha256(),
+      catalog, observed.dataset_uri(), ExactObjectRouteProfile::LanceExternalRead}, storage, tenant, {}, {});
 }
 
 ExactObjectRoute requireQualifiedOssSelectedReadRoute(const ExactObjectRevisionRef& original, std::string_view uri,

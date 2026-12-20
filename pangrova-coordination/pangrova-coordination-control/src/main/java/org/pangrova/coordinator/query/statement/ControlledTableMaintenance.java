@@ -603,6 +603,12 @@ public final class ControlledTableMaintenance {
             var admission = operation.isCompaction() ? ConnectorMaintenanceRun.admission(
                     session.getProperties().getOrDefault("tenant_id", ""), held.holderId(), held.epoch())
                     : Map.<String, String>of();
+            if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS && "LANCE".equals(record.format())) {
+                var details = new LinkedHashMap<>(ConnectorMaintenanceRun.admission(
+                        session.getProperties().getOrDefault("tenant_id", ""), held.holderId(), held.epoch()));
+                connectorArguments.values().forEach((name, value) -> details.put("retention_" + name, value));
+                admission = Map.copyOf(details);
+            }
             run = policyService.beginRun(record, operation, mode, versionBefore, actor, admission);
             List<TypedRow> rows;
             String versionAfter;

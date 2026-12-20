@@ -290,6 +290,17 @@ class FilterPredicateExtractorPropertyTest {
     }
 
     @Test
+    void negatedAndEscapedLikeCannotProveSubstringMembership() {
+        var field = REX.makeInputRef(ROW_TYPE.getFieldList().get(1).getType(), 1);
+        var like = REX.makeCall(SqlStdOperatorTable.LIKE, field, REX.makeLiteral("%abc%"));
+        assertThat(extract(REX.makeCall(SqlStdOperatorTable.NOT, like))).isEmpty();
+        assertThat(extract(REX.makeCall(org.apache.calcite.sql.fun.SqlLibraryOperators.ILIKE,
+                field, REX.makeLiteral("%abc%")))).isEmpty();
+        assertThat(extract(REX.makeCall(SqlStdOperatorTable.LIKE,
+                field, REX.makeLiteral("%ab!%c%"), REX.makeLiteral("!")))).isEmpty();
+    }
+
+    @Test
     void likePattern_nonLiteralPattern_producesNoPredicate() {
         RexNode condition = REX.makeCall(SqlStdOperatorTable.LIKE,
                 REX.makeInputRef(ROW_TYPE.getFieldList().get(1).getType(), 1),

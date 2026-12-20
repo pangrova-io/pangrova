@@ -104,7 +104,7 @@ public final class TaskPhysicalWriteInventory {
         }
         if (selected == null || selected.parent().isEmpty()) return ordinary;
         var parent = selected.parent().orElseThrow();
-        var root = selected.root();
+        var root = parent.root();
         var deployment = root.deployment();
         String attempt = Sha256Digests.sha256Hex(request.getAttempt().toByteArray());
         if (ordinary != null && (!attempt.equals(ordinary.attemptSha256())
@@ -115,7 +115,8 @@ public final class TaskPhysicalWriteInventory {
                 deployment.revision(), root.tenant(), root.tableUuid(), root.branch(), root.schema(), root.table(),
                 root.scope().tableRoot(), root.scope().namespaceId(), root.schemaId(), root.schemaFingerprint(),
                 parent.revision(), parent.snapshot(), parent.fingerprint(), parent.requestSha256(),
-                parent.membershipSha256(), parent.memberCount(), selected.seed().objectUri(), selected.seed().sha256());
+                parent.membershipSha256(), parent.memberCount(),
+                selected.parentSchemaUri(), selected.parentSeedSha256());
         return new ManagedSourceReadSet(attempt, ordinary == null ? List.of() : ordinary.memberships(),
                 List.of(member));
     }

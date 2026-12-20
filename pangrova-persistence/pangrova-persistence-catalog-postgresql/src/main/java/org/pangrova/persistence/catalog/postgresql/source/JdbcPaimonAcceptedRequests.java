@@ -32,7 +32,9 @@ final class JdbcPaimonAcceptedRequests {
     /** Resolve one exact historical snapshot within an already locked physical root; never select latest. */
     static PaimonRetainedPublication requireSnapshot(Connection c, Root root, long snapshot) throws SQLException {
         var publication = requireSnapshot(c, root.tableUuid(), root.branch(), snapshot);
-        if (!root.equals(publication.root())) {
+        if (root.followsOriginal(publication.root())) {
+            JdbcPaimonInitialSchemas.acceptedSeed(c, publication);
+        } else if (!root.equals(publication.root())) {
             throw new IllegalStateException("No exact accepted Paimon snapshot in this physical scope");
         }
         return publication;
@@ -75,6 +77,18 @@ final class JdbcPaimonAcceptedRequests {
                 return requirePublication(c, expected, revision, snapshot);
             }
         }
+    }
+
+    static PaimonRetainedPublication appendParent(Connection c, Root target, UUID revision, long snapshot)
+            throws SQLException {
+        var parent = requireSnapshot(c, target, snapshot);
+        if (!revision.equals(parent.revision())) {
+            throw new IllegalStateException("Paimon append differs from its original accepted revision");
+        }
+        if (!target.equals(parent.root())) {
+            JdbcPaimonInitialSchemas.require(c, target);
+        }
+        return parent;
     }
 
     static PaimonRetainedPublication requirePublication(Connection c, Root expected, UUID revision,
@@ -146,7 +160,9 @@ final class JdbcPaimonAcceptedRequests {
         if (page.size() != expected) throw new IllegalStateException("Incomplete accepted Paimon snapshot history");
         for (int index = 0; index < page.size(); index++) {
             var selected = page.get(index);
-            if (!selected.root().equals(upper.root()) || selected.snapshot() != after + index + 1
+            if ((!selected.root().equals(upper.root()) && !upper.root().followsOriginal(selected.root()))
+                    || (index > 0 && page.get(index - 1).root().schemaId() > selected.root().schemaId())
+                    || selected.snapshot() != after + index + 1
                     || (selected.snapshot() == upper.snapshot() && !selected.equals(upper))) {
                 throw new IllegalStateException("Paimon history differs from its exact publication boundary");
             }

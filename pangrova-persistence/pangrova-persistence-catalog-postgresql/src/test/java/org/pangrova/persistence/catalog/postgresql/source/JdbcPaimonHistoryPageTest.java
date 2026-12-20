@@ -86,6 +86,24 @@ class JdbcPaimonHistoryPageTest {
     }
 
     @Test
+    void allowsOneDeclaredAdditionButRejectsSchemaReversalOrSiblingReplacement() {
+        var next = new PaimonRetainedPublication.Root(root.deployment(), root.tenant(), root.tableUuid(),
+                root.branch(), root.schema(), root.table(), root.scope(), 1, "b".repeat(64));
+        var other = new PaimonRetainedPublication.Root(root.deployment(), root.tenant(), root.tableUuid(),
+                root.branch(), root.schema(), root.table(), root.scope(), 1, "c".repeat(64));
+        var upper = publication(next, 3);
+        var valid = List.of(publication(root, 1), publication(next, 2), upper);
+        assertThat(JdbcPaimonAcceptedRequests.requireHistoryPage(upper, 0, 3, valid))
+                .containsExactlyElementsOf(valid);
+        assertThatThrownBy(() -> JdbcPaimonAcceptedRequests.requireHistoryPage(upper, 0, 3,
+                List.of(publication(next, 1), publication(root, 2), upper)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> JdbcPaimonAcceptedRequests.requireHistoryPage(upper, 0, 3,
+                List.of(publication(root, 1), publication(other, 2), upper)))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void refusesGapOrDuplicateInsteadOfReturningPartialHistory() {
         var first = publication(root, 1);
         var upper = publication(root, 3);

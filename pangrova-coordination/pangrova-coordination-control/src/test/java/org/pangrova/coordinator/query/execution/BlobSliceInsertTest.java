@@ -27,6 +27,18 @@ class BlobSliceInsertTest {
     }
 
     @Test
+    void onlyLiteralExternalCanSelectAReference() {
+        String prefix = INSERT + "1, BLOB_SLICE('image', 4, 29, 2, 8, ";
+        var bound = BlobSliceInsert.bind(parser.parse(prefix + "'external')")).orElseThrow();
+        assertThat(bound.slice().orElseThrow()).isEqualTo(
+                new BlobSlice("image", 4, 29, 2, java.util.OptionalLong.of(8), 1, true));
+        for (String mode : List.of("'s3://bucket/key'", "'https://example.org'", "NULL", "mode", "true")) {
+            var statement = parser.parse(prefix + mode + ")");
+            assertThatIllegalArgumentException().isThrownBy(() -> BlobSliceInsert.bind(statement));
+        }
+    }
+
+    @Test
     void wholeValueHasNoCallerSuppliedLength() {
         var whole = "BLOB_SLICE('image', 4, 29)";
         var bound = BlobSliceInsert.bind(parser.parse(INSERT + "1, " + whole)).orElseThrow();

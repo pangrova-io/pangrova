@@ -7,6 +7,9 @@ import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
+import org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.FrozenRead;
+import org.pangrova.protocol.catalog.ExternalPaimonReadQualification;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -229,7 +232,33 @@ final class ExternalTableMetadataControl {
                 catalog.name(), catalog.incarnationId(), catalog.revision()));
     }
 
-    private final class Registry implements ExternalSourceRegistrationService {
+    private Optional<org.pangrova.protocol.catalog.ExternalLanceReadQualification> lanceRead = Optional.empty();
+
+    void installLanceRead(org.pangrova.protocol.catalog.ExternalLanceReadQualification role) {
+        if (lanceRead.isPresent()) throw new IllegalStateException("External Lance read role already installed");
+        lanceRead = Optional.of(role);
+    }
+
+    Optional<org.pangrova.protocol.catalog.ExternalLanceReadQualification> lanceReader() { return lanceRead; }
+
+    Optional<ExternalRegistrationReadDiscovery> forLanceRead(CatalogDescriptor catalog) {
+        return lanceRead.filter(role -> "lance".equals(catalog.provider())
+                && catalog.name().equals(role.inventory().deployment().catalog()))
+                .map(role -> new ExternalLancePlanning(role, catalog, catalog(catalog), dependencies.queries()));
+    }
+
+    private Optional<ExternalPaimonReadQualification> paimonRead = Optional.empty();
+
+    void installPaimonRead(ExternalPaimonReadQualification role) {
+        if (paimonRead.isPresent() || !qualifications.containsKey(new Cohort("paimon", StorageType.OSS))) {
+            throw new IllegalStateException("External Paimon reads require the signed original OSS format");
+        }
+        paimonRead = Optional.of(role);
+    }
+
+    Optional<ExternalPaimonReadQualification> paimonReader() { return paimonRead; }
+
+    private final class Registry implements ExternalSourceRegistrationService, ExternalRegistrationReadDiscovery {
         private final CatalogDescriptor catalog;
         private final Qualification role;
         private final JdbcManagedSourceCatalog source;
@@ -238,6 +267,80 @@ final class ExternalTableMetadataControl {
             this.catalog = catalog;
             this.role = role;
             this.source = source;
+        }
+
+        @Override public Optional<ConnectorReadSelection> declaration(ConnectorSession session, SchemaTableName table,
+                ConnectorReadDiscovery.SelectCheck check) {
+            if (paimonRead.isEmpty() || !role.cohort().equals(new Cohort("paimon", StorageType.OSS))) {
+                return Optional.empty();
+            }
+            var original = paimonRead.orElseThrow().selected().inventory();
+            if (!catalog.name().equals(original.deployment().catalog()) || !table.equals(original.key().table())
+                    || !original.key().equals(ExternalRegistrationQuery.sessionKey(catalog, session, table))) {
+                return Optional.empty();
+            }
+            check.require(session, original.table());
+            if (source.loadExternal(original.key()).isEmpty()) return Optional.empty();
+            return Optional.of(readPaimon(session, table, check, SplitPlanningBudget.standard(), true).selection());
+        }
+
+        @Override public FrozenRead plan(ConnectorSession session, SchemaTableName table,
+                ConnectorReadDiscovery.SelectCheck check, ConnectorReadSelection selection,
+                SplitPlanningBudget budget) {
+            if (!selection.sourceIdentity().equals(paimonRead.orElseThrow().selected().sourceIdentity())) {
+                throw new SecurityException("The selected external Paimon inventory changed");
+            }
+            var actual = readPaimon(session, table, check, budget, false);
+            if (!selection.equals(actual.selection())) {
+                throw new SecurityException("External Paimon declaration changed");
+            }
+            return actual;
+        }
+
+        private FrozenRead readPaimon(ConnectorSession session, SchemaTableName table,
+                ConnectorReadDiscovery.SelectCheck check, SplitPlanningBudget budget, boolean declaration) {
+            var selected = paimonRead.orElseThrow().selected();
+            var inventory = selected.inventory();
+            var key = ExternalRegistrationQuery.sessionKey(catalog, session, table);
+            if (!key.equals(inventory.key()) || !catalog.name().equals(inventory.deployment().catalog())
+                    || !role.cohort().equals(new Cohort("paimon", StorageType.OSS))) {
+                throw new SecurityException("External Paimon requires its original relation and tenant");
+            }
+            check.require(session, inventory.table());
+            var owner = dependencies.queries().requireReadOwner(catalog, session, key);
+            var row = source.loadExternal(key).orElseThrow();
+            var definition = readUnchecked(() -> ExternalPaimonPlanning.requireActive(inventory, catalog, row));
+            Runnable current = () -> {
+                owner.run();
+                check.require(session, inventory.table());
+                if (source.loadExternal(key).filter(row::sameRegistration).isEmpty()) {
+                    throw new SecurityException("External Paimon registration is no longer active");
+                }
+            };
+            current.run();
+            var host = ConnectorServiceLease.captureHostContext();
+            try (var artifact = acquireFormat("paimon")) {
+                role.requireArtifact(artifact.requireIsolatedArtifactIdentity());
+                var location = ossRoute(catalog, key, inventory.externalRoot(), inventory.metadata().get(0).uri());
+                try (var providers = org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(
+                        location.profile())) {
+                    var windows = new ExternalPaimonPlanning(inventory, providers.accessor(location.profile()),
+                            location, budget, current, declaration);
+                    ExternalTableMetadataFormat.MetadataReader reader =
+                            (uri, limit) -> host.call(() -> readUnchecked(() -> windows.read(uri, limit)));
+                    var result = artifact.call(format -> readUnchecked(() -> declaration
+                            ? new FrozenRead(format.bindExternalPaimon(selected, reader), List.of())
+                            : format.planExternalPaimon(selected, definition, reader, budget)));
+                    role.requireArtifact(artifact.requireIsolatedArtifactIdentity());
+                    current.run();
+                    if (!selected.sourceIdentity().equals(result.selection().sourceIdentity())
+                            || result.selection().snapshotId().orElse(0) != inventory.snapshot()
+                            || !result.selection().declaration().requireExactDeclaration().table().equals(table)) {
+                        throw new SecurityException("External Paimon selection lost its V161 original");
+                    }
+                    return result;
+                }
+            }
         }
 
         @Override public void register(ConnectorSession session, SchemaTableName table, String location, long version) {
@@ -474,6 +577,43 @@ final class ExternalTableMetadataControl {
      */
     void requireCurrentIssuedIcebergRead(CatalogRegistry catalogs, ExecutionAnchor anchor, TaskRequest issued)
             throws IOException {
+        if (issued.getSplitsList().stream().anyMatch(split ->
+                split.getFileDetail().getScanPartition().hasExternalLance())) {
+            var proof = lanceRead.orElseThrow();
+            var selected = proof.inventory();
+            var source = proof.requireTask(issued, proof.worker());
+            var security = issued.getSecurity();
+            var name = selected.deployment().catalog();
+            long version = selected.registration().version();
+            var scope = requireOriginalIssuedTable(anchor, security, name, source.getSourceId(),
+                    version, selected.registrationSha256());
+            if (!selected.table().equals(scope)) throw new SecurityException("External Lance relation changed");
+            var descriptor = catalogs.requireVisibleDescriptor(name, security.getTenantId());
+            new ExternalLancePlanning(proof, descriptor, catalog(descriptor), dependencies.queries()).requireActive();
+            if (!scope.equals(requireOriginalIssuedTable(anchor, security, name, source.getSourceId(),
+                    version, selected.registrationSha256()))) {
+                throw new SecurityException("Original external Lance policy binding changed");
+            }
+            return;
+        }
+        if (issued.getSplitsList().stream().anyMatch(DataSplit::hasExternalPaimonRead)) {
+            var proof = paimonRead.orElseThrow();
+            var selected = proof.selected().inventory();
+            var source = proof.requireTask(issued, proof.worker());
+            var security = issued.getSecurity();
+            var name = selected.deployment().catalog();
+            var scope = requireOriginalIssuedTable(anchor, security, name, source.getSourceId(),
+                    selected.snapshot(), selected.registrationSha256());
+            if (!selected.table().equals(scope)) throw new SecurityException("External Paimon relation changed");
+            var descriptor = catalogs.requireVisibleDescriptor(name, security.getTenantId());
+            ExternalPaimonPlanning.requireActive(selected, descriptor,
+                    catalog(descriptor).loadExternal(selected.key()).orElseThrow());
+            if (!scope.equals(requireOriginalIssuedTable(anchor, security, name, source.getSourceId(),
+                    selected.snapshot(), selected.registrationSha256()))) {
+                throw new SecurityException("Original external Paimon policy binding changed");
+            }
+            return;
+        }
         var source = IcebergMixedReadQualification.requireExternalAdmissionShape(issued);
         var security = issued.getSecurity();
         var marker = source.getExternalIcebergRead();

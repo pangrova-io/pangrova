@@ -24,12 +24,16 @@ final class WorkerDatasetReleaseDeployment {
             Optional<VerifiedRole> scalarRead,
             Optional<VerifiedDatasetDeployment.SearchPublication> search, Optional<VerifiedRole> searchRead,
             Optional<VerifiedRole> paimonSnapshotHistory, Optional<VerifiedRole> icebergEqualityRead,
-            Optional<VerifiedRole> icebergMixedRead, Optional<VerifiedRole> publicBlobFlight,
+            Optional<VerifiedRole> icebergMixedRead, Optional<VerifiedRole> externalPaimonRead,
+            Optional<VerifiedRole> externalLanceRead,
+            Optional<VerifiedRole> publicBlobFlight,
             Optional<VerifiedRole> publicOssBlobFlight) {
         Roles {
             java.util.Objects.requireNonNull(paimonSnapshotHistory);
             java.util.Objects.requireNonNull(icebergEqualityRead);
             java.util.Objects.requireNonNull(icebergMixedRead);
+            java.util.Objects.requireNonNull(externalPaimonRead);
+            java.util.Objects.requireNonNull(externalLanceRead);
             java.util.Objects.requireNonNull(publicBlobFlight);
             java.util.Objects.requireNonNull(publicOssBlobFlight);
             scalarRead.ifPresent(VerifiedDatasetDeployment::scalarReadWorkerId);
@@ -38,9 +42,21 @@ final class WorkerDatasetReleaseDeployment {
         Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
                 Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar,
                 Optional<VerifiedRole> scalarRead, Optional<VerifiedDatasetDeployment.SearchPublication> search,
+                Optional<VerifiedRole> searchRead, Optional<VerifiedRole> paimonSnapshotHistory,
+                Optional<VerifiedRole> icebergEqualityRead, Optional<VerifiedRole> icebergMixedRead,
+                Optional<VerifiedRole> publicBlobFlight, Optional<VerifiedRole> publicOssBlobFlight) {
+            this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead,
+                    paimonSnapshotHistory, icebergEqualityRead, icebergMixedRead, Optional.empty(),
+                    Optional.empty(), publicBlobFlight, publicOssBlobFlight);
+        }
+
+        Roles(Optional<VerifiedRole> lanceSelected, Optional<VerifiedRole> paimonLogical,
+                Optional<VerifiedRole> retainedBlob, Optional<VerifiedDatasetDeployment.ScalarPublication> scalar,
+                Optional<VerifiedRole> scalarRead, Optional<VerifiedDatasetDeployment.SearchPublication> search,
                 Optional<VerifiedRole> searchRead) {
             this(lanceSelected, paimonLogical, retainedBlob, scalar, scalarRead, search, searchRead,
-                    Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                    Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                    Optional.empty(), Optional.empty());
         }
 
         Optional<org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment>
@@ -79,7 +95,7 @@ final class WorkerDatasetReleaseDeployment {
         var stagedRole = stagedRole(args);
         if (stagedRole.isEmpty()) {
             var verified = load(args);
-            if (verified.lanceSelected().isPresent()) {
+            if (verified.lanceSelected().isPresent() || verified.externalLanceRead().isPresent()) {
                 throw new IOException("Selected OSS Dataset startup requires a freshly signed incarnation release");
             }
             return verified;
@@ -110,6 +126,8 @@ final class WorkerDatasetReleaseDeployment {
         if (flags.isEmpty()) return Optional.empty();
         return Optional.of(switch (flags.get(0)) {
             case AWAIT -> TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ;
+            case AWAIT + "=LANCE_V241_OSS_READ" -> TrustedReleaseRole.LANCE_V241_OSS_READ;
+            case AWAIT + "=PAIMON_V161_OSS_READ" -> TrustedReleaseRole.PAIMON_V161_OSS_READ;
             case AWAIT_ICEBERG_MIXED -> TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ;
             default -> throw new IllegalArgumentException("Unknown phased Dataset release role");
         });
@@ -120,6 +138,16 @@ final class WorkerDatasetReleaseDeployment {
             case LANCE_OSS_SELECTED_PARTITION_READ -> {
                 if (verified.lanceSelected().isEmpty()) {
                     throw new IOException("Phased Dataset startup lacks the signed selected OSS role");
+                }
+            }
+            case LANCE_V241_OSS_READ -> {
+                if (verified.externalLanceRead().isEmpty()) {
+                    throw new IOException("Phased startup lacks the signed external Lance read");
+                }
+            }
+            case PAIMON_V161_OSS_READ -> {
+                if (verified.externalPaimonRead().isEmpty()) {
+                    throw new IOException("Phased startup lacks the signed external Paimon read");
                 }
             }
             case ICEBERG_RETAINED_MIXED_READ -> {
@@ -217,6 +245,8 @@ final class WorkerDatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_EQUALITY_READ)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.PAIMON_V161_OSS_READ)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.LANCE_V241_OSS_READ)),
                 VerifiedDatasetDeployment.blobFlight(roles), VerifiedDatasetDeployment.ossPublicBlob(roles, true));
     }
 }

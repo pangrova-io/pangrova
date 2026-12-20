@@ -8,6 +8,7 @@
 #include <variant>
 
 #include "indexing/index/BTreeIndexPayload.h"
+#include "indexing/index/ScalarIndexInput.h"
 #include "pangrova/protocol/v2/connector.pb.h"
 
 namespace pangrova::index {
@@ -19,7 +20,7 @@ using btree::Key;
 using btree::Predicate;
 using btree::PredicateKind;
 using btree::compositeComponent;
-using btree::readUtf8;
+using scalar::readUtf8;
 using btree::sameKeyType;
 
 std::optional<Key> parseProtoKey(const proto::ComparableValue& value) {

@@ -184,7 +184,9 @@ final class JdbcPaimonInitialSchemas {
             insert.setString(parameter, actor);
             if (insert.executeUpdate() != 1) throw new IllegalStateException("Paimon schema was not registered");
             var observed = head(c, root.deployment(), root.tenant(), root.tableUuid(), true);
-            if (observed.root().schemaId() != 1 || observed.snapshot() != 0 || !observed.revision().equals(revision)
+            var expected = parent.snapshot() == 0 ? revision : parent.revision();
+            if (observed.root().schemaId() != 1 || observed.snapshot() != parent.snapshot()
+                    || !observed.revision().equals(expected)
                     || !observed.seed().equals(next)) {
                 throw new IllegalStateException("Paimon schema registration lost its original statement");
             }

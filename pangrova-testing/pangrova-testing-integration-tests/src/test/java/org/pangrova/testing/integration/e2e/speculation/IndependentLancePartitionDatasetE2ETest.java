@@ -1180,9 +1180,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 ClientMediaWindows.verify(processes, db, CATALOG, oracle, original, jdbcManifest);
                 requireWholeBlobCopy(processes, db, insert, original);
                 requireInlineBlobCopy(processes, db, insert);
-                rejectFilteredInlineSource(processes, db, insert);
                 try (var s3 = client(endpoint)) {
+                    requireExternalBlob(processes, db, insert, s3, original);
                     PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
+                    ManagedBlobRetentionOracle.requireProtectedHistory(processes, CATALOG, original);
+                    rejectFilteredBlobSource(processes, db, insert);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 processes.stopWorkers();
@@ -1190,6 +1192,18 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 failure.addSuppressed(new IllegalStateException("Lance Blob diagnostics retained at "
                         + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    @Test
+    void blobExpirationDeletesOnlyRetiredOriginalVersionsAcrossLeaseLoss() throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data")) {
+            var endpoint = versionedBucket(objects);
+            try (var s3 = client(endpoint)) {
+                ManagedBlobRetentionOracle.requireExactReclaim(endpoint, s3);
             }
         }
     }
@@ -1726,7 +1740,46 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void rejectFilteredInlineSource(IndependentLocalProcesses processes, DataSource db, String insert)
+    private static void requireExternalBlob(IndependentLocalProcesses processes, DataSource db, String insert,
+            S3Client s3, byte[] original) throws Exception {
+        String prefix = insert + "CAST(909 AS BIGINT), BLOB_SLICE('payload', ";
+        for (var invalid : List.of("8, 0, 1, 2, 'external'", "8, 3, 23, 70001, 's3://bucket/key'",
+                "7, 3, 23, 70001, 'external'", "8, 3, 98303, 2, 'external'")) {
+            assertThat(processes.executeSql(prefix + invalid + ")", FLIGHT).exitCode()).isNotZero();
+        }
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 8);
+        // A fresh version under the same S3 key must never enter the descriptor or its observation.
+        PublishedLanceSchemaOracle.shadowOriginalBlob(db, CATALOG, s3);
+        processes.command(prefix + "8, 3, 23, 70001, 'external')", FLIGHT);
+        assertThat(acceptedVersion(db)).isEqualTo(9);
+        assertThat(processes.executeSql(prefix + "9, 8, 0, 2, 'external')", FLIGHT).exitCode()).isNotZero();
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 9);
+        processes.command(insert + "CAST(1010 AS BIGINT), BLOB_SLICE('payload', 9, 0)", FLIGHT);
+        assertThat(acceptedVersion(db)).isEqualTo(10);
+        requireKeys(processes, "", 101L, 205L, 303L, 404L, 505L, 606L, 707L, 808L, 909L, 1010L);
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            var client = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+            for (int version : List.of(9, 10)) {
+                var ref = client.mediaRef(CATALOG, "default", "records", "payload", version, 8).orElseThrow();
+                assertThat(ref.size()).isEqualTo(70001);
+                assertThat(ref.readAt(0, 65536)).containsExactly(java.util.Arrays.copyOfRange(original, 23, 65559));
+                assertThat(ref.readAt(65536, 4465))
+                        .containsExactly(java.util.Arrays.copyOfRange(original, 65559, 70024));
+            }
+            try (var result = sql.executeQuery("CALL " + CATALOG
+                    + ".read_blob('default.records', 'payload', 10, 8, 65529, 47)")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getLong(2)).isEqualTo(70001);
+                assertThat(java.util.Base64.getDecoder().decode(result.getString(3)))
+                        .containsExactly(java.util.Arrays.copyOfRange(original, 65552, 65599));
+                assertThat(result.next()).isFalse();
+            }
+            var historical = client.mediaRef(CATALOG, "default", "records", "payload", 4, 3).orElseThrow();
+            assertThat(historical.readAt(23, 47)).containsExactly(java.util.Arrays.copyOfRange(original, 23, 70));
+        }
+    }
+
+    private static void rejectFilteredBlobSource(IndependentLocalProcesses processes, DataSource db, String insert)
             throws Exception {
         var tables = new org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore(db);
         var table = tables.find(CATALOG, "default", "records").orElseThrow().tableId();
@@ -1736,11 +1789,14 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         // Even a row visible through the policy cannot supply the unrestricted read required for copying.
         requireKeys(processes, "", 101L);
         long pins = originalMediaPins(db);
-        var denied = processes.executeSql(insert + "CAST(909 AS BIGINT), BLOB_SLICE('payload', 8, 0)", FLIGHT);
-        assertThat(denied.exitCode()).isNotZero();
-        assertThat(denied.errors()).contains("untransformed SELECT");
-        assertThat(originalMediaPins(db)).isEqualTo(pins);
-        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 8);
+        for (String source : List.of("10, 0", "10, 3, 23, 70001, 'external'")) {
+            var denied = processes.executeSql(insert + "CAST(1111 AS BIGINT), BLOB_SLICE('payload', "
+                    + source + ")", FLIGHT);
+            assertThat(denied.exitCode()).isNotZero();
+            assertThat(denied.errors()).contains("untransformed SELECT");
+            assertThat(originalMediaPins(db)).isEqualTo(pins);
+        }
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 10);
     }
 
     private static long originalMediaPins(DataSource db) throws java.sql.SQLException {

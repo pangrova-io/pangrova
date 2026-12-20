@@ -99,6 +99,18 @@ ScopedLanceOssReaderFactory makeScopedLanceOssSelectedReader(
     const protocol::v2::ScanPartitionDetail& partition,
     std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage) {
 #ifdef PANGROVA_LINK_OSS_READER
+  if (storage && partition.has_external_lance() && !partition.has_accepted_snapshot()) {
+    const auto& observed = partition.external_lance();
+    const auto route = requireExternalLanceReadRoute(observed, partition.exact_read_receipts().manifest(),
+        *storage, storage->tenant_id(), storage->qualified_external_lance_read().task_sha256());
+    auto session = std::make_shared<const OssProviderSession>(route, *storage);
+    return [session = std::move(session), storage, observed](const protocol::v2::LanceReadObjectReceipt& receipt) {
+      (void)requireExternalLanceReadRoute(observed, receipt, *storage, storage->tenant_id(),
+          storage->qualified_external_lance_read().task_sha256());
+      return session->openVersion(observed.dataset_uri() + "/" + receipt.relative_path(),
+          receipt.revision().version_id(), receipt.revision().size_bytes());
+    };
+  }
   if (!storage || !partition.has_accepted_snapshot() || !partition.has_exact_read_receipts()
       || !partition.exact_read_receipts().has_manifest()) {
     throw std::invalid_argument("Original OSS Dataset has no admitted exact object roster");

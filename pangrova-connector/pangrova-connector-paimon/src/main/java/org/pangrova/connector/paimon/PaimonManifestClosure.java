@@ -75,7 +75,7 @@ final class PaimonManifestClosure {
     private final Map<String, org.apache.paimon.table.source.DeletionFile> mowVectors = new LinkedHashMap<>();
     private final Map<Integer, org.apache.paimon.index.IndexFileMeta> mowIndexes = new LinkedHashMap<>();
     private final Map<Integer, List<CatalogObjectMembership.Required>> dynamicIndexes = new TreeMap<>();
-    private final java.util.Set<Long> lookupOptionOnlySchemas = new java.util.HashSet<>();
+    private final java.util.Set<Long> verifiedHistoricalSchemas = new java.util.HashSet<>();
     private final boolean retainOrdinarySdkFiles;
     private long pathBytes;
     private long encoded;
@@ -253,6 +253,19 @@ final class PaimonManifestClosure {
     static Selection inspectAppendSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
             Runnable checkpoint) throws IOException {
         return inspect(table, s, reader, budget, checkpoint, PaimonManifestSelectionKind.APPEND);
+    }
+
+    /** Keep the original SDK sequence intervals and levels for the isolated external APPEND reader. */
+    static Selection externalAppend(FileStoreTable table, Snapshot snapshot, Budget budget, Runnable checkpoint,
+            java.util.function.BiConsumer<DataFile, DataFileMeta> visit) throws IOException {
+        var walk = new PaimonManifestClosure(table, table.fileIO(), budget, checkpoint,
+                PaimonManifestSelectionKind.APPEND, true);
+        walk.inspect(snapshot);
+        for (var file : walk.dataFiles.values()) {
+            checkpoint.run();
+            visit.accept(file, Objects.requireNonNull(walk.sdkSelectedFiles.get(file.uri())));
+        }
+        return walk.selection();
     }
 
     /** APPEND whose original accepted parent explicitly carries compacted manifest history. */
@@ -887,8 +900,10 @@ final class PaimonManifestClosure {
         if (id == table.schema().id()) return;
         // Never guess evolution from an older ID. Only the separate LOOKUP role can prove that toggling
         // write-only changed no physical field, partitioning, key or other SDK semantics.
-        if (!kind.lookupMor() || id < 0 || id > table.schema().id()) throw unsupported();
-        if (lookupOptionOnlySchemas.contains(id)) return;
+        boolean addition = kind.fixedPrimaryKey() && id == 0 && table.schema().id() == 1
+                && table.location().toString().startsWith("s3://");
+        if ((!addition && !kind.lookupMor()) || id < 0 || id > table.schema().id()) throw unsupported();
+        if (verifiedHistoricalSchemas.contains(id)) return;
         var path = table.schemaManager().toSchemaPath(id);
         checkpoint.run();
         long bytes = reader.getFileStatus(path).getLen();
@@ -902,11 +917,19 @@ final class PaimonManifestClosure {
         try (var stream = reader.newInputStream(path)) {
             raw = stream.readNBytes((int) bytes + 1);
         }
-        if (raw.length != bytes) throw new IOException("Lookup MOR historical schema stored length differs");
+        if (raw.length != bytes) throw new IOException("Paimon historical schema stored length differs");
         PaimonMetadataJson.requireObject(raw);
         String json = StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(raw)).toString();
         var original = org.apache.paimon.schema.TableSchema.fromJson(json);
         var current = table.schema();
+        if (addition) {
+            if (!(reader instanceof PaimonSharedObjectFileIO owned)) throw unsupported();
+            owned.requireSchemaDigest(path, raw);
+            PaimonPublishedAddition.require(table.location().toString(), original, current);
+            checkpoint.run();
+            verifiedHistoricalSchemas.add(id);
+            return;
+        }
         var originalOptions = new java.util.HashMap<>(original.options());
         var currentOptions = new java.util.HashMap<>(current.options());
         originalOptions.remove(CoreOptions.WRITE_ONLY.key());
@@ -925,7 +948,7 @@ final class PaimonManifestClosure {
             throw new IOException("Lookup MOR schema changed more than the original write-only option");
         }
         checkpoint.run();
-        lookupOptionOnlySchemas.add(id);
+        verifiedHistoricalSchemas.add(id);
     }
 
     private void schema(long id) { add(table.schemaManager().toSchemaPath(id), -1); }

@@ -28,7 +28,7 @@ index artifact and actual query plan. See the
 | [`R_TREE`](spatial.md) | Spatial | Bounding-box and geospatial predicates |
 | [`VECTOR`](vector.md) | Vector | Approximate nearest neighbor (ANN) search |
 
-The Native scalar hint path consumes eligible BLOOM_FILTER and BTREE whole-file hints. Other scalar families have JVM strategies; build success is not proof of Native indexed execution. Full-text and vector retrieval require separate plan and generation bindings.
+Workers can use BLOOM_FILTER, NGRAM_BLOOM_FILTER, BITMAP, HASH and BTREE hints to exclude whole files. Check the native split counters to verify pruning. Full-text and vector retrieval require separate plan and generation bindings.
 
 ## CREATE INDEX
 

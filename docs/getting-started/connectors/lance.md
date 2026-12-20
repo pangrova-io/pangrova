@@ -105,8 +105,59 @@ is a different incarnation even when it reuses the same name.
 
 `CREATE TABLE` always allocates a new managed dataset inside the configured catalog
 warehouse. Table properties `location` and `external` are not supported: they
-cannot attach an existing Lance dataset or change ownership. An externally created
-Lance dataset is not a registered read-only table in this connector yet.
+cannot attach an existing Lance dataset or change ownership. For a separately
+qualified read-only OSS dataset, use explicit registration.
+
+### Query an observed OSS version
+
+Use a Lance catalog with an independent `external_read_root`, such as
+`oss://source-bucket/external`. Configure its TLS endpoint, region, addressing
+mode and tenant secret references under `external.storage.oss.*`. Keep this
+root separate from the managed warehouse. Register a dataset directory and
+an explicit positive SDK version.
+
+```sql
+REGISTER TABLE lake_lance.sales.events
+LOCATION 'oss://source-bucket/external/events.lance' VERSION 1;
+```
+
+The Coordinator requires a signed `LANCE_OSS_EXTERNAL_REGISTRATION` release
+with the `OSS` cohort. Supply its trust key, release and positive total
+observation byte grant through `--external-lance-trust-key`,
+`--external-lance-release` and `--external-lance-observation-budget`.
+Each option takes an absolute file path. The budget covers the original
+observation and an independent reread of the exact object versions.
+Include the transaction file when the manifest names one. Registration
+verifies it alongside the manifest and data. A subsequent scan needs
+only the registered manifest and data versions.
+Registration alone grants no SQL data access.
+
+Before querying, enroll the independent `LANCE_V241_OSS_READ` Dataset role on
+the Coordinator and original Worker. The Worker uses phased startup with
+`--dataset-await-signed-release=LANCE_V241_OSS_READ`. Its signed
+`LANCE:EXTERNAL_V241_READ_V1:<report SHA-256>` cohort binds a single catalog
+revision, tenant, active registration, immutable evidence digest, original
+object versions and Worker incarnation. The Worker rechecks the actual
+issued task over authenticated transport before resolving credentials.
+Replacing that Worker requires a fresh signed report.
+
+```sql
+SELECT id FROM lake_lance.sales.events;
+UNREGISTER TABLE lake_lance.sales.events;
+```
+
+The read profile accepts one plain, nonempty fragment with one DATA file,
+up to 1,048,576 physical rows and 256 named top-level columns. Supported
+physical types map to BOOLEAN, INTEGER, BIGINT, DOUBLE and VARCHAR. It
+requires a named value projection. Indexes, deletion files, overlays,
+external bases, Blobs, joins across sources and write or export plans
+are outside this profile. Both the SDK and the Worker use the observed
+manifest and DATA version IDs. A missing original fails the read even if
+a newer object exists at the same key. Unregistering closes ordinary reads
+without deleting any provider version. The external owner controls retention.
+A replacement registration requires a new read qualification.
+
+### Copy into a managed table
 
 To copy data from a table already readable through a registered Pangrova catalog,
 use CTAS into a new managed Lance table. For a versioned source, select the exact
@@ -548,6 +599,72 @@ Offsets start at zero within the selected cell. The server uses the exact
 DATA revision that supplied the descriptor and refuses any range crossing
 the cell boundary. The new row owns a copy of the selected bytes.
 
+
+#### Referencing an immutable Blob range on S3
+
+Use the sixth argument `'external'` to append a Lance External descriptor
+for a nonempty range in an existing managed `_blobs/` object. For example,
+if the current version is 8 and stable row 3 contains at least 70,024 bytes
+in a managed object, this statement references 70,001 bytes starting at
+offset 23.
+
+```sql
+INSERT INTO lake_lance.sales.assets
+SELECT CAST(909 AS BIGINT), BLOB_SLICE('payload', 8, 3, 23, 70001, 'external');
+```
+
+The source must belong to the same table, column and current APPEND parent.
+The same size limits, INSERT privilege and unrestricted SELECT on the source
+column apply as for copying. The Worker reads the selected bytes to verify
+the range. The SDK writes a new row without copying the payload into another
+media object. An independent Worker checks the physical descriptor and range
+against the original selection before publication.
+
+The descriptor contains a private locator bound to the original S3 receipt.
+Each accepted descendant retains the original object's ownership record
+and exact version after the write pin is released. `read_blob` and client
+media reads use that version even when another object has replaced the
+current key. Keep historical S3 versions available. A missing version
+causes the read to fail. A generic SDK reader needs the corresponding
+receipt resolver to read the bytes through this locator.
+
+Inline cells, existing External descriptors, cross-table FILE sources,
+OSS, arbitrary URIs and stale versions cannot supply this mode. Omitting
+the sixth argument keeps the copy behavior.
+
+#### Expiring managed Blob history on S3
+
+Use the controlled snapshot maintenance procedure on a managed, versioned
+S3 Blob table. The following dry run retains at least ten versions and
+considers only terminal publications older than January 1, 2026 UTC.
+Choose the cutoff as Unix epoch milliseconds. The table policy can require
+a higher count or an earlier cutoff.
+
+```sql
+CALL lake_lance.expire_snapshots('sales.assets', 10, 1767225600000, true);
+```
+
+The result reports `dry_run`, `eligible_objects` and `confirmed_absent` for
+at most one publication. Use `false` as the last argument to perform the
+operation. Repeat for additional eligible publications. The default managed
+policy retains ten versions and seven days. A dry run leaves all versions
+readable. The operation requires the active table identity, its original
+storage scope, a current maintenance lease and independently drained
+publication and observation calls.
+
+An expired version stops accepting reads before the first storage request.
+The procedure removes only its original manifest and transaction versions.
+The current append history keeps the original DATA and media objects,
+including objects referenced by External cells. A newer object under the
+same key remains untouched. A fully observed, aborted candidate may release
+its own verified objects after the same age limit. A pending child, an
+active reader or pin, a missing terminal timestamp, an uncertain upload or
+incomplete ownership evidence keeps the objects protected.
+
+If the operation loses its lease or cannot confirm absence, the expired
+version stays inaccessible. The next eligible run resumes the original
+object roster and verifies each exact version before reporting completion.
+Keep bucket lifecycle rules from deleting versions independently.
 
 #### Copying a published Stage FILE into a Blob
 

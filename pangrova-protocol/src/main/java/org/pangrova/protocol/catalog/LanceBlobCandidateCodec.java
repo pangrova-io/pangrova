@@ -202,6 +202,13 @@ public final class LanceBlobCandidateCodec {
                     || selection.getInventory().getRows() != old.rows() + 1) {
                 throw new IllegalArgumentException("Blob candidate differs from its original retained-media row");
             }
+            if (media.getExternalReference()) {
+                NativeLanceBlobCodec.requireExternalCandidate(media, stage.getCatalog(), old);
+                if (selection.getDataAndMediaList().stream().anyMatch(member ->
+                        member.getRelativePath().startsWith("_blobs/"))) {
+                    throw new IllegalArgumentException("External Blob candidate cannot include newly copied media");
+                }
+            }
             if (stage.getDatasetUri().startsWith("oss://")) {
                 NativeLanceBlobCodec.requireQualifiedOssSelection(media.getSelection(), stage.getCatalog());
                 NativeLanceBlobCodec.requirePlan(media.getSelection(), media.getOriginalPlan());

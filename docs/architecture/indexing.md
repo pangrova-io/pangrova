@@ -825,7 +825,7 @@ identity across schema evolution.
 The Native Worker validates the hint's data-file identity, reads the mapped
 artifact through its configured filesystem, and verifies its exact byte length and
 SHA-256 against the published mapping. It checks the envelope version and CRC
-on those same bytes, then evaluates Bloom membership or the sorted B-tree pages
+on those same bytes, then evaluates membership or the sorted B-tree pages
 before enqueuing the split for scan. Only a proven negative result skips a split;
 missing, corrupt, incompatible or unsupported indexes retain it. Equality and
 `IN` on canonical string, integer and boolean keys participate in the Native
@@ -833,8 +833,15 @@ Bloom path. Single-column B-tree equality, `IN`, and range predicates support
 exact String, Integer, Long, Float and Double values. Java UTF-16 and
 signed-zero ordering validates the serialized pages; predicate comparisons use
 Velox SQL ordering (UTF-8 byte order, equal signed zeros, NaN above other values).
-Bitmap has a JVM strategy and a typed key-to-Roaring payload. Worker scalar
-file pruning recognizes Bloom and single-column B-tree artifacts. BSI has no
+For NGRAM_BLOOM_FILTER the planner admits ordinary positive `LIKE` without
+an escape clause. The Worker can use an ASCII literal and optional outer
+percent signs. It validates the gram width and Bloom block geometry first.
+HASH checks occupied slots and published cardinality using canonical
+fingerprints. BITMAP checks the complete typed dictionary for string and
+integral values and leaves Roaring row positions to the artifact reader.
+Both support equality and up to 1024 values in an `IN` list. Partial
+dictionaries, unsupported key types and ambiguous patterns keep the file.
+BSI has no
 registered scalar strategy. Paimon deletion vectors use their connector-owned
 row-deletion path.
 Calcite's [string literal wrapper](https://calcite.apache.org/javadocAggregate/org/apache/calcite/util/NlsString.html)

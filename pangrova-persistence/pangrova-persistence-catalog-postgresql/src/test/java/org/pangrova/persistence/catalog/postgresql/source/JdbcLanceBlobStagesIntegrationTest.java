@@ -146,6 +146,56 @@ class JdbcLanceBlobStagesIntegrationTest {
         }
     }
 
+    @Test
+    void terminalAbortWithUnknownPutCannotAcquireBlobRetirement() throws Exception {
+        var dataSource = MigratedPostgres.create();
+        var reservation = reservation().withRevisionAuthority(
+                reservation().exactRevisionScopeSha256(), SourcePublicationReservation.WINNER_CHECKSUM_V3);
+        try (var c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            insertReservation(c, reservation);
+            var issued = issue(c, reservation);
+            JdbcLanceBlobStages.observe(c, reservation, issued.invocation(), inventory());
+            JdbcLanceBlobStages.start(c, reservation, 0);
+            try (var abort = c.prepareStatement(
+                    "UPDATE managed_source_publications SET state='ABORTED' WHERE fingerprint=?")) {
+                abort.setString(1, reservation.fingerprint());
+                assertThat(abort.executeUpdate()).isOne();
+            }
+            c.commit();
+        }
+        try (var c = dataSource.getConnection(); var statement = c.createStatement()) {
+            try (var rows = statement.executeQuery("""
+                    SELECT terminal_state,retired_at,confirmed_at,
+                        (SELECT count(*) FROM managed_lance_blob_expirable_members),
+                        (SELECT count(*) FROM managed_lance_blob_retirable)
+                    FROM managed_lance_blob_retention
+                    """)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("ABORTED");
+                assertThat(rows.getTimestamp(2)).isNull();
+                assertThat(rows.getTimestamp(3)).isNull();
+                assertThat(rows.getLong(4)).isZero();
+                assertThat(rows.getLong(5)).isZero();
+                assertThat(rows.next()).isFalse();
+            }
+            assertThatThrownBy(() -> statement.executeUpdate("""
+                    UPDATE managed_lance_blob_retention
+                    SET retired_at=clock_timestamp(),retirement_run='e767f3ce-aee0-45c9-9145-c6d39598df20'
+                    """)).isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Blob retirement");
+            assertThatThrownBy(() -> statement.executeUpdate("""
+                    UPDATE managed_lance_blob_retention SET terminal_at=terminal_at-interval '90 days'
+                    """)).isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Blob retirement");
+            assertThatThrownBy(() -> statement.executeUpdate("""
+                    INSERT INTO managed_lance_blob_absences(fingerprint,ordinal,observed_run,observation,absence_reason)
+                    SELECT fingerprint,0,'e767f3ce-aee0-45c9-9145-c6d39598df20','ALREADY_ABSENT','NO_SUCH_KEY'
+                    FROM managed_lance_blob_retention
+                    """)).isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Blob absence");
+            assertThat(JdbcLanceBlobStages.progress(c, reservation, 0).state())
+                    .isEqualTo(CatalogWriteObjectState.STARTED);
+        }
+    }
+
     private static byte[] retirement(org.pangrova.connector.api.metadata.SourcePrepareInvocation invocation) {
         return LanceBlobStageControlResult.newBuilder().setInvocationId(invocation.invocationId())
                 .setRequestSha256(ByteString.copyFrom(invocation.requestSha256()))
@@ -171,15 +221,17 @@ class JdbcLanceBlobStagesIntegrationTest {
                 INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,catalog_incarnation,
                     catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
                     base_version,state,manifest_relative_path,published_version,schema_sha256,intent_owner_id,
-                    intent_owner_incarnation,intent_owner_token,exact_revision_scope_sha256)
+                    intent_owner_incarnation,intent_owner_token,exact_revision_scope_sha256,exact_receipt_protocol)
                 VALUES(?,?,'scope','instance',1,'tenant','db','media','id',?,1,1,0,'PREPARING',?,1,
-                    decode(repeat('ab',32),'hex'),'coordinator','process',1,?)
+                    decode(repeat('ab',32),'hex'),'coordinator','process',1,?,?)
                 """)) {
             insert.setString(1, reservation.fingerprint());
             insert.setString(2, reservation.executionId());
             insert.setString(3, ROOT);
             insert.setString(4, MANIFEST);
             insert.setString(5, reservation.exactRevisionScopeSha256());
+            insert.setObject(6, reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
+                    ? reservation.receiptProtocol() : null);
             insert.executeUpdate();
         }
     }

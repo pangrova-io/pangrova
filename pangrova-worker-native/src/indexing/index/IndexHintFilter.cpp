@@ -8,6 +8,7 @@
 
 #include "indexing/index/BTreeIndexReader.h"
 #include "indexing/index/FileIndexFilter.h"
+#include "indexing/index/MembershipIndexReader.h"
 #include "engine/observability/PangrovaLog.h"
 #include "pangrova/protocol/v2/connector.pb.h"
 #include "engine/split/PathUtils.h"
@@ -107,32 +108,53 @@ std::string_view bloomPayload(std::string_view bytes) {
   return payload.substr(16, bloomLength);
 }
 
-bool canonicalValue(const proto::ComparableValue& value, std::string& result) {
-  switch (value.value_case()) {
-    case proto::ComparableValue::kStringValue:
-      result = value.string_value();
-      return true;
-    case proto::ComparableValue::kInt64Value:
-      result = std::to_string(value.int64_value());
-      return true;
-    case proto::ComparableValue::kInt32Value:
-      result = std::to_string(value.int32_value());
-      return true;
-    case proto::ComparableValue::kBoolValue:
-      result = value.bool_value() ? "true" : "false";
-      return true;
-    default:
-      // Floating-point decimal canonicalization must exactly match Java's
-      // IndexValueNormalizer before it can participate in safe pruning.
-      return false;
+// NGramBloomSerializer uses type 5 and adds the gram width before the
+// length-prefixed SBBF. Reject inconsistent geometry even with a valid CRC.
+bool ngramProvesAbsent(const proto::IndexPredicate& predicate,
+                       std::string_view bytes) {
+  if (!predicate.has_like_pattern()) return false;
+  const auto payload = indexPayload(bytes, 5);
+  constexpr size_t kHeader = 20;
+  constexpr size_t kBloomHeader = 16;
+  if (payload.size() < kHeader + kBloomHeader) return false;
+  const auto* raw = reinterpret_cast<const unsigned char*>(payload.data());
+  const size_t width = readU32(raw + 12);
+  const auto bloom = payload.substr(kHeader);
+  const auto blocks = readU32(raw + kHeader + 8);
+  if (readU32(raw) != 8 || readU32(raw + 4) != 0 ||
+      readU32(raw + 8) != uint64_t{blocks} * 256 ||
+      readU32(raw + 16) != bloom.size() || width == 0 ||
+      kBloomHeader + uint64_t{blocks} * 32 != bloom.size()) {
+    return false;
   }
+
+  // Java tokenizes UTF-16 after Locale.ROOT lowercasing. Only ASCII literal
+  // spans have identical byte offsets and case mapping in this reader.
+  std::string_view pattern = predicate.like_pattern().pattern();
+  if (pattern.starts_with('%')) pattern.remove_prefix(1);
+  if (pattern.ends_with('%')) pattern.remove_suffix(1);
+  if (width > pattern.size() || pattern.size() > 4096) return false;
+  std::string literal(pattern);
+  for (auto& c : literal) {
+    if (static_cast<unsigned char>(c) >= 128 || c == '%' || c == '_' || c == '\\') {
+      return false;
+    }
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+  }
+  // One missing required gram suffices. Bound the work for large literals.
+  for (size_t i = 0; i + width <= literal.size() && i < 64; ++i) {
+    if (!FileIndexFilter::mayContainValue(bloom, predicate.column(), literal.substr(i, width))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool bloomProvesAbsent(const proto::IndexPredicate& predicate,
                       std::string_view bloom) {
   auto absent = [&](const proto::ComparableValue& value) {
     std::string key;
-    return canonicalValue(value, key) && !key.empty() &&
+    return scalar::canonicalValue(value, key) && !key.empty() &&
         !FileIndexFilter::mayContainValue(bloom, predicate.column(), key);
   };
   if (predicate.has_equal_to()) {
@@ -165,7 +187,9 @@ bool IndexHintFilter::shouldKeepTypedSplit(
   if (!hints) return true;
   for (const auto& hint : *hints) {
     if (hint.data_file_path() != data_file_path ||
-        (hint.index_type() != "BLOOM_FILTER" && hint.index_type() != "BTREE") ||
+        (hint.index_type() != "BLOOM_FILTER" && hint.index_type() != "BTREE" &&
+         hint.index_type() != "NGRAM_BLOOM_FILTER" && hint.index_type() != "BITMAP" &&
+         hint.index_type() != "HASH") ||
         hint.index_file_path().empty() || !hint.has_predicate()) {
       continue;
     }
@@ -174,7 +198,13 @@ bool IndexHintFilter::shouldKeepTypedSplit(
     }
     try {
       const auto bytes = readIndexArtifact(hint);
-      if (hint.index_type() == "BLOOM_FILTER") {
+      if (hint.index_type() == "BITMAP") {
+        if (scalar::bitmapExcludes(indexPayload(bytes, 6), hint.predicate())) return false;
+      } else if (hint.index_type() == "HASH") {
+        if (scalar::hashExcludes(indexPayload(bytes, 7), hint.predicate())) return false;
+      } else if (hint.index_type() == "NGRAM_BLOOM_FILTER") {
+        if (ngramProvesAbsent(hint.predicate(), bytes)) return false;
+      } else if (hint.index_type() == "BLOOM_FILTER") {
         const auto bloom = bloomPayload(bytes);
         if (bloom.empty()) {
           PANGROVA_LOG_WARN << "event=native_index_artifact_unavailable file="

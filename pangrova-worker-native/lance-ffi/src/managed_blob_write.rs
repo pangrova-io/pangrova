@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    blob_descriptor::BlobPlacement, control_metadata::observe,
+    blob_descriptor::{BlobPlacement, BlobRequirement, RETAINED_PREFIX}, control_metadata::observe,
     exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
     managed_blob_stage_store::{ManagedBlobStageProvider, STAGE_URI},
     modern_managed_read::CatalogReadResolver,
@@ -312,11 +312,22 @@ pub(crate) async fn digest_object_window(object: &ExactObject, window: usize) ->
 /// A resolved range supplied by the original, retained read owner. Neither a
 /// location string nor a client-supplied URI can construct an SDK read here.
 pub(crate) struct ResolvedManagedBlobSource {
+    pub(crate) external_path: Option<String>,
     pub(crate) row: usize,
     pub(crate) object: ExactObject,
     pub(crate) offset: u64,
     pub(crate) length: u64,
     pub(crate) sha256: [u8; 32],
+}
+
+impl ResolvedManagedBlobSource {
+    pub(crate) fn external_requirement(&self) -> Result<Option<BlobRequirement>> {
+        if self.external_path.is_none() { return Ok(None); }
+        let digest = self.object.blob_receipt().ok_or_else(|| invalid("Missing retained Blob receipt"))?;
+        Ok(Some(BlobRequirement { placement: BlobPlacement::External(digest), base_id: None,
+            object_path: self.object.location().clone(), offset: self.offset, length: self.length,
+            expected_object_bytes: None }))
+    }
 }
 
 /// Convert the original singleton whole-object logical field into official
@@ -378,11 +389,20 @@ pub(crate) async fn prepare_resolved_blob_batch(
             if witness != source.sha256 {
                 return Err(invalid("Managed Blob resolved payload differs from its original digest"));
             }
-            let path = source.object.location().clone();
-            let scoped = Arc::new(scoped_lance_store(Arc::new(ExactReadOnlyStore::with_budget(
-                source.object, source_budget.clone()))));
-            let blob = BlobFile::new_packed(scoped, path, source.offset, source.length);
-            descriptors.push(sources.add_blob_file(blob)?)?;
+            if let Some(relative) = source.external_path {
+                // A writer-prepared SDK descriptor never opens its URI. No BlobFile
+                // is registered for copying. The observer reselects the same range.
+                let digest = source.object.blob_receipt().ok_or_else(|| invalid("Missing retained Blob receipt"))?;
+                let uri = format!("{RETAINED_PREFIX}{}/{relative}", crate::write_identity::hex_digest(&digest));
+                descriptors.push(BlobDescriptor::External { base_id: 0, uri,
+                    offset: source.offset, size: source.length })?;
+            } else {
+                let path = source.object.location().clone();
+                let scoped = Arc::new(scoped_lance_store(Arc::new(ExactReadOnlyStore::with_budget(
+                    source.object, source_budget.clone()))));
+                let blob = BlobFile::new_packed(scoped, path, source.offset, source.length);
+                descriptors.push(sources.add_blob_file(blob)?)?;
+            }
             witnesses.push(Some(MediaFact { size: source.length, digest: witness }));
         } else if logical.is_null(row) {
             descriptors.push_null()?;
@@ -622,6 +642,7 @@ async fn prepare_managed_blob_fields(
         }),
         ..Default::default()
     };
+    let external = media.as_ref().map(|input| input.source.external_requirement()).transpose()?.flatten();
     let (sdk_read_version, operation, scratch) = if let Some(media) = media {
         // A single elected logical row carries a payload-free Blob cell.
         // All physical part/media bytes stay in the original bounded stage.
@@ -636,7 +657,7 @@ async fn prepare_managed_blob_fields(
         }
         let input_bytes = batch.get_array_memory_size();
         let source_bytes = media.source.length;
-        if media.budget.remaining() != source_bytes.checked_mul(2)
+        if media.budget.remaining() != source_bytes.checked_mul(if external.is_some() { 1 } else { 2 })
             .ok_or_else(|| invalid("Retained Blob read grant exceeds representable range"))? {
             return Err(invalid("Retained Blob read grant differs from original hash and copy"));
         }
@@ -817,7 +838,7 @@ async fn prepare_managed_blob_fields(
     let transaction_object = ExactObject::new(transaction_store, transaction_stat, metadata_budget as usize)?;
     let semantic_schema_sha256 = semantic.digest();
     let original = ManagedBlobCandidateExpectation {
-        intent: intent_id, transaction_id, timestamp_nanos, rows: total_rows,
+        external, intent: intent_id, transaction_id, timestamp_nanos, rows: total_rows,
         manifest_sha256, transaction_sha256, physical_schema_sha256, semantic_schema_sha256,
         blob_field_ids: blob_field_ids.clone(), metadata_budget,
     };
@@ -844,6 +865,7 @@ async fn prepare_managed_blob_fields(
 /// The immutable facts of one original sealed V269 CREATE. These are not
 /// accepted catalog membership or an authority to write any provider object.
 pub(crate) struct ManagedBlobCandidateExpectation<'a> {
+    pub(crate) external: Option<BlobRequirement>,
     pub(crate) intent: &'a str,
     pub(crate) transaction_id: Uuid,
     pub(crate) timestamp_nanos: u128,
@@ -925,6 +947,13 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
             .is_none_or(|size| size > metadata_budget)
     {
         return Err(invalid("Managed Blob candidate exceeds its original observation grant"));
+    }
+    if let Some(reference) = &original.external {
+        let prior = parent.ok_or_else(|| invalid("External Blob requires its retained parent"))?;
+        if original.rows != preceding_rows + 1 || original.blob_field_ids.as_slice() != [prior.field_id]
+            || !prior.receipts.contains_key(&(None, reference.object_path.clone())) {
+            return Err(invalid("External Blob differs from its retained parent and single-row grant"));
+        }
     }
     let expected_path = root.clone().join("_pangrova").join("prepared").join(format!("{}.manifest", original.intent));
     let transaction_file = format!("{read_version}-{}.txn", original.transaction_id.hyphenated());
@@ -1077,9 +1106,16 @@ pub(crate) async fn observe_managed_blob_candidate_with_parent(
             for (&field, facts) in &mut media {
                 let prepared = accepted.prepare_blob_at(original.manifest_sha256,
                     fragment.id, offset as u32, id, field).await?;
+                if id >= preceding_rows {
+                    let external = prepared.as_ref().map(|value| value.requirement())
+                        .filter(|value| matches!(value.placement, BlobPlacement::External(_)));
+                    if external != original.external.as_ref() {
+                        return Err(invalid("Observed External Blob differs from its original retained selection"));
+                    }
+                }
                 if let Some(prepared) = prepared {
                     let required = prepared.requirement();
-                    if !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed)
+                    if !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed | BlobPlacement::External(_))
                         || required.base_id.is_some() {
                         return Err(invalid("Observed managed Blob actual descriptor differs from qualified CREATE"));
                     }
@@ -1183,7 +1219,7 @@ pub(crate) mod tests {
                 rows_digest: ObservedManagedBlobCandidate::rows_sha256(&row_facts),
                 metadata_budget: 4 * 1024 * 1024,
             };
-            let parent = ManagedBlobParent::reopen(root, manifest, retained, &base_facts).await.unwrap();
+            let mut parent = ManagedBlobParent::reopen(root, manifest, retained, &base_facts).await.unwrap();
             let next_intent = "2b".repeat(32);
             let next = prepare_managed_blob_append(&std::env::temp_dir(), ordinary_media(false),
                 8 * 1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024, &next_intent,
@@ -1219,10 +1255,10 @@ pub(crate) mod tests {
             ]).unwrap();
             let resolved_intent = "3c".repeat(32);
             let resolved = prepare_managed_blob_append_resolved(&std::env::temp_dir(),
-                Box::new(RecordBatchIterator::new(vec![Ok(input)], schema)),
+                Box::new(RecordBatchIterator::new(vec![Ok(input.clone())], schema.clone())),
                 1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024,
                 &resolved_intent, Uuid::new_v4(), 3000, &parent, RetainedBlobAppendInput {
-                    source: ResolvedManagedBlobSource { row: 0, object: source, offset: 17, length, sha256: digest },
+                    source: ResolvedManagedBlobSource { external_path: None, row: 0, object: source, offset: 17, length, sha256: digest },
                     budget: media_budget.clone(),
                 }).await.unwrap();
             assert_eq!(resolved.manifest.version, 2);
@@ -1236,6 +1272,35 @@ pub(crate) mod tests {
                 .all(|prior| prior.relative_path != member.relative_path)));
             assert!(resolved.stage.seal().unwrap().len() > resolved.members.len());
             resolved.retire_stage().unwrap();
+
+            // Private SDK oracle only. Model the authenticated receipt separately
+            // from the content hash so a same-byte replacement cannot pass.
+            let held = old.objects[&member.relative_path].clone().with_blob_receipt([42; 32]);
+            let key = (None, held.location().clone());
+            *parent.receipts.get_mut(&key).unwrap() = held.clone();
+            for receipt in [[42; 32], [43; 32]] {
+                let budget = MetadataReadBudget::new(length);
+                let candidate = prepare_managed_blob_append_resolved(&std::env::temp_dir(),
+                    Box::new(RecordBatchIterator::new(vec![Ok(input.clone())], schema.clone())),
+                    1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024,
+                    &"4d".repeat(32), Uuid::new_v4(), 4000, &parent, RetainedBlobAppendInput {
+                        source: ResolvedManagedBlobSource { external_path: Some(member.relative_path.clone()),
+                            row: 0, object: held.clone().with_blob_receipt(receipt), offset: 17, length, sha256: digest },
+                        budget: budget.clone(),
+                    }).await;
+                if receipt != [42; 32] {
+                    let error = candidate.err().expect("a changed version must not resolve");
+                    assert!(error.to_string().contains("original retained S3 receipt"), "{error}");
+                    continue;
+                }
+                let candidate = candidate.unwrap();
+                assert_eq!(candidate.manifest.next_row_id, 5);
+                assert_eq!(budget.remaining(), 0);
+                assert_eq!(candidate.members.len(), 1);
+                assert!(candidate.members[0].relative_path.starts_with("data/"));
+                assert!(candidate.members[0].bytes < length);
+                candidate.retire_stage().unwrap();
+            }
             // Source owner is still independent and re-openable after the
             // new candidate is generated. No provider commit is attempted.
             for member in &old.members {
@@ -1343,7 +1408,7 @@ pub(crate) mod tests {
                     Arc::new(Int64Array::from(vec![4, 5, 6])), Arc::new(logical),
                 ]).unwrap();
                 let (prepared, sources, facts) = prepare_resolved_blob_batch(input,
-                    vec![ResolvedManagedBlobSource { row: 0, object: exact,
+                    vec![ResolvedManagedBlobSource { external_path: None, row: 0, object: exact,
                         offset: source_offset, length: PAYLOAD, sha256: expected }],
                     &source_budget, 0).await.unwrap();
                 assert_eq!(facts, vec![Some(MediaFact { size: PAYLOAD, digest: expected }),
@@ -1607,6 +1672,7 @@ pub(crate) mod tests {
                 16 * 1024 * 1024, 32 * 1024 * 1024, 8 * 1024 * 1024,
                 &intent, transaction_id, 123_789).await.unwrap();
             let original = ManagedBlobCandidateExpectation {
+                external: None,
                 intent: &intent, transaction_id, timestamp_nanos: 123_789, rows: 4,
                 manifest_sha256: prepared.manifest_sha256, transaction_sha256: prepared.transaction_sha256,
                 physical_schema_sha256: prepared.physical_schema_sha256,

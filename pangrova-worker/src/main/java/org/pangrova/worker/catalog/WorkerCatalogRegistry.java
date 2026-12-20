@@ -303,7 +303,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     }
 
     /** Private read-only external OSS scope with current original Worker admission checked first. */
-    CatalogControlLease leaseExternalIcebergOssRead(org.pangrova.protocol.v2.TaskRequest original,
+    CatalogControlLease leaseExternalOssRead(org.pangrova.protocol.v2.TaskRequest original,
             org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner) {
         requireOriginalOwner.run();
         enterPrivateDeclaration();

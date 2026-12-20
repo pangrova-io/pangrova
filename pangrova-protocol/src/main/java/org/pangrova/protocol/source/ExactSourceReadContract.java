@@ -157,7 +157,8 @@ public final class ExactSourceReadContract {
 
     private static void requireExternalBinding(DataSplit candidate, ExactObjectRevision receipt) {
         var external = candidate.getExternalIcebergRead();
-        if (!candidate.hasExternalIcebergRead() || !candidate.hasIcebergExactTableRoot()
+        if (candidate.hasExternalPaimonRead() || !candidate.hasExternalIcebergRead()
+                || !candidate.hasIcebergExactTableRoot()
                 || !ConnectorFormat.ICEBERG.connectorId().equals(candidate.getConnectorId())
                 || external.getRegistrationId().isBlank() || external.getRegistrationId().length() > 128
                 || !external.getRegistrationId().matches("[A-Za-z0-9_-]+")
@@ -327,8 +328,43 @@ public final class ExactSourceReadContract {
         return candidate.toBuilder().setSplitId(ID_PREFIX + identity(candidate, revision)).build();
     }
 
+    /** Bind an external append file to both its original registration and its separate read inventory. */
+    @Internal
+    public static DataSplit sealExternalPaimon(DataSplit base,
+            org.pangrova.protocol.v2.ExternalPaimonReadRegistration registration) {
+        var revision = require(base);
+        var marked = base.toBuilder().setExternalPaimonRead(registration).build();
+        var sealed = marked.toBuilder().setSplitId(ID_PREFIX + identity(marked, revision)).build();
+        inspectExternalPaimon(sealed);
+        return sealed;
+    }
+
+    /** Verifies a descriptor only. The current task and signed Worker read owner remain mandatory. */
+    @Internal
+    public static ExactObjectRevision inspectExternalPaimon(DataSplit split) {
+        var marker = split.getExternalPaimonRead();
+        if (!split.hasExternalPaimonRead() || split.hasExternalIcebergRead() || !split.hasPaimonExactTableRoot()
+                || !split.hasExactSourceRevision() || isPaimonLogicalRead(split)
+                || !marker.getRegistrationId().matches("[A-Za-z0-9_-]{1,128}")
+                || !marker.getUnknownFields().asMap().isEmpty() || marker.getRegistrationSha256().size() != 32
+                || marker.getClosureSha256().size() != 32 || split.getPartitionValuesCount() != 0) {
+            throw new IllegalArgumentException("Invalid external Paimon read marker");
+        }
+        var revision = ObjectRevisionCodec.decode(split.getExactSourceRevision());
+        StorageObjectScope.contained("oss", marker.getExternalRoot(), split.getPaimonExactTableRoot());
+        requireShape(split, revision);
+        if (revision.provider() != StorageType.OSS
+                || !(ID_PREFIX + identity(split, revision)).equals(split.getSplitId())) {
+            throw new IllegalArgumentException("External Paimon split differs from its original receipt");
+        }
+        return revision;
+    }
+
     /** Returns the admitted shape and version identity, without claiming the catalog retains that object. */
     public static ExactObjectRevision require(DataSplit split) {
+        if (split.hasExternalPaimonRead()) {
+            throw new IllegalArgumentException("External Paimon requires its independently qualified reader");
+        }
         if (split.hasExternalIcebergRead()) {
             throw new IllegalArgumentException("External Iceberg binding requires its independently qualified reader");
         }
@@ -440,7 +476,8 @@ public final class ExactSourceReadContract {
 
     /** Existing unqualified split identities remain byte-for-byte unchanged. */
     static String requireIdentity(DataSplit split) {
-        require(split);
+        if (split.hasExternalPaimonRead()) inspectExternalPaimon(split);
+        else require(split);
         return split.getSplitId();
     }
 
@@ -504,7 +541,8 @@ public final class ExactSourceReadContract {
 
     /** Whether the selected descriptor requires an original immutable file reader. */
     public static boolean requiresExactFileReader(DataSplit split) {
-        return split.hasExternalIcebergRead() || publicationRoot(split).isPresent() || split.hasExactSourceRevision()
+        return split.hasExternalPaimonRead() || split.hasExternalIcebergRead()
+                || publicationRoot(split).isPresent() || split.hasExactSourceRevision()
                 || split.getSplitId().startsWith(ID_PREFIX)
                 || PaimonMergeExactSourceFileContract.hasMemberRevisions(split)
                 || PaimonMowExactSourceFileContract.hasSidecarRevision(split);
@@ -674,6 +712,14 @@ public final class ExactSourceReadContract {
             field(digest, external.getExternalRoot());
             field(digest, external.getRegistrationId());
             field(digest, external.getRegistrationSha256().toByteArray());
+        }
+        if (split.hasExternalPaimonRead()) {
+            var external = split.getExternalPaimonRead();
+            field(digest, "paimon-external-v161-read-v1");
+            field(digest, external.getExternalRoot());
+            field(digest, external.getRegistrationId());
+            field(digest, external.getRegistrationSha256().toByteArray());
+            field(digest, external.getClosureSha256().toByteArray());
         }
         boolean paimon = ConnectorFormat.PAIMON.connectorId().equals(split.getConnectorId());
         if (paimon) {

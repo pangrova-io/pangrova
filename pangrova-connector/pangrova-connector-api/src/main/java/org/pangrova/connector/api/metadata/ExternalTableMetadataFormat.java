@@ -55,6 +55,18 @@ public interface ExternalTableMetadataFormat {
         throw new UnsupportedOperationException("External format has no frozen Iceberg planning capability");
     }
 
+    /** Reads only the two original metadata objects before SQL policy binding. */
+    default org.pangrova.connector.api.metadata.table.ConnectorReadSelection bindExternalPaimon(
+            ExternalPaimonReadSnapshot original, MetadataReader reader) throws IOException {
+        throw new UnsupportedOperationException("No external Paimon read declaration");
+    }
+
+    /** Inspect the exact signed manifest closure after SQL policies, without opening row data. */
+    default FrozenRead planExternalPaimon(ExternalPaimonReadSnapshot original, SourceCatalogDeclaration catalog,
+            MetadataReader reader, SplitPlanningBudget budget) throws IOException {
+        throw new UnsupportedOperationException("No external Paimon split planner");
+    }
+
     /** Detached exact read selection and its original marked splits. */
     record FrozenRead(org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection,
             List<ConnectorSplit> splits) {

@@ -114,6 +114,19 @@ class LanceOriginalReadOwners final {
         });
   }
 
+  LanceOriginalReadOwners(const protocol::v2::ExternalLanceReadRegistration& observed,
+      std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant,
+      std::shared_ptr<Lease> lease, uint64_t deadlineEpochMs, Lease::Deadline until, Factory factory) {
+    if (!lease || !factory || !deadlineEpochMs || members.size() != 2 || !members.front() || !members.back()) {
+      throw std::invalid_argument("External Lance requires one exact manifest and one DATA owner");
+    }
+    initialize(members, lease, deadlineEpochMs, until, std::move(factory), [&](const auto& receipt) {
+      (void)resource::requireExternalLanceReadRoute(observed, receipt, storage, tenant,
+          storage.qualified_external_lance_read().task_sha256());
+    });
+  }
+
   // Separate selected Dataset read owner; metadata can contain only the manifest.
   struct OssSelectedReadTag {};
   LanceOriginalReadOwners(OssSelectedReadTag, const protocol::v2::AcceptedSourceSnapshotRef& accepted,

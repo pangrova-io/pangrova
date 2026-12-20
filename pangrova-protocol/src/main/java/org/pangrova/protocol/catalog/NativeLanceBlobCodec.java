@@ -108,6 +108,12 @@ public final class NativeLanceBlobCodec {
         };
     }
 
+    static boolean isRetainedReferenceSource(LanceBlobSelection selection, LanceBlobDescriptor descriptor) {
+        return selection.getAcceptedSnapshot().getDatasetUri().startsWith("s3://")
+                && descriptor.getPlacement() == LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
+                && isRetainedCopySource(selection, descriptor);
+    }
+
     private static void requireInlineCarrier(LanceBlobSelection selection, LanceBlobDescriptor descriptor,
             LanceReadObjectReceipt payload) {
         if (descriptor.getPlacement() == LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE
@@ -147,6 +153,7 @@ public final class NativeLanceBlobCodec {
                 || !input.getDestinationColumn().equals(input.getOriginalPlan().getFieldName())
                 || !input.getDestinationColumn().equals(input.getSelection().getFieldName())
                 || !isRetainedCopySource(input.getSelection(), descriptor)
+                || (input.getExternalReference() && !isRetainedReferenceSource(input.getSelection(), descriptor))
                 || input.getRangeOffset() < 0 || input.getRangeLength() <= 0
                 || input.getRangeLength() > MAX_RETAINED_INPUT_BYTES
                 || input.getRangeOffset() > descriptor.getLength()
@@ -179,6 +186,24 @@ public final class NativeLanceBlobCodec {
             throw new IllegalArgumentException("Retained Blob differs from its original stage bounds");
         }
         requireOriginalParentMembership(input, catalog, accepted, parent);
+    }
+
+    static void requireExternalCandidate(OriginalArrowRetainedMediaInput input, CatalogExecutionBinding catalog,
+            LanceBlobAppendParent parent) {
+        var selected = input.getSelection();
+        var snapshot = requireSelection(selected, catalog);
+        requirePlan(selected, input.getOriginalPlan());
+        var descriptor = input.getOriginalPlan().getBlobDescriptor();
+        if (!input.getExternalReference() || !isRetainedReferenceSource(selected, descriptor)
+                || !SnapshotPinOwner.forOriginalRetainedMedia(input.getExecutionId()).id()
+                        .equals(input.getSourceHoldId())
+                || !selected.getFieldName().equals(input.getDestinationColumn())
+                || input.getRangeOffset() < 0 || input.getRangeOffset() > descriptor.getLength()
+                || input.getRangeLength() > descriptor.getLength() - input.getRangeOffset()) {
+            throw new IllegalArgumentException("External Blob candidate differs from its selected range");
+        }
+        requirePayload(snapshot, descriptor, input.getPayload());
+        requireOriginalParentMembership(input, catalog, snapshot, parent);
     }
 
     private static void requireOriginalParentMembership(OriginalArrowRetainedMediaInput input,
@@ -328,10 +353,22 @@ public final class NativeLanceBlobCodec {
                 || (!selection.getFieldName().isEmpty() && !selection.getFieldName().equals(plan.getFieldName()))) {
             throw new IllegalArgumentException("Blob plan differs from its original joined selection");
         }
-        if (!plan.getIsNull()) requireDescriptor(plan.getBlobDescriptor());
+        if (!plan.getIsNull()) requireDescriptor(selection, plan.getBlobDescriptor());
     }
 
-    private static void requireDescriptor(LanceBlobDescriptor descriptor) {
+    private static void requireDescriptor(LanceBlobSelection selection, LanceBlobDescriptor descriptor) {
+        boolean external = descriptor.getPlacement() == LanceBlobPlacement.LANCE_BLOB_PLACEMENT_EXTERNAL;
+        if (external != descriptor.hasRetainedReceiptSha256()) {
+            throw new IllegalArgumentException("Only an External Blob binds a retained receipt");
+        }
+        if (external) {
+            NativeDatasetReadReceiptCodec.digest(descriptor.getRetainedReceiptSha256());
+            if (!selection.getAcceptedSnapshot().getDatasetUri().startsWith("s3://")
+                    || !descriptor.getRelativePath().startsWith("_blobs/") || descriptor.getLength() <= 0
+                    || descriptor.hasExpectedObjectBytes()) {
+                throw new IllegalArgumentException("External Blob requires an original Managed S3 carrier");
+            }
+        }
         if (!descriptor.getUnknownFields().asMap().isEmpty()
                 || descriptor.getPlacement() == LanceBlobPlacement.LANCE_BLOB_PLACEMENT_UNSPECIFIED
                 || descriptor.getPlacement() == LanceBlobPlacement.UNRECOGNIZED
@@ -384,6 +421,11 @@ public final class NativeLanceBlobCodec {
         var receipt = NativeDatasetReadReceiptCodec.decodeObject(snapshot.datasetUri(), payload);
         var member = receipt.toMembershipReceipt(new CatalogObjectMembership.Scope(
                 snapshot.exactRevisionScopeSha256(), snapshot.datasetUri()));
+        if (descriptor.getPlacement() == LanceBlobPlacement.LANCE_BLOB_PLACEMENT_EXTERNAL
+                && (!snapshot.datasetUri().startsWith("s3://")
+                || !ProtocolChecksums.sha256(payload.toByteArray()).equals(descriptor.getRetainedReceiptSha256()))) {
+            throw new IllegalArgumentException("External Blob differs from the original immutable receipt");
+        }
         if (!descriptor.getRelativePath().equals(payload.getRelativePath())
                 || (descriptor.hasExpectedObjectBytes() && descriptor.getExpectedObjectBytes() != member.bytes())
                 || descriptor.getObjectOffset() + descriptor.getLength() > member.bytes()) {

@@ -301,27 +301,51 @@ final class PublishedLanceSchemaOracle {
                 && permission.columns().equals(java.util.Set.of("payload")));
     }
 
+    static void shadowOriginalBlob(DataSource db, String catalog, S3Client s3) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT m.object_key,m.version_id,m.bytes FROM managed_source_publications p
+                JOIN managed_lance_blob_stage_members m USING(fingerprint)
+                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                    AND p.published_version=4 AND p.state='ACCEPTED' AND m.state='VERIFIED' AND m.role='MEDIA'
+                """)) {
+            query.setString(1, catalog);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                String key = row.getString(1);
+                String version = row.getString(2);
+                long bytes = row.getLong(3);
+                assertThat(bytes).isBetween(1L, LIMIT);
+                assertThat(row.next()).isFalse();
+                var replacement = s3.putObject(request -> request.bucket("fixture-bucket").key(key),
+                        software.amazon.awssdk.core.sync.RequestBody.fromBytes(new byte[Math.toIntExact(bytes)]));
+                assertThat(replacement.versionId()).isNotBlank().isNotEqualTo(version);
+            }
+        }
+    }
+
     static void verifyBlob(DataSource database, String catalog, S3Client s3, Path parent) throws Exception {
         String destination = System.getenv("PANGROVA_LANCE_BLOB_ORACLE_ROOT");
         var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
-        for (long version = 1; version <= 8; version++) {
+        for (long version = 1; version <= 10; version++) {
             copySnapshot(database, catalog, version, s3, Files.createDirectory(output.resolve(Long.toString(version))));
         }
-        verifyTransactions(database, catalog, 1, 8, s3);
+        verifyTransactions(database, catalog, 1, 10, s3);
         try (var connection = database.getConnection(); var query = connection.prepareStatement("""
                 SELECT parent.fingerprint,child.execution_id FROM managed_source_publications parent
                 JOIN managed_source_publications child USING(catalog_name,schema_name,table_name)
                 WHERE parent.catalog_name=? AND parent.schema_name='default' AND parent.table_name='records'
-                    AND parent.published_version IN (4,5,6,7) AND child.published_version=parent.published_version+1
+                    AND parent.published_version IN (4,5,6,7,8,9) AND child.published_version=parent.published_version+1
                     AND parent.state='ACCEPTED' AND child.state='ACCEPTED'
                 ORDER BY parent.published_version
                 """)) {
             query.setString(1, catalog);
             try (var rows = query.executeQuery()) {
-                for (int copy = 0; copy < 4; copy++) {
+                for (int copy = 0; copy < 6; copy++) {
                     assertThat(rows.next()).isTrue();
                     verifyOriginalMediaHold(database, rows.getString(1), rows.getString(2));
-                    if (copy >= 2) {
+                    if (copy == 4) {
+                        verifyExternalReceipt(database, catalog, rows.getString(2), output);
+                    } else if (copy >= 2) {
                         verifyInlineCopy(database, rows.getString(1), rows.getString(2), copy == 2);
                     }
                 }
@@ -330,11 +354,66 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
+    private static void verifyExternalReceipt(DataSource db, String catalog, String execution, Path output)
+            throws Exception {
+        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
+        var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
+        var media = write.getOriginalInputAllocation().getRetainedMedia();
+        assertThat(media.getExternalReference()).isTrue();
+        assertThat(media.getSelection().getAcceptedSnapshot()).isEqualTo(write.getBaseSnapshot());
+        assertThat(media.getSelection().getStableRowId()).isEqualTo(3);
+        assertThat(media.getRangeOffset()).isEqualTo(23);
+        assertThat(media.getRangeLength()).isEqualTo(70001);
+        var payload = media.getPayload();
+        var revision = payload.getRevision();
+        // Both descendants retain the original physical owner after the write pin drains.
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.published_version,r.object_key,r.version_id,r.size_bytes,r.content_sha256
+                FROM managed_source_publications p JOIN managed_source_exact_closure_members m USING(fingerprint)
+                JOIN managed_source_publications owner ON owner.fingerprint=m.receipt_fingerprint
+                JOIN managed_source_exact_closure_receipts r ON r.fingerprint=owner.fingerprint
+                    AND r.relative_path=m.relative_path AND r.provider='S3'
+                JOIN managed_source_objects physical ON physical.fingerprint=r.fingerprint
+                    AND physical.relative_path=m.relative_path AND physical.purpose='SOURCE'
+                    AND physical.cleanup_id IS NULL AND physical.deleted_at IS NULL
+                JOIN managed_lance_blob_stages stage ON stage.fingerprint=p.fingerprint
+                JOIN managed_source_prepare_invocations producer ON producer.invocation_id=stage.invocation_id
+                JOIN managed_source_prepare_invocations observer
+                    ON observer.invocation_id=stage.candidate_observer_invocation_id
+                    AND observer.worker_endpoint<>producer.worker_endpoint AND observer.state='DRAINED'
+                    AND observer.response_sha256=sha256(stage.candidate_observation_bytes)
+                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                    AND p.published_version IN (8,9,10) AND p.state='ACCEPTED'
+                    AND owner.published_version=4 AND owner.state='ACCEPTED' AND p.table_id=owner.table_id
+                    AND p.tenant_id=owner.tenant_id AND owner.dataset_uri=p.dataset_uri AND m.relative_path=?
+                ORDER BY p.published_version
+                """)) {
+            query.setString(1, catalog);
+            query.setString(2, payload.getRelativePath());
+            try (var rows = query.executeQuery()) {
+                for (int version = 8; version <= 10; version++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).isEqualTo(version);
+                    assertThat(rows.getString(2)).isEqualTo(revision.getObjectKey());
+                    assertThat(rows.getString(3)).isEqualTo(revision.getVersionId());
+                    assertThat(rows.getLong(4)).isEqualTo(revision.getSizeBytes());
+                    assertThat(rows.getString(5)).isEqualTo(HexFormat.of()
+                            .formatHex(payload.getContentSha256().getDigest().toByteArray()));
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        var digest = HexFormat.of().formatHex(Sha256Digests.sha256().digest(payload.toByteArray()));
+        Files.writeString(output.resolve("external-locator"),
+                "pangrova-retained://v1/" + digest + "/" + payload.getRelativePath());
+    }
+
     private static void verifyInlineCopy(DataSource db, String parent, String execution, boolean range)
             throws Exception {
         var entry = OriginalBlobAdmissionEvidence.read(db, execution);
         var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
         var media = write.getOriginalInputAllocation().getRetainedMedia();
+        assertThat(media.getExternalReference()).isFalse();
         assertThat(media.getExecutionId()).isEqualTo(execution);
         assertThat(media.getSelection().getAcceptedSnapshot()).isEqualTo(write.getBaseSnapshot());
         assertThat(write.getBaseSnapshot().getMembershipId()).isEqualTo(parent);
@@ -365,7 +444,7 @@ final class PublishedLanceSchemaOracle {
                     assertThat(rows.getString("state")).isEqualTo("ACCEPTED");
                     assertThat(rows.getLong("published_version")).isEqualTo(version);
                     assertThat(rows.getLong("row_count")).isEqualTo(version);
-                    if (version >= 4) assertThat(rows.getLong("media")).isPositive();
+                    if (version >= 4 && version != 9) assertThat(rows.getLong("media")).isPositive();
                     else assertThat(rows.getLong("media")).isZero();
                 }
                 assertThat(rows.next()).isFalse();

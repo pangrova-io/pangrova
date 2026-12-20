@@ -312,6 +312,36 @@ public final class WorkerComponentRefs {
         paimonOssLogicalRead = java.util.Optional.of(role);
     }
 
+    private java.util.Optional<org.pangrova.protocol.catalog.ExternalLanceReadQualification> externalLanceRead =
+            java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.ExternalLanceReadQualification> externalLanceRead() {
+        return externalLanceRead;
+    }
+
+    /** Installs the independent external Lance profile once before Worker startup. */
+    public void installExternalLanceRead(org.pangrova.protocol.catalog.ExternalLanceReadQualification role) {
+        if (externalLanceRead.isPresent()) {
+            throw new IllegalStateException("Original external Lance READ already configured");
+        }
+        externalLanceRead = java.util.Optional.of(role);
+    }
+
+    private java.util.Optional<org.pangrova.protocol.catalog.ExternalPaimonReadQualification> externalPaimonRead =
+            java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.ExternalPaimonReadQualification> externalPaimonRead() {
+        return externalPaimonRead;
+    }
+
+    /** Installs the independent external Paimon profile once before Worker startup. */
+    public void installExternalPaimonRead(org.pangrova.protocol.catalog.ExternalPaimonReadQualification role) {
+        if (externalPaimonRead.isPresent()) {
+            throw new IllegalStateException("Original external Paimon READ already configured");
+        }
+        externalPaimonRead = java.util.Optional.of(role);
+    }
+
     private java.util.Optional<org.pangrova.protocol.catalog.IcebergMixedReadQualification> icebergMixedRead =
             java.util.Optional.empty();
 

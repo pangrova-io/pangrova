@@ -40,7 +40,9 @@ public final class CanonicalTaskRequests {
     /** Private whole-source selections rely on the independently qualified original Worker.
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
-        return IcebergEqualityReadContract.containsCandidate(task)
+        return task.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)
+                || task.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())
+                || IcebergEqualityReadContract.containsCandidate(task)
                 || PaimonOssLogicalReadContract.containsCandidate(task)
                 || task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
                 && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()
@@ -197,7 +199,11 @@ public final class CanonicalTaskRequests {
         validateHistorySourceManifest(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
-        if (request.getSplitsList().stream().anyMatch(split -> split.hasExternalIcebergRead())) {
+        if (request.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)) {
+            ExternalLanceReadQualification.requireShape(request);
+        } else if (request.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())) {
+            ExternalPaimonReadQualification.requireShape(request);
+        } else if (request.getSplitsList().stream().anyMatch(split -> split.hasExternalIcebergRead())) {
             // Only the exact external task envelope can enter the dedicated registered Worker route.
             // General storage readers and retained exports still reject this registration.
             PaimonAcceptedSnapshotReadContract.requireTask(request);

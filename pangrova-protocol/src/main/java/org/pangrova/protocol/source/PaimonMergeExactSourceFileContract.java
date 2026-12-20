@@ -50,11 +50,18 @@ final class PaimonMergeExactSourceFileContract {
         if (lookup && primary.provider() != org.pangrova.common.enums.StorageType.S3) throw unsupported();
         requireGroup(split, paimon, lookup);
         Set<String> locations = new HashSet<>();
+        org.pangrova.protocol.v2.SchemaEvolution mapped = null;
         int previousLevel = Integer.MAX_VALUE;
         for (var level : paimon.getLsmLevelsList()) {
             if (level.getLevel() < 0 || level.getLevel() >= previousLevel || level.getFilesCount() == 0
                     || level.getFilesCount() > MAX_MEMBERS - locations.size()) throw unsupported();
             requireLevel(split, primary, level, locations);
+            for (var file : level.getFilesList()) {
+                var evolution = file.getScan().getSchemaEvolution();
+                if (evolution.getColumnMappingsCount() == 0) continue;
+                if (mapped != null && !mapped.equals(evolution)) throw unsupported();
+                mapped = evolution;
+            }
             previousLevel = level.getLevel();
         }
         var vectors = sidecars(split);
@@ -132,10 +139,34 @@ final class PaimonMergeExactSourceFileContract {
         }
     }
 
+    private static long target(org.pangrova.protocol.v2.PhysicalFileScanDetail scan) {
+        return scan.getSchemaEvolution().getColumnMappingsCount() == 0 ? scan.getFileSchemaId() : 1;
+    }
+
+    private static void requireAddition(PhysicalFileReference file, PaimonSplitDetail paimon,
+            ExactObjectRevision primary) {
+        var scan = file.getScan();
+        var mapping = scan.getSchemaEvolution();
+        int size = mapping.getColumnMappingsCount();
+        if (size < 2 || scan.getFileSchemaId() != 0 || paimon.getDeletionVectorsEnabled()
+                || primary.provider() != org.pangrova.common.enums.StorageType.S3) throw unsupported();
+        var expected = org.pangrova.protocol.v2.SchemaEvolution.newBuilder();
+        var names = new HashSet<String>();
+        for (int i = 0; i < size; i++) {
+            String name = mapping.getColumnMappings(i).getTargetName();
+            if (name.isBlank() || !names.add(name)
+                    || (i == size - 1 && paimon.getPrimaryKeysList().contains(name))) throw unsupported();
+            expected.addColumnMappings(org.pangrova.protocol.v2.ColumnMapping.newBuilder()
+                    .setSourceFieldId(i == size - 1 ? -1 : i).setTargetFieldId(i)
+                    .setSourceName(name).setTargetName(name));
+        }
+        if (!names.containsAll(paimon.getPrimaryKeysList()) || !mapping.equals(expected.build())) throw unsupported();
+    }
+
     private static void requireFile(DataSplit split, ExactObjectRevision primary, PhysicalFileReference file) {
         if (!file.hasExactRevision() || !file.hasScan() || file.getFileSize() <= 0
                 || file.getScan().getPhysicalRows() <= 0
-                || file.getScan().getFileSchemaId() != split.getFileDetail().getPhysicalFileScan().getFileSchemaId()
+                || target(file.getScan()) != target(split.getFileDetail().getPhysicalFileScan())
                 || file.getMinSequenceNumber() < 0 || file.getMaxSequenceNumber() < file.getMinSequenceNumber()
                 || !file.equals(PhysicalFileReference.newBuilder().setOpaqueLocation(file.getOpaqueLocation())
                         .setFileFormat(FileFormat.FILE_FORMAT_PARQUET).setScan(file.getScan())
@@ -145,7 +176,12 @@ final class PaimonMergeExactSourceFileContract {
             throw unsupported();
         }
         var scan = file.getScan();
-        PaimonExactSourceFileContract.requireScan(scan.toBuilder().clearDeletionVector().build());
+        var physical = scan.toBuilder().clearDeletionVector();
+        if (scan.getSchemaEvolution().getColumnMappingsCount() > 0) {
+            requireAddition(file, split.getFileDetail().getPaimon(), primary);
+            physical.setSchemaEvolution(org.pangrova.protocol.v2.SchemaEvolution.getDefaultInstance());
+        }
+        PaimonExactSourceFileContract.requireScan(physical.build());
         if (scan.hasDeletionVector()) {
             if (!split.getFileDetail().getPaimon().getDeletionVectorsEnabled()) throw unsupported();
             PaimonMowExactSourceFileContract.requireSidecar(

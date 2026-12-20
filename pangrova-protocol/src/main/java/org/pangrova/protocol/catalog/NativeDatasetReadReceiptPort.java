@@ -158,18 +158,18 @@ public interface NativeDatasetReadReceiptPort {
 
     /** User intent. The ordinal belongs to the destination INSERT, never a physical field ID. */
     record BlobSlice(String column, long version, long stableRowId, long rangeOffset, OptionalLong requestedLength,
-            int ordinal) implements MediaSelection {
+            int ordinal, boolean externalReference) implements MediaSelection {
         public BlobSlice(String column, long version, long stableRowId, int ordinal) {
-            this(column, version, stableRowId, 0, OptionalLong.empty(), ordinal);
+            this(column, version, stableRowId, 0, OptionalLong.empty(), ordinal, false);
         }
 
         public BlobSlice(String column, long version, long stableRowId, long offset, long length, int ordinal) {
-            this(column, version, stableRowId, offset, OptionalLong.of(length), ordinal);
+            this(column, version, stableRowId, offset, OptionalLong.of(length), ordinal, false);
         }
 
         public BlobSlice {
             if (column == null || column.isBlank() || version <= 0 || stableRowId < 0 || ordinal < 0
-                    || rangeOffset < 0 || (requestedLength.isEmpty() && rangeOffset != 0)) {
+                    || rangeOffset < 0 || (requestedLength.isEmpty() && (rangeOffset != 0 || externalReference))) {
                 throw new IllegalArgumentException("Invalid BLOB_SLICE coordinates");
             }
             if (requestedLength.isPresent()) {
@@ -190,6 +190,7 @@ public interface NativeDatasetReadReceiptPort {
             if (version != selected.getAcceptedSnapshot().getVersion() || stableRowId != selected.getStableRowId()
                     || !column.equals(selected.getFieldName()) || plan.getIsNull()
                     || !NativeLanceBlobCodec.isRetainedCopySource(selected, descriptor)
+                    || (externalReference && !NativeLanceBlobCodec.isRetainedReferenceSource(selected, descriptor))
                     || length <= 0 || length > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES
                     || rangeOffset > size || length > size - rangeOffset) {
                 return Optional.empty();

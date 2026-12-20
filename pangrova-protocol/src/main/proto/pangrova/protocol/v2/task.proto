@@ -61,6 +61,15 @@ message DataSplit {
   optional string lance_exact_table_root = 16;
   // Distinct read-only V161 owner. Never an instruction to resolve a new storage route.
   ExternalIcebergReadRegistration external_iceberg_read = 17;
+  // External APPEND requires independent proof of every member of its immutable read closure.
+  ExternalPaimonReadRegistration external_paimon_read = 18;
+}
+
+message ExternalPaimonReadRegistration {
+  string external_root = 1;
+  string registration_id = 2;
+  bytes registration_sha256 = 3;
+  bytes closure_sha256 = 4;
 }
 
 message ExternalIcebergReadRegistration {
@@ -294,6 +303,25 @@ message ObjectStoreExecutionBinding {
   repeated QualifiedNativeIndexRead qualified_native_index_reads = 16;
   // Worker-local proof of the independently enrolled public S3 Blob result task.
   QualifiedLanceRetainedBlobResult qualified_lance_retained_blob_result = 17;
+  // Worker-local only. The registration role cannot mint row-read authority.
+  QualifiedExternalPaimonRead qualified_external_paimon_read = 18;
+  // Local only. Dedicated read admission over the original external Lance observation.
+  QualifiedExternalLanceRead qualified_external_lance_read = 19;
+}
+
+message QualifiedExternalLanceRead {
+  bytes task_sha256 = 1;
+  bytes scope_sha256 = 2;
+  bytes registration_sha256 = 3;
+  bytes evidence_sha256 = 4;
+  bytes closure_sha256 = 5;
+}
+
+message QualifiedExternalPaimonRead {
+  bytes task_sha256 = 1;
+  bytes scope_sha256 = 2;
+  bytes registration_sha256 = 3;
+  bytes closure_sha256 = 4;
 }
 
 message QualifiedLanceRetainedBlobResult {
@@ -579,6 +607,8 @@ message OriginalArrowRetainedMediaInput {
   string destination_column = 7;
   string source_hold_id = 8;
   string execution_id = 9;
+  // Explicit S3 same-parent reference. False always materializes the selected bytes.
+  bool external_reference = 10;
 }
 
 // One attempt's fixed, originally reserved immutable object slots. The

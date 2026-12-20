@@ -163,6 +163,13 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
     }
 
+    /** Verify the separate metadata-only external Lance OSS DDL against the live Coordinator. */
+    public static VerifiedRole verifiedExternalLanceOss(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.LANCE_OSS_EXTERNAL_REGISTRATION;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
     /** Verify one independent Native index retirement proof against the running Coordinator artifact. */
     public static VerifiedRole verifiedNativeIndexRetirement(Path key, Path manifest, Path coordinator)
             throws IOException, GeneralSecurityException {

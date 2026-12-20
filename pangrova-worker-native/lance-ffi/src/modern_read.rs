@@ -71,6 +71,8 @@ pub(crate) struct AuthorizedBase {
 pub(crate) enum ReadMembership {
     /// Exact existing Pangrova accepted source membership path and intent tag.
     CatalogV1 { id: String, schema_sha256: [u8; 32] },
+    /// Separately authorized, externally retained observation, never an accepted write membership.
+    Observed { id: String, version: u64, schema_sha256: [u8; 32] },
     /// Private official Lance15 semantic schema contract. The caller must already possess the
     /// accepted manifest and exact object inventory; no public catalog or ABI
     /// creates this variant yet.
@@ -86,7 +88,7 @@ pub(crate) enum ReadMembership {
 impl ReadMembership {
     fn id(&self) -> &str {
         match self {
-            Self::CatalogV1 { id, .. } | Self::CatalogV3 { id, .. } => id,
+            Self::CatalogV1 { id, .. } | Self::CatalogV3 { id, .. } | Self::Observed { id, .. } => id,
             #[cfg(all(test, feature = "schema-fixtures"))]
             Self::SdkFixture(id) => id,
         }
@@ -109,6 +111,14 @@ impl ReadMembership {
                     return Err(invalid(
                         "Manifest path differs from existing accepted membership",
                     ));
+                }
+            }
+            Self::Observed { id, version, .. } => {
+                let versions = dataset_root.clone().join("_versions");
+                if id.is_empty() || *version == 0
+                    || (*manifest_path != versions.clone().join(format!("{version}.manifest"))
+                        && *manifest_path != versions.join(format!("{:020}.manifest", !*version))) {
+                    return Err(invalid("External manifest path differs from the observed version"));
                 }
             }
             #[cfg(all(test, feature = "schema-fixtures"))]
@@ -134,9 +144,18 @@ impl ReadMembership {
             }
             #[cfg(all(test, feature = "schema-fixtures"))]
             Self::SdkFixture(_) => return Ok(()),
+            Self::Observed { version, .. } => {
+                if manifest.version != *version || manifest.branch.is_some() || manifest.index_section.is_some()
+                    || !manifest.base_paths.is_empty() || manifest.has_managed_blobs()
+                    || manifest.fragments.len() != 1 || manifest.fragments.iter().any(|f|
+                        f.deletion_file.is_some() || f.has_spilled_row_lineage() || !f.overlays.is_empty()
+                            || f.files.len() != 1 || f.files[0].base_id.is_some()) {
+                    return Err(invalid("External observation requires its original plain partition"));
+                }
+            }
         }
         match self {
-            Self::CatalogV1 { schema_sha256, .. } => {
+            Self::CatalogV1 { schema_sha256, .. } | Self::Observed { schema_sha256, .. } => {
                 // Existing V1 membership freezes the legacy ordinary schema.
                 // Its metadata-free digest is never a semantic Blob identity.
                 let schema = Schema::from(&manifest.schema);
@@ -1105,7 +1124,8 @@ impl SnapshotReadSession {
         if let Some(task) = joined {
             require_joined_read_sources(task, &input.manifest, input.objects.values())?;
         }
-        let ReadMembership::CatalogV1 { schema_sha256, .. } = &input.membership else {
+        let (ReadMembership::CatalogV1 { schema_sha256, .. }
+            | ReadMembership::Observed { schema_sha256, .. }) = &input.membership else {
             return Err(invalid("Partition projection requires its catalog physical fence"));
         };
         let physical = *schema_sha256;

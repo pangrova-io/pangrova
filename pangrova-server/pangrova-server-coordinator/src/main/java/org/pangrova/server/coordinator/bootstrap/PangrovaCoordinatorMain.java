@@ -60,7 +60,7 @@ public final class PangrovaCoordinatorMain {
         var exactStage = CoordinatorExactStageReleaseDeployment.load(args, coordinator);
         return new TrustedCoordinatorRelease(java.util.Optional.empty(), datasets,
                 java.util.Optional.ofNullable(roles.get(TrustedReleaseRole.REALTIME_HISTORY_READ)), events,
-                java.util.Optional.empty(), TrustedExternalLanceRegistration.unavailable(),
+                java.util.Optional.empty(), TrustedExternalLanceRegistration.load(args, coordinator),
                 TrustedExternalTableMetadataRelease.load(args, coordinator), exactStage);
     }
 
@@ -254,6 +254,14 @@ public final class PangrovaCoordinatorMain {
         datasets.icebergEqualityPolicy(java.util.stream.Stream.concat(
                 originalProofs.stream(), release.exactStage().stream().map(TrustedExactStageRelease::verified)))
                 .ifPresent(bootstrap::configureIcebergEqualityRead);
+        datasets.externalLanceRead().map(role -> org.pangrova.protocol.catalog.ExternalLanceReadQualification
+                .decode(role.externalLanceReadReport(), role.acceptance().cohorts(),
+                        role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256()))
+                .ifPresent(bootstrap::configureExternalLanceRead);
+        datasets.externalPaimonRead().map(role -> org.pangrova.protocol.catalog.ExternalPaimonReadQualification
+                .decode(role.externalPaimonReadReport(), role.acceptance().cohorts(),
+                        role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256()))
+                .ifPresent(bootstrap::configureExternalPaimonRead);
         datasets.icebergMixedPolicy(java.util.stream.Stream.concat(
                 originalProofs.stream(), release.exactStage().stream().map(TrustedExactStageRelease::verified)))
                 .ifPresent(bootstrap::configureIcebergMixedRead);
@@ -299,7 +307,8 @@ public final class PangrovaCoordinatorMain {
                 datasets.singletonTerminalExport(),
                 datasets.terminalExport(),
                 datasets.computeExport(), datasets.publicMaterialized(), datasets.paimonOssLogicalRead(),
-                datasets.retainedOssBlob(), datasets.scalarPublication().map(pair -> pair.producer()),
+                datasets.externalPaimonRead(), datasets.externalLanceRead(), datasets.retainedOssBlob(),
+                datasets.scalarPublication().map(pair -> pair.producer()),
                 datasets.scalarRead(), datasets.searchPublication().map(pair -> pair.producer()), datasets.searchRead(),
                 events.initializeS3(), events.initializeOss(),
                 events.publishS3()).flatMap(java.util.Optional::stream).toList();

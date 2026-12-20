@@ -243,8 +243,10 @@ public final class CompilationPhase implements QueryExecutionPhase {
                 org.pangrova.connector.api.metadata.table.ConnectorReadSelection>();
         for (var source : protectedPlan.splitSources()) {
             var selected = source.readBinding();
-            if (selected.isPresent() && org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot
-                    .isExternalRead(selected.orElseThrow())) {
+            if (selected.isPresent() && (org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot
+                    .isExternalRead(selected.orElseThrow())
+                    || org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery
+                            .isExternalRead(selected.orElseThrow()))) {
                 var table = source.relationAuthority().base();
                 var binding = selected.orElseThrow();
                 var previous = bindings.putIfAbsent(table, binding);

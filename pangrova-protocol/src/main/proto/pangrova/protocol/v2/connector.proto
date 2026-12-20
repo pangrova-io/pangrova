@@ -303,6 +303,21 @@ message ScanPartitionDetail {
   // Absence means unproved, including external deletion carriers. This
   // does not replace physical_rows or authorize a physical read range.
   optional uint64 visible_rows = 7;
+  // Mutually exclusive with accepted_snapshot. Never grants managed ownership.
+  ExternalLanceReadRegistration external_lance = 8;
+}
+
+message ExternalLanceReadRegistration {
+  CatalogExecutionBinding catalog = 1;
+  string tenant_id = 2;
+  string external_root = 3;
+  string dataset_uri = 4;
+  uint64 version = 5;
+  string registration_id = 6;
+  bytes registration_sha256 = 7;
+  bytes evidence_sha256 = 8;
+  bytes closure_sha256 = 9;
+  bytes exact_revision_scope_sha256 = 10;
 }
 
 // Source-relative path is supplied by the format-selected partition. The
@@ -613,6 +628,8 @@ enum LanceBlobPlacement {
   LANCE_BLOB_PLACEMENT_DEDICATED = 3;
   LANCE_BLOB_PLACEMENT_MANAGED = 4;
   LANCE_BLOB_PLACEMENT_MANAGED_WITH_BASE = 5;
+  // An exact prior member of this same table, never a caller-supplied URI.
+  LANCE_BLOB_PLACEMENT_EXTERNAL = 6;
 }
 
 // Root-relative descriptor, not storage access authority or a public URI.
@@ -623,6 +640,8 @@ message LanceBlobDescriptor {
   uint64 object_offset = 4;
   uint64 length = 5;
   optional uint64 expected_object_bytes = 6;
+  // Only EXTERNAL. Binds the original canonical LanceReadObjectReceipt, including the version.
+  Checksum retained_receipt_sha256 = 7;
 }
 message LanceBlobPlanResult {
   Checksum selection_sha256 = 1;

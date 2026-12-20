@@ -161,6 +161,26 @@ public final class WorkerTaskBootstrap {
                     tm.currentAdmissionOwner(), enrollment.originalRead()));
         });
         installIcebergEqualityReadQualification(refs, ordinaryFileOwner, tm);
+        refs.externalLanceRead().ifPresent(role -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native external Lance READ owner");
+            }
+            var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                    refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installExternalLanceRead(
+                    new org.pangrova.worker.catalog.NativeExternalLanceRead(
+                            tm.currentAdmissionOwner(), role, actual, reporter::requireExternalIcebergProof));
+        });
+        refs.externalPaimonRead().ifPresent(role -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native external Paimon READ owner");
+            }
+            var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                    refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installExternalPaimonRead(
+                    new org.pangrova.worker.catalog.NativeExternalPaimonRead(
+                            tm.currentAdmissionOwner(), role, actual, reporter::requireExternalIcebergProof));
+        });
         refs.icebergMixedRead().ifPresent(role -> {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No original registered Native Iceberg mixed READ owner");

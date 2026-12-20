@@ -298,6 +298,40 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Installs only independently accepted external read evidence on the original packaged Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedExternalLanceRead(
+            org.pangrova.protocol.catalog.ExternalLanceReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("external Lance READ requires registered catalog control and mTLS");
+            }
+            refs.installExternalLanceRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Installs only independently accepted external read evidence on the original packaged Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedExternalPaimonRead(
+            org.pangrova.protocol.catalog.ExternalPaimonReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("external Paimon READ requires registered catalog control and mTLS");
+            }
+            refs.installExternalPaimonRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Installs only independently accepted mixed-read evidence on the original packaged Worker. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedIcebergMixedRead(

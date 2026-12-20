@@ -2,6 +2,8 @@ package org.pangrova.testing.integration.e2e.index.vector;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.testing.integration.e2e.index.NativeIndexE2ETestBase.QueryEvidence;
 import org.pangrova.testing.integration.e2e.index.VectorIndexChecks;
 import org.pangrova.testing.integration.e2e.speculation.IndependentAnnScope;
@@ -11,6 +13,7 @@ import org.pangrova.types.value.ColumnValue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -52,10 +55,73 @@ class NativeVectorLifecycleE2ETest extends ContainerTestBase {
         });
     }
 
+    @Test
+    void appendedVectorsJoinPublishedBaseAndNewSegmentsBeforeGlobalRerank() throws Exception {
+        IndependentAnnScope.run(scope -> {
+            populate(scope);
+            var checks = scope.enroll();
+            verifyAppend(scope, checks, "HNSW", "'ef_search'='100'", ROWS);
+            verifyAppend(scope, checks, "IVF_PQ",
+                    "'coarse_clusters'='4','nprobes'='4','pq_subvectors'='8','pq_bits_per_code'='8'", ROWS + 100);
+        }, true);
+    }
+
+    private static void verifyAppend(IndependentAnnScope scope, VectorIndexChecks checks, String algorithm,
+            String options, int before) throws Exception {
+        String index = "idx_append_" + algorithm.toLowerCase(java.util.Locale.ROOT);
+        scope.execute("CREATE INDEX " + index + " ON " + TABLE
+                + "(embedding) USING VECTOR WITH ('algorithm'='" + algorithm + "','metric'='L2'," + options + ")");
+        var initial = checks.awaitPublishedVectorIndex(index, TABLE);
+        var base = segments(initial);
+        assertThat(base).hasSize(before / 100);
+        append(scope, new Random(before), before, before + 100);
+        org.awaitility.Awaitility.await("automatic forward " + algorithm + " publication")
+                .atMost(Duration.ofSeconds(165)).pollInterval(Duration.ofSeconds(1)).until(() -> {
+                    var current = checks.findIndex(index, TABLE);
+                    return current.generation() > initial.descriptor().generation()
+                            && current.state() == IndexState.READY;
+                });
+        var next = checks.awaitPublishedVectorIndex(index, TABLE);
+        assertThat(next.descriptor().indexId()).isEqualTo(initial.descriptor().indexId());
+        assertThat(next.manifest().sourceSnapshot()).isNotEqualTo(initial.manifest().sourceSnapshot());
+        assertThat(next.manifest().manifestSha256()).isNotEqualTo(initial.manifest().manifestSha256());
+        var current = segments(next);
+        assertThat(current).hasSize(base.size() + 1).containsAllEntriesOf(base);
+        var all = scope.executeObserved("SELECT id, embedding FROM " + TABLE);
+        assertDatasetSnapshot(all, next);
+        var stored = all.rows().stream().collect(Collectors.toMap(
+                row -> ((Number) row.getRaw("id")).longValue(),
+                row -> ((ColumnValue.VectorValue) row.get("embedding")).value()));
+        assertThat(stored).hasSize(before + 100);
+        for (long id : new long[]{1L, before + 1L}) {
+            var point = stored.get(id);
+            var observed = scope.executeObserved(search(point));
+            assertDatasetSnapshot(observed, next);
+            double threshold = checks.assertAnn(next, observed);
+            verifyRanking(stored, point, observed, threshold, algorithm);
+            assertThat(((Number) observed.rows().get(0).getRaw("id")).longValue()).isEqualTo(id);
+        }
+        LOG.info("event=vector_forward algorithm={} base={} current={} previous={} manifest={} job={}",
+                algorithm, base.size(), current.size(), initial.manifest().manifestSha256(),
+                next.manifest().manifestSha256(), next.manifest().jobId());
+        scope.execute("DROP INDEX " + index + " ON " + TABLE);
+    }
+
+    private static Map<String, String> segments(VectorIndexChecks.PublishedIndex index) {
+        return index.outputs().stream().filter(output -> output.objectRole().equals("RAW_VECTORS"))
+                .peek(output -> {
+                    assertThat(output.exactRevision()).isPresent();
+                    assertThat(output.rowCount()).isEqualTo(100);
+                }).collect(Collectors.toMap(GenerationOutput::sourceObjectId, GenerationOutput::checksumSha256));
+    }
+
     private static void populate(IndependentAnnScope scope) throws Exception {
         scope.execute("CREATE TABLE " + TABLE + " (id BIGINT, embedding VECTOR(" + DIMENSION + "))");
-        Random input = new Random(812_257);
-        for (int start = 0; start < ROWS; start += 100) {
+        append(scope, new Random(812_257), 0, ROWS);
+    }
+
+    private static void append(IndependentAnnScope scope, Random input, int offset, int end) throws Exception {
+        for (int start = offset; start < end; start += 100) {
             var insert = new StringBuilder("INSERT INTO ").append(TABLE).append(" VALUES ");
             for (int i = start; i < start + 100; i++) {
                 float[] coords = new float[DIMENSION];

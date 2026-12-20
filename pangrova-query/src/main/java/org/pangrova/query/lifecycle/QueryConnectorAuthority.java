@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.connector.api.metadata.ConnectorQueryCleanupResult;
 import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
 import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
+import org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -55,8 +56,13 @@ final class QueryConnectorAuthority implements ConnectorMetadataScope {
     synchronized void bindProtectedExternalReads(ExecutionAnchor journalAnchor,
             Map<QualifiedTableName, ConnectorReadSelection> reads) {
         if (isClosed() || protectedExternalReads != null || reads.isEmpty()
-                || reads.values().stream().anyMatch(selection -> !ExternalIcebergReadSnapshot.isExternalRead(selection)
-                        || selection.snapshotId().isEmpty() || selection.schemaIdentity().isEmpty()
+                || reads.values().stream().anyMatch(selection -> selection.snapshotId().isEmpty()
+                        || (ExternalRegistrationReadDiscovery.isExternalRead(selection)
+                                ? selection.schemaIdentity().isPresent()
+                                        || selection.declaration().declarationEvidence()
+                                        != org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT
+                                : !ExternalIcebergReadSnapshot.isExternalRead(selection)
+                                        || selection.schemaIdentity().isEmpty())
                         || selection.physicalOwner().isPresent() || selection.statisticsVersion().isPresent())) {
             throw new SecurityException("Cannot change the original policy-protected external Iceberg selections");
         }
@@ -95,7 +101,8 @@ final class QueryConnectorAuthority implements ConnectorMetadataScope {
         }
         var match = matches.get(0);
         if (snapshot <= 0 || match.getValue().snapshotId().orElse(0) != snapshot
-                || !ExternalIcebergReadSnapshot.hasRegistration(match.getValue(), registrationSha256)) {
+                || (!ExternalIcebergReadSnapshot.hasRegistration(match.getValue(), registrationSha256)
+                        && !ExternalRegistrationReadDiscovery.hasRegistration(match.getValue(), registrationSha256))) {
             throw new SecurityException("Issued external Iceberg source changed its snapshot or registration");
         }
         return match.getKey();

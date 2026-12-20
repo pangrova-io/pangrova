@@ -789,9 +789,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
-    CatalogControlLease leaseExternalIcebergOssRead(org.pangrova.protocol.v2.TaskRequest original,
+    CatalogControlLease leaseExternalOssRead(org.pangrova.protocol.v2.TaskRequest original,
             org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner) {
-        return catalogs.leaseExternalIcebergOssRead(original, selected, requireOriginalOwner);
+        return catalogs.leaseExternalOssRead(original, selected, requireOriginalOwner);
     }
 
     /** Lease the original catalog for a public retained result after its read owner confirms admission. */

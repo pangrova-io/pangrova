@@ -31,6 +31,25 @@ public record TrustedExternalLanceRegistration(Optional<TrustedReleaseEvidence.V
         }
     }
 
+    /** The original signed registration release and observation grant remain independent from read enrollment. */
+    static TrustedExternalLanceRegistration load(String[] args, java.nio.file.Path coordinator)
+            throws java.io.IOException, java.security.GeneralSecurityException {
+        var key = org.pangrova.server.bootstrap.VerifiedRoleDeployment.argument(
+                args, "--external-lance-trust-key");
+        var manifest = org.pangrova.server.bootstrap.VerifiedRoleDeployment.argument(
+                args, "--external-lance-release");
+        var grant = org.pangrova.server.bootstrap.VerifiedRoleDeployment.argument(
+                args, "--external-lance-observation-budget");
+        if (key.isEmpty() && manifest.isEmpty() && grant.isEmpty()) return unavailable();
+        if (key.isEmpty() || manifest.isEmpty() || grant.isEmpty()) {
+            throw new IllegalArgumentException("External Lance registration lacks its signed release or budget");
+        }
+        var evidence = org.pangrova.server.bootstrap.VerifiedRoleDeployment.verifiedExternalLanceOss(
+                key.orElseThrow(), manifest.orElseThrow(), coordinator);
+        return new TrustedExternalLanceRegistration(Optional.empty(), 0, Optional.of(new OssEvidence(evidence,
+                TrustedExternalTableMetadataRelease.readObservationBudget(grant.orElseThrow()))));
+    }
+
     public static TrustedExternalLanceRegistration unavailable() {
         return new TrustedExternalLanceRegistration(Optional.empty(), 0);
     }

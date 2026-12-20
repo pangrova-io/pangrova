@@ -86,7 +86,8 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
         }
         var receipt = known.orElseThrow(() -> new IllegalArgumentException("Missing nonempty Paimon original parent"));
         var accepted = receipt.accepted();
-        if (!expected.equals(accepted.root()) || planned.snapshotId() != accepted.snapshot()
+        if ((!expected.equals(accepted.root()) && !expected.followsOriginal(accepted.root()))
+                || planned.snapshotId() != accepted.snapshot()
                 || !planned.revision().equals(accepted.revision())) {
             throw new IllegalArgumentException("Paimon accepted reference is not the originally planned parent");
         }

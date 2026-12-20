@@ -352,7 +352,7 @@ fn read_selected(fixture: &Fixture, retained: &Retained, columns: &[&str]) -> Ve
     let mut receipts = retained.receipts.clone();
     receipts.physical_projection = columns.iter().copied().chain(std::iter::once(ROW_POSITION))
         .map(str::to_owned).collect();
-    let partition = ScanPartitionDetail { partition_id, physical_rows: ROWS,
+    let partition = ScanPartitionDetail { external_lance: None, partition_id, physical_rows: ROWS,
         manifest_sha256: retained.reference.manifest_sha256.clone(),
         physical_schema_sha256: retained.reference.physical_schema_sha256.clone(),
         accepted_snapshot: Some(retained.reference.clone()), exact_read_receipts: Some(receipts),

@@ -138,7 +138,7 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
     let partitions = page.partitions.into_iter().map(|entry| Partition {
         partition_id: entry.partition_id, physical_rows: entry.physical_rows,
         manifest_sha256: manifest.clone(), physical_schema_sha256: reference.physical_schema_sha256.clone(),
-        accepted_snapshot: Some(reference.clone()), exact_read_receipts: None,
+        accepted_snapshot: Some(reference.clone()), exact_read_receipts: None, external_lance: None,
         visible_rows: entry.visible_rows,
     }).collect();
     Ok(Page {
@@ -235,7 +235,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
                 manifest_sha256: Some(checksum(&manifest)),
                 physical_schema_sha256: Some(checksum(&schema)),
                 accepted_snapshot: Some(reference.clone()),
-                exact_read_receipts: None,
+                exact_read_receipts: None, external_lance: None,
                 visible_rows: manifest_inline_visibility.then(|| {
                     crate::row_visibility::manifest_partition_visible_rows(
                         fragment, dataset.manifest().version, &metadata)

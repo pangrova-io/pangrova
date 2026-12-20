@@ -44,6 +44,20 @@ public final class PaimonExternalTableMetadataFormat implements ExternalTableMet
                 snapshot.uuid(), List.of(object.receipt(), schemaObject.receipt()));
     }
 
+    @Override
+    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection bindExternalPaimon(
+            org.pangrova.connector.api.metadata.ExternalPaimonReadSnapshot original, MetadataReader reader)
+            throws IOException {
+        return PaimonExternalReadPlanner.bind(original, reader).selection();
+    }
+
+    @Override
+    public FrozenRead planExternalPaimon(org.pangrova.connector.api.metadata.ExternalPaimonReadSnapshot original,
+            org.pangrova.connector.api.metadata.SourceCatalogDeclaration catalog, MetadataReader reader,
+            org.pangrova.connector.api.metadata.SplitPlanningBudget budget) throws IOException {
+        return PaimonExternalReadPlanner.plan(original, catalog, reader, budget);
+    }
+
     private static String tableRoot(Selection selection) {
         var path = new Path(selection.metadataUri());
         var directory = path.getParent();

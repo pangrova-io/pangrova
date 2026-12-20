@@ -133,8 +133,19 @@ final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
         var active = FileEntry.mergeEntries(PaimonFilesReadBinder.entries(table, manifests));
         var groups = groupFiles(table, active, files, partitions, this::checkpoint);
         budget.check(groups.size());
+        PaimonFilesReadContext.Schema earlier = null;
         for (var group : groups.entrySet()) {
             var context = common.toBuilder();
+            if (group.getValue().stream().anyMatch(file -> file.schemaId() != snapshot.schemaId())) {
+                if (earlier == null) {
+                    var prior = table.schemaManager().schema(0);
+                    PaimonPublishedAddition.require(table.location().toString(), prior, bound.schema());
+                    earlier = PaimonFilesReadContext.Schema.newBuilder().setSchemaId(0)
+                            .setSchemaJson(PaimonFilesReadBinder.schemaDeclaration(prior,
+                                    partitions ? table.coreOptions().partitionDefaultName() : null)).build();
+                }
+                context.addSchemas(earlier);
+            }
             for (var file : group.getValue()) {
                 checkpoint();
                 context.addFiles(PaimonFilesReadContext.FileSelection.newBuilder().setFileUri(file.uri())
@@ -160,7 +171,10 @@ final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
         for (var file : active) {
             checkpoint.run();
             if (file.kind() != FileKind.ADD) continue;
-            if (file.entry().file().schemaId() != table.schema().id()
+            boolean prior = table.schema().id() == 1 && file.entry().file().schemaId() == 0
+                    && PaimonFixedPrimaryKeyCompaction.supports(table)
+                    && table.location().toString().startsWith("s3://");
+            if ((!prior && file.entry().file().schemaId() != table.schema().id())
                     || file.entry().file().externalPath().isPresent()) {
                 throw new IOException("Paimon metadata requires the exact retained root and original schema");
             }

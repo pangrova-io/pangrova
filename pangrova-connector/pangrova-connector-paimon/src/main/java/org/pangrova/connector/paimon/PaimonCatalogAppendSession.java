@@ -135,8 +135,15 @@ public final class PaimonCatalogAppendSession {
                 authority.parent().members(plan, proof.accepted()).iterator()));
         // A field-identical caller schema can still carry different runtime options. For a nonempty parent
         // the authenticated original schema object is authoritative for both decoding and new writes.
-        TableSchema decoder = prior.isEmpty() ? schema : originalSchema(head, plan.root(), parent,
+        var source = accepted.map(value -> value.accepted().root()).orElse(plan.root());
+        TableSchema existing = prior.isEmpty() ? schema : originalSchema(head, source, parent,
                 prior.orElseThrow(), location, stores, closureBudget);
+        boolean adding = plan.root().followsOriginal(source);
+        if (adding) {
+            if (issued != IssuedMode.FIXED) throw new IllegalArgumentException("Expected fixed Paimon INSERT");
+            PaimonPublishedAddition.require(head.tableRoot(), existing, schema);
+        }
+        TableSchema decoder = adding ? schema : existing;
         var commitPlan = new PaimonPreparedAppendCommit.Plan(head, parent.snapshotUuid(),
                 plan.root().schemaFingerprint(), plan.fingerprint(), closureBudget, parent.compactionHistory());
         try (var io = owned(stores, owner -> PaimonSharedObjectFileIO.staging(plan, parent, prior,
@@ -152,6 +159,7 @@ public final class PaimonCatalogAppendSession {
                     }
                     for (var worker : original) io.admitVerified(worker.slot(), worker.receipt().object());
                 } else if (issued == IssuedMode.FIXED) {
+                    if (adding) seedOriginalSchema(io, decoder, head);
                     admitFixed(plan, decoder, fixed, io, messages, parent, limits.fileBytes());
                 }
                 if (head.snapshotId() == 0 && issued != IssuedMode.FIXED) {
@@ -320,7 +328,15 @@ public final class PaimonCatalogAppendSession {
             PaimonOriginalAppendParent parent, long logicalRowLimit) throws IOException {
         var table = FileStoreTableFactory.create(io, new Path(plan.root().scope().tableRoot()), decoder,
                 environment(parent, null));
-        var sequences = PaimonFixedPrimaryKeyWriteEffect.parentSequences(table, parent.load(), io, () -> {});
+        var original = parent.load();
+        var source = table;
+        if (original.isPresent() && original.orElseThrow().schemaId() != decoder.id()) {
+            var before = table.schemaManager().schema(original.orElseThrow().schemaId());
+            PaimonPublishedAddition.require(plan.root().scope().tableRoot(), before, decoder);
+            source = FileStoreTableFactory.create(io, new Path(plan.root().scope().tableRoot()), before,
+                    environment(parent, null));
+        }
+        var sequences = PaimonFixedPrimaryKeyWriteEffect.parentSequences(source, original, io, () -> {});
         var effects = worker.receipt().results();
         for (int i = 0; i < messages.size(); i++) {
             var expected = effects.get(i).primaryKeyEffect();

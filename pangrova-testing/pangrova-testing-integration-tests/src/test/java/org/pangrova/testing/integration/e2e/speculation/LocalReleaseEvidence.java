@@ -30,6 +30,7 @@ enum LocalReleaseEvidence {
     PAIMON_WRITE("paimon-write"),
     ICEBERG_WRITE("iceberg-write"),
     EXTERNAL_METADATA("external-metadata"),
+    EXTERNAL_LANCE("external-lance"),
     REALTIME("realtime"),
     ORIGINAL_RESULT("original-result");
 

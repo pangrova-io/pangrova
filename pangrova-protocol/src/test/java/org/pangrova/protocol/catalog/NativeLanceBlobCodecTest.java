@@ -236,6 +236,7 @@ class NativeLanceBlobCodecTest {
                         .setRelativePath("_blobs/media.blob").setObjectOffset(0).setLength(11)).build();
         var originalPayload = NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan, exact);
         verifyRetainedBlobResult(snapshot, selection, plan, originalPayload);
+        verifyExternalCarrier(snapshot, selection, plan, originalPayload);
         var media = org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.newBuilder()
                 .setSelection(selection).setOriginalPlan(plan).setPayload(originalPayload)
                 .setDestinationColumn("payload").setExecutionId("query").setRangeOffset(2).setRangeLength(7)
@@ -288,6 +289,31 @@ class NativeLanceBlobCodecTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("descriptor DATA receipt");
         assertThatThrownBy(() -> OriginalArrowInputAllocationCodec.attachRetainedMedia(write,
                 inline.toBuilder().setRangeLength(3).build())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static void verifyExternalCarrier(AcceptedSourceSnapshot snapshot,
+            org.pangrova.protocol.v2.LanceBlobSelection selection, LanceBlobPlanResult plan,
+            org.pangrova.protocol.v2.LanceReadObjectReceipt original) {
+        var external = plan.getBlobDescriptor().toBuilder()
+                .setPlacement(LanceBlobPlacement.LANCE_BLOB_PLACEMENT_EXTERNAL)
+                .setRetainedReceiptSha256(ProtocolChecksums.sha256(original.toByteArray())).build();
+        var observed = plan.toBuilder().setBlobDescriptor(external).build();
+        NativeLanceBlobCodec.requirePlan(selection, observed);
+        NativeLanceBlobCodec.requirePayload(snapshot, external, original);
+        assertThat(NativeLanceBlobCodec.isRetainedCopySource(selection, external)).isFalse();
+        verifyRetainedBlobResult(snapshot, selection, observed, original);
+        var replacement = original.toBuilder().setRevision(original.getRevision().toBuilder()
+                .setVersionId("payload-v2")).build();
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requirePayload(snapshot, external, replacement))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("immutable receipt");
+        for (var invalid : List.of(external.toBuilder().clearRetainedReceiptSha256(),
+                external.toBuilder().setPlacement(LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED),
+                external.toBuilder().setRelativePath("data/input.lance"), external.toBuilder().setBaseId(0),
+                external.toBuilder().setLength(0))) {
+            assertThatThrownBy(() -> NativeLanceBlobCodec.requirePlan(selection,
+                    observed.toBuilder().setBlobDescriptor(invalid).build()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     private static void verifyRetainedBlobResult(AcceptedSourceSnapshot snapshot,

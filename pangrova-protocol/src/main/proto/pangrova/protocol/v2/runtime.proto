@@ -167,6 +167,21 @@ message LanceExternalManifestObservationResult {
   Checksum physical_schema_sha256 = 4;
   uint64 row_count = 5;
   repeated string required_relative_paths = 6;
+  // Absent for metadata-only shapes outside the single-fragment primitive read boundary.
+  LanceExternalReadDeclaration read_declaration = 7;
+}
+
+message LanceExternalReadDeclaration {
+  uint64 partition_id = 1;
+  string data_relative_path = 2;
+  repeated LanceExternalReadField fields = 3;
+}
+
+message LanceExternalReadField {
+  int32 field_id = 1;
+  string name = 2;
+  string sql_type = 3;
+  bool nullable = 4;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This

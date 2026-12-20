@@ -115,6 +115,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.IcebergOriginalWriteIntent",
             "org.pangrova.protocol.catalog.IcebergOriginalWriteParent",
             "org.pangrova.protocol.catalog.IcebergTaskReadAccess",
+            "org.pangrova.protocol.catalog.LanceBlobRetention",
             "org.pangrova.protocol.catalog.LanceCompactionAuthority",
             "org.pangrova.protocol.catalog.LanceCompactionCatalogFormat",
             "org.pangrova.protocol.catalog.LanceCompactionFinalAssignment",

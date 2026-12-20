@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     canonical::pangrova::protocol::v2::{
         checksum::Algorithm, Checksum, LanceExternalManifestObservationRequest,
-        LanceExternalManifestObservationResult,
+        LanceExternalManifestObservationResult, LanceExternalReadDeclaration, LanceExternalReadField,
     },
     modern_read_ffi::{ffi, runtime},
     modern_storage_ffi::{into_c_buffer, LanceCBuffer},
@@ -99,7 +99,39 @@ async fn observe(request: LanceExternalManifestObservationRequest)
             return Err("External transaction dependency exceeds its inventory bound".into());
         }
     }
+    // Only publish a readable shape if the SDK proves a nonempty, single-file,
+    // flat partition. Other registered observations remain metadata only.
+    let read_declaration = (|| {
+        use arrow_schema::DataType;
+        if !(1..=1_048_576).contains(&rows) || manifest.fragments.len() != 1
+            || !(1..=256).contains(&schema.fields.len()) { return None; }
+        let fragment = manifest.fragments.first()?;
+        if fragment.id >= u64::from(u32::MAX) || !fragment.overlays.is_empty()
+            || fragment.files.len() != 1 { return None; }
+        let file = fragment.files.first()?;
+        if !file.path.ends_with(".lance") || file.fields.len() != schema.fields.len() { return None; }
+        let mut fields = Vec::new();
+        let mut names = BTreeSet::new();
+        for (index, column) in schema.fields.iter().enumerate() {
+            let name = column.name();
+            let field_id = manifest.schema.fields.get(index)?.id;
+            if field_id < 0 || file.fields[index] != field_id || name.is_empty() || name.len() > 128
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || name.as_bytes()[0].is_ascii_digit() || !names.insert(name.to_ascii_lowercase()) {
+                return None;
+            }
+            let sql_type = match column.data_type() {
+                DataType::Boolean => "BOOLEAN", DataType::Int32 => "INTEGER", DataType::Int64 => "BIGINT",
+                DataType::Float64 => "DOUBLE", DataType::Utf8 => "VARCHAR", _ => return None,
+            };
+            fields.push(LanceExternalReadField { field_id, name: name.clone(),
+                sql_type: sql_type.into(), nullable: column.is_nullable() });
+        }
+        Some(LanceExternalReadDeclaration { partition_id: fragment.id,
+            data_relative_path: format!("data/{}", file.path), fields })
+    })();
     let result = LanceExternalManifestObservationResult {
+        read_declaration,
         version: request.version,
         manifest_relative_path: request.manifest_relative_path,
         manifest_sha256: Some(digest(observed_digest)),
@@ -166,6 +198,11 @@ mod tests {
             }).await.unwrap();
             assert_eq!(actual.version, version);
             assert_eq!(actual.row_count, 2);
+            let declared = actual.read_declaration.unwrap();
+            assert_eq!(declared.fields.len(), 1);
+            assert_eq!(declared.fields[0].name, "id");
+            assert_eq!(declared.fields[0].sql_type, "BIGINT");
+            assert!(actual.required_relative_paths.contains(&declared.data_relative_path));
             assert!(actual.required_relative_paths.iter().any(|p| p.starts_with("data/")));
             assert!(actual.required_relative_paths.iter().all(|p| root.join(p).is_file()));
             assert_eq!(actual.physical_schema_sha256.unwrap().digest.len(), 32);

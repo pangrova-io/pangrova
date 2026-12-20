@@ -565,6 +565,25 @@ final class LeafStageDispatcher {
     private Optional<java.util.function.Predicate<WorkerInfo>> retainedFormatPlacement(
             LeafDispatch input, PreparedDispatch prepared, int partition) {
         var splits = prepared.partitionedSplits().get(partition);
+        if (splits.stream().anyMatch(split -> split.getFileDetail().getScanPartition().hasExternalLance())) {
+            if (input.writeConfig() != null || input.indexReadWorker().isPresent() || splits.size() != 1
+                    || !input.boundPlan().operatorBindings().isEmpty()
+                    || !(input.execution() instanceof StageExecutionContext.Live)) {
+                throw new IllegalArgumentException("External Lance requires its own original SELECT stage");
+            }
+            return Optional.of(worker -> retainedReadPlacement.supportsExternalLanceRead(
+                    input.session().tenantId(), worker));
+        }
+        if (splits.stream().anyMatch(split -> split.hasExternalPaimonRead())) {
+            if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                    || !input.boundPlan().operatorBindings().isEmpty()
+                    || !(input.execution() instanceof StageExecutionContext.Live)
+                    || splits.stream().anyMatch(split -> !split.hasExternalPaimonRead())) {
+                throw new IllegalArgumentException("External Paimon requires its own original SELECT stage");
+            }
+            return Optional.of(worker -> retainedReadPlacement.supportsExternalPaimonRead(
+                    input.session().tenantId(), worker));
+        }
         if (splits.stream().anyMatch(IcebergEqualityReadContract::isCandidate)) {
             if (input.writeConfig() != null || input.indexReadWorker().isPresent()
                     || !input.boundPlan().operatorBindings().isEmpty()) {
@@ -754,12 +773,13 @@ final class LeafStageDispatcher {
             input.synchronousInsert().ifPresent(proof -> proof.requireTask(request.taskRequest()));
             return request;
         }
-        boolean stableOss = taskSplits.stream()
-                .anyMatch(org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract::isCandidate);
-        if (stableOss && !retainedFormatPlacement(input, prepared, partition).orElseThrow().test(selectedWorker)) {
+        boolean lanceOssRead = taskSplits.stream().anyMatch(split ->
+                org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract.isCandidate(split)
+                        || org.pangrova.protocol.catalog.ExternalLanceReadQualification.isCandidate(split));
+        if (lanceOssRead && !retainedFormatPlacement(input, prepared, partition).orElseThrow().test(selectedWorker)) {
             throw new IllegalStateException("Original OSS target Worker is no longer qualified");
         }
-        var grant = stableOss ? limit.toBuilder().clearObjectStoreWriteBytes().build() : limit;
+        var grant = lanceOssRead ? limit.toBuilder().clearObjectStoreWriteBytes().build() : limit;
         return stampMaterialization(input.execution(), TaskRequestFactory.buildLeafTaskRequest(
                 new TaskRequestFactory.LeafTask(
                         input.execution(), prepared.stagePlan(),
