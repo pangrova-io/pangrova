@@ -19,7 +19,6 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.s3.LegacyMd5Plugin;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
@@ -124,9 +123,6 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
             if (closed) throw new IllegalStateException("Object store accessor factory is closed");
             var client = S3ClientRoutes.syncBuilder(profile.region(), profile.endpoint().isEmpty()
                             ? null : URI.create(profile.endpoint()), profile.isPathStyleAccess(), credentials(profile))
-                    // DeleteObjects requires a Content-MD5 of the serialized XML on some S3 endpoints.
-                    // Stored object integrity continues to use the independent SHA-256 receipt.
-                    .addPlugin(LegacyMd5Plugin.create())
                     .overrideConfiguration(config -> config.apiCallTimeout(limits.call())
                             .apiCallAttemptTimeout(limits.attempt())
                             .retryPolicy(S3VersionedObjectNamespace.requestSafeRetries())).build();

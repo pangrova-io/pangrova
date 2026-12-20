@@ -36,6 +36,14 @@ public class GovernanceStatementHandler {
         this.alerter = checkNotNull(alerter, "alerter must not be null");
     }
 
+    /** Bootstrap from the same authority that handles rule changes. Discovery owns its own finite scan. */
+    public int scheduleEnabledRules(CronScheduler scheduler) {
+        if (scheduler.usesDiscovery()) return 0;
+        var enabled = ruleStore.getAllEnabledRules();
+        enabled.forEach(scheduler::scheduleRule);
+        return enabled.size();
+    }
+
     public void handleCreateRule(DataQualityRule rule) {
         ruleStore.createRule(rule);
         LOG.info("event=quality_rule_created ruleName={} tableName={}",

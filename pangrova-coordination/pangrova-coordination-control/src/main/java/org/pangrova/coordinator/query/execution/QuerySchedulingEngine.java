@@ -743,7 +743,8 @@ final class QuerySchedulingEngine {
     org.pangrova.planner.analysis.FragmentedPlan ordinaryFragments(QuerySession session, PlannedQuery plan,
             org.pangrova.planner.analysis.SqlCompiler compiler, int workerCount) {
         boolean usesDefaultDrivers = !session.sessionProperties().containsKey("velox.max_drivers");
-        return compiler.fragmentQueryForCluster(plan, clusterParallelismLimit(workerCount),
+        int limit = deps.dagEngine().prefersSingleReadRoot(session, plan) ? 1 : clusterParallelismLimit(workerCount);
+        return compiler.fragmentQueryForCluster(plan, limit,
                 parallelism -> usesDefaultDrivers
                         ? deps.workerSelector().estimateMaximumTaskDrivers(workerCount, parallelism) : 0,
                 deps.dagEngine().supportsBroadcastExchange());

@@ -226,7 +226,7 @@ class StreamingGovernanceChainTest extends org.pangrova.server.coordinator.testi
         TagBasedSecurityPolicy policy = new TagBasedSecurityPolicy(
                 new InMemoryColumnMaskStore(), new InMemoryAuditConfigStore());
         return new GovernanceContext(new GovernanceDeps(
-                emitter, handler, policy, scheduler, ruleStore, new org.pangrova.governance.runtime.classification.ColumnTagService(
+                emitter, handler, policy, scheduler, new org.pangrova.governance.runtime.classification.ColumnTagService(
                         table -> tagTableIdentities.computeIfAbsent(table, ignored -> java.util.UUID.randomUUID()))));
     }
 

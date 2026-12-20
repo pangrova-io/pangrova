@@ -260,6 +260,24 @@ class S3ExpectedOwnerTlsTest {
     }
 
     @Test
+    void missingVersionHeaderCannotProveAnImmutableVersionOrAReplacedNullSlot() throws Exception {
+        try (var fixture = new Fixture(directory);
+                var namespace = S3VersionedObjectNamespace.takeOwnership(fixture.client(), fixture.location)) {
+            var original = namespace.firstPage("retired/", 10).versions().get(0);
+            var slot = new org.pangrova.filesystem.api.object.VersionedObjectNamespace.Version(
+                    original.scopeSha256(), original.key(), "null", false);
+            fixture.omitHeadVersion = true;
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> namespace.metadata(original))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("different object version");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> namespace.metadata(slot))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("different object version");
+            assertThat(fixture.versionQueries).containsExactly("versionId=" + VERSION, "versionId=null");
+            assertThat(fixture.calls).containsExactly("VERSIONS", "HEAD", "HEAD", "VERSIONS");
+            fixture.verifyOwner();
+        }
+    }
+
+    @Test
     void ordinaryVersionedNamespaceUsesTheSameOwnerIdentity() throws Exception {
         try (var fixture = new Fixture(directory);
                 var namespace = S3VersionedObjectNamespace.takeOwnership(fixture.client(), fixture.location)) {
@@ -292,6 +310,8 @@ class S3ExpectedOwnerTlsTest {
         private final List<String> owners = new CopyOnWriteArrayList<>();
         private final List<Boolean> signedOwners = new CopyOnWriteArrayList<>();
         private final List<S3UploadWire.Recorded> uploads = new CopyOnWriteArrayList<>();
+        private final List<String> versionQueries = new CopyOnWriteArrayList<>();
+        private volatile boolean omitHeadVersion;
         private volatile boolean deleted;
 
         Fixture(Path directory) throws Exception {
@@ -344,6 +364,10 @@ class S3ExpectedOwnerTlsTest {
                 switch (operation) {
                     case "HEAD" -> {
                         metadata(exchange);
+                        if (omitHeadVersion) {
+                            versionQueries.add(exchange.getRequestURI().getRawQuery());
+                            exchange.getResponseHeaders().remove("x-amz-version-id");
+                        }
                         exchange.getResponseHeaders().set("Content-Length", Long.toString(DATA.length));
                         exchange.getResponseHeaders().set("x-amz-checksum-sha256",
                                 java.util.Base64.getEncoder().encodeToString(Sha256Digests.sha256().digest(DATA)));

@@ -3,16 +3,30 @@
 `.github/workflows/ci.yml` owns execution and `.pangrova/scripts/ci_change_scope.py`
 owns PR classification and the Native platform matrix. Do not run every gate locally.
 
-## Selection
+## Local batches and remote checks
+
+Use the [development rule](development.md#selecting-validation) to schedule
+local checks. Contributors send affected paths, focused results and remaining
+test selections to one integration owner. Collect compatible selections into
+one run on the combined candidate before the final commit. Keep a separate
+run for each isolation requirement in [the build pipeline](build-pipeline.md#full-chain).
+
+Push the validated batch together. A PR update classifies the entire diff from
+the merge base, including deletions and renames. Even a final documentation
+commit can restart runtime checks when the PR contains code. Successive PR
+updates cancel superseded runs. Recheck the new head if the branch advances.
+Local evidence cannot satisfy a required remote job.
+
+## Remote selection
 
 | Change or event | Checks |
 |---|---|
 | Docs, rules, website or ordinary gate tooling PR | Repository checks for layout, tooling tests and syntax, environment paths, module manifest, SPI annotations, E2E truthfulness, doc references and behaviour, dev artifacts |
 | Published docs, website or site workflow PR | Repository checks plus the locked website build, image and link checks and TypeScript |
 | Lance SDK, ABI or protocol inputs | Runtime and Native checks plus the official SDK and ABI probes at the descriptor-verified revision |
-| Java runtime/test PR outside JNI, protocol and SPI owners | Above + Linux Native, JDK 17/21 daily tests, static analysis, same-source production full regression |
-| Native, Worker/JNI, protocol/SPI, packaging, build/config or unknown input PR | Above + all four Native platforms and ASan/UBSan |
-| Production, dependency or benchmark input PR | Above + TPC workload/evidence/transport contracts and JMH comparison |
+| Runtime PR, including Java source and tests | Repository and protocol checks, Iceberg SDK, Python SDK, Linux Native, JDK 17/21 daily tests, static analysis, same-source production full regression |
+| Native matrix selected, including Worker/JNI, protocol, packaging or unknown build inputs | Runtime checks plus the other three Native platforms and ASan/UBSan |
+| Performance selected, including production sources, dependencies and benchmark inputs | TPC workload/evidence/transport contracts and JMH comparison alongside the selected runtime checks |
 | Python SDK/package/tests/examples, SDK guides, Python SDK gate tooling | Python 3.10/3.12 source and installed-wheel contract checks in addition to any selected gates |
 | Protected-branch push or release | Full correctness chain regardless of diff |
 

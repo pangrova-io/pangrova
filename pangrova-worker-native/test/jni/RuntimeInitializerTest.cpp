@@ -12,12 +12,14 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <vector>
 
 #include <folly/String.h>
 
 #include "engine/resource/ExactParquetRangeCache.h"
+#include "engine/resource/WorkerCacheDirectory.h"
 #include "engine/resource/ExactSourceIdentityFixture.h"
 #include "engine/split/CopyFileCache.h"
 #include "jni/RuntimeInitializer.h"
@@ -558,6 +560,122 @@ TEST_F(RuntimeInitializerTest, ExactParquetRamRangesRequireTheCurrentOriginalVer
   EXPECT_EQ(out.front(), '!');
   EXPECT_EQ(reader.gets, 4);
   EXPECT_EQ(budget->activeReads(), 0);
+}
+
+TEST_F(RuntimeInitializerTest, SsdCheckpointExecutorSurvivesStartupRollbackAndReinitialization) {
+  NativeRuntimeConfig config;
+  enableTestArtifactCache(config);
+  const auto root = std::filesystem::path(config.artifact_cache_path);
+  config.ssd_cache_path = (root / "pages").string();
+  config.ssd_cache_bytes = 64L * 1024 * 1024;
+  config.ssd_shards = 1;
+  config.checkpoint_interval_bytes = 4L * 1024 * 1024;
+  config.artifact_cache_path = (root / "artifacts").string();
+  auto broken = config;
+  broken.artifact_cache_bytes = 0;  // Artifact configuration follows SSD installation.
+  EXPECT_THROW(initializeVeloxRuntime(broken), std::invalid_argument);
+  EXPECT_EQ(globalAsyncDataCache(), nullptr);
+  const auto checkpoint = std::filesystem::path(config.ssd_cache_path) / "pages-0.cpt";
+  ASSERT_TRUE(std::filesystem::is_regular_file(checkpoint));
+  EXPECT_GT(std::filesystem::file_size(checkpoint), 0);
+  initializeVeloxRuntime(config);
+  initializeVeloxRuntime(config);
+  ASSERT_NE(globalAsyncDataCache(), nullptr);
+  ASSERT_NE(globalAsyncDataCache()->ssdCache(), nullptr);
+  shutdownVeloxRuntime();
+  shutdownVeloxRuntime();
+  EXPECT_EQ(globalAsyncDataCache(), nullptr);
+  EXPECT_NO_THROW((void)pangrova::resource::WorkerCacheDirectory(config.ssd_cache_path));
+}
+
+TEST_F(RuntimeInitializerTest, ExactParquetSsdRejectsMisboundIntactCheckpointAndSharedDirectory) {
+  using namespace pangrova::resource;
+  NativeRuntimeConfig config;
+  enableTestArtifactCache(config);
+  const auto root = std::filesystem::path(config.artifact_cache_path);
+  const auto pages = root / "pages";
+  config.artifact_cache_path = (root / "artifacts").string();
+  std::filesystem::create_directory(config.artifact_cache_path);
+  config.max_memory_bytes = 1024L * 1024 * 1024;
+  config.ssd_cache_path = pages.string();
+  config.ssd_cache_bytes = 64L * 1024 * 1024;
+  config.ssd_shards = 1;
+  config.checkpoint_interval_bytes = 4L * 1024 * 1024;
+  std::filesystem::create_directory(pages);
+  std::filesystem::permissions(pages, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
+  EXPECT_THROW(initializeVeloxRuntime(config), std::invalid_argument);
+  EXPECT_TRUE(std::filesystem::is_empty(pages));
+  std::filesystem::permissions(pages, std::filesystem::perms::owner_all);
+  initializeVeloxRuntime(config);
+
+  const auto source = pangrova::split::requireExactSourceIdentity(pangrova::resource::test::fixture::qualified());
+  class Reader final : public ScopedObjectVersionReader {
+   public:
+    explicit Reader(const split::ExactSourceIdentity& source) : source_(source) {}
+    void readRange(uint64_t, uint64_t count, char* destination, const ScopedRangeReadContext& context) const override {
+      context.beforeCall();
+      ++gets;
+      std::fill_n(destination, count, 'x');
+    }
+    ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
+      context.beforeCall();
+      ++heads;
+      return {source_.provider_version, source_.size, std::chrono::sys_seconds{}, std::nullopt};
+    }
+    const split::ExactSourceIdentity& source_;
+    mutable int gets = 0;
+    mutable int heads = 0;
+  } reader(source);
+  std::array<char, 4097> out;
+  auto budget = std::make_shared<TaskObjectReadBudget>(4096, "tenant");
+  const auto read = [&](uint64_t length) {
+    out.fill('!');
+    auto cache = ExactParquetRangeCache::forOriginal(source, "tenant", *budget);
+    ASSERT_NE(cache, nullptr);
+    auto attempt = budget->begin(length);
+    ScopedRangeReadContext context;
+    context.deadline = ScopedRangeReadContext::Clock::now() + std::chrono::minutes(1);
+    context.stopped = [&] { return budget->stopped(); };
+    context.beforeCall = [&] { attempt.startCall(); };
+    cache->read(7, length, out.data(), reader, *budget, attempt, context, [&] {
+      if (context.stopped()) throw ScopedRangeReadError(RangeStatus::REVOKED);
+    });
+  };
+  read(4096);
+  EXPECT_EQ(out[4095], 'x');
+  EXPECT_EQ(out.back(), '!');
+  shutdownVeloxRuntime();
+
+  // Change only the logical range length in the isolated checkpoint. 4096 and
+  // 4097 have identical padded record sizes. The run's CRC remains valid.
+  const auto checkpoint = pages / "pages-0.cpt";
+  {
+    std::ifstream input(checkpoint, std::ios::binary);
+    std::string index((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const std::string marker = ":ssd-v1:4096";
+    const auto position = index.find(marker);
+    ASSERT_NE(position, std::string::npos);
+    index[position + marker.size() - 1] = '7';
+    std::ofstream output(checkpoint, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(output.write(index.data(), index.size()));
+  }
+  initializeVeloxRuntime(config);
+  EXPECT_THROW(read(4097), ObjectReadRejected);
+  EXPECT_EQ(reader.heads, 0);
+  budget = std::make_shared<TaskObjectReadBudget>(4097, "tenant");
+  EXPECT_THROW(read(4097), ScopedRangeReadError);
+  EXPECT_EQ(reader.heads, 1);
+  EXPECT_EQ(reader.gets, 1);
+  EXPECT_EQ(out.front(), '!');
+  EXPECT_EQ(budget->activeReads(), 0);
+  EXPECT_EQ(budget->snapshot().parquet_range_hit_bytes, 0);
+  EXPECT_EQ(budget->snapshot().parquet_range_fill_bytes, 0);
+  // A new admitted read may repopulate the quarantined key from its original.
+  budget = std::make_shared<TaskObjectReadBudget>(4097, "tenant");
+  read(4097);
+  EXPECT_EQ(reader.gets, 2);
+  EXPECT_EQ(out.back(), 'x');
+  EXPECT_EQ(budget->snapshot().parquet_range_fill_bytes, 4097);
 }
 
 // --- Shutdown ---

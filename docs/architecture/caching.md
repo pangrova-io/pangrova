@@ -20,6 +20,16 @@ verify the checksums written with the pages. The Worker rejects an allocation
 that Velox would round above the requested capacity. The separate artifact
 cache uses its own directory and lock, even when the SSD page tier is off.
 
+For eligible exact S3 Parquet reads the Worker binds each saved record to
+the tenant, original source identity, offset and requested length. A fresh
+task retains its byte reservation and confirms the original S3 version and
+size before promoting a saved page. It checks both the Velox checksum and
+the binding digest before sharing the RAM entry. On orderly shutdown the
+Worker drains reads, submits eligible pages to the still-running executor
+and checkpoints the shard index before releasing its directory lock.
+See [Worker cache settings](../configuration/worker.md) for storage limits
+and directory permissions.
+
 ![Cache architecture: metadata L1 and generation-checked L2 caches, Native async cache, proposed RAM/SSD manager, and remote object storage](../../website/static/img/diagrams/caching-layers.svg)
 
 **Design goals:** reduce remote I/O, keep cache state derived and rebuildable, and separate implemented caches from the proposed unified multi-tier manager.

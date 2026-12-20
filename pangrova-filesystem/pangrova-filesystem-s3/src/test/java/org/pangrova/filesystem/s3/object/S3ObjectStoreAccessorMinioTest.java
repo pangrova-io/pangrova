@@ -67,6 +67,44 @@ class S3ObjectStoreAccessorMinioTest extends ContainerTestBase {
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void callerSuppliedClientReadsAndRetiresOnlyTheListedNullSlot(boolean suspended) {
+        try (var writer = client()) {
+            String bucket = bucket(writer, suspended);
+            var location = location(bucket, "version-list");
+            String key = location.key("retired/item");
+            String prior = null;
+            if (suspended) {
+                prior = writer.putObject(request -> request.bucket(bucket).key(key),
+                        software.amazon.awssdk.core.sync.RequestBody.fromString("original")).versionId();
+                assertThat(prior).isNotBlank().isNotEqualTo("null");
+                writer.putBucketVersioning(request -> request.bucket(bucket).versioningConfiguration(
+                        VersioningConfiguration.builder().status(BucketVersioningStatus.SUSPENDED).build()));
+            }
+            var metadata = Map.of("reservation", "original-owner");
+            writer.putObject(request -> request.bucket(bucket).key(key).metadata(metadata),
+                    software.amazon.awssdk.core.sync.RequestBody.fromString("current"));
+            // No client-level plugin. The namespace must sign the exact DeleteObjects body itself.
+            try (var namespace = S3VersionedObjectNamespace.takeOwnership(client(), location)) {
+                var page = namespace.firstPage("retired/", 1);
+                assertThat(page.versions()).hasSize(1);
+                var version = page.versions().get(0);
+                assertThat(version.versionId()).isEqualTo("null");
+                assertThat(namespace.metadata(version)).contains(metadata);
+                namespace.deleteRetiredVersions("retired/", page.versions());
+                var remaining = namespace.firstPage("retired/", 10).versions();
+                if (suspended) {
+                    assertThat(remaining).hasSize(1);
+                    assertThat(remaining.get(0).versionId()).isEqualTo(prior);
+                    assertThat(remaining.get(0).deleteMarker()).isFalse();
+                } else {
+                    assertThat(remaining).isEmpty();
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void replacementBetweenHeadAndDeleteSurvivesForMutableVersions(boolean suspended) throws IOException {
         try (S3Client writer = client()) {
             String bucket = bucket(writer, suspended);

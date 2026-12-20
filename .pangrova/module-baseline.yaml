@@ -428,6 +428,7 @@ artifacts:
         - pangrova-transport-client
     exportedPackages:
       - org.pangrova.client.jdbc
+      - org.pangrova.client.jdbc.exception
     providers:
       "java.sql.Driver":
         - org.pangrova.client.jdbc.PangrovaDriver

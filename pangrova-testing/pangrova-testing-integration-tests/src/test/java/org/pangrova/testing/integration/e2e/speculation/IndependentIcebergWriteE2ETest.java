@@ -11,8 +11,12 @@ import org.apache.iceberg.parquet.Parquet;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.client.http.QueryProfileSnapshot;
+import org.pangrova.client.jdbc.PangrovaStatement;
+import org.pangrova.client.jdbc.exception.PangrovaSQLException;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -30,6 +34,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.OptionalLong;
@@ -64,6 +69,12 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     void exactParquetRangesAreReusedWithAnIndependentAdmissionOnEveryScan(@TempDir Path reports)
             throws Exception {
         verifyInstalledFormats(reports, Fleet.RANGES);
+    }
+
+    @Test
+    void exactParquetCheckpointSurvivesWorkerRestartAndRequiresFreshAdmission(@TempDir Path reports)
+            throws Exception {
+        verifyInstalledFormats(reports, Fleet.SSD_RANGES, IndependentLocalProcesses::enableExactParquetCheckpoints);
     }
 
     @Test
@@ -138,7 +149,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX, REFRESH, RANGES }
+    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX, REFRESH, RANGES, SSD_RANGES }
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
         verifyInstalledFormats(reports, fleet, ignored -> { });
@@ -192,7 +203,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 var empty = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                 assertThat(empty.initial()).isTrue();
                 verifySdk(endpoint, catalog.properties(), empty);
-                if (fleet == Fleet.RANGES) {
+                if (fleet == Fleet.RANGES || fleet == Fleet.SSD_RANGES) {
                     var random = new java.util.SplittableRandom(741);
                     var values = random.longs(960, 1L << 52, 1L << 61).boxed().toArray(Long[]::new);
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
@@ -202,7 +213,13 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                         var files = verifySdk(endpoint, catalog.properties(), head, values);
                         assertThat(files).hasSize(1);
                         java.util.Arrays.sort(values);
-                        verifyWarmReads(processes, sql, head.identity().snapshot(), values);
+                        long snapshot = head.identity().snapshot();
+                        if (fleet == Fleet.SSD_RANGES) {
+                            // The single original file must return to the same logical Worker.
+                            processes.stopAndRestartFirstWorker(() -> verifyRestartedReads(processes, snapshot, values));
+                        } else {
+                            verifyWarmReads(processes, sql, snapshot, values);
+                        }
                     }
                     return;
                 }
@@ -463,20 +480,97 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyWarmReads(IndependentLocalProcesses processes, java.sql.Statement sql,
+    private static QueryProfileSnapshot scanProfile(IndependentLocalProcesses processes, java.sql.Statement sql,
             long snapshot, Long[] expected) throws Exception {
         var client = sql.getConnection().unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+        verifySql(sql, " FOR VERSION AS OF " + snapshot, expected);
+        var query = sql.unwrap(PangrovaStatement.class).lastAcceptedSubmission().orElseThrow().queryId();
+        org.awaitility.Awaitility.await().atMost(30, TimeUnit.SECONDS)
+                .until(() -> Boolean.TRUE.equals(processes.status(query).drained()));
+        var profile = client.queryDiagnostics().profile(query,
+                org.pangrova.client.http.enums.QueryProfileSource.CURRENT_COORDINATOR);
+        assertThat(profile.queryId()).isEqualTo(query);
+        assertThat(profile.success()).isTrue();
+        return profile;
+    }
+
+    private record OriginalRead(String worker, long requested, long returned, long payloadCalls,
+            long metadataCalls, long fill, long hit) {}
+
+    private static OriginalRead originalRead(QueryProfileSnapshot profile) {
+        var measured = new ArrayList<OriginalRead>();
+        for (var attempt : profile.taskAttempts()) {
+            if (!(attempt.get("nativeObjectReads") instanceof Map<?, ?> reads)) continue;
+            long fill = ((Number) reads.get("parquetRangeFillBytes")).longValue();
+            long hit = ((Number) reads.get("parquetRangeHitBytes")).longValue();
+            if (fill + hit == 0) continue;
+            assertThat(((Number) reads.get("failedCalls")).longValue()).isZero();
+            measured.add(new OriginalRead((String) attempt.get("workerId"),
+                    ((Number) reads.get("requestedBytes")).longValue(),
+                    ((Number) reads.get("returnedBytes")).longValue(),
+                    ((Number) reads.get("payloadCalls")).longValue(),
+                    ((Number) reads.get("metadataCalls")).longValue(), fill, hit));
+        }
+        assertThat(measured).as("one original file in %s", profile.queryId()).hasSize(1);
+        return measured.get(0);
+    }
+
+    private static void verifyRestartedReads(IndependentLocalProcesses processes, long snapshot, Long[] expected)
+            throws Exception {
+        QueryProfileSnapshot before;
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            before = scanProfile(processes, sql, snapshot, expected);
+        }
+        var cold = originalRead(before);
+        assertThat(cold.fill()).isGreaterThanOrEqualTo(4096);
+        assertThat(cold.returned()).isGreaterThanOrEqualTo(cold.fill());
+        assertThat(cold.requested()).isGreaterThanOrEqualTo(cold.fill() + cold.hit());
+        long initialPid = processes.pid(cold.worker());
+        var root = processes.dataPageDirectory(cold.worker());
+        var directory = Files.readAttributes(root, BasicFileAttributes.class).fileKey();
+        assertThat(directory).isNotNull();
+        processes.restartWorker(cold.worker());
+        long nextPid = processes.pid(cold.worker());
+        assertThat(nextPid).isNotEqualTo(initialPid);
+        assertThat(Files.readAttributes(root, BasicFileAttributes.class).fileKey()).isEqualTo(directory);
+        assertThat(Files.size(root.resolve("pages-0"))).isPositive();
+        assertThat(Files.size(root.resolve("pages-0.cpt"))).isPositive();
+
+        // No intervening scan or warm-up on the new process. Check the first
+        // admitted query against the same sorted rows and immutable snapshot.
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            var after = scanProfile(processes, sql, snapshot, expected);
+            assertThat(after.queryId()).isNotEqualTo(before.queryId());
+            var restored = originalRead(after);
+            assertThat(restored.worker()).isEqualTo(cold.worker());
+            assertThat(restored.fill()).isZero();
+            assertThat(restored.hit()).isEqualTo(cold.fill() + cold.hit());
+            assertThat(restored.requested()).isEqualTo(cold.requested());
+            assertThat(restored.returned()).isEqualTo(cold.returned() - cold.fill());
+            assertThat(restored.payloadCalls()).isLessThan(cold.payloadCalls());
+            assertThat(restored.metadataCalls()).isGreaterThan(cold.metadataCalls());
+            org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
+                    "Iceberg SSD snapshot={} worker={} pids={}/{} queries={}/{} fill={} restored={} checks={}",
+                    snapshot, cold.worker(), initialPid, nextPid, before.queryId(), after.queryId(),
+                    cold.fill(), restored.hit(), restored.metadataCalls());
+
+            processes.revokeTenantMembership();
+            var denied = org.junit.jupiter.api.Assertions.assertThrows(PangrovaSQLException.class,
+                    () -> verifySql(sql, " FOR VERSION AS OF " + snapshot, expected));
+            assertThat(denied.errorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED.getCode());
+            assertThat(sql.unwrap(PangrovaStatement.class).lastAcceptedSubmission()).isEmpty();
+            assertThat(processes.activeTenantReservations()).isZero();
+        }
+    }
+
+    private static void verifyWarmReads(IndependentLocalProcesses processes, java.sql.Statement sql,
+            long snapshot, Long[] expected) throws Exception {
         var filled = new java.util.HashSet<String>();
         long reused = 0;
         // With two physical Workers and one immutable file, at least one scan revisits a Worker.
         for (int pass = 0; pass < 3; pass++) {
-            verifySql(sql, " FOR VERSION AS OF " + snapshot, expected);
-            var query = sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
-                    .lastAcceptedSubmission().orElseThrow().queryId();
-            org.awaitility.Awaitility.await().atMost(30, TimeUnit.SECONDS)
-                    .until(() -> Boolean.TRUE.equals(processes.status(query).drained()));
-            var profile = client.queryDiagnostics().profile(query,
-                    org.pangrova.client.http.enums.QueryProfileSource.CURRENT_COORDINATOR);
+            var profile = scanProfile(processes, sql, snapshot, expected);
+            var query = profile.queryId();
             var cold = new java.util.HashSet<String>();
             for (var attempt : profile.taskAttempts()) {
                 if (!(attempt.get("nativeObjectReads") instanceof Map<?, ?> reads)) continue;

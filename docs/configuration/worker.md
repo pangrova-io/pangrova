@@ -356,9 +356,25 @@ dependencies can reuse RAM ranges from 4 KiB through 8 MiB. Each request
 reserves its full range against the original task allowance. A hit requires
 a successful HEAD for that same version and size using the current task's
 provider credentials and deadline. No additional bytes outside the
-requested range are fetched. The cache does not persist these ranges on
-SSD. Other versioned reads, including Paimon merge groups, Iceberg equality
-deletes and OSS, continue through the original provider for every range.
+requested range are fetched. Other versioned reads, including Paimon merge
+groups, Iceberg equality deletes and OSS, continue through the original
+provider for every range.
+
+With the SSD tier enabled, ranges up to 8 MiB minus 32 bytes fit a Velox
+record including its SHA-256 integrity header. The Worker zero-pads the
+local record to a 4 KiB boundary. Larger eligible ranges stay in RAM.
+Keep the SSD directory on trusted local storage because its pages contain
+plaintext. The Worker creates the directory with mode `0700`. An existing
+directory must belong to the Worker account and deny group and other
+access. Keep its parent under administrative control.
+
+To reuse saved records across a clean restart, set a positive checkpoint
+interval and retain the same directory, capacity and shard count. A miss
+reads the original version. A loaded record with a bad checksum or range
+identity fails the read and is removed from the cache index. A later task
+needs its own admission to read that range again. Cache persistence is
+best effort. Eviction, a lost checkpoint or an abrupt stop can leave a
+range cold.
 
 Workers that build or read immutable search artifacts require the Native cache
 to be enabled and a writable artifact path with a separate budget. Each Worker

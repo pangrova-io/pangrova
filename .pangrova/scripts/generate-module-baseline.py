@@ -3,7 +3,7 @@
 
 Usage:
     generate-module-baseline.py            # rewrite .pangrova/module-baseline.yaml
-    generate-module-baseline.py --check    # fail when the committed baseline is stale
+    generate-module-baseline.py --check    # verify leaf declarations and committed facts
 
 The baseline records facts only (reactor layout, package ownership, current
 references, ServiceLoader descriptors, declared POM dependencies). Policy lives in
@@ -202,10 +202,25 @@ def export_graphs(directory: Path, leaves: dict, main_packages: dict) -> None:
         (directory / f"{name}.dot").write_text("\n".join([*lines, "}", ""]), encoding="utf-8")
 
 
+def missing_declarations(leaves: dict, manifest: Path) -> list[str]:
+    # Match the canonical two-space keys literally. The Java policy test
+    # owns full YAML parsing and checks the contents of each declaration.
+    keys = {line.partition(":")[0] for line in manifest.read_text().splitlines()
+            if line.startswith("  ") and ":" in line}
+    return sorted(name for name in leaves if f"  {name}" not in keys)
+
+
 def main(check: bool = False, graph_dir: Path | None = None) -> int:
     artifacts = pom_artifacts()
     leaves = {name: meta for name, meta in artifacts.items() if meta["leaf"]}
     aggregators = {name: meta for name, meta in artifacts.items() if not meta["leaf"]}
+    if check:
+        missing = missing_declarations(leaves, ROOT / ".pangrova/modules.yaml")
+        if missing:
+            for name in missing:
+                print(f"VIOLATION: artifact '{name}' has no modules.yaml entry", file=sys.stderr)
+            print(f"FAIL: {len(missing)} artifact(s) missing from .pangrova/modules.yaml.", file=sys.stderr)
+            return 1
 
     packages: dict[str, set[str]] = {}
     main_packages: dict[str, set[str]] = {}
@@ -322,7 +337,7 @@ def main(check: bool = False, graph_dir: Path | None = None) -> int:
             print("module baseline is stale; regenerate with "
                   ".pangrova/scripts/generate-module-baseline.py", file=sys.stderr)
             return 1
-        print("module baseline is current")
+        print("OK: module manifest and baseline are current.")
         return 0
 
     BASELINE.write_text(rendered)

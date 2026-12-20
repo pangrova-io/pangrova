@@ -18,12 +18,14 @@ import java.util.function.Supplier;
 
 import software.amazon.awssdk.core.retry.RetryPolicy;
 import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.s3.LegacyMd5Plugin;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.ChecksumMode;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
+import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
@@ -112,18 +114,34 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
     @Override
     public Optional<Map<String, String>> metadata(Version version) {
         if (!scopeSha256.equals(version.scopeSha256())) throw new IllegalArgumentException("Foreign namespace");
+        String key = objectKey(version.key());
+        HeadObjectResponse response;
         try {
-            var response = client.headObject(HeadObjectRequest.builder().bucket(bucket)
+            response = client.headObject(HeadObjectRequest.builder().bucket(bucket)
                     .expectedBucketOwner(location.profile().expectedBucketOwner())
-                    .key(objectKey(version.key())).versionId(version.versionId()).build());
-            if (!version.versionId().equals(response.versionId()) || Boolean.TRUE.equals(response.deleteMarker())) {
-                throw new IllegalStateException("Provider returned metadata of a different object version");
-            }
-            return Optional.of(Map.copyOf(response.metadata()));
+                    .key(key).versionId(version.versionId()).build());
         } catch (S3Exception failure) {
             if (failure.statusCode() == HTTP_NOT_FOUND) return Optional.empty();
             throw failure;
         }
+        if (version.deleteMarker() || Boolean.TRUE.equals(response.deleteMarker())
+                || !matchesVersion(key, version.versionId(), response.versionId())) {
+            throw new IllegalStateException("Provider returned metadata of a different object version");
+        }
+        return Optional.of(Map.copyOf(response.metadata()));
+    }
+
+    private boolean matchesVersion(String key, String requested, String observed) {
+        if (requested.equals(observed)) return true;
+        // A HEAD of the explicit null slot can omit the version header on unversioned S3.
+        // Confirm that very slot independently. A missing header never proves an immutable version.
+        if (!"null".equals(requested) || observed != null) return false;
+        var page = client.listObjectVersions(ListObjectVersionsRequest.builder()
+                .bucket(bucket).expectedBucketOwner(location.profile().expectedBucketOwner())
+                .prefix(key).maxKeys(1).build());
+        if (page.versions().size() != 1 || !page.deleteMarkers().isEmpty()) return false;
+        var slot = page.versions().get(0);
+        return key.equals(slot.key()) && requested.equals(slot.versionId()) && Boolean.TRUE.equals(slot.isLatest());
     }
 
     @Override
@@ -164,6 +182,8 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
                 .key(objectKey(version.key())).versionId(version.versionId()).build()).toList();
         var response = client.deleteObjects(DeleteObjectsRequest.builder()
                 .bucket(bucket).expectedBucketOwner(location.profile().expectedBucketOwner())
+                // The SDK computes Content-MD5 over the final XML, including for caller-supplied clients.
+                .overrideConfiguration(config -> config.addPlugin(LegacyMd5Plugin.create()))
                 .delete(Delete.builder().objects(objects).quiet(true).build()).build());
         if (!response.errors().isEmpty()) {
             var first = response.errors().get(0);

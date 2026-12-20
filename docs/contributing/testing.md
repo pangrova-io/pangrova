@@ -33,20 +33,24 @@ and unknown outcomes where relevant. A source test, compile or proposal is not a
 
 ## 3. JVM and Native validation
 
-After preparing the pinned dependencies, select the owning module, for example:
+After preparing the pinned dependencies, choose a check for the current stage.
+Compile a batch with its upstream modules when their code changed. For a focused
+test with current upstream artifacts, name the affected test class. At integration,
+include the module suite unless a broader run already covers it.
 
 ```bash
+mvn -q -pl pangrova-parser -am test-compile
 mvn -q -pl pangrova-parser -am test
-mvn -q -pl pangrova-parser -am verify -Pstatic-analysis
+mvn -q -pl pangrova-parser -am verify -Pspotbugs-analysis -DskipTests
 ```
 
-For Native changes build and package the exact JNI library and run:
+The last command runs static analysis only. For Native changes, build and
+package the exact JNI library once for the combined candidate. Run the applicable
+Native tests and stage the matching Java runtime.
 
 ```bash
 ./pangrova-worker-native/bin/build-native.sh
 python3 pangrova-worker-native/bin/run-native-tests.py
-mvn -q -DskipTests install
-mvn -q test
 ```
 
 Native memory, ownership, JNI and concurrency changes require matching ASan
@@ -54,19 +58,32 @@ dependency cohorts. See [ASan preparation](developer-guide.md#13-matching-addres
 
 ## 4. Test selection and E2E
 
-The root Maven profiles select integration-test, e2e and full-regression.
-Prepare the real services, immutable fixtures and exact release artifacts
-described in the build pipeline before running an applicable profile.
+Batch related changes locally across contributors. During implementation,
+use compilation and focused checks when they can inform the next edit.
+Before the final commit, one contributor collects the remaining selections
+for the entire candidate, prepares the matching runtime and runs E2E and
+smoke together. Push the verified batch together.
+
+Use one Maven invocation for compatible ordinary classes that share the same
+fixtures, backend and runtime. Surefire reuses one fork in the integration
+module. Preserve independent test data, mapped ports and cleanup. This example
+assumes the runtime dependencies are installed and the fixture and stage
+properties described in the build pipeline are available to Maven.
 
 ```bash
-mvn -q -Pintegration-test test
-mvn -q -Pe2e test
-mvn -q -Pfull-regression verify
+mvn -B -Pnative-runtime,full-regression \
+  -pl pangrova-testing/pangrova-testing-integration-tests \
+  -Dtest=ActivationSmokeE2ETest,OllamaAiSqlE2ETest -DfailIfNoTests=true test
 ```
 
 Daily tests exclude native-required, routing-integration, performance and E2E.
 Full regression includes them but excludes native-runtime-owner selections,
-which run separately in isolated JVMs. Check actual counts and assumptions.
+which run separately in isolated JVMs. For broad changes use the complete
+[build sequence](https://github.com/pangrova-io/pangrova/blob/main/.pangrova/rules/build-pipeline.md#full-chain)
+in place of overlapping focused runs. The reactor includes activation smoke.
+Check the reports for every requested class and method, counts and skips. A
+nonempty run alone cannot establish that all requests matched. After a failure,
+diagnose the failing selection and repeat the checks affected by the fix.
 
 ### Independent-process suites
 
@@ -85,6 +102,9 @@ mkdir -p /tmp/pangrova-runtime
 The staging command packages the selected JNI library for both the Worker and
 the platform classifier. It verifies every staged copy of that platform resource
 before writing the manifest. With `--skip-maven`, all copies must already match.
+Use this option only after building and installing the same candidate. Reuse
+that frozen stage across compatible suites. Rebuild it when source, dependencies,
+classifier, build flags or packaging inputs change.
 
 The script needs a Release CMake build directory and prints the three
 `-Dpangrova.e2e.local.*` properties that the suites require. Pass the AI fixture
@@ -147,7 +167,9 @@ results. Full qualification remains separate from the closest regression.
 
 ### Reading a pull request run
 
-Start with **Validation result**. Its dependencies show which checks ran.
+Each push to an open PR evaluates the cumulative PR diff. A later push may
+cancel an unfinished run. Start with **Validation result** on the current
+revision. Its dependencies show which checks ran.
 Open **Select validation scope** to inspect the inputs. A failed, cancelled,
 missing or skipped required job blocks the result.
 

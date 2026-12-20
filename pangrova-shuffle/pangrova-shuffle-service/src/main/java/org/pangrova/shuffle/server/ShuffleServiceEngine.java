@@ -249,6 +249,9 @@ final class ShuffleServiceEngine implements AutoCloseable {
     }
 
     private void requireRegistration(RegisterShuffleRequest request) {
+        if (!request.getProtocol().equals(CanonicalProtocolIdentity.current())) {
+            throw new IllegalArgumentException("Shuffle registration protocol differs from the service deployment");
+        }
         if (!validRegistrationIdentity(request)
                 || !validRegistrationShape(request)
                 || !replicationSatisfied(request)) {
@@ -266,8 +269,7 @@ final class ShuffleServiceEngine implements AutoCloseable {
     }
 
     private static boolean validRegistrationIdentity(RegisterShuffleRequest request) {
-        return request.getProtocol().equals(CanonicalProtocolIdentity.current())
-                && !request.getQueryId().isBlank() && request.getStageId() >= 0
+        return !request.getQueryId().isBlank() && request.getStageId() >= 0
                 && request.getPlanEpoch() > 0 && ShuffleAccessControl.validOwner(request.getExecutionOwner())
                 && (request.getShuffleId().isBlank()
                         || ShuffleAccessControl.validShuffleId(request.getShuffleId()));

@@ -3,11 +3,19 @@
 
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
 
+#if defined(__linux__)
+#include <folly/ScopeGuard.h>
+#include <gflags/gflags.h>
+#endif
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
 
@@ -50,6 +58,10 @@
 
 // Velox AsyncDataCache and memory allocator headers.
 #include "engine/compat/NativeFeatureDetection.h"
+
+#if PANGROVA_HAS_VELOX_ASYNC_CACHE && defined(__linux__)
+DECLARE_bool(velox_ssd_odirect);
+#endif
 
 // Velox memory headers for cache integration (Memory.h needed beyond what
 // NativeFeatureDetection provides for MallocAllocator).
@@ -496,30 +508,54 @@ void NativeEngineLifecycle::initAsyncDataCache(
   config.validateSsdSettings();
   if (config.ssd_cache_bytes > 0) {
     static_assert(facebook::velox::cache::SsdFile::kRegionSize == (64ULL << 20));
-    const auto root = std::filesystem::path(config.ssd_cache_path).lexically_normal();
+    auto root = std::filesystem::path(config.ssd_cache_path).lexically_normal();
+    if (!root.has_filename()) root = root.parent_path();
     if (root == root.root_path()) {
       throw std::invalid_argument("SSD cache cannot own a filesystem root");
+    }
+    // The shards contain plaintext. Never take over a shared directory or chmod
+    // an operator-owned path. Create the final directory privately from the start.
+    std::filesystem::create_directories(root.parent_path());
+    if (::mkdir(root.c_str(), 0700) != 0 && errno != EEXIST) {
+      throw std::runtime_error("Cannot create private SSD cache directory");
+    }
+    struct stat owner {};
+    if (::lstat(root.c_str(), &owner) != 0 || !S_ISDIR(owner.st_mode) ||
+        owner.st_uid != ::geteuid() || (owner.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+      throw std::invalid_argument("SSD cache requires a private Worker-owned directory");
     }
     ssd_directory_ = std::make_unique<resource::WorkerCacheDirectory>(root);
     // Velox appends a decimal shard ordinal and optional checkpoint suffix
     // to a prefix. Never hand it the directory itself as that prefix.
     for (const auto& entry : std::filesystem::directory_iterator(root)) {
       if (entry.path().filename() == resource::WorkerCacheDirectory::kLockFile) continue;
-      if (entry.is_symlink() || !entry.is_regular_file() ||
-          std::filesystem::hard_link_count(entry.path()) != 1 ||
+      struct stat shard {};
+      if (::lstat(entry.path().c_str(), &shard) != 0 || !S_ISREG(shard.st_mode) ||
+          shard.st_uid != ::geteuid() || shard.st_nlink != 1 ||
           !entry.path().filename().string().starts_with("pages-")) {
         throw std::invalid_argument("SSD cache requires a dedicated directory of private shard files");
       }
     }
+    // Shard writes and the final checkpoint can submit fsync after the task and
+    // network executors have drained. Give only enabled SSDs an independent owner.
+    ssd_executor_ = std::make_unique<folly::CPUThreadPoolExecutor>(1);
     facebook::velox::cache::SsdCache::Config ssdConfig(
         (root / "pages-").string(),
         config.ssd_cache_bytes,
         config.ssd_shards,
-        /*executor=*/executor_.get(),
+        /*executor=*/ssd_executor_.get(),
         config.checkpoint_interval_bytes,
         /*disableFileCow=*/false,
         /*checksumEnabled=*/true,
         /*checksumReadVerificationEnabled=*/true);
+#if defined(__linux__)
+    // The shared MallocAllocator does not guarantee O_DIRECT-aligned buffers.
+    // Velox samples this flag only while opening shards. Runtime initialization
+    // owns the singleton here and restores the process setting on every exit.
+    const auto direct = FLAGS_velox_ssd_odirect;
+    auto restoreDirectIo = folly::makeGuard([direct] { FLAGS_velox_ssd_odirect = direct; });
+    FLAGS_velox_ssd_odirect = false;
+#endif
     ssd_cache_ =
         std::make_unique<facebook::velox::cache::SsdCache>(ssdConfig);
   }
@@ -715,6 +751,13 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
     if (facebook::velox::cache::AsyncDataCache::getInstance() != async_data_cache_) {
       throw std::logic_error("Velox cache ownership changed");
     }
+    // No task destructor can still hold a pin. Flush even a small working set
+    // that never reached the background save threshold. AsyncDataCache owns
+    // the one and only SsdCache::shutdown and its forced checkpoint.
+    if (auto* ssd = async_data_cache_->ssdCache()) {
+      ssd->waitForWriteToFinish();
+      if (ssd->startWrite()) async_data_cache_->saveToSsd(true);
+    }
     velox_memory_governor_->setAsyncDataCache(nullptr);
     facebook::velox::cache::AsyncDataCache::setInstance(nullptr);
     async_data_cache_ = nullptr;
@@ -724,6 +767,7 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
   // MemoryManager is destroyed, after the shutdown leak check.
   if (async_data_cache_holder_) {
     async_data_cache_holder_->shutdown();
+    if (ssd_executor_) ssd_executor_->join();
   }
   async_data_cache_holder_.reset();
   ssd_cache_.reset();
@@ -741,6 +785,7 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
   }
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE && PANGROVA_HAS_VELOX_MEMORY_ALLOCATOR
   // The allocator can retain the cache after our last reference is reset.
+  ssd_executor_.reset();
   ssd_directory_.reset();
 #endif
 

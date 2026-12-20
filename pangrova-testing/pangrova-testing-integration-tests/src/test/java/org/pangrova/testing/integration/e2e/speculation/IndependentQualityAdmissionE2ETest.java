@@ -80,8 +80,14 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
             try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
                     .useSnapshot(source.currentSnapshot().snapshotId()).build()) {
-                assertThat(rows).extracting(row -> row.get(0, Long.class))
-                        .containsExactlyInAnyOrder(1L, 2L, 4L, null, 99L, 6L, 7L);
+                record PhysicalRow(Long id, String label, Boolean enabled) { }
+                assertThat(rows).extracting(row -> new PhysicalRow(row.get(0, Long.class),
+                                row.get(1, CharSequence.class).toString(), row.get(2, Boolean.class)))
+                        .containsExactlyInAnyOrder(
+                                new PhysicalRow(1L, "ok", true), new PhysicalRow(2L, "ok", true),
+                                new PhysicalRow(4L, "ok", true), new PhysicalRow(null, "ok", true),
+                                new PhysicalRow(99L, "ok", true), new PhysicalRow(6L, "no", true),
+                                new PhysicalRow(7L, "ok", false));
             }
         }
     }

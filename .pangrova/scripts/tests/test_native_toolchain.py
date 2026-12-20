@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -403,6 +404,8 @@ install_fbthrift() {
         env = dict(self.env, VELOX_DIR=str(sdk), WORK_DIR=str(self.root),
                    VELOX_REF="fixture", GRPC_VERSION="fixture", PROTOBUF_VERSION="fixture",
                    ABSEIL_VERSION="fixture", OS="Linux", NPROC="1", CC="cc", CXX="c++",
+                   # The isolated PATH may only expose an older system Python.
+                   PANGROVA_FUNCTION_CONTRACT_PYTHON=sys.executable,
                    PANGROVA_PRODUCTION_BUILD="OFF", CMAKE_LAUNCHER_FLAGS="",
                    PANGROVA_CMAKE_BIN=str(self.bin / "cmake"), DEPS_PREFIX=str(self.root / "deps"),
                    PANGROVA_BOOTSTRAP_SCRIPT_DIR=str(BOOTSTRAP.parent))
@@ -419,6 +422,8 @@ install_fbthrift() {
                 self.assertIn("prepared duckdb=false", observed)
                 self.assertEqual("compiled" in observed, phase == "velox")
                 self.assertEqual("-DVELOX_ENABLE_DUCKDB=OFF" in observed, phase == "velox")
+                if phase == "velox":
+                    self.assertIn(f"-DPython3_EXECUTABLE={sys.executable}", observed.splitlines())
 
     def test_prepared_macos_velox_requires_prerequisites_and_does_not_rebuild_them(self):
         sdk = self.root / "velox"

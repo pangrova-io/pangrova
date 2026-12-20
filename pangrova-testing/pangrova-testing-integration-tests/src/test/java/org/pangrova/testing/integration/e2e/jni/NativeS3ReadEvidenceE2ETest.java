@@ -48,6 +48,8 @@ import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
 import java.util.Map;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -136,6 +138,7 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
             byte[] current = Files.readAllBytes(writeParquet("current", ROWS));
             int size = Math.max(old.length, current.length);
             String version;
+            String replacement;
             try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                     .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
                             AwsBasicCredentials.create(ACCESS_KEY, SECRET_KEY))).build()) {
@@ -145,7 +148,7 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                 version = objects.putObject(request -> request.bucket(BUCKET).key(OBJECT),
                         RequestBody.fromBytes(padBeforeFooter(old, size))).versionId();
                 assertThat(version).isNotBlank();
-                var replacement = objects.putObject(request -> request.bucket(BUCKET).key(OBJECT),
+                replacement = objects.putObject(request -> request.bucket(BUCKET).key(OBJECT),
                         RequestBody.fromBytes(padBeforeFooter(current, size))).versionId();
                 assertThat(replacement).isNotBlank().isNotEqualTo(version);
             }
@@ -172,6 +175,60 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                     original.getPayloadCalls(), repeated.getPayloadCalls(), repeated.getMetadataCalls());
             var missing = TaskReport.parseFrom(Files.readAllBytes(directory.resolve("missing.report")));
             assertThat(missing.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
+
+            // The first process has exited. No in-process RAM or credentials survive this boundary.
+            var pages = directory.resolve("data-pages/pages-0");
+            assertThat(Files.size(pages)).isPositive();
+            assertThat(Files.size(pages.resolveSibling("pages-0.cpt"))).isPositive();
+            // Compare two reopenings of the same checkpoint. The restore process fills
+            // additional scopes and may evict the original run before its own shutdown.
+            var damagedPages = Files.createDirectory(directory.resolve("corrupt-pages"),
+                    java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                            java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+            try (var files = Files.list(pages.getParent())) {
+                for (var source : files.filter(f -> f.getFileName().toString().startsWith("pages-")).toList()) {
+                    var copy = damagedPages.resolve(source.getFileName());
+                    Files.copy(source, copy);
+                    assertThat(Files.mismatch(source, copy)).isEqualTo(-1);
+                }
+            }
+            runNative(endpoint, size, version, "restore", replacement);
+            var deniedRestore = rejected("restore-denied");
+            assertThat(deniedRestore.getFailedCalls()).isPositive();
+            var exhausted = rejected("restore-exhausted");
+            assertThat(exhausted.getRequestedBytes()).isLessThanOrEqualTo(1);
+            assertThat(exhausted.getPayloadCalls()).isZero();
+            var restored = report("restored", ROWS / 2);
+            assertThat(restored.getParquetRangeFillBytes()).isZero();
+            assertThat(restored.getParquetRangeHitBytes()).isEqualTo(repeated.getParquetRangeHitBytes()).isPositive();
+            assertThat(restored.getRequestedBytes()).isEqualTo(repeated.getRequestedBytes())
+                    .isGreaterThanOrEqualTo(restored.getParquetRangeHitBytes());
+            assertThat(restored.getMetadataCalls()).isEqualTo(repeated.getMetadataCalls()).isPositive();
+            assertThat(restored.getPayloadCalls()).isEqualTo(repeated.getPayloadCalls());
+            for (String other : java.util.List.of("restore-tenant", "restore-revision", "restore-version")) {
+                var isolated = report(other, other.equals("restore-version") ? ROWS : ROWS / 2);
+                assertThat(isolated.getParquetRangeFillBytes()).isPositive();
+                assertThat(isolated.getPayloadCalls()).isGreaterThan(restored.getPayloadCalls());
+            }
+            LOG.info("event=exact_parquet_restored hitBytes={} checks={} payloadCalls={}",
+                    restored.getParquetRangeHitBytes(), restored.getMetadataCalls(), restored.getPayloadCalls());
+
+            // Corrupt the isolated shard, leaving its index and the authorized original intact.
+            // Reading the original as a fallback here would turn this into a false success.
+            try (var file = FileChannel.open(damagedPages.resolve("pages-0"), StandardOpenOption.WRITE)) {
+                var damaged = ByteBuffer.allocate(1024 * 1024);
+                while (file.position() < file.size()) {
+                    damaged.clear();
+                    damaged.limit((int) Math.min(damaged.capacity(), file.size() - file.position()));
+                    while (damaged.hasRemaining()) {
+                        file.write(damaged);
+                    }
+                }
+            }
+            runNative(endpoint, size, version, "corrupt", "");
+            var corrupt = rejected("corrupt");
+            assertThat(corrupt.getMetadataCalls()).isPositive();
+            assertThat(corrupt.getFailedCalls()).isZero();
         }
     }
 
@@ -200,11 +257,16 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
     }
 
     private void runNative(URI endpoint, long size, String version) throws Exception {
+        runNative(endpoint, size, version, "initial", "");
+    }
+
+    private void runNative(URI endpoint, long size, String version, String phase, String replacement) throws Exception {
         var java = Path.of(System.getProperty("java.home"), "bin", "java");
-        var log = directory.resolve("native-s3.log");
+        var log = directory.resolve("native-s3-" + phase + ".log");
         var process = new ProcessBuilder(java.toString(), "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                NativeProbe.class.getName(), directory.toString(), endpoint.toString(), Long.toString(size), version)
+                NativeProbe.class.getName(), directory.toString(), endpoint.toString(), Long.toString(size),
+                version, phase, replacement)
                 .redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             assertThat(process.waitFor(70, TimeUnit.SECONDS)).as("Native S3 process finished").isTrue();
@@ -215,6 +277,16 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                 process.waitFor(10, TimeUnit.SECONDS);
             }
         }
+    }
+
+    private org.pangrova.protocol.v2.NativeObjectReadStats rejected(String label) throws Exception {
+        var report = TaskReport.parseFrom(Files.readAllBytes(directory.resolve(label + ".report")));
+        assertThat(report.getState()).as("%s", label).isEqualTo(TaskState.TASK_STATE_FAILED);
+        assertThat(report.hasNativeObjectReads()).isTrue();
+        var reads = report.getNativeObjectReads();
+        assertThat(reads.getParquetRangeHitBytes()).isZero();
+        assertThat(reads.getParquetRangeFillBytes()).isZero();
+        return reads;
     }
 
     private org.pangrova.protocol.v2.NativeObjectReadStats report(String label) throws Exception {
@@ -243,13 +315,35 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
             // A Velox SSD shard owns whole 64 MiB regions and a private directory.
             var cached = configuration.toBuilder().setCacheEnabled(true).setRamCacheBytes(64L * 1024 * 1024)
                     .setSsdShards(1).setSsdCacheBytes(64L * 1024 * 1024)
-                    .setSsdCachePath(directory.resolve("data-pages").toAbsolutePath().toString())
+                    .setCheckpointIntervalBytes(4L * 1024 * 1024)
+                    .setSsdCachePath(directory.resolve(args[4].equals("corrupt") ? "corrupt-pages" : "data-pages")
+                            .toAbsolutePath().toString())
                     .setArtifactCachePath(directory.resolve("artifact-cache").toString())
                     .setArtifactCacheBytes(64L * 1024 * 1024)
                     .setArtifactIndexMemoryBytes(8L * 1024 * 1024).build();
             try {
                 if (!args[3].isEmpty()) {
                     startRuntime(cached);
+                    if (args[4].equals("restore")) {
+                        scan(directory.resolve("restore-denied.report"), bytes, bytes, args[1],
+                                "denied-native-fixture", "e2e", 1, args[3]);
+                        scan(directory.resolve("restore-exhausted.report"), bytes, bytes, args[1],
+                                ACCESS_KEY, "e2e", 1, args[3], 1);
+                        scan(directory.resolve("restored.report"), bytes, bytes, args[1],
+                                ACCESS_KEY, "e2e", 1, args[3]);
+                        scan(directory.resolve("restore-tenant.report"), bytes, bytes, args[1],
+                                ACCESS_KEY, "restart-peer", 1, args[3]);
+                        scan(directory.resolve("restore-revision.report"), bytes, bytes, args[1],
+                                ACCESS_KEY, "e2e", 3, args[3]);
+                        scan(directory.resolve("restore-version.report"), bytes, bytes, args[1],
+                                ACCESS_KEY, "e2e", 1, args[5]);
+                        return;
+                    }
+                    if (args[4].equals("corrupt")) {
+                        scan(directory.resolve("corrupt.report"), bytes, bytes, args[1],
+                                ACCESS_KEY, "e2e", 1, args[3]);
+                        return;
+                    }
                     scan(directory.resolve("current.report"), bytes, bytes, args[1], ACCESS_KEY);
                     scan(directory.resolve("original.report"), bytes, bytes, args[1], ACCESS_KEY, "e2e", 1, args[3]);
                     scan(directory.resolve("original-warm.report"), bytes, bytes, args[1], ACCESS_KEY, "e2e", 1, args[3]);
@@ -307,6 +401,11 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
 
         private static void scan(Path receipt, long bytes, long pinnedBytes, String endpoint, String accessKey,
                 String tenantId, long catalogRevision, String version) throws Exception {
+            scan(receipt, bytes, pinnedBytes, endpoint, accessKey, tenantId, catalogRevision, version, 16 * bytes);
+        }
+
+        private static void scan(Path receipt, long bytes, long pinnedBytes, String endpoint, String accessKey,
+                String tenantId, long catalogRevision, String version, long readBytes) throws Exception {
             var plan = Plan.newBuilder();
             org.pangrova.protocol.substrait.SubstraitProtocolVersion.stamp(plan);
             var read = plan.addRelationsBuilder().getRootBuilder().addNames("id").getInputBuilder().getReadBuilder();
@@ -343,7 +442,7 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                         route.exactRevision("scan.parquet", version, bytes), tableRoot));
             }
             request.getSecurityBuilder().setTenantId(tenantId);
-            request.getResourceGrantBuilder().setObjectStoreReadBytes(16 * bytes);
+            request.getResourceGrantBuilder().setObjectStoreReadBytes(readBytes);
             long handle = NativeRuntime.nativeCreateTaskExecutor(request.build().toByteArray());
             byte[] report;
             try {

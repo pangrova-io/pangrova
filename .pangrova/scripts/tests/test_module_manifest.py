@@ -1,5 +1,7 @@
 """Regression checks for POM discovery, shared AST source facts and fail-closed gates."""
+from contextlib import redirect_stderr
 import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -135,6 +137,23 @@ class ModuleManifestTest(unittest.TestCase):
         BASELINE.ROOT = self.root / "missing"
         with self.assertRaises(FileNotFoundError):
             BASELINE.pom_artifacts()
+
+    def test_manifest_keys_are_literal_and_nested_keys_do_not_declare_owners(self):
+        manifest = self.root / "modules.yaml"
+        manifest.write_text("artifacts:\n  moduleXone:\n    nested:\n  module-two: {}\n")
+        leaves = {"module.one": {}, "nested": {}, "module-two": {}}
+        self.assertEqual(["module.one", "nested"], BASELINE.missing_declarations(leaves, manifest))
+
+    def test_missing_resource_owner_fails_before_scanning_sources(self):
+        policy = self.root / ".pangrova"
+        policy.mkdir()
+        (policy / "modules.yaml").write_text("artifacts: {}\n")
+        (self.root / "pom.xml").write_text(
+            '<project xmlns="http://maven.apache.org/POM/4.0.0">'
+            '<artifactId>resources</artifactId></project>')
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(1, BASELINE.main(check=True))
+        self.assertIn("artifact 'resources' has no modules.yaml entry", errors.getvalue())
 
     def test_discovery_failure_cannot_be_reported_as_success(self):
         scripts = self.root / ".pangrova" / "scripts"

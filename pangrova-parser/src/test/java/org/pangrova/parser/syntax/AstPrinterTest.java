@@ -66,6 +66,14 @@ class AstPrinterTest {
         assertRoundTrip("SELECT NOT TRUE");
     }
 
+    @Test
+    void groupedPredicatesKeepTheirOperandsWhenReparsed() {
+        assertRoundTrip("SELECT NOT (id <= 0 OR id = 99) AND (id IS NULL OR id > 0) FROM records");
+        assertRoundTrip("SELECT (NOT (a AND b)) IS NULL, (a OR b) IS NOT NULL FROM records");
+        assertRoundTrip("CREATE DATA QUALITY RULE eligible ON records"
+                + " CHECK (NOT (id <= 0 OR id = 99) AND enabled IS TRUE) SEVERITY WARNING");
+    }
+
     // ── Full query clauses ──
 
     @Test

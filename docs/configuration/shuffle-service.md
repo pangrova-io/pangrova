@@ -63,6 +63,11 @@ Shuffle data access goes through the filesystem provider's versioned namespace.
 The standalone Shuffle JAR includes the S3 runtime. For multi-object cleanup,
 the provider sends the `Content-MD5` checksum of the `DeleteObjects` XML body.
 The service verifies stored objects separately using SHA-256.
+Every metadata HEAD includes the listed version ID. If the endpoint omits
+the version header for the literal `null` slot, the provider requests one
+version with the full object key as its prefix. The result must identify the
+same key and its current `null` version, without a delete marker. A missing
+header for any immutable version or a conflicting version stops recovery.
 The deployed S3 cohort must support single-attempt conditional creation with a
 server-verified SHA-256, exact-version metadata, and paged version and
 delete-marker enumeration. A lost write acknowledgement is ambiguous: the

@@ -153,6 +153,7 @@ class NativeEngineLifecycle {
   bool draining_{false};
 
   std::unique_ptr<pangrova::resource::WorkerCacheDirectory> ssd_directory_;
+  std::unique_ptr<folly::CPUThreadPoolExecutor> ssd_executor_;
   facebook::velox::cache::AsyncDataCache* async_data_cache_ = nullptr;
   std::shared_ptr<facebook::velox::cache::AsyncDataCache> async_data_cache_holder_;
   std::unique_ptr<facebook::velox::cache::SsdCache> ssd_cache_;

@@ -17,6 +17,13 @@ to the original prepare response. Only those exact members can be reserved.
 An independent Worker must observe every verified segment before the index
 becomes visible. Recovery uses the same segment IDs and reservations.
 
+For enrolled S3 scalar reads, the planner can keep a single-table BIGINT
+equality filter on one output stage. This preserves the option to read
+several segments under one authorization. The Coordinator still checks
+the requested snapshot, predicate, complete coverage and current Worker
+before selecting the index. An ordinary scan can run without an index
+when the installed reader lacks the required coverage profile.
+
 ## Pinned cohort
 
 | Component | Pinned version | Evidence |

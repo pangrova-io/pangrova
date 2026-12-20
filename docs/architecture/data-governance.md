@@ -65,9 +65,12 @@ change the rows sampled for the previous count.
 `QualityReadSql` uses Pangrova's production grammar and constructs an SQL AST from the parsed
 expression and exact identifier components. It rejects added statements, outer
 query clauses and unbound parameters, preserves read subqueries, and treats keywords
-inside literals as data. Sample SQL uses the engine's LIMIT syntax. A FALSE or NULL
-predicate is a violation; result shape is explicit rather than inferred from
-sample column names. PostgreSQL oracle tests are not Native pipeline acceptance.
+inside literals as data. Saved predicates retain the grouping of operands
+under `NOT` and `IS NULL`. For example, `NOT (id <= 0 OR id = 99)` rejects
+a row containing 99 during both admission and a later manual check.
+A FALSE or NULL result is a violation. Sample SQL uses the engine's LIMIT
+syntax and specifies the columns explicitly. PostgreSQL validates the
+predicate separately from the Native execution tests.
 
 Legacy cron callbacks reload their own rule by ID, skip disabled or deleted rules,
 and record failed evaluations as FAILED. A leader Boolean gates admission but

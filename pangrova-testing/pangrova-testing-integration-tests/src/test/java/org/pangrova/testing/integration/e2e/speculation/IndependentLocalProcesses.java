@@ -110,6 +110,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private String compactionProvider;
     private String artifactRoot;
     private boolean automaticScalarRefresh;
+    private boolean exactParquetCheckpoints;
     private long artifactTenantBytes;
     private String indexReadCredential;
     private Path ossQualificationCa;
@@ -388,6 +389,20 @@ final class IndependentLocalProcesses implements AutoCloseable {
         coordinatorQualification = new CoordinatorQualification(launcher, directoryProperty, directory,
                 List.of(supportingFixtures));
         return directory;
+    }
+
+    void enableExactParquetCheckpoints() {
+        if (!indexing || coordinator != null) {
+            throw new IllegalStateException("Configure SSD pages before starting a cache-enabled Worker");
+        }
+        exactParquetCheckpoints = true;
+    }
+
+    Path dataPageDirectory(String worker) {
+        if (!exactParquetCheckpoints || !workerIdentities.containsKey(worker)) {
+            throw new IllegalArgumentException("No private SSD directory for this Worker");
+        }
+        return workspace.resolve(worker + "-data-pages");
     }
 
     void enableIcebergScalarRefresh() {
@@ -2495,6 +2510,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 artifactRoot == null ? 1024L << 20 : 1280L << 20,
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), artifactTenantBytes, cdcKafkaBootstrap != null)
+                + (exactParquetCheckpoints ? """
+                        worker.native.cache.ssd-path: %s
+                        worker.native.cache.ssd-bytes: 67108864
+                        worker.native.cache.ssd-shards: 1
+                        worker.native.cache.checkpoint-interval-bytes: 4194304
+                        """.formatted(JsonMapperFactory.shared().writeValueAsString(
+                                dataPageDirectory(id).toString())) : "")
                 + aiWorkerYaml() + stageStorageYaml(id)
                 + (compactionWorkers.containsKey(id) ? compactionWorkers.get(id).yaml() : "")
                 + (ordinaryReceiptPort == 0 ? "" : "worker.task.file-custody.coordinator-tls-port: "

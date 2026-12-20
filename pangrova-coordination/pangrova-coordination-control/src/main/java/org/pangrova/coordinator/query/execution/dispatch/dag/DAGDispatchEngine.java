@@ -142,6 +142,11 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 lifecycle, externalShuffle);
     }
 
+    /** A selected equality read has one original task and cannot consume a producer exchange. */
+    public boolean prefersSingleReadRoot(QuerySession session, org.pangrova.planner.analysis.PlannedQuery plan) {
+        return session.snapshotReadFence().isEmpty() && nativeReadPlanner.prefersScalarRoot(plan);
+    }
+
     /** Returns whether the selected shuffle transport accepts broadcast exchange. */
     public boolean supportsBroadcastExchange() {
         return !remoteShuffle;

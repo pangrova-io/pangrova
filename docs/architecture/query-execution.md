@@ -2647,6 +2647,20 @@ For the embedded shuffle architecture (current default), see §3.3.9 (Shuffle Bu
 
 ### 18.2 Shuffle Service API
 
+At registration, the service checks the entire canonical protocol identity
+before allocating a shuffle. A mismatch, including a different runtime
+descriptor digest, returns `INVALID_ARGUMENT` with a protocol mismatch
+diagnostic. Redeploy matching Coordinator, Worker and Shuffle artifacts
+before resuming the job. Verifying the checksum of each artifact alone
+cannot establish that the processes use the same protocol.
+
+For each task grant and each write window, the service checks for a stored
+adaptive layout while locking the live execution owner. When one exists it
+also validates the original task intent and deadline. For an ordinary read
+under the same owner, the published partition lookup checks the cleanup
+fence while the query scope remains locked. Recovery still requires the
+original allocation and read grant.
+
 ```protobuf
 service ShuffleService {
     rpc WritePartition(WritePartitionRequest) returns (WritePartitionResponse);

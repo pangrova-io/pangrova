@@ -257,7 +257,7 @@ class QueryLineageHttpRecoveryIntegrationTest {
                         new org.pangrova.governance.runtime.quality.AlertChannelRegistry()));
         var scheduler = new org.pangrova.governance.runtime.quality.CronScheduler(handler);
         var context = new org.pangrova.governance.runtime.GovernanceContext(
-                new org.pangrova.governance.runtime.GovernanceDeps(emitter, handler, null, scheduler, store, new org.pangrova.governance.runtime.classification.ColumnTagService(
+                new org.pangrova.governance.runtime.GovernanceDeps(emitter, handler, null, scheduler, new org.pangrova.governance.runtime.classification.ColumnTagService(
                         table -> tagTableIdentities.computeIfAbsent(table, ignored -> java.util.UUID.randomUUID()))));
         AutoCloseable owner = context;
         try {

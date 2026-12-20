@@ -286,16 +286,19 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
             org.pangrova.shuffle.api.ShuffleCommitReceipt.ReadRange range) throws SQLException {
         var queryId = attempt.getQueryOrJobId();
         var owner = attempt.getExecutionOwner();
-        ExecutionAnchorFence.requireLiveOwner(connection, queryId, owner, true);
+        boolean adaptive = ExecutionAnchorFence.lockTaskOwnerHasAdaptivePlan(connection, queryId, owner);
         var scope = readExistingQueryScope(connection, queryId, false);
         if (scope == null || !"ACTIVE".equals(scope.state())) {
             throw new SecurityException("shuffle query scope is not active");
         }
+        // The current owner's ordinary read checks the allocation and cleanup fence in
+        // readPublishedPartition under this same scope lock. A window grant has no such read.
+        if (partition != null && !adaptive && scope.owner().equals(owner)) return false;
         requireNoCleanupIntent(connection, queryId);
         var original = PostgresShuffleRecords.findAllocation(connection, shuffleId, false).orElseThrow(
                 () -> new ShuffleServiceException(FailureKind.NOT_FOUND, "original shuffle does not exist"));
-        if (PostgresOriginalAdaptiveIntent.requireRead(
-                connection, scope, original, attempt, readUntilMs, partition, range).isPresent()
+        if ((adaptive && PostgresOriginalAdaptiveIntent.requireRead(
+                connection, scope, original, attempt, readUntilMs, partition, range).isPresent())
                 || scope.owner().equals(owner)) {
             return false;
         }
@@ -459,7 +462,7 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
         boolean originalReadCandidate = coordinatorPeer && attempt != null && operation == CapabilityOperation.READ;
         return transaction(dataSource, connection -> {
             requireFutureExpiry(connection, expiresAtMs);
-            ExecutionAnchorFence.requireLiveOwner(connection, queryId, owner, true);
+            boolean hasAdaptivePlan = ExecutionAnchorFence.lockTaskOwnerHasAdaptivePlan(connection, queryId, owner);
             QueryScope scope = lockExistingQueryScope(connection, queryId);
             if (scope == null || (!shuffleId.isBlank() && !"ACTIVE".equals(scope.state()))) {
                 throw new SecurityException("shuffle query scope is not active");
@@ -473,7 +476,7 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
                         || allocation.state() == ShuffleAllocationState.CLEANING) {
                     throw new SecurityException("shuffle allocation does not belong to query");
                 }
-                if (attempt != null) {
+                if (attempt != null && hasAdaptivePlan) {
                     var adaptive = PostgresOriginalAdaptiveIntent.grantDeadline(
                             connection, scope, allocation, attempt, expiresAtMs, operation, coordinatorPeer);
                     if (adaptive.isPresent()) {

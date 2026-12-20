@@ -40,11 +40,10 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
             throw new IllegalArgumentException("write recovery delay must be positive");
         }
         return transaction(dataSource, connection -> {
-            int partitions = lockWritableAllocation(connection, shuffleId, attempt);
-            var deadline = PostgresOriginalAdaptiveIntent.requireWrite(connection, shuffleId, attempt);
+            var locked = lockWritableAllocation(connection, shuffleId, attempt);
             requireAttemptFence(connection, shuffleId, attempt);
-            return reserveWindow(connection, shuffleId, attempt, partitions, recoveryDelayMs,
-                    deadline.isPresent() ? deadline.getAsLong() : null);
+            return reserveWindow(connection, shuffleId, attempt, locked.partitions(), recoveryDelayMs,
+                    locked.taskDeadline());
         });
     }
 
@@ -101,8 +100,7 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
             throw new IllegalArgumentException("invalid shuffle write window size");
         }
         transaction(dataSource, connection -> {
-            int partitions = lockWritableAllocation(connection, shuffleId, attempt);
-            PostgresOriginalAdaptiveIntent.requireWrite(connection, shuffleId, attempt);
+            int partitions = lockWritableAllocation(connection, shuffleId, attempt).partitions();
             for (StoredBatch batch : batches) {
                 requireWindowBatch(shuffleId, attempt, partitions, batch);
             }
@@ -187,7 +185,6 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
     public CommitResult commitAttempt(CommitCommand command) {
         return transaction(dataSource, connection -> {
             lockWritableAllocation(connection, command.shuffleId(), command.attempt());
-            PostgresOriginalAdaptiveIntent.requireWrite(connection, command.shuffleId(), command.attempt());
             Winner winner = findWinner(connection, command.shuffleId(),
                     command.attempt().getPartitionId());
             requireAttemptFence(connection, command.shuffleId(), command.attempt());
@@ -210,7 +207,10 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
         return read(dataSource, connection -> selectCommittedPage(connection, selected, after, limit));
     }
 
-    private static int lockWritableAllocation(Connection connection, String shuffleId, TaskAttemptId attempt)
+    private record WritableAllocation(int partitions, Long taskDeadline) {}
+
+    private static WritableAllocation lockWritableAllocation(
+            Connection connection, String shuffleId, TaskAttemptId attempt)
             throws SQLException {
         WorkerExecutionIdentity.from(attempt.getWorkerExecutionIdentity());
         if (attempt.getPartitionId() < 0 || attempt.getAttemptId() < 0
@@ -218,9 +218,12 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
                 || attempt.getTaskId().isBlank()) {
             throw new SecurityException("producer attempt has an incomplete fence");
         }
-        ExecutionAnchorFence.requireLiveOwner(connection,
-                attempt.getQueryOrJobId(), attempt.getExecutionOwner(), true);
-        return PostgresShuffleRecords.lockWritableAllocation(connection, shuffleId, attempt);
+        boolean adaptive = ExecutionAnchorFence.lockTaskOwnerHasAdaptivePlan(
+                connection, attempt.getQueryOrJobId(), attempt.getExecutionOwner());
+        int partitions = PostgresShuffleRecords.lockWritableAllocation(connection, shuffleId, attempt);
+        if (!adaptive) return new WritableAllocation(partitions, null);
+        var deadline = PostgresOriginalAdaptiveIntent.requireWrite(connection, shuffleId, attempt);
+        return new WritableAllocation(partitions, deadline.isPresent() ? deadline.getAsLong() : null);
     }
 
     private static Allocation requireReadableAllocation(

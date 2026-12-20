@@ -163,6 +163,31 @@ class NativePartitionReadPlannerTest {
         assertThat(NativePartitionReadPlanner.matches(target, repeated)).isTrue();
     }
 
+    @Test
+    void onlyAnEnrolledEqualityMayPreserveTheWholeRootBeforeFragmentation() {
+        var root = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
+        root.plus().add("lake", new org.apache.calcite.schema.impl.AbstractSchema())
+                .add("raw", new org.apache.calcite.schema.impl.AbstractSchema()).add("a", table("score"));
+        var planner = new org.pangrova.planner.analysis.PangrovaPlanner(root, java.util.List.of("lake", "raw"));
+        var ports = new NativeReadReceiptPorts();
+        var source = new org.pangrova.metadata.api.catalog.CatalogDescriptor("lake",
+                org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "lance",
+                org.pangrova.metadata.api.enums.CatalogState.ACTIVE,
+                java.util.Map.of("warehouse", "s3://bucket/root"), "", java.util.Set.of());
+        var reads = new NativePartitionReadPlanner(name -> source, ports);
+        var equality = planner.plan("SELECT score FROM lake.raw.a WHERE id = 1").toPlannedQuery();
+        assertThat(reads.prefersScalarRoot(equality)).isFalse();
+        ports.bindPrivateScalarQualification((session, key, snapshot, predicate) -> {
+            throw new AssertionError("Fragmentation must not acquire the original pin");
+        });
+        assertThat(reads.prefersScalarRoot(equality)).isTrue();
+        assertThat(equality.fragmentForCluster(1).stages()).hasSize(1);
+        assertThat(reads.prefersScalarRoot(planner.plan(
+                "SELECT score FROM lake.raw.a WHERE id > 1").toPlannedQuery())).isFalse();
+        assertThat(reads.prefersScalarRoot(planner.plan(
+                "SELECT score FROM lake.raw.a WHERE id = 1 OR id = 3").toPlannedQuery())).isFalse();
+    }
+
     private static org.apache.calcite.schema.impl.AbstractTable table(String dataColumn) {
         return new org.apache.calcite.schema.impl.AbstractTable() {
             @Override

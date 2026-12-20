@@ -103,6 +103,24 @@ final class NativePartitionReadPlanner {
         return Optional.of(new OfficialPlan(List.of(new QuerySplit(selected, List.of())), proof.worker()));
     }
 
+    /**
+     * Keep a protected equality scan intact before source work units create an exchange.
+     * This is a topology hint only. It neither acquires a pin nor authorizes any split.
+     * The final bound predicate, complete source roster and current Worker are checked by tryScalar.
+     */
+    boolean prefersScalarRoot(org.pangrova.planner.analysis.PlannedQuery plan) {
+        if (ports == null || !ports.hasScalarQualification() || catalogs == null
+                || !plan.isAppendOnlyScanCompatible()) return false;
+        var scope = plan.singleScanPredicates().orElse(null);
+        if (scope == null || scope.predicates().size() != 1
+                || !(scope.predicates().get(0) instanceof org.pangrova.connector.api.index.predicate.EqualTo equal)
+                || !(equal.value() instanceof Long)) return false;
+        var catalog = catalogs.apply(scope.table().catalog());
+        return catalog.type() == org.pangrova.metadata.api.enums.CatalogType.CONNECTOR
+                && org.pangrova.connector.api.enums.ConnectorFormat.LANCE.connectorId().equals(catalog.provider())
+                && catalog.providerProperties().getOrDefault("warehouse", "").startsWith("s3://");
+    }
+
     /** Called only for the actual ordinary whole root stage, before any task issuance. */
     Optional<ScalarPlan> tryScalar(QuerySession session, BoundExecutionPlan boundPlan, List<QuerySplit> splits,
             WorkerSelector workers) {

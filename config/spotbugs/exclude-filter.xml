@@ -1567,19 +1567,19 @@
     </Match>
     <Match>
         <Class name="org.pangrova.governance.runtime.GovernanceDeps"/>
-        <Method name="&lt;init&gt;" params="org.pangrova.governance.runtime.lineage.LineageEventEmitter,org.pangrova.governance.runtime.quality.GovernanceStatementHandler,org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy,org.pangrova.governance.runtime.quality.CronScheduler,org.pangrova.governance.api.quality.QualityRuleStore,org.pangrova.governance.runtime.classification.ColumnTagService" returns="void"/>
+        <Method name="&lt;init&gt;" params="org.pangrova.governance.runtime.lineage.LineageEventEmitter,org.pangrova.governance.runtime.quality.GovernanceStatementHandler,org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy,org.pangrova.governance.runtime.quality.CronScheduler,org.pangrova.governance.runtime.classification.ColumnTagService" returns="void"/>
         <Field name="columnTagService" type="org.pangrova.governance.runtime.classification.ColumnTagService"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
         <Class name="org.pangrova.governance.runtime.GovernanceDeps"/>
-        <Method name="&lt;init&gt;" params="org.pangrova.governance.runtime.lineage.LineageEventEmitter,org.pangrova.governance.runtime.quality.GovernanceStatementHandler,org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy,org.pangrova.governance.runtime.quality.CronScheduler,org.pangrova.governance.api.quality.QualityRuleStore,org.pangrova.governance.runtime.classification.ColumnTagService" returns="void"/>
+        <Method name="&lt;init&gt;" params="org.pangrova.governance.runtime.lineage.LineageEventEmitter,org.pangrova.governance.runtime.quality.GovernanceStatementHandler,org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy,org.pangrova.governance.runtime.quality.CronScheduler,org.pangrova.governance.runtime.classification.ColumnTagService" returns="void"/>
         <Field name="securityPolicy" type="org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
         <Class name="org.pangrova.governance.runtime.GovernanceDeps"/>
-        <Method name="&lt;init&gt;" params="org.pangrova.governance.runtime.lineage.LineageEventEmitter,org.pangrova.governance.runtime.quality.GovernanceStatementHandler,org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy,org.pangrova.governance.runtime.quality.CronScheduler,org.pangrova.governance.api.quality.QualityRuleStore,org.pangrova.governance.runtime.classification.ColumnTagService" returns="void"/>
+        <Method name="&lt;init&gt;" params="org.pangrova.governance.runtime.lineage.LineageEventEmitter,org.pangrova.governance.runtime.quality.GovernanceStatementHandler,org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy,org.pangrova.governance.runtime.quality.CronScheduler,org.pangrova.governance.runtime.classification.ColumnTagService" returns="void"/>
         <Field name="lineageEmitter" type="org.pangrova.governance.runtime.lineage.LineageEventEmitter"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>

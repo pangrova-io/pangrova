@@ -1,7 +1,9 @@
 # Testing
 
-Validation scope is selected in `development.md`; build commands are in
-`build-pipeline.md`.
+Use the stages in `development.md` and commands in `build-pipeline.md`. Write
+tests with each behavior change. Run focused tests locally across related
+changes, then exercise the assembled candidate before the final commit. A
+sub-agent completing an assignment does not start a new E2E cycle.
 
 ## Categories
 
@@ -72,7 +74,7 @@ blocker; never disable the test or claim it passed.
 | Service | Specification | Prohibited substitutes |
 |---|---|---|
 | PostgreSQL | `postgres:16-alpine`, user `pangrova` / `pangrova_test`, database `pangrova_meta` (E2E) or `pangrova_metadata_test` (unit); JVM-level singleton `SharedTestContainers.POSTGRES` | H2, SQLite, embedded-pg, shared dev databases, a container per class |
-| LLM inference | `ollama/ollama:0.6.2`, model `tinyllama`, port 11434 | `StubInferenceProvider` in E2E, external APIs, mock HTTP |
+| AI inference | Prepared image ID from `.pangrova/scripts/prepare-e2e-ai-image.py` (Ollama 0.6.2, TinyLlama and all-minilm), mapped port 11434 | Unprepared base image, `StubInferenceProvider` in E2E, external APIs, mock HTTP |
 | Fault injection | `ghcr.io/shopify/toxiproxy:2.12.0` for chaos, CDC exactly-once and consensus tests | — |
 | Cluster | `PangrovaClusterContainer` on the image from `deploy/docker/Dockerfile`; Coordinator 8080, Worker 8081, health `GET /v1/health` | — |
 

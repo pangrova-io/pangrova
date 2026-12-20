@@ -257,7 +257,7 @@ public final class AstPrinter {
                 Map.entry(Identifier.class, e -> printId((Identifier) e)),
                 Map.entry(BinaryExpression.class, e -> printBinary((BinaryExpression) e)),
                 Map.entry(FunctionCall.class, e -> printFn((FunctionCall) e)),
-                Map.entry(NotExpression.class, e -> "NOT " + printExpr(((NotExpression) e).expression())),
+                Map.entry(NotExpression.class, e -> "NOT " + wrap(((NotExpression) e).expression())),
                 Map.entry(CastExpression.class, e -> printCast((CastExpression) e)),
                 Map.entry(InExpression.class, e -> printIn((InExpression) e)),
                 Map.entry(NotInExpression.class, e -> printNotIn((NotInExpression) e)),
@@ -476,7 +476,7 @@ public final class AstPrinter {
     }
 
     private String printIsNull(IsNullExpression isNull) {
-        return printExpr(isNull.operand()) + (isNull.negated() ? " IS NOT NULL" : " IS NULL");
+        return wrap(isNull.operand()) + (isNull.negated() ? " IS NOT NULL" : " IS NULL");
     }
 
     private String printTruthTest(TruthTestExpression truth) {

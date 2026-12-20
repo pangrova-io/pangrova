@@ -57,10 +57,17 @@ Never hand-edit generated protocol sources, disable tests, or hide failures with
 fallback behavior. Tests use real collaborators, small fakes, TestContainers and
 jqwik; mock frameworks are not used.
 
-Start with a focused check, then broaden according to the development rule:
+Batch related changes locally. Choose the relevant commands below at the
+appropriate stage. Use focused checks while coding, then run the required
+integration tests, E2E and smoke together on the combined candidate before
+the final commit. Push the verified batch together. See the
+[testing guide](docs/contributing/testing.md#4-test-selection-and-e2e).
 
 ```bash
-# Affected module and its prerequisites
+# Fast compile for a batch with upstream changes
+mvn -q -pl pangrova-coordination/pangrova-coordination-control -am test-compile
+
+# Module and prerequisite tests when selected for integration
 mvn -q -pl pangrova-coordination/pangrova-coordination-control -am test
 
 # Native tests after building and packaging the matching library

@@ -33,9 +33,11 @@ documentation in the same change.
 
 Before merging or splitting modules, check artifact, production package, native
 component and runtime wait relationships separately, including indirect paths
-through third-party artifacts. Contract all
-candidate groups of one batch in a single precheck, and state the cut edges, the
-owner of each contract and state, and the recheck result.
+through third-party artifacts. For the reactor graph, run
+`python3 .pangrova/scripts/generate-module-baseline.py --check-merge A B --check-merge C D`
+with the actual artifact IDs, one group per proposed merge in the same command.
+This checks declared POM edges only. State the cut edges, the owner of each
+contract and state, and the recheck result.
 
 ## Durable State Budget
 
@@ -77,46 +79,49 @@ historical records and dependent consumers, then use an approved migration.
 Leaf artifacts are `<family>-<leaf>`; a family with one artifact keeps its POM in
 the family directory.
 
-| Family | Leaves | Responsibility |
-|---|---|---|
-| `pangrova-common` | — | Dependency-minimal utilities, client wire values, JSON helpers |
-| `pangrova-types` | — | Engine logical types, signatures and scalar/row values |
-| `pangrova-batch` | — | Batch values, ownership contracts and the Arrow codec |
-| `pangrova-config` | — | Immutable YAML configuration |
-| `pangrova-function` | `api` | Scalar, aggregate and table function contracts |
-| `pangrova-execution` | `api`, `context` | Task stage values; canonical task, split, authority and lease context |
-| `pangrova-protocol` | — | Canonical v2 protobuf execution contracts, Substrait version validation, capability identities |
-| `pangrova-parser` | — | AST, diagnostics, ANTLR parsing, recovery and formatting (`.api` / `.core`) |
-| `pangrova-planner` | — | Calcite planning, optimization, fragmentation, Substrait conversion |
-| `pangrova-query` | — | Submission, session, query/stage state, retention, audit, recovery |
-| `pangrova-scheduler` | `api`, `policy`, `strategies-builtin` | Admission, placement eligibility, speculation; injected ranking |
-| `pangrova-coordination` | `api`, `control`, `zookeeper` | Membership/lease values; control plane; optional ZooKeeper quorum |
-| `pangrova-worker` | — | Worker bootstrap, task execution, JNI command channel, Native runtime lifecycle |
-| `pangrova-shuffle` | `api`, `native`, `exchange`, `pangrova`, `local`, `service` | Shuffle contracts, Native codecs, exchange orchestration, remote/local providers, deployable service |
-| `pangrova-transport` | `client`, `flight`, `http` | Arrow/Flight result client and server; embedded HTTP server and clients |
-| `pangrova-metadata` | `api`, `codec`, `catalog` | Metadata API/SPI, shared encoding, catalog resolution, DDL and synchronization |
-| `pangrova-table` | — | Table identity, ownership, versions, maintenance, statistics |
-| `pangrova-file` | — | Governed file namespace, access and delegated Worker operations |
-| `pangrova-filesystem` | `api`, `local`, `s3`, `oss` | Blob/object transfer contracts and providers |
-| `pangrova-connector` | `api`, `runtime`, `iceberg`, `paimon`, `lance` | Connector API/SPI, plugin runtime, table-format providers |
-| `pangrova-persistence` | `<domain>-api`, `<domain>-{postgresql,memory}`, `jdbc-api`, `jdbc-support`, `workflow-*` | Domain storage ports and backends; caller-owned JDBC cooperation |
-| `pangrova-schema-migrations` | — | Resource-only canonical PostgreSQL migrations |
-| `pangrova-cache` | `api`, `memory`, `redis` | Cache contracts and providers |
-| `pangrova-generation` | `api`, `codec`, `workflow` | Durable generation values, canonical encoding, templates and publication routing |
-| `pangrova-materialization` | `api`, `lifecycle`, `strategies-builtin` | Dynamic Table / Materialized View lifecycle and refresh strategies |
-| `pangrova-indexing` | `api`, `codec`, `lifecycle`, `strategies-builtin` | Index contracts, payload codecs, build/evaluation, built-in strategies |
-| `pangrova-semantic` | — | Semantic View definitions, validation and publication |
-| `pangrova-ai` | `api`, `control`, `http`, `openai`, `qwen`, `worker` | AI contracts, governed model state, providers, Worker execution plane |
-| `pangrova-security` | `api`, `codec`, `access`, `secrets`, `auth-*`, `policy-builtin`, `secret-*`, `kms-aws` | Identity, authorization, tenants, secrets and KMS |
-| `pangrova-streaming` | `api`, `pipeline`, `source-kafka`, `formats-builtin` | CDC contracts, pipeline, Kafka source, change-format decoders |
-| `pangrova-governance` | `api`, `runtime`, `lineage-*`, `quality-sql` | Tags, classification, lineage and quality |
-| `pangrova-observability` | `api`, `instrumentation`, `noop`, `sdk` | SDK-free telemetry contracts, MDC/profiling, disabled and OpenTelemetry providers |
-| `pangrova-operations` | — | Diagnosis, incident recovery, async DDL jobs, scaling and upgrades |
-| `pangrova-server` | `bootstrap`, `coordinator`, `worker` | Process entry points and role composition |
-| `pangrova-standalone` | — | Single-node deployment |
-| `pangrova-client` | `http`, `cli`, `jdbc` | HTTP SDK, CLI and JDBC driver |
-| `pangrova-testing` | `kit`, `integration-tests`, `benchmark`, `fuzzer` | Test infrastructure, E2E/smoke suites, JMH |
-| `pangrova-native-bundle` | — | Platform classifier packaging of the Native library |
+Use the reactor POMs and `.pangrova/modules.yaml` for current leaf names and
+package ownership. The table summarizes the responsibilities of each family.
+
+| Family | Responsibility |
+|---|---|
+| `pangrova-common` | Dependency-minimal utilities, client wire values, JSON helpers |
+| `pangrova-types` | Engine logical types, signatures and scalar/row values |
+| `pangrova-batch` | Batch values, ownership contracts and the Arrow codec |
+| `pangrova-config` | Immutable YAML configuration |
+| `pangrova-function` | Scalar, aggregate and table function contracts |
+| `pangrova-execution` | Task stage values; canonical task, split, authority and lease context |
+| `pangrova-protocol` | Canonical v2 protobuf execution contracts, Substrait version validation, capability identities |
+| `pangrova-parser` | AST, diagnostics, ANTLR parsing, recovery and formatting (`.api` / `.core`) |
+| `pangrova-planner` | Calcite planning, optimization, fragmentation, Substrait conversion |
+| `pangrova-query` | Submission, session, query/stage state, retention, audit, recovery |
+| `pangrova-scheduler` | Admission, placement eligibility, speculation; injected ranking |
+| `pangrova-coordination` | Membership/lease values; control plane; optional ZooKeeper quorum |
+| `pangrova-worker` | Worker bootstrap, task execution, JNI command channel, Native runtime lifecycle |
+| `pangrova-shuffle` | Shuffle contracts, Native codecs, exchange orchestration, remote/local providers, deployable service |
+| `pangrova-transport` | Arrow/Flight result client and server; embedded HTTP server and clients |
+| `pangrova-metadata` | Metadata API/SPI, shared encoding, catalog resolution, DDL and synchronization |
+| `pangrova-table` | Table identity, ownership, versions, maintenance, statistics |
+| `pangrova-file` | Governed file namespace, access and delegated Worker operations |
+| `pangrova-filesystem` | Blob/object transfer contracts and providers |
+| `pangrova-connector` | Connector API/SPI, plugin runtime, table-format providers |
+| `pangrova-persistence` | Domain storage ports and backends; caller-owned JDBC cooperation |
+| `pangrova-schema-migrations` | Resource-only canonical PostgreSQL migrations |
+| `pangrova-cache` | Cache contracts and providers |
+| `pangrova-generation` | Durable generation values, canonical encoding, templates and publication routing |
+| `pangrova-materialization` | Dynamic Table / Materialized View lifecycle and refresh strategies |
+| `pangrova-indexing` | Index contracts, payload codecs, build/evaluation, built-in strategies |
+| `pangrova-semantic` | Semantic View definitions, validation and publication |
+| `pangrova-ai` | AI contracts, model configuration, provider discovery, governed model state and Worker execution |
+| `pangrova-security` | Identity, authorization, tenants, secrets and KMS |
+| `pangrova-streaming` | CDC contracts and pipeline, Kafka source, change-format decoders and Worker ingestion |
+| `pangrova-governance` | Tags, classification, lineage and quality |
+| `pangrova-observability` | SDK-free telemetry contracts, MDC/profiling, disabled and OpenTelemetry providers |
+| `pangrova-operations` | Diagnosis, incident recovery, async DDL jobs, scaling and upgrades |
+| `pangrova-server` | Process entry points and role composition |
+| `pangrova-standalone` | Single-node deployment |
+| `pangrova-client` | HTTP SDK, CLI and JDBC driver |
+| `pangrova-testing` | Test infrastructure, E2E/smoke suites, JMH |
+| `pangrova-native-bundle` | Platform classifier packaging of the Native library |
 
 ## Java / Native Boundary
 
@@ -152,6 +157,7 @@ Protocol sources are generated from `pangrova-protocol`.
 | `pangrova_native_vector_objects` | `vector/` | Distance functions and ANN indexes (HNSW, IVF-PQ, DiskANN) |
 | `pangrova_native_udf_objects` | `udf/` | Native UDF registry and JVM scalar callbacks |
 | `pangrova_native_lance_objects` | `lance/` | Lance batch reader/writer over `lance-ffi/` |
+| `pangrova_native_spatial_objects` | `spatial/` | Spatial vector functions and their registration |
 
 ### Native Dependency Rules
 
@@ -171,6 +177,7 @@ Protocol sources are generated from `pangrova-protocol`.
 | `capabilities/` | Velox, Protocol, `engine/velox/`, `indexing/`, `vector/` |
 | `indexing/` | Velox, `engine/{observability,resource,split}/` |
 | `vector/` | Arrow, `engine/{memory,resource,velox}/` |
+| `spatial/` | Velox vector functions and types |
 | `udf/` | Velox, JNI callback declarations, `engine/` |
 | `lance/` | Lance C FFI, Arrow, `engine/observability/`, `engine/velox/type/`, `engine/columnar/` |
 
@@ -204,10 +211,8 @@ it does not own a separate scoring formula.
 Red lines:
 
 - Only `jni/` defines `Java_*`/`JNI_On*`; the export maps list exactly those symbols.
-- `jni.h` is included only by `jni/` and the upcall adapters
-  `engine/memory/PangrovaAllocationListener.h`, `engine/shuffle/ShuffleEgressExecutor.h`,
-  `engine/write/NativeWriteExecutor.h`, `engine/velox/runtime/NativeEngineLifecycle.h`
-  and `udf/JvmScalarFunction.h`.
+- Only `jni/` and the explicit `JNI_UPCALL_ADAPTERS` in
+  `.pangrova/scripts/check-native-boundaries.sh` may include `jni.h`.
 - Engine and UDF must not include command-owned headers, directly or transitively.
   JNI entry-point implementations assemble handles; their shared declarations
   must not expose the command registry to callback consumers.
@@ -216,13 +221,10 @@ Red lines:
 - No local include cycles and no new edges inside a cyclic component group; remove a
   resolved component edge from `check-native-includes.py` in the same change. Inspect edges
   with `python3 .pangrova/scripts/check-native-includes.py pangrova-worker-native/src --components`.
-- `engine/` reaches `capabilities/artifact/` or `indexing/` only through these seams:
-  the `engine/velox/plan/` artifact, retrieval-merge and generated-values operators and
-  their `Substrait*` conversions; `engine/velox/runner/VeloxTaskRunner` →
-  `indexing/index/IndexHintFilter`; `engine/velox/filter/DynamicFilterConverter` →
-  `indexing/index/FileIndexFilter`; and the artifact report state in
-  `engine/executor/driver/{TaskExecutor,PlanExecutionState}.h`. Removing a seam means
-  moving its contract to an engine-owned port.
+- `engine/` reaches `capabilities/artifact/` or `indexing/` only through
+  `ENGINE_CAPABILITY_SEAMS` in the same boundary check. These cover plan conversion
+  and operators, runtime registration, index hint and file filters, and task-local
+  artifact reports. Removing a seam means moving its contract to an engine-owned port.
 
 ## Module Dependency Policy
 
@@ -281,10 +283,13 @@ the source's `allowedImports` and the target's `exports`/`friendExports`.
 - **Filesystem.** Filesystem API carries no provider or cloud SDK, even for tests.
   Worker compiles against this API; S3 and OSS are peer runtime providers and
   their SDKs belong to the provider artifacts. Role assembly installs them through
-  runtime dependencies, not implementation imports. Providers never depend on Worker, File Core or JDBC stores; callers keep
-  authorization, SQL and budgets. Publication copies and verifies staging before an
-  atomic no-replace link. COPY sources require exact S3 versions; OSS implements only
-  content publication. SDK clients receive non-owning credential views. Mutable-version
+  runtime dependencies. Providers never depend on Worker, File Core or JDBC stores.
+  Callers keep authorization, SQL and budgets. Publication copies and verifies
+  staging before an atomic no-replace link. COPY and Stage use the provider-neutral
+  exact revision contract. Require an admitted version and provider capability
+  for each operation. Never substitute latest or switch providers. Consult
+  [file storage](../../docs/architecture/file-storage.md) for deployed limits.
+  SDK clients receive non-owning credential views. Mutable-version
   S3 deletes require conditional delete and are never retried unconditionally.
 - **Generation.** Composition roots use `generation.submission` factories and pass
   `generation.api` values; `generation.publication` is not exported. Codec owns
@@ -339,7 +344,9 @@ assignments, not survivor columns.
 - Every Java `native` method has a C++ implementation in the export map.
 - No orphan proto messages or unread configuration keys.
 
-For execution-affecting changes, verify the applicable chain:
+For execution-affecting changes, cover the applicable chain at the integration
+stage defined in `development.md`.
+
 SQL → Parser → Planner → Protocol → Worker/JNI → Native → Arrow result → Client.
 Check that callers use the wiring and tests exercise the intended path; E2E tests
 own the full chain.

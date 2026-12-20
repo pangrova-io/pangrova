@@ -308,7 +308,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             catalogMaintenance.setQualityDiscovery(discovery::tick);
         }
         governanceModule = new GovernanceContext(new GovernanceDeps(
-                lineageEmitter, handler, null, cronScheduler, ruleStore, columnTagService));
+                lineageEmitter, handler, null, cronScheduler, columnTagService));
         try {
             // Quality rule schedules start only after the query-owned executor is installed.
             governanceModule.initialize(false);

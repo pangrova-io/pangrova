@@ -148,10 +148,12 @@ are independent of the adapter's admitted byte grant.
 
 For exact S3 Parquet reads, `parquetRangeHitBytes` counts bytes served from
 RAM after verifying the original version and size under the current task's
-credentials. `parquetRangeFillBytes` counts bytes published to RAM after a
-successful range read. Bypasses and failed lookups contribute to neither
-counter. Hits still consume the requested-byte grant. These counters exclude
-whole artifacts and SSD pages.
+credentials. This includes ranges promoted to RAM from a validated Worker
+SSD checkpoint. The counter alone cannot distinguish the two tiers.
+`parquetRangeFillBytes` counts bytes published to RAM from a successful
+provider range read. Bypasses and failed lookups contribute to neither
+counter. Hits still consume the requested-byte grant. Both counters exclude
+whole artifacts, local integrity headers and disk padding.
 
 A successfully delivered Native `OUTPUT` attempt reports `nativeResultDelivery`.
 It includes `payloadBatches`, `firstPayloadNanos`, `producerEofNanos`, and

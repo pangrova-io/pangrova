@@ -124,7 +124,7 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
         governance = new GovernanceContext(new GovernanceDeps(new LineageEventEmitter(new LineageBackend() {
             @Override public void send(LineageEvent event) { }
             @Override public void close() { }
-        }), handler, null, new CronScheduler(handler), store,
+        }), handler, null, new CronScheduler(handler),
                 new ColumnTagService(table -> tableId)));
         var factory = new MetadataExecutionFactory(Map.of());
         CoordinatorQualityStatements.register(factory, governance, catalogs, new TenantResolver(tenants), access,
@@ -136,6 +136,24 @@ class CoordinatorQualityStatementsTest extends ContainerTestBase {
     @AfterEach
     void close() {
         if (governance != null) governance.close();
+    }
+
+    @Test
+    void storedRuleNegatesTheEntireDisjunctionForNullableRows() {
+        String predicate = "NOT (amount <= 0 OR amount = 3) AND (amount IS NULL OR amount > 0)";
+        execute("CREATE DATA QUALITY RULE grouped ON " + target()
+                + " CHECK (" + predicate + ") SEVERITY WARNING", "alice");
+        long id = result.rows().get(0).getLong("rule_id");
+        assertThat(new JdbcQualityRuleStore(source).getRule(id)).hasValueSatisfying(rule ->
+                assertThat(QualityReadSql.expression(rule.checkExpression()))
+                        .isEqualTo(QualityReadSql.expression(predicate)));
+        execute("RUN DATA QUALITY CHECK ON " + target(), "alice");
+        assertThat(result.rows()).singleElement().satisfies(row -> {
+            assertThat(row.getLong("rule_id")).isEqualTo(id);
+            assertThat(row.getLong("total_rows")).isEqualTo(5);
+            assertThat(row.getLong("failed_rows")).as("3, -1 and SQL NULL").isEqualTo(3);
+            assertThat(row.getBoolean("passed")).isFalse();
+        });
     }
 
     @Test
