@@ -656,6 +656,12 @@ OSS object versions for retained snapshots. Reopening an earlier snapshot
 requires its accepted commit request and the exact versions of its members.
 The write grant does not authorize ordinary Worker scans.
 
+For this single-bucket primary-key table, enroll the compaction Workers
+and run `COMPACT lake.db.docs`. Compaction reads the exact OSS versions
+accepted for its input snapshot, including when a newer upload occupies
+the same key. Check `files_compacted` and `files_produced` in the result.
+Keep the input versions available until the earlier snapshots retire.
+
 The official Paimon 2.1.1 `CommitTableRequest` carries a table ID, nullable
 `baseSnapshotUuid`, snapshot and partition statistics. The connector now binds
 that UUID to the original accepted parent (null for the initial empty head),

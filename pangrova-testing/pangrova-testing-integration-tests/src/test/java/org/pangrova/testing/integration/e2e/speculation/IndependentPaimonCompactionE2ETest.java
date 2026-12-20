@@ -1098,7 +1098,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 deleted.revision(), deleted.membershipSha256(), merged.revision(), merged.membershipSha256());
     }
 
-    private static void verifyPublication(javax.sql.DataSource db, PaimonRetainedPublication before,
+    static void verifyPublication(javax.sql.DataSource db, PaimonRetainedPublication before,
             PaimonRetainedPublication after, java.util.UUID run, long outputs) throws java.sql.SQLException {
         verifyPublication(db, before, after, run, outputs, 1);
     }

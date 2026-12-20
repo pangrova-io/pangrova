@@ -38,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.UUID;
@@ -119,7 +120,10 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
             first = serving.select(KEY, OptionalLong.empty()).orElseThrow().publication();
             assertThat(first.root()).isEqualTo(initial.root());
             assertThat(first.snapshot()).isOne();
-            data = verifyOriginal(serving, wire, stores, root, location, first, "1:11", "2:22");
+            var initialFiles = verifyOriginal(serving, wire, stores, root, location, first,
+                    Snapshot.CommitKind.APPEND, "1:11", "2:22");
+            assertThat(initialFiles).hasSize(1);
+            data = initialFiles.get(0);
             sql.execute("INSERT INTO lake.db.docs VALUES (1,33),(3,44)");
             latest = serving.select(KEY, OptionalLong.empty()).orElseThrow().publication();
         }
@@ -127,7 +131,9 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         assertThat(latest.snapshot()).isEqualTo(2L);
         assertThat(latest.revision()).isNotEqualTo(first.revision());
         assertThat(latest.membershipSha256()).isNotEqualTo(first.membershipSha256());
-        verifyOriginal(serving, wire, stores, root, location, latest, "1:33", "2:22", "3:44");
+        var inputs = verifyOriginal(serving, wire, stores, root, location, latest,
+                Snapshot.CommitKind.APPEND, "1:33", "2:22", "3:44");
+        assertThat(inputs).hasSize(2).contains(data).doesNotHaveDuplicates();
         var puts = wire.requests().stream().filter(request -> "PUT".equals(request.method())).toList();
         assertThat(puts).isNotEmpty().allSatisfy(request -> {
             assertThat(request.path()).startsWith("/fixture-bucket/managed-paimon/");
@@ -140,7 +146,7 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         wire.clearRequests();
         var historical = serving.select(KEY, OptionalLong.of(first.snapshot())).orElseThrow().publication();
         assertThat(historical).isEqualTo(first);
-        verifyOriginal(serving, wire, stores, root, location, historical, "1:11", "2:22");
+        verifyOriginal(serving, wire, stores, root, location, historical, Snapshot.CommitKind.APPEND, "1:11", "2:22");
         assertThat(serving.select(KEY, OptionalLong.empty()).orElseThrow().publication()).isEqualTo(latest);
         assertThat(wire.requests()).isNotEmpty().allSatisfy(request -> {
             assertThat(request.method()).isIn("GET", "HEAD");
@@ -150,13 +156,46 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
             assertThat(request.method()).isEqualTo("GET");
             assertThat(request.query()).isEqualTo("versionId=" + data.version());
         });
+        // Compact after replacement so a latest-key read cannot reproduce the retained rows.
+        wire.clearRequests();
+        UUID run;
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                var receipt = sql.executeQuery("COMPACT lake.db.docs")) {
+            assertThat(receipt.next()).isTrue();
+            run = UUID.fromString(receipt.getString("task_id"));
+            assertThat(receipt.getLong("files_compacted")).isEqualTo(inputs.size());
+            assertThat(receipt.getLong("files_produced")).isOne();
+            assertThat(receipt.next()).isFalse();
+        }
+        var compacted = serving.select(KEY, OptionalLong.empty()).orElseThrow().publication();
+        assertThat(compacted.snapshot()).isEqualTo(latest.snapshot() + 1);
+        assertThat(compacted.revision()).isNotEqualTo(latest.revision());
+        assertThat(compacted.membershipSha256()).isNotEqualTo(latest.membershipSha256());
+        IndependentPaimonCompactionE2ETest.verifyPublication(db, latest, compacted, run, 1);
+        var requests = List.copyOf(wire.requests());
+        for (var input : inputs) {
+            assertThat(requests).anySatisfy(request -> {
+                assertThat(request.method()).isEqualTo("GET");
+                assertThat(request.path()).isEqualTo("/fixture-bucket/" + location.key(input.path()));
+                assertThat(request.query()).isEqualTo("versionId=" + input.version());
+            });
+        }
+        var outputs = verifyOriginal(serving, wire, stores, root, location, compacted,
+                Snapshot.CommitKind.COMPACT, "1:33", "2:22", "3:44");
+        assertThat(outputs).hasSize(1).doesNotContainAnyElementsOf(inputs);
+        assertThat(requests.stream().filter(request -> request.method().equals("PUT")
+                && request.path().equals("/fixture-bucket/" + location.key(outputs.get(0).path())))).hasSize(1);
+        var retained = serving.select(KEY, OptionalLong.of(latest.snapshot())).orElseThrow().publication();
+        assertThat(retained).isEqualTo(latest);
+        assertThat(verifyOriginal(serving, wire, stores, root, location, retained,
+                Snapshot.CommitKind.APPEND, "1:33", "2:22", "3:44")).containsExactlyInAnyOrderElementsOf(inputs);
     }
 
     private record OriginalData(String path, String version) {}
 
-    private static OriginalData verifyOriginal(JdbcPaimonServingCatalog serving, OssVersionedObjectFixture wire,
+    private static List<OriginalData> verifyOriginal(JdbcPaimonServingCatalog serving, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Path root, ObjectLocation location,
-            PaimonRetainedPublication publication, String... expected) throws Exception {
+            PaimonRetainedPublication publication, Snapshot.CommitKind kind, String... expected) throws Exception {
         var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "managed-oss-oracle");
         var mirror = Files.createTempDirectory(root, "paimon-");
         var table = mirror.resolve("default.db/docs");
@@ -174,10 +213,10 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
                     CommitTableRequest.class).getSnapshot();
             assertThat(snapshot.id()).isEqualTo(publication.snapshot());
             assertThat(snapshot.schemaId()).isEqualTo(publication.root().schemaId());
-            assertThat(snapshot.commitKind()).isEqualTo(Snapshot.CommitKind.APPEND);
+            assertThat(snapshot.commitKind()).isEqualTo(kind);
             var receipts = serving.members(publication, owner, 0, 256);
             assertThat(receipts).isNotEmpty().hasSize(Math.toIntExact(publication.memberCount()));
-            OriginalData data = null;
+            var data = new ArrayList<OriginalData>();
             for (var item : receipts) {
                 assertThat(item.uri()).startsWith(prefix);
                 assertThat(item.namespaceId()).isEqualTo(publication.root().scope().namespaceId());
@@ -195,9 +234,9 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
                     Files.createDirectories(file.getParent());
                     Files.write(file, bytes);
                 }
-                if (path.endsWith(".parquet")) data = new OriginalData(path, item.version());
+                if (path.endsWith(".parquet")) data.add(new OriginalData(path, item.version()));
             }
-            assertThat(data).isNotNull();
+            assertThat(data).isNotEmpty();
             Files.createDirectories(table.resolve("snapshot"));
             Files.writeString(table.resolve("snapshot/snapshot-" + snapshot.id()), JsonSerdeUtil.toJson(snapshot));
             var options = new Options();
