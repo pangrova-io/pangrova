@@ -103,7 +103,14 @@ public final class QueryOperatorStatsRegistry implements OperatorStatsSource {
                             op.getOutputRows(), op.getInputBytes(), op.getOutputBytes(), op.getCpuNanos(),
                             op.getWallNanos(), op.getPeakMemoryBytes(), op.getSpillBytes(), op.getBlockedNanos(),
                             op.getWaitForProducerNanos(), op.getWaitForConsumerNanos(), op.getWaitForSplitNanos(),
-                            op.getWaitForConnectorNanos()))
+                            op.getWaitForConnectorNanos(), op.getJvmFunctionsList().stream()
+                                    .map(cost -> new JvmFunction(cost.getKind().name(),
+                                            cost.getBatches(), cost.getRows(), cost.getDecodeNanos(),
+                                            cost.getBoxNanos(), cost.getPrepareNanos(), cost.getWrapNanos(),
+                                            cost.getInvokeNanos(), cost.getNormalizeNanos(), cost.getTransportNanos(),
+                                            cost.getWriteNanos(), cost.getCopiedBytes(),
+                                            cost.hasAllocatedBytes() ? cost.getAllocatedBytes() : null))
+                                    .toList()))
                     .toList();
             return new Attempt(attempt.getStageId(), attempt.getPartitionId(), attempt.getPlanEpoch(),
                     attempt.getAttemptId(), attempt.getTaskId(), workerId, state, sequence,
@@ -128,7 +135,8 @@ public final class QueryOperatorStatsRegistry implements OperatorStatsSource {
         private ObjectReads objectReads() {
             return reads == null ? null : new ObjectReads(reads.getRequestedBytes(), reads.getReturnedBytes(),
                     reads.getPayloadCalls(), reads.getMetadataCalls(), reads.getFailedCalls(),
-                    reads.getS3SdkAttempts(), reads.getS3SdkRetries(), reads.getS3ResponseBodyBytes());
+                    reads.getS3SdkAttempts(), reads.getS3SdkRetries(), reads.getS3ResponseBodyBytes(),
+                    reads.getParquetRangeHitBytes(), reads.getParquetRangeFillBytes());
         }
     }
 }

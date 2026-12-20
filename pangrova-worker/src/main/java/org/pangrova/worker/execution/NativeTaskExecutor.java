@@ -173,8 +173,17 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile boolean closed = false;
     private volatile org.pangrova.worker.catalog.WorkerCatalogRuntime catalogRuntime;
     private volatile org.pangrova.worker.copy.CopyStageLeases copyInputs;
+    private volatile org.pangrova.worker.copy.WorkerRetainedFileInput retainedFiles;
     private volatile OrdinaryFileTransport ordinaryFileTransport;
     private volatile java.util.function.Function<TaskRequest, GenerationMultipartControl> multipartControls;
+
+    /** The same verified private deployment owns both retained windows and Native input. */
+    public synchronized void installRetainedFiles(org.pangrova.worker.copy.WorkerRetainedFileInput inputs) {
+        if (retainedFiles != null || !creationOwners.isEmpty() || closed) {
+            throw new IllegalStateException("Cannot replace the original retained FILE deployment");
+        }
+        retainedFiles = java.util.Objects.requireNonNull(inputs);
+    }
 
     /** Install only with the authenticated private Worker deployment. */
     public synchronized void installMultipartControls(
@@ -345,7 +354,17 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         var owner = prepareCreation(request);
         try {
             var local = prepareLocalStorage(admission);
-            if (hasCopyInput) {
+            if (request.getExecutionOptions().getWrite().getOutputBinding().getLance()
+                    .getOriginalInputAllocation().hasRetainedFile()) {
+                var installed = retainedFiles;
+                if (hasCopyInput || installed == null) {
+                    throw new IllegalStateException("Missing exclusive qualified retained FILE source");
+                }
+                owner.copyReadBudget = new org.pangrova.worker.copy.CopyTaskReadBudget(
+                        request.getResourceGrant().getObjectStoreReadBytes());
+                var input = installed.prepare(admission, owner.copyReadBudget, file -> owner.copyInput = file);
+                local = local.toBuilder().setWorkerLocalRetainedFile(input).build();
+            } else if (hasCopyInput) {
                 owner.copyReadBudget = new org.pangrova.worker.copy.CopyTaskReadBudget(
                         request.getResourceGrant().getObjectStoreReadBytes());
                 var input = org.pangrova.worker.copy.CopyNativeTaskInput.prepare(envelope, copyInputs,
@@ -742,7 +761,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         if (reads > owner.request.getResourceGrant().getObjectStoreReadBytes()) {
             throw new IllegalStateException("COPY combined read usage exceeded the admitted task grant");
         }
-        return report.toBuilder().setUsage(report.getUsage().toBuilder().setObjectStoreReadBytes(reads)).build();
+        var usage = report.getUsage().toBuilder().setObjectStoreReadBytes(reads);
+        if (owner.request.getExecutionOptions().getWrite().getOutputBinding().getLance()
+                .getOriginalInputAllocation().hasRetainedFile()) {
+            long spill = Math.addExact(usage.getSpillBytes(), owner.copyReadBudget.requestedBytes());
+            if (spill > owner.request.getResourceGrant().getSpillBytes()) {
+                throw new IllegalStateException("Retained FILE exceeded the admitted task spill grant");
+            }
+            usage.setSpillBytes(spill);
+        }
+        return report.toBuilder().setUsage(usage).build();
     }
 
     /** Registers one signal for the exact finished Native result owner. */

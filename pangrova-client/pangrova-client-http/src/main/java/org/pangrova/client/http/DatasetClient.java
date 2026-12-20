@@ -38,6 +38,7 @@ import java.util.OptionalLong;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 
 import static org.pangrova.client.http.DatasetHistoryWire.requireHistoryExecution;
 
@@ -51,6 +52,12 @@ public final class DatasetClient {
     interface IpcExporter {
         long export(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output,
                 List<String> columns, OptionalLong exactRows) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface OrderedIpcExporter {
+        long export(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output,
+                List<String> wireColumns, LongConsumer positions) throws IOException;
     }
 
     @FunctionalInterface
@@ -71,7 +78,7 @@ public final class DatasetClient {
     /** The REST owner owns result transport and exact admitting-origin query observation. */
     record ReadAccess(BiFunction<ResultEndpoint, Long, DetachableResultCursor> open,
             DatasetStatusAccess status,
-            IpcExporter ipc, IpcSequenceFactory sequences) {}
+            IpcExporter ipc, IpcSequenceFactory sequences, OrderedIpcExporter orderedIpc) {}
 
     private record Admission(String readId, ResultEndpoint endpoint, Instant expires, QueryObservation observation,
             QueryObservation.StatusReader status, Runnable release) {
@@ -536,26 +543,11 @@ public final class DatasetClient {
      * The caller must commit the returned candidate checkpoint and the draft together; this never commits either. */
     public PhysicalPageCandidate readPhysicalPage(DatasetVersionStatus status, DatasetPhysicalCheckpoint checkpoint,
             List<String> columns, int maxRows, PhysicalPageDraft draft, Duration timeout) {
-        Objects.requireNonNull(checkpoint);
         Objects.requireNonNull(draft);
-        requirePhysical(status, checkpoint.planSha256());
-        columns = List.copyOf(columns);
-        if (checkpoint.exhausted() || maxRows <= 0 || maxRows > status.physicalRead().maxPageRows()
-                || columns.isEmpty() || new java.util.HashSet<>(columns).size() != columns.size()
-                || !status.columns().containsAll(columns) || columns.contains(DatasetPhysicalWire.POSITION)) {
-            throw new IllegalArgumentException("Invalid physical Dataset page projection or bound");
-        }
-        var body = Map.of("manifestSha256", status.manifestSha256(), "checkpointToken", checkpoint.token(),
-                "maxRows", maxRows, "columns", columns);
-        var projection = columns;
-        var wireColumns = new java.util.ArrayList<String>();
-        wireColumns.add(DatasetPhysicalWire.POSITION);
-        wireColumns.addAll(columns);
-        var admission = admit(status, versionPath(status.id()) + "/physical-page", body,
-                node -> DatasetPhysicalWire.page(node, status, checkpoint, projection, maxRows),
-                node -> node.path("read"), new QueryObservation(timeout), this::closePhysicalRead);
-        long position = checkpoint.confirmedPosition();
-        int count = 0;
+        var projection = List.copyOf(columns);
+        var positions = new PhysicalPositions(checkpoint, maxRows);
+        var wireColumns = physicalColumns(projection);
+        var admission = admitPhysical(status, checkpoint, projection, maxRows, timeout);
         try (var cursor = openCursor(status, null, wireColumns, admission)) {
             var leading = cursor.columns().get(0);
             if (leading.sqlType() != java.sql.Types.BIGINT || leading.allowsNull()) {
@@ -571,10 +563,10 @@ public final class DatasetClient {
             draft.schema(cursor.columns().subList(1, cursor.columns().size()), applicationSchema);
             while (cursor.next()) {
                 var locator = cursor.value(0);
-                if (!(locator instanceof Long row) || row < 0 || row <= position || ++count > maxRows) {
-                    throw DatasetReadWire.invalid("Physical Dataset positions must strictly advance within the page");
+                if (!(locator instanceof Long row)) {
+                    throw DatasetReadWire.invalid("Physical Dataset locator is missing");
                 }
-                position = row;
+                positions.accept(row);
                 Object[] values = new Object[projection.size()];
                 for (int i = 0; i < values.length; i++) values[i] = cursor.value(i + 1);
                 draft.append(values);
@@ -583,8 +575,74 @@ public final class DatasetClient {
                 throw DatasetReadWire.invalid("Physical Dataset read lacks confirmed terminal close intent");
             }
         }
-        return new PhysicalPageCandidate(new DatasetPhysicalCheckpoint(checkpoint.planSha256(),
-                checkpoint.memberId(), position, count < maxRows), count);
+        return positions.candidate();
+    }
+
+    /** Exports one physical member page without its internal position vector. The caller owns the draft. */
+    public PhysicalPageCandidate exportPhysicalPageArrowIpc(DatasetVersionStatus status,
+            DatasetPhysicalCheckpoint checkpoint, List<String> columns, int maxRows,
+            WritableByteChannel output, Duration timeout) throws IOException {
+        requireOutput(output);
+        var projection = List.copyOf(columns);
+        var positions = new PhysicalPositions(checkpoint, maxRows);
+        var wireColumns = physicalColumns(projection);
+        var admission = admitPhysical(status, checkpoint, projection, maxRows, timeout);
+        long rows = exportIpc(admission, () -> reads.orderedIpc().export(admission.endpoint(),
+                admission.deadlineEpochMillis(), output, wireColumns, positions));
+        var candidate = positions.candidate();
+        if (candidate.rowCount() != rows) {
+            throw DatasetReadWire.invalid("Physical Dataset positions differ from the exported page");
+        }
+        return candidate;
+    }
+
+    private static List<String> physicalColumns(List<String> projection) {
+        var wireColumns = new java.util.ArrayList<String>();
+        wireColumns.add(DatasetPhysicalWire.POSITION);
+        wireColumns.addAll(projection);
+        return List.copyOf(wireColumns);
+    }
+
+    private Admission admitPhysical(DatasetVersionStatus status, DatasetPhysicalCheckpoint checkpoint,
+            List<String> columns, int maxRows, Duration timeout) {
+        requirePhysical(status, checkpoint.planSha256());
+        if (checkpoint.exhausted() || maxRows <= 0 || maxRows > status.physicalRead().maxPageRows()
+                || columns.isEmpty() || new java.util.HashSet<>(columns).size() != columns.size()
+                || !status.columns().containsAll(columns) || columns.contains(DatasetPhysicalWire.POSITION)) {
+            throw new IllegalArgumentException("Invalid physical Dataset page projection or bound");
+        }
+        var body = Map.of("manifestSha256", status.manifestSha256(), "checkpointToken", checkpoint.token(),
+                "maxRows", maxRows, "columns", columns);
+        return admit(status, versionPath(status.id()) + "/physical-page", body,
+                node -> DatasetPhysicalWire.page(node, status, checkpoint, columns, maxRows),
+                node -> node.path("read"), new QueryObservation(timeout), this::closePhysicalRead);
+    }
+
+    private static final class PhysicalPositions implements LongConsumer {
+        private final DatasetPhysicalCheckpoint original;
+        private final int maxRows;
+        private long position;
+        private int count;
+
+        private PhysicalPositions(DatasetPhysicalCheckpoint original, int maxRows) {
+            this.original = Objects.requireNonNull(original);
+            this.maxRows = maxRows;
+            position = original.confirmedPosition();
+        }
+
+        @Override
+        public void accept(long row) {
+            if (row < 0 || row <= position || count >= maxRows) {
+                throw DatasetReadWire.invalid("Physical Dataset positions must strictly advance within the page");
+            }
+            count++;
+            position = row;
+        }
+
+        private PhysicalPageCandidate candidate() {
+            return new PhysicalPageCandidate(new DatasetPhysicalCheckpoint(original.planSha256(),
+                    original.memberId(), position, count < maxRows), count);
+        }
     }
 
     private static void requirePhysical(DatasetVersionStatus status, String plan) {
@@ -624,7 +682,32 @@ public final class DatasetClient {
             throws IOException {
         Objects.requireNonNull(request, "Dataset range request");
         requireOutput(output);
-        var admission = admitRange(request, new QueryObservation(timeout));
+        return exportPlannedRange(request, output, new QueryObservation(timeout));
+    }
+
+    /**
+     * Plans and exports one contiguous prefix under one deadline, without opening a later page.
+     * The returned page identifies the complete IPC draft after FINISHED and accepted close.
+     * The caller owns its output, publication and application checkpoint.
+     */
+    public DatasetPage exportNextPageArrowIpc(DatasetRangeRequest remaining, WritableByteChannel output,
+            Duration timeout) throws IOException {
+        Objects.requireNonNull(remaining, "Remaining Dataset range");
+        requireOutput(output);
+        var observation = new QueryObservation(timeout);
+        var page = nextPage(remaining, observation);
+        var request = page.request();
+        long rows = exportPlannedRange(request, output, observation);
+        if (rows != request.stop() - request.start()) {
+            throw DatasetReadWire.invalid("Dataset page export differs from the selected ordinal range");
+        }
+        observation.checkActive();
+        return page;
+    }
+
+    private long exportPlannedRange(DatasetRangeRequest request, WritableByteChannel output,
+            QueryObservation observation) throws IOException {
+        var admission = admitRange(request, observation);
         return exportIpc(admission, () -> reads.ipc().export(admission.endpoint(), admission.deadlineEpochMillis(),
                 output, request.columns(), OptionalLong.of(request.stop() - request.start())));
     }

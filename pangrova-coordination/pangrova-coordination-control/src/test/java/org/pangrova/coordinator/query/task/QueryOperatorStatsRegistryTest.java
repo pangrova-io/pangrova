@@ -53,6 +53,27 @@ class QueryOperatorStatsRegistryTest {
     }
 
     @Test
+    void onlyMeasuredCallbackCostsReachTheExactAttempt() {
+        var registry = new QueryOperatorStatsRegistry();
+        var id = attempt(0, 0, 0, "udf");
+        var cost = org.pangrova.protocol.v2.JvmFunctionStats.newBuilder()
+                .setKind(org.pangrova.protocol.v2.JvmFunctionStats.Kind.GOVERNED)
+                .setRows(7).setBatches(2).setTransportNanos(59).setCopiedBytes(24);
+        var measured = stats(1).toBuilder().addOperatorStats(OperatorStats.newBuilder()
+                .setOperatorType("Project").setPlanNodeId("ai").addJvmFunctions(cost)).build();
+        registry.record(id, report(id, 1, "FINISHED", measured), null);
+        var ops = registry.attemptStats("query").get(0).operators();
+        assertThat(ops.get(0).jvmFunctions()).isEmpty();
+        assertThat(ops.get(1).jvmFunctions()).singleElement().satisfies(value -> {
+            assertThat(value.kind()).isEqualTo("GOVERNED");
+            assertThat(value.rows()).isEqualTo(7);
+            assertThat(value.transportNanos()).isEqualTo(59);
+            assertThat(value.copiedBytes()).isEqualTo(24);
+            assertThat(value.allocatedBytes()).isNull();
+        });
+    }
+
+    @Test
     void absentAndEmptyReportsProvideNoTelemetry() {
         var registry = new QueryOperatorStatsRegistry();
         var attempt = attempt(0, 0, 0, "empty");

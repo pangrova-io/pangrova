@@ -160,6 +160,20 @@ class DatasetNativePartitionPlanTest {
         var task = DatasetReadPageTasks.nativePartition(query, prepared, grant, lease, List.of(), Instant.now())
                 .taskRequest();
         var admitted = org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract.requirePage(task);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract
+                .requireStableTarget(task)).isInstanceOf(IllegalArgumentException.class);
+        var empty = task.toBuilder().clearSplits().build();
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract
+                .requireStableTarget(empty)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract
+                .requirePage(empty)).isInstanceOf(IllegalArgumentException.class);
+        var forged = task.toBuilder();
+        forged.getSplitsBuilder(0).getFileDetailBuilder().getScanPartitionBuilder()
+                .getExactReadReceiptsBuilder().addPhysicalProjection("$pangrova$stable_row_id");
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract
+                .requirePage(forged.build())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract
+                .requireStableTarget(forged.build())).isInstanceOf(IllegalArgumentException.class);
         assertThat(admitted.source().datasetUri()).isEqualTo(root);
         assertThat(admitted.objectBytes()).isEqualTo(17);
     }

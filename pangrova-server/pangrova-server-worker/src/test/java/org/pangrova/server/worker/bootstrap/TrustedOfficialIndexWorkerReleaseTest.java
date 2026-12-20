@@ -145,6 +145,19 @@ class TrustedOfficialIndexWorkerReleaseTest {
     }
 
     @Test
+    void signedExactThreeCohortBindsOnlyItsNamedScalarWorker(@TempDir Path root) throws Exception {
+        var selected = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
+                Set.of(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification.THREE_CONTRIBUTOR_COHORT
+                        + ":three-reader"));
+        var deployment = new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.of(selected), Optional.empty(), Optional.empty());
+        var qualification = deployment.indexRoles("three-reader").scalarReadQualification().orElseThrow();
+        assertThat(qualification.profile())
+                .isEqualTo(org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_THREE);
+        assertThat(deployment.indexRoles("single-reader").scalarReadQualification()).isEmpty();
+    }
+
+    @Test
     void signedResidualCohortDoesNotEnrollAnExactTwoWorker(@TempDir Path root) throws Exception {
         var selected = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
                 Set.of(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification.EXACT_RESIDUAL_COHORT

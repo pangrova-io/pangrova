@@ -364,9 +364,7 @@ final class QuerySchedulingEngine {
                     sdkWrite, stableUpdate.isPresent());
             var deferredAuthority = resolveGeneratedWriteAuthority(
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
-                    session.internalMaterializationExecution(), queryId,
-                    admittedInput.flatMap(OriginalInputInsertAdmission::resolvedMedia)
-                            .map(media -> media.getSelection().getFieldName()));
+                    session.internalMaterializationExecution(), queryId, admittedInput);
             var reservation = writeCommitTracker.reserveWriteContext(queryId);
             if (!reservation.owner()) {
                 if (materialization.isPresent()) {
@@ -538,6 +536,11 @@ final class QuerySchedulingEngine {
                 issued = org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.attachRetainedMedia(issued,
                         admission.originalInput().orElseThrow().resolvedMedia().orElseThrow());
             }
+            var file = admission.originalInput().flatMap(OriginalInputInsertAdmission::resolvedFile);
+            if (file.isPresent()) {
+                issued = org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.attachRetainedFile(
+                        issued, file.orElseThrow());
+            }
             byte[] binding = issued.toByteArray();
             var originalBinding = issued;
             var authority = admission.context().realtimeCreate().map(exact ->
@@ -626,7 +629,11 @@ final class QuerySchedulingEngine {
             org.pangrova.connector.api.metadata.table.QualifiedTableName table,
             ConnectorMetadata metadata, ConnectorTableHandle handle,
             ConnectorSession session, String writeMode, WritePolicyObservation observation,
-            boolean internalMaterializationExecution, String queryId, Optional<String> retainedMediaColumn) {
+            boolean internalMaterializationExecution, String queryId, Optional<OriginalInputInsertAdmission> input) {
+        var file = input.flatMap(OriginalInputInsertAdmission::resolvedFile);
+        var retainedMediaColumn = input.flatMap(OriginalInputInsertAdmission::resolvedMedia)
+                .map(media -> media.getSelection().getFieldName())
+                .or(() -> file.map(org.pangrova.protocol.catalog.OriginalRetainedFile::column));
         var currentMetadata = metadata.getTableMetadata(session, handle);
         var definitions = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.decode(
                 currentMetadata.properties());
@@ -640,7 +647,8 @@ final class QuerySchedulingEngine {
                 new WriteAuthorityRequest(table, session, writeMode,
                         observation.reads(), observation.writePrivileges(), observation.declaration(),
                         internalMaterializationExecution,
-                        observation.synchronousInsert().map(proof -> proof.forExecution(queryId)), retainedMediaColumn),
+                        observation.synchronousInsert().map(proof -> proof.forExecution(queryId)), retainedMediaColumn,
+                        file.map(org.pangrova.protocol.catalog.OriginalRetainedFile::source)),
                 definitions, writeAuthorityResolver);
     }
 

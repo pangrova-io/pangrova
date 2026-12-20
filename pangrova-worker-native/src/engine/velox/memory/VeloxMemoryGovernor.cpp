@@ -12,6 +12,7 @@
 #include "engine/memory/BlockAllocationListener.h"
 #include "engine/memory/MemoryPressure.h"
 #include "velox/common/memory/SharedArbitrator.h"
+#include "velox/common/memory/MemoryManagerLifecycle.h"
 
 // AsyncDataCache for memory pressure signaling and cache stats.
 #include "engine/compat/NativeFeatureDetection.h"
@@ -22,34 +23,14 @@ namespace {
 
 using Manager = facebook::velox::memory::MemoryManager;
 
-void requireIdle(Manager& manager) {
-  const auto pools = manager.numPools();
-  const auto used = manager.getTotalBytes();
-  // This SDK excludes shared leaves from numPools(), but counts its own
-  // spill, cache and trace leaves. Never learn the baseline from a possibly
-  // busy instance: even a single additional empty leaf fences replacement.
-  constexpr size_t kInternalPools = 3;
-  if (pools != kInternalPools || used != 0) {
-    throw std::logic_error("Velox memory is still owned: pools=" + std::to_string(pools) +
-        " bytes=" + std::to_string(used) + " " + manager.toString(true));
-  }
-}
-
-// The pinned SDK offers one-time initialize but no production replacement
-// API. Reinitialization can change both the allocator capacity and the JNI
-// listener. Never replace an instance with outstanding client pools or bytes.
-Manager* installManager(const Manager::Options& options) {
+// Worker lifecycle seals all borrowers before changing allocator or listener.
+Manager* installManager(const Manager::Options& options, const Manager* owner = nullptr) {
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
   if (facebook::velox::cache::AsyncDataCache::getInstance()) {
     throw std::logic_error("Cannot replace a Velox allocator with an attached cache");
   }
 #endif
-  if (!Manager::testInstance()) {
-    Manager::initialize(options);
-    return Manager::getInstance();
-  }
-  requireIdle(*Manager::getInstance());
-  return &Manager::testingSetInstance(options);
+  return &facebook::velox::memory::MemoryManagerLifecycle::installAfterDrain(options, owner);
 }
 
 }  // namespace
@@ -115,11 +96,11 @@ void VeloxMemoryGovernor::shutdown() {
     if (Manager::getInstance() != velox_mgr_) {
       throw std::logic_error("Velox memory manager ownership changed");
     }
-    requireIdle(*velox_mgr_);
+    facebook::velox::memory::MemoryManagerLifecycle::requireQuiescent(*velox_mgr_);
     if (listener_) listener_->closeAfterDrain();
     // Deleting the arbitrator clears its reverse delegate before either the
     // factory or the JNI owner can disappear.
-    installManager({});
+    installManager({}, velox_mgr_);
     velox_mgr_ = nullptr;
   }
   if (owns_factory_) {

@@ -379,6 +379,23 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 .thenApply(ignored -> dispatchOutcome(sm));
     }
 
+    /** Private host only. Reauthorize the FILE read under the same admitted INSERT. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QueryDispatchOutcome> startRetainedFileInsert(QueryStateMachine sm,
+            org.pangrova.parser.api.ast.Statement statement, QuerySession session,
+            org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission admission,
+            java.util.function.Function<QuerySession,
+                    org.pangrova.coordinator.query.execution.dispatch.RetainedStageFileInsert> select) {
+        if (!sm.tryTransition(org.pangrova.query.api.enums.QueryState.PLANNING)) {
+            return java.util.concurrent.CompletableFuture.completedFuture(dispatchOutcome(sm));
+        }
+        var authorized = bindConnectorAuthority(sm, session);
+        return trackExecution(session.queryId(), () ->
+                pipelineExecutor.startOriginalInputInsert(sm, statement, authorized, admission,
+                        Optional.of(select.apply(authorized))))
+                .thenApply(ignored -> dispatchOutcome(sm));
+    }
+
     /** Releases the lineage ledger of a query whose terminal audit fact was emitted. */
     public void releaseLineage(String queryId) {
         lineageCapture.releaseLineage(queryId);

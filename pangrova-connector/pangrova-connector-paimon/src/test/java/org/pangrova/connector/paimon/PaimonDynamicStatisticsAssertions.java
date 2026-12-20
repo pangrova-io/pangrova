@@ -32,10 +32,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Route SDK-generated dynamic snapshots through the same query owner and metadata port as ANALYZE. */
+/** Route SDK-generated qualified snapshots through the same query owner and metadata port as ANALYZE. */
 final class PaimonDynamicStatisticsAssertions implements ConnectorSession, ConnectorQueryAuthority {
     private boolean closed;
     private int permits;
+    private boolean ossRead = true;
+    private boolean queryIssued = true;
+    private boolean qualified = true;
+    private boolean revoked;
 
     @Override public String queryId() { return "dynamic-statistics"; }
     @Override public boolean isClosed() { return closed; }
@@ -48,11 +52,83 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
     @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
     @Override public Optional<String> getSchema() { return Optional.of("db"); }
     @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
-    @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.of(this); }
+    @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() {
+        return queryIssued ? Optional.of(this) : Optional.empty();
+    }
 
     static void verify(FileStoreTable table, PaimonSharedObjectFileIOTest.Owner fixture, StorageProfile profile,
             PaimonAcceptedRequest request, List<CatalogObjectMembership.Receipt> members, TableStatistics expected) {
+        verify(table, fixture, profile, request, members, expected, false);
+    }
+
+    static void verifyLookup(FileStoreTable table, PaimonSharedObjectFileIOTest.Owner fixture, StorageProfile profile,
+            PaimonAcceptedRequest request, List<CatalogObjectMembership.Receipt> members, TableStatistics expected) {
+        verify(table, fixture, profile, request, members, expected, true);
+    }
+
+    private static void verify(FileStoreTable table, PaimonSharedObjectFileIOTest.Owner fixture, StorageProfile profile,
+            PaimonAcceptedRequest request, List<CatalogObjectMembership.Receipt> members, TableStatistics expected,
+            boolean lookup) {
         var publication = request.accepted();
+        var root = publication.root();
+        var selected = selection(table, publication, profile);
+        var declaration = selected.declaration();
+        var config = declaration.properties();
+        var name = new SchemaTableName(root.schema(), root.table());
+        var session = new PaimonDynamicStatisticsAssertions();
+        var pin = new AtomicReference<SnapshotPinOwner>();
+        var inventory = new java.util.ArrayList<>(members);
+        var host = session.catalog(selected, name, pin, request, inventory);
+        var denied = new PaimonServingReads("lake", config, host, Optional.empty(), ignored -> {
+            throw new AssertionError("No authorized storage read");
+        });
+        assertThatThrownBy(() -> denied.getTableHandle(session, name)).hasMessageContaining("fixed SDK cohort");
+        var reads = new PaimonServingReads("lake", config, host, Optional.empty(),
+                route -> new PaimonSharedObjectFileIOTest.Owner(route.type(), fixture.store),
+                PaimonCompactionAuthority.MowQualification.NONE,
+                (source, candidate) -> !lookup && source.equals(declaration) && candidate.equals(publication),
+                (source, candidate) -> lookup && session.qualified && source.equals(declaration)
+                        && candidate.equals(publication),
+                Optional.empty());
+        var handle = reads.getTableHandle(session, name);
+        if (lookup) {
+            session.queryIssued = false;
+            assertThatThrownBy(() -> reads.getTableStatistics(session, handle))
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("query authority");
+            session.queryIssued = true;
+        }
+        assertThatThrownBy(() -> reads.getTableStatistics(session, handle))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("admitted query owner");
+        reads.beginQuery(session);
+        if (lookup && profile.type() == StorageType.OSS) {
+            session.ossRead = false;
+            assertThatThrownBy(() -> reads.getTableStatistics(session, handle))
+                    .hasMessageContaining("qualified original storage reader");
+            session.ossRead = true;
+        }
+        if (lookup) {
+            session.qualified = false;
+            assertThatThrownBy(() -> reads.getTableStatistics(session, handle)).hasMessageContaining("fixed SDK cohort");
+            session.qualified = true;
+            session.revoked = true;
+            assertThatThrownBy(() -> reads.getTableStatistics(session, handle)).hasMessageContaining("expired pin");
+            session.revoked = false;
+            assertThat(fixture.store.ranges).isEmpty();
+        }
+        assertThat(reads.getTableStatistics(session, handle)).isEqualTo(expected);
+        assertThat(reads.getTableStatistics(session, handle.withTimeTravelSnapshot(
+                Long.toString(publication.snapshot())))).isEqualTo(expected);
+        assertThat(pin.get()).isNotNull();
+        inventory.remove(inventory.size() - 1);
+        assertThatThrownBy(() -> reads.getTableStatistics(session, handle))
+                .hasStackTraceContaining("Paimon retained membership differs from its accepted count");
+        session.closed = true;
+        reads.cleanupQuery(session);
+        assertThat(pin.get()).isNull();
+    }
+
+    static PaimonServingCatalog.Selected selection(FileStoreTable table,
+            org.pangrova.protocol.catalog.PaimonRetainedPublication publication, StorageProfile profile) {
         var root = publication.root();
         var options = new HashMap<>(table.schema().options());
         options.put("path", root.scope().tableRoot());
@@ -67,34 +143,7 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
                 prefix + "tls-enabled", "true", prefix + "path-style-access", "false",
                 prefix + "access-key", "fixture", prefix + "secret-key", "secret");
         var declaration = new SourceCatalogDeclaration(root.deployment(), "paimon", config, Set.of(root.tenant()));
-        var selected = new PaimonServingCatalog.Selected(publication, seed, declaration);
-        var name = new SchemaTableName(root.schema(), root.table());
-        var session = new PaimonDynamicStatisticsAssertions();
-        var pin = new AtomicReference<SnapshotPinOwner>();
-        var inventory = new java.util.ArrayList<>(members);
-        var host = session.catalog(selected, name, pin, request, inventory);
-        var denied = new PaimonServingReads("lake", config, host, Optional.empty(), ignored -> {
-            throw new AssertionError("No authorized dynamic storage read");
-        });
-        assertThatThrownBy(() -> denied.getTableHandle(session, name)).hasMessageContaining("fixed SDK cohort");
-        var reads = new PaimonServingReads("lake", config, host, Optional.empty(),
-                route -> new PaimonSharedObjectFileIOTest.Owner(route.type(), fixture.store),
-                PaimonCompactionAuthority.MowQualification.NONE,
-                (source, candidate) -> source.equals(declaration) && candidate.equals(publication), Optional.empty());
-        var handle = reads.getTableHandle(session, name);
-        assertThatThrownBy(() -> reads.getTableStatistics(session, handle))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("admitted query owner");
-        reads.beginQuery(session);
-        assertThat(reads.getTableStatistics(session, handle)).isEqualTo(expected);
-        assertThat(reads.getTableStatistics(session, handle.withTimeTravelSnapshot(
-                Long.toString(publication.snapshot())))).isEqualTo(expected);
-        assertThat(pin.get()).isNotNull();
-        inventory.remove(inventory.size() - 1);
-        assertThatThrownBy(() -> reads.getTableStatistics(session, handle))
-                .hasStackTraceContaining("Paimon retained membership differs from its accepted count");
-        session.closed = true;
-        reads.cleanupQuery(session);
-        assertThat(pin.get()).isNull();
+        return new PaimonServingCatalog.Selected(publication, seed, declaration);
     }
 
     private PaimonServingCatalog catalog(PaimonServingCatalog.Selected selected, SchemaTableName name,
@@ -109,7 +158,7 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
                                 .isTrue();
                         return Optional.of(selected);
                     }
-                    if (method.getName().equals("supportsOssLogicalRead")) return true;
+                    if (method.getName().equals("supportsOssLogicalRead")) return ossRead;
                     assertThat(args[0]).isEqualTo(selected.publication());
                     if (method.getName().equals("revoke")) {
                         assertThat(pin.getAndSet(null)).isEqualTo(args[1]);
@@ -119,7 +168,11 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
                     if (method.getName().equals("pin")) pin.compareAndSet(null, (SnapshotPinOwner) args[1]);
                     assertThat(args[1]).isEqualTo(pin.get()).isNotNull();
                     return switch (method.getName()) {
-                        case "validate", "pin" -> null;
+                        case "pin" -> null;
+                        case "validate" -> {
+                            if (revoked) throw new SecurityException("expired pin");
+                            yield null;
+                        }
                         case "acceptedRequest" -> request;
                         case "members" -> {
                             int start = Math.toIntExact((Long) args[2]);

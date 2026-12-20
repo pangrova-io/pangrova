@@ -116,7 +116,7 @@ fn validate_fragment_reference(
     }
     if fragment.dataset_uri != dataset_uri
         || fragment.write_id != write_id
-        || LanceWriteOperation::parse(fragment.operation)? != operation
+        || crate::modern_dataset_write_ffi::ordinary_write_operation(fragment.operation)? != operation
         || fragment.read_version != expected_read_version
         || fragment.schema_fence_sha256 != schema_fence_sha256.as_slice()
     {
@@ -126,7 +126,7 @@ fn validate_fragment_reference(
         .task_attempt
         .as_ref()
         .ok_or_else(|| "Lance write fragment is missing task_attempt".to_owned())?;
-    task_attempt.validate()?;
+    crate::write_identity::validate_task_attempt(task_attempt)?;
     let reference = fragment
         .transaction
         .as_ref()
@@ -462,7 +462,7 @@ fn validate(request: &wire::PrepareDistributedWriteRequest) -> Result<Inputs, St
         Some(Binding::Lance(binding)) => binding.clone(),
         _ => return Err("Source preparation requires Lance binding".into()),
     };
-    let operation = LanceWriteOperation::parse(binding.operation)?;
+    let operation = crate::modern_dataset_write_ffi::ordinary_write_operation(binding.operation)?;
     if (operation == LanceWriteOperation::Create) != (binding.expected_read_version == 0)
         || binding.expected_read_version == u64::MAX
         || binding.write_id.is_empty()
@@ -519,7 +519,7 @@ fn validate(request: &wire::PrepareDistributedWriteRequest) -> Result<Inputs, St
             .task_attempt
             .as_ref()
             .ok_or("Missing winner identity")?;
-        attempt.validate()?;
+        crate::write_identity::validate_task_attempt(attempt)?;
         if attempt.query_or_job_id != request.execution_id
             || attempt.execution_owner.as_ref() != Some(original)
             || attempt.control_epoch > request.control_epoch

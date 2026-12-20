@@ -520,6 +520,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 // capability advertisement. SSD and parsed-index RAM are bounded;
                 // the RAM cache uses the existing Native allocator/governor.
                 .setCacheEnabled(true)
+                .setSsdShards(1)
                 .setRamCacheBytes(32L * 1024 * 1024)
                 .setArtifactCachePath(nativeArtifactCacheDirectory().toString())
                 .setArtifactCacheBytes(256L * 1024 * 1024)

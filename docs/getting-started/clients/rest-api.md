@@ -146,6 +146,13 @@ counter measures HTTP response bodies received by the SDK, including failed
 attempts, and excludes headers and transport framing. These observations
 are independent of the adapter's admitted byte grant.
 
+For exact S3 Parquet reads, `parquetRangeHitBytes` counts bytes served from
+RAM after verifying the original version and size under the current task's
+credentials. `parquetRangeFillBytes` counts bytes published to RAM after a
+successful range read. Bypasses and failed lookups contribute to neither
+counter. Hits still consume the requested-byte grant. These counters exclude
+whole artifacts and SSD pages.
+
 A successfully delivered Native `OUTPUT` attempt reports `nativeResultDelivery`.
 It includes `payloadBatches`, `firstPayloadNanos`, `producerEofNanos`, and
 `transportCompleteNanos`. The three times are measured from opening the
@@ -164,6 +171,23 @@ distinct from query wall time. An Exchange can report split wait while it
 can still receive either an input announcement or a data page. The connector
 counter measures time awaiting a connector future. Object request latency
 and decoding time use their own measurements.
+
+The operator field `jvmFunctions` groups completed Java callbacks by
+`SCALAR`, `BATCH` and `GOVERNED`. Each group reports batches, selected rows
+and elapsed nanoseconds for decoding, boxing, JNI preparation, Java argument
+wrapping, invocation, normalization and result writeback. `transportNanos`
+sums physical provider attempt intervals inside invocation. Parallel attempts
+can overlap. `copiedBytes` counts transferred string, binary and vector payloads
+in both directions. `allocatedBytes` is available only when the JVM measured
+callback-thread allocations in every batch. Track GC time separately with
+the process gauge `jvm.gc.time`. No argument values or authority bytes enter
+these metrics.
+
+A Java callback accepts at most 4,096 arguments and 1,048,576 argument and
+row slots per batch. Each transferred payload is limited to 16 MiB and their
+combined input and output size to 64 MiB. Exceeding a limit fails the query.
+An invalid return type or result row count also fails the query without
+repeating the function call.
 
 `executionGraph` describes the physical Stage and Exchange topology registered by the
 owning Coordinator. It includes planned parallelism, Exchange distribution and read
@@ -1053,6 +1077,8 @@ principal and current tenant, resource and publication authorization.
 | POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/open-snapshot` | Ordinary authorized snapshot query and Flight endpoint |
 | POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/blob-window` | One bounded media window from a qualified singleton Lance S3 snapshot |
 | POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/blob-flight` | Direct binary Flight result from an independently qualified Worker |
+| POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/physical-members` | One page of immutable member starts for a qualified snapshot |
+| POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/physical-page` | Admitted member page at an exact physical position with an ordered projection |
 | POST | `/v1/training-datasets/next-page` | Authorized bounded prefix of an immutable materialized range |
 | POST | `/v1/training-datasets/open-range` | One authorized immutable range and signed Worker endpoint |
 | DELETE | `/v1/training-datasets/reads/{readId}` | 204 close/cancel intent; not physical drain evidence |
@@ -1064,6 +1090,16 @@ Version metadata contains `catalog`, `schema`, `name`, positive `version`,
 list of logical source IDs, formats and opaque source snapshots. Manifest fields
 are populated when a durable publication exists. Only an unexpired `PUBLISHED`
 version may be considered for a new read; actual admission reauthorizes it.
+
+When status advertises `physicalRead`, use `physicalMembers(status, after,
+limit, timeout)` for metadata discovery. Start with null and continue
+with the returned cursor, up to 256 starts per call. The Java SDK method
+`exportPhysicalPageArrowIpc(status, checkpoint, columns, maxRows, draft, timeout)`
+opens the existing physical read and checks every member-local locator before
+writing application columns. It returns a `PhysicalPageCandidate` only after
+terminal success and accepted close. The caller owns the draft and must
+confirm it together with its candidate checkpoint. A full page can require
+a final empty page to establish exhaustion. See the [physical CLI workflow](cli.md#discover-and-resume-physical-snapshot-members).
 
 The Java REST SDK exposes this exact observation through the existing
 authenticated client owner:
@@ -1163,7 +1199,13 @@ try (var draft = java.nio.channels.FileChannel.open(
 The SDK keeps one reusable Arrow writer/schema and bounded native result
 buffers. Each exact admitted page reaches terminal FINISHED and accepted
 close before the next plan. Dictionary values, nulls, and field/schema
-metadata are preserved across pages. To export only the planned page, use
+metadata are preserved across pages. To plan and stream one contiguous
+prefix under a shared deadline, call
+`exportNextPageArrowIpc(remaining, draft, timeout)`. Its returned
+`DatasetPage.request()` identifies the actual half-open interval.
+The [CLI page command](cli.md#resume-one-materialized-page-at-a-time)
+uses this path and saves a separate candidate checkpoint. To export only
+an already planned page, use
 `exportRangeArrowIpc(page.request(), draft, timeout)`; a logical snapshot uses
 `exportSnapshotArrowIpc(status, draft, timeout)` and reports only observed rows.
 These methods do not close the output or commit an application checkpoint.

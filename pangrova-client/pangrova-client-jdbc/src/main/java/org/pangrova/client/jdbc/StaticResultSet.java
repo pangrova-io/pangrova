@@ -287,8 +287,8 @@ final class StaticResultSet implements ResultSet {
     }
 
     // --- Navigation (forward-only) ---
-    @Override public boolean isBeforeFirst() { return cursor < 0; }
-    @Override public boolean isAfterLast() { return cursor >= rows.size(); }
+    @Override public boolean isBeforeFirst() { return cursor < 0 && !rows.isEmpty(); }
+    @Override public boolean isAfterLast() { return cursor >= rows.size() && !rows.isEmpty(); }
     @Override public boolean isFirst() { return cursor == 0 && !rows.isEmpty(); }
     @Override public boolean isLast() { return cursor == rows.size() - 1 && !rows.isEmpty(); }
     @Override public int getRow() { return cursor >= 0 && cursor < rows.size() ? cursor + 1 : 0; }

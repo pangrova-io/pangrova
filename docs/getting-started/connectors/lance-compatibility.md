@@ -16,7 +16,7 @@ The private scalar index publication API admits BTree. The connector records the
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 44 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 45 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -24,7 +24,10 @@ The private scalar index publication API admits BTree. The connector records the
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-declares C ABI 44, including the internal selected-partition cursor and original
+declares C ABI 45. Ordinary, Iceberg and Paimon exact readers use only
+the filesystem ABI. The filesystem transport owns the shared canonical binding
+decoder and can open an S3 session without a Lance registry. The Lance ABI
+retains its own managed member reader, including the internal selected-partition cursor and original
 managed S3 member reader. These use the same official SDK and Worker-owned exact
 read lease; they do not expand public READ or materialization qualification. `build-lance-ffi.sh` seals the archive and re-verifies
 the archive, header and canonical protocol inputs; the provenance gate rejects
@@ -32,14 +35,14 @@ an archive whose exported symbols differ from the header. The private mutation a
 and the durable catalog publication lifecycle before public use.
 
 Version 3 realtime publication and store observation require the catalog's original
-S3 manifest and DATA receipts. ABI 44 supplies both joined read owners for the
+S3 manifest and DATA receipts. ABI 45 supplies both joined read owners for the
 entire operation, including each SDK reopen. The merged base file is read by
 version and verified against its original size and SHA-256. A missing version
 or a different digest fails the operation. The empty version 2 base cannot
 supply a merged file.
 
 The linked C++ qualification probe reads original row positions from historical
-datasets and exercises ordinary compaction through ABI 44. It replans the
+datasets and exercises ordinary compaction through ABI 45. It replans the
 three fixture groups, reads two closed output members and verifies release of
 all 14 source owners. The write probe passes Arrow C Data into the physical
 writer and checks the returned receipt against an independent SDK readback.
@@ -116,7 +119,7 @@ full Rust/C++/JNI/package requalification.
 | Table config feature flag | Not qualified | Not qualified | Not qualified | No compatibility claim |
 | External snapshot registration/import | Not implemented | Not implemented | Not implemented | No public entry point |
 | `DELETE` | Unsupported | Conditional | Not qualified | Stable-ID selection on [bounded ordinary S3 tables](lance.md#deleting-rows) |
-| Row `UPDATE`/`MERGE` | Unsupported | Conditional | Unsupported | [Stable row replacements](lance.md#updating-rows-on-versioned-s3) require a bounded, unindexed ordinary S3 parent and an exact read version |
+| Row `UPDATE`/`MERGE` | Unsupported | Conditional | Unsupported | [Stable row replacements](lance.md#updating-rows-on-versioned-s3) require an exact ordinary parent, with at most one eligible B-tree on S3 or separate operation-specific qualification and no index on versioned OSS |
 | Column DDL before first publication | Not applicable | Catalog-only V0 | Not applicable | ADD, DROP, RENAME, and exact CHANGE TYPE of an unpublished definition; no physical manifest mutation |
 | Published column DDL | Unsupported | Not qualified | Not qualified | Ordinary managed S3 V2.0 permits exact top-level RENAME, DROP and nullable scalar ADD under the [connector conditions](lance.md) |
 | Views, system tables, maintenance | Unsupported | Unsupported | Unsupported | No general production qualification |
@@ -254,7 +257,7 @@ after deleting every row, and appends with retained inline deletions. Each
 new row receives an ID above the previous allocation boundary. Earlier IDs
 stay reserved even after the last fragment disappears. A whole-table
 replacement allocates fresh fields and rows. Its first append preserves the
-replacement IDs. C ABI 44 passes the original operation to the finalizer so
+replacement IDs. C ABI 45 passes the original operation to the finalizer so
 an append sidecar cannot be used to replace a dataset.
 
 The same Java JNI cohort has an upstream OSS provider with explicit endpoint,

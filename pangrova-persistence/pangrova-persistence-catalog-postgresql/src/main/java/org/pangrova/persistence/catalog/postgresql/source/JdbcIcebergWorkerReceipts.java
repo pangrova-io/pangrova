@@ -26,14 +26,15 @@ final class JdbcIcebergWorkerReceipts {
     private JdbcIcebergWorkerReceipts() {}
 
     static List<CatalogWriteObjectReservation.Recorded> adopt(Connection c, WriteCommitEntry intent,
-            CatalogWriteObjectReservation.Plan plan, Consumer<String> requireUri) throws SQLException {
+            CatalogWriteObjectReservation.Plan plan, Consumer<String> requireUri,
+            JdbcWriteReservedObjectRows.Adoption mode) throws SQLException {
         var result = new ArrayList<CatalogWriteObjectReservation.Recorded>();
         for (var worker : originalWorkers(c, intent, plan, requireUri)) {
             if (worker.receipt().isEmpty()) {
                 requireNoOutput(c, worker.event());
             } else {
                 result.add(JdbcWriteReservedObjectRows.adopt(c, plan, worker.event(),
-                        worker.receipt().orElseThrow().object()));
+                        worker.receipt().orElseThrow().object(), mode));
             }
         }
         return List.copyOf(result);

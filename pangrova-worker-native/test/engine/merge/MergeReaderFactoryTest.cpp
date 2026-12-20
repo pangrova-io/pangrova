@@ -152,12 +152,12 @@ TEST_F(MergeReaderFactoryTest, ReturnsNullptrWhenNeedsMergeFalse) {
 }
 
 // =============================================================================
-// Returns nullptr when deletion_vectors_enabled is true (MOW mode).
+// A DV-enabled table can produce either raw MOW files or a real MOR group.
 // =============================================================================
 
-TEST_F(MergeReaderFactoryTest, ReturnsNullptrWhenDeletionVectorsEnabled) {
+TEST_F(MergeReaderFactoryTest, UsesSdkMergeDecisionForDeletionVectorTables) {
   split::PaimonConfig config;
-  config.needs_merge = true;
+  config.needs_merge = false;
   config.deletion_vectors_enabled = true;
   config.merge_engine = "deduplicate";
   config.primary_keys = {"key"};
@@ -165,6 +165,8 @@ TEST_F(MergeReaderFactoryTest, ReturnsNullptrWhenDeletionVectorsEnabled) {
 
   auto reader = MergeReaderFactory::create(config, makeSchema());
   EXPECT_EQ(reader, nullptr);
+  config.needs_merge = true;
+  EXPECT_NE(MergeReaderFactory::create(config, makeSchema()), nullptr);
 }
 
 // =============================================================================

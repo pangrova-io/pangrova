@@ -91,6 +91,11 @@ verification to connect a client.
 | `--dataset-catalog <name>` / `--dataset-schema <name>` / `--dataset-name <name>` | — | Explicit Dataset identity; all three required |
 | `--dataset-version <integer>` | — | Exact positive signed 64-bit version; no implicit latest selection |
 | `--dataset-action export` / `--dataset-output <path>` | — | Export one published immutable Dataset to a new local Arrow IPC stream |
+| `--dataset-action physical-members` / `--dataset-member-limit <n>` | — | Discover 1–256 member starts, with optional `--dataset-member-after` |
+| `--dataset-action physical-page` / `--dataset-member <token>` | — | Export one physical snapshot page for an original member start |
+| `--dataset-action page` / `--dataset-output <path>` | — | Export one bounded materialized page as an independent Arrow IPC stream |
+| `--dataset-checkpoint-out <path>` / `--dataset-checkpoint-in <path>` | — | Page and physical-page require a new candidate file. To resume, supply the last confirmed checkpoint for the same mode |
+| `--dataset-page-rows <integer>` | Server page bound | Optional positive signed 64-bit cap on page. Required for physical-page within the advertised bound |
 | `--dataset-start <integer>` / `--dataset-stop <integer>` | — | Materialized export requires an explicit nonempty half-open ordinal range |
 | `--dataset-columns <JSON array>` | Published columns | Materialized export's exact ordered projection; snapshot exports the full defined projection |
 | `--stage-import-action <submit/status/sources/cancel/await>` | — | Execute one standalone authorized Stage lifecycle action |
@@ -197,6 +202,97 @@ manifest/schema digests, projection, optional ordinal range, observed row
 count, file byte length and SHA-256. This receipt is local file integrity,
 not server read authority, a stable snapshot row count or an application
 checkpoint. The operation never combines with other standalone actions or SQL.
+
+### Resume one materialized page at a time
+
+Use `page` for an independently readable Arrow IPC stream per invocation.
+Keep the **original** version, range and ordered projection unchanged.
+For example, to consume ordinals 100 through 999 from version 43, start with
+two new paths in an owner-only directory.
+
+```bash
+read_page=(bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --dataset-action page \
+  --dataset-catalog lake --dataset-schema training --dataset-name samples --dataset-version 43 \
+  --dataset-start 100 --dataset-stop 1000 --dataset-columns '["id","payload"]' \
+  --dataset-page-rows 200 --query-timeout 5m)
+"${read_page[@]}" --dataset-output /private/one.arrow --dataset-checkpoint-out /private/one.json
+```
+
+The server can choose fewer rows than the optional positive row limit.
+The receipt reports the actual half-open page in `start` and `stop`, plus
+`observedRows`, `nextPosition`, `complete`, immutable object accounting,
+the IPC length and digest (`bytes`, `sha256`) and `checkpointSha256`.
+Read and verify the file and durably confirm that interval in your application.
+If `complete` is false, pass the confirmed JSON file to the next invocation.
+
+```bash
+"${read_page[@]}" --dataset-checkpoint-in /private/one.json \
+  --dataset-output /private/two.arrow --dataset-checkpoint-out /private/two.json
+```
+
+Each call authenticates again and reopens the exact published version.
+The [Java and Python range checkpoint](python-training.md) uses version 2
+JSON. Supply an owner-readable, owner-only regular file up to 16 MiB.
+The CLI checks the original selection, manifest, schema, sources, retention,
+order and next ordinal. A different selection or a complete checkpoint fails
+before planning a page. Checkpoints contain no grant or proof of consumption.
+Use only your own trusted, confirmed checkpoint. The CLI never infers
+progress from a directory, retries an ambiguous read or changes an old cursor.
+
+After the read finishes and close is accepted, the CLI publishes the complete
+Arrow file first and the candidate checkpoint second. Both are private new
+files. The two publications and your application state are separate operations.
+An interruption can leave a complete Arrow file without a checkpoint or both
+files without a success receipt. Reconcile the files with your last confirmed
+application state before choosing a restart point. Only materialized nonempty
+ranges support ordinal resume.
+
+### Discover and resume physical snapshot members
+
+For a published snapshot whose status advertises `physicalRead`, discover
+one metadata page of immutable member starts. Use the explicit Dataset ID
+and version on every command.
+
+```bash
+snapshot=(bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --dataset-catalog lake --dataset-schema training \
+  --dataset-name samples --dataset-version 42)
+"${snapshot[@]}" --dataset-action physical-members --dataset-member-limit 64
+```
+
+The JSON result identifies the manifest and plan. Each element of `starts`
+is the start token of one member. When `nextAfter` is non-null, pass it as
+`--dataset-member-after` for the next metadata page. Discovery opens no
+Flight read and confirms no rows. A member token identifies a location
+within the plan. It grants no data access.
+
+Set `MEMBER` to one returned start. Use a positive page size up to the
+advertised `maxPageRows` and the same ordered columns on every page.
+
+```bash
+physical=("${snapshot[@]}" --dataset-action physical-page --dataset-member "$MEMBER" \
+  --dataset-page-rows 2 --dataset-columns '["id"]')
+"${physical[@]}" --dataset-output /private/part1.arrow --dataset-checkpoint-out /private/part1.json
+```
+
+After confirming the first file with your consumer, continue only if the
+receipt reports `exhausted: false`. Keep the original member start.
+
+```bash
+"${physical[@]}" --dataset-checkpoint-in /private/part1.json \
+  --dataset-output /private/part2.arrow --dataset-checkpoint-out /private/part2.json
+```
+
+The CLI checks the physical plan, member, snapshot digests, and projection
+on resume. The same private file and publication rules as for
+[materialized pages](#resume-one-materialized-page-at-a-time) apply.
+A physical checkpoint holds a member-local position that may skip numbers.
+A full page requires another call to determine exhaustion. The last call
+can produce a valid schema-only Arrow stream and an exhausted checkpoint
+with the same confirmed position. Only the requested columns enter the
+output. No global ordinal or snapshot row count is inferred. Start each
+new member without the previous member's checkpoint.
 
 ### Pin the latest committed event batch
 
@@ -316,6 +412,40 @@ The values file accepts one array of up to 65,536 scalars. Each input and
 the resulting UTF-8 SQL must fit in 8 MiB. Missing or excess values fail
 locally. Keep inputs separate from result files, receipts and locks.
 
+### Submit one background event merge
+
+Use the [frozen history request](#read-a-frozen-event-history) and `version`
+array above. The merge requires an unexpired enrollment on the empty version 2
+base, an authorized owner and the [single-stage merge prerequisites](../../sql-reference/streaming.md#submit-one-background-merge).
+Use a private directory, the same Coordinator and the same authentication
+for every command. Set `MERGE_KEY` to one unique idempotency key for this operation.
+
+```bash
+umask 077
+bin/pangrova-cli.sh --dataset-action history-enroll "${version[@]}" > /private/enrollment.json
+bin/pangrova-cli.sh --query-job-action submit-history-merge \
+  --dataset-history-request /private/enrollment.json --idempotency-key "$MERGE_KEY" \
+  --query-job-receipt /private/merge.json
+bin/pangrova-cli.sh --query-job-action await --query-job-target drained \
+  --query-job-timeout 10m --query-job-receipt /private/merge.json
+bin/pangrova-cli.sh --dataset-action history-progress --dataset-stream orders_stream
+```
+
+Submission reads the **output** of `history-enroll` (up to 1 MiB).
+Use a new, private POSIX receipt path. The CLI records the key and a digest
+of the operation, Dataset identity and manifest before sending a single
+request. Keep the accepted receipt private. The CLI refuses to overwrite
+it or an unconfirmed marker. An accepted query can be observed with
+`status` or `await` and cancelled with `cancel` as described below.
+A merge has no result to consume.
+
+Check `FINISHED` and `drained: true`. For the same original commit, verify
+`mergedIntoVersion` and `baseVersion` are both 3 and `baseRowCount` equals
+the batch's `committedRows`. If the head moved, ask the operator to verify
+the original publication by query ID. If acceptance is unknown, preserve
+the original key and marker for reconciliation. Never substitute a new key
+or a new receipt path to repeat the write.
+
 ### Detached query job lifecycle
 
 Submit one existing SQL file and retain the returned owner authority for
@@ -369,7 +499,14 @@ bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
   --query-job-output /private/result.arrow --query-job-timeout 10m
 ```
 
-The existing query owner is observed; no SQL is submitted again. The
+For a private Flight CA, add `--result-tls-root-ca /private/root.pem` to
+`consume`. For mutual TLS, also supply `--result-tls-certificate-chain
+/private/client.pem` and `--result-tls-private-key /private/client-key.pem`.
+The CLI requires a TLS result endpoint when these options are set.
+The REST trust store and the query receipt do not supply Flight credentials.
+Check the PEM files before consumption because a claimed read cannot be retried.
+
+The CLI observes the existing query owner without submitting SQL again. The
 native Flight stream is written batch by batch as Arrow IPC, retaining
 actual schema, dictionaries, nulls and data types without formatting or
 materializing the entire result. A private claim is forced before DoGet.

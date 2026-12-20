@@ -295,8 +295,10 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                 properties.put("jdbc.user", c.getMetaData().getUserName());
                 properties.put("jdbc.schema-version", "V1");
                 properties.put("jdbc.currentSchema", c.getSchema());
-                if (db instanceof org.postgresql.ds.PGSimpleDataSource pg && pg.getPassword() != null) {
-                    properties.put("jdbc.password", pg.getPassword());
+                // Resolve only the SDK connection credential. Journal calls must keep the ACK-loss proxy.
+                if (db.isWrapperFor(org.postgresql.ds.PGSimpleDataSource.class)) {
+                    var password = db.unwrap(org.postgresql.ds.PGSimpleDataSource.class).getPassword();
+                    if (password != null) properties.put("jdbc.password", password);
                 }
             }
         }

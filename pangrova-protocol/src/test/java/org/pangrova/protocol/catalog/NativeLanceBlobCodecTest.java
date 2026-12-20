@@ -270,6 +270,24 @@ class NativeLanceBlobCodecTest {
         assertThat(reopened.column()).isEqualTo("payload");
         assertThat(reopened.wire().getRangeSha256()).isEqualTo(sha("picture"));
         assertThat(reopened.wire().getPayload()).isEqualTo(originalPayload);
+
+        // The inline cell is "ead" at offset 1 of "header". Copy only the last two bytes of that cell.
+        var inlinePlan = plan.toBuilder().setBlobDescriptor(LanceBlobDescriptor.newBuilder()
+                .setPlacement(LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE)
+                .setRelativePath("data/descriptor.lance").setObjectOffset(1).setLength(3)).build();
+        var inlinePayload = NativeLanceBlobCodec.hydratePayload(snapshot, selection, inlinePlan, exact);
+        var inline = media.toBuilder().setOriginalPlan(inlinePlan).setPayload(inlinePayload)
+                .setRangeOffset(1).setRangeLength(2).setRangeSha256(sha("ad")).build();
+        var copied = OriginalArrowInputAllocationCodec.attachRetainedMedia(write, inline);
+        assertThat(LanceOriginalInputCohort.retainedMedia(copied.toByteArray()).orElseThrow().wire())
+                .isEqualTo(inline);
+        var changed = inlinePayload.toBuilder()
+                .setRevision(inlinePayload.getRevision().toBuilder().setVersionId("replacement")).build();
+        assertThatThrownBy(() -> OriginalArrowInputAllocationCodec.attachRetainedMedia(write,
+                inline.toBuilder().setPayload(changed).build()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("descriptor DATA receipt");
+        assertThatThrownBy(() -> OriginalArrowInputAllocationCodec.attachRetainedMedia(write,
+                inline.toBuilder().setRangeLength(3).build())).isInstanceOf(IllegalArgumentException.class);
     }
 
     private static void verifyRetainedBlobResult(AcceptedSourceSnapshot snapshot,

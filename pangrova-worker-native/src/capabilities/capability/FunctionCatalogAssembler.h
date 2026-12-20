@@ -8,6 +8,7 @@ namespace pangrova::capability {
 // sole compiled binding/type declarations. No execution factory is probed.
 class FunctionCatalogAssembler final {
  public:
+  static void installResolutionPolicy();
   static std::shared_ptr<const FunctionCatalogPublication> assemble(
       std::shared_ptr<const FunctionCatalogPublication::Registry> registry,
       protocol::v2::CapabilityInventory inventory);

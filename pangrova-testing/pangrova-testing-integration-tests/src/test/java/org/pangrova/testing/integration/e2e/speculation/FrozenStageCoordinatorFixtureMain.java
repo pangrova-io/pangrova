@@ -32,10 +32,17 @@ import java.util.concurrent.TimeUnit;
 public final class FrozenStageCoordinatorFixtureMain {
     static final String DIRECTORY_PROPERTY = "pangrova.test.frozen-stage-qualification";
     static final String REPLAY_DIFFERENT_VERSION = "replay-different-version.json";
+    static final String RETAINED_INSERT = "retained-insert.json";
+    static final String RETAINED_SUBMITTED = "retained-submitted";
     private static final Duration INPUT_TIMEOUT = Duration.ofMinutes(3);
 
     record Deployment(String workerId, WorkerExecutionIdentity execution, Map<String, String> storage,
             FileCapabilityKeys keys, int maxConcurrent, long maxReadBytes) {}
+
+    record RetainedInsert(String queryId, long version, String membershipId, String locator, String mimeType,
+            long size, String checksum) {
+        @Override public String toString() { return "RetainedInsert[identity=REDACTED]"; }
+    }
 
     private FrozenStageCoordinatorFixtureMain() {}
 
@@ -53,7 +60,7 @@ public final class FrozenStageCoordinatorFixtureMain {
                 TrustedExternalLanceRegistration.unavailable(), TrustedExternalTableMetadataRelease.unavailable(),
                 Optional.of(stage));
         try (var coordinator = EmbeddedCoordinator.startQualifiedRelease(config, Optional.empty(), Optional.empty(),
-                release)) {
+                release, args)) {
             var hook = new Thread(coordinator::close, "exact-stage-fixture-stop");
             Runtime.getRuntime().addShutdownHook(hook);
             try {
@@ -71,11 +78,37 @@ public final class FrozenStageCoordinatorFixtureMain {
                     assertOriginalSelection(coordinator, stage, changed);
                 }
                 Files.createFile(root.resolve("submitted-" + ProcessHandle.current().pid()));
+                if (Files.isRegularFile(conflictingReplay)) submitRetainedFile(coordinator, root);
                 new CountDownLatch(1).await();
             } finally {
                 Runtime.getRuntime().removeShutdownHook(hook);
             }
         }
+    }
+
+    private static void submitRetainedFile(EmbeddedCoordinator coordinator, Path root) throws Exception {
+        var request = root.resolve(RETAINED_INSERT);
+        awaitOriginalRequest(request);
+        var source = JsonMapperFactory.shared().readValue(request.toFile(), RetainedInsert.class);
+        Files.delete(request);
+        var reference = org.pangrova.filesystem.api.blob.ExactManagedFileReference.parse(
+                source.locator(), source.mimeType(), source.size(), source.checksum());
+        String sql = "INSERT INTO lance_frozen_stage.default.records SELECT CAST(202 AS BIGINT), "
+                + "ROW(data => CAST(NULL AS VARBINARY), uri => CAST(NULL AS VARCHAR))";
+        var target = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                "lance_frozen_stage", "default", "records");
+        var from = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                "lance_frozen_stage", "default", "imported");
+        var limits = new org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits(1, 1 << 20, 4 << 20, 4);
+        var authentication = new AuthenticationRequest(ProcessSecurityAuthority.USER,
+                ProcessSecurityAuthority.PASSWORD.toCharArray(), null, null, Map.of(), "127.0.0.1");
+        var submission = coordinator.submitRetainedStageFileInsert(source.queryId(), sql, authentication, target,
+                limits, from, source.version(), source.membershipId(), "attachment", reference, "payload")
+                .toCompletableFuture().get(INPUT_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        if (!submission.queryId().equals(source.queryId())) {
+            throw new IllegalStateException("Retained FILE was submitted under another execution");
+        }
+        Files.createFile(root.resolve(RETAINED_SUBMITTED));
     }
 
     private static void awaitOriginalRequest(Path request) throws Exception {

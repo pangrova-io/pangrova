@@ -28,6 +28,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Canonical control encoding/validation only, not proof that an execution owner exited. */
 class CanonicalTaskAdmissionSealsTest {
     @Test
+    void localRetainedFileCanNeverEnterNetworkAdmissionOrItsIdentity() {
+        var injection = request().toBuilder().setWorkerLocalRetainedFile(
+                org.pangrova.protocol.v2.WorkerLocalRetainedFile.newBuilder()
+                        .setLocalFilePath("/private/retained-file-injected/source.blob")
+                        .setPreNativeReadBytes(4)).build();
+        assertThatThrownBy(() -> CanonicalTaskAdmissionSeals.create(injection))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CanonicalTaskAdmissionSeals.digest(injection))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(injection))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void retiredIncarnationRequiresExactWorkerTargetAndCannotInventSuccess() {
         var unbound = CanonicalTaskAdmissionSeals.create(request());
         assertThatThrownBy(() -> CanonicalTaskAdmissionSeals.retiredIncarnation(unbound))

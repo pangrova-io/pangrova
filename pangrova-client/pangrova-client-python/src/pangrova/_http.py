@@ -158,6 +158,9 @@ class RestTransport:
                 try:
                     with self._opener.open(request, timeout=remaining) as response:
                         status = response.status
+                        if (status in accepted and request_headers.get("Prefer") == "respond-async"
+                                and response.headers.get_all("Preference-Applied") != ["respond-async"]):
+                            raise ProtocolError("Coordinator did not confirm asynchronous acceptance")
                         raw = self._read(response, response_limit)
                         actual = response.headers.get_content_type()
                 except HTTPError as exc:

@@ -5,6 +5,7 @@ import org.pangrova.worker.exception.NativeRuntimeException;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.function.api.aggregate.AggregateFunction;
+import org.pangrova.function.api.runtime.FunctionCallbackCosts;
 import org.pangrova.function.api.runtime.FunctionCallbackScope;
 import org.pangrova.function.api.runtime.FunctionFailureProjector;
 import org.pangrova.function.api.scalar.BatchableScalarFunction;
@@ -162,14 +163,37 @@ public final class NativeFunctionCallbacks {
      *
      * @param functionName   the function name (case-insensitive)
      * @param batchArguments array of per-row argument arrays
+     * @param canonicalExecutionContext task authority for this one callback
+     * @param costs six output counters owned by the Native caller for this batch
      * @return array of results, one per input row
      */
     public Object[] evaluateBatch(
             String functionName,
             Object[][] batchArguments,
-            byte[] canonicalExecutionContext) {
-        return callbackScope.call(
-                canonicalExecutionContext, () -> evaluateBatchInternal(functionName, batchArguments));
+            byte[] canonicalExecutionContext,
+            long[] costs) {
+        if (costs == null || costs.length != 6) {
+            throw new IllegalArgumentException("Invalid Native function measurement layout");
+        }
+        long before = allocatedBytes();
+        var work = new FunctionCallbackCosts();
+        Object[] values = callbackScope.call(canonicalExecutionContext, work,
+                () -> evaluateBatchInternal(functionName, batchArguments, costs));
+        long after = allocatedBytes();
+        if (work.governed()) costs[0] = 2;
+        costs[4] = work.transportNanos();
+        costs[5] = before >= 0 && after >= before ? after - before : -1;
+        return values;
+    }
+
+    private static long allocatedBytes() {
+        var threads = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (threads instanceof com.sun.management.ThreadMXBean allocation
+                && allocation.isThreadAllocatedMemorySupported()
+                && allocation.isThreadAllocatedMemoryEnabled()) {
+            return allocation.getCurrentThreadAllocatedBytes();
+        }
+        return -1;
     }
 
     /**
@@ -182,7 +206,7 @@ public final class NativeFunctionCallbacks {
         return failureProjector.describeFailure(failure);
     }
 
-    private Object[] evaluateBatchInternal(String functionName, Object[][] batchArguments) {
+    private Object[] evaluateBatchInternal(String functionName, Object[][] batchArguments, long[] costs) {
         String key = functionName.toLowerCase(Locale.ROOT);
         ScalarFunction fn = scalarFunctions.get(key);
         if (fn == null) {
@@ -191,21 +215,44 @@ public final class NativeFunctionCallbacks {
                     "Scalar function not registered: " + functionName);
         }
         try {
+            // The Native layout is kind, wrap, invoke, normalize, provider, allocation.
+            // Resolve the function once so every row sees the same registration.
+            Object[] output = new Object[batchArguments.length];
+            costs[1] = 0;
+            costs[2] = 0;
+            costs[3] = 0;
             if (fn instanceof BatchableScalarFunction batchable) {
+                costs[0] = 1;
+                long start = System.nanoTime();
                 List<List<ColumnValue>> batch = Arrays.stream(batchArguments)
                         .map(arguments -> wrapArguments(fn, arguments))
                         .toList();
+                long wrapped = System.nanoTime();
                 List<ColumnValue> results = batchable.invokeBatch(batch);
+                long invoked = System.nanoTime();
                 requireResultCardinality(functionName, batchArguments.length, results);
-                return results.stream()
-                        .map(ColumnValue::toRaw)
-                        .map(NativeFunctionCallbacks::normalizeNativeValue)
-                        .toArray();
+                int index = 0;
+                for (ColumnValue value : results) {
+                    output[index++] = normalizeNativeValue(ColumnValue.toRaw(value));
+                }
+                costs[1] = wrapped - start;
+                costs[2] = invoked - wrapped;
+                costs[3] = System.nanoTime() - invoked;
+            } else {
+                costs[0] = 0;
+                for (int i = 0; i < batchArguments.length; i++) {
+                    long start = System.nanoTime();
+                    List<ColumnValue> args = wrapArguments(fn, batchArguments[i]);
+                    long wrapped = System.nanoTime();
+                    ColumnValue value = fn.invoke(args);
+                    long invoked = System.nanoTime();
+                    output[i] = normalizeNativeValue(ColumnValue.toRaw(value));
+                    costs[1] += wrapped - start;
+                    costs[2] += invoked - wrapped;
+                    costs[3] += System.nanoTime() - invoked;
+                }
             }
-            // Fallback: row-by-row
-            return Arrays.stream(batchArguments)
-                    .map(args -> evaluateScalar(functionName, args))
-                    .toArray();
+            return output;
         } catch (NativeRuntimeException e) {
             throw e;
         } catch (Exception e) {

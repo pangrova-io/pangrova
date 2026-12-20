@@ -15,7 +15,7 @@
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/StorageReadLease.h"
 #include "engine/resource/WorkerStorageAuthority.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceOriginalReadOwners.h"
 #include "lance/LanceStorageContext.h"
 #include "pangrova/protocol/v2/lance_realtime_control.pb.h"
@@ -147,7 +147,7 @@ pb::RuntimeCommandResponse NativeRealtimeHistoryControl::observe(const pb::Runti
       {
         lance::LanceOriginalReadOwners owners(accepted, members, local, original.security().tenant_id(),
             lease, original.deadline_epoch_ms(), until, [&](const auto& receipt) {
-              return openScopedS3RetainedReader(storage.get(), accepted, receipt, local,
+              return lance::openRetainedS3Reader(storage.get(), accepted, receipt, local,
                   original.security().tenant_id());
             });
         ReadTask task;

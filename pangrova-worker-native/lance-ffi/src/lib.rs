@@ -180,9 +180,7 @@ mod exact_version_range;
 #[path = "modern_s3_read_ffi.rs"]
 mod modern_s3_read_ffi;
 #[cfg(feature = "native-read-abi")]
-pub mod canonical {
-    include!(concat!(env!("OUT_DIR"), "/canonical.rs"));
-}
+pub use pangrova_native_filesystem::canonical;
 #[cfg(feature = "native-read-abi")]
 #[cfg_attr(not(any(test, feature = "qualification")), allow(dead_code))]
 #[path = "storage.rs"]
@@ -238,10 +236,6 @@ mod physical_payload;
 #[cfg(feature = "native-read-abi")]
 #[path = "modern_artifact_storage_ffi.rs"]
 mod modern_artifact_storage_ffi;
-#[cfg(feature = "native-read-abi")]
-mod filesystem_source_context;
-#[cfg(feature = "native-read-abi")]
-mod filesystem_source_ffi;
 #[cfg(feature = "native-read-abi")]
 #[path = "source_version_ffi.rs"]
 mod source_version_ffi;

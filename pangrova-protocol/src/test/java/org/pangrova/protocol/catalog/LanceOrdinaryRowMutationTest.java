@@ -70,7 +70,7 @@ class LanceOrdinaryRowMutationTest {
     }
 
     @Test
-    void onlyAnExistingStandardS3TableMayIssueTheMatchingMutation() {
+    void onlyAnExistingStandardTableWithItsOriginalStorageScopeMayIssueTheMatchingMutation() {
         var binding = LanceWriteBinding.newBuilder().setDatasetUri(ROOT).setExpectedReadVersion(1)
                 .setOperation(LANCE_WRITE_OPERATION_UPDATE);
         assertThat(LanceOrdinaryFilePlan.matchesMode(binding.build(), "UPDATE")).isTrue();
@@ -81,6 +81,14 @@ class LanceOrdinaryRowMutationTest {
         assertThat(LanceOrdinaryFilePlan.existingOperation(binding.clone().setExpectedReadVersion(0).build())).isFalse();
         assertThat(LanceOrdinaryFilePlan.existingOperation(binding.clone()
                 .setDatasetUri("oss://bucket/db/table").build())).isFalse();
+        var oss = binding.clone().setDatasetUri("oss://bucket/db/table");
+        var parent = oss.getBaseSnapshotBuilder().setDatasetUri(oss.getDatasetUri()).setVersion(1)
+                .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(new byte[32]));
+        assertThat(LanceOrdinaryFilePlan.matchesMode(oss.build(), "MERGE")).isTrue();
+        parent.setVersion(2);
+        assertThat(LanceOrdinaryFilePlan.matchesMode(oss.build(), "MERGE")).isFalse();
+        parent.setVersion(1).clearExactRevisionScopeSha256();
+        assertThat(LanceOrdinaryFilePlan.matchesMode(oss.build(), "MERGE")).isFalse();
         assertThat(LanceOrdinaryFilePlan.existingOperation(binding.clone().setSchemaProfile(
                 LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR).build())).isFalse();
     }

@@ -69,7 +69,7 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
     private static final String ACCESS_KEY = "test-native-s3";
     private static final String SECRET_KEY = "test-native-s3-secret";
     private static final long MEMORY = 256L * 1024 * 1024;
-    private static final int ROWS = 128;
+    private static final int ROWS = 8192;
 
     @TempDir Path directory;
 
@@ -105,7 +105,12 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
             var differentRevision = report("different-revision");
             var rejectedWithCache = TaskReport.parseFrom(
                     Files.readAllBytes(directory.resolve("rejected-with-cache.report")));
-            assertThat(warm.getS3SdkAttempts()).isLessThan(cacheFill.getS3SdkAttempts());
+            // A pinned file length saves a HEAD, but cannot authorize reusing an unversioned object.
+            assertThat(cacheFill.getS3SdkAttempts()).isPositive();
+            assertThat(warm.getS3SdkAttempts()).isEqualTo(cacheFill.getS3SdkAttempts());
+            assertThat(warm.getS3ResponseBodyBytes()).isEqualTo(cacheFill.getS3ResponseBodyBytes()).isPositive();
+            assertThat(cacheFill.getParquetRangeFillBytes()).isZero();
+            assertThat(warm.getParquetRangeHitBytes()).isZero();
             assertThat(differentTenant.getS3SdkAttempts()).isEqualTo(cacheFill.getS3SdkAttempts());
             assertThat(differentRevision.getS3SdkAttempts()).isEqualTo(cacheFill.getS3SdkAttempts());
             assertThat(rejectedWithCache.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
@@ -121,7 +126,7 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
     }
 
     @Test
-    void readsOriginalTableMemberAfterEqualSizeReplacementAndWarmCurrentPathCache() throws Exception {
+    void requiresTheOriginalVersionAndCurrentAuthorityForWarmParquetReads() throws Exception {
         try (var minio = MinioContainer.create().withExposedPorts(9000)
                 .withEnv("MINIO_ROOT_USER", ACCESS_KEY).withEnv("MINIO_ROOT_PASSWORD", SECRET_KEY)
                 .withCommand("server", "/data")) {
@@ -146,7 +151,25 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
             }
             runNative(endpoint, size, version);
             report("current", ROWS);
-            assertThat(report("original", ROWS / 2).getReturnedBytes()).isPositive();
+            var original = report("original", ROWS / 2);
+            var repeated = report("original-warm", ROWS / 2);
+            assertThat(original.getReturnedBytes()).isPositive();
+            assertThat(original.getParquetRangeFillBytes()).isPositive();
+            assertThat(repeated.getParquetRangeHitBytes()).isGreaterThanOrEqualTo(original.getParquetRangeFillBytes());
+            assertThat(repeated.getPayloadCalls()).isLessThan(original.getPayloadCalls());
+            assertThat(repeated.getMetadataCalls()).isGreaterThan(original.getMetadataCalls());
+            for (String other : java.util.List.of("original-tenant", "original-revision")) {
+                var isolated = report(other, ROWS / 2);
+                assertThat(isolated.getParquetRangeFillBytes()).isEqualTo(original.getParquetRangeFillBytes());
+                assertThat(isolated.getPayloadCalls()).isEqualTo(original.getPayloadCalls());
+            }
+            var denied = TaskReport.parseFrom(Files.readAllBytes(directory.resolve("original-denied.report")));
+            assertThat(denied.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
+            assertThat(denied.getNativeObjectReads().getParquetRangeHitBytes()).isZero();
+            assertThat(denied.getNativeObjectReads().getFailedCalls()).isPositive();
+            LOG.info("event=exact_parquet_scope fillBytes={} hitBytes={} coldCalls={} warmCalls={} checks={}",
+                    original.getParquetRangeFillBytes(), repeated.getParquetRangeHitBytes(),
+                    original.getPayloadCalls(), repeated.getPayloadCalls(), repeated.getMetadataCalls());
             var missing = TaskReport.parseFrom(Files.readAllBytes(directory.resolve("missing.report")));
             assertThat(missing.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
         }
@@ -217,15 +240,25 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
             var directory = Path.of(args[0]);
             long bytes = Long.parseLong(args[2]);
             var configuration = RuntimeInitConfig.newBuilder().setMaxMemoryBytes(MEMORY).setIoThreadCount(2).build();
+            // A Velox SSD shard owns whole 64 MiB regions and a private directory.
+            var cached = configuration.toBuilder().setCacheEnabled(true).setRamCacheBytes(64L * 1024 * 1024)
+                    .setSsdShards(1).setSsdCacheBytes(64L * 1024 * 1024)
+                    .setSsdCachePath(directory.resolve("data-pages").toAbsolutePath().toString())
+                    .setArtifactCachePath(directory.resolve("artifact-cache").toString())
+                    .setArtifactCacheBytes(64L * 1024 * 1024)
+                    .setArtifactIndexMemoryBytes(8L * 1024 * 1024).build();
             try {
                 if (!args[3].isEmpty()) {
-                    startRuntime(configuration.toBuilder().setCacheEnabled(true).setRamCacheBytes(64L * 1024 * 1024)
-                            .setSsdCacheBytes(32L * 1024 * 1024)
-                            .setArtifactCachePath(directory.resolve("artifact-cache").toString())
-                            .setArtifactCacheBytes(64L * 1024 * 1024)
-                            .setArtifactIndexMemoryBytes(8L * 1024 * 1024).build());
+                    startRuntime(cached);
                     scan(directory.resolve("current.report"), bytes, bytes, args[1], ACCESS_KEY);
                     scan(directory.resolve("original.report"), bytes, bytes, args[1], ACCESS_KEY, "e2e", 1, args[3]);
+                    scan(directory.resolve("original-warm.report"), bytes, bytes, args[1], ACCESS_KEY, "e2e", 1, args[3]);
+                    scan(directory.resolve("original-tenant.report"), bytes, bytes, args[1],
+                            ACCESS_KEY, "peer", 1, args[3]);
+                    scan(directory.resolve("original-revision.report"), bytes, bytes, args[1],
+                            ACCESS_KEY, "e2e", 2, args[3]);
+                    scan(directory.resolve("original-denied.report"), bytes, bytes, args[1],
+                            "denied-native-fixture", "e2e", 1, args[3]);
                     scan(directory.resolve("missing.report"), bytes, bytes, args[1], ACCESS_KEY, "e2e", 1,
                             java.util.UUID.randomUUID().toString());
                     return;
@@ -241,10 +274,7 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                 scan(directory.resolve("rejected.report"), bytes, bytes, args[1], "denied-native-fixture");
                 NativeRuntime.shutdownNativeRuntime();
 
-                startRuntime(configuration.toBuilder().setCacheEnabled(true).setRamCacheBytes(64L * 1024 * 1024)
-                        .setSsdCacheBytes(32L * 1024 * 1024)
-                        .setArtifactCachePath(directory.resolve("artifact-cache").toString())
-                        .setArtifactCacheBytes(64L * 1024 * 1024).setArtifactIndexMemoryBytes(8L * 1024 * 1024).build());
+                startRuntime(cached);
                 scan(directory.resolve("cache-fill.report"), bytes, bytes, args[1], ACCESS_KEY);
                 scan(directory.resolve("warm.report"), bytes, bytes, args[1], ACCESS_KEY);
                 scan(directory.resolve("different-tenant.report"), bytes, bytes, args[1], ACCESS_KEY, "peer", 1);

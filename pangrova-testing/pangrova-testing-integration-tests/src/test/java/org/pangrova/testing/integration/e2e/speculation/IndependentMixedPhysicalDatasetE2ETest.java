@@ -1,9 +1,13 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.pangrova.client.http.DatasetClient;
+import org.pangrova.client.http.DatasetRangeCheckpointCodec;
+import org.pangrova.client.jdbc.PangrovaConnection;
 import org.pangrova.common.client.dataset.DatasetRangeRequest;
 import org.pangrova.common.client.dataset.DatasetVersionId;
 import org.pangrova.common.client.dataset.DatasetVersionStatus;
@@ -36,6 +40,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -305,7 +310,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         return replay;
     }
 
-    private static void verifyPublicExport(IndependentLocalProcesses processes, Map<String, String> snapshots,
+    private void verifyPublicExport(IndependentLocalProcesses processes, Map<String, String> snapshots,
             List<Long> expected, Path terminal, Path compute) throws Exception {
         var source = LocalRuntimeArtifacts.optionalFixtureReleaseSourceCommit();
         String python = System.getProperty("pangrova.e2e.dataset.python");
@@ -348,6 +353,8 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
             rows = orderedRange(datasets, status, 0, expected.size());
             assertThat(rows).containsExactlyInAnyOrderElementsOf(expected);
         }
+        var cliPage = readCliPage(processes, status, rows, null);
+        assertThat(cliPage.next()).isLessThan(rows.size() - 1L);
         processes.restartQueryCoordinator();
         try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
             var datasets = client.trainingDatasets();
@@ -355,11 +362,84 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
             assertThat(orderedRange(datasets, status, 1, rows.size() - 1))
                     .containsExactlyElementsOf(rows.subList(1, rows.size() - 1));
         }
+        verifyJdbcResume(processes, status, rows, cliPage);
+        while (cliPage.next() < rows.size() - 1L) {
+            cliPage = readCliPage(processes, status, rows, cliPage);
+        }
+        assertThat(cliPage.next()).isEqualTo(rows.size() - 1L);
         if (python != null) processes.verifyInstalledMaterializedClient(Path.of(python), status.manifestSha256(), rows);
         org.slf4j.LoggerFactory.getLogger(IndependentMixedPhysicalDatasetE2ETest.class)
                 .info("Public mixed export job={} generation={} manifest={} sources={} rows={}", status.jobId(),
                         status.generation(), status.manifestSha256(), status.sourceVersions(), rows);
         assertThat(processes.reports().forwardingFailures()).isEmpty();
+    }
+
+    private static void verifyJdbcResume(IndependentLocalProcesses processes, DatasetVersionStatus status,
+            List<Long> expected, CliPage page) throws Exception {
+        try (var connection = processes.openJdbc()) {
+            var datasets = connection.unwrap(PangrovaConnection.class).trainingDatasets();
+            var reopened = datasets.versionStatus(status.id());
+            assertThat(reopened).isEqualTo(status);
+            var original = new DatasetRangeRequest(reopened, 1, expected.size() - 1, List.of("id"));
+            var checkpoint = DatasetRangeCheckpointCodec.decode(Files.readString(page.checkpoint()), original);
+            var suffix = checkpoint.remainingRequest(original).orElseThrow();
+            assertThat(suffix.start()).isEqualTo(page.next());
+            long position = suffix.start();
+            try (var cursor = datasets.openLogicalRange(suffix, Duration.ofSeconds(90))) {
+                while (cursor.next()) {
+                    assertThat(cursor.ordinal()).isEqualTo(position);
+                    assertThat(cursor.value(0)).isEqualTo(expected.get(Math.toIntExact(position)));
+                    position++;
+                }
+            }
+            assertThat(position).isEqualTo(original.stop());
+        }
+    }
+
+    private record CliPage(Path checkpoint, long next) {}
+
+    private CliPage readCliPage(IndependentLocalProcesses processes, DatasetVersionStatus status,
+            List<Long> expected, CliPage previous) throws Exception {
+        var original = new DatasetRangeRequest(status, 1, expected.size() - 1, List.of("id"));
+        long position = previous == null ? original.start() : previous.next();
+        Path output = drafts.resolve("page-" + position + ".arrow");
+        Path candidate = drafts.resolve("page-" + position + ".json");
+        var options = new ArrayList<>(List.of("--dataset-action", "page", "--dataset-catalog", status.id().catalog(),
+                "--dataset-schema", status.id().schema(), "--dataset-name", status.id().name(),
+                "--dataset-version", Long.toString(status.id().version()), "--dataset-columns", "[\"id\"]",
+                "--dataset-start", Long.toString(original.start()), "--dataset-stop", Long.toString(original.stop()),
+                "--dataset-page-rows", "2", "--dataset-output", output.toString(),
+                "--dataset-checkpoint-out", candidate.toString(), "--query-timeout", "90s"));
+        if (previous != null) options.addAll(List.of("--dataset-checkpoint-in", previous.checkpoint().toString()));
+        var receipt = processes.cliReceipt(options, true);
+        assertThat(receipt.path("manifestSha256").asText()).isEqualTo(status.manifestSha256());
+        assertThat(receipt.path("sha256").asText()).isEqualTo(Sha256Digests.sha256Hex(Files.readAllBytes(output)));
+        assertThat(receipt.path("checkpointSha256").asText())
+                .isEqualTo(Sha256Digests.sha256Hex(Files.readAllBytes(candidate)));
+        var next = DatasetRangeCheckpointCodec.decode(Files.readString(candidate), original);
+        assertThat(next.nextPosition()).isBetween(position + 1, Math.min(position + 2, original.stop()));
+        assertThat(receipt.path("start").asLong()).isEqualTo(position);
+        assertThat(receipt.path("stop").asLong()).isEqualTo(next.nextPosition());
+        assertThat(receipt.path("nextPosition").asLong()).isEqualTo(next.nextPosition());
+        assertThat(receipt.path("observedRows").asLong()).isEqualTo(next.nextPosition() - position);
+        assertThat(receipt.path("complete").asBoolean()).isEqualTo(next.complete());
+        var values = new ArrayList<Long>();
+        try (var allocator = new RootAllocator(16L * 1024 * 1024);
+             var input = Files.newInputStream(output);
+             var ipc = new ArrowStreamReader(input, allocator)) {
+            var root = ipc.getVectorSchemaRoot();
+            assertThat(root.getFieldVectors()).hasSize(1);
+            assertThat(root.getVector(0).getName()).isEqualTo("id");
+            while (ipc.loadNextBatch()) {
+                for (int row = 0; row < root.getRowCount(); row++) {
+                    values.add((Long) root.getVector(0).getObject(row));
+                }
+            }
+            assertThat(input.read()).isEqualTo(-1);
+        }
+        assertThat(values).containsExactlyElementsOf(expected.subList(
+                Math.toIntExact(position), Math.toIntExact(next.nextPosition())));
+        return new CliPage(candidate, next.nextPosition());
     }
 
     private static List<Long> orderedRange(DatasetClient datasets, DatasetVersionStatus status,

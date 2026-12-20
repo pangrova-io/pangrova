@@ -150,6 +150,8 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         if (warehouse.startsWith("oss://")) {
             var scope = LanceOriginalInputDefinitions.scope(session, catalog, tenant, tableName);
             if (scope.isPresent()) return store.get().loadOriginalOssBlobDefinition(scope.orElseThrow());
+            var admitted = snapshots.currentOssMutationTarget(session, tableName);
+            if (admitted.isPresent()) return admitted.orElseThrow().table();
         }
         return store.get().load(catalog, tenant, tableName);
     }
@@ -1009,6 +1011,10 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
 
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
+        if (pinned.datasetUri().startsWith("oss://") && pinned.supportsStableRowUpdate()
+                && snapshots.currentOssMutationTarget(session, pinned.table()).isPresent()) {
+            throw new UnsupportedOperationException("OSS stable mutation authority does not permit ordinary APPEND");
+        }
         if (LanceRealtimeTableDeclaration.declared(pinned.properties()) && pinned.version() != 0) {
             throw new UnsupportedOperationException("Realtime event rows require the original CDC publication");
         }
@@ -1031,7 +1037,21 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
             NativeWriteOperation operation) {
         var pinned = requireTable(session, table);
         if (!pinned.supportsStableRowUpdate()) {
-            throw new UnsupportedOperationException("Stable row replacement requires a published ordinary S3 table");
+            throw new UnsupportedOperationException(
+                    "Stable row replacement requires a published ordinary remote table");
+        }
+        if (pinned.datasetUri().startsWith("oss://")) {
+            requireWritableDefinition(pinned);
+            var owner = session.getQueryAuthority().orElseThrow();
+            try (var ignored = owner.enterOperation()) {
+                var base = store.get().ordinaryAppendBase(pinned);
+                var source = base.snapshot().reference();
+                if (!nativeControl().supportsOriginalOssStableMutation(session, source, operation)) {
+                    throw new UnsupportedOperationException("Original OSS stable mutation is not qualified");
+                }
+                return new LanceOutputHandle(pinned, newAllocation(pinned, operation), operation.name(), source,
+                        null, base.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
+            }
         }
         return allocate(pinned, operation, operation.name());
     }

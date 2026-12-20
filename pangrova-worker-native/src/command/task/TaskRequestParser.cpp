@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <chrono>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <set>
@@ -672,10 +673,14 @@ PaimonConfig parsePaimon(const proto::PaimonSplitDetail& detail, const SplitConf
         read.set_file_format(file.file_format());
         *read.mutable_physical_file_scan() = file.scan();
         physical.lance_read_unit = read.SerializeAsString();
-        if (file.scan().has_deletion_vector()) {
-          physical.deletion_vector = std::make_shared<const proto::DeletionVectorReference>(
-              file.scan().deletion_vector());
+      }
+      if (file.scan().has_deletion_vector()) {
+        if (config.needs_merge && physical.file_format == split::FileFormatType::PARQUET &&
+            (file.scan().row_start() != 0 || file.scan().row_end() != file.scan().physical_rows())) {
+          throw std::invalid_argument("Paimon Parquet merge vector requires the whole original row domain");
         }
+        physical.deletion_vector = std::make_shared<const proto::DeletionVectorReference>(
+            file.scan().deletion_vector());
       }
       parsed.files.push_back(std::move(physical));
     }
@@ -978,7 +983,9 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
             proto::SystemTableSplitDetail::ICEBERG_MANIFESTS ||
         detail.system_table().kind() == proto::SystemTableSplitDetail::ICEBERG_FILES ||
         detail.system_table().kind() == proto::SystemTableSplitDetail::ICEBERG_ENTRIES;
-    const bool paimonFiles = detail.system_table().kind() ==
+    const bool acceptedManifest = detail.system_table().kind() ==
+        proto::SystemTableSplitDetail::PAIMON_ACCEPTED_FILES;
+    const bool paimonFiles = acceptedManifest || detail.system_table().kind() ==
         proto::SystemTableSplitDetail::PAIMON_FILES;
     const bool avro = icebergAvro || paimonFiles;
     const bool files = detail.system_table().kind() ==
@@ -1017,10 +1024,12 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
     }
     const bool acceptedSnapshot = detail.system_table().kind() ==
         proto::SystemTableSplitDetail::PAIMON_ACCEPTED_SNAPSHOT;
-    if (acceptedSnapshot != detail.system_table().has_paimon_accepted_snapshot()) {
+    if ((acceptedSnapshot || acceptedManifest) != detail.system_table().has_paimon_accepted_snapshot() ||
+        acceptedManifest != detail.system_table().paimon_accepted_snapshot().has_manifest_revision()) {
       throw std::runtime_error("Paimon accepted metadata requires its distinct split kind");
     }
     switch (detail.system_table().kind()) {
+      case proto::SystemTableSplitDetail::PAIMON_ACCEPTED_FILES:
       case proto::SystemTableSplitDetail::PAIMON_ACCEPTED_SNAPSHOT: {
         const auto& system = detail.system_table();
         const auto& accepted = system.paimon_accepted_snapshot();
@@ -1032,7 +1041,9 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         };
         if (request.task_kind() != proto::TASK_KIND_READ || originalAdmissionDigest.size() != 32 ||
             !split.has_catalog() || split.catalog().connector_provider() != "paimon" ||
-            split.connector_id() != "paimon" || !split.source_id().ends_with("$snapshots") ||
+            split.connector_id() != "paimon" ||
+            (acceptedManifest ? (!split.source_id().ends_with("$files") && !split.source_id().ends_with("$partitions"))
+                              : !split.source_id().ends_with("$snapshots")) ||
             !split.source_id().starts_with(split.catalog().catalog_name() + ".") ||
             accepted.tenant_id().empty() || request.security().tenant_id() != accepted.tenant_id() ||
             (!accepted.table_root().starts_with("s3://") && !accepted.table_root().starts_with("oss://")) ||
@@ -1046,9 +1057,41 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
             split.partition_values_size() != 0 || split.has_exact_source_revision() ||
             split.has_paimon_exact_table_root() || split.has_iceberg_exact_table_root() ||
             detail.has_paimon() || detail.has_iceberg() || detail.has_physical_file_scan() ||
-            json.empty() || json.size() > 4 * 1024 * 1024 || split.length() != json.size() ||
-            system.object_sha256() != sha256(json.data(), json.size())) {
+            json.empty() || json.size() > 4 * 1024 * 1024 || system.object_sha256().size() != 32 ||
+            (!acceptedManifest && (split.length() != json.size() ||
+                system.object_sha256() != sha256(json.data(), json.size())))) {
           throw std::runtime_error("Accepted Paimon snapshot differs from its catalog task");
+        }
+        if (acceptedManifest) {
+          const auto& context = system.paimon_files();
+          const auto& receipt = context.snapshot();
+          const auto snapshotDigest = sha256(json.data(), json.size());
+          const bool partitions = split.source_id().ends_with("$partitions");
+          if (!accepted.table_root().starts_with("s3://") || !system.has_paimon_files() ||
+              receipt.uri() != "paimon-receipt:" + hex(snapshotDigest) || receipt.sha256() != snapshotDigest ||
+              receipt.length() != json.size() || context.read_schema_id() != system.schema_id() ||
+              context.schemas_size() != 1 || context.schemas(0).schema_id() != system.schema_id() ||
+              context.files_size() > 32768 || context.files().empty() != context.has_partition_index() ||
+              (context.has_partition_index() && (!partitions ||
+                  context.partition_index().snapshot_schema_id() != system.schema_id()))) {
+            throw std::runtime_error("Accepted Paimon manifest lacks its original snapshot or schema");
+          }
+          const auto declaration = folly::parseJson(context.schemas(0).schema_json());
+          const auto* naming = declaration.isObject() ? declaration.get_ptr("partitionDefaultName") : nullptr;
+          if (!declaration.isObject() || (naming != nullptr) != partitions || (naming && !naming->isString())) {
+            throw std::runtime_error("Accepted Paimon manifest metadata relation differs");
+          }
+          for (const auto& file : context.files()) {
+            if (!file.file_uri().starts_with(accepted.table_root() + "/") || file.identifier_sha256().size() != 32) {
+              throw std::runtime_error("Accepted Paimon metadata names a foreign file");
+            }
+            (void)resource::requireExactObjectLocation(proto::ExactObjectRevisionRef::PROVIDER_S3, file.file_uri(), false);
+          }
+          config.system_table = split::SystemTableKind::PAIMON_FILES;
+          config.system_table_snapshot_id = system.snapshot_id();
+          config.system_table_object_sha256 = system.object_sha256();
+          config.system_table_paimon_files_context = context.SerializeAsString();
+          break;
         }
         const auto locator = "paimon-receipt:" + hex(system.object_sha256());
         if (split.data_object_id() != locator || split.opaque_location() != locator) {
@@ -1193,12 +1236,30 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
             split.partition_values_size() != 0 || system.snapshot_id() == 0 ||
             system.snapshot_id() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
             system.object_sha256().size() != 32 || !system.tag_name().empty() || system.schema_id() != 0 ||
-            !system.has_paimon_files() || context.files().empty() || context.schemas().empty() ||
+            !system.has_paimon_files() || context.files().empty() != context.has_partition_index() ||
+            context.schemas().empty() ||
             context.snapshot().uri().empty() || context.snapshot().length() == 0 ||
             context.snapshot().length() > 64 * 1024 * 1024 || context.snapshot().sha256().size() != 32 ||
             split.source_snapshot() != context.snapshot().uri() ||
             split.source_snapshot() == split.opaque_location() || context.ByteSizeLong() > 64 * 1024 * 1024) {
           throw std::runtime_error("Paimon files split identity or kind mismatch");
+        }
+        if (context.has_partition_index()) {
+          const auto& index = context.partition_index();
+          const auto& manifest = index.manifest();
+          const auto suffix = "/snapshot/snapshot-" + std::to_string(system.snapshot_id());
+          const auto& snapshot = context.snapshot().uri();
+          if (!partitions || !snapshot.ends_with(suffix) || snapshot.size() <= suffix.size() ||
+              manifest.uri() != split.opaque_location() || manifest.length() != split.length() ||
+              manifest.length() == 0 || manifest.length() > 64 * 1024 * 1024 ||
+              manifest.sha256() != system.object_sha256() || index.entry_count() > 32768 ||
+              index.range_count() > 32768 ||
+              std::none_of(context.schemas().begin(), context.schemas().end(), [&](const auto& schema) {
+                return schema.schema_id() == index.snapshot_schema_id();
+              }) || !manifest.uri().starts_with(
+                  snapshot.substr(0, snapshot.size() - suffix.size()) + "/manifest/index-manifest-")) {
+            throw std::runtime_error("Invalid original Paimon partition index manifest");
+          }
         }
         for (const auto& schema : context.schemas()) {
           const auto declaration = folly::parseJson(schema.schema_json());
@@ -1350,6 +1411,12 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
           split.catalog(), request.security().tenant_id(), accepted.dataset_uri());
       const auto& marker = local.qualified_lance_scalar_read();
       const auto residualSize = scalar.residual_coverage_sha256().size();
+      const auto contributors = scalar.contributor_uuids_size();
+      if (contributors == 1 || contributors > 3 ||
+          marker.exact_contributors() != (contributors == 0 ? 1u : static_cast<uint32_t>(contributors)) ||
+          (contributors == 0 ? scalar.segment_uuid().size() != 16 : !scalar.segment_uuid().empty())) {
+        throw std::runtime_error("Private scalar scan differs from its signed contributor count");
+      }
       if (marker.exact_residual() ? residualSize != 32 || scalar.contributor_uuids_size() != 2
                                   : residualSize != 0) {
         throw std::runtime_error("Private scalar scan differs from its original residual coverage profile");
@@ -1454,8 +1521,20 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       const auto& partition = detail.scan_partition();
       const auto& accepted = partition.accepted_snapshot();
       const auto& receipts = partition.exact_read_receipts();
+      const bool stableTarget = std::find(receipts.physical_projection().begin(),
+          receipts.physical_projection().end(), "$pangrova$stable_row_id") != receipts.physical_projection().end();
+      if (stableTarget && (request.execution_options().direct_result_output()
+          || (&split == &request.splits(0) &&
+              !std::all_of(request.splits().begin(), request.splits().end(), [&](const auto& part) {
+               const auto& other = part.file_detail().scan_partition();
+               const auto& projection = other.exact_read_receipts().physical_projection();
+               return other.accepted_snapshot().SerializeAsString() == accepted.SerializeAsString()
+                   && std::find(projection.begin(), projection.end(), "$pangrova$stable_row_id") != projection.end();
+             })))) {
+        throw std::runtime_error("Original OSS mutation requires one protected scan of the same parent");
+      }
       if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ
-          || request.splits_size() != 1 || request.operator_bindings_size() != 0
+          || (!stableTarget && request.splits_size() != 1) || request.operator_bindings_size() != 0
           || request.has_worker_local_copy_input() || request.has_cdc_ingest() || request.has_compaction_stage()
           || request.execution_options().has_write() || request.resource_grant().object_store_read_bytes() == 0
           || request.resource_grant().object_store_write_bytes() != 0
@@ -2507,6 +2586,8 @@ executor::WriteConfigInfo parseWriteOptions(
         lance.has_base_snapshot() && lance.expected_read_version() > 0;
     const bool oss = lance.dataset_uri().starts_with("oss://");
     if ((!originalCreate && !originalAppend) || (input.has_retained_media() && !originalAppend) ||
+        (input.has_retained_file() && (!originalAppend || !lance.dataset_uri().starts_with("s3://") ||
+            input.has_retained_media() || input.maximum_rows() != 1)) ||
         (oss && input.has_retained_media() && (input.maximum_rows() != 1 ||
             input.retained_media().selection().accepted_snapshot().SerializeAsString() !=
                 lance.base_snapshot().SerializeAsString())) ||
@@ -2690,9 +2771,54 @@ std::string serializeCallbackContext(const proto::TaskRequest& request) {
   return bytes;
 }
 
+// The canonical admission carries only a retained FILE witness. Only the
+// authenticated local Worker may attach a file for the sealed original task.
+void bindRetainedFile(const proto::TaskRequest& request, executor::TaskExecutorConfig& config) {
+  const auto& original = request.execution_options().write().output_binding().lance();
+  const auto& file = original.original_input_allocation().retained_file();
+  const auto& local = request.worker_local_retained_file();
+  const auto& revision = file.revision();
+  const auto& tenant = request.security().tenant_id();
+  const auto& execution = request.attempt().query_or_job_id();
+  const auto bytes = file.SerializeAsString();
+  const std::filesystem::path path(local.local_file_path());
+  auto& limits = config.resource_limit;
+  if (!local.GetReflection()->GetUnknownFields(local).empty() ||
+      path.native().find('\0') != std::string::npos || !path.is_absolute() || path != path.lexically_normal() ||
+      path.filename() != "source.blob" || !path.parent_path().filename().string().starts_with("retained-file-") ||
+      local.input_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256 ||
+      !constantTimeEqual(sha256(bytes.data(), bytes.size()), local.input_sha256().digest()) ||
+      !pangrova::resource::validExactObjectRevisionEnvelope(revision) ||
+      revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 || !revision.has_size_bytes() ||
+      revision.size_bytes() == 0 || revision.size_bytes() > 8ULL * 1024 * 1024 ||
+      local.pre_native_read_bytes() != revision.size_bytes() ||
+      limits.max_object_store_read_bytes <= 0 || limits.max_spill_bytes <= 0 ||
+      static_cast<uint64_t>(limits.max_object_store_read_bytes) < revision.size_bytes() ||
+      static_cast<uint64_t>(limits.max_spill_bytes) < revision.size_bytes() ||
+      tenant.empty() || file.source_snapshot().tenant_id() != tenant || original.base_snapshot().tenant_id() != tenant ||
+      file.execution_id() != execution || file.source_hold_id() != "stage-file-read:" + execution ||
+      !file.exact_locator().starts_with("pangrova-blob://exact/") || file.destination_column().empty() ||
+      file.content_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256 ||
+      file.content_sha256().digest().size() != 32) {
+    throw std::invalid_argument("Retained FILE differs from its issued task, private input or grant");
+  }
+  // The original network seal and grants are unchanged. Only the remaining
+  // local budget is available while the Worker owns the private file.
+  limits.max_object_store_read_bytes -= static_cast<int64_t>(revision.size_bytes());
+  limits.max_spill_bytes -= static_cast<int64_t>(revision.size_bytes());
+  config.write_config.lance_output->retained_file_path = local.local_file_path();
+}
+
 executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest = {}) {
   validateWorkerCopyInput(request);
+  const auto& lanceWrite = request.execution_options().write().output_binding().lance();
+  if (request.has_worker_local_retained_file() != lanceWrite.original_input_allocation().has_retained_file() ||
+      (request.has_worker_local_retained_file() && (request.task_kind() != proto::TASK_KIND_WRITE ||
+          !lanceWrite.has_original_input_task() || request.has_worker_local_copy_input() ||
+          request.has_cdc_ingest() || request.splits_size() != 0 || request.exchange_inputs_size() != 0))) {
+    throw std::invalid_argument("Retained FILE requires a single original write with private input");
+  }
   const auto& attempt = request.attempt();
   if (request.task_kind() == proto::TASK_KIND_UNSPECIFIED) {
     throw std::runtime_error("TaskRequest task_kind is unspecified");
@@ -2740,12 +2866,14 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
   std::unordered_map<const proto::ObjectStoreExecutionBinding*,
       std::shared_ptr<const proto::ObjectStoreExecutionBinding>> exact_storage;
   size_t acceptedPaimonMetadataBytes = 0;
+  std::unordered_map<std::string, std::string> paimonManifestVersions;
   for (const auto& split : request.splits()) {
     if (!split_ids.emplace(split.split_id()).second) {
       throw std::runtime_error("TaskRequest contains duplicate DataSplit split_id");
     }
     if (split.file_detail().system_table().has_paimon_accepted_snapshot()) {
-      const auto bytes = split.file_detail().system_table().paimon_accepted_snapshot().snapshot_json().size();
+      const auto& accepted = split.file_detail().system_table().paimon_accepted_snapshot();
+      const auto bytes = accepted.has_manifest_revision() ? split.ByteSizeLong() : accepted.snapshot_json().size();
       if (bytes > 4 * 1024 * 1024 - acceptedPaimonMetadataBytes) {
         throw std::runtime_error("Task exceeds its bounded accepted Paimon metadata inventory");
       }
@@ -2754,7 +2882,21 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
     auto parsed = parseSplit(split, request, originalAdmissionDigest, paimonOssLogicalRead,
         icebergEqualityStorage != nullptr);
     const auto& detail = split.file_detail();
-    if (icebergEqualityStorage && isIcebergEqualityCandidate(split)) {
+    if (detail.system_table().kind() == proto::SystemTableSplitDetail::PAIMON_ACCEPTED_FILES) {
+      const auto [entry, added] = paimonManifestVersions.emplace(split.source_id(), split.source_snapshot());
+      if (!added && entry->second != split.source_snapshot()) {
+        throw std::runtime_error("Paimon manifest task mixes original publications");
+      }
+      const auto source = pangrova::split::requirePaimonManifestIdentity(split);
+      const auto& tenant = request.security().tenant_id();
+      const auto& storage = resource::requireWorkerLocalStorage(
+          request.worker_local_storage_bindings(), split.catalog(), tenant, source.table_root);
+      (void)pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
+      auto [binding, inserted] = exact_storage.try_emplace(&storage);
+      if (inserted) binding->second = std::make_shared<const proto::ObjectStoreExecutionBinding>(storage);
+      parsed.exact_source = std::make_shared<const pangrova::split::ExactSourceReadContext>(
+          split, binding->second, request.deadline_epoch_ms());
+    } else if (icebergEqualityStorage && isIcebergEqualityCandidate(split)) {
       parsed.exact_iceberg_equality = pangrova::split::ExactIcebergEqualityReadContext::fromOriginal(
           split, std::make_shared<const proto::ObjectStoreExecutionBinding>(*icebergEqualityStorage),
           request.security().tenant_id(), request.deadline_epoch_ms(), originalAdmissionDigest, icebergDependentSplits);
@@ -2817,6 +2959,17 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
           split.catalog(), request.security().tenant_id(), split.opaque_location());
     }
     if (parsed.paimon.has_value() && !parsed.exact_source) {
+      // One original task deadline covers both the direct scan and all of its LSM members.
+      if (!parsed.exact_paimon_mor) parsed.paimon_vector_deadline_epoch_ms = request.deadline_epoch_ms();
+      if (parsed.deletion_vector) {
+        if (parsed.deletion_vector->has_exact_revision() || parsed.exact_paimon_mor) {
+          throw std::invalid_argument("Paimon ordinary vector cannot use an exact source");
+        }
+        const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+            split.catalog(), request.security().tenant_id(), parsed.deletion_vector->opaque_location());
+        resource::validateStorageLocation(storage, split.opaque_location());
+        parsed.storage_binding = storage.SerializeAsString();
+      }
       for (const auto& level : detail.paimon().lsm_levels()) {
         for (const auto& file : level.files()) {
           const auto& scan = file.scan();
@@ -2824,6 +2977,9 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
             parsed.storage_binding = pangrova::resource::workerLocalStorage(request.worker_local_storage_bindings(),
                 split.catalog(), request.security().tenant_id(), file.opaque_location());
             if (scan.has_deletion_vector()) {
+              if (scan.deletion_vector().has_exact_revision() || parsed.exact_paimon_mor) {
+                throw std::invalid_argument("Paimon ordinary member cannot use an exact deletion vector");
+              }
               pangrova::resource::workerLocalStorage(request.worker_local_storage_bindings(), split.catalog(),
                   request.security().tenant_id(), scan.deletion_vector().opaque_location());
             }
@@ -2904,6 +3060,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
           }
         }
         if (output.original_input) {
+          if (request.has_worker_local_retained_file()) bindRetainedFile(request, config);
           const auto& original = *output.original_input;
           const auto& input = original.original_input_allocation();
           const auto& issued = original.original_input_task();
@@ -3087,6 +3244,13 @@ protocol::v2::TaskRequest parseTaskRequest(const std::vector<uint8_t>& data) {
     throw std::runtime_error("TaskRequest requires known protocol and attempt identity");
   }
   validateWorkerCopyInput(request);
+  const auto& lanceWrite = request.execution_options().write().output_binding().lance();
+  if (request.has_worker_local_retained_file() != lanceWrite.original_input_allocation().has_retained_file() ||
+      (request.has_worker_local_retained_file() && (request.task_kind() != proto::TASK_KIND_WRITE ||
+          !lanceWrite.has_original_input_task() || request.has_worker_local_copy_input() ||
+          request.has_cdc_ingest() || request.splits_size() != 0 || request.exchange_inputs_size() != 0))) {
+    throw std::invalid_argument("Retained FILE requires a single original write with private input");
+  }
   validateProtocol(request.protocol());
   validatePlanChecksum(request);
   validateCallbackAuthority(request);

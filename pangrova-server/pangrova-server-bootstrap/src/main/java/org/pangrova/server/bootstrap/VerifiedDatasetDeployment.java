@@ -256,12 +256,16 @@ public final class VerifiedDatasetDeployment {
         String cohort = acceptance.cohorts().iterator().next();
         String single = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:";
         String dual = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO:";
+        String triple = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_THREE:";
         String residual = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO_RESIDUAL:";
         if (cohort.startsWith(single) && cohort.length() > single.length()) {
             return new ScalarReadCohort(cohort.substring(single.length()), ScalarReadKind.SINGLE);
         }
         if (cohort.startsWith(dual) && cohort.length() > dual.length()) {
             return new ScalarReadCohort(cohort.substring(dual.length()), ScalarReadKind.EXACT_TWO);
+        }
+        if (cohort.startsWith(triple) && cohort.length() > triple.length()) {
+            return new ScalarReadCohort(cohort.substring(triple.length()), ScalarReadKind.EXACT_THREE);
         }
         if (cohort.startsWith(residual) && cohort.length() > residual.length()) {
             return new ScalarReadCohort(cohort.substring(residual.length()), ScalarReadKind.EXACT_TWO_RESIDUAL);

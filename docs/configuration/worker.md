@@ -338,6 +338,24 @@ is in-process; the SSD cache persists across restarts.
 | `worker.native.cache.artifact-tenant-bytes` | long | `0` | Maximum disk bytes per tenant for immutable objects. Zero uses the Worker artifact capacity |
 | `worker.native.cache.artifact-index-memory-bytes` | long | `2147483648` (2 GB) | RAM budget for parsed immutable indexes |
 
+The shared Velox buffered Parquet reader caches only a
+Worker-staged COPY file. Each open verifies the full size and SHA-256 under
+the current task's read allowance, including a warm hit. The cache separates
+tenants and authorized staging commands. Within that scope it binds the
+staging root, original source and path, frozen version, size and digest.
+Rematerializing the same authorized object in another private directory
+under that root can reuse pages. A cancelled task cannot continue through
+a hit. Unpinned files bypass page reuse.
+
+Whole-file Iceberg Parquet scans of an exact S3 version without delete
+dependencies can reuse RAM ranges from 4 KiB through 8 MiB. Each request
+reserves its full range against the original task allowance. A hit requires
+a successful HEAD for that same version and size using the current task's
+provider credentials and deadline. No additional bytes outside the
+requested range are fetched. The cache does not persist these ranges on
+SSD. Other versioned reads, including Paimon merge groups, Iceberg equality
+deletes and OSS, continue through the original provider for every range.
+
 Workers that build or read immutable search artifacts require the Native cache
 to be enabled and a writable artifact path with a separate budget. Each Worker
 process must own its artifact-cache directory; sharing one directory between

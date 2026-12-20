@@ -22,6 +22,8 @@ import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
@@ -37,6 +39,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN;
 
@@ -155,6 +158,189 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     void formatBtreeSurvivesIndependentNativeCompactionAndServesSql(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
         verifyIndexedPublication(oracle, true);
+    }
+
+    @Test
+    void threeSdkAssignedBtreeSegmentsServeOnlyTheirOriginalExactCoverage(
+            @org.junit.jupiter.api.io.TempDir Path oracle) throws Exception {
+        var target = new AtomicReference<URI>();
+        var peerTarget = new AtomicReference<URI>();
+        var observe = new java.util.concurrent.atomic.AtomicBoolean();
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var reader = new ProcessWorkerHttpRelay(target::get);
+             var peer = new ProcessWorkerHttpRelay(peerTarget::get);
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try (var s3 = client(endpoint)) {
+                processes.allowCatalog(CATALOG, "default");
+                observeBtreeQueries(processes, target, peerTarget, reader, peer, observe);
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100), (8, 80, 100)", FLIGHT);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (3, 30, 100), (9, 90, 100)", FLIGHT);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (5, 50, 100), (10, 100, 100)", FLIGHT);
+                var db = processes.metadataDataSource();
+                long source = acceptedVersion(db);
+                var scores = Map.of(1L, 10L, 8L, 80L, 3L, 30L, 9L, 90L, 5L, 50L, 10L, 100L);
+                var original = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, source, s3, oracle, false, scores, 5);
+                assertThat(btreeFragmentCount(oracle, source)).isEqualTo(3);
+                processes.restartWithThreeSegmentScalarIndexPair(original.manifest());
+                String ddl = "CREATE INDEX by_id ON " + SOURCE
+                        + " (id) USING BTREE WITH ('storage'='format','snapshot'='" + source + "')";
+                assertThat(processes.query(ddl, FLIGHT).output()).contains("by_id", "PUBLISHED");
+                long selected = source + 1;
+                assertThat(acceptedVersion(db)).isEqualTo(selected);
+                var indexed = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, selected, s3, oracle, 3, scores, 5);
+                assertThat(indexed.contents()).isEqualTo(original.contents());
+                var report = oracle.resolve("btree-" + selected + ".log");
+                var segments = threeSdkSegments(report, indexed);
+                observe.set(true);
+                // A valid single-segment release cannot claim this three-segment publication.
+                // Before task issuance, the ordinary read must remain available without an index pin.
+                processes.restartWithScalarReader(report);
+                var ordinary = verifyScalarClients(processes, 3L, scores.get(3L));
+                requireOrdinaryThreeSegmentQueries(reader, peer, db, ordinary);
+                var owner = processes.restartWithThreeSegmentScalarReader(report);
+                var clients = new java.util.HashMap<String, Long>();
+                for (long key : List.of(1L, 3L, 5L)) {
+                    for (var query : verifyScalarClients(processes, key, scores.get(key))) {
+                        assertThat(clients.put(query, key)).isNull();
+                    }
+                }
+                try (var jdbc = processes.openJdbc(); var statement = jdbc.createStatement();
+                        var miss = statement.executeQuery("SELECT score FROM " + SOURCE + " WHERE id = 6")) {
+                    assertThat(miss.next()).isFalse();
+                }
+                requireThreeSegmentQueries(reader, peer, db, selected, clients, owner, segments, ordinary);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                assertThat(acceptedVersion(db)).isEqualTo(selected);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Three-segment B-tree diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static java.util.Set<UUID> threeSdkSegments(Path report, PublishedLanceSchemaOracle.BtreeSnapshot indexed)
+            throws java.io.IOException {
+        var segments = new java.util.HashSet<UUID>();
+        var fragments = new java.util.HashSet<Long>();
+        for (String line : Files.readAllLines(report)) {
+            if (!line.startsWith("BTREE_SEGMENT ")) continue;
+            String[] parts = line.split(" ");
+            assertThat(parts).hasSize(3);
+            assertThat(segments.add(UUID.fromString(parts[1]))).isTrue();
+            assertThat(fragments.add(Long.parseLong(parts[2]))).isTrue();
+        }
+        assertThat(segments).hasSize(3);
+        assertThat(fragments).containsExactlyInAnyOrder(indexed.address(1) >>> 32, indexed.address(3) >>> 32,
+                indexed.address(5) >>> 32);
+        return java.util.Set.copyOf(segments);
+    }
+
+    private static void requireOrdinaryThreeSegmentQueries(ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
+            DataSource db, List<String> clients) throws Exception {
+        var observed = new java.util.HashSet<String>();
+        for (var relay : List.of(reader, peer)) {
+            for (var transfer : relay.transfers()) {
+                if (!transfer.isTaskSubmission()) continue;
+                var task = transfer.submittedTask().taskRequest();
+                String id = task.getAttempt().getQueryOrJobId();
+                if (!clients.contains(id)) continue;
+                for (var split : task.getSplitsList()) {
+                    if (!split.getSourceId().equals(SOURCE)) continue;
+                    assertThat(transfer.response().get().statusCode()).isEqualTo(200);
+                    assertThat(split.getFileDetail().hasLanceScalarIndex()).isFalse();
+                    assertThat(split.getFileDetail().hasScanPartition()).isTrue();
+                    observed.add(id);
+                }
+            }
+        }
+        assertThat(observed).containsExactlyInAnyOrderElementsOf(clients);
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT count(*) FROM managed_source_retained_snapshot_pins WHERE owner_namespace=?
+                """)) {
+            for (String id : clients) {
+                query.setString(1, "index-read:" + id);
+                try (var rows = query.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).isZero();
+                }
+            }
+        }
+    }
+
+    private static void requireThreeSegmentQueries(ProcessWorkerHttpRelay reader, ProcessWorkerHttpRelay peer,
+            DataSource db, long version, Map<String, Long> clients, org.pangrova.protocol.v2.WorkerExecutionIdentity owner,
+            java.util.Set<UUID> segments, List<String> ordinary) throws Exception {
+        var selected = new java.util.HashMap<String, Long>();
+        var transfers = new ArrayList<>(reader.transfers());
+        transfers.addAll(peer.transfers());
+        for (var transfer : transfers) {
+            if (!transfer.isTaskSubmission()) continue;
+            var task = transfer.submittedTask().taskRequest();
+            if (ordinary.contains(task.getAttempt().getQueryOrJobId())) continue;
+            for (var split : task.getSplitsList()) {
+                if (!split.getSourceId().equals(SOURCE)) continue;
+                assertThat(transfer.response().get().statusCode()).isEqualTo(200);
+                assertThat(reader.transfers()).contains(transfer);
+                assertThat(task.getAttempt().getWorkerExecutionIdentity()).isEqualTo(owner);
+                assertThat(task.getSplitsCount()).isOne();
+                assertThat(split.getFileDetail().hasLanceScalarIndex()).isTrue();
+                var index = split.getFileDetail().getLanceScalarIndex();
+                var plan = SubstraitPlanCodec.parse(task.getSubstraitPlan().toByteArray());
+                NativeScalarIndexReadCodec.requireOriginalPredicate(plan, SOURCE, index);
+                assertThat(index.getFieldName()).isEqualTo("id");
+                assertThat(index.getAcceptedSnapshot().getVersion()).isEqualTo(version);
+                assertThat(index.getPhysicalRows()).isEqualTo(6);
+                assertThat(index.getResidualCoverageSha256().isEmpty()).isTrue();
+                assertThat(index.getSegmentUuid().isEmpty()).isTrue();
+                assertThat(split).isEqualTo(NativeScalarIndexReadCodec.split(
+                        SOURCE, index, plan, NativeScalarIndexReadProfile.EXACT_THREE));
+                requireSdkContributors(index, segments);
+                String execution = task.getAttempt().getQueryOrJobId();
+                assertThat(selected.put(execution, index.getEqualsI64())).isNull();
+            }
+        }
+        assertThat(selected).hasSize(clients.size() + 1).containsAllEntriesOf(clients);
+        assertThat(selected.values()).filteredOn(value -> value == 6L).hasSize(1);
+        for (var query : selected.keySet()) verifyIndexRelease(db, version, query);
+        assertThat(reader.forwardingFailures()).isEmpty();
+        assertThat(peer.forwardingFailures()).isEmpty();
+    }
+
+    private static void requireSdkContributors(org.pangrova.protocol.v2.LanceScalarIndexReadSelection index,
+            java.util.Set<UUID> segments) {
+        var snapshot = index.getAcceptedSnapshot();
+        var profile = NativeScalarIndexReadProfile.EXACT_THREE;
+        var receipts = NativeScalarIndexReadCodec.requireSelection(index, snapshot.getCatalog(), profile);
+        var actual = new java.util.HashSet<UUID>();
+        for (var value : index.getContributorUuidsList()) {
+            var bytes = value.asReadOnlyByteBuffer();
+            assertThat(bytes.remaining()).isEqualTo(2 * Long.BYTES);
+            assertThat(actual.add(new UUID(bytes.getLong(), bytes.getLong()))).isTrue();
+        }
+        assertThat(actual).isEqualTo(segments);
+        String prefix = snapshot.getDatasetUri() + "/_indices/";
+        var receiptSegments = receipts.objects().stream().map(receipt -> receipt.uri())
+                .filter(uri -> uri.startsWith(prefix)).map(uri -> uri.substring(prefix.length()).split("/")[0])
+                .map(UUID::fromString).collect(java.util.stream.Collectors.toSet());
+        assertThat(receiptSegments).isEqualTo(segments);
+        var incomplete = index.toBuilder().clearContributorUuids()
+                .addAllContributorUuids(index.getContributorUuidsList().subList(0, 2)).build();
+        var duplicate = index.toBuilder().setContributorUuids(2, index.getContributorUuids(1)).build();
+        for (var invalid : List.of(incomplete, duplicate)) {
+            assertThatThrownBy(() -> NativeScalarIndexReadCodec.requireSelection(invalid, snapshot.getCatalog(), profile))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> NativeScalarIndexReadCodec.requireSelection(index, snapshot.getCatalog()))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -774,6 +960,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 String jdbcManifest = requireJdbcMedia(processes, original);
                 ClientMediaWindows.verify(processes, db, CATALOG, oracle, original, jdbcManifest);
                 requireWholeBlobCopy(processes, db, insert, original);
+                requireInlineBlobCopy(processes, db, insert);
+                rejectFilteredInlineSource(processes, db, insert);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
                 }
@@ -1273,8 +1461,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     private static void requireWholeBlobCopy(IndependentLocalProcesses processes, javax.sql.DataSource db,
             String insert, byte[] original) throws Exception {
         String copy = insert + "CAST(606 AS BIGINT), BLOB_SLICE('payload', ";
-        // Previous version, inline, empty and NULL values cannot create a new publication.
-        for (String invalid : List.of("4, 3)", "5, 0)", "5, 1)", "5, 2)")) {
+        // Previous version, adjacent DATA bytes, empty and NULL values cannot create a new publication.
+        for (String invalid : List.of("4, 3)", "5, 0, 2, 2)", "5, 1)", "5, 2)")) {
             assertThat(processes.executeSql(copy + invalid, FLIGHT).exitCode()).isNotZero();
         }
         PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 5);
@@ -1293,6 +1481,57 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(copyRef.readAt(start, end - start))
                         .containsExactly(java.util.Arrays.copyOfRange(original, start, end));
             }
+        }
+    }
+
+    private static void requireInlineBlobCopy(IndependentLocalProcesses processes, javax.sql.DataSource db,
+            String insert) throws Exception {
+        String range = insert + "CAST(707 AS BIGINT), BLOB_SLICE('payload', 6, 0, 1, 2)";
+        processes.command(range, FLIGHT);
+        assertThat(acceptedVersion(db)).isEqualTo(7);
+        assertThat(processes.executeSql(range, FLIGHT).exitCode()).isNotZero();
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 7);
+        processes.command(insert + "CAST(808 AS BIGINT), BLOB_SLICE('payload', 7, 0)", FLIGHT);
+        assertThat(acceptedVersion(db)).isEqualTo(8);
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 8);
+        requireKeys(processes, " FOR VERSION AS OF 6", 101L, 205L, 303L, 404L, 505L, 606L);
+        requireKeys(processes, "", 101L, 205L, 303L, 404L, 505L, 606L, 707L, 808L);
+        try (var connection = processes.openJdbc()) {
+            var client = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+            var part = client.mediaRef(CATALOG, "default", "records", "payload", 7, 6).orElseThrow();
+            assertThat(part.size()).isEqualTo(2);
+            assertThat(part.readAt(0, 2)).containsExactly((byte) 0xff, (byte) 0);
+            var whole = client.mediaRef(CATALOG, "default", "records", "payload", 8, 7).orElseThrow();
+            assertThat(whole.size()).isEqualTo(3);
+            assertThat(whole.readAt(0, 3)).containsExactly((byte) 0x41, (byte) 0xff, (byte) 0);
+        }
+    }
+
+    private static void rejectFilteredInlineSource(IndependentLocalProcesses processes, DataSource db, String insert)
+            throws Exception {
+        var tables = new org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore(db);
+        var table = tables.find(CATALOG, "default", "records").orElseThrow().tableId();
+        var filter = new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(db);
+        filter.savePolicy(new org.pangrova.security.api.rowfilter.RowPolicy(0, "only_first_inline", CATALOG, "default",
+                "records", "id = 101", List.of(), true, 1, table));
+        // Even a row visible through the policy cannot supply the unrestricted read required for copying.
+        requireKeys(processes, "", 101L);
+        long pins = originalMediaPins(db);
+        var denied = processes.executeSql(insert + "CAST(909 AS BIGINT), BLOB_SLICE('payload', 8, 0)", FLIGHT);
+        assertThat(denied.exitCode()).isNotZero();
+        assertThat(denied.errors()).contains("untransformed SELECT");
+        assertThat(originalMediaPins(db)).isEqualTo(pins);
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 8);
+    }
+
+    private static long originalMediaPins(DataSource db) throws java.sql.SQLException {
+        try (var connection = db.getConnection(); var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT count(*) FROM managed_source_retained_snapshot_pins
+                        WHERE owner_namespace LIKE 'original-blob-write:%' AND owner_attempt='retained-media'
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            return rows.getLong(1);
         }
     }
 
@@ -1495,7 +1734,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static URI versionedBucket(org.testcontainers.containers.GenericContainer<?> objects) {
+    static URI versionedBucket(org.testcontainers.containers.GenericContainer<?> objects) {
         objects.start();
         var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
         try (var s3 = client(endpoint)) {
@@ -1512,7 +1751,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 .region(Region.US_EAST_1).credentialsProvider(credentials).build();
     }
 
-    private static void createLanceCatalog(IndependentLocalProcesses processes, URI endpoint) throws Exception {
+    static void createLanceCatalog(IndependentLocalProcesses processes, URI endpoint) throws Exception {
         processes.createSourceCatalog();
         processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
                 + "'warehouse'='s3://fixture-bucket/warehouse',"

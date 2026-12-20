@@ -44,7 +44,12 @@ public record WorkerRetainedStageFileDeployment(RetainedStageFileQualification q
         var tasks = refs.taskManager();
         var bound = factory.open(tasks.workerExecutionIdentity(), tasks::admitRetainedStageFileRead);
         try {
-            server.installRetainedStageFileRead(new RetainedStageFileReadResource(bound.reader(), maxConcurrent),
+            var slots = new java.util.concurrent.Semaphore(maxConcurrent);
+            var inputs = bound.reader().originalFileInput(slots, tasks::requireCurrentRetainedFileCopy);
+            tasks.getSharedNativeExecutor().flatMap(org.pangrova.worker.execution.NativeTaskExecutor::ownerOf)
+                    .orElseThrow(() -> new IllegalStateException("No original retained FILE execution owner"))
+                    .installRetainedFiles(inputs);
+            server.installRetainedStageFileRead(new RetainedStageFileReadResource(bound.reader(), slots),
                     bound.resources());
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, bound.resources());

@@ -421,13 +421,25 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
             statement.setInt(2, 42);
             statement.setString(3, "a'?--");
             try (var rows = statement.executeQuery()) {
+                assertThat(rows.isBeforeFirst()).isTrue();
                 assertThat(rows.next()).isTrue();
+                assertThat(rows.isFirst()).isTrue();
+                assertThat(rows.isLast()).isTrue();
                 assertThat(rows.getLong(1)).isEqualTo(45L);
                 assertThat(rows.next()).isFalse();
+                assertThat(rows.isAfterLast()).isTrue();
             }
             var submitted = statement.unwrap(org.pangrova.client.jdbc.PangrovaPreparedStatement.class)
                     .lastAcceptedSubmission().orElseThrow();
             ClientTaskProfiles.verify(processes, http, jdbc, submitted.queryId());
+            statement.setInt(2, -1);
+            try (var empty = statement.executeQuery()) {
+                assertThat(empty.isBeforeFirst()).isFalse();
+                assertThat(empty.isLast()).isFalse();
+                assertThat(empty.next()).isFalse();
+                assertThat(empty.isAfterLast()).isFalse();
+            }
+            statement.setInt(2, 42);
             var bound = statement.unwrap(org.pangrova.client.jdbc.PangrovaPreparedStatement.class);
             var draft = new java.io.ByteArrayOutputStream();
             bound.setQueryTimeout(60);
@@ -458,6 +470,41 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
         if (python != null) processes.verifyInstalledSqlBinding(java.nio.file.Path.of(python), sql, parameters, 45);
         org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class)
                 .info("Bound score HTTP={} CLI={} table={} expected=45", queryId, cli.queryId(), orders);
+    }
+
+    @Test
+    void packagedCliConsumesItsOriginalBoundQueryThroughMutualTls(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var sql = java.nio.file.Files.writeString(directory.resolve("bound.sql"),
+                "SELECT score-? AS adjusted FROM " + orders + " WHERE id=?");
+        var parameters = java.nio.file.Files.writeString(directory.resolve("parameters.json"), "[-3,42]");
+        var receipt = directory.resolve("query.json");
+        var output = directory.resolve("bound.arrow");
+        var submitted = processes.cliReceipt(List.of("--query-job-action", "submit",
+                "--query-job-receipt", receipt.toString(), "--file", sql.toString(),
+                "--parameters-file", parameters.toString()), false);
+        String id = submitted.required("query_id").asText();
+        var consumed = processes.cliReceipt(List.of("--query-job-action", "consume",
+                "--query-job-receipt", receipt.toString(), "--query-job-output", output.toString(),
+                "--query-job-timeout", "90s"), true);
+        assertThat(consumed.required("query_id").asText()).isEqualTo(id);
+        assertThat(consumed.required("state").asText()).isEqualTo("FINISHED");
+        assertThat(consumed.required("drained").asBoolean()).isTrue();
+        assertThat(consumed.required("result_rows").asLong()).isOne();
+        assertThat(consumed.required("result_sha256").asText()).isEqualTo(
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(java.nio.file.Files.readAllBytes(output)));
+        try (var allocator = new org.apache.arrow.memory.RootAllocator(8 << 20);
+                var bytes = java.nio.file.Files.newInputStream(output);
+                var ipc = new org.apache.arrow.vector.ipc.ArrowStreamReader(bytes, allocator)) {
+            var scores = new ArrayList<Object>();
+            while (ipc.loadNextBatch()) {
+                var batch = ipc.getVectorSchemaRoot();
+                assertThat(batch.getFieldVectors()).hasSize(1);
+                for (int row = 0; row < batch.getRowCount(); row++) scores.add(batch.getVector(0).getObject(row));
+            }
+            assertThat(scores).containsExactly(45L);
+        }
+        assertThat(processes.status(id).drained()).isTrue();
     }
 
     @Test

@@ -19,6 +19,7 @@ import java.util.Objects;
 public final class DatasetRangeCheckpointCodec {
     private static final int CHECKPOINT_VERSION = 2;
     private static final ObjectReader READER = JsonMapperFactory.reader()
+            .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     private DatasetRangeCheckpointCodec() {}

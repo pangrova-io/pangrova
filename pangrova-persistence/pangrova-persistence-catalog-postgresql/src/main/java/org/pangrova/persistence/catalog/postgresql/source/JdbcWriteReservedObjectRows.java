@@ -60,26 +60,32 @@ final class JdbcWriteReservedObjectRows {
         return i;
     }
 
+    enum Adoption { RECORD, OBSERVE }
+
     /** The original task issuance is the reservation: insert its real original ACK, never fake a post-PUT START. */
     static CatalogWriteObjectReservation.Recorded adopt(Connection c, CatalogWriteObjectReservation.Plan p,
-            UUID event, CatalogObjectMembership.ExactReceipt original) throws SQLException {
-        return adopt(c, p, event, null, original);
+            UUID event, CatalogObjectMembership.ExactReceipt original, Adoption mode) throws SQLException {
+        return adopt(c, p, event, null, original, mode);
     }
 
     static CatalogWriteObjectReservation.Recorded adoptCdc(Connection c, CatalogWriteObjectReservation.Plan p,
-            UUID event, IcebergCdcSlotKind slot, CatalogObjectMembership.ExactReceipt original)
+            UUID event, IcebergCdcSlotKind slot, CatalogObjectMembership.ExactReceipt original, Adoption mode)
             throws SQLException {
-        return adopt(c, p, event, java.util.Objects.requireNonNull(slot).ordinal(), original);
+        return adopt(c, p, event, java.util.Objects.requireNonNull(slot).ordinal(), original, mode);
     }
 
     private static CatalogWriteObjectReservation.Recorded adopt(Connection c, CatalogWriteObjectReservation.Plan p,
-            UUID event, Integer ordinal, CatalogObjectMembership.ExactReceipt original) throws SQLException {
+            UUID event, Integer ordinal, CatalogObjectMembership.ExactReceipt original, Adoption mode)
+            throws SQLException {
         var receipt = original.toMembershipReceipt(p.scope());
         var s = new CatalogWriteObjectReservation(reservation(event, ordinal), p, receipt.uri(),
                 receipt.bytes(), receipt.sha256());
         s.requireRevision(original.revision());
         var retained = retainedAdopted(c, s, event, ordinal, original);
         if (retained.isPresent()) return retained.orElseThrow();
+        if (mode != Adoption.RECORD) {
+            throw new IllegalStateException("Original Worker adoption is missing from the committed batch");
+        }
         try (var insert = c.prepareStatement("""
                 INSERT INTO write_commit_reserved_objects
                 (reservation,fingerprint,execution_id,tenant_id,catalog_name,catalog_incarnation,catalog_revision,

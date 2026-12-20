@@ -55,7 +55,8 @@ final class PaimonProcedureExecutor {
         String tableName = arguments.getOrDefault("arg0", "");
         return switch (procedureName.toLowerCase(Locale.ROOT)) {
             case "compact" -> executeCompact(tableName, Optional.empty());
-            case "expire_snapshots" -> executeExpireSnapshotsProcedure(tableName, arguments);
+            case "expire_snapshots" -> executeExpireSnapshotsProcedure(tableName, arguments,
+                    Optional.empty(), () -> {});
             case "create_tag" -> executeCreateTagProcedure(tableName, arguments);
             case "delete_tag" -> executeDeleteTagProcedure(tableName, arguments);
             case "rollback_to" -> executeRollbackToProcedure(tableName, arguments);
@@ -64,13 +65,34 @@ final class PaimonProcedureExecutor {
             case "merge_branch" -> executeMergeBranchProcedure(tableName, arguments);
             case "repair" -> executeRepairProcedure(tableName);
             case "rewrite_file_index" -> executeRewriteFileIndexProcedure(tableName, arguments);
-            case "remove_orphan_files" -> executeRemoveOrphanFilesProcedure(tableName, arguments);
+            case "remove_orphan_files" -> executeRemoveOrphanFilesProcedure(tableName, arguments,
+                    Optional.empty(), () -> {});
             case "reset_consumer" -> executeResetConsumerProcedure(tableName, arguments);
             case "rescale_bucket" -> executeRescaleBucketProcedure(tableName, arguments);
             default -> throw new ConnectorException(
                     PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "Procedure not found: " + procedureName);
         };
+    }
+
+    List<TypedRow> executeRetention(String procedure, Map<String, String> args, ConnectorMaintenanceRun run,
+            Runnable requireAuthority) {
+        String table = args.getOrDefault("arg0", "");
+        return switch (procedure) {
+            case "expire_snapshots" -> executeExpireSnapshotsProcedure(table, args, Optional.of(run), requireAuthority);
+            case "remove_orphan_files" -> executeRemoveOrphanFilesProcedure(
+                    table, args, Optional.of(run), requireAuthority);
+            default -> throw new IllegalArgumentException("Expected an admitted retention procedure");
+        };
+    }
+
+    private static void requireRetentionOwner(FileStoreTable table, Optional<ConnectorMaintenanceRun> run,
+            Runnable requireAuthority) {
+        if (run.isPresent() && !PaimonReadBinder.version(table, table.snapshotManager().latestSnapshot())
+                .token().equals(run.orElseThrow().versionBefore())) {
+            throw new IllegalStateException("Paimon retention differs from the admitted table version");
+        }
+        requireAuthority.run();
     }
 
     /** Uses the original SDK compaction with a concrete maintenance-run identity, when available. */
@@ -94,7 +116,8 @@ final class PaimonProcedureExecutor {
     }
 
     private List<TypedRow> executeExpireSnapshotsProcedure(
-            String tableName, Map<String, String> args) {
+            String tableName, Map<String, String> args, Optional<ConnectorMaintenanceRun> run,
+            Runnable requireAuthority) {
         int retainMax = parseIntArgument(args, "1", "retain_max", DEFAULT_SNAPSHOT_RETAIN_MAX);
         int retainMin = parseIntArgument(args, "2", "retain_min",
                 Math.min(DEFAULT_SNAPSHOT_RETAIN_MIN, retainMax));
@@ -135,9 +158,9 @@ final class PaimonProcedureExecutor {
                     .snapshotRetainMin(retainMin)
                     .snapshotMaxDeletes(maxDeletes)
                     .build();
-            expiredCount = fileStoreTable.newExpireSnapshots()
-                    .config(expireConfig)
-                    .expire();
+            var expiration = fileStoreTable.newExpireSnapshots().config(expireConfig);
+            requireRetentionOwner(fileStoreTable, run, requireAuthority);
+            expiredCount = expiration.expire();
             LOG.info("event=procedure_expire_snapshots_executed table={} retain_max={} "
                             + "retain_min={} expired={}",
                     tableName, retainMax, retainMin, expiredCount);
@@ -273,7 +296,8 @@ final class PaimonProcedureExecutor {
     }
 
     private List<TypedRow> executeRemoveOrphanFilesProcedure(
-            String tableName, Map<String, String> args) {
+            String tableName, Map<String, String> args, Optional<ConnectorMaintenanceRun> run,
+            Runnable requireAuthority) {
         long now = System.currentTimeMillis();
         Long requestedCutoff = parseLongArgumentOrNull(args, "1", "older_than_ms");
         long cutoff = requestedCutoff == null ? now - MIN_ORPHAN_AGE_MS : requestedCutoff;
@@ -292,7 +316,8 @@ final class PaimonProcedureExecutor {
                     "remove_orphan_files requires a FileStoreTable: " + tableName);
         }
         try {
-            var result = cleanOrphans(fileStoreTable, cutoff, dryRun);
+            var result = cleanOrphans(fileStoreTable, cutoff, dryRun,
+                    () -> requireRetentionOwner(fileStoreTable, run, requireAuthority));
             long candidates = result.getDeletedFileCount();
             return List.of(TypedRow.builder()
                     .putString("result", dryRun
@@ -317,8 +342,16 @@ final class PaimonProcedureExecutor {
     /** The SDK tracks candidates and uses deleteQuietly; its count is not a confirmed outcome. */
     static CleanOrphanFilesResult cleanOrphans(FileStoreTable table, long cutoff, boolean dryRun)
             throws java.io.IOException, java.util.concurrent.ExecutionException, InterruptedException {
+        return cleanOrphans(table, cutoff, dryRun, () -> {});
+    }
+
+    private static CleanOrphanFilesResult cleanOrphans(FileStoreTable table, long cutoff, boolean dryRun,
+            Runnable requireAuthority)
+            throws java.io.IOException, java.util.concurrent.ExecutionException, InterruptedException {
         PaimonSnapshotPinProvider.requirePermanentOwners(table);
-        var result = new LocalOrphanFilesClean(table, cutoff, dryRun).clean();
+        var clean = new LocalOrphanFilesClean(table, cutoff, dryRun);
+        requireAuthority.run();
+        var result = clean.clean();
         if (dryRun) {
             return result;
         }

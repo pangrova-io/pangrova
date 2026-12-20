@@ -4265,7 +4265,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     /** Match the admitted scalar read profile before taking its original query hold. */
     public Optional<Integer> pinObservedScalarIndex(SourceTableKey key, AcceptedSourceSnapshot source,
             String field, String queryId, SnapshotPinOwner owner, int segments) {
-        if (segments < 1 || segments > 2) {
+        if (segments < 1 || segments > 3) {
             throw new IllegalArgumentException("Unsupported original scalar index read profile");
         }
         return pinObservedIndex(key, source, field, queryId, owner, "CREATE_SCALAR_INDEX", segments, false)
@@ -4557,6 +4557,53 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             }
             requireExecutionOwner(connection, expected);
             return original;
+        });
+    }
+
+    @Override
+    public Optional<SourceSnapshot> currentOssMutationTarget(SourceTableKey key) {
+        return transaction(c -> {
+            guard.requireCatalog(c, key.tenant());
+            var current = head(c, key, false);
+            if (current == null || current.version() <= 0 || !current.datasetUri().startsWith("oss://")
+                    || !"lance".equals(guard.currentDeclaration(c).provider())) {
+                return Optional.empty();
+            }
+            return Optional.of(exactSnapshot(c, current, true));
+        });
+    }
+
+    @Override
+    public SourceSnapshot requireCurrentOssMutationTarget(AcceptedSourceSnapshot expected) {
+        if (!expected.deployment().equals(deployment) || !expected.datasetUri().startsWith("oss://")
+                || expected.version() <= 0 || expected.exactRevisionScopeSha256().isEmpty()) {
+            throw new IllegalArgumentException("Expected the original current OSS mutation target");
+        }
+        return transaction(c -> {
+            guard.requireCatalog(c, expected.tenant());
+            try (var statement = c.prepareStatement("""
+                    SELECT * FROM managed_source_heads
+                    WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=?
+                      AND generation=? AND visible_version=? AND dataset_uri=? FOR SHARE
+                    """)) {
+                statement.setString(1, deployment.catalog());
+                statement.setString(2, deployment.incarnation());
+                statement.setString(3, expected.tenant());
+                statement.setString(4, expected.tableId());
+                statement.setLong(5, expected.generation());
+                statement.setLong(6, expected.version());
+                statement.setString(7, expected.datasetUri());
+                try (var rows = statement.executeQuery()) {
+                    if (!rows.next()) throw new IllegalStateException("Original OSS mutation head changed");
+                    var current = mapHead(rows);
+                    if (rows.next()) throw new IllegalStateException("Ambiguous OSS mutation target");
+                    var held = exactSnapshot(c, current, true);
+                    if (!expected.membershipId().equals(held.reference().membershipId())) {
+                        throw new IllegalStateException("Original OSS mutation membership changed");
+                    }
+                    return held;
+                }
+            }
         });
     }
 
@@ -5646,7 +5693,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             statement.setLong(RESERVATION_OWNER_TOKEN_PARAMETER, intent.executionFencingToken());
             statement.setString(RESERVATION_INHERITED_PARAMETER,
                 base.version() > 0 && (intent.writeMode().equals("INSERT")
-                        || (base.datasetUri().startsWith("s3://") && JdbcLanceOrdinaryWinners.ordinary(intent)
+                        || ((base.datasetUri().startsWith("s3://") || base.datasetUri().startsWith("oss://"))
+                            && JdbcLanceOrdinaryWinners.ordinary(intent)
                             && ("UPDATE".equals(intent.writeMode()) || "MERGE".equals(intent.writeMode()))))
                 ? reservation.baseSnapshot().orElseThrow().membershipId() : null);
             statement.setString(RESERVATION_SCOPE_PARAMETER, reservation.exactRevisionScopeSha256().isEmpty()

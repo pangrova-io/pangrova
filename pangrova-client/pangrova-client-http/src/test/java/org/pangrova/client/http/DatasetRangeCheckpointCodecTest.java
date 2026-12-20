@@ -14,6 +14,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DatasetRangeCheckpointCodecTest {
     @Test
@@ -59,6 +60,18 @@ class DatasetRangeCheckpointCodecTest {
         assertThat(DatasetRangeCheckpointCodec.decode(json, request)).isEqualTo(confirmed);
         assertThat(confirmed.advance(104, 110).complete()).isTrue();
         assertThat(confirmed.advance(104, 110).remainingRequest()).isEmpty();
+    }
+
+    @Test
+    void rejectsAmbiguousPositionsAndChangedProjectionBeforeResuming() {
+        var request = request();
+        var json = DatasetRangeCheckpointCodec.encode(DatasetRangeCheckpoint.begin(request).advance(100, 104));
+        String duplicate = "{\"next_position\":101," + json.substring(1);
+        assertThatThrownBy(() -> DatasetRangeCheckpointCodec.decode(duplicate, request))
+                .isInstanceOf(IllegalArgumentException.class);
+        var reversed = new DatasetRangeRequest(request.versionStatus(), 100, 110, List.of("id", "payload"));
+        assertThatThrownBy(() -> DatasetRangeCheckpointCodec.decode(json, reversed))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     static DatasetRangeRequest request() {

@@ -214,12 +214,40 @@ final class LanceSnapshotResolver {
                 && observed.publication().filter(item -> !item.exactRevisionScopeSha256().isEmpty()).isPresent();
     }
 
+    Optional<Selection> currentOssMutationTarget(ConnectorSession session,
+            org.pangrova.connector.api.metadata.table.SchemaTableName table) {
+        if (!warehouse.startsWith("oss://") || session.getQueryAuthority().isEmpty()) return Optional.empty();
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(LanceSessionIdentity.tenant(session), table);
+        return control.flatMap(owner -> owner.originalOssStableMutationTarget(session, key)).map(source -> {
+            var current = LanceCatalogStore.decode(source.table());
+            if (!source.table().key().equals(key) || !current.catalog().equals(catalog)
+                    || !current.datasetUri().startsWith(warehouse + "/") || !current.supportsStableRowUpdate()
+                    || !current.datasetUri().equals(source.reference().datasetUri())
+                    || current.version() != source.reference().version()
+                    || !current.tableId().equals(source.reference().tableId())
+                    || !MessageDigest.isEqual(current.schemaFence(), source.reference().schemaSha256())) {
+                throw new IllegalStateException("Original OSS mutation target changed");
+            }
+            return new Selection(current, Optional.of(source.reference()));
+        });
+    }
+
     private Selection exactCatalogSelection(ConnectorSession session, LanceTableHandle selector) {
         if (!catalog.equals(selector.catalog()) || !selector.datasetUri().startsWith(warehouse + "/")) {
             throw new IllegalArgumentException("Lance snapshot belongs to another catalog or warehouse");
         }
         LanceSessionIdentity.requireTenant(session, selector.tenantId());
         var authority = store.get();
+        if (selector.datasetUri().startsWith("oss://") && selector.supportsStableRowUpdate()) {
+            var admitted = currentOssMutationTarget(session, selector.table());
+            if (admitted.isPresent()) {
+                var exact = admitted.orElseThrow();
+                if (!exact.table().equals(selector)) {
+                    throw new IllegalStateException("Only the current exact OSS mutation parent is eligible");
+                }
+                return exact;
+            }
+        }
         var current = authority.load(selector.catalog(), selector.tenantId(), selector.table());
         if (current == null || !current.tableId().equals(selector.tableId())
                 || !current.datasetUri().equals(selector.datasetUri())) {

@@ -191,6 +191,33 @@ final class NativePartitionReadPlanner {
                 && expected.inventory().equals(candidate.capabilityInventory());
     }
 
+    /** A hidden row projection or an independent selected reader does not grant SQL access to OSS. */
+    static void requireOssMutationOwner(String execution, boolean terminal,
+            org.pangrova.execution.stage.QueryExecutionScope scope, DataSplit split) {
+        if (!org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract.isCandidate(split)) return;
+        if (terminal || scope == null || scope.writeConfig() == null
+                || !(scope.execution() instanceof org.pangrova.execution.authority.StageExecutionContext.Live live)
+                || !execution.equals(live.executionId()) || live.materializationScan().isPresent()
+                || live.sdkWrite().isPresent() || !requiresPartitionReceiptPlanning(split)) {
+            throw new IllegalArgumentException("OSS target scan requires its original live mutation execution");
+        }
+        var write = scope.writeConfig();
+        if (!"LANCE".equalsIgnoreCase(write.fileFormat()) || !write.targetTable().equals(split.getSourceId())
+                || !("UPDATE".equals(write.writeMode()) || "MERGE".equals(write.writeMode()))) {
+            throw new IllegalArgumentException("OSS target scan belongs to another statement");
+        }
+        var binding = write.decodeOutputBinding().getLance();
+        var parent = split.getFileDetail().getScanPartition().getAcceptedSnapshot();
+        if (!org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.matchesMode(binding, write.writeMode())
+                || binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask()
+                || !binding.getBaseSnapshot().equals(parent) || !binding.getCatalog().equals(split.getCatalog())
+                || !parent.getTenantId().equals(live.tenantId())
+                || !binding.getSchemaFenceSha256().equals(parent.getPhysicalSchemaSha256())) {
+            throw new IllegalArgumentException("OSS target scan differs from the authorized write parent");
+        }
+        org.pangrova.protocol.catalog.LanceOrdinaryFilePlan.requireStableMutationParent(binding);
+    }
+
     List<QuerySplit> plan(QuerySession session, BoundExecutionPlan boundPlan, List<QuerySplit> splits) {
         if (session == null || boundPlan == null || splits.isEmpty()
                 || splits.stream().noneMatch(split -> requiresPartitionReceiptPlanning(split.data()))) {

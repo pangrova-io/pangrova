@@ -32,11 +32,16 @@ public final class RetainedStageFileReadResource {
 
     /** Sets the bounded number of simultaneous private FILE windows. */
     public RetainedStageFileReadResource(WorkerRetainedStageFileReader reader, int concurrentWindows) {
+        this(reader, new Semaphore(concurrentWindows));
+    }
+
+    /** Share the signed deployment capacity with the same Worker's retained FILE input transfers. */
+    public RetainedStageFileReadResource(WorkerRetainedStageFileReader reader, Semaphore shared) {
         this.reader = Objects.requireNonNull(reader);
-        if (concurrentWindows <= 0 || concurrentWindows > 8) {
+        if (shared.availablePermits() <= 0 || shared.availablePermits() > 8) {
             throw new IllegalArgumentException("Retained FILE requires bounded concurrent windows");
         }
-        slots = new Semaphore(concurrentWindows);
+        slots = shared;
     }
 
     /** Accepts only a mutually authenticated request and returns the joined window. */

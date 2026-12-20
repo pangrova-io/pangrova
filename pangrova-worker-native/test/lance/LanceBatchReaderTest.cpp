@@ -731,7 +731,7 @@ TEST_F(LanceBatchReaderTest, ActualImportTaskCapFailureClosesCursorWithoutSkippi
   EXPECT_EQ(governor->getMemorySnapshot().active_pool_count, activeBefore);
 }
 
-TEST_F(LanceBatchReaderTest, SdkDeletionContainerUsesExactSharedRangeCrcAndCardinality) {
+TEST_F(LanceBatchReaderTest, SdkDeletionContainerUsesOrdinarySharedRangeCrcAndCardinality) {
   roaring::Roaring bitmap;
   bitmap.add(1);
   bitmap.add(3);
@@ -758,7 +758,18 @@ TEST_F(LanceBatchReaderTest, SdkDeletionContainerUsesExactSharedRangeCrcAndCardi
   reference.set_cardinality(2);
   reference.set_physical_rows(5);
   const auto storage = pangrova::test::testStorageBinding(file);
-  delete_filter::PaimonSnapshotDeletionFilter filter(reference, storage);
+  const uint64_t deadline = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count() + 60000;
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(8 + payload.size(), "tenant-a");
+  resource::OrdinaryObjectRangeReader::Task task{storage, deadline, budget, pool_, {}};
+  const auto before = pool_->usedBytes();
+  delete_filter::PaimonSnapshotDeletionFilter filter(reference, task);
+  EXPECT_EQ(pool_->usedBytes(), before);
+  EXPECT_EQ(budget->snapshot().metadata_calls, 1);
+  EXPECT_EQ(budget->snapshot().payload_calls, 2);
+  EXPECT_EQ(budget->requestedBytes(), 8 + payload.size());
+  EXPECT_EQ(budget->completedReturnedBytes(), 8 + payload.size());
+  EXPECT_EQ(budget->activeReads(), 0);
   auto row = std::make_shared<RowVector>(pool_.get(), ROW({"id"}, {BIGINT()}), nullptr, 5,
       std::vector<VectorPtr>{BaseVector::create(BIGINT(), 5, pool_.get())});
   SelectivityVector selected(5);
@@ -766,18 +777,76 @@ TEST_F(LanceBatchReaderTest, SdkDeletionContainerUsesExactSharedRangeCrcAndCardi
   EXPECT_EQ(selected.countSelected(), 3);
   EXPECT_FALSE(selected.isValid(1));
   EXPECT_FALSE(selected.isValid(3));
+  reference.mutable_exact_revision();
+  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, task), std::invalid_argument);
+  EXPECT_EQ(budget->snapshot().metadata_calls, 1);
+  reference.clear_exact_revision();
+  const auto withRow = pool_->usedBytes();
+  task.budget = std::make_shared<resource::TaskObjectReadBudget>(7 + payload.size());
+  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, task), resource::ObjectReadRejected);
+  EXPECT_EQ(task.budget->completedReturnedBytes(), 8);
+  EXPECT_EQ(task.budget->activeReads(), 0);
+  EXPECT_EQ(pool_->usedBytes(), withRow);
+  task.budget = std::make_shared<resource::TaskObjectReadBudget>(1024);
+  task.deadline_epoch_ms = 1;
+  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, task), std::runtime_error);
+  EXPECT_EQ(task.budget->snapshot().metadata_calls, 0);
+  task.deadline_epoch_ms = deadline;
+  task.budget = std::make_shared<resource::TaskObjectReadBudget>(1024);
+  folly::CancellationSource cancel;
+  task.cancellation = cancel.getToken();
+  cancel.requestCancellation();
+  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, task), resource::ObjectReadRejected);
+  EXPECT_EQ(task.budget->snapshot().metadata_calls, 0);
+  task.cancellation = folly::CancellationToken{};
   reference.set_cardinality(3);
-  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, storage), std::invalid_argument);
+  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, task), std::invalid_argument);
   reference.set_cardinality(2);
   reference.set_physical_rows(3);
-  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, storage), std::invalid_argument);
+  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, task), std::invalid_argument);
   reference.set_physical_rows(5);
   {
     std::fstream output(file, std::ios::binary | std::ios::in | std::ios::out);
     output.seekp(13 + payload.size() - 1);
     output.put(static_cast<char>(payload.back() ^ 1));
   }
-  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, storage), std::invalid_argument);
+  EXPECT_THROW(delete_filter::PaimonSnapshotDeletionFilter(reference, task), std::invalid_argument);
+}
+
+TEST_F(LanceBatchReaderTest, OrdinaryReaderJoinsBoundedWindowsInOneTaskBuffer) {
+  constexpr uint64_t size = 8 * 1024 * 1024 + 7;
+  const auto file = (tmpDir_ / "ordinary-vector.bin").string();
+  {
+    std::ofstream output(file, std::ios::binary);
+    output.put('a');
+    output.seekp(size - 1);
+    output.put('z');
+    ASSERT_TRUE(output.good());
+  }
+  const auto storage = pangrova::test::testStorageBinding(file);
+  const uint64_t deadline = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count() + 60000;
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(size);
+  auto taskRoot = pangrova::test::testRootPool("ordinary-range-task");
+  auto taskPool = taskRoot->addLeafChild("deletion-vector");
+  const auto before = taskPool->usedBytes();
+  bool consumed = false;
+  {
+    resource::OrdinaryObjectRangeReader reader({storage, deadline, budget, taskPool, {}}, file);
+    reader.read(0, size, [&](std::string_view bytes) {
+      ASSERT_EQ(bytes.size(), size);
+      EXPECT_EQ(bytes.front(), 'a');
+      EXPECT_EQ(bytes.back(), 'z');
+      EXPECT_GE(taskPool->usedBytes(), before + size);
+      consumed = true;
+    });
+  }
+  EXPECT_TRUE(consumed);
+  EXPECT_EQ(taskPool->usedBytes(), before);
+  EXPECT_EQ(budget->snapshot().metadata_calls, 1);
+  EXPECT_EQ(budget->snapshot().payload_calls, 2);
+  EXPECT_EQ(budget->completedReturnedBytes(), size);
+  EXPECT_EQ(budget->activeReads(), 0);
 }
 
 }  // namespace

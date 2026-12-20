@@ -28,8 +28,10 @@ class GcCoordinatorReportTest {
                 GcDomain.INDEX, completed(3, 2, 0),
                 GcDomain.MATERIALIZATION, completed(5, 0, 1),
                 GcDomain.FILE, completed(7, 0, 0),
-                GcDomain.SNAPSHOT, completed(4, 0, 0)), now, now.plusSeconds(10));
-        assertEquals(21, report.totalReclaimed());
+                GcDomain.SNAPSHOT, completed(4, 0, 0),
+                GcDomain.DATASET, completed(8, 0, 0)), now, now.plusSeconds(10));
+        assertEquals(29, report.totalReclaimed());
+        assertEquals(8, report.datasetArtifactsReclaimed());
         assertEquals(3, report.indexOrphaned());
         assertEquals(2, report.indexPurged());
         assertEquals(1, report.materializationFailed());
@@ -135,7 +137,8 @@ class GcCoordinatorReportTest {
         assertEquals(Duration.ofDays(1), settings.retentionFor(GcDomain.INDEX).orElseThrow());
         assertEquals(Duration.ofDays(1), settings.retentionFor(GcDomain.MATERIALIZATION).orElseThrow());
         assertTrue(settings.retentionFor(GcDomain.FILE).isEmpty());
-        // Only domains with a physical executor are scheduled; FILE and SNAPSHOT are extension points.
+        assertTrue(settings.retentionFor(GcDomain.DATASET).isEmpty());
+        // Only domains with a periodic maintenance grant are scheduled.
         assertEquals(2, settings.domainPriority().size());
     }
 

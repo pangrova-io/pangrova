@@ -112,6 +112,77 @@ class OriginalArrowInputTaskPlanTest {
     }
 
     @Test
+    void heldFileIsBoundToTheAdmittedExecutionExactParentAndIndependentReadAndSpillGrants() {
+        var fixture = fixture();
+        var initial = fixture.initial();
+        var write = initial.getExecutionOptions().getWrite();
+        var lance = write.getOutputBinding().getLance();
+        var scope = java.util.HexFormat.of().formatHex(fixture.authority().getExactRevisionScopeSha256().toByteArray());
+        var parent = snapshot("table", "b".repeat(64), scope, lance);
+        var source = snapshot("source", "c".repeat(64), scope, lance);
+        var selected = heldFile(source, lance.getCatalog(), "payload");
+        var append = write.getOutputBinding().toBuilder().setLance(lance.toBuilder()
+                .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND).setExpectedReadVersion(1)
+                .setBaseSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(parent, lance.getCatalog()))
+                .setOriginalInputAllocation(fixture.input().toBuilder().setMaximumRows(1))).build();
+        var attached = OriginalArrowInputAllocationCodec.attachRetainedFile(append, selected);
+        var owner = attached.getLance();
+        long bytes = selected.revision().sizeBytes();
+        var tooSmall = append.toBuilder().setLance(append.getLance().toBuilder().setOriginalInputAllocation(
+                append.getLance().getOriginalInputAllocation().toBuilder().setMaximumObjectBytes(bytes - 1))).build();
+        assertThatThrownBy(() -> OriginalArrowInputAllocationCodec.attachRetainedFile(tooSmall, selected))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original object allocation");
+        var grant = initial.getResourceGrant().toBuilder().setSpillBytes(TOTAL_BYTES + bytes)
+                .setObjectStoreReadBytes(bytes).build();
+        var task = initial.toBuilder().setResourceGrant(grant).setExecutionOptions(initial.getExecutionOptions()
+                .toBuilder().setWrite(write.toBuilder().setOutputBinding(attached))).build();
+        var request = OriginalArrowInputTaskPlan.bind(task, owner.getOriginalInputAllocation(), fixture.authority());
+        assertThat(OriginalArrowInputTaskPlan.require(request).getTaskAttempt()).isEqualTo(fixture.attempt());
+        assertThatThrownBy(() -> OriginalArrowInputAllocationCodec.requireRetainedFile(owner, "other", "tenant"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OriginalArrowInputAllocationCodec.requireRetainedFile(owner, "execution", "other"))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var other : List.of(heldFile(source, lance.getCatalog(), "id"),
+                heldFile(parent, lance.getCatalog(), "payload"))) {
+            assertThatThrownBy(() -> OriginalArrowInputAllocationCodec.attachRetainedFile(append, other))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        for (var insufficient : List.of(grant.toBuilder().setSpillBytes(TOTAL_BYTES + bytes - 1).build(),
+                grant.toBuilder().setObjectStoreReadBytes(bytes - 1).build())) {
+            var rejected = request.toBuilder().setResourceGrant(insufficient).build();
+            assertThatThrownBy(() -> OriginalArrowInputTaskPlan.require(rejected))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("read and spill");
+        }
+    }
+
+    private static org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot(
+            String table, String fingerprint, String scope, LanceWriteBinding lance) {
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment("catalog", "incarnation", 1);
+        return new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(deployment, "tenant", table, 1,
+                "s3://bucket/" + table, 1, "_pangrova/prepared/" + fingerprint + ".manifest", new byte[32],
+                lance.getSchemaFenceSha256().getDigest().toByteArray(), 1024, "V2", fingerprint, 1, scope);
+    }
+
+    private static org.pangrova.protocol.catalog.OriginalRetainedFile heldFile(
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot source, CatalogExecutionBinding catalog,
+            String destination) {
+        var now = java.time.Instant.EPOCH;
+        var owner = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                "execution", "coordinator", "instance", 1, now, now.plusSeconds(5));
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", source.tableId()));
+        var publication = java.util.UUID.randomUUID();
+        var sha = "d".repeat(64);
+        var uri = "pangrova-blob://exact/" + org.pangrova.common.crypto.Sha256Digests.sha256Hex("tenant")
+                + "/" + publication + "/" + java.util.UUID.randomUUID() + "/" + "e".repeat(64) + "/" + sha;
+        var row = new org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Selection(key, source, owner,
+                "content", publication, org.pangrova.common.crypto.Sha256Digests.sha256Hex(uri), sha, 24, "image/png");
+        var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                "a".repeat(64), "files/original", "immutable", row.bytes());
+        return org.pangrova.protocol.catalog.OriginalRetainedFile.freeze(row, catalog, revision, uri, destination);
+    }
+
+    @Test
     void insufficientWriteGrantNamesTheBudgetItFailed() {
         var fixture = fixture();
         var ungrantable = fixture.initial().toBuilder().setResourceGrant(

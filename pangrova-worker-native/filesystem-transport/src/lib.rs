@@ -3,6 +3,14 @@
 //! caller supplies an already scoped official provider, immutable receipt,
 //! and owns the task and joined-call lifecycle. One Cargo graph is resolved
 //! by the Native archive, without another signer or runtime.
+pub mod canonical {
+    include!(concat!(env!("OUT_DIR"), "/canonical.rs"));
+}
+mod source_context;
+pub use source_context::FilesystemSourceContext;
+mod source;
+mod ordinary;
+pub use source::{require_catalog, valid_version};
 mod exact_range_policy;
 mod exact_s3_transport;
 mod exact_version_range;

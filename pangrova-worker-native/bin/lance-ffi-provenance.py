@@ -27,7 +27,7 @@ def inputs(root):
                                       "rust-toolchain.toml", ".cargo/config.toml")]
     transport = native / "filesystem-transport"
     files += [native / "bin/build-lance-ffi.sh", native / "bin/lance-ffi-provenance.py",
-              transport / "Cargo.toml"]
+              transport / "Cargo.toml", transport / "build.rs"]
     # build.rs uses skip_protoc_run(): prost consumes these bytes, not the
     # .proto sources. Bind both sides before Cargo and at configure/link time.
     files.append(root / ".pangrova/scripts/proto-descriptors/canonical-v2.descriptor")

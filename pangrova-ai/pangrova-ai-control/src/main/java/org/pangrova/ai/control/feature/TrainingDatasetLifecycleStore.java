@@ -492,26 +492,18 @@ public interface TrainingDatasetLifecycleStore {
     }
 
     /** Durable acknowledgment of the provider's actual exact-version absence. */
-    record ArtifactReclaimCompletion(ArtifactReclaim receipt, Optional<ExactObjectReclaimEvidence> evidence) {
+    record ArtifactReclaimCompletion(ArtifactReclaim receipt, ExactObjectReclaimEvidence evidence) {
         public ArtifactReclaimCompletion {
             Objects.requireNonNull(receipt, "receipt");
             Objects.requireNonNull(evidence, "evidence");
-            if (receipt.exactRevision().filter(value -> value.provider() == StorageType.OSS).isPresent()
-                    && evidence.isEmpty()) {
-                throw new IllegalArgumentException("OSS artifact reclaim requires exact provider absence evidence");
+            var revision = evidence.revision();
+            if (!receipt.checksumSha256().equals(evidence.checksumSha256())
+                    || !revision.matchesArtifact(java.net.URI.create(receipt.uri()), receipt.sizeBytes(),
+                            receipt.s3VersionId())
+                    || (receipt.exactRevision().isPresent()
+                            && !receipt.exactRevision().orElseThrow().equals(revision))) {
+                throw new IllegalArgumentException("Artifact reclaim observation differs from its original receipt");
             }
-            evidence.ifPresent(observed -> {
-                var revision = observed.revision();
-                if (!receipt.checksumSha256().equals(observed.checksumSha256())
-                        || revision.sizeBytes() != receipt.sizeBytes()
-                        || (receipt.exactRevision().isPresent()
-                            ? !receipt.exactRevision().orElseThrow().equals(revision)
-                            : revision.provider() != StorageType.S3
-                                || !receipt.s3VersionId().equals(revision.versionId()))) {
-                    throw new IllegalArgumentException(
-                            "Artifact reclaim observation differs from its original receipt");
-                }
-            });
         }
     }
 
@@ -524,11 +516,6 @@ public interface TrainingDatasetLifecycleStore {
 
     /** Revalidate a provider operation against the current immutable retirement receipt. */
     boolean artifactReclaimCurrent(Key key, ArtifactReclaim receipt, Instant now);
-
-    /** Historical S3 callers did not retain an explicit provider observation. */
-    default boolean recordArtifactReclaimed(Key key, ArtifactReclaim receipt, Instant now) {
-        return recordArtifactReclaimed(key, new ArtifactReclaimCompletion(receipt, Optional.empty()), now);
-    }
 
     /** Records only exact provider-confirmed absence; idempotent after transport uncertainty. */
     boolean recordArtifactReclaimed(Key key, ArtifactReclaimCompletion completion, Instant now);

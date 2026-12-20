@@ -23,6 +23,7 @@ import java.util.Set;
 /** Test-only signer over completed private checks. No deployment key or production release is created. */
 enum LocalReleaseEvidence {
     DATASET("dataset"),
+    OSS_STABLE_MUTATION("lance-oss-stable-mutation"),
     NATIVE_INDEX_OUTPUT("native-index-output"),
     NATIVE_INDEX_READ("native-index-read"),
     PAIMON_WRITE("paimon-write"),
@@ -72,9 +73,10 @@ enum LocalReleaseEvidence {
         return List.copyOf(arguments);
     }
 
-    /** Issue the isolated Stage test's two exact bundles using one signer and the same observed package. */
+    /** Issue the isolated Stage test's independent release bundles using one signer and the same observed package. */
     static void writeFrozenStageBundles(Path root, LocalRuntimeArtifacts artifacts, String source,
-            byte[] inventory, Path preparedReport, Path readReport, Path childReport, String backend, String target)
+            byte[] inventory, Path preparedReport, Path readReport, Path childReport, Path retainedReport,
+            String backend, String target)
             throws Exception {
         var mapper = JsonMapperFactory.shared();
         var signer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
@@ -96,7 +98,12 @@ enum LocalReleaseEvidence {
         var child = stageProof(signer, new TrustedReleaseEvidence.Acceptance(
                 TrustedReleaseRole.FILE_FROZEN_NATIVE_CHILD, release, hashes, "exact-stage-native-child-fixture",
                 LocalRuntimeArtifacts.hash(childReport), Set.of("FILE:FROZEN_NATIVE_CHILD_V1:" + target)), childReport);
+        var retained = stageProof(signer, new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.FILE_RETAINED_STAGE_QUERY_READ, release, hashes, "retained-stage-query-fixture",
+                LocalRuntimeArtifacts.hash(retainedReport), Set.of("FILE:RETAINED_STAGE_QUERY_READ_V1:" + backend)),
+                retainedReport);
         for (var bundle : Map.of("worker-release.json", List.of(prepare, read),
+                "retained-release.json", List.of(retained),
                 "coordinator-release.json", List.of(prepare, read, child)).entrySet()) {
             mapper.writeValue(root.resolve(bundle.getKey()).toFile(), Map.of("version", 1, "release", release,
                     "workerArtifact", worker.toString(), "nativeLibrary", nativeLibrary.toString(),
@@ -183,6 +190,12 @@ enum LocalReleaseEvidence {
     List<String> signedArguments(PreparedSigner prepared, LocalRuntimeArtifacts artifacts, String source,
             java.util.function.Function<TrustedReleaseRole, String> cohorts,
             Map<TrustedReleaseRole, Path> reports, byte[] inventory) throws Exception {
+        return signedCohorts(prepared, artifacts, source, role -> Set.of(cohorts.apply(role)), reports, inventory);
+    }
+
+    List<String> signedCohorts(PreparedSigner prepared, LocalRuntimeArtifacts artifacts, String source,
+            java.util.function.Function<TrustedReleaseRole, Set<String>> cohorts,
+            Map<TrustedReleaseRole, Path> reports, byte[] inventory) throws Exception {
         var mapper = JsonMapperFactory.shared();
         Path root = prepared.key().getParent();
         var observed = Files.write(root.resolve("worker-inventory.pb"), inventory);
@@ -196,9 +209,9 @@ enum LocalReleaseEvidence {
         var proofs = new ArrayList<Map<String, Object>>();
         for (var item : reports.entrySet()) {
             var report = item.getValue();
-            String cohort = cohorts.apply(item.getKey());
+            var cohort = Set.copyOf(cohorts.apply(item.getKey()));
             var accepted = new TrustedReleaseEvidence.Acceptance(item.getKey(), release, hashes, "private-replay",
-                    LocalRuntimeArtifacts.hash(report), Set.of(cohort));
+                    LocalRuntimeArtifacts.hash(report), cohort);
             var signer = Signature.getInstance("Ed25519");
             signer.initSign(prepared.keypair().getPrivate());
             signer.update(accepted.canonicalPayload());

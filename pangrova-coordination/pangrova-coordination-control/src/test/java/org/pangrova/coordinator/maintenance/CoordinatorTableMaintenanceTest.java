@@ -473,6 +473,34 @@ class CoordinatorTableMaintenanceTest {
     }
 
     @Test
+    void explicitRetentionAgeCanOnlyExtendPolicyProtection() {
+        managed("orders");
+        String name = "test_cat.default.orders";
+        spi.expireSnapshots(name, Duration.ofDays(31), () -> {});
+        spi.cleanOrphans(name, Duration.ofDays(31), () -> {});
+        var cutoff = Long.toString(NOW.minus(Duration.ofDays(31)).toEpochMilli());
+        assertThat(metadata.arguments("expire_snapshots")).containsEntry("arg2", cutoff);
+        assertThat(metadata.arguments("remove_orphan_files")).containsEntry("arg1", cutoff);
+        assertThatThrownBy(() -> spi.cleanOrphans(name, Duration.ofSeconds(-1), () -> {}))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(metadata.procedures()).containsExactly("expire_snapshots", "remove_orphan_files");
+    }
+
+    @Test
+    void shorterRequestedAgeCannotReduceProtectionOrBecomeAPaimonCount() {
+        managed("orders");
+        spi.expireSnapshots("test_cat.default.orders", Duration.ofDays(1), () -> {});
+        assertThat(metadata.arguments("expire_snapshots")).containsEntry("arg2",
+                Long.toString(NOW.minus(Duration.ofDays(7)).toEpochMilli()));
+        var table = adopt("paimon_tbl");
+        policies.applyAdoptionProperties(table, Map.of("maintenance_operations", "EXPIRE_SNAPSHOTS"), "alice");
+        assertThatThrownBy(() -> spi.expireSnapshots("test_cat.default.paimon_tbl", Duration.ofDays(31), () -> {}))
+                .hasMessageContaining("cannot enforce the requested snapshot retention age");
+        assertThat(metadata.procedures()).containsExactly("expire_snapshots");
+        assertThat(policies.listRuns(table.tableId(), 10)).isEmpty();
+    }
+
+    @Test
     void paimonExpirationUsesRetainWindowOnly() {
         TableControlRecord record = adopt("paimon_tbl");
         policies.applyAdoptionProperties(record,

@@ -78,6 +78,19 @@ count plus a time horizon computed from `snapshot_retention`; Paimon receives th
 retain window it validates. A format with no defined argument mapping fails
 instead of sending one connector's semantics to another.
 
+For a single cleanup call with a minimum age, the Coordinator uses the longer
+of that age and the table policy. A count-only snapshot procedure cannot
+enforce a requested time horizon and rejects that call before starting a run.
+Periodic Paimon snapshot expiration continues to use its retain-count window.
+
+Controlled Iceberg expiration checks the admitted version and rechecks the
+original maintenance lease just before the SDK metadata commit. Orphan cleanup
+checks the original metadata and lease again before each file removal.
+Paimon checks the admitted version and lease before entering each SDK cleanup
+operation. A loss during a running SDK operation leaves its outcome uncertain.
+Metadata expiration and file counts alone do not prove exact storage-version
+reclamation.
+
 The scan starts when maintenance leadership is acquired and stops when
 leadership is lost. A coordinator that is not the maintenance leader never runs
 automatic maintenance.
@@ -501,6 +514,9 @@ CALL prod_iceberg.warmup_table('analytics.events');
 | `remove_orphan_files` | `table_name [, older_than_millis] [, dry_run]` | Enumerates old candidates; minimum cutoff age 24 hours. Stops on the first unconfirmed deletion rather than returning success. |
 | `rewrite_manifests` | `table_name` | Compact small manifests |
 
+Iceberg lists the table directory with a trailing separator and rejects
+orphan candidates outside the original table directory before deletion.
+For local files it also rejects symlink aliases and non-regular files.
 Iceberg orphan removal is not an atomic transaction. If an individual delete
 throws, earlier acknowledged deletions are not rolled back. The error reports
 how many were acknowledged; the failing object may or may not have been

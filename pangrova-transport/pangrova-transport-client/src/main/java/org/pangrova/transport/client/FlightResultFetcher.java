@@ -27,6 +27,7 @@ import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
@@ -56,6 +57,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.LongConsumer;
 
 /**
  * Opens forward-only cursors over Flight result streams.
@@ -196,6 +198,21 @@ public final class FlightResultFetcher implements AutoCloseable {
     public long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output,
             List<String> expectedColumns, OptionalLong expectedRows) throws IOException {
         return exportArrowIpc(endpoint, deadlineEpochMs, output, new IpcExpectation(expectedColumns, expectedRows));
+    }
+
+    /**
+     * Streams only application columns after checking the ordered leading BIGINT locator.
+     * The callback validates every position before the corresponding batch can enter the draft.
+     */
+    public long exportOrderedArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output,
+            List<String> wireColumns, LongConsumer positions) throws IOException {
+        Objects.requireNonNull(positions, "Original position validator");
+        Objects.requireNonNull(output, "Arrow IPC output");
+        if (!output.isOpen()) throw new IOException("Arrow IPC output is closed");
+        var expectation = new IpcExpectation(wireColumns, OptionalLong.empty());
+        try (var cursor = openCursor(endpoint, deadlineEpochMs, false, null)) {
+            return cursor.exportOrderedArrowIpc(output, expectation, positions);
+        }
     }
 
     /** One caller-owned draft across independently opened, sequential exact result pages. */
@@ -446,6 +463,44 @@ public final class FlightResultFetcher implements AutoCloseable {
                 writer.start();
                 rows = writeArrowBatches(expected, (batch, dictionaries) -> writer.writeBatch());
                 writer.end();
+            }
+            requireDeadline();
+            return rows;
+        }
+
+        long exportOrderedArrowIpc(WritableByteChannel output, IpcExpectation expected,
+                LongConsumer positions) throws IOException {
+            requireIpcProjection(expected);
+            var leading = root.getSchema().getFields().get(0);
+            if (leading.isNullable() || leading.getDictionary() != null
+                    || !(root.getVector(0) instanceof BigIntVector locators)) {
+                throw serverError("TRANSPORT_RESULT_SCHEMA_MISMATCH",
+                        "Ordered IPC requires a leading non-null BIGINT locator", -1, null);
+            }
+            org.apache.arrow.vector.types.pojo.Schema schema;
+            try {
+                schema = ResultSchemaIdentity.projectOrderedSchema(root.getSchema(), expected.columns().get(0));
+            } catch (IllegalArgumentException invalid) {
+                throw serverError("TRANSPORT_RESULT_SCHEMA_MISMATCH", invalid.getMessage(), -1, invalid);
+            }
+            // Views borrow Flight's vectors. Never change their value counts or close them.
+            // The sequence owns its writable root and releases each batch before the next Flight read.
+            var vectors = root.getFieldVectors();
+            var projectedVectors = vectors.subList(1, vectors.size());
+            long rows;
+            try (var writer = new ArrowIpcSequenceWriter(allocator, output)) {
+                if (exhausted) {
+                    writer.acceptSchema(new VectorSchemaRoot(schema, projectedVectors, 0),
+                            stream.getDictionaryProvider());
+                }
+                rows = writeArrowBatches(expected, (batch, dictionaries) -> {
+                    for (int position = 0; position < batch.getRowCount(); position++) {
+                        if (locators.isNull(position)) throw cardinality();
+                        positions.accept(locators.get(position));
+                    }
+                    writer.write(new VectorSchemaRoot(schema, projectedVectors, batch.getRowCount()), dictionaries);
+                });
+                writer.finish();
             }
             requireDeadline();
             return rows;

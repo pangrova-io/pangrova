@@ -3,27 +3,25 @@ use crate::canonical::pangrova::protocol::v2::TaskAttemptId;
 use std::{ffi::{c_char, CStr}, slice};
 use prost::Message;
 
-impl TaskAttemptId {
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        let owner = self
-            .execution_owner
-            .as_ref()
-            .ok_or_else(|| "task_attempt.execution_owner must be present".to_owned())?;
-        if self.query_or_job_id.trim().is_empty()
-            || self.task_id.trim().is_empty()
-            || self.stage_id < 0
-            || self.partition_id < 0
-            || self.plan_epoch == 0
-            || self.fencing_token == 0
-            || self.control_epoch == 0
-            || owner.owner_id.trim().is_empty()
-            || owner.owner_incarnation.trim().is_empty()
-            || owner.fencing_token == 0
-        {
-            return Err("task_attempt is incomplete or unfenced".to_owned());
-        }
-        Ok(())
+pub(crate) fn validate_task_attempt(attempt: &TaskAttemptId) -> Result<(), String> {
+    let owner = attempt
+        .execution_owner
+        .as_ref()
+        .ok_or_else(|| "task_attempt.execution_owner must be present".to_owned())?;
+    if attempt.query_or_job_id.trim().is_empty()
+        || attempt.task_id.trim().is_empty()
+        || attempt.stage_id < 0
+        || attempt.partition_id < 0
+        || attempt.plan_epoch == 0
+        || attempt.fencing_token == 0
+        || attempt.control_epoch == 0
+        || owner.owner_id.trim().is_empty()
+        || owner.owner_incarnation.trim().is_empty()
+        || owner.fencing_token == 0
+    {
+        return Err("task_attempt is incomplete or unfenced".to_owned());
     }
+    Ok(())
 }
 
 pub(crate) fn hex_digest(bytes: &[u8]) -> String {
@@ -62,6 +60,6 @@ pub(crate) fn parse_task_attempt(value: *const u8, len: usize) -> Result<TaskAtt
     }
     let attempt = TaskAttemptId::decode(unsafe { slice::from_raw_parts(value, len) })
         .map_err(|error| format!("invalid canonical TaskAttemptId protobuf: {error}"))?;
-    attempt.validate()?;
+    validate_task_attempt(&attempt)?;
     Ok(attempt)
 }

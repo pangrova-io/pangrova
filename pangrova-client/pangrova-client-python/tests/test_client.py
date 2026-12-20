@@ -90,6 +90,8 @@ def coordinator(fixture, tls: tuple[str, str] | None = None):
             self.send_response(status)
             self.send_header("Content-Type", "image/svg+xml" if isinstance(payload, bytes) else "application/json")
             self.send_header("Content-Length", str(len(contents)))
+            for value in getattr(fixture, "applied_preferences", ()):
+                self.send_header("Preference-Applied", value)
             self.end_headers()
             self.wfile.write(contents)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

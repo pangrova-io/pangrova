@@ -465,6 +465,16 @@ message PaimonFilesReadContext {
   uint64 read_schema_id = 2;
   repeated Schema schemas = 3;
   repeated FileSelection files = 4;
+  // Exactly one extra split for the snapshot's original index manifest when
+  // computing partition statistics. It carries no FileSelection or result rows.
+  // Counts bind the planned inventory, never a projected deletion cardinality.
+  message PartitionIndex {
+    PinnedMetadataObject manifest = 1;
+    uint64 snapshot_schema_id = 2;
+    uint64 entry_count = 3;
+    uint64 range_count = 4;
+  }
+  PartitionIndex partition_index = 5;
 }
 
 // Source field selected by Iceberg's readable_metrics schema. The name is the
@@ -482,6 +492,9 @@ message PaimonAcceptedSnapshotMetadata {
   string publication_revision = 3;
   string publication_fingerprint = 4;
   bytes snapshot_json = 5;
+  // Only for PAIMON_ACCEPTED_FILES. The Worker opens the exact original Avro
+  // manifest under the same catalog grant. No data file or manifest bytes travel here.
+  ExactObjectRevisionRef manifest_revision = 6;
 }
 
 message SystemTableSplitDetail {
@@ -500,6 +513,7 @@ message SystemTableSplitDetail {
     ICEBERG_REFS = 11;
     PAIMON_FILES = 12;
     PAIMON_ACCEPTED_SNAPSHOT = 13;
+    PAIMON_ACCEPTED_FILES = 14;
   }
   Kind kind = 1;
   // Positive for a Paimon snapshot object or selected Iceberg manifest-list

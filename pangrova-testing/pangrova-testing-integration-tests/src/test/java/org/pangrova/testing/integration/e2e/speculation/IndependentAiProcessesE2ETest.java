@@ -277,6 +277,7 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
         assertThat(actual.get(0).get(0)).isEqualTo("0");
         assertThat(actual.get(0).get(1)).isNotBlank().isNotEqualTo("NULL");
         assertProviderRequests(provider, before, 1);
+        assertGovernedCallback(processes, result.queryId());
         Awaitility.await("single live Native Worker returned its physical-call evidence")
                 .atMost(Duration.ofSeconds(5))
                 .untilAsserted(() -> assertThat(aiWorkers(processes, result.queryId()))
@@ -318,6 +319,28 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                         .isSubsetOf("local-worker-1", "local-worker-2"));
         assertThat(processes.status(distributed.queryId()).state()).isEqualTo("FINISHED");
         assertAuditAttribution(processes, distributed.queryId());
+    }
+
+    private static void assertGovernedCallback(IndependentLocalProcesses processes, String queryId)
+            throws Exception {
+        Awaitility.await("client query release").atMost(Duration.ofSeconds(30))
+                .until(() -> Boolean.TRUE.equals(processes.status(queryId).drained()));
+        var profile = processes.cliReceipt(List.of("--query-diagnostics-action", "profile",
+                "--query-id", queryId, "--query-profile-source", "current"), false);
+        long rows = 0;
+        for (var task : profile.path("attempts")) {
+            for (var operator : task.path("operators")) {
+                for (var cost : operator.path("jvmFunctions")) {
+                    if (!cost.path("kind").asText().equals("GOVERNED")) continue;
+                    assertThat(cost.path("batches").asLong()).isPositive();
+                    assertThat(cost.path("transportNanos").asLong()).isPositive();
+                    assertThat(cost.path("invokeNanos").asLong()).isPositive();
+                    assertThat(cost.path("copiedBytes").asLong()).isPositive();
+                    rows += cost.path("rows").asLong();
+                }
+            }
+        }
+        assertThat(rows).isOne();
     }
 
     private static void assertAuditAttribution(IndependentLocalProcesses processes, String queryId) {

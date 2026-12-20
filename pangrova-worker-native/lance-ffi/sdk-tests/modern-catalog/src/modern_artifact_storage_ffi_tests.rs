@@ -160,7 +160,7 @@ fn shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let wire = fixture_binding(&listener);
-    let storage = unsafe { crate::modern_storage_ffi::pangrova_fs_s3_open(wire.as_ptr(), wire.len()) };
+    let storage = unsafe { pangrova_native_filesystem::ffi::pangrova_fs_s3_open(wire.as_ptr(), wire.len()) };
     assert!(!storage.is_null());
     let server = artifact_server(listener, vec![(0, 2), (2, 2)]);
     let uri = CString::new("s3://test-bucket/warehouse/dataset/object").unwrap();
@@ -201,7 +201,8 @@ fn shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt() {
 fn modern_scoped_s3_ordinary_auxiliary_range_uses_existing_owner() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let storage = fixture_storage(&listener);
+    use pangrova_native_filesystem::ffi::*;
+    let wire = fixture_binding(&listener);
     let server = thread::spawn(move || {
         let mut first = accept(&listener);
         let (header, _) = request(&mut first);
@@ -212,13 +213,24 @@ fn modern_scoped_s3_ordinary_auxiliary_range_uses_existing_owner() {
         let (header, _) = request(&mut second);
         assert!(header.starts_with("GET /test-bucket/warehouse/dataset/auxiliary HTTP/1.1"));
         assert!(header.to_ascii_lowercase().contains("range: bytes=1-2"));
+        assert!(header.to_ascii_lowercase().contains("if-match: \"etag\""));
         write!(second, "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/4\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nETag: \"etag\"\r\nConnection: close\r\n\r\nbc").unwrap();
+        drop(second);
+        let mut stale = accept(&listener);
+        let (header, _) = request(&mut stale);
+        assert!(header.to_ascii_lowercase().contains("if-match: \"etag\""));
+        write!(stale, "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/4\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nETag: \"new\"\r\nConnection: close\r\n\r\nxx").unwrap();
     });
     let uri = CString::new("s3://test-bucket/warehouse/dataset/auxiliary").unwrap();
-    let mut range = empty_buffer();
-    assert_eq!(unsafe { crate::modern_storage_ffi::lance_ffi_storage_read_range(
-        storage.0, uri.as_ptr(), 1, 2, &mut range) }, 0);
-    assert_eq!(unsafe { slice::from_raw_parts(range.data, range.len) }, b"bc");
-    unsafe { lance_ffi_buffer_free(range); }
+    unsafe {
+        let reader = pangrova_fs_ordinary_reader_open(wire.as_ptr(), wire.len(), uri.as_ptr(), 5000);
+        assert!(!reader.is_null());
+        let mut range = [0u8; 2];
+        let mut read = || pangrova_fs_ordinary_reader_read(reader, 1, range.as_mut_ptr(), range.len(), 5000);
+        assert_eq!(read(), 0);
+        assert_eq!(read(), -1);
+        assert_eq!(&range, b"bc");
+        pangrova_fs_ordinary_reader_close(reader);
+    }
     server.join().unwrap();
 }

@@ -8,8 +8,6 @@
 #include "pangrova_fs_ffi.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
-struct LanceCStorage;
-
 namespace pangrova::split { struct ExactSourceIdentity; }
 
 namespace pangrova::resource {
@@ -26,14 +24,13 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
     const split::ExactSourceIdentity& source,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
-// Original managed Lance member. The caller retains the actual admitted
-// task lease and already resolved shared storage context; no second object
-// route, synthetic DataSplit or artifact generation is created.
-std::unique_ptr<ScopedObjectVersionReader> openScopedS3RetainedReader(
-    const LanceCStorage* authority,
-    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
-    const protocol::v2::LanceReadObjectReceipt& original,
-    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+struct S3VersionReaderCloser {
+  void operator()(PangrovaFsVersionReader* reader) const noexcept { pangrova_fs_version_reader_close(reader); }
+};
+using S3VersionReaderHandle = std::unique_ptr<PangrovaFsVersionReader, S3VersionReaderCloser>;
+
+// Transfer ownership only after the original authority has opened the version.
+std::unique_ptr<ScopedObjectVersionReader> adoptS3VersionReader(S3VersionReaderHandle reader);
 
 // The artifact route already has its exact scoped provider receipt. It
 // shares the same direct bounded reader without inventing a source split.

@@ -2,7 +2,6 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
@@ -65,8 +64,7 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
             case LANCE_WRITE_OPERATION_CREATE -> base.version() == 0;
             case LANCE_WRITE_OPERATION_APPEND -> base.version() > 0;
             case LANCE_WRITE_OPERATION_OVERWRITE -> base.version() > 0;
-            case LANCE_WRITE_OPERATION_UPDATE, LANCE_WRITE_OPERATION_MERGE -> base.version() > 0
-                    && StorageObjectScope.remoteProvider(base.datasetUri()).filter(StorageType.S3::equals).isPresent();
+            case LANCE_WRITE_OPERATION_UPDATE, LANCE_WRITE_OPERATION_MERGE -> base.version() > 0;
             default -> false;
         };
         if (!admitted || (base.version() == 0) != baseManifest.isEmpty()

@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +17,9 @@
 
 #include <folly/String.h>
 
+#include "engine/resource/ExactParquetRangeCache.h"
+#include "engine/resource/ExactSourceIdentityFixture.h"
+#include "engine/split/CopyFileCache.h"
 #include "jni/RuntimeInitializer.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
@@ -271,8 +277,13 @@ TEST_F(RuntimeInitializerTest, CachedPhysicalFilesRetainDistinctLiveIdentifiersA
   auto root = facebook::velox::memory::MemoryManager::getInstance()->addRootPool("cached-file-test");
   auto pool = root->addLeafChild("scan");
   const auto type = ROW({"value"}, {BIGINT()});
-  const auto first = config.artifact_cache_path + "/first.parquet";
-  const auto second = config.artifact_cache_path + "/second.parquet";
+  const auto materialization = [&](const std::string& name) {
+    const auto directory = config.artifact_cache_path + "/copy-scan-" + name;
+    std::filesystem::create_directory(directory);
+    return directory + "/source.parquet";
+  };
+  const auto first = materialization("first");
+  const auto second = materialization("second");
   // Apache Parquet 1.17.1 ExampleParquetWriter; required int64 value,
   // UNCOMPRESSED, rows {11,13,17} and {101,103,107}. These are actual SDK
   // files, not a second format encoder or a simulated reader.
@@ -299,13 +310,48 @@ TEST_F(RuntimeInitializerTest, CachedPhysicalFilesRetainDistinctLiveIdentifiersA
       "150015001502003c000016a40115141666153e00165e16062608165e140000191c18117772697465722e6d6f64656c2e6e616d"
       "6518076578616d706c6500184a706172717565742d6d722076657273696f6e20312e31372e3120286275696c64203738613864"
       "333233306562343736396462393364653566326632653138333633633034636165383129191c1c000000ff00000050415231");
-  auto scan = [&](const std::string& path, const std::vector<int64_t>& expected) {
-    pangrova::velox::PangrovaVeloxDataSource source(pool.get(), type, type);
-    pangrova::split::SplitConfig split;
+  using Budget = pangrova::resource::TaskObjectReadBudget;
+  using Source = pangrova::velox::PangrovaVeloxDataSource;
+  using Split = pangrova::split::SplitConfig;
+  using pangrova::split::copyFileCacheIds;
+  using pangrova::split::copyFileCacheScope;
+  const std::string tenant = "tenant-a";
+  const std::string authority(32, 'a');
+  auto input = [&](const std::string& path, const std::string& original) {
+    std::ifstream file(path, std::ios::binary);
+    std::array<char, 256> scratch;
+    const auto contents = pangrova::resource::inspectFileContent(file, scratch);
+    Split split;
+    split.connector_id = "copy";
+    split.table_name = "copy-source";
+    split.data_object_id = original;
+    split.source_snapshot = "frozen-version";
     split.file_path = path;
     split.file_format = pangrova::split::FileFormatType::PARQUET;
-    source.addSplit(std::make_shared<pangrova::velox::PangrovaConnectorSplit>("iceberg", split));
-    ASSERT_NE(fileIds().id(path), StringIdMap::kNoId);
+    split.file_system_config = copyFileCacheScope(tenant, authority);
+    split.expected_file_sha256 = contents.sha256;
+    split.length = static_cast<int64_t>(contents.size);
+    return split;
+  };
+  auto admitted = [](const Split& split) {
+    return std::make_shared<pangrova::velox::PangrovaConnectorSplit>(split.connector_id, split);
+  };
+  auto scan = [&](const Split& split, const std::vector<int64_t>& expected, const std::string& owner) {
+    Source source(pool.get(), type, type);
+    auto budget = std::make_shared<Budget>(1024 * 1024, owner);
+    source.setReadBudget(budget);
+    source.addSplit(admitted(split));
+    auto ids = copyFileCacheIds(split, owner);
+    if (!split.expected_file_sha256.empty()) {
+      ASSERT_TRUE(ids.has_value());
+      ASSERT_NE(fileIds().id(ids->file), StringIdMap::kNoId);
+      ASSERT_NE(fileIds().id(ids->group), StringIdMap::kNoId);
+      EXPECT_NE(fileIds().id(ids->file), fileIds().id(ids->group));
+      EXPECT_GE(budget->completedReturnedBytes(), static_cast<uint64_t>(split.length));
+    } else {
+      EXPECT_FALSE(ids.has_value());
+      EXPECT_EQ(fileIds().id(split.file_path), StringIdMap::kNoId);
+    }
     std::vector<int64_t> actual;
     ContinueFuture future;
     while (true) {
@@ -324,13 +370,194 @@ TEST_F(RuntimeInitializerTest, CachedPhysicalFilesRetainDistinctLiveIdentifiersA
     }
     EXPECT_EQ(actual, expected);
   };
-  scan(first, {11, 13, 17});
-  scan(second, {101, 103, 107});
-  EXPECT_NE(fileIds().id(first), fileIds().id(second));
+  const auto a = input(first, "s3://source/first.parquet");
+  const auto b = input(second, "s3://source/second.parquet");
+  const auto aIds = copyFileCacheIds(a, tenant).value();
+  const auto bIds = copyFileCacheIds(b, tenant).value();
+  scan(a, {11, 13, 17}, tenant);
+  scan(b, {101, 103, 107}, tenant);
+  EXPECT_NE(fileIds().id(aIds.file), fileIds().id(bIds.file));
   const auto hits = globalAsyncDataCache()->refreshStats().numHit;
-  scan(first, {11, 13, 17});
-  scan(second, {101, 103, 107});
+  scan(a, {11, 13, 17}, tenant);
+  scan(b, {101, 103, 107}, tenant);
   EXPECT_GT(globalAsyncDataCache()->refreshStats().numHit, hits);
+
+  // A new private file for the same authorized input can reuse the original pages.
+  auto rematerialized = a;
+  rematerialized.file_path = materialization("again");
+  std::filesystem::copy_file(first, rematerialized.file_path);
+  const auto before = globalAsyncDataCache()->refreshStats().numHit;
+  scan(rematerialized, {11, 13, 17}, tenant);
+  EXPECT_GT(globalAsyncDataCache()->refreshStats().numHit, before);
+
+  auto other = a;
+  other.file_system_config = copyFileCacheScope("tenant-b", authority);
+  EXPECT_FALSE(copyFileCacheIds(other, tenant));
+  const auto otherIds = copyFileCacheIds(other, "tenant-b").value();
+  EXPECT_NE(aIds.group, otherIds.group);
+  EXPECT_NE(aIds.file, otherIds.file);
+  scan(other, {11, 13, 17}, "tenant-b");
+  other.file_system_config = copyFileCacheScope(tenant, std::string(32, 'b'));
+  EXPECT_NE(aIds.file, copyFileCacheIds(other, tenant)->file);
+  EXPECT_NE(aIds.group, copyFileCacheIds(other, tenant)->group);
+  scan(other, {11, 13, 17}, tenant);
+  other = a;
+  other.source_snapshot += ":other";
+  EXPECT_NE(aIds.file, copyFileCacheIds(other, tenant)->file);
+  other = a;
+  other.data_object_id = b.data_object_id;
+  EXPECT_NE(aIds.file, copyFileCacheIds(other, tenant)->file);
+  EXPECT_FALSE(copyFileCacheIds(a, ""));
+
+  // A warm cached page cannot replace the new task's digest check, grant or cancellation.
+  {
+    Source denied(pool.get(), type, type);
+    denied.setReadBudget(std::make_shared<Budget>(a.length - 1, tenant));
+    EXPECT_THROW(denied.addSplit(admitted(a)), pangrova::resource::ObjectReadRejected);
+  }
+  {
+    Source stopped(pool.get(), type, type);
+    auto budget = std::make_shared<Budget>(1024 * 1024, tenant);
+    stopped.setReadBudget(budget);
+    stopped.addSplit(admitted(a));
+    budget->requestCancel();
+    ContinueFuture future;
+    EXPECT_THROW(stopped.next(16, future), pangrova::resource::ObjectReadRejected);
+  }
+  {
+    Source cancelled(pool.get(), type, type);
+    cancelled.setReadBudget(std::make_shared<Budget>(1024 * 1024, tenant));
+    cancelled.cancel();
+    EXPECT_THROW(cancelled.addSplit(admitted(a)), std::runtime_error);
+  }
+
+  // Same physical name, original URI, snapshot, authority and byte count. Only the digest changes.
+  auto unpinned = a;
+  unpinned.expected_file_sha256.clear();
+  scan(unpinned, {11, 13, 17}, tenant);
+  ASSERT_EQ(a.length, b.length);
+  std::filesystem::copy_file(second, first, std::filesystem::copy_options::overwrite_existing);
+  {
+    Source stale(pool.get(), type, type);
+    stale.setReadBudget(std::make_shared<Budget>(1024 * 1024, tenant));
+    EXPECT_THROW(stale.addSplit(admitted(a)), pangrova::resource::FileContentError);
+  }
+  scan(unpinned, {101, 103, 107}, tenant);
+  const auto replaced = input(first, a.data_object_id);
+  EXPECT_NE(aIds.file, copyFileCacheIds(replaced, tenant)->file);
+  scan(replaced, {101, 103, 107}, tenant);
+}
+
+TEST_F(RuntimeInitializerTest, ExactParquetRamRangesRequireTheCurrentOriginalVersion) {
+  using namespace pangrova::resource;
+  using pangrova::resource::test::fixture::qualified;
+  NativeRuntimeConfig config;
+  enableTestArtifactCache(config);
+  config.max_memory_bytes = 1024L * 1024 * 1024;
+  initializeVeloxRuntime(config);
+  const auto source = pangrova::split::requireExactSourceIdentity(qualified());
+  class Original final : public ScopedObjectVersionReader {
+   public:
+    void readRange(uint64_t offset, uint64_t count, char* destination,
+        const ScopedRangeReadContext& context) const override {
+      context.beforeCall();
+      ++gets;
+      if (rejectGet) throw ScopedRangeReadError(RangeStatus::TRANSPORT);
+      std::fill_n(destination, count, static_cast<char>('a' + offset % 26));
+    }
+    ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
+      context.beforeCall();
+      ++heads;
+      if (rejectHead) throw ScopedRangeReadError(RangeStatus::AUTHORIZATION);
+      if (onHead) onHead();
+      return {version, size, std::chrono::sys_seconds{std::chrono::seconds{1}}, std::nullopt};
+    }
+    mutable int gets = 0;
+    mutable int heads = 0;
+    std::string version;
+    uint64_t size = 0;
+    std::function<void()> onHead;
+    bool rejectGet = false;
+    bool rejectHead = false;
+  } reader;
+  reader.version = source.provider_version;
+  reader.size = source.size;
+  auto budget = std::make_shared<TaskObjectReadBudget>(1024 * 1024, "tenant");
+  auto cache = ExactParquetRangeCache::forOriginal(source, "tenant", *budget);
+  ASSERT_NE(cache, nullptr);
+  EXPECT_EQ(ExactParquetRangeCache::forOriginal(source, "other", *budget), nullptr);
+  auto otherProvider = pangrova::split::requireExactSourceIdentity(
+      pangrova::resource::test::fixture::qualifiedOss());
+  EXPECT_EQ(ExactParquetRangeCache::forOriginal(otherProvider, "tenant", *budget), nullptr);
+
+  std::array<char, 8192> out;
+  auto read = [&](uint64_t offset, uint64_t length) {
+    out.fill('!');
+    auto attempt = budget->begin(length);
+    ScopedRangeReadContext context;
+    context.deadline = ScopedRangeReadContext::Clock::now() + std::chrono::minutes(1);
+    context.stopped = [&] { return budget->stopped(); };
+    const auto current = [&] {
+      if (context.stopped()) throw ScopedRangeReadError(RangeStatus::REVOKED);
+      if (ScopedRangeReadContext::Clock::now() >= context.deadline) {
+        throw ScopedRangeReadError(RangeStatus::DEADLINE);
+      }
+    };
+    context.beforeCall = [&] {
+      current();
+      attempt.startCall();
+    };
+    cache->read(offset, length, out.data(), reader, *budget, attempt, context, current);
+  };
+  reader.rejectGet = true;
+  EXPECT_THROW(read(1, 8192), ScopedRangeReadError);
+  reader.rejectGet = false;
+  read(1, 8192);
+  EXPECT_EQ(reader.gets, 2);
+  EXPECT_EQ(reader.heads, 0);
+  EXPECT_EQ(budget->snapshot().parquet_range_fill_bytes, 8192);
+  EXPECT_EQ(budget->snapshot().parquet_range_hit_bytes, 0);
+  EXPECT_EQ(out.back(), 'b');
+  // A new task must reserve the entire logical range before consulting a warm entry.
+  budget = std::make_shared<TaskObjectReadBudget>(8191, "tenant");
+  EXPECT_THROW(read(1, 8192), ObjectReadRejected);
+  EXPECT_EQ(reader.heads, 0);
+  budget = std::make_shared<TaskObjectReadBudget>(1024 * 1024, "tenant");
+  cache = ExactParquetRangeCache::forOriginal(source, "tenant", *budget);
+  ASSERT_NE(cache, nullptr);
+  read(1, 8192);
+  EXPECT_EQ(reader.gets, 2);
+  EXPECT_EQ(reader.heads, 1);
+  EXPECT_EQ(budget->snapshot().metadata_calls, 1);
+  EXPECT_EQ(budget->snapshot().payload_calls, 0);
+  EXPECT_EQ(budget->requestedBytes(), 8192);
+  EXPECT_EQ(budget->completedReturnedBytes(), 0);
+  EXPECT_TRUE(std::all_of(out.begin(), out.end(), [](char value) { return value == 'b'; }));
+  read(1, 4096);
+  EXPECT_EQ(out[4096], '!');
+  read(2, 8192);
+  EXPECT_EQ(out.back(), 'c');
+  EXPECT_EQ(reader.gets, 4);
+
+  reader.version = "replacement";
+  EXPECT_THROW(read(1, 8192), ScopedRangeReadError);
+  EXPECT_EQ(out.front(), '!');
+  reader.version = source.provider_version;
+  --reader.size;
+  EXPECT_THROW(read(1, 8192), ScopedRangeReadError);
+  EXPECT_EQ(out.front(), '!');
+  ++reader.size;
+  reader.rejectHead = true;
+  EXPECT_THROW(read(1, 8192), ScopedRangeReadError);
+  EXPECT_EQ(budget->snapshot().parquet_range_hit_bytes, 8192);
+  EXPECT_EQ(budget->snapshot().parquet_range_fill_bytes, 12288);
+  EXPECT_EQ(out.front(), '!');
+  reader.rejectHead = false;
+  reader.onHead = [&] { budget->requestCancel(); };
+  EXPECT_THROW(read(1, 8192), ScopedRangeReadError);
+  EXPECT_EQ(out.front(), '!');
+  EXPECT_EQ(reader.gets, 4);
+  EXPECT_EQ(budget->activeReads(), 0);
 }
 
 // --- Shutdown ---

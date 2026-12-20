@@ -190,6 +190,7 @@ class PaimonRetainedCompactionPagesTest {
         var wrongReceipt = new AtomicBoolean();
         var wrongKind = new AtomicBoolean();
         var qualifiedHistory = new AtomicBoolean();
+        var manifestGrant = new java.util.concurrent.atomic.AtomicReference<MetadataTableKind>();
         var onlyFirstPublished = new AtomicBoolean();
         var pins = new HashMap<PaimonRetainedPublication, SnapshotPinOwner>();
         var authority = new ConnectorQueryAuthority() {
@@ -210,6 +211,7 @@ class PaimonRetainedCompactionPagesTest {
                                 snapshotCatalog));
                     }
                     case "supportsSnapshotHistory" -> qualifiedHistory.get();
+                    case "supportsManifestMetadata" -> manifestGrant.get() == args[1];
                     case "historyPage" -> {
                         assertThat(permits.get()).isPositive();
                         var boundary = (PaimonRetainedPublication) args[1];
@@ -256,7 +258,31 @@ class PaimonRetainedCompactionPagesTest {
         assertThat(reads.getMetadataListing(session, MetadataTableKind.SNAPSHOTS))
                 .contains(new org.pangrova.connector.api.metadata.MetadataTableListing(
                         MetadataTableKind.SNAPSHOTS));
-        assertThat(reads.getMetadataListing(session, MetadataTableKind.FILES)).isEmpty();
+        for (var kind : List.of(MetadataTableKind.FILES, MetadataTableKind.PARTITIONS)) {
+            assertThat(reads.getMetadataListing(session, kind))
+                    .contains(new org.pangrova.connector.api.metadata.MetadataTableListing(kind));
+            assertThatThrownBy(() -> reads.getMetadataTableHandle(session, base, kind))
+                    .isInstanceOf(ConnectorException.class).hasMessageContaining("not qualified");
+        }
+        manifestGrant.set(MetadataTableKind.FILES);
+        var files = reads.getMetadataTableHandle(session, base, MetadataTableKind.FILES);
+        var historical = reads.bindRead(session, files.withTimeTravelSnapshot("1"));
+        assertThat(historical.sourceIdentity()).isEqualTo(first.accepted().reference().readIdentity());
+        assertThat(historical.snapshotId()).hasValue(1);
+        assertThat(reads.getColumnHandles(session, files)).containsKeys("file_path", "record_count");
+        assertThatThrownBy(() -> files.withTimeTravelSnapshot("3")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> reads.getMetadataTableHandle(session, base, MetadataTableKind.PARTITIONS))
+                .isInstanceOf(ConnectorException.class);
+        manifestGrant.set(MetadataTableKind.PARTITIONS);
+        assertThatThrownBy(() -> reads.validateReadBinding(session, historical))
+                .isInstanceOf(ConnectorException.class).hasMessageContaining("not qualified");
+        var partitions = reads.getMetadataTableHandle(session, base, MetadataTableKind.PARTITIONS);
+        var partitionBinding = reads.bindRead(session, partitions.withTimeTravelSnapshot("1"));
+        assertThat(partitionBinding.snapshotId()).hasValue(1);
+        assertThat(partitionBinding.declaration().metadata().columns())
+                .containsExactlyElementsOf(org.apache.paimon.table.system.PartitionsTable.TABLE_TYPE.getFieldNames());
+        reads.validateReadBinding(session, partitionBinding);
+        manifestGrant.set(null);
         assertThatThrownBy(() -> reads.getMetadataTableHandle(session, base, MetadataTableKind.SNAPSHOTS))
                 .isInstanceOf(ConnectorException.class).hasMessageContaining("not qualified");
         qualifiedHistory.set(true);
@@ -317,6 +343,10 @@ class PaimonRetainedCompactionPagesTest {
         qualification.requireInventory(inventory);
         assertThat(qualification.supports(scope, "native-worker", worker, inventory)).isTrue();
         assertThat(qualification.supports(scope, "native-worker", replacement, inventory)).isTrue();
+        for (var kind : List.of(MetadataTableKind.FILES, MetadataTableKind.PARTITIONS)) {
+            var sibling = PaimonSnapshotHistoryQualification.source(upper, kind);
+            assertThat(qualification.supports(sibling, "native-worker", worker, inventory)).isFalse();
+        }
         assertThat(qualification.supports(scope, "another-worker", worker, inventory)).isFalse();
         assertThat(qualification.supports(scope, "native-worker", worker, inventory.toBuilder()
                 .setNativeEngineVersion("different-release").build())).isFalse();

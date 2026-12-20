@@ -67,6 +67,13 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "s3-official-text");
     }
 
+    @Test void ordinaryOssStableMutationReadsAndWritesOnlyTheSignedTarget(@TempDir Path directory)
+            throws Exception {
+        assertThat(System.getProperty("pangrova.e2e.local.isolated-connector-candidate"))
+                .as("OSS mutation requires the actual isolated OSS-linked Native classifier").isEqualTo("true");
+        run(directory, "oss-stable-mutation");
+    }
+
     @Test void ordinaryOssCompactionUsesTwoPackagedNativeWorkers(@TempDir Path directory) throws Exception {
         assertThat(System.getProperty("pangrova.e2e.local.isolated-connector-candidate"))
                 .as("Ordinary OSS compaction must execute against the isolated linked classifier")
@@ -79,21 +86,21 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         var log = directory.resolve("ordinary-native-worker.log");
-        boolean compaction = "oss-compaction".equals(scenario);
+        boolean packaged = "oss-compaction".equals(scenario) || "oss-stable-mutation".equals(scenario);
         var command = new java.util.ArrayList<>(java.util.List.of(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xms128m", "-Xmx768m", "-XX:MaxDirectMemorySize=256m", "-Dio.netty.maxDirectMemory=0",
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", roles.workerClasspath() + File.pathSeparator + test));
-        if (compaction) {
+        if (packaged) {
             for (String property : java.util.List.of("pangrova.e2e.local.lib-dir", "pangrova.e2e.local.native-lib",
                     "pangrova.e2e.local.jar-manifest", "pangrova.e2e.local.isolated-connector-candidate",
                     "pangrova.e2e.dataset.test-source")) {
                 command.add("-D" + property + "=" + java.util.Objects.requireNonNull(System.getProperty(property)));
             }
         }
-        Class<?> launcher = compaction ? PackagedLanceOssCompactionQualification.class
+        Class<?> launcher = packaged ? PackagedLanceOssCompactionQualification.class
                 : scenario.startsWith("s3") ? S3OrdinaryPublicationNativeQualification.class
                         : OrdinaryPublicationNativeQualification.class;
         command.addAll(java.util.List.of(launcher.getName(), directory.toString(), roles.nativeSha256(),
@@ -107,7 +114,7 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         }
         var process = child.start();
         try {
-            assertThat(process.waitFor(compaction ? 16 : 8, TimeUnit.MINUTES)).as("linked original Worker completed").isTrue();
+            assertThat(process.waitFor(packaged ? 16 : 8, TimeUnit.MINUTES)).as("linked original Worker completed").isTrue();
             assertThat(process.exitValue()).withFailMessage(() -> {
                 try (var input = new RandomAccessFile(log.toFile(), "r")) {
                     int size = (int) Math.min(24 * 1024L, input.length());

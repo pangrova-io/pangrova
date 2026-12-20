@@ -767,6 +767,24 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public List<org.pangrova.types.value.TypedRow> executeRetention(ConnectorSession session, String procedureName,
+            Map<String, String> arguments, ConnectorMaintenanceRun run, Runnable requireAuthority) {
+        java.util.Objects.requireNonNull(run);
+        requireAuthority.run();
+        var target = IcebergMaintenanceProcedures.requireTableName(arguments);
+        var id = IcebergMaintenanceProcedures.tableIdentifier(target);
+        var name = new SchemaTableName(id.namespace().toString(), id.name());
+        // The accepted-publication rewrite guard must remain in place. A retention lease is not
+        // a controlled compaction reservation and cannot confer access to enrolled publications.
+        return acceptedPublications.runRewrite(session, name, null,
+                () -> maintenanceProcedures.executeRetention(procedureName, arguments, run, requireAuthority),
+                snapshot -> {
+                    throw new UnsupportedOperationException(procedureName
+                            + " is not supported for an accepted Iceberg table");
+                });
+    }
+
+    @Override
     public List<org.pangrova.types.value.TypedRow> executeCompaction(ConnectorSession session,
             Map<String, String> arguments, ConnectorMaintenanceRun run) {
         return executeMaintenance(session, "compact", arguments, java.util.Objects.requireNonNull(run));

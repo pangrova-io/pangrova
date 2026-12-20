@@ -441,7 +441,7 @@ nested child, or a stale parent cannot acquire this reservation. An interrupted
 parent retains the charge until recovery can retire it after the reader drains.
 Scheduled checks acquire their own capacity under the maintenance term.
 
-When the committed read passes, the write gate also checks a provable integer
+When the committed read passes, the write gate also checks a provable literal
 append. An eligible INSERT has one elected connector PageSink task, one closed
 output manifest and a source-free literal input. The coordinator verifies the
 registered plan digest, execution owner, tenant, principal, target, allocation
@@ -449,13 +449,30 @@ and the Native terminal receipt for the exact fragment in the pending write.
 The verified output handle supplies the column order. Values come from the
 issued plan, never the submitted SQL text or a reported task counter.
 
-The gate accepts an integer virtual table with an optional ordinal projection
-of integer literals, references and widening casts. Limits are 1 MiB of plan
-bytes and 65,536 cells across input, projection and output. Supported checks
-compare signed INTEGER or BIGINT values with columns or integer literals,
-or test a column with `IS NULL` or `IS NOT NULL`. A comparison yielding SQL
-UNKNOWN fails. A failing `ERROR` check stops the entire append before the
-journal records an intent. Candidate values never enter the sample query.
+The gate accepts typed literal rows with an optional ordinal projection.
+It allows signed integer widening and decimal precision widening at the same
+scale. The plan limit is 1 MiB. Input, projection and output together may
+use up to 65,536 cells. Projected strings have a combined limit of 1,048,576
+UTF-16 code units, including repeated fields.
+
+| Output type | Candidate checks |
+|---|---|
+| TINYINT, SMALLINT, INTEGER, BIGINT | Signed comparisons and literal membership |
+| DECIMAL | Exact comparisons and membership at the same scale, without floating-point conversion |
+| BOOLEAN | Boolean expressions, equality, membership and `IS [NOT] TRUE`, `FALSE` or `UNKNOWN` |
+| VARCHAR | Column equality and inequality against a string literal or another VARCHAR column |
+
+Use `IS NULL` and `IS NOT NULL` on any supported column. Use `IN` or `NOT IN`
+with same-type literal lists that may include NULL. Combine supported
+predicates with `AND`, `OR` and `NOT`. The gate checks the entire predicate
+before evaluating any row, up to 32 levels and 128 terms.
+Each comparison, test, logical operator and membership list item costs one term.
+
+SQL UNKNOWN propagates through negation. For example, `id NOT IN (1, NULL)`
+is UNKNOWN for 2, while `id IS NULL OR id > 0` passes for a NULL id.
+Only a final TRUE passes, matching the committed read's `IS NOT TRUE` failure
+count. A failing `ERROR` check stops the entire append before the journal
+records an intent. Candidate values never enter the sample query.
 
 Write-time diagnostics in `quality_check_results.error_message` begin with
 a scope marker even for passing checks. Read `passed` for the outcome.
@@ -467,8 +484,8 @@ The coordinator records the same scope in `write_quality_measured` by query ID.
 | `COMMITTED_ONLY` | Committed rows only. Candidate values were not evaluated |
 
 An existing committed violation retains the committed counts and samples.
-Multiple write tasks, scans, generated columns, non-integer projections,
-unsupported predicates and other write modes also use `COMMITTED_ONLY`.
+Multiple write tasks, scans, generated columns, implicit type conversions,
+unsupported or over-budget predicates and other write modes also use `COMMITTED_ONLY`.
 A missing or inconsistent receipt for an eligible append rejects evaluation.
 A passing append check covers the observed rows and the append input. It does
 not certify other concurrent commits or a future table snapshot.

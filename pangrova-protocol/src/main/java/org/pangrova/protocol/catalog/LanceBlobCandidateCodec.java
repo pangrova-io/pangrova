@@ -180,6 +180,17 @@ public final class LanceBlobCandidateCodec {
                 throw new IllegalArgumentException("Blob APPEND cannot replace an original accepted object");
             }
         }
+        if (selection.hasRetainedFile()) {
+            var file = OriginalRetainedFile.require(selection.getRetainedFile(), stage.getExecutionId(),
+                    stage.getSecurity().getTenantId());
+            var old = parent.orElseThrow();
+            if (selection.hasRetainedMedia() || !stage.getDatasetUri().startsWith("s3://")
+                    || old.snapshot().tableId().equals(file.snapshot().tableId())
+                    || old.snapshot().datasetUri().equals(file.snapshot().datasetUri())
+                    || selection.getInventory().getRows() != old.rows() + 1) {
+                throw new IllegalArgumentException("Retained FILE candidate differs from the original APPEND");
+            }
+        }
         if (selection.hasRetainedMedia()) {
             var media = selection.getRetainedMedia();
             var old = parent.orElseThrow();
@@ -321,12 +332,24 @@ public final class LanceBlobCandidateCodec {
     public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
             LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent,
             Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media) {
+        return selection(candidate, grant, retirement, parent, media, Optional.empty());
+    }
+
+    /** Independently compare the exact appended bytes, without reissuing the retained source read. */
+    public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media,
+            Optional<OriginalRetainedFile> file) {
+        if (file.isPresent() && (media.isPresent() || parent.isEmpty())) {
+            throw new IllegalArgumentException("Retained FILE requires one exclusive APPEND input");
+        }
         var builder = LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
                 .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
                 .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(grant.metadataBytes())
                 .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest());
         parent.ifPresent(value -> builder.setAppendBase(value.wire()));
         media.ifPresent(builder::setRetainedMedia);
+        file.ifPresent(value -> builder.setRetainedFile(value.wire()));
         return new OriginalSelection(builder.build());
     }
 

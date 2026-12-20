@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <unistd.h>
 
@@ -105,6 +107,99 @@ class PaimonFilesMetadataReaderTest : public ::testing::TestWithParam<std::strin
   }
 };
 
+// Minimal Avro object container for nullable and malformed range boundaries.
+// The SQL suite separately compares unmodified SDK snapshots with PartitionsTable.
+std::string deletionRangeContainer() {
+  const std::string schema = R"({"type":"record","name":"entry","fields":[
+    {"name":"_VERSION","type":"int"},{"name":"_KIND","type":"int"},
+    {"name":"_INDEX_TYPE","type":"string"},{"name":"_PARTITION","type":"bytes"},
+    {"name":"_FILE_SIZE","type":"long"},
+    {"name":"_DELETIONS_VECTORS_RANGES","type":{"type":"array","items":{
+      "type":"record","name":"range","fields":[{"name":"f0","type":"string"},
+        {"name":"f1","type":"int"},{"name":"f2","type":"int"},
+        {"name":"_CARDINALITY","type":["null","long"]}]}}}]})";
+  auto encoded = [](uint64_t number) {
+    std::string out;
+    number <<= 1;
+    while (number >= 128) {
+      out.push_back(static_cast<char>((number & 127) | 128));
+      number >>= 7;
+    }
+    out.push_back(static_cast<char>(number));
+    return out;
+  };
+  auto string = [&](const std::string& text) { return encoded(text.size()) + text; };
+  std::string block;
+  for (bool known : {true, false}) {
+    block += encoded(1) + encoded(0) + string("DELETION_VECTORS") + string("partition") + encoded(128);
+    block += encoded(2) + string("one") + encoded(0) + encoded(16) + encoded(1) + encoded(3);
+    block += string("two") + encoded(16) + encoded(16);
+    block += known ? encoded(1) + encoded(2) : encoded(0);
+    block += encoded(0);
+  }
+  const std::string sync(16, 's');
+  return "Obj\x01" + encoded(1) + string("avro.schema") + string(schema) + encoded(0) + sync +
+      encoded(2) + encoded(block.size()) + block + sync;
+}
+
+TEST(PaimonPartitionIndexTest, PreservesUnknownCardinalityAndRejectsChangedInventoryOrSnapshot) {
+  char name[] = "/tmp/pangrova-paimon-index-XXXXXX";
+  ASSERT_NE(mkdtemp(name), nullptr);
+  struct Directory {
+    std::filesystem::path root;
+    ~Directory() {
+      std::error_code ignored;
+      std::filesystem::remove_all(root, ignored);
+    }
+  } dir{name};
+  std::filesystem::create_directory(dir.root / "snapshot");
+  std::filesystem::create_directory(dir.root / "manifest");
+  auto pin = [&](const std::string& path, const std::string& bytes) {
+    std::ofstream file(dir.root / path, std::ios::binary);
+    file << bytes;
+    protocol::v2::PinnedMetadataObject result;
+    result.set_uri("file:" + (dir.root / path).string());
+    result.set_length(bytes.size());
+    result.set_sha256(digest(bytes));
+    return result;
+  };
+  auto pool = pangrova::test::testLeafPool("PaimonPartitionIndex");
+  protocol::v2::PaimonFilesReadContext ctx;
+  *ctx.mutable_snapshot() = pin("snapshot/snapshot-1",
+      R"({"id":1,"schemaId":0,"indexManifest":"index-manifest-a"})");
+  ctx.add_schemas()->set_schema_json(R"({"id":0,"fields":[],"partitionDefaultName":"missing"})");
+  auto* index = ctx.mutable_partition_index();
+  const auto object = pin("manifest/index-manifest-a", deletionRangeContainer());
+  *index->mutable_manifest() = object;
+  index->set_entry_count(2);
+  index->set_range_count(4);
+  auto reader = [&]() {
+    return PaimonFilesMetadataReader(object, 1, ctx.SerializeAsString(),
+        ROW({"data_file_count", "dv_cardinality", "record_count"}, {BIGINT(), BIGINT(), BIGINT()}), pool.get());
+  };
+  auto input = reader();
+  auto known = input.next(1);
+  ASSERT_NE(known, nullptr);
+  EXPECT_EQ(known->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 0);
+  EXPECT_EQ(known->childAt(1)->asFlatVector<int64_t>()->valueAt(0), 5);
+  EXPECT_TRUE(known->childAt(2)->isNullAt(0));
+  auto unknown = input.next(1);
+  ASSERT_NE(unknown, nullptr);
+  EXPECT_TRUE(unknown->childAt(1)->isNullAt(0));
+  EXPECT_EQ(input.next(1), nullptr);
+  index->set_range_count(3);
+  EXPECT_THROW(reader().next(10), std::runtime_error);
+  index->set_range_count(5);
+  EXPECT_THROW(reader().next(10), std::runtime_error);
+  index->set_range_count(4);
+  index->set_snapshot_schema_id(1);
+  EXPECT_THROW(reader(), std::runtime_error);
+  index->set_snapshot_schema_id(0);
+  *ctx.mutable_snapshot() = pin("snapshot/snapshot-1",
+      R"({"id":1,"schemaId":0,"indexManifest":"index-manifest-b"})");
+  EXPECT_THROW(reader(), std::runtime_error);
+}
+
 TEST_P(PaimonFilesMetadataReaderTest, AllTwentyColumnsMatchTheActualSdkIncludingNulls) {
   auto type = allColumns();
   auto input = reader(type);
@@ -157,11 +252,14 @@ TEST_P(PaimonFilesMetadataReaderTest, ProjectsPhysicalPartitionGroupingFromTheRe
   auto schema = folly::parseJson(context.schemas(0).schema_json());
   schema["partitionDefaultName"] = "missing";
   context.mutable_schemas(0)->set_schema_json(folly::toJson(schema));
-  auto input = reader(ROW({"partition_identity", "partition_label", "total_buckets", "file_path"},
-      {VARBINARY(), VARCHAR(), INTEGER(), VARCHAR()}));
+  auto input = reader(ROW({"partition_identity", "partition_label", "total_buckets", "file_path",
+      "data_file_count", "dv_cardinality"},
+      {VARBINARY(), VARCHAR(), INTEGER(), VARCHAR(), BIGINT(), BIGINT()}));
   std::unordered_map<std::string, std::string> groups;
   size_t count = 0;
   while (auto batch = input.next(1)) {
+    EXPECT_EQ(batch->childAt(4)->asFlatVector<int64_t>()->valueAt(0), 1);
+    EXPECT_EQ(batch->childAt(5)->asFlatVector<int64_t>()->valueAt(0), 0);
     const auto raw = batch->childAt(0)->asFlatVector<StringView>()->valueAt(0).str();
     const auto label = batch->childAt(1)->asFlatVector<StringView>()->valueAt(0).str();
     const auto uri = batch->childAt(3)->asFlatVector<StringView>()->valueAt(0).str();

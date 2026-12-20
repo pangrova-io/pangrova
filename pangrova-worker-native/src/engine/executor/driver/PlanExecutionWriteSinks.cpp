@@ -716,7 +716,7 @@ void drainOutputToRetainedLanceInput(
       {directory, lance::blob_input::kMaxRows, 64ULL * 1024 * 1024 - 64 * 1024,
        std::min(static_cast<uint64_t>(spillPolicy.max_bytes),
                 static_cast<uint64_t>(task.resource_limit.max_object_store_write_bytes)),
-       lance::blob_input::kMaxInputs, stopped});
+       lance::blob_input::kMaxInputs, stopped, admission.retained_file_path});
 
   // Whole cohort issuance is already durable before this task runs. The
   // original attempt-local owner retains each actual provider ACK before

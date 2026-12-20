@@ -61,6 +61,12 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void exactParquetRangesAreReusedWithAnIndependentAdmissionOnEveryScan(@TempDir Path reports)
+            throws Exception {
+        verifyInstalledFormats(reports, Fleet.RANGES);
+    }
+
+    @Test
     void scalarIndexReusesExactBaseMappingsAfterAnAppend(@TempDir Path reports) throws Exception {
         verifyInstalledFormats(reports, Fleet.REFRESH, IndependentLocalProcesses::enableIcebergScalarRefresh);
     }
@@ -132,7 +138,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX, REFRESH }
+    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX, REFRESH, RANGES }
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
         verifyInstalledFormats(reports, fleet, ignored -> { });
@@ -186,6 +192,20 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 var empty = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                 assertThat(empty.initial()).isTrue();
                 verifySdk(endpoint, catalog.properties(), empty);
+                if (fleet == Fleet.RANGES) {
+                    var random = new java.util.SplittableRandom(741);
+                    var values = random.longs(960, 1L << 52, 1L << 61).boxed().toArray(Long[]::new);
+                    try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                        sql.execute("INSERT INTO lake.db.docs VALUES " + java.util.Arrays.stream(values)
+                                .map(id -> "(" + id + ")").collect(java.util.stream.Collectors.joining(",")));
+                        var head = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                        var files = verifySdk(endpoint, catalog.properties(), head, values);
+                        assertThat(files).hasSize(1);
+                        java.util.Arrays.sort(values);
+                        verifyWarmReads(processes, sql, head.identity().snapshot(), values);
+                    }
+                    return;
+                }
                 if (fleet == Fleet.RECOVERY || fleet == Fleet.FINAL_PAGE) {
                     Long[] ids = {3L, 5L, 7L, 11L, 13L, 17L, 19L};
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
@@ -441,6 +461,44 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 assertThat(rows.next()).isFalse();
             }
         }
+    }
+
+    private static void verifyWarmReads(IndependentLocalProcesses processes, java.sql.Statement sql,
+            long snapshot, Long[] expected) throws Exception {
+        var client = sql.getConnection().unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+        var filled = new java.util.HashSet<String>();
+        long reused = 0;
+        // With two physical Workers and one immutable file, at least one scan revisits a Worker.
+        for (int pass = 0; pass < 3; pass++) {
+            verifySql(sql, " FOR VERSION AS OF " + snapshot, expected);
+            var query = sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
+                    .lastAcceptedSubmission().orElseThrow().queryId();
+            org.awaitility.Awaitility.await().atMost(30, TimeUnit.SECONDS)
+                    .until(() -> Boolean.TRUE.equals(processes.status(query).drained()));
+            var profile = client.queryDiagnostics().profile(query,
+                    org.pangrova.client.http.enums.QueryProfileSource.CURRENT_COORDINATOR);
+            var cold = new java.util.HashSet<String>();
+            for (var attempt : profile.taskAttempts()) {
+                if (!(attempt.get("nativeObjectReads") instanceof Map<?, ?> reads)) continue;
+                var worker = (String) attempt.get("workerId");
+                long fill = ((Number) reads.get("parquetRangeFillBytes")).longValue();
+                long hit = ((Number) reads.get("parquetRangeHitBytes")).longValue();
+                if (fill + hit == 0) continue;
+                assertThat(((Number) reads.get("requestedBytes")).longValue()).isGreaterThanOrEqualTo(fill + hit);
+                assertThat(((Number) reads.get("returnedBytes")).longValue()).isGreaterThanOrEqualTo(fill);
+                if (fill > 0) cold.add(worker);
+                if (hit > 0 && filled.contains(worker)) {
+                    assertThat(((Number) reads.get("metadataCalls")).longValue()).isPositive();
+                    reused += hit;
+                }
+                org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
+                        "Iceberg profile query={} snapshot={} worker={} fill={} hit={}",
+                        query, snapshot, worker, fill, hit);
+            }
+            filled.addAll(cold);
+        }
+        assertThat(filled).isNotEmpty();
+        assertThat(reused).isGreaterThanOrEqualTo(4096);
     }
 
     private static void verifySql(java.sql.Statement sql, String version, Long... expected) throws Exception {

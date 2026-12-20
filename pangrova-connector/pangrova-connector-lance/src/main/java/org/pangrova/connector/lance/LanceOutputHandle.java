@@ -79,7 +79,7 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
         validateMode(allocation, mode);
         if (allocation.operation().updatesStableRows() && (ordinaryLimits == null
                 || ordinaryBaseManifestRevision == null || !table.supportsStableRowUpdate())) {
-            throw new IllegalArgumentException("Stable row replacement requires an exact ordinary S3 parent");
+            throw new IllegalArgumentException("Stable row replacement requires an exact ordinary remote parent");
         }
         if (originalInput != null) {
             LanceManagedBlobDeclaration.requireInput(table, allocation, originalInput);

@@ -64,7 +64,7 @@ public final class NativeScalarIndexReadCodec {
                 .setMetadataBudgetBytes(Math.min(limits.metadataBytes(),
                         NativeDatasetReadReceiptPort.MAX_INDEX_METADATA_BYTES))
                 .setManifestOnly(NativeDatasetReadReceiptCodec.encodeSelected(snapshot, original, List.of()));
-        if (profile != NativeScalarIndexReadProfile.SINGLE) request.setMaxIndexContributors(2);
+        if (profile != NativeScalarIndexReadProfile.SINGLE) request.setMaxIndexContributors(profile.contributors());
         if (profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL) request.setExactResidual(true);
         var result = request.build();
         requirePlan(result, catalog, profile);
@@ -364,7 +364,8 @@ public final class NativeScalarIndexReadCodec {
 
     private static void requireLimit(NativeScalarIndexReadProfile profile, LanceScalarIndexReadPlanRequest request) {
         boolean multi = profile != NativeScalarIndexReadProfile.SINGLE;
-        if (request.hasMaxIndexContributors() != multi || (multi && request.getMaxIndexContributors() != 2)
+        if (request.hasMaxIndexContributors() != multi
+                || (multi && request.getMaxIndexContributors() != profile.contributors())
                 || request.getExactResidual() != (profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL)) {
             throw invalid("Scalar plan contributor count differs from its original read profile");
         }
@@ -379,10 +380,15 @@ public final class NativeScalarIndexReadCodec {
         if (profile == NativeScalarIndexReadProfile.SINGLE) {
             return single.size() == 16 && contributors.isEmpty();
         }
-        return single.isEmpty() && contributors.size() == 2
-                && contributors.stream().allMatch(value -> value.size() == 16)
-                && ByteString.unsignedLexicographicalComparator().compare(
-                        contributors.get(0), contributors.get(1)) < 0;
+        if (!single.isEmpty() || contributors.size() != profile.contributors()) return false;
+        var order = ByteString.unsignedLexicographicalComparator();
+        for (int i = 0; i < contributors.size(); i++) {
+            var current = contributors.get(i);
+            if (current.size() != 16 || i > 0 && order.compare(contributors.get(i - 1), current) >= 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static IllegalArgumentException invalid(String message) { return new IllegalArgumentException(message); }

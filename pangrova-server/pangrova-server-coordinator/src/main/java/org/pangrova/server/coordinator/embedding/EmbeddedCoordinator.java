@@ -100,11 +100,31 @@ public final class EmbeddedCoordinator implements AutoCloseable {
     @org.pangrova.common.api.annotation.Internal
     public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
             Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
-            TrustedCoordinatorRelease release) {
+            TrustedCoordinatorRelease release, String... retainedFileArguments) {
         validator().validate(configuration);
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
-        return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config, paimon, iceberg,
-                release));
+        var bootstrap = PangrovaCoordinatorMain.configuredBootstrap(configuration, config, paimon, iceberg, release);
+        if (retainedFileArguments.length != 0) {
+            try {
+                PangrovaCoordinatorMain.configureRetainedStageFile(retainedFileArguments, bootstrap);
+            } catch (java.io.IOException | java.security.GeneralSecurityException | java.net.URISyntaxException e) {
+                throw new IllegalStateException("Cannot qualify the retained FILE deployment", e);
+            }
+        }
+        return start(config, bootstrap);
+    }
+
+    /** Consumes and closes the authentication request. The original write query selects and pins the FILE. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.concurrent.CompletionStage<org.pangrova.query.api.submission.QuerySubmissionResult>
+            submitRetainedStageFileInsert(String queryId, String sql, AuthenticationRequest authentication,
+                    org.pangrova.connector.api.metadata.table.QualifiedTableName target,
+                    org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits,
+                    org.pangrova.connector.api.metadata.table.QualifiedTableName source, long version,
+                    String membershipId, String field, org.pangrova.filesystem.api.blob.ExactManagedFileReference file,
+                    String destinationColumn) {
+        return bootstrap.submitRetainedStageFileInsert(queryId, sql, authentication, target, limits,
+                source, version, membershipId, field, file, destinationColumn);
     }
 
     /** Only an installed independent history reader supplies this private original Dataset owner. */

@@ -37,8 +37,9 @@ public final class LanceBlobStageControlCodec {
                         .getDigest()))) {
             throw new IllegalArgumentException("Blob stage control differs from its originally issued input");
         }
-        if (prepare && request.getInput().getAllocation().hasRetainedMedia()
-                && !request.getInput().hasAppendBase()) {
+        if (prepare && !request.getInput().hasAppendBase()
+                && (request.getInput().getAllocation().hasRetainedMedia()
+                        || request.getInput().getAllocation().hasRetainedFile())) {
             throw new IllegalArgumentException("Original retained Blob requires its exact APPEND parent");
         }
         if (prepare && request.getInput().hasAppendBase()) {
@@ -49,6 +50,16 @@ public final class LanceBlobStageControlCodec {
                     || request.getInput().getRows() <= 0
                     || request.getInput().getRows() > LanceBlobAppendParent.MAX_ROWS - parent.rows()) {
                 throw new IllegalArgumentException("Blob APPEND stage differs from its original accepted parent");
+            }
+            if (request.getInput().getAllocation().hasRetainedFile()) {
+                var input = request.getInput();
+                OriginalArrowInputAllocationCodec.requireFileAllocation(input.getAllocation(), parent.snapshot(),
+                        request.getExecutionId(), request.getSecurity().getTenantId());
+                long bytes = input.getAllocation().getRetainedFile().getRevision().getSizeBytes();
+                if (input.getRows() != 1 || input.getWinnersCount() != 1 || input.getInputObjectBytes() <= 0
+                        || input.getStageBytes() < Math.addExact(input.getInputObjectBytes(), bytes)) {
+                    throw new IllegalArgumentException("Retained FILE requires its singleton stage budget");
+                }
             }
             if (request.getInput().getAllocation().hasRetainedMedia()) {
                 NativeLanceBlobCodec.requireOriginalStageInput(request.getInput(), request.getCatalog(),

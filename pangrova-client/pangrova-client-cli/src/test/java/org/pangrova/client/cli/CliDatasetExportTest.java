@@ -13,6 +13,7 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -37,6 +38,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Actual CLI parser, local HTTP and Flight SDK, and completed local Arrow publication. */
 class CliDatasetExportTest {
@@ -84,11 +86,147 @@ class CliDatasetExportTest {
         }
     }
 
+    @Test
+    void physicalDiscoveryAndReadOptionsNeverSelectAnArbitraryPositionOrLogicalOrdinal() {
+        var start = new DatasetPhysicalCheckpoint(DIGEST, "b".repeat(64), -1, false);
+        var advanced = new DatasetPhysicalCheckpoint(DIGEST, "b".repeat(64), 5, false);
+        var base = List.of("--dataset-catalog", "lake", "--dataset-schema", "training",
+                "--dataset-name", "samples", "--dataset-version", "7");
+        var discovery = new ArrayList<>(base);
+        discovery.addAll(List.of("--dataset-action", "physical-members", "--dataset-member-limit", "1",
+                "--dataset-member-after", start.token()));
+        PangrovaCli.parseArgs(discovery.toArray(String[]::new));
+        discovery.set(discovery.size() - 1, advanced.token());
+        assertThatThrownBy(() -> PangrovaCli.parseArgs(discovery.toArray(String[]::new)))
+                .isInstanceOf(IllegalArgumentException.class);
+        var read = new ArrayList<>(base);
+        read.addAll(List.of("--dataset-action", "physical-page", "--dataset-columns", "[\"id\"]",
+                "--dataset-output", "data.arrow", "--dataset-checkpoint-out", "candidate.json",
+                "--dataset-page-rows", "2", "--dataset-member", start.token()));
+        PangrovaCli.parseArgs(read.toArray(String[]::new));
+        read.set(read.size() - 1, advanced.token());
+        assertThatThrownBy(() -> PangrovaCli.parseArgs(read.toArray(String[]::new)))
+                .isInstanceOf(IllegalArgumentException.class);
+        read.set(read.size() - 1, start.token());
+        read.addAll(List.of("--dataset-start", "1", "--dataset-stop", "4"));
+        assertThatThrownBy(() -> PangrovaCli.parseArgs(read.toArray(String[]::new)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void independentPagesResumeTheOriginalRangeAndAdvanceOnlyAfterClose() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            Path first = directory.resolve("first.json");
+            Path second = directory.resolve("second.json");
+            Path finalPage = directory.resolve("final.json");
+            var page = page(fixture, null, first, 1, 6, "1", true);
+            assertThat(page.path("start").asLong()).isEqualTo(1);
+            assertThat(page.path("nextPosition").asLong()).isEqualTo(2);
+            assertThat(page.path("complete").booleanValue()).isFalse();
+            assertThat(page.path("fullObjectBytes").asLong()).isEqualTo(1024);
+            assertThat(page.path("objectCount").asInt()).isEqualTo(1);
+            assertThat(page.path("checkpointSha256").asText()).isEqualTo(
+                    Sha256Digests.sha256Hex(Files.readAllBytes(first)));
+            assertIpc(data(first), List.of(1L));
+            String saved = Files.readString(first);
+            var cursor = JsonMapperFactory.reader().readTree(saved);
+            assertThat(cursor.path("checkpoint_version").asInt()).isEqualTo(2);
+            assertThat(cursor.path("next_position").asLong()).isEqualTo(2);
+            assertThat(cursor.path("range").path("start").asLong()).isEqualTo(1);
+            assertThat(cursor.path("range").path("stop").asLong()).isEqualTo(6);
+            assertThat(saved).doesNotContain("dataset-export-fixture", "ticket", "endpoint");
+            LocalReceiptStore.requirePrivate(first);
+            LocalReceiptStore.requirePrivate(data(first));
+            page = page(fixture, first, second, 1, 6, Long.toString(Long.MAX_VALUE), true);
+            assertThat(page.path("start").asLong()).isEqualTo(2);
+            assertThat(page.path("nextPosition").asLong()).isEqualTo(4);
+            assertThat(Files.readString(first)).isEqualTo(saved);
+            assertIpc(data(second), List.of(2L, 3L));
+            page = page(fixture, second, finalPage, 1, 6, "3", true);
+            assertThat(page.path("nextPosition").asLong()).isEqualTo(6);
+            assertThat(page.path("complete").asBoolean()).isTrue();
+            assertIpc(data(finalPage), List.of(4L, 5L));
+            assertThat(fixture.events).containsExactly(
+                    "GET", "PLAN", "OPEN", "FLIGHT", "STATUS", "CLOSE",
+                    "GET", "PLAN", "OPEN", "FLIGHT", "STATUS", "CLOSE",
+                    "GET", "PLAN", "OPEN", "FLIGHT", "STATUS", "CLOSE");
+            fixture.events.clear();
+            page(fixture, finalPage, directory.resolve("extra.json"), 1, 6, "1", false);
+            assertThat(fixture.events).containsExactly("GET");
+        }
+    }
+
+    @Test
+    void refusesChangedBoundsCheckpointAndExistingDestinationBeforePlanning() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            Path first = directory.resolve("checkpoint.json");
+            Path absent = directory.resolve("resume.json");
+            page(fixture, null, first, 1, 6, "1", true);
+            fixture.events.clear();
+            page(fixture, first, absent, 2, 6, "1", false);
+            page(fixture, first, absent, 1, 5, "1", false);
+            String saved = Files.readString(first);
+            Files.writeString(first, saved.replace(DIGEST, "b".repeat(64)));
+            page(fixture, first, absent, 1, 6, "1", false);
+            Files.writeString(first, saved.replace("[\"id\",\"payload\"]", "[\"payload\",\"id\"]"));
+            page(fixture, first, absent, 1, 6, "1", false);
+            Files.writeString(first, saved);
+            Files.writeString(absent, "existing candidate");
+            run(fixture, data(absent), "page", List.of("--dataset-start", "1", "--dataset-stop", "6",
+                    "--dataset-checkpoint-in", first.toString(), "--dataset-checkpoint-out", absent.toString()), false);
+            assertThat(Files.readString(absent)).isEqualTo("existing candidate");
+            assertThat(data(absent)).doesNotExist();
+            assertThat(fixture.events).containsOnly("GET");
+            try (var files = Files.list(directory)) {
+                assertThat(files.toList()).containsExactlyInAnyOrder(first, data(first), absent);
+            }
+        }
+    }
+
+    @Test
+    void pageRequiresMaterializationAndCompleteReadLifecycle() throws Exception {
+        Path checkpoint = directory.resolve("incomplete.json");
+        try (var fixture = new Fixture(false)) {
+            page(fixture, null, checkpoint, 1, 6, "1", false);
+            assertThat(fixture.events).containsExactly("GET");
+        }
+        try (var fixture = new Fixture(true)) {
+            fixture.rejectClose = true;
+            page(fixture, null, checkpoint, 1, 6, "1", false);
+            assertThat(fixture.events).containsExactly("GET", "PLAN", "OPEN", "FLIGHT", "STATUS", "CLOSE");
+            try (var files = Files.list(directory)) {
+                assertThat(files.toList()).isEmpty();
+            }
+        }
+    }
+
+    private static Path data(Path checkpoint) {
+        return checkpoint.resolveSibling(checkpoint.getFileName() + ".arrow");
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode page(Fixture fixture, Path previous, Path candidate,
+            int start, int stop, String limit, boolean success) throws IOException {
+        var options = new ArrayList<>(List.of("--dataset-start", Integer.toString(start), "--dataset-stop",
+                Integer.toString(stop), "--dataset-page-rows", limit, "--dataset-checkpoint-out", candidate.toString()));
+        if (previous != null) options.addAll(List.of("--dataset-checkpoint-in", previous.toString()));
+        var result = run(fixture, data(candidate), "page", options, success);
+        if (!success) {
+            assertThat(candidate).doesNotExist();
+            assertThat(data(candidate)).doesNotExist();
+        }
+        return result;
+    }
+
     private static com.fasterxml.jackson.databind.JsonNode execute(Fixture fixture, Path output, List<String> range)
             throws IOException {
+        return run(fixture, output, "export", range, true);
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode run(Fixture fixture, Path output, String action,
+            List<String> range, boolean expectSuccess) throws IOException {
         var args = new ArrayList<>(List.of("--host", "127.0.0.1", "--port",
                 Integer.toString(fixture.rest.getAddress().getPort()), "--token", "dataset-export-fixture",
-                "--query-timeout", "10s", "--dataset-action", "export", "--dataset-catalog", "lake",
+                "--query-timeout", "10s", "--dataset-action", action, "--dataset-catalog", "lake",
                 "--dataset-schema", "training", "--dataset-name", "samples", "--dataset-version", "7",
                 "--dataset-output", output.toString()));
         args.addAll(range);
@@ -98,6 +236,11 @@ class CliDatasetExportTest {
                 var out = new PrintStream(stdout, true, StandardCharsets.UTF_8);
                 var err = new PrintStream(stderr, true, StandardCharsets.UTF_8)) {
             int result = PangrovaCli.execute(args.toArray(String[]::new), input, out, err);
+            if (!expectSuccess) {
+                assertThat(result).isNotZero();
+                assertThat(stdout.size()).isZero();
+                return null;
+            }
             assertThat(result).as(stderr.toString(StandardCharsets.UTF_8)).isZero();
         }
         return JsonMapperFactory.reader().readTree(stdout.toByteArray());
@@ -125,6 +268,7 @@ class CliDatasetExportTest {
 
     private static final class Fixture implements AutoCloseable {
         private final boolean materialized;
+        private volatile boolean rejectClose;
         private final RootAllocator allocator = new RootAllocator(4L * 1024 * 1024);
         private final FlightServer flight;
         private final HttpServer rest;
@@ -156,7 +300,7 @@ class CliDatasetExportTest {
                 assertThat(path).isEqualTo("/v1/training-datasets/reads/" + page.id());
                 assertThat(page.sent().get()).isTrue();
                 events.add("CLOSE");
-                exchange.sendResponseHeaders(204, -1);
+                exchange.sendResponseHeaders(rejectClose ? 409 : 204, -1);
                 exchange.close();
                 return;
             }

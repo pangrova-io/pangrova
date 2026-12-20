@@ -66,13 +66,15 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
     }
 
     @Override public boolean supportsStableRowUpdate() { return stableIdentityProjection(); }
-    @Override public boolean supportsStableRowTake() { return stableIdentityProjection(); }
+    @Override public boolean supportsStableRowTake() { return publishedOrdinaryS3() && stableIdentityProjection(); }
 
     private boolean stableIdentityProjection() {
-        return publishedOrdinaryS3()
+        // Shape eligibility is separate from the operation-specific role checked at allocation.
+        return requiresStableRowIdentity()
                 && LanceOutputHandle.schemaProfile(datasetUri, properties, columns)
                         == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
-                && columns.stream().noneMatch(column -> "$pangrova$stable_row_id".equalsIgnoreCase(column.name()));
+                && columns.stream().noneMatch(column ->
+                        ConnectorTableHandle.STABLE_ROW_ID.equalsIgnoreCase(column.name()));
     }
 
     @Override public DeleteMutationMode plannedDeleteMode() {

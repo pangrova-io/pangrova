@@ -32,6 +32,31 @@ class TaskAdmissionRegistryTest {
     private static final Clock NOW = Clock.fixed(Instant.ofEpochMilli(1000), ZoneOffset.UTC);
 
     @Test
+    void retainedFileTransferRequiresTheExactLiveNativeReservationBeforeHandoff() {
+        var clock = new AdmissionClock(1000);
+        var registry = new TaskAdmissionRegistry(3, clock);
+        var task = request("file-task", 2000);
+        var seal = sealRequest(task);
+        assertThatThrownBy(() -> registry.requireActiveRetainedFileCopy(seal))
+                .isInstanceOf(IllegalStateException.class);
+        var reservation = registry.reserve(task, "file-worker");
+        registry.requireActiveRetainedFileCopy(seal);
+        assertThatThrownBy(() -> registry.requireActiveRetainedFileCopy(
+                seal.toBuilder().setDeadlineEpochMs(2100).build())).isInstanceOf(TaskAdmissionException.class);
+        assertThat(registry.seal(seal, true).noOwnerExited()).isFalse();
+        assertThatThrownBy(() -> registry.requireActiveRetainedFileCopy(seal))
+                .isInstanceOf(IllegalStateException.class);
+        reservation.rejectedBeforeOwnership(new IllegalStateException("Provider joined after cancellation"));
+        assertThat(registry.seal(seal, true).noOwnerExited()).isTrue();
+
+        var second = request("second-file", 2000);
+        registry.reserve(second, "other-worker");
+        clock.time.set(2000);
+        assertThatThrownBy(() -> registry.requireActiveRetainedFileCopy(sealRequest(second)))
+                .isInstanceOf(TaskAdmissionException.class);
+    }
+
+    @Test
     void inFlightCountIncludesSetupAndTerminalCleanupAndExcludesReplays() {
         var registry = new TaskAdmissionRegistry(3, NOW);
         var task = request("task", 2000).toBuilder().setAttempt(TaskAttemptId.newBuilder().setTaskId("task")

@@ -64,6 +64,8 @@ TaskObjectReadBudget::Attempt::~Attempt() {
   }
   counts.failed_calls += calls_ - completed_calls_;
   counts.returned_bytes += returned_bytes_;
+  counts.parquet_range_hit_bytes += range_hit_bytes_;
+  counts.parquet_range_fill_bytes += range_fill_bytes_;
   counts.cache_evictions += evictions_;
   switch (lookup_) {
     case Lookup::HIT:

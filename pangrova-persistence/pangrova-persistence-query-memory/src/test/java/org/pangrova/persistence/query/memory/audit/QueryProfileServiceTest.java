@@ -113,10 +113,10 @@ class QueryProfileServiceTest {
         var auditService = new QueryAuditService(store);
         var metric = new OperatorStatsSource.Metric(
                 "TableScan", "node-1", 100, 50, 200, 100, 2_000_000, 3_000_000, 4096, 0,
-                1_500_000, 0, 0, 300_000, 1_200_000);
+                1_500_000, 0, 0, 300_000, 1_200_000, List.of());
         var attempt = new OperatorStatsSource.Attempt(2, 1, 4, 0, "task-1", "worker-1",
                 "FINISHED", 7, 3L, 2L, 1L, List.of(metric),
-                new OperatorStatsSource.ObjectReads(160, 128, 2, 1, 1, 4, 1, 144), null,
+                new OperatorStatsSource.ObjectReads(160, 128, 2, 1, 1, 4, 1, 144, 32, 96), null,
                 new OperatorStatsSource.ArtifactCache(1, 2, 64, 120, 0, 0));
         var service = new QueryProfileService(auditService, queryId -> List.of(attempt));
 
@@ -183,6 +183,6 @@ class QueryProfileServiceTest {
     private static OperatorStatsSource.Metric metric(String type, String nodeId, long cpuNanos,
             long spillBytes) {
         return new OperatorStatsSource.Metric(type, nodeId, 1, 1, 4, 4, cpuNanos, 700, 4, spillBytes,
-                0, 0, 0, 0, 0);
+                0, 0, 0, 0, 0, List.of());
     }
 }

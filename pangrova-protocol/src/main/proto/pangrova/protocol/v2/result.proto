@@ -266,6 +266,32 @@ message OperatorStats {
   uint64 wait_for_consumer_nanos = 14;
   uint64 wait_for_split_nanos = 15;
   uint64 wait_for_connector_nanos = 16;
+  repeated JvmFunctionStats jvm_functions = 17;
+}
+
+// Only completed callbacks are counted. No function names, inputs or credentials.
+message JvmFunctionStats {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    SCALAR = 1;
+    BATCH = 2;
+    GOVERNED = 3;
+  }
+  Kind kind = 1;
+  uint64 batches = 2;
+  uint64 rows = 3;
+  uint64 decode_nanos = 4;
+  uint64 box_nanos = 5;
+  uint64 prepare_nanos = 6;
+  uint64 wrap_nanos = 7;
+  uint64 invoke_nanos = 8;
+  uint64 normalize_nanos = 9;
+  // Sum of physical provider intervals within invocation. These can overlap.
+  uint64 transport_nanos = 10;
+  uint64 write_nanos = 11;
+  uint64 copied_bytes = 12;
+  // Present only when every batch reported callback-thread allocation.
+  optional uint64 allocated_bytes = 13;
 }
 
 message NativeTaskStats {
@@ -368,6 +394,9 @@ message NativeObjectReadStats {
   uint64 s3_sdk_retries = 7;
   // Bytes delivered to the S3 HTTP body callback. Headers and framing are excluded.
   uint64 s3_response_body_bytes = 8;
+  // Original-version Parquet RAM pages only, separate from the artifact cache.
+  uint64 parquet_range_hit_bytes = 9;
+  uint64 parquet_range_fill_bytes = 10;
 }
 
 // Worker monotonic offsets from opening the exact Flight reader. A first

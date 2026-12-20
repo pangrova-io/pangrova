@@ -63,6 +63,12 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedIcebergEqualityMember(
   return openOriginalGroupMember(dependency ? group.dependency(*dependency) : group.data(), group.storage());
 }
 
+std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonManifestReader(
+    const split::ExactSourceReadContext& context) {
+  if (!context.storage) throw std::invalid_argument("Paimon manifest requires its original storage owner");
+  return openOriginalGroupMember(split::requirePaimonManifestIdentity(context.split), *context.storage);
+}
+
 std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(
     const split::ExactSourceReadContext& context) {
   if (!context.storage) throw std::invalid_argument("Exact Paimon vector requires its original storage owner");

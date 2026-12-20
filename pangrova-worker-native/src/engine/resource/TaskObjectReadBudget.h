@@ -45,6 +45,8 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     uint64_t s3_sdk_attempts = 0;
     uint64_t s3_sdk_retries = 0;
     uint64_t s3_response_body_bytes = 0;
+    uint64_t parquet_range_hit_bytes = 0;
+    uint64_t parquet_range_fill_bytes = 0;
     uint64_t cache_hit_bytes = 0;
     uint64_t cache_miss_bytes = 0;
     uint64_t cache_hits = 0;
@@ -72,6 +74,10 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
       lookup_ = downloaded ? Lookup::MISS : Lookup::HIT;
       artifact_bytes_ = bytes;
     }
+    // Publish only ranges fully copied and admitted under this attempt.
+    void parquetRangeServed(uint64_t bytes, bool filled) noexcept {
+      (filled ? range_fill_bytes_ : range_hit_bytes_) += bytes;
+    }
     void artifactEvicted() noexcept { ++evictions_; }
     void artifactRejected() noexcept { lookup_ = Lookup::REJECTED; }
     // One whole-file prospective allowance, consumed exactly once by its
@@ -90,6 +96,8 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     uint64_t returned_bytes_ = 0;
     enum class Lookup { NONE, HIT, MISS, REJECTED };
     Lookup lookup_ = Lookup::NONE;
+    uint64_t range_hit_bytes_ = 0;
+    uint64_t range_fill_bytes_ = 0;
     uint64_t artifact_bytes_ = 0;
     uint64_t evictions_ = 0;
   };

@@ -135,6 +135,20 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
     }
 
+    /** Verify a dedicated OSS stable-row proof without admitting a general replacement or read deployment. */
+    public static VerifiedRole verifiedLanceOssStableMutation(Path key, Path manifest, Path coordinator)
+            throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.LANCE_OSS_STABLE_ROW_MUTATION;
+        return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
+    }
+
+    /** The Worker verifies its own binary before admitting a signed stable target scan. */
+    public static VerifiedRole verifiedLanceOssStableMutationWorker(Path key, Path manifest, Path coordinator,
+            Path worker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.LANCE_OSS_STABLE_ROW_MUTATION;
+        return verify(key, manifest, coordinator, Optional.of(worker), Set.of(role)).get(role);
+    }
+
     /** Verifies one retained FILE query proof against the live Worker/Coordinator artifacts. */
     public static VerifiedRole verifiedRetainedStageFile(Path key, Path manifest, Path coordinator,
             Optional<Path> runningWorker) throws IOException, GeneralSecurityException {

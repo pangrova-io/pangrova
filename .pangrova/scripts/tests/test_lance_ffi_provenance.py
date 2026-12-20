@@ -41,6 +41,7 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
             self.write(self.crate / name, name)
         self.transport = self.native / "filesystem-transport"
         self.write(self.transport / "Cargo.toml", "transport manifest")
+        self.write(self.transport / "build.rs", "canonical transport protocol")
         self.write(self.transport / "src/lib.rs", "format-neutral transport")
         self.header = self.crate / "include/lance_c_ffi.h"
         self.write(self.header, HEADER)
@@ -100,6 +101,8 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         transport = "pangrova-worker-native/filesystem-transport"
         self.assertEqual(captured[f"{transport}/Cargo.toml"],
                          PROVENANCE.digest(self.transport / "Cargo.toml"))
+        self.assertEqual(captured[f"{transport}/build.rs"],
+                         PROVENANCE.digest(self.transport / "build.rs"))
         self.assertEqual(captured[f"{transport}/src/lib.rs"],
                          PROVENANCE.digest(self.transport / "src/lib.rs"))
 

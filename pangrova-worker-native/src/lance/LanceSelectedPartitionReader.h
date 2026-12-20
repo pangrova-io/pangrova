@@ -141,16 +141,19 @@ class LanceSelectedPartitionReader final {
         receipts.physical_projection_size() == 0) {
       throw std::invalid_argument("Selected scalar lacks its bounded original receipt cohort");
     }
-    const bool exactTwo = !selection.contributor_uuids().empty();
+    const bool multi = !selection.contributor_uuids().empty();
     const bool exactResidual = !selection.residual_coverage_sha256().empty();
-    if ((exactResidual && (!exactTwo || selection.residual_coverage_sha256().size() != 32)) ||
+    if ((exactResidual && (selection.contributor_uuids_size() != 2 ||
+        selection.residual_coverage_sha256().size() != 32)) ||
         exactResidual != storage.qualified_lance_scalar_read().exact_residual()) {
       throw std::invalid_argument("Selected residual scalar differs from its original Worker-local qualification");
     }
-    if (exactTwo && (selection.contributor_uuids_size() != 2 ||
+    if (multi && ((selection.contributor_uuids_size() != 2 && selection.contributor_uuids_size() != 3) ||
+        storage.qualified_lance_scalar_read().exact_contributors() !=
+            static_cast<uint32_t>(selection.contributor_uuids_size()) ||
         !storage.has_qualified_lance_scalar_read() ||
         !storage.qualified_lance_scalar_read().metadata_request_sha256().empty())) {
-      throw std::invalid_argument("Selected exact-two scalar requires its original physical task qualification");
+      throw std::invalid_argument("Selected multi-contributor scalar requires its original physical task qualification");
     }
     std::vector<const protocol::v2::LanceReadObjectReceipt*> members{&receipts.manifest()};
     members.reserve(static_cast<size_t>(receipts.objects_size()) + 1);
@@ -159,7 +162,8 @@ class LanceSelectedPartitionReader final {
         task_->lease_, task_->epoch_, task_->until_, std::move(originalFactory));
     auto slots = owners.slots();
     const auto openScalar = exactResidual ? lance_ffi_selected_exact_residual_scalar_open
-        : exactTwo ? lance_ffi_selected_exact_two_scalar_open : lance_ffi_selected_scalar_open;
+        : selection.contributor_uuids_size() == 3 ? lance_ffi_selected_exact_three_scalar_open
+        : multi ? lance_ffi_selected_exact_two_scalar_open : lance_ffi_selected_scalar_open;
     handle_.reset(openScalar(task_->handle_.get(),
         reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size(), slots.data(), slots.size()));
     if (!handle_) throw LanceSelectedReadTask::failure("Cannot open original selected scalar query");

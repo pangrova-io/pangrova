@@ -1,7 +1,7 @@
 #include "SelectedLanceOwnerFixture.h"
 #include "lance/LanceSelectedReadOwners.h"
 #include "lance/LanceSelectedPartitionReader.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceStorageContext.h"
 
 #include <array>
@@ -139,7 +139,7 @@ struct Fixture final {
     const auto binding = std::make_shared<const ObjectStoreExecutionBinding>(storage);
     const auto authority = std::make_shared<const pangrova::lance::LanceStorageContext>(storage.SerializeAsString());
     factory = [binding, authority, accepted = partition.accepted_snapshot(), closed = closed](const auto& original) {
-      auto reader = openScopedS3RetainedReader(authority->get(), accepted, original,
+      auto reader = pangrova::lance::openRetainedS3Reader(authority->get(), accepted, original,
           *binding, binding->tenant_id());
       return std::make_unique<CountedReader>(std::move(reader), closed);
     };

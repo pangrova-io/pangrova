@@ -78,6 +78,19 @@ public final class LanceOriginalInputCohort {
         }
     }
 
+    /** Reopen the separate source only from the durable canonical write identity. */
+    public static Optional<OriginalRetainedFile> retainedFile(byte[] writeBinding, String execution, String tenant) {
+        try {
+            var write = WriteOutputBinding.parseFrom(writeBinding).getLance();
+            if (!write.getOriginalInputAllocation().hasRetainedFile()) return Optional.empty();
+            OriginalArrowInputAllocationCodec.requireRetainedFile(write, execution, tenant);
+            return Optional.of(OriginalRetainedFile.require(write.getOriginalInputAllocation().getRetainedFile(),
+                    execution, tenant));
+        } catch (InvalidProtocolBufferException invalid) {
+            throw new IllegalArgumentException("Malformed retained FILE binding", invalid);
+        }
+    }
+
     /** One original canonical attempt and exact physical inventory for the durable join. */
     public static final class NativeWinnerIssuance {
         private final TaskAttemptId attempt;
@@ -191,6 +204,13 @@ public final class LanceOriginalInputCohort {
             if (rows != 1 || winners.size() != 1 || !media.getExecutionId().equals(queryId)
                     || media.getRangeLength() > grant.stageBytes() - bytes) {
                 throw new IllegalArgumentException("Retained media differs from its original singleton winner grant");
+            }
+        }
+        if (allocation.hasRetainedFile()) {
+            OriginalArrowInputAllocationCodec.requireRetainedFile(original, queryId, tenant);
+            if (parent.isEmpty() || rows != 1 || winners.size() != 1
+                    || allocation.getRetainedFile().getRevision().getSizeBytes() > grant.stageBytes() - bytes) {
+                throw new IllegalArgumentException("Retained FILE differs from its original singleton winner");
             }
         }
         if (rows == 0 || rows > LanceBlobAppendParent.MAX_ROWS - parent.map(LanceBlobAppendParent::rows).orElse(0L)

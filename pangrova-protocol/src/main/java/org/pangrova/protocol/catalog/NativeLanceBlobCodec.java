@@ -96,6 +96,26 @@ public final class NativeLanceBlobCodec {
         return result;
     }
 
+    /** Check the carrier of a joined descriptor. The exact receipt is checked again on allocation. */
+    public static boolean isRetainedCopySource(LanceBlobSelection selection, LanceBlobDescriptor descriptor) {
+        if (descriptor.hasBaseId()) return false;
+        var path = descriptor.getRelativePath();
+        return switch (descriptor.getPlacement()) {
+            case LANCE_BLOB_PLACEMENT_MANAGED -> path.startsWith("_blobs/");
+            case LANCE_BLOB_PLACEMENT_INLINE -> path.startsWith("data/")
+                    && selection.getDescriptorObjectsList().stream().anyMatch(r -> r.getRelativePath().equals(path));
+            default -> false;
+        };
+    }
+
+    private static void requireInlineCarrier(LanceBlobSelection selection, LanceBlobDescriptor descriptor,
+            LanceReadObjectReceipt payload) {
+        if (descriptor.getPlacement() == LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE
+                && !selection.getDescriptorObjectsList().contains(payload)) {
+            throw new IllegalArgumentException("Inline Blob requires the original descriptor DATA receipt");
+        }
+    }
+
     /** Freeze the exact accepted same-parent cell and its independently witnessed selected range. */
     public static AcceptedSourceSnapshot requireOriginalInput(OriginalArrowRetainedMediaInput input,
             LanceWriteBinding write) {
@@ -126,8 +146,7 @@ public final class NativeLanceBlobCodec {
         if (input.getOriginalPlan().getIsNull()
                 || !input.getDestinationColumn().equals(input.getOriginalPlan().getFieldName())
                 || !input.getDestinationColumn().equals(input.getSelection().getFieldName())
-                || descriptor.getPlacement() != LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
-                || !descriptor.getRelativePath().startsWith("_blobs/")
+                || !isRetainedCopySource(input.getSelection(), descriptor)
                 || input.getRangeOffset() < 0 || input.getRangeLength() <= 0
                 || input.getRangeLength() > MAX_RETAINED_INPUT_BYTES
                 || input.getRangeOffset() > descriptor.getLength()
@@ -135,6 +154,7 @@ public final class NativeLanceBlobCodec {
             throw new IllegalArgumentException("Retained Blob input is outside its original managed range");
         }
         requirePayload(snapshot, descriptor, input.getPayload());
+        requireInlineCarrier(input.getSelection(), descriptor, input.getPayload());
         NativeDatasetReadReceiptCodec.digest(input.getRangeSha256());
         return snapshot;
     }
@@ -273,7 +293,9 @@ public final class NativeLanceBlobCodec {
         if (request.getOriginalPlan().getIsNull() || !request.hasPayload()) {
             throw new IllegalArgumentException("Blob range requires a nonnull independently planned cell");
         }
-        requirePayload(snapshot, request.getOriginalPlan().getBlobDescriptor(), request.getPayload());
+        var descriptor = request.getOriginalPlan().getBlobDescriptor();
+        requirePayload(snapshot, descriptor, request.getPayload());
+        requireInlineCarrier(request.getSelection(), descriptor, request.getPayload());
         requireRange(request.getOriginalPlan().getBlobDescriptor().getLength(),
                 request.getRangeOffset(), request.getRangeLength());
         return snapshot;
@@ -353,6 +375,7 @@ public final class NativeLanceBlobCodec {
         }
         var payload = NativeDatasetReadReceiptCodec.encodeObject(snapshot.datasetUri(), selected.receipts().get(0));
         requirePayload(snapshot, descriptor, payload);
+        requireInlineCarrier(selection, descriptor, payload);
         return payload;
     }
 

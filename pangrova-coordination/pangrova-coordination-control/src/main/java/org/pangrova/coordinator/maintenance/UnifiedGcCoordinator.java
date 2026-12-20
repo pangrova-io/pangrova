@@ -68,6 +68,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.executors = new EnumMap<>(GcDomain.class);
         for (PhysicalGcExecutor executor : executors) {
+            requireScheduledDomain(executor);
             if (this.executors.put(executor.domain(), executor) != null) {
                 throw new IllegalArgumentException(
                         "Duplicate GC executor for domain: " + executor.domain());
@@ -166,26 +167,54 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
         Objects.requireNonNull(executor, "executor");
         Objects.requireNonNull(clock, "clock");
         Objects.requireNonNull(fence, "fence");
+        requireScheduledDomain(executor);
         var domain = executor.domain();
         if (domain != fence.domain()) throw new IllegalArgumentException("GC fence belongs to another domain");
         long originalEpoch = fence.epoch();
         if (originalEpoch <= 0 || !fence.stillOwns().test(originalEpoch)) {
             return DomainObservation.withoutResult(DomainStatus.NOT_RUN);
         }
-        var retention = executor.minimumRetention();
-        if (retention.isNegative()) throw new IllegalArgumentException("GC domain retention must not be negative");
-        var cycle = "gc-" + UUID.randomUUID();
         Runnable requireCurrent = () -> {
             if (!fence.stillOwns().test(originalEpoch)) {
                 throw new CancellationException("Original GC domain lease retired");
             }
         };
+        return runOwnedDomain(executor, clock, OptionalLong.of(originalEpoch), requireCurrent, () -> {});
+    }
+
+    private static void requireScheduledDomain(PhysicalGcExecutor executor) {
+        if (executor.domain() == GcDomain.DATASET) {
+            throw new IllegalArgumentException("A maintenance lease cannot authorize Dataset export reclamation");
+        }
+    }
+
+    /**
+     * A single drained export under the Dataset lifecycle store's exact pending receipt.
+     * Its owner is a durable retirement transaction, with no transferable maintenance lease.
+     * Recording the observation consumes this authority and must succeed before reporting completion.
+     */
+    public static DomainObservation runDatasetArtifact(PhysicalGcExecutor executor, Clock clock,
+            Runnable requireCurrent, Runnable record) {
+        if (executor.domain() != GcDomain.DATASET) {
+            throw new IllegalArgumentException("A Dataset retirement can only reclaim its own export");
+        }
+        return runOwnedDomain(executor, Objects.requireNonNull(clock), OptionalLong.empty(),
+                Objects.requireNonNull(requireCurrent), Objects.requireNonNull(record));
+    }
+
+    private static DomainObservation runOwnedDomain(PhysicalGcExecutor executor, Clock clock,
+            OptionalLong epoch, Runnable requireCurrent, Runnable record) {
+        var domain = executor.domain();
+        var retention = executor.minimumRetention();
+        if (retention.isNegative()) throw new IllegalArgumentException("GC domain retention must not be negative");
+        var cycle = "gc-" + UUID.randomUUID();
         try {
             requireCurrent.run();
             var result = executor.collectExact(new ExactGcContext(clock.instant().minus(retention),
-                    OptionalLong.of(originalEpoch), cycle, requireCurrent));
+                    epoch, cycle, requireCurrent));
             requireCurrent.run();
             var observation = completed(domain, result);
+            record.run();
             if (result.collected() != 0 || result.purged() != 0 || result.failed() != 0) {
                 LOG.info("event=scheduled_gc_domain_completed cycleId={} domain={} collected={} purged={} failed={}",
                         cycle, domain, result.collected(), result.purged(), result.failed());

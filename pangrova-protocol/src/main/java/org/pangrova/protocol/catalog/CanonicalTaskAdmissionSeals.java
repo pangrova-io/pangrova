@@ -47,7 +47,8 @@ public final class CanonicalTaskAdmissionSeals {
      * @throws UncheckedIOException if deterministic serialization fails
      */
     public static byte[] digest(TaskRequest request) {
-        if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
+        if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()
+                || request.hasWorkerLocalRetainedFile()) {
             throw new IllegalArgumentException("Admission digest must describe the original NETWORK request");
         }
         var digest = Sha256Digests.sha256();

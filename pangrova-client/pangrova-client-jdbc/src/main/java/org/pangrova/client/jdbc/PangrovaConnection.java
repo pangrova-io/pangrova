@@ -4,6 +4,8 @@ import org.pangrova.client.http.DatasetClient;
 import org.pangrova.client.http.FileClient;
 import org.pangrova.client.http.FileTransportConfig;
 import org.pangrova.client.http.QueryDiagnosticsClient;
+import org.pangrova.client.http.QueryExecution;
+import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.client.http.StageImportClient;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.common.client.query.SqlSessionOpenRequest;
@@ -44,6 +46,7 @@ import java.util.concurrent.Executor;
  */
 public final class PangrovaConnection implements Connection {
 
+    private static final int MAX_ROUTE_LENGTH = 4096;
     private static final Logger LOG = LoggerFactory.getLogger(PangrovaConnection.class);
 
     private final PangrovaRestClient restClient;
@@ -98,6 +101,25 @@ public final class PangrovaConnection implements Connection {
     public QueryDiagnosticsClient queryDiagnostics() throws SQLException {
         checkOpen();
         return restClient.queryDiagnostics();
+    }
+
+    /** Reattach a signed submission using this connection's configured ingress and credentials. */
+    public QueryExecution resumeQuery(SubmitQueryResponse receipt) throws SQLException {
+        checkOpen();
+        if (receipt == null || receipt.ownerEndpoint() == null || receipt.ownerEndpoint().routeTicket() == null
+                || receipt.ownerEndpoint().routeTicket().isEmpty()
+                || receipt.ownerEndpoint().routeTicket().length() > MAX_ROUTE_LENGTH
+                || !receipt.ownerEndpoint().routeTicket().chars().allMatch(c -> c >= '!' && c <= '~')) {
+            throw new SQLException("A signed query owner receipt is required", "22023");
+        }
+        try {
+            if (!UUID.fromString(receipt.queryId()).toString().equals(receipt.queryId())) {
+                throw new SQLException("A canonical query identity is required", "22023");
+            }
+            return restClient.resumeQuery(receipt);
+        } catch (IllegalArgumentException invalid) {
+            throw new SQLException("Invalid query owner receipt", "22023");
+        }
     }
 
     /** Borrow the Dataset API, including native Arrow streams, under this connection's credentials. */

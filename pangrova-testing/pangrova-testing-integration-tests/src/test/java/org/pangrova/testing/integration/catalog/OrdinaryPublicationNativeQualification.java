@@ -269,6 +269,45 @@ public final class OrdinaryPublicationNativeQualification {
         }
     }
 
+    /** Resolve a sealed current generation from PG and open every value and ID through the official SDK. */
+    public static java.util.Map<Long, Integer> ossStableRows(DataSource db, Path oracleDirectory,
+            TestTlsAuthority ca, String endpoint, CompactionInput input, long version, long expectedRows)
+            throws Exception {
+        var current = input.current();
+        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db,
+                current.deployment(), ignored -> { throw new IllegalStateException("Historical probe is read only"); },
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
+                new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(),
+                new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
+                        new org.pangrova.metadata.security.MetadataTableControlPolicyProjections()));
+        var credentials = new StaticCredentialsProvider("fixture", "fixture");
+        var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                AcceptedSourceSnapshot.REVISION_PROFILE, org.pangrova.common.enums.StorageType.OSS,
+                current.datasetUri(), endpoint, "cn-hangzhou", java.util.Map.of("access-key-id", "fixture",
+                        "secret-access-key", "fixture"), java.util.Map.of("path-style-access", "true", "sse-type", "AES256"));
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(current.tenant(),
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "docs"));
+        var source = authority.currentOssMutationTarget(key).orElseThrow();
+        var accepted = source.reference();
+        assertThat(source.table().rows()).isEqualTo(expectedRows);
+        assertThat(accepted.version()).isEqualTo(version);
+        assertThat(accepted.tableId()).isEqualTo(current.tableId());
+        assertThat(accepted.generation()).isEqualTo(current.generation());
+        assertThat(accepted.exactRevisionScopeSha256()).isEqualTo(current.exactRevisionScopeSha256());
+        authority.requireCurrentOssMutationTarget(accepted);
+        if (version != current.version()) {
+            assertThatThrownBy(() -> authority.requireCurrentOssMutationTarget(current))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        var data = new java.util.ArrayList<ExactReceipt>();
+        authority.visitAcceptedExactMembers(accepted, data::add);
+        try (var provider = new OssObjectStoreAccessorProvider(credentials, TestHttpsEndpoint.trustContext(ca.root()))) {
+            var root = OrdinaryAcceptedReadQualification.reopen(authority, accepted, data, location,
+                    provider.accessor(location.profile()), oracleDirectory);
+            return OrdinaryAcceptedReadQualification.stableRows(root, version, expectedRows);
+        }
+    }
+
     /** Read the originally accepted versions back over the provider after the maintenance commit. */
     public static void reopenHistoricalCompactionInput(DataSource db, Path directory, TestTlsAuthority ca,
             String endpoint, CompactionInput input) throws Exception {

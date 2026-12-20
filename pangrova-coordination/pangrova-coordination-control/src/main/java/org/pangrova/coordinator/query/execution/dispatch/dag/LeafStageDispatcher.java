@@ -577,6 +577,23 @@ final class LeafStageDispatcher {
             return Optional.of(worker -> retainedReadPlacement.supportsIcebergEqualityRead(
                     original, input.session().tenantId(), worker));
         }
+        if (splits.stream().anyMatch(org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract::isCandidate)) {
+            if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                    || !input.boundPlan().operatorBindings().isEmpty()
+                    || !(input.execution() instanceof StageExecutionContext.Live)
+                    || !splits.stream().allMatch(
+                            org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract::isStableTarget)) {
+                throw new IllegalArgumentException("Original OSS target must be a separate protected read stage");
+            }
+            var first = splits.get(0);
+            var parent = first.getFileDetail().getScanPartition().getAcceptedSnapshot();
+            if (splits.stream().anyMatch(data -> !first.getCatalog().equals(data.getCatalog())
+                    || !parent.equals(data.getFileDetail().getScanPartition().getAcceptedSnapshot()))) {
+                throw new IllegalArgumentException("Original OSS target cannot mix snapshots");
+            }
+            return Optional.of(worker -> retainedReadPlacement.supportsOssMutationTarget(
+                    first, input.session().tenantId(), worker));
+        }
         if (splits.stream().noneMatch(PaimonAcceptedSnapshotReadContract::isCandidate)) {
             return paimonOssLogicalPlacement(input, prepared, partition);
         }
@@ -737,11 +754,17 @@ final class LeafStageDispatcher {
             input.synchronousInsert().ifPresent(proof -> proof.requireTask(request.taskRequest()));
             return request;
         }
+        boolean stableOss = taskSplits.stream()
+                .anyMatch(org.pangrova.protocol.catalog.LanceOssSelectedPartitionContract::isCandidate);
+        if (stableOss && !retainedFormatPlacement(input, prepared, partition).orElseThrow().test(selectedWorker)) {
+            throw new IllegalStateException("Original OSS target Worker is no longer qualified");
+        }
+        var grant = stableOss ? limit.toBuilder().clearObjectStoreWriteBytes().build() : limit;
         return stampMaterialization(input.execution(), TaskRequestFactory.buildLeafTaskRequest(
                 new TaskRequestFactory.LeafTask(
                         input.execution(), prepared.stagePlan(),
                         new TaskStage(input.plan().stageId(), TaskPurpose.valueOf(input.plan().taskType())),
-                        partition, limit, sources,
+                        partition, grant, sources,
                         prepared.shuffleConfig(), taskSplits,
                         org.pangrova.execution.api.deadline.StageTaskDeadline.after(
                                 java.time.Duration.ofSeconds(taskTimeoutSeconds), java.time.Instant.now()),

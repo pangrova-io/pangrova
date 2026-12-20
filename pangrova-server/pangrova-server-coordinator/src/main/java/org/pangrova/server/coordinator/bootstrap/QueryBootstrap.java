@@ -287,6 +287,7 @@ final class QueryBootstrap {
         retainedStageFileQueryRead = new RetainedStageFileQueryRead(issuer, deployment.worker(), runs,
                 workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
                 queryDispatcher, remoteTaskDispatcher);
+        nativeReadReceiptPorts.bindRetainedFileWriter(deployment.worker());
         retainedStageFileRuns = runs;
     }
 
@@ -1245,6 +1246,54 @@ final class QueryBootstrap {
         return queryManager.submitAdmittedRead(queryId, "READ ORIGINAL OFFICIAL INDEX", caller,
                 (state, session) -> queryDispatcher.startOfficialRankedRead(state, request.sourceSelect(),
                         session, request.table(), request.selected(), request.accepted(), request.intent()));
+    }
+
+    java.util.concurrent.CompletionStage<org.pangrova.query.api.submission.QuerySubmissionResult>
+            submitRetainedStageFileInsert(String queryId, String sql, QuerySession caller,
+                    org.pangrova.connector.api.metadata.table.QualifiedTableName target,
+                    org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits,
+                    TrustedRetainedFileInsertSource source, NativeDatasetControlBootstrap catalogOwner) {
+        requireRetainedStageFileQueryRead();
+        var statement = new org.pangrova.parser.syntax.AntlrSqlParser().parse(sql);
+        return queryManager.submitAdmittedWrite(queryId, sql, caller.withQueryId(queryId), (state, session) -> {
+            if (!state.hasJournalOwnership() || state.journalGrant() == null
+                    || !queryId.equals(state.journalGrant().executionId())) {
+                throw new IllegalStateException("Retained FILE INSERT lacks its original admitted write grant");
+            }
+            var input = new org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission(
+                    queryId, session.tenantId(), target, limits);
+            return queryDispatcher.startRetainedFileInsert(state, statement, session, input,
+                    authorized -> selectRetainedFile(authorized, source, catalogOwner));
+        });
+    }
+
+    private org.pangrova.coordinator.query.execution.dispatch.RetainedStageFileInsert selectRetainedFile(
+            org.pangrova.query.api.session.QuerySession admitted, TrustedRetainedFileInsertSource source,
+            NativeDatasetControlBootstrap catalogOwner) {
+        try (var operation = admitted.queryAuthority().orElseThrow().enterOperation()) {
+            var anchor = coordinationService.requireExecutionAnchor(admitted.queryId());
+            var table = source.table();
+            var name = new org.pangrova.connector.api.metadata.table.SchemaTableName(table.schema(), table.table());
+            var connector = org.pangrova.coordinator.query.session.SessionContextConverter
+                    .toConnectorSession(admitted, table.catalog(), table.schema());
+            var metadata = metadataBootstrap.catalogRegistry().queryCatalog(table.catalog(), connector).metadata();
+            var selection = metadata.bindRead(connector, metadata.getTableHandle(connector, name)
+                    .withTimeTravelSnapshot(Long.toString(source.version())));
+            var snapshot = metadata.retainedPublication(connector, selection).orElseThrow();
+            if (snapshot.version() != source.version() || !snapshot.membershipId().equals(source.membershipId())
+                    || !snapshot.tenant().equals(admitted.tenantId())) {
+                throw new IllegalArgumentException("Retained FILE differs from the selected accepted publication");
+            }
+            var key = new org.pangrova.connector.api.metadata.SourceTableKey(admitted.tenantId(), name);
+            var file = source.file();
+            var row = new org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Selection(
+                    key, snapshot, anchor, source.field(), file.publicationId(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(file.uri()), file.object().checksum(),
+                    file.object().size(), file.mimeType());
+            return new org.pangrova.coordinator.query.execution.dispatch.RetainedStageFileInsert(
+                    table, selection, row, file, source.destinationColumn(),
+                    catalogOwner.catalogAuthority(snapshot.deployment()));
+        }
     }
 
     java.util.concurrent.CompletionStage<byte[]> submitRetainedStageFile(

@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 44u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 45u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -390,21 +390,6 @@ int32_t lance_ffi_artifact_read_version_range(const LanceCStorage* storage,
     const char* uri, const char* version, uint64_t object_size, uint64_t offset,
     uint64_t length, LanceCBuffer* out_buffer);
 
-// Private exact original-source read lease. Catalog and scope are verified
-// against the original Worker-local authority before any provider call.
-// Read joins synchronously; the caller retains destination ownership and must
-// discard its contents if a range fails. Each call is limited to 8 MiB.
-LanceCVersionReader* lance_ffi_source_version_reader_open(const LanceCStorage* storage,
-    const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
-    const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant);
-// Uses the original Iceberg publication namespace at the exact table root.
-LanceCVersionReader* lance_ffi_iceberg_source_version_reader_open(const LanceCStorage* storage,
-    const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
-    const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant, const char* table_root);
-// Uses the accepted Paimon publication namespace at the exact table root.
-LanceCVersionReader* lance_ffi_paimon_source_version_reader_open(const LanceCStorage* storage,
-    const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
-    const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant, const char* table_root);
 // Exact original managed Lance member, under the same Worker-local
 // original retained-source authority. The caller already owns the approved
 // selected receipt cohort and original StorageReadLease; this operation
@@ -548,11 +533,16 @@ LanceCSelectedPartition* lance_ffi_selected_scalar_open(LanceCSelectedReadTask* 
     LanceCJoinedReadOwner* owners, size_t owner_count);
 int32_t lance_ffi_plan_scalar_index_read(const uint8_t* canonical_request,
     size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
-// Separate private, exact-two entrypoints. The Native host verifies Worker-local evidence first.
+// Separate private, exact two- and three-contributor entry points. The Native host verifies Worker-local evidence first.
 LanceCSelectedPartition* lance_ffi_selected_exact_two_scalar_open(LanceCSelectedReadTask* task,
     const uint8_t* canonical_selection, size_t selection_len,
     LanceCJoinedReadOwner* owners, size_t owner_count);
 int32_t lance_ffi_plan_exact_two_scalar_index_read(const uint8_t* canonical_request,
+    size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
+LanceCSelectedPartition* lance_ffi_selected_exact_three_scalar_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_selection, size_t selection_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count);
+int32_t lance_ffi_plan_exact_three_scalar_index_read(const uint8_t* canonical_request,
     size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
 // Separate bounded partial-coverage scalar cohort, with exact retained DATA readback.
 LanceCSelectedPartition* lance_ffi_selected_exact_residual_scalar_open(LanceCSelectedReadTask* task,
@@ -782,9 +772,6 @@ typedef enum LanceCStatStatus {
 int32_t lance_ffi_version_reader_stat(const LanceCVersionReader* reader,
     uint64_t timeout_ms, LanceCObjectStat* out);
 void lance_ffi_version_reader_close(LanceCVersionReader* reader);
-
-int32_t lance_ffi_storage_read_range(const LanceCStorage* storage, const char* uri,
-    uint64_t offset, uint64_t length, LanceCBuffer* out_buffer);
 
 /** Returns canonical DatasetScanPartitionsResult metadata for a bounded immutable manifest page. */
 int32_t lance_ffi_scan_partitions(const LanceCStorage* storage,

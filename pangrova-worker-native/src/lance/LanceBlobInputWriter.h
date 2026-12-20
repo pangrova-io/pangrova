@@ -20,6 +20,7 @@ struct LanceBlobInputWriterConfig {
   uint64_t maximumTotalBytes;
   uint32_t maximumObjects;
   std::function<bool()> stopped;
+  std::string retainedFilePath{};
 };
 
 // Actual Native columnar producer for one attempt-private original input.
@@ -52,6 +53,11 @@ class LanceBlobInputWriter final {
   const LanceBlobInputSchema allocation_;
   const int media_column_;
   const bool retained_;
+  const std::string retained_file_path_;
+  const std::string retained_file_sha256_;
+  const uint64_t retained_file_bytes_;
+  const std::function<bool()> stopped_;
+  bool file_consumed_ = false;
   std::shared_ptr<arrow::Schema> named_physical_schema_;
   std::shared_ptr<memory::ColumnarMemoryPool> arrow_pool_;
   std::unique_ptr<LanceBlobInputSpool> spool_;

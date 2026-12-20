@@ -315,6 +315,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ossSelectedRead;
     private volatile Supplier<Optional<org.pangrova.protocol.catalog.LanceOssOverwriteQualification>>
             ossOverwrite;
+    private volatile Supplier<Optional<org.pangrova.protocol.catalog.LanceOssStableMutationQualification>>
+            ossMutation;
     private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
     private final Optional<SourceRowDeletionAuthority> rowMutationAuthority;
     private final Optional<ManagedSourceMutationStorage> mutationStorage;
@@ -839,6 +841,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     public org.pangrova.connector.api.metadata.NativeDatasetScanPage scanPartitions(
             ConnectorSession session, AcceptedSourceSnapshot snapshot,
             java.util.OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
+        if (snapshot.datasetUri().startsWith("oss://")) {
+            return withOssMutationRead(session, snapshot, (execution, context, worker) ->
+                    scanOriginalOssSelectedManifest(snapshot, afterPartitionId, pageSize, budget,
+                            execution, context, worker));
+        }
         return scan(session, snapshot, afterPartitionId, pageSize, budget, Optional.empty()).page();
     }
 
@@ -996,6 +1003,15 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         limits.requireCurrent();
         if (snapshot.manifestSize() > limits.metadataBytes()) {
             throw new IllegalArgumentException("Accepted manifest exceeds its reserved read planning grant");
+        }
+        if (snapshot.datasetUri().startsWith("oss://")) {
+            if (!physicalProjection.contains(
+                    org.pangrova.connector.api.metadata.table.ConnectorTableHandle.STABLE_ROW_ID)) {
+                throw new IllegalArgumentException("Original OSS mutation requires its protected stable target scan");
+            }
+            return withOssMutationRead(session, snapshot, (execution, context, worker) ->
+                    planOriginalOssSelectedPartition(session, execution, context, worker, partition,
+                            snapshot, physicalProjection, limits));
         }
         long deadline = Math.min(deadline(), limits.deadlineEpochMs());
         var bounded = new ReadPlanningLimits(deadline, limits.metadataBytes());
@@ -1386,7 +1402,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 if (resolved.isEmpty()) {
                     // All descriptor operations have joined. No write or payload request was issued.
                     attempt.joined();
-                    throw new IllegalArgumentException("BLOB_SLICE requires a managed object and exact range");
+                    throw new IllegalArgumentException(
+                            "BLOB_SLICE requires a retained managed or inline value and exact range");
                 }
                 var input = cell.originalInput(session, resolved.orElseThrow());
                 attempt.joined();
@@ -1467,11 +1484,104 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 worker.workerId(), worker.workerExecutionIdentity(), worker.capabilityInventory());
     }
 
+    /** A read or overwrite role must never qualify an UPDATE or MERGE. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installQualifiedOssStableMutation(
+            Supplier<Optional<org.pangrova.protocol.catalog.LanceOssStableMutationQualification>> qualification) {
+        if (ossMutation != null) throw new IllegalStateException("Original OSS mutation owner already installed");
+        ossMutation = Objects.requireNonNull(qualification);
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.SourceSnapshot> originalOssStableMutationTarget(
+            ConnectorSession session, SourceTableKey key) {
+        if (ossMutation == null || ossSelectedRead == null || ossMutation.get().isEmpty()
+                || ossSelectedRead.get().isEmpty() || ordinaryStorage.isEmpty()
+                || !security(session).getTenantId().equals(key.tenant())
+                || !(sourceCatalog instanceof LanceOrdinaryFileAuthority original)) {
+            return Optional.empty();
+        }
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var permit = query.enterOperation()) {
+            return original.currentOssMutationTarget(key)
+                    .filter(source -> mutationReadWorker(source.reference()).isPresent() && !query.isClosed());
+        }
+    }
+
+    private Optional<WorkerInfo> mutationReadWorker(AcceptedSourceSnapshot snapshot) {
+        if (ossMutation == null || ossSelectedRead == null) return Optional.empty();
+        var write = ossMutation.get();
+        var read = ossSelectedRead.get();
+        if (write.isEmpty() || read.isEmpty()) return Optional.empty();
+        var binding = catalogBinding();
+        return dependencies.workers().get().stream()
+                .filter(worker -> worker.healthState() == HealthState.ACTIVE
+                        && read.orElseThrow().supports(snapshot, binding, worker.workerExecutionIdentity(),
+                                worker.capabilityInventory())
+                        && write.orElseThrow().supportsTarget(snapshot, binding, worker.workerId(),
+                                worker.workerExecutionIdentity(), worker.capabilityInventory()))
+                .min(Comparator.comparing(WorkerInfo::workerId));
+    }
+
+    @FunctionalInterface
+    private interface OssMutationRead<T> {
+        T apply(String execution, RetainedReadOwner context, WorkerInfo worker);
+    }
+
+    private <T> T withOssMutationRead(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            OssMutationRead<T> operation) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var permit = query.enterOperation()) {
+            if (!security(session).getTenantId().equals(snapshot.tenant())
+                    || !(sourceCatalog instanceof LanceOrdinaryFileAuthority original)) {
+                throw new SecurityException("Original OSS mutation requires its tenant and current catalog");
+            }
+            var worker = mutationReadWorker(snapshot).orElseThrow(NativeDatasetWorkerUnavailableException::new);
+            var current = original.requireCurrentOssMutationTarget(snapshot);
+            var context = readOwner(query.queryId(), security(session), snapshot, current);
+            var result = operation.apply(query.queryId(), context, worker);
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            currentOriginalReadWorker(worker);
+            if (query.isClosed() || mutationReadWorker(snapshot).filter(candidate ->
+                    candidate.workerExecutionIdentity().equals(worker.workerExecutionIdentity())).isEmpty()) {
+                throw new IllegalStateException("Original OSS mutation reader changed during planning");
+            }
+            original.requireCurrentOssMutationTarget(snapshot);
+            return result;
+        }
+    }
+
+    @Override
+    public boolean supportsOriginalOssStableMutation(ConnectorSession session, AcceptedSourceSnapshot accepted,
+            org.pangrova.connector.api.enums.NativeWriteOperation operation) {
+        if (ossMutation == null || !operation.updatesStableRows() || !accepted.datasetUri().startsWith("oss://")
+                || !security(session).getTenantId().equals(accepted.tenant()) || ordinaryStorage.isEmpty()
+                || !(sourceCatalog instanceof LanceOrdinaryFileAuthority)) {
+            return false;
+        }
+        var authority = session.getQueryAuthority().orElseThrow();
+        try (var lease = authority.enterOperation()) {
+            var role = ossMutation.get();
+            return role.isPresent() && mutationReadWorker(accepted).isPresent()
+                    && dependencies.workers().get().stream().anyMatch(worker ->
+                    worker.healthState() == HealthState.ACTIVE && role.orElseThrow().supports(accepted,
+                            catalogBinding(), LanceWriteOperationCodec.encode(operation), worker.workerId(),
+                            worker.workerExecutionIdentity(), worker.capabilityInventory()))
+                    && ossMutation.get().equals(role) && !authority.isClosed();
+        }
+    }
+
     private boolean canIssueOrdinaryPreparation(LanceWriteBinding binding, SourcePublicationReservation reservation,
             WorkerInfo worker) {
+        if (!reservation.base().datasetUri().startsWith("oss://")) return true;
+        if (org.pangrova.protocol.catalog.LanceOrdinaryPublication.updatesStableRows(binding.getOperation())) {
+            LanceOrdinaryFilePlan.requireStableMutationParent(binding);
+            return ossMutation != null && ossMutation.get().flatMap(role -> reservation.baseSnapshot()
+                    .filter(base -> role.supports(base, catalogBinding(), binding.getOperation(), worker.workerId(),
+                            worker.workerExecutionIdentity(), worker.capabilityInventory()))).isPresent();
+        }
         if (binding.getOperation()
-                != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE
-                || !reservation.base().datasetUri().startsWith("oss://")) return true;
+                != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE) return true;
         return ossOverwrite != null && ossOverwrite.get().flatMap(role -> reservation.baseSnapshot()
                 .filter(base -> qualifiedOssOverwrite(base, role, worker))).isPresent();
     }
@@ -1620,30 +1730,38 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
         try (var operation = query.enterOperation()) {
             var context = selectedOssReadOwner(session, key, pin, snapshot);
-            long deadline = Math.min(limits.deadlineEpochMs(), context.deadline());
-            var bounded = new ReadPlanningLimits(deadline, limits.metadataBytes());
-            bounded.requireCurrent();
-            var manifestOnly = new Requirements(SourceRetentionIdentity.from(snapshot), partition.getPartitionId(),
-                    partition.getPhysicalRows(), List.of());
-            var original = hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
-            var request = DatasetPlanPartitionReadRequest.newBuilder().setCatalog(binding)
-                    .setSecurity(context.security()).setManifestPartition(original).addAllPhysicalProjection(projection)
-                    .setDeadlineEpochMs(deadline).setMetadataBudgetBytes(bounded.metadataBytes())
-                    .setOriginalOssSelectedOwner(selectedOssOwner(query.queryId(), context, worker)).build();
-            NativeDatasetReadPlanCodec.requireQualifiedOssSelectedRequest(request);
-            var endpoint = workerEndpoint(currentOriginalReadWorker(worker));
-            var response = client.call(endpoint,
-                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request), deadline);
-            var selected = NativeDatasetReadPlanCodec.decodeQualifiedOssSelected(request, response);
-            bounded.requireCurrent();
-            requireOwner(context.fencer(), context.anchor(), query.queryId());
-            var hydrated = hydratePartitionReadReceipts(session, partition, snapshot, selected);
-            NativeDatasetReadPlanCodec.requireSameCompleteSeal(original, hydrated);
-            bounded.requireCurrent();
-            requireOwner(context.fencer(), context.anchor(), query.queryId());
-            currentOriginalReadWorker(worker);
-            return NativeDatasetReadPlanCodec.freezeProjection(hydrated, request.getPhysicalProjectionList());
+            return planOriginalOssSelectedPartition(session, query.queryId(), context, worker, partition,
+                    snapshot, projection, limits);
         }
+    }
+
+    private ScanPartitionDetail planOriginalOssSelectedPartition(ConnectorSession session, String execution,
+            RetainedReadOwner context, WorkerInfo worker, ScanPartitionDetail partition,
+            AcceptedSourceSnapshot snapshot, List<String> projection, ReadPlanningLimits limits) {
+        var binding = catalogBinding();
+        long deadline = Math.min(limits.deadlineEpochMs(), context.deadline());
+        var bounded = new ReadPlanningLimits(deadline, limits.metadataBytes());
+        bounded.requireCurrent();
+        var manifestOnly = new Requirements(SourceRetentionIdentity.from(snapshot), partition.getPartitionId(),
+                partition.getPhysicalRows(), List.of());
+        var original = hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
+        var request = DatasetPlanPartitionReadRequest.newBuilder().setCatalog(binding)
+                .setSecurity(context.security()).setManifestPartition(original).addAllPhysicalProjection(projection)
+                .setDeadlineEpochMs(deadline).setMetadataBudgetBytes(bounded.metadataBytes())
+                .setOriginalOssSelectedOwner(selectedOssOwner(execution, context, worker)).build();
+        NativeDatasetReadPlanCodec.requireQualifiedOssSelectedRequest(request);
+        var endpoint = workerEndpoint(currentOriginalReadWorker(worker));
+        var response = client.call(endpoint,
+                command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request), deadline);
+        var selected = NativeDatasetReadPlanCodec.decodeQualifiedOssSelected(request, response);
+        bounded.requireCurrent();
+        requireOwner(context.fencer(), context.anchor(), execution);
+        var hydrated = hydratePartitionReadReceipts(session, partition, snapshot, selected);
+        NativeDatasetReadPlanCodec.requireSameCompleteSeal(original, hydrated);
+        bounded.requireCurrent();
+        requireOwner(context.fencer(), context.anchor(), execution);
+        currentOriginalReadWorker(worker);
+        return NativeDatasetReadPlanCodec.freezeProjection(hydrated, request.getPhysicalProjectionList());
     }
 
     private static org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner selectedOssOwner(
@@ -1813,8 +1931,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
         private boolean canCopy(RetainedMediaCell requested) {
             return !isNull() && requested.column().equals(plan.getFieldName())
-                    && plan.getBlobDescriptor().getPlacement()
-                            == org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
+                    && NativeLanceBlobCodec.isRetainedCopySource(selection, plan.getBlobDescriptor())
                     && requested.rangeOffset() <= size() && requested.rangeLength() <= size() - requested.rangeOffset();
         }
 
@@ -2603,6 +2720,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 var retained = original.getOriginalInputAllocation().getRetainedMedia();
                 NativeLanceBlobCodec.requireOriginalInput(retained, original);
                 retainedBytes = retained.getRangeLength();
+            }
+            if (original.getOriginalInputAllocation().hasRetainedFile()) {
+                org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.requireRetainedFile(
+                        original, intent.queryId(), intent.tenantId());
+                retainedBytes = original.getOriginalInputAllocation().getRetainedFile().getRevision().getSizeBytes();
             }
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed durable private Blob write intent", malformed);

@@ -15,6 +15,16 @@ snapshot after the verification grace period does not prove failure: the remote
 commit may still finish. UNKNOWN commits retain their staged files and must be
 reconciled before retrying; they are not reported as retryable transient errors.
 
+For managed Iceberg writes and compaction on versioned S3 or OSS, a lost
+PostgreSQL commit reply can be resolved for an individual object. The writer
+must already have the provider's original version ID. It reopens the same
+reservation under the current lease and permissions and requires an exact
+match before verifying the stored bytes. This check never repeats the upload
+or the receipt update. For a batch of elected Worker outputs, the catalog
+rechecks every original assignment and object version in one transaction,
+including both the data and position-delete slots of a CDC update. A missing
+provider version, an uncommitted receipt or a revoked grant stops this path. A verified object alone cannot prove catalog
+publication.
 
 Metadata scans use the full catalog, schema and metadata table name when assigning Native splits. Tables such as `$refs` and `$manifests` keep that identity through worker dispatch.
 

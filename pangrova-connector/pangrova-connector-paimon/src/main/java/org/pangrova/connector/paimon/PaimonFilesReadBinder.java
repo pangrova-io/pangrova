@@ -4,6 +4,7 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 
 import com.google.protobuf.ByteString;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.FileEntry;
@@ -15,6 +16,7 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.connector.paimon.handle.PaimonFilesTableHandle;
+import org.pangrova.connector.paimon.scan.PaimonReadSchema;
 import org.pangrova.protocol.v2.PaimonFilesReadContext;
 import org.pangrova.protocol.v2.PinnedMetadataObject;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -40,17 +42,19 @@ import java.util.TreeSet;
 final class PaimonFilesReadBinder {
     private PaimonFilesReadBinder() {}
 
-    static ConnectorReadSelection bind(Catalog catalog, PaimonFilesTableHandle selector) {
+    static ConnectorReadSelection bind(Catalog catalog, PaimonFilesTableHandle selector,
+            PaimonPartitionDeletionIndex.Admission admission) {
         if (selector.bound()) {
             var binding = declaration(selector);
-            validate(catalog, binding);
+            validate(catalog, binding, admission);
             return binding;
         }
         FileStoreTable table = load(catalog, selector);
         if (selector.partitionEntries()) PaimonPartitionReadBinder.requireSupported(catalog, table, selector);
         try {
-            var snapshot = selector.baseTable().snapshotId().map(table::snapshot)
-                    .orElseGet(() -> table.latestSnapshot().orElse(null));
+            var version = selector.baseTable().snapshotId();
+            var snapshot = version.isPresent() ? PaimonReadSchema.readSnapshot(table, version.orElseThrow())
+                    : table.latestSnapshot().orElse(null);
             if (snapshot == null) {
                 var empty = PinnedMetadataObject.getDefaultInstance();
                 return declaration(new PaimonFilesTableHandle(selector.baseTable(), List.of(),
@@ -62,21 +66,18 @@ final class PaimonFilesReadBinder {
                 sources.addAll(table.manifestListReader().read(snapshot.baseManifestList()));
             }
             sources.addAll(table.manifestListReader().read(snapshot.deltaManifestList()));
-            if (selector.partitionEntries() && snapshot.indexManifest() != null
-                    && table.coreOptions().deletionVectorsEnabled()) {
-                throw new IllegalArgumentException(
-                        "Paimon partition deletion counts require the retained index manifest");
-            }
             var active = FileEntry.mergeEntries(entries(table, sources));
-            return declaration(freeze(table, selector, snapshot.id(), sources, active));
+            return declaration(freeze(table, selector, snapshot, sources, active, admission));
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot pin Paimon file metadata", failure);
         }
     }
 
     private static PaimonFilesTableHandle freeze(FileStoreTable table, PaimonFilesTableHandle selector,
-            long snapshotId, List<ManifestFileMeta> sources,
-            java.util.Collection<PaimonManifestSourceEntry> active) throws IOException {
+            Snapshot selectedSnapshot, List<ManifestFileMeta> sources,
+            java.util.Collection<PaimonManifestSourceEntry> active,
+            PaimonPartitionDeletionIndex.Admission admission) throws IOException {
+        long snapshotId = selectedSnapshot.id();
         var snapshot = pin(table, table.snapshotManager().snapshotPath(snapshotId));
         Map<String, List<PaimonManifestSourceEntry>> groups = new LinkedHashMap<>();
         var bucketCounts = new HashMap<org.apache.paimon.data.BinaryRow, Integer>();
@@ -91,7 +92,10 @@ final class PaimonFilesReadBinder {
             groups.computeIfAbsent(source.manifestName(), ignored -> new ArrayList<>()).add(source);
         }
         String defaultName = selector.partitionEntries() ? table.coreOptions().partitionDefaultName() : null;
-        long readSchemaId = table.schema().id();
+        // An ALTER can advance the live schema without writing another snapshot.
+        // Only an explicit historical selector reads with the snapshot's original fields.
+        long readSchemaId = selector.baseTable().snapshotId().isPresent()
+                ? selectedSnapshot.schemaId() : table.schema().id();
         // Each independent Native manifest needs only its selected file schemas and the read schema.
         // Cache each declaration once rather than copying the entire schema inventory into every split.
         Map<Long, PaimonFilesReadContext.Schema> schemaDeclarations = new HashMap<>();
@@ -121,12 +125,30 @@ final class PaimonFilesReadBinder {
             manifests.add(new PaimonFilesTableHandle.Manifest(object.getUri(), object.getLength(),
                     HexFormat.of().formatHex(object.getSha256().toByteArray()), snapshotId, context.build()));
         }
+        if (selector.partitionEntries() && selectedSnapshot.indexManifest() != null) {
+            var index = PaimonPartitionDeletionIndex.select(table, selectedSnapshot, snapshot, active, admission);
+            if (index.isPresent()) {
+                var proof = index.orElseThrow();
+                var context = PaimonFilesReadContext.newBuilder().setSnapshot(snapshot)
+                        .setReadSchemaId(readSchemaId).setPartitionIndex(proof);
+                for (long id : new TreeSet<>(List.of(readSchemaId, selectedSnapshot.schemaId()))) {
+                    context.addSchemas(schemaDeclarations.computeIfAbsent(id, schemaId ->
+                            PaimonFilesReadContext.Schema.newBuilder().setSchemaId(schemaId)
+                                    .setSchemaJson(schemaDeclaration(
+                                            table.schemaManager().schema(schemaId), defaultName))
+                                    .build()));
+                }
+                var object = proof.getManifest();
+                manifests.add(new PaimonFilesTableHandle.Manifest(object.getUri(), object.getLength(),
+                        HexFormat.of().formatHex(object.getSha256().toByteArray()), snapshotId, context.build()));
+            }
+        }
         return new PaimonFilesTableHandle(selector.baseTable(), manifests,
                 identity(table, manifests, snapshot, selector.partitionEntries()), table.uuid(), snapshotId, snapshot,
                 selector.partitionEntries());
     }
 
-    private static String schemaDeclaration(TableSchema schema, String partitionDefaultName) {
+    static String schemaDeclaration(TableSchema schema, String partitionDefaultName) {
         // Physical declarations are control metadata; catalog/table options are not task payload.
         var declaration = new LinkedHashMap<String, Object>();
         if (partitionDefaultName != null) declaration.put("partitionDefaultName", partitionDefaultName);
@@ -138,7 +160,7 @@ final class PaimonFilesReadBinder {
         return JsonSerdeUtil.toJson(declaration);
     }
 
-    private static Iterable<PaimonManifestSourceEntry> entries(FileStoreTable table, List<ManifestFileMeta> sources) {
+    static Iterable<PaimonManifestSourceEntry> entries(FileStoreTable table, List<ManifestFileMeta> sources) {
         return () -> new Iterator<>() {
             private final Iterator<ManifestFileMeta> manifests = sources.iterator();
             private Iterator<ManifestEntry> current = List.<ManifestEntry>of().iterator();
@@ -160,7 +182,8 @@ final class PaimonFilesReadBinder {
         };
     }
 
-    static void validate(Catalog catalog, ConnectorReadSelection binding) {
+    static void validate(Catalog catalog, ConnectorReadSelection binding,
+            PaimonPartitionDeletionIndex.Admission admission) {
         var handle = (PaimonFilesTableHandle) binding.handle();
         var table = load(catalog, handle);
         if (!table.uuid().equals(handle.tableUuid())) {
@@ -179,7 +202,8 @@ final class PaimonFilesReadBinder {
                 if (!path.toString().equals(manifest.uri())) {
                     throw new IllegalStateException("Pinned Paimon manifest changed");
                 }
-                var object = pin(table, path);
+                var object = manifest.context().hasPartitionIndex()
+                        ? PaimonPartitionDeletionIndex.reopen(table, manifest, path, admission) : pin(table, path);
                 if (object.getLength() != manifest.length() || !object.getSha256()
                         .equals(ByteString.copyFrom(HexFormat.of().parseHex(manifest.sha256())))) {
                     throw new IllegalStateException("Pinned Paimon manifest changed");
@@ -194,7 +218,7 @@ final class PaimonFilesReadBinder {
         }
     }
 
-    private static PinnedMetadataObject pin(FileStoreTable table, Path path) throws IOException {
+    static PinnedMetadataObject pin(FileStoreTable table, Path path) throws IOException {
         long length = table.fileIO().getFileStatus(path).getLen();
         return PinnedMetadataObject.newBuilder().setUri(path.toString()).setLength(length)
                 .setSha256(ByteString.copyFrom(HexFormat.of().parseHex(
@@ -218,7 +242,8 @@ final class PaimonFilesReadBinder {
                 new SchemaTableName(handle.baseTable().schemaName(), handle.tableName()),
                 columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of()),
                 TableDeclarationEvidence.EXACT);
-        long count = handle.manifests().stream().mapToLong(source -> source.context().getFilesCount()).sum();
+        long count = handle.manifests().stream().anyMatch(source -> source.context().hasPartitionIndex())
+                ? -1 : handle.manifests().stream().mapToLong(source -> source.context().getFilesCount()).sum();
         return new ConnectorReadSelection(handle, schema, new TableStatistics(count, -1, -1, Map.of()),
                 handle.snapshotId() == 0 ? ReadSnapshotState.EMPTY
                         : ReadSnapshotState.SNAPSHOT,

@@ -1,13 +1,13 @@
 ---
 title: "Client Capability Matrix"
-description: "Verified capability surface of the four Pangrova clients, with a code anchor or an explicit unsupported cell for every entry"
+description: "Compare Java REST, JDBC, CLI, Python and Arrow Flight by operation, including credentials, types and resumable Dataset reads"
 ---
 
 # Client Capability Matrix
 
-Pangrova ships four clients. This page states what each one actually implements.
-Every cell is either a code anchor in this repository or the explicit value
-`unsupported`; nothing is inferred from product intent.
+Pangrova ships four clients. They use the Coordinator REST API for control
+and Arrow Flight for result transport. The Flight column describes what a
+reader can do with an issued result endpoint and its ticket.
 
 | Client | Module | Entry point | Transport |
 | --- | --- | --- | --- |
@@ -16,11 +16,13 @@ Every cell is either a code anchor in this repository or the explicit value
 | CLI | `pangrova-client/pangrova-client-cli` | `PangrovaCli.main` | REST + Arrow Flight through the HTTP SDK |
 | Python SDK | `pangrova-client/pangrova-client-python` | `pangrova.Client` | REST + `pyarrow.flight` |
 
-The Python SDK is not a Maven module; it is installed from source and validated
-by `.pangrova/scripts/test-python-sdk.sh`.
+Use the `org.pangrova:pangrova-client-http` or [JDBC](./jdbc.md#maven-dependency)
+artifact for Java, the [packaged CLI](./cli.md) for shell access or the
+[Python SDK](./python.md) wheel with its `arrow` extra for Flight reads.
+The Java clients include the Flight transport through the HTTP SDK.
 
-The REST Catalog API is a **server-side** catalog surface for external tooling.
-It is not a client module and has no entry in this matrix.
+The REST Catalog API serves external catalog tools. The catalog entries below
+refer to metadata available through the query clients.
 
 ## Matrix
 
@@ -28,38 +30,69 @@ It is not a client module and has no entry in this matrix.
 a narrowed form, described in the evidence table; `unsupported` means no code
 path exists.
 
-| Capability | Java HTTP SDK | JDBC | CLI | Python SDK |
+| Capability | Java HTTP SDK | JDBC | CLI | Python SDK | Arrow Flight |
+| --- | --- | --- | --- | --- | --- |
+| Bearer token authentication | yes | yes | yes | yes | unsupported |
+| Basic user/password authentication | yes | yes | yes | yes | unsupported |
+| Secret supplied through an environment variable | unsupported | unsupported | yes | unsupported | unsupported |
+| Arbitrary session properties per query | yes | yes | yes | yes | unsupported |
+| Durable SQL session | yes | yes | yes | yes | unsupported |
+| Query submission | yes | yes | yes | yes | unsupported |
+| Arrow result stream | yes | yes | partial | yes | DoGet |
+| Result mutual TLS | yes | yes | yes | yes | client certificate |
+| Typed result values | Arrow | JDBC getters | IPC or rendered text | PyArrow | Arrow schema |
+| CSV or JSON result encoding | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Streaming cursor or pagination | yes | yes | partial | yes | record batches |
+| Retained task attempts for a query | yes | yes | yes | yes | unsupported |
+| Query cancellation | yes | yes | yes | yes | stream cancellation only |
+| Client-side positional values | yes | yes | JSON scalars | yes | unsupported |
+| Server-side prepared statements | unsupported | unsupported | unsupported | unsupported | unsupported |
+| Table branches, tags and snapshots | yes | yes | yes | yes | unsupported |
+| Catalog metadata listing | yes | yes | yes | yes | unsupported |
+| Training-dataset API | yes | yes | partial | yes | issued reads only |
+| Materialized page and checkpoint | yes | yes | yes | yes | issued reads only |
+| Physical member enumeration | yes | yes | yes | yes | unsupported |
+| Physical page and checkpoint | yes | yes | yes | yes | issued reads only |
+| Dataset native Arrow IPC export | yes | yes | yes | yes | batch source |
+| Retained event history stages | yes | yes | yes | yes | issued reads only |
+| Stage import API | yes | yes | yes | yes | unsupported |
+| Versioned Blob range reads | yes | yes | yes | yes | REST for media references |
+| Governed FILE API | yes | yes | yes | yes | unsupported |
+| Server info and API-version discovery | yes | yes | yes | yes | unsupported |
+| Configurable timeouts | yes | yes | yes | yes | read deadline |
+| Retry and endpoint failover | partial | partial | partial | partial | unsupported |
+| Structured error-code extraction | yes | yes | yes | yes | Flight status |
+
+
+### Result transport and type mapping
+
+The Coordinator authenticates SQL, sessions, metadata, FILE operations and
+task controls over REST. Its response identifies the Flight endpoint and
+ticket. Keep that ticket private. The Native `FlightResultServer::DoGet`
+authenticates the ticket and the Java `FlightResultFetcher` or Python
+`_flight.FlightBatchStream` reads the stream. A cancelled stream alone does
+not establish query cancellation or physical drain. Use the owner receipt
+to check both. A Dataset checkpoint identifies the next read position.
+Each resumed read needs a fresh authorized endpoint.
+
+| Operation | Java HTTP SDK | JDBC | CLI | Python SDK |
 | --- | --- | --- | --- | --- |
-| Bearer token authentication | yes | yes | yes | yes |
-| Basic user/password authentication | yes | yes | yes | yes |
-| Secret supplied through an environment variable | unsupported | unsupported | yes | unsupported |
-| Arbitrary session properties per query | yes | yes | yes | yes |
-| Durable SQL session | yes | yes | yes | yes |
-| Query submission | yes | yes | yes | yes |
-| Arrow result stream | yes | yes | partial | yes |
-| CSV or JSON result encoding | unsupported | unsupported | unsupported | unsupported |
-| Streaming cursor or pagination | yes | partial | partial | yes |
-| Retained task attempts for a query | yes | yes | yes | yes |
-| Query cancellation | yes | yes | yes | yes |
-| Client-side positional values | yes | yes | JSON scalars | yes |
-| Server-side prepared statements | unsupported | unsupported | unsupported | unsupported |
-| Table branches, tags and snapshots | yes | yes | yes | yes |
-| Catalog metadata listing | yes | yes | yes | yes |
-| Training-dataset API | yes | yes | partial | yes |
-| Dataset native Arrow IPC export | yes | yes | yes | yes |
-| Retained event history stages | yes | yes | yes | yes |
-| Stage import API | yes | yes | yes | yes |
-| Versioned Blob range reads | yes | yes | yes | yes |
-| Governed FILE API | yes | yes | yes | yes |
-| Server info and API-version discovery | yes | yes | yes | yes |
-| Configurable timeouts | yes | yes | yes | yes |
-| Retry and endpoint failover | yes | yes | yes | yes |
-| Structured error-code extraction | yes | yes | yes | yes |
+| Result TLS identity | `resultTransportSecurity` | `resultTlsRootCa`, `resultTlsCertificateChain`, `resultTlsPrivateKey` | `--result-tls-root-ca`, `--result-tls-certificate-chain`, `--result-tls-private-key` | `flight_ca_file`, `flight_certificate_file`, `flight_key_file` |
+| Preserve the Arrow schema | `exportArrowIpc` | [statement IPC export](./jdbc.md#arrow-ipc-query-export) | `--query-job-action consume` | `Query.export_arrow_ipc` |
+| Materialized page | `exportNextPageArrowIpc` and `DatasetRangeCheckpointCodec` | `trainingDatasets()` | `--dataset-action page` | `next_dataset_page` and `DatasetRangeCheckpoint` |
+| Physical members | `physicalMembers` | `trainingDatasets()` | `--dataset-action physical-members` | `iter_physical_dataset_members` |
+| Physical page | `exportPhysicalPageArrowIpc` | `trainingDatasets()` | `--dataset-action physical-page` | `read_physical_dataset_page` |
+
+Use [JDBC scalar getters](./jdbc.md#scalar-result-values) for conversions
+such as decimal and timestamp values. Use IPC for typed transfer across
+processes. Compare field order, validity and values after reading the
+stream. Formatted shell text can lose type and null information.
 
 ## Evidence
 
-Paths are repository-relative. A line number identifies the implementing
-declaration or branch.
+Paths are repository-relative. Flight data flows through
+`FlightResultFetcher` for Java, JDBC and CLI, and through
+`pangrova/_flight.py` for Python.
 
 | Capability | Java HTTP SDK | JDBC | CLI | Python SDK |
 | --- | --- | --- | --- | --- |
@@ -101,22 +134,28 @@ Narrowed forms:
   explicit `--dataset-action export`; the interactive shell renders an ASCII table.
 - **JDBC Arrow result stream** uses [statement IPC export](./jdbc.md#arrow-ipc-query-export)
   to a caller-owned channel.
-- **JDBC streaming cursor** is forward-only; `isBeforeFirst()` and `isLast()`
-  raise an unsupported-operation error.
+- **JDBC streaming cursor** supports forward-only position checks with at
+  most one row of lookahead. A last-row check can surface terminal errors.
 - **CLI streaming** renders bounded pages of the same result cursor.
 - **CLI training-dataset API** exposes `status`, `export`, `history-source`, `history-progress`,
   `history-range`, `history-materialize`, `history-head`, `history-enroll` and
-  `history-export`. Export writes a
-  new local IPC file for a complete retained snapshot or explicit materialized
-  ordinal range. It does not expose an interactive Dataset cursor or manage an
-  application checkpoint. Java and Python SDKs provide exact page, logical
+  `history-export`. For a materialized range, `page` writes a new IPC file and
+  candidate checkpoint. For a physical snapshot, use `physical-members` to
+  discover starts and `physical-page` to export one member page.
+  Confirm the output before reusing the candidate. The CLI keeps no
+  interactive Dataset cursor. Java and Python SDKs also provide logical
   range and full snapshot streaming. JDBC exposes the same Java client via
   `PangrovaConnection.trainingDatasets()`. Java, JDBC, CLI and Python can materialize a
   [committed event range](../../sql-reference/streaming.md#read-a-range-of-committed-event-batches)
   as one Arrow IPC stream.
+- **One background event merge** uses the original signed query receipt.
+  Java and JDBC expose `resumeQuery`, Python exposes `resume_query`, and
+  the [CLI](./cli.md#submit-one-background-event-merge) accepts
+  `submit-history-merge` followed by `status` or `await`. All four require
+  the original authentication for observation.
 - **JDBC prepared statements** substitute literals on the client side; no
   statement is prepared on the server.
-- **Python retry** now retries idempotent methods with exponential backoff on transient errors and 429/503 responses.
+- **Python retry** applies to GET requests for health, liveness and server information.
 
 ## Behaviour that differs between clients
 
@@ -140,7 +179,11 @@ consistency harness must pin down.
    The `--catalog` and `--schema` shortcuts share the same keys.
 4. **Secret handling.** Only the CLI can read a secret from an environment
    variable. The other three require the secret to be passed in process.
-5. **Retries.** All four clients now retry with jitter and endpoint rotation. The HTTP SDK, JDBC, and CLI inherit that behaviour from the shared retry infrastructure. The Python SDK retries idempotent methods (GET, HEAD, OPTIONS, DELETE) on transient transport errors and 429/503 responses with exponential backoff.
+5. **Retries.** Java clients share the HTTP SDK retry policy for eligible
+   requests. Python limits transport retries to `/v1/health`, `/v1/health/live`
+   and `/v1/server/info`, with backoff for transient failures and unaccepted
+   429 or 503 responses. Owner observation through approved alternatives
+   requires signed authority. A detached CLI result claim is never replayed.
 6. **Cancellation of an unknown query.** JDBC converts `NOT_FOUND` into a
    `SQLException`. The Python SDK returns `NOT_FOUND` and then attempts
    recovery.
@@ -156,7 +199,10 @@ Arrow IPC and CLI Dataset-export fixtures exercise the actual SDK against
 loopback REST and Flight, including exact page close, snapshot schema, caller
 checkpoint ownership and local output publication. They do not prove deployed
 Native Worker execution, object-store throughput or production-scale acceptance.
-The packaged-runtime suite `IndependentCatalogReferencesE2ETest` checks
+The packaged CLI test
+`IndependentLocalProcessesE2ETest.packagedCliConsumesItsOriginalBoundQueryThroughMutualTls`
+checks a detached bound query against the seeded score, the IPC digest and
+the original query’s drained state. The suite `IndependentCatalogReferencesE2ETest` checks
 Iceberg tags, branches and snapshot IDs through all four clients against the
 catalog’s committed Iceberg metadata file. Other connectors require their
 own verification.

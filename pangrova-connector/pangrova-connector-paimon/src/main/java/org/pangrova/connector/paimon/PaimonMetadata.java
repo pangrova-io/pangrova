@@ -337,9 +337,13 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
     @Override
     public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
         if (table instanceof PaimonPartitionReadBinder.Handle partitions) {
-            return PaimonPartitionReadBinder.bind(catalog, partitions);
+            return PaimonPartitionReadBinder.bind(catalog, partitions,
+                    new PaimonPartitionDeletionIndex.Admission(session, splitRegistry));
         }
-        if (table instanceof PaimonFilesTableHandle files) return PaimonFilesReadBinder.bind(catalog, files);
+        if (table instanceof PaimonFilesTableHandle files) {
+            return PaimonFilesReadBinder.bind(catalog, files,
+                    new PaimonPartitionDeletionIndex.Admission(session, splitRegistry));
+        }
         if (table instanceof PaimonBranchTableHandle branches) {
             return PaimonBranchReadBinder.bind(catalog, branches);
         }
@@ -356,7 +360,8 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
     public void validateReadBinding(ConnectorSession session,
             ConnectorReadSelection binding) {
         if (binding.handle() instanceof PaimonPartitionReadBinder.Handle partitions) {
-            PaimonPartitionReadBinder.validate(catalog, partitions, binding);
+            PaimonPartitionReadBinder.validate(catalog, partitions, binding,
+                    new PaimonPartitionDeletionIndex.Admission(session, splitRegistry));
             return;
         }
         if (binding.handle() instanceof PaimonBranchTableHandle) {
@@ -364,7 +369,8 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
             return;
         }
         if (binding.handle() instanceof PaimonFilesTableHandle) {
-            PaimonFilesReadBinder.validate(catalog, binding);
+            PaimonFilesReadBinder.validate(catalog, binding,
+                    new PaimonPartitionDeletionIndex.Admission(session, splitRegistry));
             return;
         }
         if (binding.handle() instanceof PaimonSystemTableHandle) {
@@ -621,6 +627,14 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
             ConnectorSession session, String procedureName,
             java.util.Map<String, String> arguments) {
         return procedures.execute(procedureName, arguments);
+    }
+
+    @Override
+    public java.util.List<org.pangrova.types.value.TypedRow> executeRetention(ConnectorSession session,
+            String procedureName, Map<String, String> arguments,
+            ConnectorMaintenanceRun run, Runnable requireAuthority) {
+        requireAuthority.run();
+        return procedures.executeRetention(procedureName, arguments, run, requireAuthority);
     }
 
     @Override

@@ -41,6 +41,20 @@ class BlobSliceInsertTest {
     }
 
     @Test
+    void retainedFileAllowsOnlyOneTypedEmptyBlobAndNoOtherSources() {
+        String slot = "ROW(data => CAST(NULL AS VARBINARY), uri => CAST(NULL AS VARCHAR))";
+        var parsed = parser.parse(INSERT + "CAST(4 AS BIGINT), " + slot);
+        assertThat(BlobSliceInsert.retainedFileOrdinal(parsed)).isOne();
+        for (var expression : List.of("1", SLICE, slot + ", " + slot, "1 + 2, " + slot, slot + " FROM frames",
+                slot + " WHERE false", slot + " UNION ALL SELECT " + slot,
+                slot.replace("CAST(NULL AS VARBINARY)", "X'01'"),
+                slot.replace("CAST(NULL AS VARCHAR)", "'https://example.invalid/object'"))) {
+            var invalid = parser.parse(INSERT + expression);
+            assertThatIllegalArgumentException().isThrownBy(() -> BlobSliceInsert.retainedFileOrdinal(invalid));
+        }
+    }
+
+    @Test
     void rejectsAmbiguousOrUnboundedCopies() {
         for (var expressions : List.of("1, " + SLICE + " FROM frames", "1, " + SLICE + " WHERE false",
                 SLICE + ", " + SLICE, "1 + 2, " + SLICE, "BLOB_SLICE('image', 4, 29, 2, 0)",

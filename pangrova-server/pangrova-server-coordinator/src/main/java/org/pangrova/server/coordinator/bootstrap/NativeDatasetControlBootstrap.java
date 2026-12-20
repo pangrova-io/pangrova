@@ -120,6 +120,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
         control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
         control.installQualifiedOssOverwrite(this::currentOriginalOssOverwrite);
+        control.installQualifiedOssStableMutation(this::currentOriginalOssStableMutation);
         return Optional.of(control);
     }
 
@@ -355,6 +356,21 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return closed ? Optional.empty() : Optional.ofNullable(originalOssSelectedRead);
     }
 
+    private org.pangrova.protocol.catalog.LanceOssStableMutationQualification originalOssStableMutation;
+
+    synchronized void installOriginalOssStableMutation(
+            org.pangrova.protocol.catalog.LanceOssStableMutationQualification release) {
+        if (closed || originalOssStableMutation != null) {
+            throw new IllegalStateException("Original OSS stable mutation role cannot be replaced");
+        }
+        originalOssStableMutation = java.util.Objects.requireNonNull(release);
+    }
+
+    private synchronized Optional<org.pangrova.protocol.catalog.LanceOssStableMutationQualification>
+            currentOriginalOssStableMutation() {
+        return closed ? Optional.empty() : Optional.ofNullable(originalOssStableMutation);
+    }
+
     private org.pangrova.protocol.catalog.LanceOssOverwriteQualification originalOssOverwrite;
 
     synchronized void installOriginalOssOverwrite(
@@ -554,10 +570,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         }
         var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadCohort(proof);
         var profile = TrustedScalarIndexCoordinatorRelease.readProfile(cohort.kind());
-        int segments = switch (profile) {
-            case SINGLE -> 1;
-            case EXACT_TWO, EXACT_TWO_RESIDUAL -> 2;
-        };
+        int segments = profile.contributors();
         var id = cohort.workerId();
         var enrolled = new EnrolledWorker(proof, roster.requirePeer(id));
         ports.bindPrivateScalarQualification((query, key, source, predicate) -> {
@@ -822,6 +835,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 Optional.ofNullable(realtimeEvents), Optional.empty(), Optional.empty(),
                 this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
         control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
+        control.installQualifiedOssStableMutation(this::currentOriginalOssStableMutation);
         return Optional.of(control);
     }
 

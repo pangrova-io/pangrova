@@ -187,7 +187,8 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
                 || !policies.policyFor(found.orElseThrow()).allows(MaintenanceOperation.REMOVE_ORPHAN_FILES)) {
             return OrphanCleanupResult.skipped(tableName);
         }
-        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.REMOVE_ORPHAN_FILES, ref, requireActive);
+        List<TypedRow> rows = executor.executeAutomaticRetention(
+                MaintenanceOperation.REMOVE_ORPHAN_FILES, ref, olderThan, requireActive);
         if (performedNoWork(rows)) {
             return OrphanCleanupResult.skipped(tableName);
         }
@@ -206,7 +207,8 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
                 || !policies.policyFor(found.orElseThrow()).allows(MaintenanceOperation.EXPIRE_SNAPSHOTS)) {
             return SnapshotExpirationResult.skipped(tableName);
         }
-        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS, ref, requireActive);
+        List<TypedRow> rows = executor.executeAutomaticRetention(
+                MaintenanceOperation.EXPIRE_SNAPSHOTS, ref, olderThan, requireActive);
         if (performedNoWork(rows)) {
             return SnapshotExpirationResult.skipped(tableName);
         }

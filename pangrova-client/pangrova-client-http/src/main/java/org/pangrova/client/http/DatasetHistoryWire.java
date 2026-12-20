@@ -22,6 +22,7 @@ import static org.pangrova.client.http.DatasetMetadataWire.text;
 /** Whole immutable stages have no ordinal position, public snapshot status or ordinary SQL fallback. */
 final class DatasetHistoryWire {
     private static final long MAX_MERGE_ROWS = 10_000;
+    private static final int MAX_ROUTE_LENGTH = 4096;
     private static final int MAX_INDEXED_SSTABLES = 254 / 4;
 
     private DatasetHistoryWire() {}
@@ -34,8 +35,10 @@ final class DatasetHistoryWire {
 
     static SubmitQueryResponse submission(byte[] body) {
         try {
+            var wire = DatasetReadWire.receipt(body);
+            requireSubmission(wire);
             SubmitQueryResponse receipt = JsonMapperFactory.reader().forType(SubmitQueryResponse.class)
-                    .readValue(DatasetReadWire.receipt(body));
+                    .readValue(wire);
             var owner = receipt.ownerEndpoint();
             if (owner == null || owner.routeTicket() == null || owner.routeTicket().isEmpty()
                     || !owner.routeTicket().chars().allMatch(c -> c >= '!' && c <= '~')
@@ -47,6 +50,26 @@ final class DatasetHistoryWire {
             return receipt;
         } catch (java.io.IOException | IllegalArgumentException failure) {
             throw DatasetReadWire.invalid("Background merge requires a signed owner receipt");
+        }
+    }
+
+    private static void requireSubmission(JsonNode wire) {
+        requireFields(wire, wire.has("result_endpoint")
+                ? Set.of("query_id", "state", "result_disposition", "column_names", "owner_endpoint",
+                        "result_endpoint")
+                : Set.of("query_id", "state", "result_disposition", "column_names", "owner_endpoint"));
+        var endpoint = wire.path("owner_endpoint");
+        requireFields(endpoint, Set.of("coordinator_id", "incarnation", "host", "port", "route_ticket"));
+        text(endpoint.path("coordinator_id"));
+        text(endpoint.path("incarnation"));
+        text(endpoint.path("host"));
+        String id = text(wire.path("query_id"));
+        if (!java.util.UUID.fromString(id).toString().equals(id) || !"QUEUED".equals(text(wire.path("state")))
+                || !"PENDING".equals(text(wire.path("result_disposition")))
+                || !wire.path("column_names").isArray() || !wire.path("column_names").isEmpty()
+                || text(endpoint.path("route_ticket")).length() > MAX_ROUTE_LENGTH
+                || !endpoint.path("port").isIntegralNumber()) {
+            throw malformed();
         }
     }
 

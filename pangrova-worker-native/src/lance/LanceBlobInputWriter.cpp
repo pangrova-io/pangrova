@@ -2,12 +2,18 @@
 #include "lance/LanceBlobInputWriter.h"
 
 #include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "engine/velox/serde/CanonicalArrowBatchBridge.h"
 #include "engine/velox/serde/CanonicalArrowSchema.h"
 #include "velox/vector/LazyVector.h"
 #include "velox/vector/SelectivityVector.h"
 
 #include <arrow/array.h>
+#include <arrow/buffer.h>
+#include <folly/ScopeGuard.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <arrow/type.h>
 
 #include <algorithm>
@@ -17,6 +23,67 @@
 #include <utility>
 
 namespace pangrova::lance {
+namespace {
+
+std::shared_ptr<arrow::Buffer> allocatePrivate(int64_t bytes, arrow::MemoryPool* pool) {
+  auto result = arrow::AllocateBuffer(bytes, pool);
+  if (!result.ok()) throw std::runtime_error("Insufficient task memory for retained FILE");
+  return std::move(result).ValueOrDie();
+}
+
+// Recheck private ownership on opened descriptors and bind the digest of
+// the bytes actually handed to Arrow. No pathname lookup after openat.
+std::shared_ptr<arrow::Array> materializeFile(const std::filesystem::path& path,
+    uint64_t bytes, const std::string& sha, const std::shared_ptr<arrow::DataType>& type,
+    arrow::MemoryPool* pool, const std::function<bool()>& stopped) {
+  if (path.filename() != "source.blob" ||
+      (type->id() != arrow::Type::BINARY && type->id() != arrow::Type::LARGE_BINARY)) {
+    throw std::invalid_argument("Invalid retained FILE placeholder");
+  }
+  const int directory = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (directory < 0) throw std::runtime_error("Retained FILE directory unavailable");
+  auto closeDirectory = folly::makeGuard([&] { ::close(directory); });
+  struct stat info {};
+  if (::fstat(directory, &info) || !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() ||
+      (info.st_mode & 077) != 0) {
+    throw std::runtime_error("Retained FILE directory is not private");
+  }
+  const int fd = ::openat(directory, "source.blob", O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) throw std::runtime_error("Retained FILE unavailable");
+  auto closeFile = folly::makeGuard([&] { ::close(fd); });
+  if (::fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
+      (info.st_mode & 077) != 0 || info.st_nlink != 1 || info.st_size != static_cast<off_t>(bytes)) {
+    throw std::runtime_error("Retained FILE differs from its private input");
+  }
+  auto payload = allocatePrivate(static_cast<int64_t>(bytes), pool);
+  resource::FileContentDigest digest;
+  for (uint64_t position = 0; position < bytes;) {
+    if (stopped && stopped()) throw std::runtime_error("Retained FILE task stopped");
+    auto* target = payload->mutable_data() + position;
+    const auto count = ::read(fd, target, std::min<uint64_t>(64 * 1024, bytes - position));
+    if (count <= 0) throw std::runtime_error("Retained FILE is incomplete");
+    digest.append({reinterpret_cast<const char*>(target), static_cast<size_t>(count)});
+    position += static_cast<uint64_t>(count);
+  }
+  char extra;
+  if ((stopped && stopped()) || ::read(fd, &extra, 1) != 0 || digest.finish().sha256 != sha) {
+    throw std::runtime_error("Retained FILE receipt could not be confirmed");
+  }
+  const bool large = type->id() == arrow::Type::LARGE_BINARY;
+  auto offsets = allocatePrivate(large ? 16 : 8, pool);
+  if (large) {
+    auto* ends = reinterpret_cast<int64_t*>(offsets->mutable_data());
+    ends[0] = 0;
+    ends[1] = static_cast<int64_t>(bytes);
+  } else {
+    auto* ends = reinterpret_cast<int32_t*>(offsets->mutable_data());
+    ends[0] = 0;
+    ends[1] = static_cast<int32_t>(bytes);
+  }
+  return arrow::MakeArray(arrow::ArrayData::Make(type, 1, {nullptr, offsets, payload}, 0));
+}
+
+}  // namespace
 
 LanceBlobInputWriter::LanceBlobInputWriter(
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
@@ -24,9 +91,19 @@ LanceBlobInputWriter::LanceBlobInputWriter(
     LanceBlobInputWriterConfig config, const protocol::v2::OriginalArrowInputAllocation& input)
     : pool_(std::move(pool)), plan_output_(std::move(planOutput)), allocation_(allocation),
       media_column_(LanceBlobInputProjection::managedColumn(*allocation.schema())),
-      retained_(input.has_retained_media()) {
-  if (retained_ && (input.maximum_rows() != 1 ||
-      input.retained_media().destination_column() != allocation.schema()->field(media_column_)->name())) {
+      retained_(input.has_retained_media() || input.has_retained_file()),
+      retained_file_path_(std::move(config.retainedFilePath)),
+      retained_file_sha256_(input.retained_file().content_sha256().digest()),
+      retained_file_bytes_(input.retained_file().revision().size_bytes()), stopped_(config.stopped) {
+  const auto& destination = input.has_retained_file() ? input.retained_file().destination_column()
+                                                       : input.retained_media().destination_column();
+  if (input.has_retained_file() != !retained_file_path_.empty() ||
+      (input.has_retained_file() && (input.has_retained_media() || retained_file_bytes_ == 0 ||
+          retained_file_bytes_ > 8ULL * 1024 * 1024 || retained_file_bytes_ > config.maximumObjectBytes ||
+          retained_file_sha256_.size() != 32 ||
+          input.retained_file().content_sha256().algorithm() != protocol::v2::Checksum::ALGORITHM_SHA256)) ||
+      (retained_ && (input.maximum_rows() != 1 ||
+          destination != allocation.schema()->field(media_column_)->name()))) {
     throw std::invalid_argument("Retained Blob placeholder differs from its single admitted destination");
   }
   if (!pool_ || !plan_output_ ||
@@ -63,6 +140,7 @@ std::unique_ptr<LanceBlobInputWriter> LanceBlobInputWriter::fromAllocation(
       original.base_snapshot().physical_schema_sha256().SerializeAsString() ==
           original.schema_fence_sha256().SerializeAsString();
   if (!pool || (!create && !append) || original.write_id().empty() ||
+      (input.has_retained_file() && (!append || !original.dataset_uri().starts_with("s3://"))) ||
       input.write_id() != original.write_id() || original.generation().empty() ||
       input.generation() != original.generation() ||
       input.dataset_schema_fence_sha256().SerializeAsString() != original.schema_fence_sha256().SerializeAsString() ||
@@ -127,6 +205,18 @@ void LanceBlobInputWriter::writeBatch(const facebook::velox::RowVectorPtr& batch
         throw std::invalid_argument("Managed Blob input differs from its admitted byte or retained source");
       }
     }
+    if (!retained_file_path_.empty()) {
+      if (file_consumed_ || media->length() != 1) {
+        throw std::invalid_argument("Retained FILE requires exactly one placeholder");
+      }
+      auto bytes = materializeFile(retained_file_path_, retained_file_bytes_, retained_file_sha256_,
+          data->type(), arrow_pool_.get(), stopped_);
+      auto row = std::make_shared<arrow::StructArray>(media->type(), 1, arrow::ArrayVector{bytes, uri});
+      auto replaced = named->SetColumn(media_column_, named->schema()->field(media_column_), row);
+      if (!replaced.ok()) throw std::runtime_error("Retained FILE differs from its allocated Arrow schema");
+      named = std::move(replaced).ValueOrDie();
+      file_consumed_ = true;
+    }
     spool_->appendPhysical(named);
   } catch (...) {
     closed_ = true;
@@ -137,6 +227,9 @@ void LanceBlobInputWriter::writeBatch(const facebook::velox::RowVectorPtr& batch
 std::vector<resource::TabularRangeFile> LanceBlobInputWriter::finish() {
   if (closed_) throw std::logic_error("Original Blob input writer is closed");
   closed_ = true;
+  if (!retained_file_path_.empty() && !file_consumed_) {
+    throw std::invalid_argument("Retained FILE placeholder was not produced");
+  }
   return spool_->finish();
 }
 

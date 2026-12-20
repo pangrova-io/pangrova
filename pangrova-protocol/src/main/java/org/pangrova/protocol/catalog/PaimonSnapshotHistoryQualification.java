@@ -5,6 +5,7 @@ import java.util.Set;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -56,6 +57,16 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
 
     /** Constructs the same immutable placement scope as the receipt split, without creating another lease. */
     public static PaimonAcceptedSnapshotPlacementSource source(PaimonServingCatalog.Selected boundary) {
+        return source(boundary, MetadataTableKind.SNAPSHOTS);
+    }
+
+    /** One signed relation has no authority over a sibling relation, even on the same root. */
+    public static PaimonAcceptedSnapshotPlacementSource source(PaimonServingCatalog.Selected boundary,
+            MetadataTableKind kind) {
+        if (kind != MetadataTableKind.SNAPSHOTS && kind != MetadataTableKind.FILES
+                && kind != MetadataTableKind.PARTITIONS) {
+            throw new IllegalArgumentException("Unsupported Paimon accepted relation");
+        }
         var root = boundary.publication().root();
         var declaration = boundary.declaration();
         var deployment = root.deployment();
@@ -69,7 +80,8 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
                 .setConnectorProvider(declaration.provider())
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
         return new PaimonAcceptedSnapshotPlacementSource(binding, root.tenant(), root.scope().tableRoot(),
-                new QualifiedTableName(deployment.catalog(), root.schema(), root.table() + "$snapshots").toString());
+                new QualifiedTableName(deployment.catalog(), root.schema(),
+                        root.table() + "$" + kind.suffix()).toString());
     }
 
     /** Sign the persistent ownership domain, not the new incarnation created after proof verification. */
@@ -88,7 +100,8 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
                 || admissionDomainId == null
                 || !java.util.UUID.fromString(admissionDomainId).toString().equals(admissionDomainId)
                 || !source.relation().startsWith(catalog.getCatalogName() + ".")
-                || !source.relation().endsWith("$snapshots")) {
+                || (!source.relation().endsWith("$snapshots") && !source.relation().endsWith("$files")
+                        && !source.relation().endsWith("$partitions"))) {
             throw new IllegalArgumentException("Invalid exact Paimon snapshot history cohort");
         }
         var digest = Sha256Digests.sha256();

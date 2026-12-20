@@ -1,21 +1,18 @@
 #include "engine/resource/s3/S3ScopedVersionReader.h"
-#include "engine/resource/ExactObjectRoute.h"
 #include "engine/split/ExactSourceIdentity.h"
 
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
-#include "lance_c_ffi.h"
 #include "pangrova_fs_ffi.h"
 
 namespace pangrova::resource {
 namespace {
-using SourceReaderHandle = std::unique_ptr<PangrovaFsVersionReader, decltype(&pangrova_fs_version_reader_close)>;
 
 class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
  public:
-  explicit S3ScopedObjectVersionReader(SourceReaderHandle reader) : reader_(std::move(reader)) {}
+  explicit S3ScopedObjectVersionReader(S3VersionReaderHandle reader) : reader_(std::move(reader)) {}
   void readRange(uint64_t offset, uint64_t count, char* destination,
       const ScopedRangeReadContext& context) const override {
     if (context.stopped && context.stopped()) throw ScopedRangeReadError(RangeStatus::REVOKED);
@@ -70,9 +67,16 @@ class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
     return static_cast<uint64_t>(millis);
   }
 
-  const SourceReaderHandle reader_;
+  const S3VersionReaderHandle reader_;
 };
 }  // namespace
+
+std::unique_ptr<ScopedObjectVersionReader> adoptS3VersionReader(S3VersionReaderHandle reader) {
+  if (!reader) {
+    throw std::invalid_argument("Expected a live filesystem version reader");
+  }
+  return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
+}
 
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
     const protocol::v2::DataSplit& selected,
@@ -89,8 +93,7 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
   // The existing canonical scope opens a filesystem-owned original reader;
   // ordinary sources do not construct a format SDK storage handle.
   const auto binding = storage.SerializeAsString();
-  if (binding.empty() || pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION ||
-      lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
+  if (binding.empty() || pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION) {
     throw std::runtime_error("Scoped source backend requires exact Native ABI and storage authority");
   }
   const auto* scope = reinterpret_cast<const uint8_t*>(source.scope_sha256.data());
@@ -101,48 +104,18 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
       reinterpret_cast<const uint8_t*>(binding.data()), binding.size(), source.uri.c_str(),
       source.provider_version.c_str(), source.size, scope, catalog, source.catalog.size(), tenant.c_str(),
       profile, source.table_root.empty() ? nullptr : source.table_root.c_str());
-  SourceReaderHandle reader(handle, pangrova_fs_version_reader_close);
+  S3VersionReaderHandle reader(handle);
   if (!reader) {
     throw std::runtime_error("Exact source revision differs from the scoped Native authority");
   }
-  return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
-}
-
-std::unique_ptr<ScopedObjectVersionReader> openScopedS3RetainedReader(
-    const LanceCStorage* authority, const protocol::v2::AcceptedSourceSnapshotRef& accepted,
-    const protocol::v2::LanceReadObjectReceipt& original,
-    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant) {
-  using namespace protocol::v2;
-  if (!authority || !accepted.has_catalog() || accepted.tenant_id() != tenant ||
-      !original.has_revision() || original.revision().provider() != ExactObjectRevisionRef::PROVIDER_S3 ||
-      accepted.exact_revision_scope_sha256() != original.revision().scope_sha256()) {
-    throw std::invalid_argument("Retained managed source differs from its original S3 authority");
-  }
-  (void)requireRetainedExactObjectRoute(original.revision(),
-      accepted.dataset_uri() + "/" + original.relative_path(), accepted.catalog(), accepted.dataset_uri(),
-      ExactObjectRouteProfile::ManagedSource, storage, tenant);
-  if (pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION ||
-      lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
-    throw std::runtime_error("Retained source requires the exact official SDK ABI");
-  }
-  const auto acceptedWire = accepted.SerializeAsString();
-  const auto originalWire = original.SerializeAsString();
-  SourceReaderHandle reader(lance_ffi_managed_source_version_reader_open(authority,
-      reinterpret_cast<const uint8_t*>(acceptedWire.data()), acceptedWire.size(),
-      reinterpret_cast<const uint8_t*>(originalWire.data()), originalWire.size()),
-      pangrova_fs_version_reader_close);
-  if (!reader) {
-    throw std::runtime_error("Managed member differs from its original scoped Native authority");
-  }
-  return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
+  return adoptS3VersionReader(std::move(reader));
 }
 
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3VersionReader(
     const PangrovaFsS3Storage* storage, const std::string& uri, const std::string& version, uint64_t size) {
-  SourceReaderHandle reader(pangrova_fs_artifact_version_reader_open(storage, uri.c_str(), version.c_str(), size),
-      pangrova_fs_version_reader_close);
+  S3VersionReaderHandle reader(pangrova_fs_artifact_version_reader_open(storage, uri.c_str(), version.c_str(), size));
   if (!reader) throw std::runtime_error("Exact version differs from its scoped Native authority");
-  return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
+  return adoptS3VersionReader(std::move(reader));
 }
 
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3ArtifactReader(

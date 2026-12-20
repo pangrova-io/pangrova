@@ -26,8 +26,23 @@ final class JdbcLanceOriginalInputs {
                 intent.catalogName() + "." + intent.tableName(), intent.writeOutputBinding(),
                 intent.fragments(), reservation, grant,
                 JdbcLanceBlobParents.original(c, reservation, intent.writeOutputBinding()));
+        var retained = LanceOriginalInputCohort.retainedFile(
+                intent.writeOutputBinding(), intent.queryId(), intent.tenantId());
         for (var winner : elected.issuances()) {
-            JdbcOriginalWorkerIssuance.requireNativeInputEvent(c, winner);
+            var issuance = JdbcOriginalWorkerIssuance.requireNativeInputEvent(c, winner);
+            if (retained.isPresent()) {
+                var file = retained.orElseThrow();
+                var scope = DeferredAuthorizationScopeCodec.decode(intent.authorizationReceipt().authorizationScope());
+                var reads = scope.permissions().stream().filter(p -> p.privilege() == Privilege.SELECT).toList();
+                if (reservation.base().version() <= 0 || elected.issuances().size() != 1
+                        || intent.authorizationReceipt().declaration().table().equals(file.source())
+                        || reads.size() != 1 || !reads.get(0).table().equals(file.source())
+                        || reads.get(0).readMode() != AuthorizedReadMode.RAW_READ
+                        || !reads.get(0).columns().equals(java.util.Set.of(file.column()))) {
+                    throw new SecurityException("Retained FILE differs from its original deferred SELECT");
+                }
+                JdbcRetainedStageFile.requireIssued(c, file, issuance);
+            }
         }
         retainedMedia(c, intent, reservation, RetainedSourceSnapshotOperation.VALIDATE);
         return elected.request();

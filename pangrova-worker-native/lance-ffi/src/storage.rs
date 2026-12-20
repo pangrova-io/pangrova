@@ -14,7 +14,7 @@ use crate::canonical::pangrova::protocol::v2::{
     CatalogExecutionBinding,
 };
 
-use crate::filesystem_source_context::FilesystemSourceContext;
+use pangrova_native_filesystem::FilesystemSourceContext;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AtomicCommitStore {
@@ -73,12 +73,15 @@ impl StorageContext {
             .to_string_lossy()
             .to_string();
         Self {
-            binding: FilesystemSourceContext {
-                catalog: CatalogExecutionBinding::default(),
-                warehouse,
-                tenant: "tenant".into(),
-                options: HashMap::new(),
-                oss: None,
+            binding: {
+                use crate::canonical::pangrova::protocol::v2::ObjectStoreExecutionBinding;
+                use prost::Message;
+                FilesystemSourceContext::decode(&ObjectStoreExecutionBinding {
+                    catalog: Some(CatalogExecutionBinding::default()),
+                    warehouse_uri: warehouse,
+                    tenant_id: "tenant".into(),
+                    ..Default::default()
+                }.encode_to_vec()).expect("local test binding")
             },
             #[cfg(pangrova_sdk_modern_storage)]
             registry: Arc::new(ObjectStoreRegistry::default()),
@@ -93,14 +96,14 @@ impl StorageContext {
         // The official OSS feature resolves the correct table-format cohort,
         // not the original Worker V4 owner. Do not allow the default Lance
         // registry to select an unqualified OSS implementation.
-        if binding.oss.is_some() {
+        if binding.oss().is_some() {
             return Err("Lance OSS requires its original qualified V4 provider owner".into());
         }
         #[cfg(pangrova_sdk_modern_storage)]
         let runtime = crate::modern_read_ffi::runtime()?;
         #[cfg(pangrova_sdk_modern_storage)]
-        let scoped_s3_session = if binding.warehouse.starts_with("s3://") {
-            Some(S3Session::new(binding.warehouse.clone(), binding.options.clone(), runtime.clone())?)
+        let scoped_s3_session = if binding.is_s3() {
+            Some(binding.s3_session(runtime.clone())?)
         } else { None };
         Ok(Self {
             binding,
@@ -112,8 +115,6 @@ impl StorageContext {
             runtime,
         })
     }
-
-    pub(crate) fn filesystem_source_context(&self) -> &FilesystemSourceContext { &self.binding }
 
     pub(crate) fn require_binding(
         &self, catalog: &CatalogExecutionBinding, tenant: &str,
@@ -134,7 +135,7 @@ impl StorageContext {
         #[cfg(not(pangrova_sdk_modern_storage))]
         {
             let (store, path) = self.artifact_s3(uri)?;
-            let region = self.binding.options.get("aws_region").ok_or("Missing exact object region")?;
+            let region = self.binding.options().get("aws_region").ok_or("Missing exact object region")?;
             crate::exact_version_range::ExactVersionReader::s3(&store, &path, region, version, size).await
         }
         #[cfg(pangrova_sdk_modern_storage)]
@@ -153,7 +154,7 @@ impl StorageContext {
     pub(crate) fn artifact_s3(&self, uri: &str)
             -> Result<(object_store::aws::AmazonS3, object_store::path::Path), String> {
         #[cfg(not(pangrova_sdk_modern_storage))]
-        { self.s3_backend(uri, &self.binding.tenant, true) }
+        { self.s3_backend(uri, self.binding.tenant(), true) }
         #[cfg(pangrova_sdk_modern_storage)]
         {
             let (store, _, path) = self.artifact_transport(uri)?;
@@ -164,7 +165,7 @@ impl StorageContext {
     #[cfg(pangrova_sdk_modern_storage)]
     pub(crate) fn artifact_transport(&self, uri: &str)
             -> Result<(AmazonS3, HttpClient, object_store::path::Path), String> {
-        self.require_uri(uri, Some(&self.binding.tenant))?;
+        self.require_uri(uri, Some(self.binding.tenant()))?;
         self.scoped_s3_session()?.transport(uri)
     }
 
@@ -182,7 +183,7 @@ impl StorageContext {
         let mut builder = object_store::aws::AmazonS3Builder::new()
             .with_client_options(pangrova_native_filesystem::s3_client_options()?)
             .with_bucket_name(uri.host_str().ok_or("Missing versioned S3 bucket")?);
-        for (key, value) in &self.binding.options {
+        for (key, value) in self.binding.options() {
             builder = builder.with_config(key.parse().map_err(|_| "Invalid Worker S3 option")?, value);
         }
         if artifact {
@@ -197,13 +198,13 @@ impl StorageContext {
         params
             .storage_options
             .get_or_insert_with(HashMap::new)
-            .extend(self.binding.options.clone());
+            .extend(self.binding.options().clone());
         params
     }
 
     #[cfg(pangrova_sdk_modern_storage)]
     pub(crate) fn options_value(&self, key: &str) -> Option<String> {
-        self.binding.options.get(key).cloned()
+        self.binding.options().get(key).cloned()
     }
 
     #[cfg(pangrova_sdk_modern_storage)]
@@ -212,7 +213,7 @@ impl StorageContext {
         // Worker-owned settings. No ambient provider or implicit refresh.
         ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(
-                StorageOptionsAccessor::with_static_options(self.binding.options.clone()))),
+                StorageOptionsAccessor::with_static_options(self.binding.options().clone()))),
             ..Default::default()
         }
     }
@@ -239,17 +240,6 @@ impl StorageContext {
         }
     }
 
-    #[cfg(pangrova_sdk_modern_storage)]
-    pub(crate) async fn ordinary_range(&self, uri: &str, offset: u64, end: u64)
-            -> Result<bytes::Bytes, String> {
-        use object_store::ObjectStoreExt;
-        let (store, path) = self.ordinary_object_store(uri).await?;
-        if end > store.head(&path).await.map_err(|_| "Object size unavailable")?.size {
-            return Err("Object range exceeds its immutable object".into());
-        }
-        store.get_range(&path, offset..end).await
-            .map_err(|_| "Object range was not acknowledged".into())
-    }
 }
 
 #[cfg(test)]
@@ -319,8 +309,8 @@ mod tests {
             value.oss = Some(settings.clone());
             let bytes = value.encode_to_vec();
             let neutral = FilesystemSourceContext::decode(&bytes).unwrap();
-            assert_eq!(neutral.oss.as_ref(), Some(&settings));
-            assert!(neutral.options.is_empty());
+            assert_eq!(neutral.oss(), Some(&settings));
+            assert!(neutral.options().is_empty());
             neutral.require_uri("oss://bucket/warehouse/table.lance", Some("tenant-a")).unwrap();
             assert_eq!(StorageContext::decode(&bytes).err().as_deref(),
                 Some("Lance OSS requires its original qualified V4 provider owner"));

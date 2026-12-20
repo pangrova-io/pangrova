@@ -8,6 +8,7 @@ import java.util.UUID;
 import java.util.function.Predicate;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import javax.sql.DataSource;
+import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -64,6 +65,14 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
         return root.deployment().equals(deployment)
                 && "s3".equals(java.net.URI.create(root.scope().tableRoot()).getScheme())
                 && snapshotHistory.test(PaimonSnapshotHistoryQualification.source(boundary));
+    }
+
+    @Override public boolean supportsManifestMetadata(Selected boundary, MetadataTableKind kind) {
+        var root = boundary.publication().root();
+        return (kind == MetadataTableKind.FILES || kind == MetadataTableKind.PARTITIONS)
+                && root.deployment().equals(deployment)
+                && "s3".equals(java.net.URI.create(root.scope().tableRoot()).getScheme())
+                && snapshotHistory.test(PaimonSnapshotHistoryQualification.source(boundary, kind));
     }
 
     @Override public Optional<Selected> select(SourceTableKey key, OptionalLong snapshot) {

@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define PANGROVA_FS_ABI_VERSION 2u
+#define PANGROVA_FS_ABI_VERSION 3u
 #define PANGROVA_FS_STAT_MAX_VERSION_BYTES 1024u
 #define PANGROVA_FS_STAT_MAX_ETAG_BYTES 4096u
 
@@ -45,6 +45,17 @@ typedef struct PangrovaFsNativePayload {
 } PangrovaFsNativePayload;
 
 uint32_t pangrova_fs_abi_version(void);
+
+/* Ordinary auxiliary objects only. Open observes a local file or an S3
+ * ETag once. No retained snapshot or version authority can be derived.
+ * Each synchronous read writes caller-owned storage, at most 8 MiB.
+ * Discard the entire destination on error. Close only after all calls join. */
+typedef struct PangrovaFsOrdinaryReader PangrovaFsOrdinaryReader;
+PangrovaFsOrdinaryReader* pangrova_fs_ordinary_reader_open(
+    const uint8_t* binding, size_t binding_len, const char* uri, uint64_t timeout_ms);
+int32_t pangrova_fs_ordinary_reader_read(const PangrovaFsOrdinaryReader* reader,
+    uint64_t offset, uint8_t* destination, size_t count, uint64_t timeout_ms);
+void pangrova_fs_ordinary_reader_close(PangrovaFsOrdinaryReader* reader);
 int32_t pangrova_fs_runtime_init(void);
 void pangrova_fs_runtime_shutdown(void);
 

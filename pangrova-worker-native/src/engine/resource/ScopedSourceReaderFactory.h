@@ -33,6 +33,10 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedSourceReader(
 std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
     const split::ExactPaimonMorReadContext& group, size_t ordinal);
 
+// An accepted Paimon manifest retains its own original version under the table read lease.
+std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonManifestReader(
+    const split::ExactSourceReadContext& context);
+
 // Fixed MOW sidecar of the same admitted logical source and S3 owner.
 std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(
     const split::ExactSourceReadContext& context);

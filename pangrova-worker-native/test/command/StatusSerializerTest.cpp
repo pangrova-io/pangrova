@@ -126,6 +126,11 @@ TEST_F(StatusSerializerTest, ConsumerWaitMetricDoesNotIncludeIoOrOtherBlockingRe
   op.blockedWallNanos = 999'000'000;
   op.runtimeStats.emplace("blockedWaitForConsumerWallNanos",
       facebook::velox::RuntimeMetric(7'500'000, facebook::velox::RuntimeCounter::Unit::kNanos));
+  op.runtimeStats.emplace("jvmGovernedBatches", facebook::velox::RuntimeMetric(2));
+  op.runtimeStats.emplace("jvmGovernedRows", facebook::velox::RuntimeMetric(19));
+  op.runtimeStats.emplace("jvmGovernedTransportNanos", facebook::velox::RuntimeMetric(72));
+  op.runtimeStats.emplace("jvmGovernedMeasuredAllocations", facebook::velox::RuntimeMetric(1));
+  op.runtimeStats.emplace("jvmGovernedAllocatedBytes", facebook::velox::RuntimeMetric(1024));
   op.runtimeStats.emplace("blockedWaitForConnectorWallNanos",
       facebook::velox::RuntimeMetric(990'000'000, facebook::velox::RuntimeCounter::Unit::kNanos));
   pipeline.operatorStats.push_back(std::move(op));
@@ -138,6 +143,11 @@ TEST_F(StatusSerializerTest, ConsumerWaitMetricDoesNotIncludeIoOrOtherBlockingRe
   const auto& completed = decoded.operator_stats(0);
   EXPECT_EQ(completed.blocked_nanos(), 999'000'000);
   EXPECT_EQ(completed.wait_for_consumer_nanos(), 7'500'000);
+  ASSERT_EQ(completed.jvm_functions_size(), 1);
+  EXPECT_EQ(completed.jvm_functions(0).batches(), 2);
+  EXPECT_EQ(completed.jvm_functions(0).rows(), 19);
+  EXPECT_EQ(completed.jvm_functions(0).transport_nanos(), 72);
+  EXPECT_FALSE(completed.jvm_functions(0).has_allocated_bytes());
   EXPECT_EQ(completed.wait_for_connector_nanos(), 990'000'000);
   EXPECT_EQ(completed.wait_for_producer_nanos(), 0);
   EXPECT_EQ(completed.wait_for_split_nanos(), 0);

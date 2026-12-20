@@ -280,6 +280,12 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
             canonical = org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.attachRetainedMedia(
                     canonical, media);
         }
+        if (input.hasRetainedFile()) {
+            var file = org.pangrova.protocol.catalog.LanceOriginalInputCohort.retainedFile(
+                    entry.writeOutputBinding(), entry.queryId(), entry.tenantId()).orElseThrow();
+            canonical = org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.attachRetainedFile(
+                    canonical, file);
+        }
         if (!handle.targetTable().equals(Optional.of(table))
                 || !handle.writeMode().equals(entry.writeMode())
                 || handle.writeBaseSnapshotId().orElse(-1L) != entry.baseSnapshotId()

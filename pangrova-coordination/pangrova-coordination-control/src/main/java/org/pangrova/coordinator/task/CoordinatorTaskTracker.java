@@ -658,6 +658,14 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
             var lance = write.getLance();
             addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(
                     lance.getBaseSnapshot(), lance.getCatalog()), tenant);
+            if (lance.getOriginalInputAllocation().hasRetainedFile()) {
+                // The Worker opens this FILE in the original write task. Its physical drain must cover both roots.
+                org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec.requireRetainedFile(
+                        lance, request.getAttempt().getQueryOrJobId(), tenant);
+                var source = lance.getOriginalInputAllocation().getRetainedFile().getSourceSnapshot();
+                addManagedSourceRead(memberships,
+                        org.pangrova.protocol.source.SourceSnapshotCodec.decode(source, source.getCatalog()), tenant);
+            }
         }
         if (memberships.isEmpty()) return null;
         return new org.pangrova.query.api.journal.ManagedSourceReadSet(

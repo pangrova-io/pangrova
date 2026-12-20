@@ -85,6 +85,16 @@ impl Fixture {
         let reference = super::super::initial_ordinary_tests::accepted_ref(
             "s3://bucket/ordinary", frozen.version, &frozen.publication_intent_id, self.fence, &frozen);
         let manifest = read_original_ordinary_base(&frozen.manifest_bytes, &reference).await.unwrap();
+        let mut oss = reference.clone();
+        oss.dataset_uri = "oss://bucket/ordinary".into();
+        let (reopened, index) = crate::modern_snapshot_change::read_ordinary_write_base(
+            &frozen.manifest_bytes, &oss, true).await.unwrap();
+        assert_eq!(reopened.version, manifest.version);
+        assert_eq!(reopened.next_row_id, manifest.next_row_id);
+        assert!(index.is_none());
+        oss.version += 1;
+        assert!(crate::modern_snapshot_change::read_ordinary_write_base(
+            &frozen.manifest_bytes, &oss, true).await.is_err());
         let wire = pb::Transaction::decode(frozen.transaction_bytes.as_slice()).unwrap();
         let actual = Transaction::try_from(wire).unwrap();
         assert_eq!(actual.read_version + 1, frozen.version);

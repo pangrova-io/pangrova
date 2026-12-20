@@ -235,7 +235,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         let provider = ordinary_provider(&binding.dataset_uri)?;
         let create = binding.operation == LanceWriteOperation::Create as i32;
         let mutation = matches!(binding.operation(), LanceWriteOperation::Update | LanceWriteOperation::Merge)
-            && provider == Provider::S3 && ordinary_replacement_profile(provider, binding.schema_profile);
+            && ordinary_replacement_profile(provider, binding.schema_profile);
         let append = binding.operation == LanceWriteOperation::Append as i32 || mutation;
         let replace = binding.operation == LanceWriteOperation::Overwrite as i32
             && ordinary_replacement_profile(provider, binding.schema_profile);

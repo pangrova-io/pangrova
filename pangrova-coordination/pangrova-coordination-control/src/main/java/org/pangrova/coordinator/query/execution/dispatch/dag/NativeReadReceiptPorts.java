@@ -29,6 +29,37 @@ public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
     private final NativeWritePlacement writePlacement = new NativeWritePlacement();
 
+    /** Only the original separately qualified FILE reader can host an APPEND with a retained source. */
+    public void bindRetainedFileWriter(
+            org.pangrova.coordinator.file.importing.RetainedStageFileIssuer.Installed installed) {
+        writePlacement.installRetainedFile(installed);
+    }
+
+    private volatile org.pangrova.protocol.catalog.LanceOssStableMutationQualification mutation;
+    private volatile org.pangrova.protocol.catalog.LanceOssSelectedReadQualification selectedReader;
+
+    boolean supportsOssMutationTarget(org.pangrova.protocol.v2.DataSplit split, String tenant, WorkerInfo worker) {
+        var source = org.pangrova.protocol.source.SourceSnapshotCodec.decode(
+                split.getFileDetail().getScanPartition().getAcceptedSnapshot(), split.getCatalog());
+        var writer = mutation;
+        var reader = selectedReader;
+        return writer != null && reader != null && source.tenant().equals(tenant)
+                && worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                && writer.supportsTarget(source, split.getCatalog(), worker.workerId(),
+                        worker.workerExecutionIdentity(), worker.capabilityInventory())
+                && reader.supports(source, split.getCatalog(), worker.workerExecutionIdentity(),
+                        worker.capabilityInventory());
+    }
+
+    /** Binds only operation-specific signed OSS row mutations to their terminal writer. */
+    public void bindPrivateOssStableMutation(
+            org.pangrova.protocol.catalog.LanceOssStableMutationQualification qualification,
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification reader) {
+        selectedReader = Objects.requireNonNull(reader);
+        writePlacement.installOssStableMutation(qualification);
+        mutation = qualification;
+    }
+
     /** Installs a separate write route without exposing its mutable lifecycle owner. */
     public void bindPrivateOssOverwrite(org.pangrova.protocol.catalog.LanceOssOverwriteQualification qualification) {
         writePlacement.installOssOverwrite(qualification);

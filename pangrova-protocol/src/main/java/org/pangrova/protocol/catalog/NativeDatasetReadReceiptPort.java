@@ -2,7 +2,6 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.protocol.v2.LanceBlobPlacement;
 import org.pangrova.protocol.v2.LanceBlobPlanResult;
 import org.pangrova.protocol.v2.LanceBlobSelection;
 import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
@@ -190,7 +189,7 @@ public interface NativeDatasetReadReceiptPort {
             long length = requestedLength.orElse(size);
             if (version != selected.getAcceptedSnapshot().getVersion() || stableRowId != selected.getStableRowId()
                     || !column.equals(selected.getFieldName()) || plan.getIsNull()
-                    || descriptor.getPlacement() != LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
+                    || !NativeLanceBlobCodec.isRetainedCopySource(selected, descriptor)
                     || length <= 0 || length > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES
                     || rangeOffset > size || length > size - rangeOffset) {
                 return Optional.empty();

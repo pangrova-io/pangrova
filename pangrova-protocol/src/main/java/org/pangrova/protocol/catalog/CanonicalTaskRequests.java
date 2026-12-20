@@ -179,12 +179,21 @@ public final class CanonicalTaskRequests {
         if (request == null) {
             throw new IllegalArgumentException("TaskRequest must not be null");
         }
-        if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
+        if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()
+                || request.hasWorkerLocalRetainedFile()) {
             throw new IllegalArgumentException("Network tasks must not contain Worker-local storage bindings");
         }
         CanonicalProtocolIdentity.validate(request.getProtocol());
         validateAttempt(request.getAttempt());
         requireTaskKind(request);
+        if (request.getExecutionOptions().getWrite().getOutputBinding().getLance()
+                .getOriginalInputAllocation().hasRetainedFile()) {
+            if (request.hasCopySourceStagingCommandSha256() || request.hasCdcIngest()
+                    || request.hasCompactionStage()) {
+                throw new IllegalArgumentException("Retained FILE requires its own original task");
+            }
+            OriginalArrowInputTaskPlan.require(request);
+        }
         validateHistorySourceManifest(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());

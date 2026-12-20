@@ -24,9 +24,64 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
                 processes.createSourceCatalog();
                 processes.startSecondWorker();
                 verifyTenantRules(processes);
+                verifyNullableCandidates(processes);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Tenant diagnostics: " + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    /** WARNING allows the exact same rows to be checked again through the committed Native read. */
+    private static void verifyNullableCandidates(IndependentLocalProcesses processes) throws Exception {
+        String name = "quality_nullable_" + UUID.randomUUID().toString().replace("-", "");
+        String table = "spec_catalog.default." + name;
+        processes.command("CREATE TABLE " + table + " (id BIGINT, label VARCHAR, enabled BOOLEAN)",
+                ResultProtocol.GRPC_TLS);
+        processes.command("INSERT INTO " + table + " VALUES (1,'ok',TRUE),(2,'ok',TRUE)", ResultProtocol.GRPC_TLS);
+        try (var connection = processes.openJdbc(); var writer = connection.createStatement()) {
+            long ruleId;
+            UUID tableId;
+            try (var rule = writer.executeQuery("CREATE DATA QUALITY RULE nullable_candidate ON " + table
+                    + " CHECK (NOT (id <= 0 OR id = 99) AND (id IS NULL OR id > 0)"
+                    + " AND label = 'ok' AND enabled IS TRUE) SEVERITY WARNING")) {
+                assertThat(rule.next()).isTrue();
+                ruleId = rule.getLong("rule_id");
+                tableId = UUID.fromString(rule.getString("table_id"));
+            }
+            writer.execute("INSERT INTO " + table + " VALUES (4,'ok',TRUE),(NULL,'ok',TRUE),(99,'ok',TRUE),"
+                    + "(6,'no',TRUE),(7,'ok',FALSE)");
+            try (var control = processes.metadataDataSource().getConnection();
+                    var statement = control.prepareStatement("""
+                            SELECT passed,total_rows,failed_rows,error_message
+                            FROM quality_check_results WHERE table_id=? AND rule_id=?
+                            """)) {
+                statement.setObject(1, tableId);
+                statement.setLong(2, ruleId);
+                try (var result = statement.executeQuery()) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getBoolean("passed")).isFalse();
+                    assertThat(result.getLong("total_rows")).isEqualTo(7);
+                    assertThat(result.getLong("failed_rows")).as("NULL, 99, no, false").isEqualTo(4);
+                    assertThat(result.getString("error_message")).startsWith("scope=COMMITTED_AND_APPEND");
+                    assertThat(result.next()).isFalse();
+                }
+            }
+            try (var actual = writer.executeQuery("RUN DATA QUALITY CHECK ON " + table)) {
+                assertThat(actual.next()).isTrue();
+                assertThat(actual.getLong("rule_id")).isEqualTo(ruleId);
+                assertThat(actual.getBoolean("passed")).isFalse();
+                assertThat(actual.getLong("total_rows")).isEqualTo(7);
+                assertThat(actual.getLong("failed_rows")).isEqualTo(4);
+                assertThat(actual.next()).isFalse();
+            }
+        }
+        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+            var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
+                    .useSnapshot(source.currentSnapshot().snapshotId()).build()) {
+                assertThat(rows).extracting(row -> row.get(0, Long.class))
+                        .containsExactlyInAnyOrder(1L, 2L, 4L, null, 99L, 6L, 7L);
             }
         }
     }

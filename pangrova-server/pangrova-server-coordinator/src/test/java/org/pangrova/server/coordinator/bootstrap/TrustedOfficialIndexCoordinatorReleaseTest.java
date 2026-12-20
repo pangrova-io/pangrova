@@ -125,6 +125,16 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
                 (query, key, snapshot, predicate) -> Optional.empty());
         var dualTarget = new ScalarReadTarget(reader.workerId(), reader.workerExecutionIdentity().toProto(),
                 reader.capabilityInventory(), NativeScalarIndexReadProfile.EXACT_TWO);
+        var tripleReader = new TrustedScalarIndexCoordinatorRelease.WorkerRole(reader,
+                signed(root, reader, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
+                        Set.of("LANCE15:S3:STABLE_ID:BTREE:EQUALITY_THREE:" + reader.workerId())));
+        var triple = new TrustedScalarIndexCoordinatorRelease.SelectedRead(tripleReader,
+                (query, key, snapshot, predicate) -> Optional.empty());
+        var tripleTarget = new ScalarReadTarget(reader.workerId(), reader.workerExecutionIdentity().toProto(),
+                reader.capabilityInventory(), NativeScalarIndexReadProfile.EXACT_THREE);
+        assertThat(triple.matchesTarget(tripleTarget, reader)).isTrue();
+        assertThat(triple.matchesTarget(dualTarget, reader)).isFalse();
+        assertThat(dual.matchesTarget(tripleTarget, reader)).isFalse();
         assertThat(dual.matchesTarget(dualTarget, reader)).isTrue();
         assertThat(dual.matchesTarget(target, reader)).isFalse();
         assertThat(role.matchesTarget(dualTarget, reader)).isFalse();

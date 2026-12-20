@@ -4,6 +4,7 @@ import org.pangrova.worker.function.enums.NativeFunctionType;
 import org.pangrova.worker.exception.NativeRuntimeException;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.function.api.aggregate.AggregateFunction;
+import org.pangrova.function.api.runtime.FunctionCallbackCosts;
 import org.pangrova.function.api.runtime.FunctionCallbackScope;
 import org.pangrova.function.api.scalar.BatchableScalarFunction;
 import org.pangrova.function.api.metadata.FunctionMetadata;
@@ -163,7 +164,7 @@ class NativeFunctionCallbacksTest {
         });
 
         assertThatThrownBy(() -> bridge.evaluateBatch(
-                "bad_batch", new Object[][]{{"a"}, {"b"}}, callbackAuthority()))
+                "bad_batch", new Object[][]{{"a"}, {"b"}}, callbackAuthority(), new long[6]))
                 .isInstanceOf(NativeRuntimeException.class)
                 .hasMessageContaining("returned 1 results for 2 rows");
     }
@@ -204,7 +205,7 @@ class NativeFunctionCallbacksTest {
         var boundTenant = new AtomicReference<String>();
         bridge.setCallbackScope(new FunctionCallbackScope() {
             @Override
-            public <T> T call(byte[] canonicalExecutionContext, Supplier<T> callback) {
+            public <T> T call(byte[] canonicalExecutionContext, FunctionCallbackCosts costs, Supplier<T> callback) {
                 observedAuthority.set(canonicalExecutionContext);
                 boundTenant.set("tenant-a");
                 try {
@@ -228,11 +229,29 @@ class NativeFunctionCallbacksTest {
         });
 
         byte[] authority = callbackAuthority();
-        Object[] result = bridge.evaluateBatch("scoped_tenant", new Object[][]{{}}, authority);
+        long[] costs = new long[6];
+        Object[] result = bridge.evaluateBatch("scoped_tenant", new Object[][]{{}}, authority, costs);
+        assertThat(costs[0]).isZero();
+        assertThat(costs[2]).isNotNegative();
+        assertThat(costs[4]).isZero();
+        assertThat(costs[5]).isGreaterThanOrEqualTo(-1);
 
         assertThat(result).containsExactly("tenant-a");
         assertThat(observedAuthority.get()).isEqualTo(authority);
         assertThat(boundTenant.get()).isNull();
+    }
+
+    @Test
+    void callbackCostLayoutIsRequiredBeforeInvokingTheFunction() {
+        bridge.registerScalar(constantScalar("measured", "value"));
+        assertThatThrownBy(() -> bridge.evaluateBatch(
+                "measured", new Object[][]{{}}, callbackAuthority(), new long[5]))
+                .isInstanceOf(IllegalArgumentException.class);
+        long[] costs = new long[6];
+        assertThat(bridge.evaluateBatch("measured", new Object[][]{{}, {}}, callbackAuthority(), costs))
+                .containsExactly("value", "value");
+        assertThat(costs[0]).isZero();
+        assertThat(costs[4]).isZero();
     }
 
     private static byte[] callbackAuthority() {

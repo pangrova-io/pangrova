@@ -45,6 +45,17 @@ public interface NativeDatasetControlPlane {
         return false;
     }
 
+    /** An exact positive OSS parent requires independent authority for the specific row operation. */
+    default boolean supportsOriginalOssStableMutation(ConnectorSession session, AcceptedSourceSnapshot accepted,
+            org.pangrova.connector.api.enums.NativeWriteOperation operation) {
+        return false;
+    }
+
+    /** Reopen the current target only under a live, independently admitted OSS mutation and read cohort. */
+    default Optional<SourceSnapshot> originalOssStableMutationTarget(ConnectorSession session, SourceTableKey key) {
+        return Optional.empty();
+    }
+
     /** Independently reopens an already admitted event table and observes its actual official SDK identity. */
     default void verifyRealtimeEventTable(ConnectorSession session, AcceptedSourceSnapshot accepted,
             byte[] originalAuthorizationScope) {

@@ -76,7 +76,9 @@ class VeloxBatchReader : public merge::RowReaderWrapper {
       std::unique_ptr<facebook::velox::dwio::common::Reader> reader,
       std::unique_ptr<facebook::velox::dwio::common::RowReader> rowReader,
       facebook::velox::RowTypePtr outputType,
-      std::unique_ptr<ParquetUuidReadPlan> uuidReadPlan = nullptr);
+      std::unique_ptr<ParquetUuidReadPlan> uuidReadPlan = nullptr,
+      std::unique_ptr<delete_filter::RowDeleteFilter> deletion = nullptr,
+      merge::MergeCheckpoint checkpoint = {});
 #endif
 
   facebook::velox::RowVectorPtr next(
@@ -92,6 +94,9 @@ class VeloxBatchReader : public merge::RowReaderWrapper {
 #endif
   facebook::velox::RowTypePtr output_type_;
   std::unique_ptr<ParquetUuidReadPlan> uuid_read_plan_;
+  std::unique_ptr<delete_filter::RowDeleteFilter> deletion_;
+  merge::MergeCheckpoint checkpoint_;
+  uint64_t next_physical_row_ = 0;
   bool exhausted_ = false;
 };
 

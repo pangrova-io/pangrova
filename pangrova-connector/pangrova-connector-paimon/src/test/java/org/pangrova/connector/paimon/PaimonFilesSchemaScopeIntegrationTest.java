@@ -15,6 +15,7 @@ import org.apache.paimon.table.system.FilesTable;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -29,6 +30,7 @@ import java.util.TreeSet;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real SDK schema evolution keeps each independently executable manifest declaration local. */
 class PaimonFilesSchemaScopeIntegrationTest {
@@ -49,6 +51,94 @@ class PaimonFilesSchemaScopeIntegrationTest {
     void independentManifestsCarryOnlyTheReadAndSelectedFileSchemas() throws Exception {
         var warehouse = new Path(directory.resolve("warehouse").toString());
         verify(directory, () -> new FileSystemCatalog(new LocalFileIO(), warehouse));
+    }
+
+    @Test
+    void explicitVersionReopensTheOriginalFileAndPartitionSchemasAfterDdl() throws Exception {
+        var warehouse = new Path(directory.resolve("warehouse").toString());
+        String version;
+        long schema;
+        Map<String, Long> original;
+        try (var catalog = new FileSystemCatalog(new LocalFileIO(), warehouse)) {
+            catalog.createDatabase("db", true);
+            catalog.createTable(TABLE, Schema.newBuilder().column("region", DataTypes.STRING())
+                    .column("id", DataTypes.BIGINT()).partitionKeys("region")
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("manifest.merge-min-count", "1000").build(), false);
+            append(reload(catalog), directory, 1);
+            catalog.alterTable(TABLE, SchemaChange.addColumn("camera", DataTypes.BIGINT()), false);
+            var source = reload(catalog);
+            append(source, directory, 2);
+            version = Long.toString(source.latestSnapshot().orElseThrow().id());
+            schema = source.schema().id();
+            original = officialFiles(source);
+            assertThat(original).hasSize(4);
+            catalog.alterTable(TABLE, List.of(SchemaChange.renameColumn("camera", "renamed"),
+                    SchemaChange.addColumn("depth", DataTypes.BIGINT())), false);
+        }
+        try (var catalog = new FileSystemCatalog(new LocalFileIO(), warehouse);
+             var registry = new PaimonSplitRegistry()) {
+            var current = reload(catalog);
+            var historical = current.copy(Map.of("scan.snapshot-id", version));
+            assertThat(historical.schema().id()).isEqualTo(schema).isNotEqualTo(current.schema().id());
+            var metadata = new PaimonMetadata(catalog, "metadata", registry);
+            for (var name : List.of(FILES, PARTITIONS)) {
+                var selector = metadata.getTableHandle(SESSION, name);
+                var latest = metadata.bindRead(SESSION, selector);
+                var reopened = metadata.bindRead(SESSION, selector.withTimeTravelSnapshot(version));
+                assertThat(reopened.snapshotId()).isEqualTo(latest.snapshotId());
+                assertThat(reopened.sourceIdentity()).isNotEqualTo(latest.sourceIdentity());
+                var oldHandle = files(reopened.handle());
+                compare(oldHandle, original, historical.schema().id());
+                for (var manifest : oldHandle.manifests()) {
+                    assertThat(manifest.context().getSchemasList()).allSatisfy(declaration ->
+                            assertThat(declaration.getSchemaJson()).doesNotContain("renamed", "depth"));
+                }
+                assertThat(files(latest.handle()).manifests()).allSatisfy(manifest ->
+                        assertThat(manifest.context().getReadSchemaId()).isEqualTo(current.schema().id()));
+                metadata.validateReadBinding(SESSION, latest);
+                metadata.validateReadBinding(SESSION, reopened);
+            }
+        }
+    }
+
+    @Test
+    void explicitVersionsRejectMissingOrSubstitutedSnapshotObjects() throws Exception {
+        var warehouse = new Path(directory.resolve("warehouse").toString());
+        try (var catalog = new FileSystemCatalog(new LocalFileIO(), warehouse);
+             var registry = new PaimonSplitRegistry()) {
+            catalog.createDatabase("db", true);
+            catalog.createTable(TABLE, Schema.newBuilder().column("region", DataTypes.STRING())
+                    .column("id", DataTypes.BIGINT()).partitionKeys("region")
+                    .option("bucket", "-1").option("file.format", "parquet").build(), false);
+            var source = reload(catalog);
+            append(source, directory, 1);
+            append(source, directory, 2);
+            var snapshots = source.snapshotManager();
+            var metadata = new PaimonMetadata(catalog, "metadata", registry);
+            var file = metadata.getTableHandle(SESSION, FILES).withTimeTravelSnapshot("1");
+            var partition = metadata.getTableHandle(SESSION, PARTITIONS).withTimeTravelSnapshot("1");
+            source.fileIO().delete(snapshots.snapshotPath(1), false);
+            for (var historical : List.of(file, partition)) {
+                assertThatThrownBy(() -> metadata.bindRead(SESSION, historical))
+                        .isInstanceOf(java.io.UncheckedIOException.class)
+                        .hasRootCauseInstanceOf(java.io.FileNotFoundException.class);
+            }
+            try (var output = source.fileIO().newOutputStream(snapshots.snapshotPath(1), false)) {
+                output.write(source.snapshot(2).toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            for (var historical : List.of(file, partition)) {
+                assertThatThrownBy(() -> metadata.bindRead(SESSION, historical))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("requested ID 1");
+            }
+        }
+    }
+
+    private static PaimonFilesTableHandle files(ConnectorTableHandle handle) {
+        if (handle instanceof PaimonPartitionReadBinder.Handle partitions) {
+            return (PaimonFilesTableHandle) partitions.input().orElseThrow().handle();
+        }
+        return (PaimonFilesTableHandle) handle;
     }
 
     static void verify(java.nio.file.Path directory, Supplier<Catalog> catalogs) throws Exception {

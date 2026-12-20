@@ -134,6 +134,26 @@ class NativeScalarIndexReadCodecTest {
                     .isInstanceOf(IllegalArgumentException.class);
         }
 
+        var triple = NativeScalarIndexReadProfile.EXACT_THREE;
+        var threeRequest = NativeScalarIndexReadCodec.plan(snapshot, catalog, 7, List.of("key", "payload"),
+                NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority, triple);
+        assertThat(threeRequest.getMaxIndexContributors()).isEqualTo(3);
+        var third = ByteString.copyFromUtf8("contributor-0003");
+        var threeResult = joined.toBuilder().addContributorUuids(third).build();
+        var selection3 = NativeScalarIndexReadCodec.bind(threeRequest, threeResult, -42, authority, triple);
+        assertThat(NativeScalarIndexReadCodec.split("lake.data.table", selection3, query, triple)
+                .getFileDetail().getLanceScalarIndex().getContributorUuidsList())
+                .containsExactly(first, second, third);
+        for (var mismatch : List.of(joined, threeResult.toBuilder().setContributorUuids(2, second).build(),
+                threeResult.toBuilder().setContributorUuids(2, first).build())) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    NativeScalarIndexReadCodec.bind(threeRequest, mismatch, -42, authority, triple))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                NativeScalarIndexReadCodec.requireSelection(selection3, catalog, profile))
+                .isInstanceOf(IllegalArgumentException.class);
+
         var residualProfile = NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL;
         var residualRequest = NativeScalarIndexReadCodec.plan(snapshot, catalog, 7, List.of("key", "payload"),
                 NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority, residualProfile);

@@ -90,6 +90,7 @@ struct WriteConfigInfo {
     std::optional<pangrova::protocol::v2::LanceWriteBinding> original_input;
     // Serialized exact initial ordinary binding, reused by the original SDK stage.
     std::optional<std::string> ordinary_file;
+    std::string retained_file_path{};
   };
 
   struct PhysicalFileWriteTarget {

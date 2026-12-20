@@ -77,6 +77,30 @@ class WriteAuthorityRequestTest {
         }
     }
 
+    @Test
+    void retainedFilePreservesTheSeparateUnmaskedSelectAlongsideInsert() {
+        var source = new QualifiedTableName("catalog", "schema", "files");
+        var original = read(AuthorizedReadMode.SECURITY_TRANSFORMED);
+        var selected = new TablePermission(source, original.columns(), Privilege.SELECT, original.readMode(),
+                original.observedPolicy());
+        var request = new WriteAuthorityRequest(TABLE, SESSION, "INSERT", List.of(selected),
+                Set.of(Privilege.INSERT), DECLARATION, false, Optional.empty(), Optional.of("value"),
+                Optional.of(source));
+        assertThat(request.readsForAuthorization()).containsExactly(new TablePermission(source,
+                Set.of("value"), Privilege.SELECT, AuthorizedReadMode.RAW_READ,
+                DeferredAuthorizationScope.PolicySnapshot.empty()));
+        var masked = new TablePermission(source, original.columns(), Privilege.SELECT, original.readMode(),
+                new DeferredAuthorizationScope.PolicySnapshot(Optional.empty(), Map.of("value", Optional.of("NULL"))));
+        for (var candidate : List.of(original, masked)) {
+            assertThatThrownBy(() -> new WriteAuthorityRequest(TABLE, SESSION, "INSERT", List.of(candidate),
+                    Set.of(Privilege.INSERT), DECLARATION, false, Optional.empty(), Optional.of("value"),
+                    Optional.of(source))).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> new WriteAuthorityRequest(TABLE, SESSION, "INSERT", List.of(original),
+                Set.of(Privilege.INSERT), DECLARATION, false, Optional.empty(), Optional.of("value"),
+                Optional.of(TABLE))).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static WriteAuthorityRequest request(List<TablePermission> reads, Set<Privilege> actions) {
         return new WriteAuthorityRequest(TABLE, SESSION, "INSERT", reads, actions, DECLARATION, false);
     }

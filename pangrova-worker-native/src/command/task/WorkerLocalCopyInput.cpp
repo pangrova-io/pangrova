@@ -1,4 +1,5 @@
 #include "command/task/WorkerLocalCopyInput.h"
+#include "engine/split/CopyFileCache.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -49,6 +50,8 @@ void applyWorkerCopyInput(const protocol::v2::TaskRequest& request, executor::Ta
   const auto& input = request.worker_local_copy_input();
   config.splits.front().file_path = input.local_file_path();
   config.splits.front().expected_file_sha256 = input.content_sha256();
+  config.splits.front().file_system_config = split::copyFileCacheScope(
+      request.security().tenant_id(), request.copy_source_staging_command_sha256().digest());
   config.resource_limit.max_object_store_read_bytes -= static_cast<int64_t>(input.pre_native_read_bytes());
 }
 

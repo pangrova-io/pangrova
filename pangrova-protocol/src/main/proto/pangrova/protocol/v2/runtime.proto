@@ -1118,6 +1118,8 @@ message LanceBlobCandidateSelection {
   LanceBlobAppendBase append_base = 7;
   // Independent observer proves the appended row against the original input range witness.
   OriginalArrowRetainedMediaInput retained_media = 8;
+  // Independently check the copied row against the original held FILE witness.
+  OriginalArrowRetainedFileInput retained_file = 9;
 }
 // The candidate observation has a separate existing source invocation owner.
 message LanceBlobObserverInvocation {

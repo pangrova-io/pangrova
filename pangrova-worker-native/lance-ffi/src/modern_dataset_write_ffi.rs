@@ -47,23 +47,22 @@ const MAX_TRANSACTION_SIDECAR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INLINE_FRAGMENT_BYTES: usize = 64 * 1024;
 const MAX_ACCEPTED_BASE_BYTES: usize = 64 * 1024;
 
-impl LanceWriteOperation {
-    pub(crate) fn parse(value: i32) -> Result<Self, String> {
-        let operation = Self::try_from(value)
-            .map_err(|_| "Lance write operation is outside the canonical enum".to_owned())?;
-        if matches!(operation, Self::Unspecified | Self::Update | Self::Merge) {
-            return Err("Expected an ordinary non-mutation dataset writer".to_owned());
-        }
-        Ok(operation)
+pub(crate) fn ordinary_write_operation(value: i32) -> Result<LanceWriteOperation, String> {
+    let operation = LanceWriteOperation::try_from(value)
+        .map_err(|_| "Lance write operation is outside the canonical enum".to_owned())?;
+    if matches!(operation, LanceWriteOperation::Unspecified | LanceWriteOperation::Update | LanceWriteOperation::Merge) {
+        return Err("Expected an ordinary non-mutation dataset writer".to_owned());
     }
+    Ok(operation)
+}
 
-    fn write_mode(self) -> WriteMode {
-        match self {
-            Self::Create => WriteMode::Create,
-            Self::Append => WriteMode::Append,
-            Self::Overwrite => WriteMode::Overwrite,
-            Self::Unspecified | Self::Update | Self::Merge => unreachable!("validated before use"),
-        }
+fn write_mode(operation: LanceWriteOperation) -> WriteMode {
+    match operation {
+        LanceWriteOperation::Create => WriteMode::Create,
+        LanceWriteOperation::Append => WriteMode::Append,
+        LanceWriteOperation::Overwrite => WriteMode::Overwrite,
+        LanceWriteOperation::Unspecified | LanceWriteOperation::Update
+        | LanceWriteOperation::Merge => unreachable!("validated before use"),
     }
 }
 
@@ -268,7 +267,7 @@ fn start_writer(writer: &mut LanceCWriter) -> Result<(), String> {
                 // The Worker-owned immutable storage settings remain the only
                 // provider authority; no ambient client is created.
                 let params = WriteParams {
-                    mode: operation.write_mode(),
+                    mode: write_mode(operation),
                     store_params: Some(storage.static_params()),
                     // The ordinary cohort admits only the V1/V2_0/V2_1 file grammar, so the
                     // production writer must not fall back to the SDK's V2_2 default.
@@ -398,7 +397,7 @@ pub unsafe extern "C" fn lance_ffi_writer_open(
         }
         let uri_str = parse_required_string(uri, "uri", 8192)?;
         AtomicCommitStore::for_uri(&uri_str)?;
-        let operation = LanceWriteOperation::parse(operation)?;
+        let operation = ordinary_write_operation(operation)?;
         if (operation == LanceWriteOperation::Create && expected_read_version != 0)
             || (operation != LanceWriteOperation::Create && expected_read_version == 0)
         {
@@ -713,14 +712,14 @@ mod tests {
         assert_eq!(evidence.encoders_and_uploads_joined, 0);
         assert_eq!(evidence.private_stage_cleaned, 0);
         assert_eq!(unsafe { lance_ffi_writer_destroy(ptr::null_mut()) }, -1);
-        assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 44);
+        assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 45);
     }
 
     #[test]
     fn write_operation_rejects_unspecified_and_foreign_values() {
-        assert!(LanceWriteOperation::parse(0).is_err());
-        assert!(LanceWriteOperation::parse(99).is_err());
-        assert!(LanceWriteOperation::parse(1).is_ok());
+        assert!(ordinary_write_operation(0).is_err());
+        assert!(ordinary_write_operation(99).is_err());
+        assert!(ordinary_write_operation(1).is_ok());
     }
 
     fn temporary_dataset_uri() -> String {

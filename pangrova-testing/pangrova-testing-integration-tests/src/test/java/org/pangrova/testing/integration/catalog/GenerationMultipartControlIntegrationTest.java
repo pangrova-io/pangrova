@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,6 +18,7 @@ import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.metadata.testinfra.GenerationExecutionFixtures;
 import org.pangrova.metadata.testinfra.GenerationMultipartFixtures;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
+import org.pangrova.persistence.generation.api.exception.GenerationStorageException;
 import org.pangrova.protocol.http.GenerationMultipartCall;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -45,6 +47,32 @@ class GenerationMultipartControlIntegrationTest {
     @ValueSource(booleans = {false, true})
     void onlyIssuedProcessCanRetainAndReopenOriginalReceipts(boolean loseReplies, @TempDir Path directory)
             throws Exception {
+        exercise(loseReplies, directory, new MultipartCommitLoss(MultipartCommitLoss.Outcome.NORMAL), false);
+    }
+
+    @Test
+    void observesOriginalReceiptsAcrossBothPostgresAndWorkerReplyLoss(@TempDir Path directory) throws Exception {
+        var loss = new MultipartCommitLoss(MultipartCommitLoss.Outcome.COMMITTED);
+        exercise(true, directory, loss, false);
+        assertThat(loss.injections()).isEqualTo(5);
+    }
+
+    @Test
+    void observesOnlyCommittedAbortOnTheOriginalLease(@TempDir Path directory) throws Exception {
+        var loss = new MultipartCommitLoss(MultipartCommitLoss.Outcome.COMMITTED);
+        exercise(true, directory, loss, true);
+        assertThat(loss.injections()).isEqualTo(2);
+    }
+
+    @Test
+    void cannotRecoverRolledBackUploadFromInitiatingState(@TempDir Path directory) throws Exception {
+        var loss = new MultipartCommitLoss(MultipartCommitLoss.Outcome.ROLLED_BACK);
+        exercise(false, directory, loss, false);
+        assertThat(loss.injections()).isEqualTo(1);
+    }
+
+    private static void exercise(boolean loseReplies, Path directory, MultipartCommitLoss loss, boolean abort)
+            throws Exception {
         var db = MigratedPostgres.create();
         var stores = GenerationAuthorityFixtures.artifacts();
         var now = Instant.ofEpochMilli(System.currentTimeMillis());
@@ -58,7 +86,8 @@ class GenerationMultipartControlIntegrationTest {
         var lease = builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 1, Duration.ofMinutes(5), now)
                 .orElseThrow();
         var prepared = stores.stages(db).prepareLeasedPartition(lease, now, value -> value);
-        var control = new GenerationMultipartTaskControl(stores.multipart(db), prepared, () -> lease, Clock.systemUTC());
+        var control = new GenerationMultipartTaskControl(stores.multipart(loss.wrap(db)), prepared, () -> lease,
+                Clock.systemUTC());
         var identity = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
                 .setIncarnationId(UUID.randomUUID().toString()).build();
         var worker = new LanceOrdinaryFileOwnerIntegrationTest.Worker(UUID.randomUUID().toString(), identity);
@@ -96,10 +125,33 @@ class GenerationMultipartControlIntegrationTest {
             assertThat(stores.multipart(db).load(lease, 0, Instant.now()).phase()).isEqualTo(MultipartPhase.INITIATING);
             var upload = "upload-id".getBytes(UTF_8);
             if (loseReplies) transport.loseNextMultipartReply();
+            loss.arm();
+            if (loss.rollback()) {
+                assertThatThrownBy(() -> control.recordUpload(0, "upload-id"))
+                        .isInstanceOf(GenerationStorageException.class);
+                assertThat(control.load(0).phase()).isEqualTo(MultipartPhase.INITIATING);
+                assertThat(control.load(0).uploadId()).isEmpty();
+                return;
+            }
             callbacks.recordUpload(0, upload);
+            if (abort) {
+                callbacks.beginAbort(0);
+                loss.arm();
+                transport.loseNextMultipartReply();
+                callbacks.recordAbort(0, upload);
+                var aborted = stores.multipart(db).load(lease, 0, Instant.now());
+                assertThat(aborted.phase()).isEqualTo(MultipartPhase.ABORTED);
+                assertThat(aborted.uploadId()).contains("upload-id");
+                assertThat(aborted.completion()).isEmpty();
+                assertThat(aborted.verification()).isEmpty();
+                assertThat(transport.multipartCalls()).containsExactly("RESERVE", "BEGIN_INITIATION",
+                        "RECORD_UPLOAD", "LOAD", "BEGIN_ABORT", "RECORD_ABORT", "LOAD");
+                return;
+            }
             for (int number = 1; number <= 2; number++) {
                 callbacks.beginPart(0, number);
                 if (loseReplies && number == 1) transport.loseNextMultipartReply();
+                loss.arm();
                 callbacks.recordPart(0, upload, number, number == 1 ? GenerationMultipart.PART_BYTES : 137,
                         ("etag-" + number).getBytes(UTF_8));
                 if (loseReplies && number == 1) {
@@ -116,9 +168,11 @@ class GenerationMultipartControlIntegrationTest {
             callbacks.beginCompletion(0);
             byte[] version = "original-version".getBytes(UTF_8);
             if (loseReplies) transport.loseNextMultipartReply();
+            loss.arm();
             callbacks.recordCompletion(0, upload, version, "original-etag".getBytes(UTF_8));
             assertThat(callbacks.load(0).verifiedSha256()).isEmpty();
             if (loseReplies) transport.loseNextMultipartReply();
+            loss.arm();
             callbacks.recordVerified(0, "OSS".getBytes(UTF_8), target, version, size, digest);
             assertThat(callbacks.load(0).verifiedSha256()).isEqualTo(digest);
             if (loseReplies) {

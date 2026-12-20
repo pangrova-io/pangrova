@@ -26,7 +26,7 @@
 #include "engine/observability/PangrovaLog.h"
 #include "engine/resource/BoundedCallVersionReader.h"
 #include "engine/resource/TaskObjectReadBudget.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceOriginalReadOwners.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
@@ -1206,7 +1206,7 @@ Result joinedRetainedBlobCommand(const Request& request, const std::string& stor
   try {
     LanceOriginalReadOwners owners(accepted, members, storage, accepted.tenant_id(), lease,
         request.deadline_epoch_ms(), until, [&](const auto& original) {
-          auto reader = openScopedS3RetainedReader(authority.get(), accepted, original, storage, accepted.tenant_id());
+          auto reader = openRetainedS3Reader(authority.get(), accepted, original, storage, accepted.tenant_id());
           return std::make_unique<BoundedCallVersionReader>(std::move(reader), calls);
         });
     const auto bytes = canonical(request);

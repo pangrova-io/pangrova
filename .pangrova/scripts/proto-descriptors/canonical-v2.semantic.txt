@@ -2519,6 +2519,7 @@ file {
     field { name: "read_schema_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "readSchemaId" }
     field { name: "schemas" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PaimonFilesReadContext.Schema" json_name: "schemas" }
     field { name: "files" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PaimonFilesReadContext.FileSelection" json_name: "files" }
+    field { name: "partition_index" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PaimonFilesReadContext.PartitionIndex" json_name: "partitionIndex" }
     nested_type {
       name: "Schema"
       field { name: "schema_id" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "schemaId" }
@@ -2528,6 +2529,13 @@ file {
       name: "FileSelection"
       field { name: "identifier_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "identifierSha256" }
       field { name: "file_uri" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fileUri" }
+    }
+    nested_type {
+      name: "PartitionIndex"
+      field { name: "manifest" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PinnedMetadataObject" json_name: "manifest" }
+      field { name: "snapshot_schema_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "snapshotSchemaId" }
+      field { name: "entry_count" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "entryCount" }
+      field { name: "range_count" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeCount" }
     }
   }
   message_type {
@@ -2543,6 +2551,7 @@ file {
     field { name: "publication_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "publicationRevision" }
     field { name: "publication_fingerprint" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "publicationFingerprint" }
     field { name: "snapshot_json" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "snapshotJson" }
+    field { name: "manifest_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "manifestRevision" }
   }
   message_type {
     name: "SystemTableSplitDetail"
@@ -2583,6 +2592,7 @@ file {
       value { name: "ICEBERG_REFS" number: 11 }
       value { name: "PAIMON_FILES" number: 12 }
       value { name: "PAIMON_ACCEPTED_SNAPSHOT" number: 13 }
+      value { name: "PAIMON_ACCEPTED_FILES" number: 14 }
     }
   }
   message_type {
@@ -3281,6 +3291,7 @@ file {
     field { name: "build_key_ordinals" number: 24 label: LABEL_REPEATED type: TYPE_UINT32 json_name: "buildKeyOrdinals" }
     field { name: "compaction_stage" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CompactionStageAdmission" json_name: "compactionStage" }
     field { name: "source_manifest_sha256" number: 26 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceManifestSha256" }
+    field { name: "worker_local_retained_file" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerLocalRetainedFile" json_name: "workerLocalRetainedFile" }
     reserved_range { start: 23 end: 24 }
     reserved_name: "build_key_ordinal"
   }
@@ -3486,6 +3497,7 @@ file {
     field { name: "selection_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "selectionSha256" }
     field { name: "metadata_request_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "metadataRequestSha256" }
     field { name: "exact_residual" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "exactResidual" }
+    field { name: "exact_contributors" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "exactContributors" }
   }
   message_type {
     name: "OrdinaryOssWritePolicy"
@@ -3590,6 +3602,28 @@ file {
     field { name: "maximum_total_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumTotalBytes" }
     field { name: "maximum_objects" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maximumObjects" }
     field { name: "retained_media" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowRetainedMediaInput" json_name: "retainedMedia" }
+    field { name: "retained_file" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowRetainedFileInput" json_name: "retainedFile" }
+  }
+  message_type {
+    name: "OriginalArrowRetainedFileInput"
+    field { name: "source_snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "sourceSnapshot" }
+    field { name: "source_schema" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceSchema" }
+    field { name: "source_table" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceTable" }
+    field { name: "source_column" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceColumn" }
+    field { name: "exact_locator" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "exactLocator" }
+    field { name: "mime_type" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "mimeType" }
+    field { name: "revision" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "revision" }
+    field { name: "content_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "contentSha256" }
+    field { name: "destination_column" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "destinationColumn" }
+    field { name: "source_hold_id" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceHoldId" }
+    field { name: "execution_id" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "file_publication_id" number: 12 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "filePublicationId" }
+  }
+  message_type {
+    name: "WorkerLocalRetainedFile"
+    field { name: "local_file_path" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "localFilePath" }
+    field { name: "input_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "inputSha256" }
+    field { name: "pre_native_read_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "preNativeReadBytes" }
   }
   message_type {
     name: "OriginalArrowRetainedMediaInput"
@@ -4779,6 +4813,31 @@ file {
     field { name: "wait_for_consumer_nanos" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "waitForConsumerNanos" }
     field { name: "wait_for_split_nanos" number: 15 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "waitForSplitNanos" }
     field { name: "wait_for_connector_nanos" number: 16 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "waitForConnectorNanos" }
+    field { name: "jvm_functions" number: 17 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.JvmFunctionStats" json_name: "jvmFunctions" }
+  }
+  message_type {
+    name: "JvmFunctionStats"
+    field { name: "kind" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.JvmFunctionStats.Kind" json_name: "kind" }
+    field { name: "batches" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "batches" }
+    field { name: "rows" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
+    field { name: "decode_nanos" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "decodeNanos" }
+    field { name: "box_nanos" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "boxNanos" }
+    field { name: "prepare_nanos" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "prepareNanos" }
+    field { name: "wrap_nanos" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "wrapNanos" }
+    field { name: "invoke_nanos" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "invokeNanos" }
+    field { name: "normalize_nanos" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "normalizeNanos" }
+    field { name: "transport_nanos" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "transportNanos" }
+    field { name: "write_nanos" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "writeNanos" }
+    field { name: "copied_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "copiedBytes" }
+    field { name: "allocated_bytes" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "allocatedBytes" proto3_optional: true }
+    enum_type {
+      name: "Kind"
+      value { name: "KIND_UNSPECIFIED" number: 0 }
+      value { name: "SCALAR" number: 1 }
+      value { name: "BATCH" number: 2 }
+      value { name: "GOVERNED" number: 3 }
+    }
+    oneof_decl { name: "_allocated_bytes" }
   }
   message_type {
     name: "NativeTaskStats"
@@ -4847,6 +4906,8 @@ file {
     field { name: "s3_sdk_attempts" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "s3SdkAttempts" }
     field { name: "s3_sdk_retries" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "s3SdkRetries" }
     field { name: "s3_response_body_bytes" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "s3ResponseBodyBytes" }
+    field { name: "parquet_range_hit_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "parquetRangeHitBytes" }
+    field { name: "parquet_range_fill_bytes" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "parquetRangeFillBytes" }
   }
   message_type {
     name: "NativeResultDeliveryStats"
@@ -5968,6 +6029,7 @@ file {
     field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
     field { name: "append_base" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobAppendBase" json_name: "appendBase" }
     field { name: "retained_media" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowRetainedMediaInput" json_name: "retainedMedia" }
+    field { name: "retained_file" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowRetainedFileInput" json_name: "retainedFile" }
   }
   message_type {
     name: "LanceBlobObserverInvocation"

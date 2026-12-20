@@ -20,7 +20,6 @@ import org.pangrova.security.secret.resolution.SecretTemplates;
 import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.Optional;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -74,12 +73,10 @@ final class TrainingDatasetArtifactReclaimer {
         try (var provider = ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader())) {
             var accessor = provider.accessor(location.profile());
             for (ArtifactReclaim receipt : receipts) {
-                var owner = new ReclaimOwner(() -> requireCurrent(version, receipt), System::nanoTime);
-                owner.run();
-                var completion = reclaimOriginal(authority, version.export().orElseThrow().jobId(),
-                        location, receipt, accessor, owner);
-                owner.run();
-                acknowledged.accept(completion);
+                TrainingDatasetArtifactGc.reclaim(clock, version.definition().retentionUntil(), receipt,
+                        () -> requireCurrent(version, receipt),
+                        owner -> reclaimOriginal(authority, version.export().orElseThrow().jobId(),
+                                location, receipt, accessor, owner), acknowledged);
             }
         }
     }
@@ -97,7 +94,7 @@ final class TrainingDatasetArtifactReclaimer {
         if (!revision.equals(observed.revision()) || !receipt.checksumSha256().equals(observed.checksumSha256())) {
             throw new IllegalStateException("Physical reclaim observation differs from the original receipt");
         }
-        return new ArtifactReclaimCompletion(receipt, Optional.of(observed));
+        return new ArtifactReclaimCompletion(receipt, observed);
     }
 
     /**

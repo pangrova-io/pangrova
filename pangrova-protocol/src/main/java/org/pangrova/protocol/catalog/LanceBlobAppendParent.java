@@ -123,6 +123,7 @@ public final class LanceBlobAppendParent {
             if (!lance.getDatasetUri().startsWith("oss://") || !lance.getUnknownFields().asMap().isEmpty()
                     || !lance.hasOriginalInputAllocation()
                     || lance.hasOriginalInputTask() || lance.hasOrdinaryFile()
+                    || lance.getOriginalInputAllocation().hasRetainedFile()
                     || lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
                     || lance.getExpectedReadVersion() <= 0 || !lance.hasBaseSnapshot()) return false;
             if (lance.getOriginalInputAllocation().hasRetainedMedia()) {

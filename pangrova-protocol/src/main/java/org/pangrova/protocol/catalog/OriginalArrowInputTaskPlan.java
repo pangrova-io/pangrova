@@ -61,6 +61,10 @@ public final class OriginalArrowInputTaskPlan {
                 throw new IllegalArgumentException("Retained Blob differs from its original task execution");
             }
         }
+        if (allocation.hasRetainedFile()) {
+            OriginalArrowInputAllocationCodec.requireRetainedFile(bound.build(), attempt.getQueryOrJobId(),
+                    lance.getBaseSnapshot().getTenantId());
+        }
         var root = requireRoot(bound.build(), authority);
         for (int ordinal = 0; ordinal < allocation.getMaximumObjects(); ordinal++) {
             task.addObjectUris(root + "/segment-" + ordinal + ".arrow");
@@ -104,6 +108,18 @@ public final class OriginalArrowInputTaskPlan {
                     "Original Arrow issuance was sealed by a different task attempt");
         }
         var grant = request.getResourceGrant();
+        if (input.hasRetainedFile()) {
+            OriginalArrowInputAllocationCodec.requireRetainedFile(lance, request.getAttempt().getQueryOrJobId(),
+                    request.getSecurity().getTenantId());
+            long bytes = input.getRetainedFile().getRevision().getSizeBytes();
+            if (grant.getObjectStoreReadBytes() < bytes
+                    || grant.getSpillBytes() < Math.addExact(input.getMaximumTotalBytes(), bytes)
+                    || request.getSplitsCount() != 0 || request.getExchangeInputsCount() != 0
+                    || request.getOperatorBindingsCount() != 0 || request.getAttempt().getPartitionId() != 0
+                    || request.getAttempt().getStageId() != 0) {
+                throw new IllegalArgumentException("Retained FILE requires the admitted singleton read and spill");
+            }
+        }
         if (grant.getSpillBytes() < input.getMaximumTotalBytes()) {
             throw new IllegalArgumentException("Original Arrow allocation requires "
                     + input.getMaximumTotalBytes() + " task spill bytes but the admitted grant is "

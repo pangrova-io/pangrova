@@ -95,7 +95,11 @@ class QueryProfileClientTest {
                     assertThatThrownBy(observed.taskAttempts()::clear).isInstanceOf(UnsupportedOperationException.class);
                     var attempt = observed.taskAttempts().get(0);
                     assertThatThrownBy(attempt::clear).isInstanceOf(UnsupportedOperationException.class);
+                    var reads = (Map<?, ?>) attempt.get("nativeObjectReads");
+                    assertThat(reads.get("parquetRangeHitBytes")).isEqualTo(LARGE);
                     var operators = (List<?>) attempt.get("operators");
+                    var udf = (List<?>) ((Map<?, ?>) operators.get(0)).get("jvmFunctions");
+                    assertThat(((Map<?, ?>) udf.get(0)).get("transportNanos")).isEqualTo(LARGE);
                     assertThatThrownBy(operators::clear).isInstanceOf(UnsupportedOperationException.class);
                     assertThatThrownBy(((Map<?, ?>) operators.get(0))::clear)
                             .isInstanceOf(UnsupportedOperationException.class);
@@ -345,10 +349,12 @@ class QueryProfileClientTest {
                 Map.entry("outputBytes", 40), Map.entry("cpuNanos", 400), Map.entry("wallNanos", 800),
                 Map.entry("peakMemoryBytes", 1024), Map.entry("spillBytes", 0), Map.entry("blockedNanos", 0),
                 Map.entry("waitForProducerNanos", 0), Map.entry("waitForConsumerNanos", 0),
-                Map.entry("waitForSplitNanos", 0), Map.entry("waitForConnectorNanos", 0))));
+                Map.entry("waitForSplitNanos", 0), Map.entry("waitForConnectorNanos", 0),
+                Map.entry("jvmFunctions", List.of(Map.of("kind", "GOVERNED", "batches", 1,
+                        "rows", 7, "transportNanos", LARGE))))));
         result.put("nativeObjectReads", Map.of("requestedBytes", LARGE, "returnedBytes", LARGE, "payloadCalls", 1,
                 "metadataCalls", 2, "failedCalls", 0, "s3SdkAttempts", 3, "s3SdkRetries", 0,
-                "s3ResponseBodyBytes", LARGE));
+                "s3ResponseBodyBytes", LARGE, "parquetRangeHitBytes", LARGE, "parquetRangeFillBytes", 4096));
         var delivery = new LinkedHashMap<String, Object>();
         delivery.put("payloadBatches", 0);
         delivery.put("firstPayloadNanos", null);

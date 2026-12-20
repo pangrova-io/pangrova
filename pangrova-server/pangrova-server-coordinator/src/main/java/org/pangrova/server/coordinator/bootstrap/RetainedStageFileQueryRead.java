@@ -14,6 +14,7 @@ import org.pangrova.query.api.session.QuerySession;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -49,21 +50,17 @@ final class RetainedStageFileQueryRead {
         var query = session.queryAuthority().orElseThrow();
         Runnable check = () -> permissions.authorizeRetainedStageFile(session, table, connectorSelection, selected);
         try (var operation = query.enterOperation()) {
-            var issued = issuer.issue(query, fileCatalog, selected, offset, bytes, installed,
-                    workers.get(), controlEpoch.getAsLong(), check);
-            Runnable requireCurrent = () -> {
+            Consumer<RetainedStageFileIssuer.Issued> requireCurrent = issued -> {
                 check.run();
                 if (query.isClosed() || !issued.assignment().identity().revision()
                         .equals(fileCatalog.requireRetainedStageFile(selected))) {
                     throw new IllegalStateException("Retained FILE is no longer the original live query selection");
                 }
             };
-            var joined = runs.dispatch(issued, reference, requireCurrent,
-                    () -> tasks.readRetainedStageFile(issued.event(), issued.assignment()));
-            // Keep the hold through terminal retirement. The fenced retirement transaction releases it
-            // only after the original physical read roots have drained, even on loss of this response.
-            requireCurrent.run();
-            return joined;
+            // Only fenced retirement releases the hold, after the original physical read roots have drained.
+            return runs.dispatch(() -> issuer.issue(query, fileCatalog, selected, offset, bytes, installed,
+                    workers.get(), controlEpoch.getAsLong(), check), reference, requireCurrent,
+                    issued -> tasks.readRetainedStageFile(issued.event(), issued.assignment()));
         }
     }
 }

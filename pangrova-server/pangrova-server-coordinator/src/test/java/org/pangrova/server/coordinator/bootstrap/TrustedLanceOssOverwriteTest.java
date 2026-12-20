@@ -12,6 +12,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.LanceOssOverwriteQualification;
+import org.pangrova.protocol.catalog.LanceOssStableMutationQualification;
 import org.pangrova.protocol.catalog.LanceOssSelectedReadQualification;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -74,6 +75,33 @@ class TrustedLanceOssOverwriteTest {
                 TrustedReleaseRole.LANCE_OSS_ORDINARY_OVERWRITE, release, artifacts,
                 "fixture-overwrite", digest(report), Set.of(read)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("overwrite cohorts");
+
+        var update = org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE;
+        var merge = org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_MERGE;
+        var mutation = LanceOssStableMutationQualification.cohort(source, catalog, update, "writer", worker);
+        var receipt = Files.writeString(root.resolve("mutation"), "fixture-only update observation");
+        var evidence = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.LANCE_OSS_STABLE_ROW_MUTATION,
+                release, artifacts, "fixture-update", digest(receipt), Set.of(mutation));
+        signer.initSign(keys.getPrivate());
+        signer.update(evidence.canonicalPayload());
+        var signed = TrustedReleaseEvidence.verify(keys.getPublic(), evidence, signer.sign(),
+                new TrustedReleaseEvidence.Observation(release, coordinator, workerBinary,
+                        nativeArtifact, observedInventory, receipt));
+        var writer = new LanceOssStableMutationQualification(signed.acceptance().cohorts(),
+                signed.observedArtifacts().inventorySha256());
+        assertThat(writer.supports(source, catalog, update, "writer", worker, inventory)).isTrue();
+        assertThat(writer.supports(source, catalog, merge, "writer", worker, inventory)).isFalse();
+        assertThat(writer.supports(source, catalog, update, "writer", replacement, inventory)).isFalse();
+        assertThat(writer.supports(snapshot("tenant-b", source.datasetUri()), catalog, update, "writer", worker,
+                inventory)).isFalse();
+        for (String other : Set.of(read, cohort)) {
+            assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(
+                    TrustedReleaseRole.LANCE_OSS_STABLE_ROW_MUTATION, release, artifacts,
+                    "fixture-update", digest(receipt), Set.of(other))).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(
+                TrustedReleaseRole.LANCE_OSS_ORDINARY_OVERWRITE, release, artifacts,
+                "fixture-overwrite", digest(report), Set.of(mutation))).isInstanceOf(IllegalArgumentException.class);
     }
 
     private static AcceptedSourceSnapshot snapshot(String tenant, String uri) {

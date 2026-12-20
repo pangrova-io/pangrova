@@ -14,7 +14,7 @@
 #include "engine/resource/StorageReadLease.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/s3/S3ScopedArtifactStorage.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceRetainedS3Reader.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "lance/LanceOriginalReadOwners.h"
 #include "lance/LanceRealtimeMergeStage.h"
@@ -120,7 +120,7 @@ uint64_t joined(const Request& request, const pb::ObjectStoreExecutionBinding& l
   try {
     LanceOriginalReadOwners owners(base, members, local, base.tenant_id(), lease,
         plan.deadline_epoch_ms(), until, [&](const auto& receipt) {
-          return openScopedS3RetainedReader(storage.get(), base, receipt, local, base.tenant_id());
+          return openRetainedS3Reader(storage.get(), base, receipt, local, base.tenant_id());
         });
     Task task{lance_ffi_selected_read_task_open(plan.deadline_epoch_ms(), selection.stage().rows(),
         plan.metadata_bytes(), plan.native_memory_bytes())};

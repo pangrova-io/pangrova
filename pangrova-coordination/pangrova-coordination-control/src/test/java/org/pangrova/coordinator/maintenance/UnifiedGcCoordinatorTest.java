@@ -31,6 +31,24 @@ class UnifiedGcCoordinatorTest {
     private static final Instant NOW = Instant.parse("2026-12-10T00:00:00Z");
 
     @Test
+    void onlyDrainedDatasetRetirementCanAcknowledgeItsArtifact() {
+        var clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        var dataset = executor(GcDomain.DATASET, () -> new Result(1, 0, 0));
+        var file = executor(GcDomain.FILE, () -> new Result(1, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> UnifiedGcCoordinator.runScheduledDomain(dataset,
+                clock, new ScheduledFence(GcDomain.DATASET, 1, token -> true)));
+        assertThrows(IllegalArgumentException.class, () -> UnifiedGcCoordinator.runDatasetArtifact(
+                file, clock, () -> {}, () -> {}));
+        var events = new ArrayList<String>();
+        var result = UnifiedGcCoordinator.runDatasetArtifact(dataset, clock, () -> events.add("owner"),
+                () -> events.add("record"));
+        assertEquals(List.of("owner", "owner", "record"), events);
+        assertEquals(1, result.result().orElseThrow().collected());
+        assertThrows(IllegalStateException.class, () -> UnifiedGcCoordinator.runDatasetArtifact(dataset,
+                clock, () -> {}, () -> { throw new IllegalStateException("Lost receipt"); }));
+    }
+
+    @Test
     void scheduledPassCannotBorrowAnotherDomainsEpochOrReportRetiredWorkAsCompleted() {
         var clock = Clock.fixed(NOW, ZoneOffset.UTC);
         var indexRuns = new java.util.concurrent.atomic.AtomicInteger();

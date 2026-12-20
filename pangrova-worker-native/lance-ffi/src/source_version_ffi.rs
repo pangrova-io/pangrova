@@ -1,7 +1,4 @@
-//! One original-source C entry point and exact authorization contract.
-//! The selected official SDK owns the exact version reader; neither the
-//! original Worker-local scope nor Iceberg/Paimon publication checks change.
-use std::os::raw::c_char;
+//! Original retained members of a selected managed Lance source.
 #[cfg(feature = "official-candidate")]
 use std::ptr;
 #[cfg(feature = "official-candidate")]
@@ -12,58 +9,16 @@ use crate::{
     managed_reference::{exact_managed_root, original_managed_object, require_original_manifest},
     modern_read_ffi::{ffi, runtime},
 };
-use crate::filesystem_source_context::PublishedFormat;
-
+#[cfg(feature = "official-candidate")]
 use crate::modern_storage_ffi::{scoped_storage, LanceCStorage};
+#[cfg(feature = "official-candidate")]
 use crate::modern_s3_read_ffi::LanceCVersionReader;
 
-pub(crate) use crate::filesystem_source_ffi::text;
+pub(crate) use pangrova_native_filesystem::ffi::text;
 #[cfg(feature = "managed-dataset-abi")]
-pub(crate) use crate::filesystem_source_ffi::valid_version;
-use crate::filesystem_source_ffi::open_original_source;
+pub(crate) use pangrova_native_filesystem::valid_version;
 #[cfg(feature = "official-candidate")]
-use crate::filesystem_source_ffi::require_catalog;
-
-#[no_mangle]
-pub extern "C" fn lance_ffi_source_version_reader_open(
-    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
-    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
-    tenant: *const c_char,
-) -> *mut LanceCVersionReader {
-    source_version_reader_open(storage, uri, version, object_size, scope, catalog, catalog_len, tenant, None)
-}
-
-#[no_mangle]
-pub extern "C" fn lance_ffi_iceberg_source_version_reader_open(
-    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
-    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
-    tenant: *const c_char, table_root: *const c_char,
-) -> *mut LanceCVersionReader {
-    source_version_reader_open(storage, uri, version, object_size, scope, catalog, catalog_len, tenant,
-        Some((PublishedFormat::Iceberg, table_root)))
-}
-
-#[no_mangle]
-pub extern "C" fn lance_ffi_paimon_source_version_reader_open(
-    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
-    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
-    tenant: *const c_char, table_root: *const c_char,
-) -> *mut LanceCVersionReader {
-    source_version_reader_open(storage, uri, version, object_size, scope, catalog, catalog_len, tenant,
-        Some((PublishedFormat::Paimon, table_root)))
-}
-
-fn source_version_reader_open(
-    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
-    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
-    tenant: *const c_char, publication: Option<(PublishedFormat, *const c_char)>,
-) -> *mut LanceCVersionReader {
-    open_original_source(uri, version, object_size, scope, catalog, catalog_len, tenant, publication,
-        |uri, tenant| {
-            let scoped = scoped_storage(storage, uri, Some(tenant))?;
-            Ok((scoped.filesystem_source_context().clone(), scoped.scoped_s3_session()?.clone()))
-        })
-}
+use pangrova_native_filesystem::require_catalog;
 
 // Exact retained member of the already selected, original ManagedSource.
 // Native supplies this only from its authenticated retained partition owner.

@@ -638,6 +638,18 @@ public interface ConnectorMetadata
                 "Procedure '" + procedureName + "' is not supported by this connector");
     }
 
+    /** Retain the original execution deadline and lease check through connector retention planning. */
+    default java.util.List<org.pangrova.types.value.TypedRow> executeRetention(
+            ConnectorSession session, String procedureName, java.util.Map<String, String> arguments,
+            ConnectorMaintenanceRun run, Runnable requireAuthority) {
+        if (!"expire_snapshots".equals(procedureName) && !"remove_orphan_files".equals(procedureName)) {
+            throw new IllegalArgumentException("Expected an admitted retention procedure");
+        }
+        java.util.Objects.requireNonNull(run);
+        requireAuthority.run();
+        return executeProcedure(session, procedureName, arguments);
+    }
+
     /** Runs compaction using the admitted maintenance run when supported by the catalog. */
     default java.util.List<org.pangrova.types.value.TypedRow> executeCompaction(
             ConnectorSession session, java.util.Map<String, String> arguments, ConnectorMaintenanceRun run) {

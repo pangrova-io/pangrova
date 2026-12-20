@@ -92,6 +92,29 @@ final class OrdinaryAcceptedReadQualification {
         return root;
     }
 
+    static java.util.Map<Long, Integer> stableRows(Path root, long version, long expectedRows) throws Exception {
+        var rows = new java.util.TreeMap<Long, Integer>();
+        try (var allocator = new RootAllocator(16 * MIB);
+                var sdk = Dataset.open(allocator, root.toString(), new ReadOptions.Builder()
+                        .setVersion(Math.toIntExact(version)).build());
+                var scan = sdk.newScan(new ScanOptions.Builder().columns(List.of("id"))
+                        .withRowId(true).batchSize(2).build());
+                var batches = scan.scanBatches()) {
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                var values = (IntVector) batch.getVector("id");
+                var ids = (org.apache.arrow.vector.UInt8Vector) batch.getVector("_rowid");
+                for (int row = 0; row < batch.getRowCount(); row++) {
+                    assertThat(ids.isNull(row) || values.isNull(row)).isFalse();
+                    assertThat(rows.putIfAbsent(ids.get(row), values.get(row))).isNull();
+                }
+            }
+            assertThat(sdk.countRows()).isEqualTo(expectedRows);
+            assertThat(rows.size()).isEqualTo(Math.toIntExact(expectedRows));
+        }
+        return java.util.Map.copyOf(rows);
+    }
+
     private static void copyExact(ObjectLocation location, ObjectStoreAccessor objects, ExactReceipt receipt,
             Path destination, long maximum) throws IOException {
         var revision = receipt.revision();

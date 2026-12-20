@@ -243,6 +243,12 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public ConnectorTableHandle getMetadataTableHandle(ConnectorSession session,
             SchemaTableName base, MetadataTableKind kind) {
+        if ((kind == MetadataTableKind.FILES || kind == MetadataTableKind.PARTITIONS)
+                && base.table().indexOf('$') < 0) {
+            var key = new SourceTableKey(tenant(session), base);
+            return host.select(key, OptionalLong.empty()).map(selected ->
+                    PaimonAcceptedManifestReads.discover(host, catalog, key, selected, kind)).orElse(null);
+        }
         if (kind != MetadataTableKind.SNAPSHOTS || base.table().indexOf('$') >= 0) {
             return ConnectorMetadata.super.getMetadataTableHandle(session, base, kind);
         }
@@ -251,10 +257,11 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                 .map(boundary -> qualifiedHistory(table, boundary)).orElse(null);
     }
 
-    /** Only the retained snapshot history is a typed metadata relation in the serving view. */
+    /** Each advertised metadata relation still requires independent authorization at discovery. */
     @Override public Optional<MetadataTableListing> getMetadataListing(ConnectorSession session,
             MetadataTableKind requested) {
-        return requested == MetadataTableKind.SNAPSHOTS
+        return requested == MetadataTableKind.SNAPSHOTS || requested == MetadataTableKind.FILES
+                || requested == MetadataTableKind.PARTITIONS
                 ? Optional.of(new MetadataTableListing(requested)) : Optional.empty();
     }
 
@@ -333,6 +340,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     private ConnectorReadSelection selection(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof PaimonAcceptedManifestReads.Relation manifest) {
+            return PaimonAcceptedManifestReads.bind(host, catalog, tenant(session), manifest);
+        }
         if (table instanceof HistoryHandle history) return bindHistory(session, history);
         return table instanceof InitialHandle initial ? readInitial(session, initial).schema()
                 : selected(session, table).schema();
@@ -344,6 +354,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public ConnectorTableReadMetadata getTableReadMetadata(ConnectorSession session,
             ConnectorTableHandle table) {
+        if (table instanceof PaimonAcceptedManifestReads.Relation) return selection(session, table).declaration();
         if (table instanceof HistoryHandle history) return bindHistory(session, history).declaration();
         return ConnectorMetadata.super.getTableReadMetadata(session, table);
     }
@@ -351,18 +362,24 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     @Override public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle table) {
         Map<String, ColumnHandle> result = new LinkedHashMap<>();
         for (var col : getTableMetadata(session, table).typedColumns()) {
-            result.put(col.name(), new PaimonColumnHandle(col.fieldId().orElseThrow(), col.name(), col.type()));
+            int id = table instanceof PaimonAcceptedManifestReads.Relation
+                    ? col.fieldId().orElse(result.size() + 1) : col.fieldId().orElseThrow();
+            result.put(col.name(), new PaimonColumnHandle(id, col.name(), col.type()));
         }
         return Map.copyOf(result);
     }
 
     @Override public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof PaimonAcceptedManifestReads.Relation) return selection(session, table).statistics();
         if (table instanceof HistoryHandle history) return bindHistory(session, history).statistics();
         if (table instanceof InitialHandle initial) return readInitial(session, initial).schema().statistics();
         var chosen = selected(session, table);
         var query = session.getQueryAuthority();
         var schema = org.apache.paimon.schema.TableSchema.fromJson(chosen.observed().seed().json());
         boolean keyed = !schema.primaryKeys().isEmpty();
+        if (PaimonManifestClosure.supportsLookupMor(schema)) {
+            return lookupStatistics(chosen, query);
+        }
         if (query.isEmpty() || (keyed && !PaimonRetainedMowScan.supports(schema)
                 && !PaimonFixedPrimaryKeyCompaction.supports(schema) && !qualifiedDynamicHash(chosen.observed()))) {
             return chosen.schema().statistics();
@@ -389,6 +406,21 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             host.validate(publication, owner);
             Long rows = snapshot.totalRecordCount();
             return new TableStatistics(rows == null ? -1 : rows, -1);
+        }
+    }
+
+    private TableStatistics lookupStatistics(Handle chosen, Optional<ConnectorQueryAuthority> query) {
+        var selected = chosen.observed();
+        if (query.isEmpty() || !lookupMor.qualifies(selected.declaration(), selected.publication())) {
+            throw new SecurityException("LOOKUP metadata requires its qualified publication and query authority");
+        }
+        var authority = query.orElseThrow();
+        try (var operation = authority.enterOperation()) {
+            var owner = hold(authority, selected.publication());
+            return PaimonLookupMorStatistics.inspect(host, selected, chosen.schema(), owner,
+                    config, compactionProviders, () -> {
+                        if (authority.isClosed()) throw new IllegalStateException("Paimon query admission closed");
+                    });
         }
     }
 
@@ -567,6 +599,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof PaimonAcceptedManifestReads.Relation manifest) {
+            return PaimonAcceptedManifestReads.bind(host, catalog, tenant(session), manifest);
+        }
         if (table instanceof HistoryHandle history) return bindHistory(session, history);
         if (table instanceof InitialHandle initial) {
             var chosen = readInitial(session, initial);
@@ -626,6 +661,11 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var authority = session.getQueryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
             validateReadBinding(session, binding);
+            if (binding.handle() instanceof PaimonAcceptedManifestReads.Input input) {
+                var owner = hold(authority, input.boundary().publication());
+                return PaimonAcceptedManifestSource.plan(host, input, owner, authority, config, compactionProviders,
+                        budget);
+            }
             if (binding.handle() instanceof HistoryHandle history) {
                 return new PaimonSnapshotHistorySplitSource(host, history.table(), history.boundary(), authority,
                         publication -> hold(authority, publication), budget);

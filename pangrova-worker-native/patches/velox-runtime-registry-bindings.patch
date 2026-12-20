@@ -492,12 +492,12 @@ index cbe2139..7d38050 100644
 +    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr);
 diff --git a/velox/expression/FunctionRegistryIdentity.cpp b/velox/expression/FunctionRegistryIdentity.cpp
 new file mode 100644
-index 0000000..584687f
+index 0000000..3afa5fa
 --- /dev/null
 +++ b/velox/expression/FunctionRegistryIdentity.cpp
 @@ -0,0 +1,16 @@
 +#include "velox/expression/FunctionRegistryIdentity.h"
-+#include "ExecutionSelection.h"
++
 +
 +#ifndef PANGROVA_FUNCTION_SDK_PATCH_SHA256
 +#error "The actual SDK build must supply its canonical patch identity"
@@ -505,7 +505,7 @@ index 0000000..584687f
 +
 +namespace facebook::velox::exec {
 +std::string_view functionContractGenerationSha256() {
-+  return pangrova::contract::generated::executionSelectionInputSha256;
++  return FUNCTION_REGISTRY_INPUT_SHA256;
 +}
 +
 +std::string_view functionContractSdkPatchSha256() {

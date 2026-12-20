@@ -668,6 +668,36 @@ ExactSourceIdentity inspectExternalIcebergMixedCandidate(const DataSplit& origin
   return selected;
 }
 
+ExactSourceIdentity requirePaimonManifestIdentity(const DataSplit& split) {
+  const auto& system = split.file_detail().system_table();
+  const auto& accepted = system.paimon_accepted_snapshot();
+  const auto& revision = accepted.manifest_revision();
+  const auto& context = system.paimon_files();
+  const auto& uri = split.opaque_location();
+  const auto prefix = accepted.table_root() +
+      (context.has_partition_index() ? "/manifest/index-manifest-" : "/manifest/manifest-");
+  if (system.kind() != SystemTableSplitDetail::PAIMON_ACCEPTED_FILES || !system.has_paimon_files() ||
+      split.connector_id() != "paimon" || split.catalog().connector_provider() != "paimon" ||
+      split.file_detail().file_format() != FILE_FORMAT_METADATA_AVRO || !known(accepted) || !known(system) ||
+      !resource::validExactObjectRevisionEnvelope(revision) || revision.provider() != ExactObjectRevisionRef::PROVIDER_S3 ||
+      split.start_offset() != 0 || split.length() == 0 || split.length() > 64 * 1024 * 1024 ||
+      split.length() != revision.size_bytes() || !uri.starts_with(prefix) || uri.size() <= prefix.size() ||
+      uri.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", prefix.size()) !=
+          std::string::npos || split.data_object_id() != "paimon-manifest:" + hex(digest(system.SerializeAsString()))) {
+    throw std::invalid_argument("Invalid exact accepted Paimon manifest");
+  }
+  const auto [bucket, key] = resource::requireExactObjectLocation(revision.provider(), uri, false);
+  (void)bucket;
+  if (key != revision.object_key()) throw std::invalid_argument("Paimon manifest version names another object");
+  const auto original = split.connector_id() + '\0' + split.source_id() + '\0' + split.source_snapshot() +
+      '\0' + split.data_object_id() + '\0' + uri + '\0' + "0" + '\0' + std::to_string(split.length());
+  if (split.split_id() != hex(digest(original))) {
+    throw std::invalid_argument("Paimon manifest differs from its original split identity");
+  }
+  return {revision.provider(), uri, revision.object_key(), revision.version_id(), revision.scope_sha256(),
+      split.catalog().SerializeAsString(), split.split_id(), revision.size_bytes(), accepted.table_root(), true};
+}
+
 ExactSourceIdentity requirePaimonExactDeletionVectorIdentity(const DataSplit& split) {
   if (!split.has_paimon_exact_table_root() || !isPaimonMow(split)
       || !hasPaimonExactDeletionVector(split)) unsupportedPaimonMow();

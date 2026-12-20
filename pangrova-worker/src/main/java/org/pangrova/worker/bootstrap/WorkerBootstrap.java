@@ -188,6 +188,18 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** The selected-partition proof alone never admits a stable mutation task. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOriginalOssMutation(
+            org.pangrova.protocol.catalog.LanceOssStableMutationQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            refs.installOriginalOssMutationQualification(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Explicit original OSS Dataset read, independently signed and never inferred from Blob or write roles. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedOriginalOssSelectedRead(

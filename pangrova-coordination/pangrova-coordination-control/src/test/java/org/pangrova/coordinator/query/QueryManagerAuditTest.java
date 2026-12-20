@@ -186,7 +186,7 @@ class QueryManagerAuditTest {
         var store = new InMemoryQueryAuditStore();
         QueryDispatcher orchestrator = buildOrchestrator();
         var metric = new OperatorStatsSource.Metric("Scan", "n-1", 1, 1, 8, 8, 1_000, 1_000, 64, 12,
-                0, 0, 0, 0, 0);
+                0, 0, 0, 0, 0, List.of());
         var attempt = new OperatorStatsSource.Attempt(0, 0, 1, 0, "task-1", "worker-1", "FINISHED",
                 1, withOperators ? 40L : null, withOperators ? 25L : null, withOperators ? 0L : null,
                 withOperators ? List.of(metric) : List.of(), null, null,

@@ -79,6 +79,26 @@ class OriginalInputInsertAdmissionTest {
     }
 
     @Test
+    void inlineSliceCannotReadAdjacentBytesOrAnotherDataFile() {
+        var selected = LanceBlobSelection.newBuilder().setFieldName("image").setPartitionId(1)
+                .setPhysicalOffset(3).setStableRowId(29).setFieldId(7)
+                .addDescriptorObjects(org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder()
+                        .setRelativePath("data/selected.lance"))
+                .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder().setTenantId("tenant").setVersion(4))
+                .build();
+        var descriptor = plan(selected, 3).getBlobDescriptor().toBuilder().setRelativePath("data/selected.lance")
+                .setPlacement(LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE);
+        var joined = plan(selected, 3).toBuilder().setBlobDescriptor(descriptor).build();
+        var whole = new BlobSlice("image", 4, 29, 1);
+        assertThat(whole.resolve(selected, joined).orElseThrow().rangeLength()).isEqualTo(3);
+        assertThat(new BlobSlice("image", 4, 29, 1, 2, 1).resolve(selected, joined))
+                .contains(new RetainedMediaCell("image", 1, 3, 29, 7, 1, 2));
+        assertThat(new BlobSlice("image", 4, 29, 2, 2, 1).resolve(selected, joined)).isEmpty();
+        assertThat(whole.resolve(selected, joined.toBuilder().setBlobDescriptor(
+                descriptor.setRelativePath("data/other.lance")).build())).isEmpty();
+    }
+
+    @Test
     void logicalSliceRequiresTheExactAcceptedVersionAndStableRow() {
         var admission = new OriginalInputInsertAdmission("query", "tenant",
                 new QualifiedTableName("lake", "default", "frames"), new NativeOriginalInputLimits(1, 64, 64, 1),

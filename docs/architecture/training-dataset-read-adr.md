@@ -637,13 +637,32 @@ Each entry binds its job, work page, object, checksum, size and backend revision
 Foreign keys preserve the original rows and the sealed membership is immutable.
 
 The Coordinator selects at most 32 due versions in due-time order and four
-outstanding S3 receipts per version. After a full page with remaining work, the
+outstanding export receipts per version. After a full page with remaining work, the
 next pass runs one second later. An idle queue is checked once a minute.
 A blocked version has a durable 15-minute backoff. Restart preserves these
 deadlines and all acknowledged receipts. Publication has its own one-minute
 schedule, independent of an active reclaim backlog.
-It checks each selected row against its publication entry before the provider
-operation and checks it again when acknowledging the result. A lost response
+For each selected S3 or qualified OSS revision the poll enters the
+`DATASET` domain of `UnifiedGcCoordinator`. Only the original lifecycle
+store can authorize this work. The store requires a retiring version past
+its retention deadline, every source release acknowledged, all readers
+drained and the export execution retired. An index or maintenance lease
+cannot authorize it. Snapshot-only Datasets have no export revision to delete.
+
+The reclaimer checks the exact original job, object, checksum and backend
+version before provider access and again when recording the result.
+A completed pass requires durable provider absence evidence. Prior absence
+is acknowledged with zero deletions. Only absence observed after a delete
+request counts as reclaimed. Replaying the same receipt is idempotent.
+A different observation or absence reason cannot replace the first receipt.
+PostgreSQL rejects new acknowledgments without both provider fields,
+changes to a confirmed revision and premature retirement while a reader
+or source hold remains active. For a published export, the database also
+matches the job manifest to the sealed header and the original row digest
+to its sealed membership when recording absence. For an unpublished export,
+the database requires a successful page with intact report bytes, while
+the Coordinator verifies the exact object within that Worker report.
+A lost response
 leaves the same original version eligible on restart. At the first reclaim of
 a historical published job, the Coordinator verifies the full original manifest
 once, including previously acknowledged rows, before creating its index. This

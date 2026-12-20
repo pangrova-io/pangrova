@@ -108,6 +108,10 @@ final class LanceCommitFragments {
             throw new IllegalArgumentException("Managed Blob write differs from its original retained allocation");
         }
         var input = binding.getOriginalInputAllocation();
+        if (input.hasRetainedFile()) {
+            OriginalArrowInputAllocationCodec.requireRetainedFile(
+                    binding, context.executionId(), binding.getBaseSnapshot().getTenantId());
+        }
         if (input.hasRetainedMedia() && !context.executionId().equals(input.getRetainedMedia().getExecutionId())) {
             throw new IllegalArgumentException("Retained Blob input differs from the original commit execution");
         }

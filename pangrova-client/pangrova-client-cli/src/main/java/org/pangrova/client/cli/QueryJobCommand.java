@@ -1,6 +1,10 @@
 package org.pangrova.client.cli;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import org.pangrova.client.http.DatasetClient;
 import org.pangrova.client.http.PangrovaRestClient;
+import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.client.http.QueryObservation;
 import org.pangrova.common.client.enums.QueryLifecycleState;
@@ -53,6 +57,13 @@ sealed interface QueryJobCommand {
                         ? LocalReceiptStore.absoluteFile(Path.of(required(params, "--parameters-file"))) : null;
                 yield new Submit(sql, values, receipt, defaults, PangrovaCli.parseSelectedSession(params));
             }
+            case "submit-history-merge" -> {
+                requireOnly(params, DatasetHistoryCommand.REQUEST, "--idempotency-key", TIMEOUT);
+                var file = LocalReceiptStore.absoluteFile(Path.of(required(params, DatasetHistoryCommand.REQUEST)));
+                String key = SqlSessionIdempotencyKeys.requireValid(required(params, "--idempotency-key"));
+                yield new SubmitHistoryMerge(file, receipt, key,
+                        params.containsKey(TIMEOUT) ? timeout(params) : DEFAULT_STATUS_TIMEOUT);
+            }
             case "status" -> {
                 requireOnly(params, TIMEOUT);
                 yield new Status(receipt, params.containsKey(TIMEOUT) ? timeout(params) : DEFAULT_STATUS_TIMEOUT);
@@ -71,7 +82,8 @@ sealed interface QueryJobCommand {
                 yield new Await(receipt, target, timeout(params));
             }
             case "consume" -> {
-                requireOnly(params, OUTPUT, TIMEOUT);
+                requireOnly(params, OUTPUT, TIMEOUT, "--result-tls-root-ca", "--result-tls-certificate-chain",
+                        "--result-tls-private-key");
                 Path output = LocalReceiptStore.absoluteFile(Path.of(required(params, OUTPUT)));
                 yield new Consume(receipt, output, timeout(params));
             }
@@ -105,13 +117,25 @@ sealed interface QueryJobCommand {
         return timeout;
     }
 
-    private static QueryExecution resume(PangrovaRestClient client, Path receipt) throws IOException {
+    private static QueryJobReceipt.Evidence readReceipt(Path receipt) throws IOException {
         LocalReceiptStore.requirePrivate(receipt);
-        return client.resumeQuery(QueryJobReceipt.readAccepted(LocalReceiptStore.readExact(receipt,
-                QueryJobReceipt.MAX_BYTES)));
+        return QueryJobReceipt.readEvidence(LocalReceiptStore.readExact(receipt, QueryJobReceipt.MAX_BYTES));
     }
 
-    private static Map<String, Object> statusReceipt(QueryStatusResponse status) {
+    private static Map<String, Object> observe(PangrovaRestClient client, Path receipt, Duration timeout,
+            QueryWaitTarget target) throws IOException {
+        var evidence = readReceipt(receipt);
+        try {
+            var query = client.resumeQuery(evidence.submission());
+            var status = new QueryObservation(timeout).await(query, target);
+            return statusReceipt(status, evidence.historyMerge());
+        } catch (PangrovaClientException failure) {
+            if (!evidence.historyMerge()) throw failure;
+            throw new IllegalStateException("Merge status unconfirmed. Keep the original receipt");
+        }
+    }
+
+    private static Map<String, Object> statusReceipt(QueryStatusResponse status, boolean historyMerge) {
         // No private result endpoint, route ticket or credentials are emitted on stdout.
         var fields = new LinkedHashMap<String, Object>();
         fields.put("query_id", status.queryId());
@@ -119,6 +143,8 @@ sealed interface QueryJobCommand {
         fields.put("result_disposition", status.resultDisposition());
         fields.put("version", status.version());
         fields.put("drained", status.drained());
+        // A merge status exposes no arbitrary owner-supplied diagnostic text.
+        if (historyMerge) return fields;
         fields.put("stats", status.stats());
         if (status.error() != null) {
             var error = new LinkedHashMap<String, Object>();
@@ -181,19 +207,70 @@ sealed interface QueryJobCommand {
         }
     }
 
+    record SubmitHistoryMerge(Path input, Path receipt, String key, Duration timeout) implements QueryJobCommand {
+        @Override
+        public String toString() { return "SubmitHistoryMerge"; }
+
+        @Override
+        public Map<String, Object> execute(PangrovaRestClient client) throws IOException {
+            LocalReceiptStore.requireDistinct(input, receipt, LocalReceiptStore.lockPath(receipt));
+            var history = readHistory();
+            var digest = Sha256Digests.sha256Hex(JsonMapperFactory.writer().writeValueAsBytes(
+                    java.util.List.of("merge-base", history.id(), history.manifestSha256())));
+            try (var store = new LocalReceiptStore(receipt, QueryJobReceipt.MAX_BYTES)) {
+                if (LocalReceiptStore.exists(receipt)) {
+                    throw new IllegalStateException("Merge receipt already exists. Reconcile the original submission");
+                }
+                store.persist(QueryJobReceipt.merge(key, digest, null));
+                LocalReceiptStore.requirePrivate(receipt);
+                SubmitQueryResponse response;
+                try {
+                    response = client.trainingDatasets().submitRetainedHistoryBaseMerge(history, key, timeout);
+                } catch (PangrovaClientException failure) {
+                    throw new IllegalStateException("Background merge unconfirmed. Reconcile the original submission");
+                }
+                store.persist(QueryJobReceipt.merge(key, digest, response));
+                LocalReceiptStore.requirePrivate(receipt);
+                return Map.of("accepted", true, "query_id", response.queryId(), "state", response.state(),
+                        "result_disposition", response.resultDisposition());
+            }
+        }
+
+        private DatasetClient.RetainedHistory readHistory() {
+            var node = BoundedRequestInput.parse(input, QueryJobReceipt.MAX_BYTES, JsonNode.class, "retained history");
+            try {
+                var mapper = JsonMapperFactory.create();
+                var history = mapper.treeToValue(node, DatasetClient.RetainedHistory.class);
+                if (history == null || history.baseSnapshotId() != 2
+                        || history.retentionUntilEpochMs() <= System.currentTimeMillis()
+                        || !node.equals(mapper.readTree(mapper.writeValueAsBytes(history)))) {
+                    throw new IllegalArgumentException("Expected an unexpired version 2 enrollment");
+                }
+                return history;
+            } catch (IOException | IllegalArgumentException malformed) {
+                throw new IllegalArgumentException("Expected an exact unexpired version 2 history enrollment");
+            }
+        }
+    }
+
     record Status(Path receipt, Duration timeout) implements QueryJobCommand {
         @Override
         public Map<String, Object> execute(PangrovaRestClient client) throws IOException {
-            return statusReceipt(new QueryObservation(timeout)
-                    .await(resume(client, receipt), QueryWaitTarget.NEXT_VERSION));
+            return observe(client, receipt, timeout, QueryWaitTarget.NEXT_VERSION);
         }
     }
 
     record Cancel(Path receipt) implements QueryJobCommand {
         @Override
         public Cancellation execute(PangrovaRestClient client) throws IOException {
-            QueryExecution query = resume(client, receipt);
-            return new Cancellation(query.submission().queryId(), query.cancel());
+            var evidence = readReceipt(receipt);
+            try {
+                var query = client.resumeQuery(evidence.submission());
+                return new Cancellation(query.submission().queryId(), query.cancel());
+            } catch (PangrovaClientException failure) {
+                if (!evidence.historyMerge()) throw failure;
+                throw new IllegalStateException("Merge cancellation unconfirmed. Observe the original query");
+            }
         }
 
         @Override
@@ -210,7 +287,7 @@ sealed interface QueryJobCommand {
     record Await(Path receipt, QueryWaitTarget target, Duration timeout) implements QueryJobCommand {
         @Override
         public Map<String, Object> execute(PangrovaRestClient client) throws IOException {
-            var fields = statusReceipt(new QueryObservation(timeout).await(resume(client, receipt), target));
+            var fields = observe(client, receipt, timeout, target);
             fields.put("wait_target", target);
             return fields;
         }
@@ -275,7 +352,7 @@ sealed interface QueryJobCommand {
 
         private static Map<String, Object> consumptionReceipt(QueryStatusResponse status,
                 QueryJobReceipt.Consumption result) {
-            var fields = statusReceipt(status);
+            var fields = statusReceipt(status, false);
             fields.put("result_consumption", result.state().name());
             fields.put("result_rows", result.rows());
             fields.put("result_bytes", result.bytes());

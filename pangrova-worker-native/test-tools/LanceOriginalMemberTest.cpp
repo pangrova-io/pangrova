@@ -212,6 +212,90 @@ void sdkInventoryAndTransfer() {
     }
     require(rejected, "unbound managed Blob value reached the spool");
   }
+  // Supply only the Worker-private historical bytes to the existing Arrow
+  // producer. The receipt must describe the converted binary, not its locator.
+  {
+    auto parent = base;
+    parent.set_operation(pangrova::protocol::v2::LANCE_WRITE_OPERATION_APPEND);
+    parent.set_dataset_uri("s3://local-bucket/append-target");
+    parent.set_expected_read_version(1);
+    auto* snapshot = parent.mutable_base_snapshot();
+    snapshot->set_version(1);
+    snapshot->set_dataset_uri(parent.dataset_uri());
+    *snapshot->mutable_physical_schema_sha256() = parent.schema_fence_sha256();
+    auto input = inputAllocation;
+    input.set_maximum_rows(1);
+    auto* file = input.mutable_retained_file();
+    file->set_destination_column("payload");
+    const std::string contents("A\0B", 3);
+    FileContentDigest hash;
+    hash.append(contents);
+    file->mutable_revision()->set_size_bytes(contents.size());
+    file->mutable_content_sha256()->set_algorithm(Checksum::ALGORITHM_SHA256);
+    file->mutable_content_sha256()->set_digest(hash.finish().sha256);
+    auto placeholder = checked(arrow::StructArray::Make({missing, uris}, children));
+    auto projected = arrow::RecordBatch::Make(physicalSchema, 1, {ids, placeholder});
+    auto attempted = pangrova::velox::importArrowRecordBatch(*projected, pool.get());
+    pangrova::test::TestTempDirectory scratch;
+    const auto path = scratch.path() / "source.blob";
+    std::filesystem::permissions(scratch.path(), std::filesystem::perms::owner_all);
+    std::ofstream(path, std::ios::binary).write(contents.data(), contents.size());
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    bool cancelled = false;
+    auto create = [&](const auto& directory) {
+      return LanceBlobInputWriter::fromAllocation(pool, planType, input, parent,
+          {directory, 1, 8ULL << 20, 16ULL << 20, 2, [&] { return cancelled; }, path.string()});
+    };
+    {
+      pangrova::test::TestTempDirectory producer;
+      auto writer = create(producer.path());
+      writer->writeBatch(attempted);
+      auto facts = writer->finish();
+      require(facts.size() == 1 && facts.front().row_count == 1, "retained FILE produces one Arrow row");
+      auto retained = checked(LanceBlobInputReader::open(std::move(facts), schema, 1, 16ULL << 20,
+          arrowPool, [] { return false; }));
+      std::shared_ptr<arrow::RecordBatch> read;
+      require(retained->ReadNext(&read).ok() && read && read->num_rows() == 1, "retained FILE readback");
+      auto cell = std::static_pointer_cast<arrow::StructArray>(read->column(1));
+      require(!cell->IsNull(0) && cell->field(1)->IsNull(0) &&
+          std::static_pointer_cast<arrow::LargeBinaryArray>(cell->field(0))->GetString(0) == contents,
+          "retained FILE materializes bytes with no destination URI");
+    }
+    auto reject = [&](const auto& batchToWrite, std::string_view expected, bool stopAfterOpen = false) {
+      pangrova::test::TestTempDirectory producer;
+      auto writer = create(producer.path());
+      cancelled = stopAfterOpen;
+      try {
+        writer->writeBatch(batchToWrite);
+      } catch (const std::invalid_argument& error) {
+        if (error.what() != expected) throw;
+        return;
+      } catch (const std::runtime_error& error) {
+        if (error.what() != expected) throw;
+        return;
+      }
+      throw std::runtime_error("Substitute retained FILE input was accepted");
+    };
+    reject(vector, "Managed Blob input differs from its admitted byte or retained source");
+    reject(attempted, "Retained FILE task stopped", true);
+    // An already cancelled task must fail before a writer escapes the factory.
+    {
+      pangrova::test::TestTempDirectory producer;
+      bool rejected = false;
+      try {
+        (void)create(producer.path());
+      } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()) == "Original Blob input is closed or cancelled";
+      }
+      require(rejected, "Cancelled task opened a retained FILE writer");
+    }
+    cancelled = false;
+    std::ofstream(path, std::ios::binary).write("bad", 3);
+    reject(attempted, "Retained FILE receipt could not be confirmed");
+    std::filesystem::rename(path, scratch.path() / "foreign");
+    std::filesystem::create_symlink(scratch.path() / "foreign", path);
+    reject(attempted, "Retained FILE unavailable");
+  }
   // Two independent Native output attempts each produce and retain a
   // complete Arrow stream under their own originally reserved root.
   FileContentDigest allocationDigest;

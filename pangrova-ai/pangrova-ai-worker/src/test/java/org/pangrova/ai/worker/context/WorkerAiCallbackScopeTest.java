@@ -21,11 +21,12 @@ class WorkerAiCallbackScopeTest {
         byte[] authority = callbackAuthority("tenant-a", "alice", "query-a", "task-a");
         var observed = new AtomicReference<AiExecutionContext>();
 
-        String result = scope.call(authority, () -> {
+        String result = scope.call(authority, new org.pangrova.function.api.runtime.FunctionCallbackCosts(), () -> {
             observed.set(AiExecutionContext.current().orElseThrow());
             return observed.get().tenantId();
         });
 
+        assertThat(WorkerAiCallbackScope.currentCosts()).isNull();
         assertThat(result).isEqualTo("tenant-a");
         assertThat(observed.get().principal()).isEqualTo("alice");
         assertThat(AiExecutionContext.current()).isEmpty();
@@ -50,7 +51,7 @@ class WorkerAiCallbackScopeTest {
                 callbackAuthority("tenant-b", "bob", "query-b", "task-b"));
 
         assertThatThrownBy(() -> AiExecutionContext.callWith(enclosing,
-                () -> scope.call(authority, () -> {
+                () -> scope.call(authority, new org.pangrova.function.api.runtime.FunctionCallbackCosts(), () -> {
                     assertThat(AiExecutionContext.current().orElseThrow().tenantId())
                             .isEqualTo("tenant-a");
                     throw new IllegalStateException("callback failed");

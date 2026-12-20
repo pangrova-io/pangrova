@@ -160,7 +160,7 @@ class LanceOutputHandleCodecTest {
                 "table-1", "oss://warehouse/table-1.lance",
                 List.of(LanceColumn.from(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER))),
                 Map.of(), new byte[32], 1, 2, 3);
-        assertThat(table.supportsStableRowUpdate()).isFalse();
+        assertThat(table.supportsStableRowUpdate()).isTrue();
         assertThat(table.supportsStableRowTake()).isFalse();
         var allocation = new NativeWriteAllocation(table.datasetUri(), NativeWriteOperation.OVERWRITE, 1,
                 table.schemaFence(), "write-1", "staging/write-1", "generation-1", List.of("id"));
@@ -182,6 +182,17 @@ class LanceOutputHandleCodecTest {
         assertThat(read.writeBaseSnapshotId()).hasValue(1);
         assertThat(read.ordinaryBaseManifestRevision()).isEqualTo(revision);
         assertThat(codec.serialize(read)).containsExactly(bytes);
+        for (var operation : List.of(NativeWriteOperation.UPDATE, NativeWriteOperation.MERGE)) {
+            var stable = new NativeWriteAllocation(table.datasetUri(), operation, 1, table.schemaFence(),
+                    "write-2", "staging/write-2", "generation-2", List.of("id"));
+            var output = new LanceOutputHandle(table, stable, operation.name(), base, null,
+                    revision, LanceOutputHandle.newOrdinaryLimits());
+            var reopened = (LanceOutputHandle) codec.deserialize(1, codec.serialize(output));
+            assertThat(reopened.writeMode()).isEqualTo(operation.name());
+            assertThat(reopened.nativeDatasetFileBaseRevision()).contains(revision);
+            assertThatThrownBy(() -> new LanceOutputHandle(table, stable, operation.name(), base, null,
+                    null, LanceOutputHandle.newOrdinaryLimits())).isInstanceOf(IllegalArgumentException.class);
+        }
         var wrongProvider = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
                 scope, revision.objectKey(), revision.versionId(), revision.sizeBytes());
         assertThatThrownBy(() -> new LanceOutputHandle(table, allocation, "OVERWRITE", base, null,

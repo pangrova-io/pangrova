@@ -52,6 +52,19 @@ class NativePartitionReadPlannerTest {
     }
 
     @Test
+    void hiddenStableFieldDoesNotAuthorizeAnOssReadWithoutItsLiveMutationOwner() {
+        var candidate = ordinarySplit().setSourceId("lake.db.docs");
+        var partition = candidate.getFileDetailBuilder().getScanPartitionBuilder();
+        partition.getAcceptedSnapshotBuilder().setDatasetUri("oss://bucket/warehouse/docs");
+        partition.getExactReadReceiptsBuilder().addPhysicalProjection("$pangrova$stable_row_id");
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                NativePartitionReadPlanner.requireOssMutationOwner("query", false, null, candidate.build()));
+        partition.clearExactReadReceipts();
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                NativePartitionReadPlanner.requireOssMutationOwner("query", true, null, candidate.build()));
+    }
+
+    @Test
     void scalarQualificationDetachesResidualDigestFromItsSupplier() {
         var identity = WorkerExecutionIdentity.newBuilder()
                 .setAdmissionDomainId("domain").setIncarnationId("original-worker").build();

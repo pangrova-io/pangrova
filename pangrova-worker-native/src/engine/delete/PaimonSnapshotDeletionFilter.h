@@ -9,7 +9,7 @@
 #include <boost/crc.hpp>
 #include <roaring.hh>
 #include "engine/delete/RowDeleteFilter.h"
-#include "lance/LanceStorageContext.h"
+#include "engine/resource/OrdinaryObjectRangeReader.h"
 #include "pangrova/protocol/v2/connector.pb.h"
 
 namespace pangrova::delete_filter {
@@ -24,15 +24,14 @@ class PaimonSnapshotDeletionFilter final : public RowDeleteFilter {
   using ReadRange = std::function<void(uint64_t, uint64_t, const ConsumeRange&)>;
 
   PaimonSnapshotDeletionFilter(const protocol::v2::DeletionVectorReference& reference,
-      const std::string& storage_binding) {
+      const resource::OrdinaryObjectRangeReader::Task& ordinary) {
     if (reference.has_exact_revision()) {
       throw std::invalid_argument("Exact Paimon vector requires its original task reader");
     }
     requireExtent(reference);
-    lance::LanceStorageContext storage(storage_binding);
+    resource::OrdinaryObjectRangeReader reader(ordinary, reference.opaque_location());
     decode(reference, [&](uint64_t offset, uint64_t length, const ConsumeRange& consume) {
-      const auto bytes = read(storage, reference.opaque_location(), offset, length);
-      consume(bytes);
+      reader.read(offset, length, consume);
     });
   }
 
@@ -116,19 +115,6 @@ class PaimonSnapshotDeletionFilter final : public RowDeleteFilter {
       value |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[index])) << ((little ? index : 3 - index) * 8);
     }
     return value;
-  }
-  static std::string read(lance::LanceStorageContext& storage, const std::string& uri,
-      uint64_t offset, uint64_t length) {
-    LanceCBuffer buffer{};
-    if (lance_ffi_storage_read_range(storage.get(), uri.c_str(), offset, length, &buffer) != 0) {
-      const auto* error = lance_ffi_last_error();
-      throw std::runtime_error(error ? error : "Scoped deletion vector read failed");
-    }
-    std::shared_ptr<void> cleanup(buffer.data, [buffer](void*) { lance_ffi_buffer_free(buffer); });
-    if (buffer.data == nullptr || buffer.len != length) {
-      throw std::invalid_argument("Incomplete scoped Paimon deletion vector range");
-    }
-    return std::string(reinterpret_cast<const char*>(buffer.data), buffer.len);
   }
   void decodeWide(const char* bytes, size_t length) {
     if (length < 8) throw std::invalid_argument("Truncated Paimon 64-bit bitmap count");

@@ -19,7 +19,7 @@
 #include "engine/resource/ScopedVersionReadLease.h"
 #include "engine/resource/TaskReadBuffer.h"
 #include "engine/resource/WorkerStorageAuthority.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceRetainedS3Reader.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "lance/LanceStorageContext.h"
 #include "lance/LanceOriginalReadOwners.h"
@@ -164,7 +164,7 @@ void readOriginal(const pb::LanceRealtimeEventPublishRequest& request,
     auto reader = ScopedVersionReadLease::openRetained(original.revision(), lease,
         request.deadline_epoch_ms(), until, [&](const auto& version) {
           require(version.SerializeAsString() == original.revision().SerializeAsString());
-          return openScopedS3RetainedReader(storage.get(), accepted, original, local, request.security().tenant_id());
+          return lance::openRetainedS3Reader(storage.get(), accepted, original, local, request.security().tenant_id());
         });
     const auto observed = reader.statExact(until);
     require(observed.version == original.revision().version_id() && observed.size == buffer.size());
@@ -224,7 +224,7 @@ void withEventBase(const Request& request, const pb::AcceptedSourceSnapshotRef& 
   try {
     lance::LanceOriginalReadOwners owners(accepted, members, local, request.security().tenant_id(),
         lease, request.deadline_epoch_ms(), until, [&](const auto& member) {
-          return openScopedS3RetainedReader(storage.get(), accepted, member, local, request.security().tenant_id());
+          return lance::openRetainedS3Reader(storage.get(), accepted, member, local, request.security().tenant_id());
         });
     auto slots = owners.slots();
     base.owners = slots.data();

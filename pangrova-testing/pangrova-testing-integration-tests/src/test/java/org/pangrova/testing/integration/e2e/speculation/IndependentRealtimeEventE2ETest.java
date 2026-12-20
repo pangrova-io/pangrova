@@ -147,15 +147,19 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     await("over-budget event fences its revision without a fourth commit")
                             .atMost(Duration.ofSeconds(90)).untilAsserted(() ->
                                     verifyStreamFence(processes, "staging budget", 3, 3));
-                    try (var client = processes.coordinatorClientBuilder().build()) {
-                        verifyCapacity(client, "FAILED", "INACTIVE");
-                    }
+                    verifyFencedCapacity(processes);
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException(
                             "Realtime event diagnostics at " + processes.retainDiagnostics()));
                     throw failure;
                 }
             }
+        }
+    }
+
+    private static void verifyFencedCapacity(IndependentLocalProcesses processes) throws Exception {
+        try (var client = processes.coordinatorClientBuilder().build()) {
+            verifyCapacity(client, "FAILED", "INACTIVE");
         }
     }
 
@@ -309,7 +313,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 var bad = mapper.createObjectNode().put("manifestSha256", version.manifestSha256())
                         .put("baseVersion", 2);
                 assertThat(api.request("POST", path + "/merge-base", bad).statusCode()).isEqualTo(400);
-                String execution = mergeBase(client, version, timeout, scenario);
+                String execution = mergeBase(client, version, timeout, scenario, processes, directory, body);
                 RealtimeBaseOracle.verify(s3, processes.metadataDataSource(), directory,
                         execution, wal.eventId(), original.shard());
                 var accepted = new DatasetClient.HistoryProgress(source, 1, 1, progress.committedBytes(), 3, 1, 3L);
@@ -446,7 +450,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
     }
 
     private static String mergeBase(org.pangrova.client.http.PangrovaRestClient client,
-            DatasetClient.RetainedHistory version, Duration timeout, Scenario scenario) {
+            DatasetClient.RetainedHistory version, Duration timeout, Scenario scenario,
+            IndependentLocalProcesses processes, Path directory, com.fasterxml.jackson.databind.JsonNode body)
+            throws Exception {
         var datasets = client.trainingDatasets();
         if (scenario == Scenario.MERGE_BASE) {
             var merged = datasets.mergeRetainedHistoryBase(version, timeout);
@@ -456,7 +462,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             return merged.executionId();
         }
         String key = UUID.randomUUID().toString();
-        var receipt = datasets.submitRetainedHistoryBaseMerge(version, key, timeout);
+        var receipt = submitBackgroundMerge(processes, directory, body, version, key, timeout);
         var operation = client.resumeQuery(receipt);
         long deadline = Math.addExact(System.currentTimeMillis(), timeout.toMillis());
         var result = operation.awaitStatus(org.pangrova.common.enums.QueryWaitTarget.DRAINED, deadline);
@@ -470,6 +476,52 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         assertThat(replay.queryId()).isEqualTo(receipt.queryId());
         assertThat(replay.ownerEndpoint().routeTicket().equals(receipt.ownerEndpoint().routeTicket())).isTrue();
         return receipt.queryId();
+    }
+
+    private static org.pangrova.common.client.query.SubmitQueryResponse submitBackgroundMerge(
+            IndependentLocalProcesses processes, Path directory, com.fasterxml.jackson.databind.JsonNode body,
+            DatasetClient.RetainedHistory version, String key, Duration timeout) throws Exception {
+        var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
+        var request = Files.write(directory.resolve("merge-enrollment.json"), mapper.writeValueAsBytes(body));
+        var history = processes.cliReceiptOutput(List.of("--dataset-action", "history-enroll",
+                "--dataset-catalog", "events_catalog", "--dataset-schema", "default",
+                "--dataset-name", "orders_frozen", "--dataset-version", "1",
+                "--dataset-history-request", request.toString()), false);
+        assertThat(mapper.readValue(Files.readAllBytes(history), DatasetClient.RetainedHistory.class)).isEqualTo(version);
+        var file = directory.resolve("background-owner.json");
+        try {
+            var accepted = processes.cliReceipt(List.of("--query-job-action", "submit-history-merge",
+                    "--query-job-receipt", file.toString(), "--idempotency-key", key,
+                    "--dataset-history-request", history.toString(), "--query-job-timeout", "90s"), false);
+            var saved = mapper.readTree(Files.readAllBytes(file));
+            var receipt = mapper.treeToValue(saved.get("submission"),
+                    org.pangrova.common.client.query.SubmitQueryResponse.class);
+            assertThat(accepted.size()).isEqualTo(4);
+            assertThat(accepted.path("accepted").asBoolean()).isTrue();
+            assertThat(accepted.path("query_id").asText()).isEqualTo(receipt.queryId());
+            assertThat(accepted.path("state").asText()).isEqualTo("QUEUED");
+            assertThat(accepted.path("result_disposition").asText()).isEqualTo("PENDING");
+            var drained = processes.cliReceipt(List.of("--query-job-action", "await",
+                    "--query-job-receipt", file.toString(), "--query-job-target", "drained",
+                    "--query-job-timeout", "90s"), false);
+            assertThat(drained.path("query_id").asText()).isEqualTo(receipt.queryId());
+            assertThat(drained.path("state").asText()).isEqualTo("FINISHED");
+            assertThat(drained.path("drained").asBoolean()).isTrue();
+            assertThat(drained.toString().contains(receipt.ownerEndpoint().routeTicket())).isFalse();
+            assertThat(drained.toString().contains(key)).isFalse();
+            try (var connection = processes.openJdbc()) {
+                var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+                var result = new org.pangrova.client.http.QueryObservation(timeout).await(jdbc.resumeQuery(receipt),
+                        org.pangrova.common.enums.QueryWaitTarget.DRAINED);
+                assertThat(result.queryId()).isEqualTo(receipt.queryId());
+                assertThat(result.state()).isEqualTo("FINISHED");
+                assertThat(result.drained()).isTrue();
+            }
+            return receipt;
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(file.resolveSibling(file.getFileName() + ".lock"));
+        }
     }
 
     private record CommittedPage(String plan, String digest, String transaction) {}

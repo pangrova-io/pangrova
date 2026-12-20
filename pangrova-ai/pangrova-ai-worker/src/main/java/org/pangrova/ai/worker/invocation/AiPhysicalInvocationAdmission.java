@@ -1,6 +1,8 @@
 package org.pangrova.ai.worker.invocation;
 
 import org.pangrova.ai.api.invocation.PhysicalAttempt;
+import org.pangrova.ai.worker.context.WorkerAiCallbackScope;
+import org.pangrova.function.api.runtime.FunctionCallbackCosts;
 import org.pangrova.ai.api.invocation.ClientExchange;
 import org.pangrova.ai.api.invocation.ExchangeRegistration;
 
@@ -12,6 +14,7 @@ import static org.pangrova.ai.worker.invocation.AiInvocationBudgetManager.budget
 
 /** Logical invocation lifetime; each send has independent physical resource ownership. */
 final class AiPhysicalInvocationAdmission implements AutoCloseable {
+    private final FunctionCallbackCosts costs = WorkerAiCallbackScope.currentCosts();
     private final AiTaskBudget task;
     private final AiTaskBudget.BudgetReservation budgets;
     private final AiModelBudgetRegistry.Lease model;
@@ -52,6 +55,7 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
         this.constraints = constraints;
         this.deadline = deadline;
         this.onFinalized = onFinalized;
+        if (costs != null) costs.markGoverned();
     }
 
     PhysicalAttempt openAttempt(long requestBytes) {
@@ -122,6 +126,7 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
 
     private final class Attempt implements PhysicalAttempt {
         private final AiInvocationPermits permits;
+        private final long openedNanos = System.nanoTime();
         private long responseBytes;
         private boolean finished;
 
@@ -155,11 +160,13 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
         public synchronized void close() {
             if (!finished) {
                 finished = true;
+                long elapsed = System.nanoTime() - openedNanos;
                 permits.close();
                 synchronized (AiPhysicalInvocationAdmission.this) {
                     liveAttempts--;
                     finalizeIfIdle();
                 }
+                if (costs != null) costs.recordTransport(elapsed);
             }
         }
     }

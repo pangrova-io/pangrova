@@ -163,7 +163,7 @@
         "velox/expression/FunctionRegistrySnapshot.cpp",
         "velox/exec/FunctionRegistrySnapshot.cpp"
       ],
-      "sha256": "01bd25952e96878dde6e11b73d6adbc95e9d7afaca336bffa4d4942f6ff253e4",
+      "sha256": "2526ce5b56bb17cd3d0d5277b6c2a85214a3fd6184660de6c9154e90dc1940af",
       "tests": [
         "CanonicalFunctionProvenanceTest.py",
         "*FunctionRegistry*",
@@ -225,7 +225,7 @@
         "velox/expression/FunctionRegistryIdentity.cpp",
         "velox/expression/FunctionRegistryIdentity.h"
       ],
-      "sha256": "8d8a6f14cdf614520786d25bd6c03944b9718d707fe7e93a81ffdd82c5441e74",
+      "sha256": "16429b05e0bcfad79e35588251b75add7f59346f187b32a6234df855ed188239",
       "tests": [
         "CanonicalFunctionProvenanceTest.py",
         "*FunctionRegistry*",
@@ -352,6 +352,25 @@
       ],
       "upstream": "Local delta at the pinned commit",
       "remove_when": "Temporary-session access, denial and redacted request statistics pass upstream."
+    },
+    {
+      "id": "manager-lifecycle",
+      "group": "B",
+      "purpose": "Replace the process allocator only under exclusive drain with no outstanding owners.",
+      "owner": "Native memory",
+      "requires": [],
+      "paths": [
+        "velox/common/memory/MemoryManagerLifecycle.h",
+        "velox/common/memory/Memory.cpp"
+      ],
+      "sha256": "099ffe86112949c076eee3613c4ca6dd1fb13e61ef775b370f4ace28e088b65e",
+      "tests": [
+        "CanonicalFunctionProvenanceTest.py",
+        "*VeloxMemoryGovernor*",
+        "*RuntimeInitializer*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "The SDK exposes quiescent replacement of the allocator and arbitration owner."
     }
   ]
 }

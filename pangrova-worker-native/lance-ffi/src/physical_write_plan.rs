@@ -81,7 +81,7 @@ fn validate_binding(
     binding: &PhysicalFileWriteBinding,
     attempt: &TaskAttemptId,
 ) -> Result<(), String> {
-    attempt.validate()?;
+    crate::write_identity::validate_task_attempt(attempt)?;
     if binding.file_format != FileFormat::Lance as i32
         || binding.write_id.trim().is_empty()
         || binding.generation.trim().is_empty()

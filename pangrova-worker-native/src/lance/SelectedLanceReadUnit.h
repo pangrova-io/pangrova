@@ -9,7 +9,7 @@
 
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/ScopedSourceReaderFactory.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceSelectedReadOwners.h"
 #include "lance/LanceStorageContext.h"
 
@@ -156,7 +156,7 @@ struct SelectedLanceReadUnit final {
     }
     auto accepted = originalSnapshot(selection);
     auto factory = [storage, authority, accepted = std::move(accepted)](const auto& original) {
-      return resource::openScopedS3RetainedReader(authority->get(), accepted, original,
+      return openRetainedS3Reader(authority->get(), accepted, original,
           *storage, storage->tenant_id());
     };
     return std::make_shared<const SelectedLanceReadUnit>(

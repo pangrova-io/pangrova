@@ -3,6 +3,11 @@
 //! identities enter these joined operations.
 use std::{panic::{catch_unwind, AssertUnwindSafe}, ptr, slice, sync::Arc, time::Duration};
 use tokio::runtime::Runtime;
+pub use crate::ordinary::{
+    PangrovaFsOrdinaryReader, pangrova_fs_ordinary_reader_open,
+    pangrova_fs_ordinary_reader_read, pangrova_fs_ordinary_reader_close,
+};
+pub use crate::source::{pangrova_fs_s3_open, pangrova_fs_source_version_reader_open, text};
 use crate::{ExactVersionReader, ExactStatFailure, MAX_RANGE_BYTES};
 
 #[repr(C)]
@@ -67,11 +72,11 @@ impl PangrovaFsVersionReader {
         Ok(result)
     }
 }
-fn guard<T>(fallback: T, operation: impl FnOnce() -> T) -> T {
+pub(crate) fn guard<T>(fallback: T, operation: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(operation)).unwrap_or(fallback)
 }
 #[no_mangle]
-pub extern "C" fn pangrova_fs_abi_version() -> u32 { 2 }
+pub extern "C" fn pangrova_fs_abi_version() -> u32 { 3 }
 #[no_mangle]
 pub extern "C" fn pangrova_fs_runtime_init() -> i32 {
     guard(-1, || crate::runtime().map_or(-1, |_| 0))
@@ -150,11 +155,6 @@ pub unsafe extern "C" fn pangrova_fs_s3_close(storage: *mut PangrovaFsS3Storage)
     guard((), || {
         if !storage.is_null() { drop(unsafe { Box::from_raw(storage) }); }
     });
-}
-
-unsafe fn text<'a>(value: *const std::ffi::c_char) -> Result<&'a str, String> {
-    if value.is_null() { return Err("Missing scoped artifact I/O parameter".into()); }
-    unsafe { std::ffi::CStr::from_ptr(value) }.to_str().map_err(|_| "Invalid artifact I/O UTF-8".into())
 }
 
 #[no_mangle]

@@ -70,6 +70,28 @@ class PaimonExpireSnapshotsTest {
     }
 
     @Test
+    void controlledExpirationRequiresTheOriginalVersionAndLiveLeaseAtSdkEntry() throws Exception {
+        commitData(0);
+        commitData(1);
+        var table = (FileStoreTable) catalog.getTable(tableId);
+        var manager = table.snapshotManager();
+        var run = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(
+                java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), "holder", 1,
+                PaimonReadBinder.version(table, manager.latestSnapshot()).token());
+        var count = manager.snapshotCount();
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        var args = Map.of("arg0", "db.test_expire", "arg1", "1", "arg2", "1");
+        assertThatThrownBy(() -> metadata.executeRetention(null, "expire_snapshots", args, run, () -> {
+            if (checks.incrementAndGet() > 1) throw new IllegalStateException("lease retired");
+        })).hasMessageContaining("lease retired");
+        assertThat(manager.snapshotCount()).isEqualTo(count);
+        commitData(2);
+        assertThatThrownBy(() -> metadata.executeRetention(null, "expire_snapshots", args, run, () -> {}))
+                .hasMessageContaining("admitted table version");
+        assertThat(manager.snapshotCount()).isGreaterThan(count);
+    }
+
+    @Test
     void ordinaryDdlAndProceduresCannotReplaceOrDropOwnerTags() throws Exception {
         commitData(0);
         var table = (FileStoreTable) catalog.getTable(tableId);

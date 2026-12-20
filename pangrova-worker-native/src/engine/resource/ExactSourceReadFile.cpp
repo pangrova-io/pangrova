@@ -1,4 +1,5 @@
 #include "engine/resource/ExactSourceReadFile.h"
+#include "engine/resource/ExactParquetRangeCache.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/TaskReadBuffer.h"
@@ -31,12 +32,19 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant, uint64_t deadlineEpochMs,
     std::shared_ptr<TaskObjectReadBudget> budget, std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
     folly::CancellationToken cancellation, const ScopedSourceReaderFactory& ossProvider) {
-  if (!budget || !pool || tenant.empty() || cancellation.isCancellationRequested()) {
+  if (!budget || !pool || tenant.empty() || cancellation.isCancellationRequested() ||
+      (!budget->tenantId().empty() && budget->tenantId() != tenant)) {
     throw std::invalid_argument("Exact source requires an admitted, live task owner");
   }
   const auto source = split::requireExactSourceIdentity(selected);
-  return openOriginal(source, deadlineEpochMs, std::move(budget), std::move(pool), std::move(cancellation),
+  auto original = openOriginal(source, deadlineEpochMs, std::move(budget), std::move(pool), std::move(cancellation),
       [&] { return openScopedSourceReader(selected, storage, tenant, ossProvider); });
+#if PANGROVA_HAS_VELOX_ASYNC_CACHE
+  // Only the whole-file Iceberg open above can reach this path. Group members and
+  // delete dependencies are opened separately and never acquire range cache IDs.
+  original->range_cache_ = ExactParquetRangeCache::forOriginal(source, tenant, *original->budget_);
+#endif
+  return original;
 }
 
 std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openPaimonMorMember(
@@ -53,6 +61,20 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openIcebergEqualityMem
   return openOriginal(dependency ? group.dependency(*dependency) : group.data(), group.deadlineEpochMs(),
       std::move(budget), std::move(pool), std::move(cancellation),
       [&] { return openScopedIcebergEqualityMember(group, dependency); });
+}
+
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openPaimonManifest(
+    const split::ExactSourceReadContext& context, std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation) {
+  const auto& metadata = context.split.file_detail().system_table().paimon_accepted_snapshot();
+  if (!budget || !context.storage || metadata.tenant_id().empty() ||
+      metadata.tenant_id() != context.storage->tenant_id() ||
+      (!budget->tenantId().empty() && budget->tenantId() != metadata.tenant_id())) {
+    throw std::invalid_argument("Paimon metadata lacks its original tenant");
+  }
+  const auto source = split::requirePaimonManifestIdentity(context.split);
+  return openOriginal(source, context.deadline_epoch_ms, std::move(budget), std::move(pool),
+      std::move(cancellation), [&] { return openScopedPaimonManifestReader(context); });
 }
 
 std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openPaimonDeletionVector(
@@ -135,6 +157,13 @@ void ExactSourceReadFile::readChunk(uint64_t offset, uint64_t length, char* dest
     checkpoint();
     attempt.startCall();
   };
+#if PANGROVA_HAS_VELOX_ASYNC_CACHE
+  if (range_cache_) {
+    range_cache_->read(offset, length, destination, *reader_, *budget_, attempt, context,
+        [this] { requireActive(); });
+    return;
+  }
+#endif
   reader_->readRange(offset, length, destination, context);
   attempt.completeCall(length);
   checkpoint();

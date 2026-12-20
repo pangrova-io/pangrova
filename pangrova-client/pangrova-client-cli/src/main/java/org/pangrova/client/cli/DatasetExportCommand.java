@@ -81,8 +81,13 @@ record DatasetExportCommand(DatasetVersionId id, Path output, Long start, Long s
             }
             return null;
         }
+        return selection(params, Set.of());
+    }
+
+    static DatasetExportCommand selection(Map<String, String> params, Set<String> pageOptions) {
         for (String option : params.keySet()) {
-            if (!OPTIONS.contains(option) && !DatasetMetadataCommand.OPTIONS.contains(option)
+            if (!OPTIONS.contains(option) && !pageOptions.contains(option)
+                    && !DatasetMetadataCommand.OPTIONS.contains(option)
                     && !READ_OPTIONS.contains(option) && !PangrovaCli.CONNECTION_OPTIONS.contains(option)) {
                 throw new IllegalArgumentException("Dataset export does not accept " + option);
             }
@@ -95,7 +100,7 @@ record DatasetExportCommand(DatasetVersionId id, Path output, Long start, Long s
                 ordinal(params.get(START)), ordinal(params.get(STOP)), projection(params.get(COLUMNS)));
     }
 
-    private static Long ordinal(String value) {
+    static Long ordinal(String value) {
         if (value == null) {
             return null;
         }
@@ -109,12 +114,14 @@ record DatasetExportCommand(DatasetVersionId id, Path output, Long start, Long s
         }
     }
 
-    private static List<String> projection(String value) {
+    static List<String> projection(String value) {
         if (value == null) {
             return List.of();
         }
         try {
-            var parsed = JsonMapperFactory.reader().readTree(value);
+            var parsed = JsonMapperFactory.reader()
+                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(value);
             if (parsed == null || !parsed.isArray() || parsed.isEmpty()) {
                 throw new IllegalArgumentException("Dataset columns must be a nonempty JSON string array");
             }

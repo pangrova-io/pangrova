@@ -18,18 +18,21 @@ final class JdbcDatasetArtifactReclaimReceipts {
     private JdbcDatasetArtifactReclaimReceipts() {}
 
     private static final String IDENTITY = """
-            WHERE o.tenant_id=? AND o.job_id=? AND o.page_id=? AND o.object_id=? AND o.opaque_uri=?
+            o.tenant_id=? AND o.job_id=? AND o.page_id=? AND o.object_id=? AND o.opaque_uri=?
             AND o.size_bytes=? AND o.checksum_sha256=? AND o.s3_version_id IS NOT DISTINCT FROM ?
             AND o.exact_revision_provider IS NOT DISTINCT FROM ?
             AND o.exact_revision_scope_sha256 IS NOT DISTINCT FROM ?
             AND o.exact_revision_key IS NOT DISTINCT FROM ?
             AND o.exact_revision_version IS NOT DISTINCT FROM ?
             AND o.object_role='TABULAR_DATA' AND o.object_scope='WORK_UNIT'
-            AND (EXISTS (SELECT 1 FROM artifact_build_jobs j WHERE j.tenant_id=o.tenant_id
-                     AND j.job_id=o.job_id AND j.state IN ('FAILED','CANCELLED'))
-                OR EXISTS (SELECT 1 FROM training_dataset_reclaim_members m
+            AND EXISTS (SELECT 1 FROM artifact_build_jobs j
+                 LEFT JOIN training_dataset_reclaim_headers h USING(tenant_id,job_id)
+                 WHERE (j.tenant_id,j.job_id)=(o.tenant_id,o.job_id)
+                 AND ((j.state IN ('FAILED','CANCELLED') AND h.job_id IS NULL)
+                   OR (j.state='PUBLISHED' AND h.manifest_sha256=j.manifest_sha256
+                    AND EXISTS (SELECT 1 FROM training_dataset_reclaim_members m
                      WHERE (m.tenant_id,m.job_id,m.page_id,m.object_id)=(o.tenant_id,o.job_id,o.page_id,o.object_id)
-                     AND m.receipt_sha256=dataset_reclaim_receipt(o)))
+                     AND m.receipt_sha256=dataset_reclaim_receipt(o)))))
             """;
     private static final String EXPORT_STATE = """
             (SELECT j.state FROM artifact_build_jobs j
@@ -38,7 +41,7 @@ final class JdbcDatasetArtifactReclaimReceipts {
 
     static boolean current(Connection connection, Version version, ArtifactReclaim receipt) throws SQLException {
         try (var query = connection.prepareStatement("SELECT o.*," + EXPORT_STATE
-                + " FROM artifact_build_outputs o " + IDENTITY + " AND o.training_reclaimed_at IS NULL")) {
+                + " FROM artifact_build_outputs o WHERE " + IDENTITY + " AND o.training_reclaimed_at IS NULL")) {
             bind(query, 1, version, receipt);
             try (var rows = query.executeQuery()) {
                 return requireOriginal(connection, version, receipt, rows);
@@ -52,11 +55,16 @@ final class JdbcDatasetArtifactReclaimReceipts {
                 UPDATE artifact_build_outputs o SET training_reclaimed_at=COALESCE(training_reclaimed_at,?),
                     training_reclaim_observation=COALESCE(training_reclaim_observation,?),
                     training_reclaim_absence_reason=COALESCE(training_reclaim_absence_reason,?)
+                WHERE (o.training_reclaimed_at IS NULL OR
+                    (o.training_reclaim_observation=? AND o.training_reclaim_absence_reason=?))
+                AND
                 """ + IDENTITY + " RETURNING o.*," + EXPORT_STATE)) {
             setInstant(query, 1, now);
-            query.setString(2, completion.evidence().map(evidence -> evidence.observation().name()).orElse(null));
-            query.setString(3, completion.evidence().map(evidence -> evidence.absenceReason().name()).orElse(null));
-            bind(query, 4, version, completion.receipt());
+            query.setString(2, completion.evidence().observation().name());
+            query.setString(3, completion.evidence().absenceReason().name());
+            query.setString(4, completion.evidence().observation().name());
+            query.setString(5, completion.evidence().absenceReason().name());
+            bind(query, 6, version, completion.receipt());
             try (var rows = query.executeQuery()) {
                 return requireOriginal(connection, version, completion.receipt(), rows);
             }

@@ -51,6 +51,15 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
       throw std::invalid_argument("Managed Blob APPEND differs from its original accepted parent");
     }
   }
+  if (request.allocation().has_retained_file()) {
+    const auto& file = request.allocation().retained_file();
+    if (!original.datasetUri.starts_with("s3://") || !request.has_append_base() ||
+        request.winners_size() != 1 || request.allocation().maximum_rows() != 1 ||
+        request.allocation().has_retained_media() || file.execution_id() != original.executionId ||
+        file.source_hold_id() != "stage-file-read:" + original.executionId || file.source_snapshot().tenant_id() != tenant) {
+      throw std::invalid_argument("Retained FILE stage differs from its original single-row S3 APPEND");
+    }
+  }
   if (original.datasetUri.starts_with("oss://")) {
     const auto& local = resource::requireWorkerLocalStorage(workerStorage, catalog, tenant, original.datasetUri);
     if ((request.allocation().has_retained_media() && !request.has_append_base())

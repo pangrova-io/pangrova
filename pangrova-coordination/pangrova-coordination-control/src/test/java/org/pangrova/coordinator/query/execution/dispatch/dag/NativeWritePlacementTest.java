@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.LanceOssOverwriteQualification;
+import org.pangrova.protocol.catalog.LanceOssStableMutationQualification;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.rest.config.WriteConfig;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -65,6 +66,31 @@ class NativeWritePlacementTest {
         assertThat(selector.test(worker("writer", next, inventory))).isFalse();
         assertThat(selector.test(worker("other", worker, inventory))).isFalse();
         assertThatThrownBy(() -> placement.forTask(config("OVERWRITE", binding), "tenant-b", List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        var update = LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE;
+        var accepted = binding.getBaseSnapshot();
+        binding.setSchemaProfile(LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_STANDARD)
+                .setSchemaFenceSha256(accepted.getPhysicalSchemaSha256()).setOperation(update);
+        var receipt = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.OSS,
+                source.exactRevisionScopeSha256(), "warehouse/table/" + source.manifestRelativePath(),
+                "exact-original-version", source.manifestSize());
+        binding.getOrdinaryFileBuilder().getBaseManifestBuilder().setRelativePath(source.manifestRelativePath())
+                .setContentSha256(accepted.getManifestSha256())
+                .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(receipt));
+        assertThatThrownBy(() -> placement.forTask(config("UPDATE", binding), "tenant-a", List.of()))
+                .isInstanceOf(IllegalStateException.class);
+        placement.installOssStableMutation(new LanceOssStableMutationQualification(
+                Set.of(LanceOssStableMutationQualification.cohort(source, catalog, update, "writer", worker)),
+                Sha256Digests.sha256Hex(inventory.toByteArray())));
+        var mutation = placement.forTask(config("UPDATE", binding), "tenant-a", List.of()).orElseThrow();
+        assertThat(mutation.test(worker("writer", worker, inventory))).isTrue();
+        assertThat(mutation.test(worker("writer", next, inventory))).isFalse();
+        var merge = binding.clone().setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_MERGE);
+        assertThat(placement.forTask(config("MERGE", merge), "tenant-a", List.of()).orElseThrow()
+                .test(worker("writer", worker, inventory))).isFalse();
+        binding.getOrdinaryFileBuilder().getBaseManifestBuilder().clearRevision();
+        assertThatThrownBy(() -> placement.forTask(config("UPDATE", binding), "tenant-a", List.of()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

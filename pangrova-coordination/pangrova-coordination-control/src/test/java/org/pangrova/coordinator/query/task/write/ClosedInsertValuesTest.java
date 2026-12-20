@@ -102,6 +102,77 @@ class ClosedInsertValuesTest {
         assertThat(InsertLiteralRows.decode(plan.build().toByteString(), List.of("id"))).isEmpty();
     }
 
+    @Test
+    void decodesOnlyInRangeSignedSmallIntegersWithTheDeclaredSchema() {
+        var columns = List.of("small", "tiny");
+        var data = smallIntegers(Short.MIN_VALUE, Byte.MAX_VALUE);
+        var rows = InsertLiteralRows.decode(data, columns);
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0).getLong("small")).isEqualTo((long) Short.MIN_VALUE);
+        assertThat(rows.get(0).getLong("tiny")).isEqualTo((long) Byte.MAX_VALUE);
+        assertThat(rows.get(1).getLong("small")).isEqualTo((long) Short.MAX_VALUE);
+        assertThat(rows.get(1).getLong("tiny")).isNull();
+        for (var invalid : List.of(smallIntegers(Short.MIN_VALUE - 1, 0), smallIntegers(Short.MAX_VALUE + 1, 0),
+                smallIntegers(0, Byte.MAX_VALUE + 1), smallIntegers(0, Byte.MIN_VALUE - 1))) {
+            assertThatThrownBy(() -> InsertLiteralRows.decode(invalid, columns))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("signed width");
+        }
+    }
+
+    private static ByteString smallIntegers(int small, int tiny) {
+        var plan = Plan.newBuilder();
+        var read = plan.addRelationsBuilder().getRootBuilder().getInputBuilder().getReadBuilder();
+        var schema = read.getBaseSchemaBuilder().addNames("small").addNames("tiny").getStructBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED);
+        var i8 = Type.newBuilder().setI8(Type.I8.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_NULLABLE)).build();
+        schema.addTypesBuilder().getI16Builder().setNullability(Type.Nullability.NULLABILITY_REQUIRED);
+        schema.addTypes(i8);
+        var first = read.getVirtualTableBuilder().addExpressionsBuilder();
+        first.addFieldsBuilder().getLiteralBuilder().setI16(small);
+        first.addFieldsBuilder().getLiteralBuilder().setI8(tiny);
+        var second = read.getVirtualTableBuilder().addExpressionsBuilder();
+        second.addFieldsBuilder().getLiteralBuilder().setI16(Short.MAX_VALUE);
+        second.addFieldsBuilder().getLiteralBuilder().setNull(i8);
+        return plan.build().toByteString();
+    }
+
+    @Test
+    void readsMixedScalarsWithoutRoundingOrReinterpretingDecimalBytes() {
+        var columns = List.of("label", "enabled", "amount");
+        var plan = Plan.newBuilder();
+        var read = plan.addRelationsBuilder().getRootBuilder().getInputBuilder().getReadBuilder();
+        var schema = read.getBaseSchemaBuilder().addAllNames(columns).getStructBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED);
+        schema.addTypesBuilder().getStringBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED);
+        schema.addTypesBuilder().getBoolBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED);
+        var price = schema.addTypesBuilder().getDecimalBuilder().setScale(2).setPrecision(5)
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED);
+        var row = read.getVirtualTableBuilder().addExpressionsBuilder();
+        row.addFieldsBuilder().getLiteralBuilder().setString("Café");
+        row.addFieldsBuilder().getLiteralBuilder().setBoolean(false);
+        var decimal = row.addFieldsBuilder().getLiteralBuilder().getDecimalBuilder().setScale(2).setPrecision(5);
+        byte[] bytes = new byte[16];
+        java.util.Arrays.fill(bytes, (byte) -1);
+        bytes[0] = (byte) -2;
+        decimal.setValue(ByteString.copyFrom(bytes));
+        var decoded = InsertLiteralRows.decode(plan.build().toByteString(), columns);
+        assertThat(decoded).hasSize(1);
+        assertThat(decoded.get(0).getString("label")).isEqualTo("Café");
+        assertThat(decoded.get(0).getBoolean("enabled")).isFalse();
+        assertThat(decoded.get(0).getDecimal("amount")).isEqualTo(new java.math.BigDecimal("-0.02"));
+        price.setScale(1);
+        assertThat(InsertLiteralRows.decode(plan.build().toByteString(), columns)).isEmpty();
+        price.setScale(2);
+        decimal.setValue(ByteString.copyFrom(new byte[15]));
+        assertThatThrownBy(() -> InsertLiteralRows.decode(plan.build().toByteString(), columns))
+                .isInstanceOf(IllegalArgumentException.class);
+        bytes[15] = 0;
+        decimal.setValue(ByteString.copyFrom(bytes));
+        assertThatThrownBy(() -> InsertLiteralRows.decode(plan.build().toByteString(), columns))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static TaskRequest task(String values) {
         var root = CalciteSchema.createRootSchema(false);
         var metadata = new ConnectorTableMetadata(new SchemaTableName("schema", "events"), List.of("id"),

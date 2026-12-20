@@ -95,6 +95,12 @@ public final class WorkerRetainedStageFileReader {
         this.clock = Objects.requireNonNull(clock);
     }
 
+    /** Uses the installed exact backend and capability keyring for sealed original write tasks. */
+    public WorkerRetainedFileInput originalFileInput(java.util.concurrent.Semaphore slots,
+            java.util.function.Consumer<org.pangrova.protocol.v2.TaskAdmissionSealRequest> current) {
+        return new WorkerRetainedFileInput(worker, target, keys, providers, clock, slots, current);
+    }
+
     /** Claims, verifies and joins one exact historical range before returning any bytes. */
     public RetainedStageFileWindow.Joined read(X509Certificate coordinator, RetainedStageFileWindow request)
             throws IOException {

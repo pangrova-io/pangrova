@@ -427,7 +427,18 @@ public final class ControlledTableMaintenance {
     /** Scheduled producer retains its actual deadline/stop check through every new physical action. */
     public List<TypedRow> executeAutomatic(MaintenanceOperation operation, QualifiedTableName ref,
             Runnable requireActive) {
-        return execute(operation, ref, systemContext(ref), MODE_AUTOMATIC, Map.of(), requireActive);
+        return execute(operation, ref, systemContext(ref), MODE_AUTOMATIC, Map.of(), requireActive, Optional.empty());
+    }
+
+    /** A per-call minimum age can only increase the protection provided by table policy. */
+    public List<TypedRow> executeAutomaticRetention(MaintenanceOperation operation, QualifiedTableName ref,
+            Duration minimumAge, Runnable requireActive) {
+        if (minimumAge.isNegative() || (!operation.isOrphanCleanup()
+                && operation != MaintenanceOperation.EXPIRE_SNAPSHOTS)) {
+            throw new IllegalArgumentException("Expected a nonnegative retention age and a cleanup operation");
+        }
+        return execute(operation, ref, systemContext(ref), MODE_AUTOMATIC, Map.of(), requireActive,
+                Optional.of(minimumAge));
     }
 
     /** A registration may restrict maintenance scope, but can never grant its tenant to a system actor. */
@@ -491,11 +502,12 @@ public final class ControlledTableMaintenance {
 
     private List<TypedRow> execute(MaintenanceOperation operation, QualifiedTableName ref,
             QuerySession context, String mode, Map<String, String> arguments) {
-        return execute(operation, ref, context, mode, arguments, () -> { });
+        return execute(operation, ref, context, mode, arguments, () -> { }, Optional.empty());
     }
 
     private List<TypedRow> execute(MaintenanceOperation operation, QualifiedTableName ref,
-            QuerySession context, String mode, Map<String, String> arguments, Runnable requireActive) {
+            QuerySession context, String mode, Map<String, String> arguments, Runnable requireActive,
+            Optional<Duration> minimumAge) {
         requireActive.run();
         TableControlService control = catalogs.tableControl();
         TableControlRecord record = requireControlled(control, ref, operation);
@@ -530,7 +542,7 @@ public final class ControlledTableMaintenance {
             return List.of();
         }
         Map<String, String> connectorArguments = connectorArguments(
-                ref, metadata, session, handle, operation, policy, arguments);
+                ref, metadata, session, handle, operation, policy, arguments, minimumAge);
         String actor = context.userIdentity() == null ? "" : context.userIdentity().principal();
         var host = workerCompaction;
         requireActive.run();
@@ -827,9 +839,14 @@ public final class ControlledTableMaintenance {
         }
     }
 
+    private Instant cutoff(Duration policy, Optional<Duration> minimumAge) {
+        return clock.instant().minus(minimumAge.filter(age -> age.compareTo(policy) > 0).orElse(policy));
+    }
+
     private Map<String, String> connectorArguments(QualifiedTableName ref,
             ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle,
-            MaintenanceOperation operation, TableMaintenancePolicy policy, Map<String, String> requested) {
+            MaintenanceOperation operation, TableMaintenancePolicy policy, Map<String, String> requested,
+            Optional<Duration> minimumAge) {
         Map<String, String> args = new LinkedHashMap<>();
         args.put("arg0", ref.schema() + "." + ref.table());
         List<RetentionBound> bounds = List.of();
@@ -837,7 +854,7 @@ public final class ControlledTableMaintenance {
         int maximumArguments = 1;
         if (operation.isOrphanCleanup()) {
             bounds = List.of(RetentionBound.MAXIMUM_EXPIRATION_CUTOFF);
-            Instant cutoff = clock.instant().minus(policy.orphanFileAge());
+            Instant cutoff = cutoff(policy.orphanFileAge(), minimumAge);
             args.put("arg1", String.valueOf(cutoff.toEpochMilli()));
             args.put("arg2", "false");
             maximumArguments = 3;
@@ -846,12 +863,17 @@ public final class ControlledTableMaintenance {
                     .orElseThrow(() -> new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
                             "expire_snapshots is not supported for " + ref));
             bounds = argumentPolicy.retentionArguments();
+            if (minimumAge.filter(age -> !age.isZero()).isPresent()
+                    && !bounds.contains(RetentionBound.MAXIMUM_EXPIRATION_CUTOFF)) {
+                throw new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
+                        "The connector cannot enforce the requested snapshot retention age");
+            }
             countWindow = argumentPolicy.countWindow();
             for (int i = 0; i < bounds.size(); i++) {
                 String policyLimit = switch (bounds.get(i)) {
                     case MINIMUM_RETAIN_COUNT -> String.valueOf(policy.retainLast());
                     case MAXIMUM_EXPIRATION_CUTOFF ->
-                        String.valueOf(clock.instant().minus(policy.snapshotRetention()).toEpochMilli());
+                        String.valueOf(cutoff(policy.snapshotRetention(), minimumAge).toEpochMilli());
                 };
                 args.put("arg" + (i + 1), policyLimit);
             }
@@ -906,9 +928,9 @@ public final class ControlledTableMaintenance {
                 rows = metadata.executeCompaction(session, args, run);
             }
         } else if (operation.isOrphanCleanup()) {
-            rows = metadata.executeProcedure(session, "remove_orphan_files", args);
+            rows = metadata.executeRetention(session, "remove_orphan_files", args, run, requireAuthority);
         } else if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
-            rows = metadata.executeProcedure(session, "expire_snapshots", args);
+            rows = metadata.executeRetention(session, "expire_snapshots", args, run, requireAuthority);
         } else if (operation == MaintenanceOperation.REWRITE_MANIFESTS) {
             rows = metadata.executeProcedure(session, "rewrite_manifests", args);
         } else {

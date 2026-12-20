@@ -483,6 +483,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE);
     }
 
+    /** The SDK chooses one segment UUID per original fragment. The second Worker observes independently. */
+    void restartWithThreeSegmentScalarIndexPair(Path sourceManifest) throws Exception {
+        restartWithIndexPair(sourceManifest, "LANCE15:S3:STABLE_ID:BTREE_SDK_EXACT_THREE:",
+                TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
+                TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE);
+    }
+
     private static String searchProfile(int dimensions) {
         return dimensions > 0 ? "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:" + dimensions + ":"
                 : "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15:";
@@ -511,11 +518,28 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     /** Test-only independent selected-read proof for the actual externally observed version. */
     void restartWithScalarReader(Path report) throws Exception {
+        restartWithScalarReader(report, "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:");
+    }
+
+    org.pangrova.protocol.v2.WorkerExecutionIdentity restartWithThreeSegmentScalarReader(Path report)
+            throws Exception {
+        var previous = acceptedWorkers.get(workerId(1)).request().workerExecutionIdentity();
+        restartWithScalarReader(report, "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_THREE:");
+        var actual = acceptedWorkers.get(workerId(1)).request().workerExecutionIdentity();
+        if (!actual.admissionDomainId().equals(previous.admissionDomainId())
+                || actual.incarnationId().equals(previous.incarnationId())
+                || actual.equals(acceptedWorkers.get(workerId(2)).request().workerExecutionIdentity())) {
+            throw new IllegalStateException("Selected reader must own its independently enrolled process");
+        }
+        return actual.toProto();
+    }
+
+    private void restartWithScalarReader(Path report, String release) throws Exception {
         String reader = workerId(1);
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(reader).request().capabilityInventory());
         var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
                 LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
-                "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:" + reader,
+                release + reader,
                 Map.of(TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ, report), inventory.toByteArray());
         restartIndexWorkers(args);
     }
@@ -532,14 +556,18 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void restartWithPaimonSnapshotHistory(org.pangrova.protocol.catalog.PaimonServingCatalog.Selected boundary,
             Path report) throws Exception {
+        restartWithPaimonMetadata(boundary, org.pangrova.connector.api.enums.MetadataTableKind.SNAPSHOTS, report);
+    }
+
+    void restartWithPaimonMetadata(org.pangrova.protocol.catalog.PaimonServingCatalog.Selected boundary,
+            org.pangrova.connector.api.enums.MetadataTableKind kind, Path report) throws Exception {
         String id = workerId(1);
         var registered = acceptedWorkers.get(id).request();
         var inventory = CapabilityInventoryCodec.decode(registered.capabilityInventory());
-        var scope = org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification.source(boundary);
+        var scope = org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification.source(boundary, kind);
         String cohort = org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification.cohort(
                 scope, id, registered.workerExecutionIdentity().admissionDomainId());
-        String sourceCommit = System.getProperty("pangrova.e2e.local.source-commit",
-                System.getProperty("pangrova.e2e.dataset.test-source"));
+        String sourceCommit = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
         var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts, sourceCommit, cohort,
                 Map.of(TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY, report), inventory.toByteArray());
         restartIndexWorkers(args);
@@ -748,6 +776,64 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startWorker(id);
         coordinatorReleaseArguments = args;
         coordinatorQualification = null;
+        enrollOrdinaryWorkers();
+    }
+
+    /** The two private reports and signed roles belong to the new, actually staged Worker process. */
+    void restartWithOssStableMutation(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot input,
+            Path readReport, Path writeReport) throws Exception {
+        String id = workerId(1);
+        var original = acceptedWorkers.get(id).request();
+        byte[] inventory = CapabilityInventoryCodec.decode(original.capabilityInventory()).toByteArray();
+        var binding = CatalogExecutionBindingFactory.from(new PostgresCatalogDeploymentRepository(metadataDataSource())
+                .getCatalogDescriptor(input.deployment().catalog()).orElseThrow());
+        var permissions = java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+        var reader = LocalReleaseEvidence.DATASET;
+        var writer = LocalReleaseEvidence.OSS_STABLE_MUTATION;
+        var read = reader.prepare(Files.createDirectory(workspace.resolve("oss-target-read"), permissions).toRealPath());
+        var write = writer.prepare(Files.createDirectory(workspace.resolve("oss-target-write"), permissions).toRealPath());
+        var common = new ArrayList<>(reader.arguments(read));
+        common.addAll(writer.arguments(write));
+        var workerArgs = new ArrayList<>(common);
+        workerArgs.addAll(List.of("--dataset-coordinator-artifact", artifacts.roleArtifact("coordinator").toString(),
+                "--dataset-await-signed-release"));
+        stopWorkers();
+        ordinaryReceiptPort = availablePort();
+        workerReleaseArguments = List.copyOf(workerArgs);
+        var ledger = workspace.resolve("admission-" + id);
+        var source = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
+        startWorker(id, process -> {
+            var identity = org.awaitility.Awaitility.await("OSS target incarnation").atMost(Duration.ofSeconds(60))
+                    .until(() -> {
+                        requireAlive(process);
+                        return org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+                    }, value -> !value.incarnationId().equals(original.workerExecutionIdentity().incarnationId()));
+            var staged = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    identity.ownershipDomainId(), identity.incarnationId());
+            if (!staged.admissionDomainId().equals(original.workerExecutionIdentity().admissionDomainId())) {
+                throw new IllegalStateException("OSS target Worker changed admission domains");
+            }
+            var selected = org.pangrova.protocol.catalog.LanceOssSelectedReadQualification
+                    .cohort(input, binding, staged);
+            var update = org.pangrova.protocol.catalog.LanceOssStableMutationQualification.cohort(input, binding,
+                    org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE, id, staged);
+            var merge = org.pangrova.protocol.catalog.LanceOssStableMutationQualification.cohort(input, binding,
+                    org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_MERGE, id, staged);
+            // Publishing the selected reader release unblocks the phased startup. Install the writer first.
+            writer.signedCohorts(write, artifacts, source, role -> java.util.Set.of(update, merge),
+                    Map.of(TrustedReleaseRole.LANCE_OSS_STABLE_ROW_MUTATION, writeReport), inventory);
+            reader.signedArguments(read, artifacts, source, role -> selected,
+                    Map.of(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ, readReport), inventory);
+        });
+        var registered = acceptedWorkers.get(id).request();
+        var published = org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(ledger);
+        if (!registered.workerExecutionIdentity().incarnationId().equals(published.incarnationId())
+                || !Arrays.equals(inventory,
+                        CapabilityInventoryCodec.decode(registered.capabilityInventory()).toByteArray())) {
+            throw new IllegalStateException("OSS mutation registration differs from the signed process");
+        }
+        coordinatorReleaseArguments = List.copyOf(common);
         enrollOrdinaryWorkers();
     }
 
@@ -1093,7 +1179,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var registration = acceptedWorkers.get(workerId(1)).request();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
         coordinatorReleaseArguments = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
-                System.getProperty("pangrova.e2e.local.source-commit"), "LANCE",
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), "LANCE",
                 Map.of(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON, pageReport,
                         TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ, blobReport), inventory);
         physicalDatasetQualification = false;
@@ -1108,7 +1194,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var registration = acceptedWorkers.get(id).request();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
         var args = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts,
-                System.getProperty("pangrova.e2e.local.source-commit"),
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
                 role -> role == TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT
                         ? "LANCE:S3:RETAINED_BLOB_FLIGHT_V1:" + id : "LANCE",
                 Map.of(TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON, pageReport,
@@ -1155,10 +1241,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if (!Arrays.equals(inventory, second)) {
             throw new IllegalStateException("Original-result fixture needs the same independently observed inventory");
         }
-        String commit = System.getProperty("pangrova.e2e.local.source-commit");
-        if (commit == null || !commit.matches("[0-9a-f]{40}")) {
-            throw new IllegalStateException("Original-result fixture needs the exact packaged source commit");
-        }
+        String commit = LocalRuntimeArtifacts.fixtureReleaseSourceCommit();
         var directory = Files.createDirectory(workspace.resolve("original-result-release"));
         var output = org.pangrova.server.bootstrap.enums.TrustedReleaseRole.REMOTE_ORIGINAL_RESULT_CONTINUATION;
         var compute = org.pangrova.server.bootstrap.enums.TrustedReleaseRole.REMOTE_ORIGINAL_ADAPTIVE_CONTINUATION;
@@ -1361,12 +1444,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void writeFrozenStageBundles(Path root, Path preparedEvidence, Path readEvidence, Path childEvidence,
-            String backend, String nativeCohort) throws Exception {
+            Path retainedEvidence, String backend, String nativeCohort) throws Exception {
         var registration = stageWorkerRegistration();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
         LocalReleaseEvidence.writeFrozenStageBundles(root, artifacts,
-                System.getProperty("pangrova.e2e.local.source-commit"), inventory, preparedEvidence, readEvidence,
-                childEvidence, backend, nativeCohort);
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), inventory, preparedEvidence, readEvidence,
+                childEvidence, retainedEvidence, backend, nativeCohort);
     }
 
     WorkerRegistrationRequest stageWorkerRegistration() {
@@ -1386,7 +1469,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "--exact-stage-worker-trust-key", qualification.resolve("trust-key").toString(),
                 "--exact-stage-worker-release", qualification.resolve("worker-release.json").toString(),
                 "--exact-stage-coordinator-artifact", artifacts.roleArtifact("coordinator").toString(),
-                "--exact-stage-worker-settings", qualification.resolve("worker-deployment.json").toString());
+                "--exact-stage-worker-settings", qualification.resolve("worker-deployment.json").toString(),
+                "--retained-file-worker-trust-key", qualification.resolve("trust-key").toString(),
+                "--retained-file-worker-release", qualification.resolve("retained-release.json").toString(),
+                "--retained-file-coordinator-artifact", artifacts.roleArtifact("coordinator").toString(),
+                "--retained-file-worker-settings", qualification.resolve("worker-deployment.json").toString());
         restartWorker(original.workerId());
         var installed = stageWorkerRegistration();
         if (!original.capabilityInventory().equals(installed.capabilityInventory())
@@ -1420,6 +1507,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         "rootCa", tls.root().toString(), "peerCredentialFile", credential.toString(),
                         "keys", keys, "maxConcurrent", maxConcurrent));
         var worker = installFrozenStageWorker(root);
+        mapper.writeValue(root.resolve("retained-deployment.json").toFile(),
+                Map.of("workerId", worker.workerId(), "execution", worker.workerExecutionIdentity(),
+                        "maxConcurrent", maxConcurrent));
         var leaf = FrozenStageFixturePeer.originalCertificateDigest(
                 workerIdentities.get(worker.workerId()).certificateChain());
         mapper.writeValue(root.resolve("control-manifest.json").toFile(),
@@ -1457,10 +1547,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
         restartStageCoordinatorKeepingWorkers(() -> {
             whileStopped.run();
             canonicalFrozenStageCoordinator = canonicalMain;
-            coordinatorReleaseArguments = canonicalMain ? List.of(
-                    "--exact-stage-coordinator-trust-key", root.resolve("trust-key").toString(),
-                    "--exact-stage-coordinator-release", root.resolve("coordinator-release.json").toString(),
-                    "--exact-stage-coordinator-settings", root.resolve("deployment.json").toString()) : List.of();
+            var arguments = new ArrayList<>(List.of(
+                    "--retained-file-coordinator-trust-key", root.resolve("trust-key").toString(),
+                    "--retained-file-coordinator-release", root.resolve("retained-release.json").toString(),
+                    "--retained-file-coordinator-settings", root.resolve("retained-deployment.json").toString()));
+            if (canonicalMain) {
+                arguments.addAll(List.of(
+                        "--exact-stage-coordinator-trust-key", root.resolve("trust-key").toString(),
+                        "--exact-stage-coordinator-release", root.resolve("coordinator-release.json").toString(),
+                        "--exact-stage-coordinator-settings", root.resolve("deployment.json").toString()));
+            }
+            coordinatorReleaseArguments = List.copyOf(arguments);
             coordinatorQualification = new CoordinatorQualification(FrozenStageCoordinatorFixtureMain.class,
                     FrozenStageCoordinatorFixtureMain.DIRECTORY_PROPERTY, root, List.of());
         });

@@ -282,6 +282,9 @@ struct SplitConfig {
   // positions. A non-null selection distinguishes an empty ANN result
   // (scan no rows) from an ordinary exact scan (no filter).
   std::shared_ptr<const RetrievalCandidateRows> retrieval_candidates;
+
+  // Copied from the admitted task alongside the Worker-local ordinary vector route.
+  uint64_t paimon_vector_deadline_epoch_ms = 0;
 };
 
 }  // namespace pangrova::split

@@ -244,9 +244,13 @@ configure_asan_velox() {
   # Use the bundled resolver so the matching Arrow patch target exists.
   "${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" "$ASAN_SCRIPT_DIR/materialize-velox-patch.py" \
     "$ASAN_VELOX_BUILD_DIR/pangrova-velox-runtime.patch"
+  local registry_inputs
+  registry_inputs="$("${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" \
+    "$ASAN_SCRIPT_DIR/../../pangrova-protocol/tools/function-contracts/generate_execution_selection.py" \
+    --declaration "$ASAN_SCRIPT_DIR/../../pangrova-protocol/src/main/resources/function-contracts/execution-selection.json" \
+    --input-digest-only)"
   Arrow_SOURCE=BUNDLED cmake -S "$VELOX_HOME" -B "$ASAN_VELOX_BUILD_DIR" -GNinja $CMAKE_LAUNCHER_FLAGS \
-    -DPANGROVA_FUNCTION_SELECTION_TOOLS="$ASAN_SCRIPT_DIR/../../pangrova-protocol/tools/function-contracts" \
-    -DPANGROVA_FUNCTION_SELECTION_DECLARATION="$ASAN_SCRIPT_DIR/../../pangrova-protocol/src/main/resources/function-contracts/execution-selection.json" \
+    -DFUNCTION_REGISTRY_INPUT_SHA256="$registry_inputs" \
     -DPANGROVA_FUNCTION_SDK_PATCH_FILE="$ASAN_VELOX_BUILD_DIR/pangrova-velox-runtime.patch" \
     -DPython3_EXECUTABLE="${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" \
     -DCMAKE_BUILD_TYPE=Release \

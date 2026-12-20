@@ -9,11 +9,12 @@ import org.pangrova.protocol.stage.RetainedStageFileExchange;
 import org.pangrova.protocol.stage.RetainedStageFileWindow;
 
 import java.util.List;
-import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Bounded reverse lookup of the original committed FILE read; does not confer publication or recovery rights. */
@@ -29,8 +30,25 @@ final class RetainedStageFileRuns {
         slots = new Semaphore(maximum);
     }
 
-    RetainedStageFileWindow.Joined dispatch(RetainedStageFileIssuer.Issued issued, ExactManagedFileReference reference,
-            Runnable requireCurrent, Supplier<RetainedStageFileWindow.Joined> transport) {
+    RetainedStageFileWindow.Joined dispatch(Supplier<RetainedStageFileIssuer.Issued> issue,
+            ExactManagedFileReference reference, Consumer<RetainedStageFileIssuer.Issued> requireCurrent,
+            Function<RetainedStageFileIssuer.Issued, RetainedStageFileWindow.Joined> transport) {
+        // Issuance pins the snapshot and journals a physical read root that only the original Worker can drain.
+        if (!slots.tryAcquire()) throw new IllegalStateException("Retained FILE reverse control capacity reached");
+        try {
+            var issued = issue.get();
+            Runnable check = () -> requireCurrent.accept(issued);
+            var joined = dispatchIssued(issued, reference, check, () -> transport.apply(issued));
+            check.run();
+            return joined;
+        } finally {
+            slots.release();
+        }
+    }
+
+    private RetainedStageFileWindow.Joined dispatchIssued(RetainedStageFileIssuer.Issued issued,
+            ExactManagedFileReference reference, Runnable requireCurrent,
+            Supplier<RetainedStageFileWindow.Joined> transport) {
         var window = issued.assignment().window(issued.event().context().eventId());
         var identity = issued.assignment().identity();
         if (!reference.publicationId().equals(identity.filePublication())
@@ -39,8 +57,7 @@ final class RetainedStageFileRuns {
                 || reference.object().size() != identity.revision().sizeBytes()) {
             throw new IllegalArgumentException("Retained FILE receiver differs from its committed selection");
         }
-        if (!slots.tryAcquire()) throw new IllegalStateException("Retained FILE reverse control capacity reached");
-        var run = new Run(issued, window, reference, Objects.requireNonNull(requireCurrent), new AtomicInteger());
+        var run = new Run(issued, window, reference, requireCurrent, new AtomicInteger());
         try {
             if (active.putIfAbsent(window.issuance(), run) != null) {
                 throw new IllegalStateException("The retained FILE task is already dispatched");
@@ -52,7 +69,6 @@ final class RetainedStageFileRuns {
             return joined;
         } finally {
             active.remove(window.issuance(), run);
-            slots.release();
         }
     }
 

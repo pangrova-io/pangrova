@@ -178,7 +178,7 @@ class DatasetNextPageClientTest {
                             throw new AssertionError(failure);
                         }
                     });
-            var datasets = new DatasetClient(transport, new DatasetClient.ReadAccess(null, null, null, null));
+            var datasets = new DatasetClient(transport, new DatasetClient.ReadAccess(null, null, null, null, null));
             var request = request();
             var pages = datasets.iteratePages(request, observation);
             assertThat(pages.next().request().stop()).isEqualTo(START + 3);

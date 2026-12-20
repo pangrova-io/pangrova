@@ -51,12 +51,21 @@ public final class PackagedLanceOssCompactionQualification {
             TestHttpsEndpoint.writeTrustStore(trustStore, caFile, "test-fixture".toCharArray());
             processes.configureOrdinaryOssCompactionTls(caFile, trustStore);
             processes.allowCatalog("lake", "db");
+            boolean mutation = "oss-stable-mutation".equals(args[2]);
+            if (mutation) {
+                processes.allowCatalog("lance_physical", "default");
+                processes.enableOrdinaryWriteReceipts();
+            }
             processes.startCoordinatorAndFirstWorker();
             processes.startSecondWorker();
             try {
                 var input = OrdinaryPublicationNativeQualification.writeCompactionInput(
                         processes.metadataDataSource(), root, ca, wire, ProcessSecurityAuthority.TENANT,
                         processes.authenticatedFixtureActor().principal());
+                if (mutation) {
+                    stableMutation(root, processes, input, ca, wire);
+                    return;
+                }
                 var reports = observedInput(root, input);
                 var ports = processes.restartWithLanceCompaction("lake", reports,
                         LanceIndexedCompactionFixtureManifest.Cohort.ORDINARY_OSS);
@@ -80,6 +89,63 @@ public final class PackagedLanceOssCompactionQualification {
                 throw failure;
             }
         }
+    }
+
+    private static void stableMutation(Path root, IndependentLocalProcesses processes,
+            OrdinaryPublicationNativeQualification.CompactionInput input, TestTlsAuthority ca,
+            OssVersionedObjectFixture wire) throws Exception {
+        var db = processes.metadataDataSource();
+        long initial = input.current().version();
+        var before = OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("target-before"), ca,
+                wire.endpoint(), input, initial, input.rows().size());
+        assertThat(before.values()).containsExactlyInAnyOrderElementsOf(input.rows());
+        String update = "UPDATE lake.db.docs SET id = id + 1000 WHERE id = 31";
+        assertThat(processes.executeSql(update, ResultProtocol.GRPC_TLS).exitCode()).isNotZero();
+        var readReport = root.resolve("target-read.json");
+        var writeReport = root.resolve("target-write.json");
+        JsonMapperFactory.shared().writeValue(readReport.toFile(), Map.of("testOnly", true,
+                "originalMembership", input.current().membershipId(), "observedRows", before.size()));
+        JsonMapperFactory.shared().writeValue(writeReport.toFile(), Map.of("testOnly", true,
+                "originalMembership", input.original().membershipId(), "appendedMembership",
+                input.current().membershipId(), "exactObjects", input.currentData().size()));
+        processes.restartWithOssStableMutation(input.current(), readReport, writeReport);
+        assertThat(processes.executeSql("SELECT id FROM lake.db.docs", ResultProtocol.GRPC_TLS).exitCode())
+                .isNotZero();
+        assertThat(processes.executeSql("INSERT INTO lake.db.docs VALUES (77)", ResultProtocol.GRPC_TLS)
+                .exitCode()).isNotZero();
+        try (var objects = org.pangrova.testing.testkit.MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data")) {
+            var endpoint = IndependentLancePartitionDatasetE2ETest.versionedBucket(objects);
+            IndependentLancePartitionDatasetE2ETest.createLanceCatalog(processes, endpoint);
+            String changes = "lance_physical.default.changes";
+            processes.command("CREATE TABLE " + changes + " (id INTEGER, replacement INTEGER)", ResultProtocol.GRPC_TLS);
+            processes.command("INSERT INTO " + changes + " VALUES (401, 1401), (900, 1900)", ResultProtocol.GRPC_TLS);
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                wire.clearRequests();
+                sql.execute(update);
+                for (var object : input.currentData()) {
+                    assertThat(wire.requests()).anyMatch(request -> request.method().equals("GET")
+                            && request.path().equals("/bucket/" + object.revision().objectKey())
+                            && request.query().equals("versionId=" + object.revision().versionId()));
+                }
+                var changed = OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("target-update"),
+                        ca, wire.endpoint(), input, initial + 1, before.size());
+                var expected = new java.util.TreeMap<>(before);
+                expected.replaceAll((row, value) -> value == 31 ? 1031 : value);
+                assertThat(changed).isEqualTo(expected);
+                sql.execute("MERGE INTO lake.db.docs t USING " + changes + " s ON t.id = s.id "
+                        + "WHEN MATCHED THEN UPDATE SET id = s.replacement "
+                        + "WHEN NOT MATCHED THEN INSERT (id) VALUES (s.replacement)");
+                var merged = OrdinaryPublicationNativeQualification.ossStableRows(db, root.resolve("target-merge"),
+                        ca, wire.endpoint(), input, initial + 2, before.size() + 1L);
+                expected.replaceAll((row, value) -> value == 401 ? 1401 : value);
+                expected.put(java.util.Collections.max(before.keySet()) + 1, 1900);
+                assertThat(merged).isEqualTo(expected);
+            }
+        }
+        verifyHistoricalVersions(input, wire);
+        OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(db, root, ca, wire.endpoint(), input);
     }
 
     private static Map<TrustedReleaseRole, Path> observedInput(Path root,

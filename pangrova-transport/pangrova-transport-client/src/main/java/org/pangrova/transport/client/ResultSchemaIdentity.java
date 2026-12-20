@@ -68,7 +68,12 @@ public final class ResultSchemaIdentity {
 
     /** Verifies physical stream order before projecting out its locator and wire-only metadata. */
     public ResultSchemaIdentity projectOrderedResultWithoutLeadingField(String locator) {
-        var fields = logical.getFields();
+        return new ResultSchemaIdentity(projectOrderedSchema(logical, locator));
+    }
+
+    /** Preserve physical dictionary encoding when projecting a borrowed Arrow IPC batch. */
+    static Schema projectOrderedSchema(Schema original, String locator) {
+        var fields = original.getFields();
         if (fields.size() < 2 || !fields.get(0).getName().equals(locator)) {
             throw new IllegalArgumentException("Ordered result lacks its original leading field");
         }
@@ -81,10 +86,11 @@ public final class ResultSchemaIdentity {
             }
             if (index > 0) {
                 application.add(new Field(field.getName(),
-                        new FieldType(field.isNullable(), field.getType(), null, metadata), field.getChildren()));
+                        new FieldType(field.isNullable(), field.getType(), field.getDictionary(), metadata),
+                        field.getChildren()));
             }
         }
-        return new ResultSchemaIdentity(new Schema(application, logical.getCustomMetadata()));
+        return new Schema(application, original.getCustomMetadata());
     }
 
     Schema logical() {

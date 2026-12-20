@@ -6,6 +6,7 @@ import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -40,9 +41,16 @@ class JdbcPaimonHistoryPageTest {
 
         var authority = new JdbcPaimonServingCatalog(jdbc, root.deployment(), ignored -> false, exact::equals);
         assertThat(authority.supportsSnapshotHistory(selected)).isTrue();
+        assertThat(authority.supportsManifestMetadata(selected, MetadataTableKind.FILES)).isFalse();
+        var files = PaimonSnapshotHistoryQualification.source(selected, MetadataTableKind.FILES);
+        var manifestOwner = new JdbcPaimonServingCatalog(jdbc, root.deployment(), ignored -> false, files::equals);
+        assertThat(manifestOwner.supportsManifestMetadata(selected, MetadataTableKind.FILES)).isTrue();
+        assertThat(manifestOwner.supportsManifestMetadata(selected, MetadataTableKind.PARTITIONS)).isFalse();
+        assertThat(manifestOwner.supportsSnapshotHistory(selected)).isFalse();
         var replacement = new JdbcPaimonServingCatalog(jdbc,
                 new SourceCatalogDeployment("lake", "installed", 2), ignored -> false, ignored -> true);
         assertThat(replacement.supportsSnapshotHistory(selected)).isFalse();
+        assertThat(replacement.supportsManifestMetadata(selected, MetadataTableKind.FILES)).isFalse();
 
         var oss = new PaimonRetainedPublication.Root(root.deployment(), root.tenant(), root.tableUuid(),
                 root.branch(), root.schema(), root.table(),
@@ -50,6 +58,7 @@ class JdbcPaimonHistoryPageTest {
                 root.schemaId(), root.schemaFingerprint());
         var unqualified = new PaimonServingCatalog.Selected(publication(oss, 1), null, declaration);
         assertThat(authority.supportsSnapshotHistory(unqualified)).isFalse();
+        assertThat(manifestOwner.supportsManifestMetadata(unqualified, MetadataTableKind.FILES)).isFalse();
     }
 
     @Test

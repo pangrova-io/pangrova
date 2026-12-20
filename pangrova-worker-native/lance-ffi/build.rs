@@ -5,7 +5,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_local_stage_output)");
     println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_modern_storage)");
     #[cfg(feature = "native-read-abi")]
-    generate_canonical_protocol();
+    println!("cargo:rustc-cfg=pangrova_sdk_modern_storage");
     if std::env::var_os("CARGO_FEATURE_SNAPSHOT_READER").is_some() {
         println!("cargo:rustc-cfg=pangrova_sdk_semantic_output");
     }
@@ -27,21 +27,4 @@ fn main() {
         }
         println!("cargo:rustc-link-arg={argument}");
     }
-}
-
-#[cfg(feature = "native-read-abi")]
-fn generate_canonical_protocol() {
-    println!("cargo:rustc-cfg=pangrova_sdk_modern_storage");
-    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")
-        .expect("Cargo manifest root")).join("../..");
-    let descriptor = root.join(".pangrova/scripts/proto-descriptors/canonical-v2.descriptor");
-    println!("cargo:rerun-if-changed={}", descriptor.display());
-    println!("cargo:rerun-if-changed={}", root.join("pangrova-protocol/src/main/proto").display());
-    println!("cargo:rerun-if-changed={}", root.join("pangrova-protocol/src/main/proto-imports").display());
-    let mut config = prost_build::Config::new();
-    config.include_file("canonical.rs");
-    config.btree_map(["."]);
-    config.file_descriptor_set_path(descriptor).skip_protoc_run()
-        .compile_protos(&[] as &[std::path::PathBuf], &[] as &[std::path::PathBuf])
-        .expect("Generate Rust messages from the checked canonical Pangrova v2 descriptor");
 }

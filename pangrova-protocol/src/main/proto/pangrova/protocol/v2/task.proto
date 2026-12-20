@@ -142,6 +142,8 @@ message TaskRequest {
   // Server-authored immutable Dataset source manifest identity for one retained
   // realtime history READ. Independently checked against its held original read.
   bytes source_manifest_sha256 = 26;
+  // Worker -> JNI only. Reject on network admission and exclude from creation identity.
+  WorkerLocalRetainedFile worker_local_retained_file = 27;
 }
 
 // The exact, immutable metadata-only admission for one Worker compaction stage.
@@ -384,11 +386,13 @@ message QualifiedLanceOfficialIndexRead {
 message QualifiedLanceScalarRead {
   bytes task_sha256 = 1;
   bytes selection_sha256 = 2;
-  // Worker-local only, for the independently qualified exact-two planning
+  // Worker-local only, for the independently qualified multi-contributor planning
   // request. Never supplied together with a physical task admission seal.
   bytes metadata_request_sha256 = 3;
   // Worker-local annotation from the verified partial-coverage release, not request input.
   bool exact_residual = 4;
+  // Copied from the installed read role independently of plan and selection.
+  uint32 exact_contributors = 5;
 }
 
 // Projected from the immutable original Catalog revision, never a write grant.
@@ -534,6 +538,33 @@ message OriginalArrowInputAllocation {
   // Optional original server-selected media; its canonical bytes enter the
   // V156 allocation SHA. This is not a raw URI or read authorization.
   OriginalArrowRetainedMediaInput retained_media = 11;
+  // Mutually exclusive with retained_media. Exact managed FILE copied into one Blob row.
+  OriginalArrowRetainedFileInput retained_file = 12;
+}
+
+// The source has its own held catalog membership. The locator is a signed logical
+// FILE value, never a provider URI or a grant to open an arbitrary object.
+message OriginalArrowRetainedFileInput {
+  AcceptedSourceSnapshotRef source_snapshot = 1;
+  string source_schema = 2;
+  string source_table = 3;
+  string source_column = 4;
+  string exact_locator = 5;
+  string mime_type = 6;
+  ExactObjectRevisionRef revision = 7;
+  Checksum content_sha256 = 8;
+  string destination_column = 9;
+  string source_hold_id = 10;
+  string execution_id = 11;
+  string file_publication_id = 12;
+}
+
+// Local materialization of the complete OriginalArrowRetainedFileInput by its
+// original Worker. The digest commits the full metadata message above.
+message WorkerLocalRetainedFile {
+  string local_file_path = 1;
+  Checksum input_sha256 = 2;
+  uint64 pre_native_read_bytes = 3;
 }
 
 // First private retained-media cohort: one selected original cell and one

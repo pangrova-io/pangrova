@@ -14,6 +14,7 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -46,6 +47,7 @@ import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -611,6 +613,127 @@ class DatasetReadClientFlightTest {
         }
     }
 
+    @Test
+    void physicalIpcRetainsPayloadAndNullsWithoutExposingTheLocatorAndConfirmsTheEmptyTail() throws Exception {
+        try (var fixture = new Fixture(2); var rest = fixture.client(false)) {
+            fixture.physicalPages = true;
+            var status = physicalStatus();
+            var datasets = rest.trainingDatasets();
+            var start = datasets.physicalMembers(status, null, 1, TIMEOUT).members().get(0);
+            var data = new ByteArrayOutputStream();
+            var page = datasets.exportPhysicalPageArrowIpc(status, start, COLUMNS, 2,
+                    Channels.newChannel(data), TIMEOUT);
+            assertThat(page.rowCount()).isEqualTo(2);
+            assertThat(page.checkpoint().confirmedPosition()).isEqualTo(5);
+            assertThat(page.checkpoint().exhausted()).isFalse();
+            try (var allocator = new RootAllocator(4L * 1024 * 1024);
+                 var ipc = new ArrowStreamReader(new ByteArrayInputStream(data.toByteArray()), allocator)) {
+                var root = ipc.getVectorSchemaRoot();
+                assertThat(root.getSchema().getFields()).extracting(org.apache.arrow.vector.types.pojo.Field::getName)
+                        .isEqualTo(COLUMNS);
+                assertThat(root.getSchema().getFields()).allSatisfy(field ->
+                        assertThat(field.getMetadata()).doesNotContainKey("pangrova:result:ordinal"));
+                assertThat(ipc.loadNextBatch()).isTrue();
+                assertThat(root.getRowCount()).isEqualTo(2);
+                assertThat(((BigIntVector) root.getVector(0)).get(0)).isEqualTo(41L);
+                assertThat(((VarBinaryVector) root.getVector(1)).get(0)).containsExactly((byte) 1);
+                assertThat(root.getVector(1).isNull(1)).isTrue();
+                assertThat(ipc.loadNextBatch()).isFalse();
+            }
+            var tail = new ByteArrayOutputStream();
+            var end = datasets.exportPhysicalPageArrowIpc(status, page.checkpoint(), COLUMNS, 2,
+                    Channels.newChannel(tail), TIMEOUT);
+            assertThat(end.rowCount()).isZero();
+            assertThat(end.checkpoint().confirmedPosition()).isEqualTo(5);
+            assertThat(end.checkpoint().exhausted()).isTrue();
+            try (var allocator = new RootAllocator(4L * 1024 * 1024);
+                 var ipc = new ArrowStreamReader(new ByteArrayInputStream(tail.toByteArray()), allocator)) {
+                assertThat(ipc.getVectorSchemaRoot().getFieldVectors()).hasSize(2);
+                assertThat(ipc.loadNextBatch()).isFalse();
+            }
+            assertThat(fixture.flightCalls).hasValue(2);
+            assertThat(fixture.statusCalls).hasValue(2);
+            assertThat(fixture.closeCalls).hasValue(2);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ordinal", "position", "close"})
+    void failedPhysicalIpcCannotAdvanceAnApplicationCheckpoint(String mode) throws Exception {
+        try (var fixture = new Fixture(2); var rest = fixture.client(false)) {
+            fixture.physicalPages = true;
+            fixture.repeatPosition = mode.equals("position");
+            fixture.closeFailure = mode.equals("close");
+            if (mode.equals("ordinal")) fixture.physicalPayloadOrdinal = "0";
+            var status = physicalStatus();
+            var datasets = rest.trainingDatasets();
+            var start = datasets.physicalMembers(status, null, 1, TIMEOUT).members().get(0);
+            var data = new ByteArrayOutputStream();
+            assertThatThrownBy(() -> datasets.exportPhysicalPageArrowIpc(status, start, COLUMNS, 2,
+                    Channels.newChannel(data), TIMEOUT)).isInstanceOf(RuntimeException.class);
+            assertThat(start.confirmedPosition()).isEqualTo(-1);
+            assertThat(fixture.flightCalls).hasValue(1);
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(fixture.statusCalls).hasValue(mode.equals("close") ? 1 : 0);
+        }
+    }
+
+    @Test
+    void orderedIpcConsumesDifferentBatchSizesBeforeFlightReusesEachBuffer() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            fixture.physicalPages = true;
+            fixture.splitPhysical = true;
+            var selected = physicalStatus();
+            var datasets = rest.trainingDatasets();
+            var start = datasets.physicalMembers(selected, null, 1, TIMEOUT).members().get(0);
+            var data = new ByteArrayOutputStream();
+            var page = datasets.exportPhysicalPageArrowIpc(selected, start, COLUMNS, 4,
+                    Channels.newChannel(data), TIMEOUT);
+            assertThat(page.rowCount()).isEqualTo(3);
+            assertThat(page.checkpoint().confirmedPosition()).isEqualTo(8);
+            assertThat(page.checkpoint().exhausted()).isTrue();
+            try (var allocator = new RootAllocator(4L * 1024 * 1024);
+                 var ipc = new ArrowStreamReader(new ByteArrayInputStream(data.toByteArray()), allocator)) {
+                var root = ipc.getVectorSchemaRoot();
+                assertThat(ipc.loadNextBatch()).isTrue();
+                assertThat(root.getRowCount()).isEqualTo(2);
+                assertThat(root.getVector(1).isNull(1)).isTrue();
+                assertThat(ipc.loadNextBatch()).isTrue();
+                assertThat(root.getRowCount()).isEqualTo(1);
+                assertThat(((BigIntVector) root.getVector(0)).get(0)).isEqualTo(43L);
+                assertThat(((VarBinaryVector) root.getVector(1)).get(0)).containsExactly((byte) 3);
+                assertThat(ipc.loadNextBatch()).isFalse();
+            }
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(fixture.active.get()).isNull();
+        }
+    }
+
+    @Test
+    void physicalIpcFailureCancelsFlightAndReleasesTheOriginalOwner() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            fixture.physicalPages = true;
+            fixture.holdOpen = true;
+            var selected = physicalStatus();
+            var datasets = rest.trainingDatasets();
+            var start = datasets.physicalMembers(selected, null, 1, TIMEOUT).members().get(0);
+            var output = Channels.newChannel(new java.io.OutputStream() {
+                @Override public void write(int value) throws IOException {
+                    throw new IOException("draft refused");
+                }
+            });
+            assertThatThrownBy(() -> datasets.exportPhysicalPageArrowIpc(selected, start, COLUMNS, 2, output, TIMEOUT))
+                    .isInstanceOf(IOException.class);
+            assertThat(output.isOpen()).isTrue();
+            assertThat(start.confirmedPosition()).isEqualTo(-1);
+            assertThat(fixture.cancelled.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(fixture.statusCalls).hasValue(0);
+            assertThat(fixture.active.get()).isNull();
+            output.close();
+        }
+    }
+
     private static DatasetVersionStatus physicalStatus() {
         return new DatasetVersionStatus(ID, DatasetVersionState.PUBLISHED, DatasetReadStrategy.SNAPSHOT,
                 DatasetReadCapability.SNAPSHOT_SQL, DIGEST, DIGEST, COLUMNS, null, null, null,
@@ -873,6 +996,8 @@ class DatasetReadClientFlightTest {
         private volatile boolean wrongSchema;
         private volatile boolean dictionaryPages;
         private volatile boolean physicalPages;
+        private volatile boolean repeatPosition;
+        private volatile boolean splitPhysical;
         private volatile String physicalPayloadOrdinal = "2";
         private volatile boolean wrongLiveIdentity;
         private volatile boolean closeFailure;
@@ -1184,16 +1309,24 @@ class DatasetReadClientFlightTest {
                     listener.start(root);
                     root.allocateNew();
                     var slice = java.util.Objects.requireNonNull(read.slice);
-                    for (int row = 0; row < slice.count(); row++) {
-                        int original = slice.offset() + row;
-                        ((BigIntVector) root.getVector(0)).setSafe(row, physicalPosition(original));
+                    int pending = 0;
+                    for (int index = 0; index < slice.count(); index++) {
+                        if (splitPhysical && pending == 2) {
+                            root.setRowCount(pending);
+                            listener.putNext();
+                            root.allocateNew();
+                            pending = 0;
+                        }
+                        int row = pending++;
+                        int original = slice.offset() + index;
+                        ((BigIntVector) root.getVector(0)).setSafe(row, physicalPosition(repeatPosition ? 0 : original));
                         ((BigIntVector) root.getVector(1)).setSafe(row, 41L + original);
                         var binary = (VarBinaryVector) root.getVector(2);
                         if (original == 1) binary.setNull(row);
                         else binary.setSafe(row, new byte[]{(byte) (original + 1)});
                     }
-                    root.setRowCount(slice.count());
-                    if (slice.count() > 0) listener.putNext();
+                    root.setRowCount(pending);
+                    if (pending > 0) listener.putNext();
                     read.sent.set(true);
                     if (!holdOpen) listener.completed();
                 } catch (RuntimeException failure) {

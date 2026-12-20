@@ -17,6 +17,8 @@
 
 namespace pangrova::resource {
 
+class ExactParquetRangeCache;
+
 // DWIO reads an admitted immutable file through its task-owned versioned provider lease.
 class ExactSourceReadFile final : public facebook::velox::ReadFile {
  public:
@@ -39,6 +41,10 @@ class ExactSourceReadFile final : public facebook::velox::ReadFile {
   static std::shared_ptr<ExactSourceReadFile> openIcebergEqualityMember(
       const split::ExactIcebergEqualityReadContext& group, std::optional<size_t> dependency,
       std::shared_ptr<TaskObjectReadBudget> budget,
+      std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation);
+
+  static std::shared_ptr<ExactSourceReadFile> openPaimonManifest(
+      const split::ExactSourceReadContext& context, std::shared_ptr<TaskObjectReadBudget> budget,
       std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation);
 
   static std::shared_ptr<ExactSourceReadFile> openPaimonDeletionVector(
@@ -86,6 +92,7 @@ class ExactSourceReadFile final : public facebook::velox::ReadFile {
   void readChunk(uint64_t offset, uint64_t length, char* destination, TaskObjectReadBudget::Attempt& attempt) const;
   void readRange(uint64_t offset, uint64_t length, char* destination, TaskObjectReadBudget::Attempt& attempt) const;
 
+  std::shared_ptr<const ExactParquetRangeCache> range_cache_;
   const std::unique_ptr<ScopedObjectVersionReader> reader_;
   const std::string name_;
   const uint64_t size_;

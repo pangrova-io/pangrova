@@ -65,6 +65,23 @@ public final class WorkerComponentRefs {
             realtimeHistoryQualification = java.util.Optional.empty();
     private java.util.Optional<org.pangrova.protocol.catalog.LanceOssBlobReadQualification>
             originalOssBlobReadQualification = java.util.Optional.empty();
+    private java.util.Optional<org.pangrova.protocol.catalog.LanceOssStableMutationQualification>
+            originalOssMutationQualification = java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceOssStableMutationQualification>
+            originalOssMutationQualification() {
+        return originalOssMutationQualification;
+    }
+
+    /** Bind stable mutations to the selected original OSS reader before this Worker accepts tasks. */
+    public void installOriginalOssMutationQualification(
+            org.pangrova.protocol.catalog.LanceOssStableMutationQualification qualification) {
+        if (originalOssSelectedQualification.isEmpty() || originalOssMutationQualification.isPresent()) {
+            throw new IllegalStateException("OSS mutation requires one original selected reader");
+        }
+        originalOssMutationQualification = java.util.Optional.of(qualification);
+    }
+
     private java.util.Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>
             originalOssSelectedQualification = java.util.Optional.empty();
     private java.util.Optional<WorkerLanceFinalizationDeployment> lanceFinalization = java.util.Optional.empty();

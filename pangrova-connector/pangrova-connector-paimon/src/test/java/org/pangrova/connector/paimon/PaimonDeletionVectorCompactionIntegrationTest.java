@@ -25,9 +25,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
@@ -35,22 +33,17 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.paimon.handle.PaimonSplit;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
-import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
-import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.connector.paimon.scan.PaimonDataFileExtractor;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.PhysicalFileReference;
 
-import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -58,8 +51,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalLong;
-import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -119,7 +110,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
             // Select ordinary merge-on-read visibility of added Level-0 data while ingestion
             // disables automatic compaction. The prior physical DV remains part of the cohort.
             catalog.alterTable(TABLE, List.of(SchemaChange.setOption("write-only", "true")), false);
-            write(reload(catalog), row(RowKind.UPDATE_AFTER, 1, "new-aa"), row(RowKind.DELETE, 4, initial.get(4)));
+            writeLookupChanges(reload(catalog), initial.get(4));
             var mixed = reload(catalog).latestSnapshot().orElseThrow();
             var expected = new HashMap<>(withDv);
             expected.put(1, "new-aa");
@@ -134,7 +125,8 @@ class PaimonDeletionVectorCompactionIntegrationTest {
             assertThat(original.changelog()).isEmpty();
             if (publishDetached) {
                 for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
-                    verifyLookupOriginalVersions(current, mixed, original, provider);
+                    PaimonRetainedMaintenanceAssertions.verifyLookupOriginalVersions(
+                            current, mixed, original, provider, -1);
                 }
                 var budget = new PaimonCompactionGroupBudget(16, 16 * 1024 * 1024L, 16, 16 * 1024 * 1024L);
                 try (var stage = PaimonAppendCompactionStage.lookupMor(current, mixed, original, 0,
@@ -180,6 +172,18 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         }
     }
 
+    private void writeLookupChanges(FileStoreTable ingestion, String deleted) throws Exception {
+        String writerId = Sha256Digests.sha256Hex("lookup-retained-input");
+        try (var disk = new IOManagerImpl(directory.resolve(writerId).toString());
+                var writer = ingestion.newWrite(writerId); var commit = ingestion.newCommit(writerId)) {
+            writer.withIOManager(disk);
+            writer.write(row(RowKind.UPDATE_AFTER, 1, "new-aa"));
+            writer.write(row(RowKind.DELETE, 4, deleted));
+            commit.withOperation(Snapshot.Operation.WRITE);
+            commit.commit(writer.prepareCommit());
+        }
+    }
+
     private CommitMessageImpl verifyLookupDetachedEffects(FileStoreTable table, Snapshot parent,
             PaimonManifestClosure.LookupMorSelection original) throws Exception {
         long maxBytes = 16 * 1024 * 1024L;
@@ -220,129 +224,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         }
     }
 
-    private static void verifyLookupOriginalVersions(FileStoreTable table, Snapshot mixed,
-            PaimonManifestClosure.LookupMorSelection original, StorageType provider) throws Exception {
-        var fixture = new PaimonSharedObjectFileIOTest.Owner(provider, false);
-        var profile = PaimonSharedObjectFileIOTest.location(fixture).profile();
-        String tableRoot = (provider == StorageType.S3 ? "s3" : "oss") + "://bucket/root/events";
-        var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, provider, tableRoot,
-                profile.endpoint(), profile.region(), profile.credentials(), profile.options());
-        var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), tableRoot);
-        var root = new PaimonRetainedPublication.Root(new SourceCatalogDeployment("lake", "lookup-stage", 1),
-                "tenant", UUID.randomUUID(), "main", "db", "events", scope, mixed.schemaId(),
-                PaimonTableIdentity.schemaFingerprint(table.schema()));
-        var exact = new HashMap<String, PaimonRetainedObjects.Member>();
-        var rows = new ArrayList<CatalogObjectMembership.Receipt>();
-        for (var object : original.completeObjects()) {
-            String relative = object.uri().substring(table.location().toString().length() + 1);
-            byte[] payload;
-            try (var input = table.fileIO().newInputStream(new org.apache.paimon.fs.Path(object.uri()))) {
-                payload = input.readAllBytes();
-            }
-            String version = "sealed-" + Sha256Digests.sha256Hex(relative);
-            String uri = tableRoot + "/" + relative;
-            String digest = Sha256Digests.sha256Hex(payload);
-            fixture.store.replace(relative, version, payload);
-            fixture.store.replace(relative, "current", new byte[payload.length]);
-            exact.put(uri, new PaimonRetainedObjects.Member(scope.namespaceId(),
-                    location.exactRevision(relative, version, payload.length), digest));
-            rows.add(new CatalogObjectMembership.Receipt(scope.namespaceId(), uri, version, payload.length, digest));
-        }
-        var proof = CatalogObjectMembership.retained(scope, rows.iterator());
-        var publication = new PaimonRetainedPublication(root, UUID.randomUUID(), mixed.id(),
-                "a".repeat(64), "b".repeat(64), proof.digest(scope), proof.objectCount(scope));
-        verifyQualifiedMaintenanceDeclaration(table, publication, profile, provider, false);
-        var head = PaimonCatalogAppendSession.head(root, publication.revision(), publication.snapshot());
-        try (var read = PaimonSharedObjectFileIO.retained(tableRoot, location, fixture,
-                new PaimonRetainedObjects(scope, exact))) {
-            var bound = PaimonRetainedSchema.open(head, root.schemaFingerprint(), mixed, read,
-                    PaimonManifestClosure.Budget.maximum());
-            var verified = PaimonSnapshotCommitPolicy.verifyLookupMorOriginal(head, mixed, bound, read,
-                    publication, () -> {});
-            var sealed = PaimonLookupMorCompactionInputs.seal(bound.table(), mixed, verified.selected(),
-                    publication, verified.inventory(), 0, 16, 16 * 1024 * 1024L, () -> {});
-            assertThat(sealed.publicationRevision()).isEqualTo(publication.revision());
-            assertThat(sealed.physicalObjects()).isEqualTo(4);
-            var stale = new PaimonRetainedPublication(root, publication.revision(), publication.snapshot(),
-                    publication.fingerprint(), publication.requestSha256(), "e".repeat(64), publication.memberCount());
-            assertThatThrownBy(() -> PaimonSnapshotCommitPolicy.verifyLookupMorOriginal(
-                    head, mixed, bound, read, stale, () -> {}))
-                    .isInstanceOf(java.io.IOException.class).hasMessageContaining("original DATA, DV");
-        }
-        assertThat(fixture.store.heads).isZero();
-        assertThat(fixture.store.lists).isZero();
-    }
-
     private static String lookupOwner() { return Sha256Digests.sha256Hex("original-lookup-owner"); }
-
-    static void verifyQualifiedMaintenanceDeclaration(FileStoreTable table,
-            PaimonRetainedPublication publication, org.pangrova.filesystem.api.profile.StorageProfile profile,
-            StorageType provider, boolean mow) {
-        var root = publication.root();
-        var schemaOptions = new HashMap<>(table.schema().options());
-        schemaOptions.put("path", root.scope().tableRoot());
-        var schema = table.schema().copy(schemaOptions);
-        String json = org.apache.paimon.utils.JsonSerdeUtil.toJson(schema);
-        String schemaUri = new org.apache.paimon.schema.FileSystemSchemaManager(null,
-                new org.apache.paimon.fs.Path(root.scope().tableRoot()), root.branch())
-                .toSchemaPath(schema.id()).toString();
-        var seed = new PaimonInitialSchema(root.schemaFingerprint(), schemaUri, json, Sha256Digests.sha256Hex(json));
-        String scheme = provider == StorageType.S3 ? "s3" : "oss";
-        String prefix = "native.storage." + scheme + ".";
-        var config = Map.of("warehouse", scheme + "://bucket/root", "metastore", "pangrova",
-                prefix + "endpoint", profile.endpoint(), prefix + "region", profile.region(),
-                prefix + "tls-enabled", "true", prefix + "path-style-access", "false",
-                prefix + "access-key", "fixture", prefix + "secret-key", "secret");
-        var declaration = new SourceCatalogDeclaration(root.deployment(), "paimon", config, Set.of(root.tenant()));
-        var selected = new PaimonServingCatalog.Selected(publication, seed, declaration);
-        var name = new SchemaTableName(root.schema(), root.table());
-        var host = PaimonServingCatalog.class.cast(Proxy.newProxyInstance(PaimonServingCatalog.class.getClassLoader(),
-                new Class<?>[] {PaimonServingCatalog.class}, (proxy, method, args) -> {
-                    if (!method.getName().equals("select")) throw new AssertionError(method);
-                    assertThat(args[0]).isEqualTo(new SourceTableKey(root.tenant(), name));
-                    var version = (OptionalLong) args[1];
-                    assertThat(version.isEmpty() || version.orElseThrow() == publication.snapshot()).isTrue();
-                    return Optional.of(selected);
-                }));
-        var authority = PaimonCompactionAuthority.class.cast(Proxy.newProxyInstance(
-                PaimonCompactionAuthority.class.getClassLoader(), new Class<?>[] {PaimonCompactionAuthority.class},
-                (proxy, method, args) -> { throw new AssertionError(method); }));
-        var session = new ConnectorSession() {
-            @Override public String getUser() { return "maintainer"; }
-            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
-            @Override public Optional<String> getCatalog() { return Optional.of(root.deployment().catalog()); }
-            @Override public Optional<String> getSchema() { return Optional.of(root.schema()); }
-            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", root.tenant()); }
-        };
-        var denied = new PaimonServingReads(root.deployment().catalog(), config, host, Optional.of(authority),
-                ignored -> { throw new AssertionError("Maintenance metadata cannot open storage"); });
-        if (!mow) {
-            assertThatThrownBy(() -> denied.getTableHandle(session, name)).hasMessageContaining("fixed SDK cohort");
-        }
-        var admitted = new PaimonServingReads(root.deployment().catalog(), config, host, Optional.of(authority),
-                ignored -> { throw new AssertionError("Maintenance metadata cannot open storage"); },
-                (candidate, tenant) -> mow && candidate.equals(declaration) && tenant.equals(root.tenant()),
-                PaimonCompactionAuthority.DynamicHashQualification.NONE,
-                (candidate, source) -> !mow && candidate.equals(declaration) && source.equals(publication),
-                Optional.empty());
-        var handle = admitted.getTableHandle(session, name);
-        assertThat(admitted.getTableIdentity(session, handle).orElseThrow().formatTableUuid())
-                .isEqualTo(root.tableUuid().toString());
-        var version = PaimonCompactionAuthority.version(publication);
-        assertThat(admitted.observeVersion(session, handle)).contains(version);
-        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1, version.token());
-        assertThat(admitted.requiresQualifiedWorkerCompaction(session, handle)).isTrue();
-        assertThat(admitted.compactionMaintenance(session, handle, run)).isPresent();
-        var historical = handle.withTimeTravelSnapshot(Long.toString(publication.snapshot()));
-        assertThat(admitted.compactionMaintenance(session, historical, run)).isEmpty();
-        assertThat(admitted.supportsOriginalSdkInsert(session, handle)).isFalse();
-        if (mow) {
-            assertThat(denied.compactionMaintenance(session, denied.getTableHandle(session, name), run)).isEmpty();
-        } else {
-            assertThatThrownBy(() -> admitted.getSplits(ConnectorTransactionHandle.empty(), session, handle,
-                    DynamicFilter.ALL, Constraint.EMPTY)).hasMessageContaining("does not authorize ordinary row reads");
-        }
-    }
 
     private static void verifyLookupSuccessor(Catalog catalog, FileStoreTable table, Snapshot parent,
             PaimonManifestClosure.LookupMorSelection original, CommitMessageImpl stage, Map<Integer, String> expected)
@@ -355,6 +237,10 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         var successor = readback.latestSnapshot().orElseThrow();
         var selected = PaimonManifestClosure.inspectLookupMor(readback, successor, readback.fileIO(),
                 PaimonManifestClosure.Budget.maximum(), () -> {});
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            PaimonRetainedMaintenanceAssertions.verifyLookupOriginalVersions(
+                    readback, successor, selected, provider, expected.size());
+        }
         PaimonCompactionDelta.inspectLookupMor(readback, parent, original, successor, selected, List.of(stage),
                 () -> {});
         assertThatThrownBy(() -> PaimonCompactionDelta.inspectLookupMor(

@@ -49,7 +49,7 @@ final class IndependentFrozenStageNativePublication {
 
     static void exercise(Path root, IndependentStageStorage storage, IndependentLocalProcesses processes)
             throws Exception {
-        processes.allowCatalog(CATALOG);
+        processes.allowCatalog(CATALOG, "default");
         processes.configureStageStorage(storage);
         processes.enableOrdinaryWriteReceipts();
         processes.startCoordinatorAndFirstWorker();
@@ -65,7 +65,8 @@ final class IndependentFrozenStageNativePublication {
         var prepare = fixtureObservation(root, "preparation", scope, registration);
         var read = fixtureObservation(root, "read", scope, registration);
         var child = fixtureObservation(root, "native-child", cohort, registration);
-        processes.writeFrozenStageBundles(root, prepare, read, child, scope, cohort);
+        var retained = fixtureObservation(root, "retained-file", scope, registration);
+        processes.writeFrozenStageBundles(root, prepare, read, child, retained, scope, cohort);
         var generation = UUID.randomUUID();
         var keys = new FileCapabilityKeys(generation, Map.of(generation,
                 SecretReference.of("ENV", "PANGROVA_E2E_FILE_CAPABILITY_KEY")));
@@ -78,7 +79,9 @@ final class IndependentFrozenStageNativePublication {
                 .isEqualTo(worker.workerExecutionIdentity());
         assertThat(processes.query("SELECT 42", ResultProtocol.GRPC_TLS).output()).contains("42");
 
-        byte[] input = {4, 7, 19, 86, 101};
+        // Cross a provider window and the managed Blob inline threshold.
+        byte[] input = new byte[128 * 1024 + 5];
+        for (int i = 0; i < input.length; i++) input[i] = (byte) (i * 73 + 4);
         String key = "media.bin";
         var uploaded = storage.objects().putObject(builder -> builder.bucket(storage.sourceBucket())
                 .key("input/" + key).contentType("application/octet-stream"), RequestBody.fromBytes(input));
@@ -124,7 +127,10 @@ final class IndependentFrozenStageNativePublication {
                 root.resolve("initial-stage-snapshot"), first);
         var objectsBeforeRestart = observeOutputObjects(storage);
         // After discovery and publication, a normal update must not change the exact version on replay.
-        byte[] updatedInput = {8, 10, 23, 90, 103};
+        byte[] updatedInput = input.clone();
+        updatedInput[0] ^= 1;
+        updatedInput[65_536] ^= 2;
+        updatedInput[updatedInput.length - 1] ^= 4;
         var updated = storage.objects().putObject(builder -> builder.bucket(storage.sourceBucket())
                 .key("input/" + key).contentType("application/octet-stream"), RequestBody.fromBytes(updatedInput));
         assertThat(updated.versionId()).isNotBlank().isNotEqualTo(uploaded.versionId());
@@ -151,9 +157,61 @@ final class IndependentFrozenStageNativePublication {
                 ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
         assertThat(replay).isEqualTo(first);
         requireExactBytes(storage, scope, input, replay);
-        PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
+        var reference = PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
                 root.resolve("reopened-stage-snapshot"), replay);
         assertThat(observeOutputObjects(storage)).isEqualTo(objectsBeforeRestart);
+        copyRetainedFile(root, storage, processes, replay, reference, input, updatedInput);
+    }
+
+    private static void copyRetainedFile(Path root, IndependentStageStorage storage,
+            IndependentLocalProcesses processes, FrozenStagePublicationAssertions.Published source,
+            org.pangrova.filesystem.api.blob.ExactManagedFileReference reference, byte[] original, byte[] replacement)
+            throws Exception {
+        var db = processes.metadataDataSource();
+        var flight = ResultProtocol.GRPC_TLS;
+        String table = CATALOG + ".default.records";
+        processes.command("CREATE TABLE " + table + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
+                + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", flight);
+        OriginalBlobAdmissionEvidence.install(db);
+        processes.command("INSERT INTO " + table + " SELECT CAST(101 AS BIGINT), "
+                + "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))", flight);
+        var rejected = processes.executeSql("INSERT INTO " + table + " SELECT CAST(202 AS BIGINT), "
+                + "ROW(data => CAST(NULL AS VARBINARY), uri => 's3://unbound/object')", flight);
+        assertThat(rejected.exitCode()).isNotZero();
+
+        // Replace the *managed* object too, not just the landing-stage object.
+        // A head/latest lookup would silently produce a different value of equal length.
+        var member = source.sources().get(0);
+        var shadow = storage.objects().putObject(builder -> builder.bucket(storage.managedBucket())
+                .key(member.key()).contentType(reference.mimeType()), RequestBody.fromBytes(replacement));
+        assertThat(shadow.versionId()).isNotBlank().isNotEqualTo(member.version());
+        assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.managedBucket())
+                .key(member.key())).asByteArray()).containsExactly(replacement);
+        requireExactBytes(storage, member.scopeSha256(), original, source);
+
+        String execution = UUID.randomUUID().toString();
+        var insert = new FrozenStageCoordinatorFixtureMain.RetainedInsert(execution, source.version(),
+                source.fingerprint(), reference.uri(), reference.mimeType(), reference.object().size(),
+                reference.object().checksum());
+        var pending = Files.createTempFile(root, "private-insert-", ".pending",
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+        JsonMapperFactory.shared().writeValue(pending.toFile(), insert);
+        Files.move(pending, root.resolve(FrozenStageCoordinatorFixtureMain.RETAINED_INSERT),
+                StandardCopyOption.ATOMIC_MOVE);
+        Awaitility.await("original held FILE write and exact pin retirement").atMost(TIMEOUT).until(() ->
+                processes.coordinatorReceiptReady(root.resolve(FrozenStageCoordinatorFixtureMain.RETAINED_SUBMITTED))
+                        && PublishedLanceSchemaOracle.retainedFileCommitted(db, execution, source.fingerprint()));
+        PublishedLanceSchemaOracle.verifyFileCopy(db, CATALOG, storage,
+                root.resolve("copied-file-snapshot"), source, execution, original);
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement();
+                var rows = statement.executeQuery("SELECT id FROM " + table + " ORDER BY id")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(101);
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(202);
+            assertThat(rows.next()).isFalse();
+        }
     }
 
     private static void requireExactBytes(IndependentStageStorage storage, String scope, byte[] input,

@@ -9,5 +9,7 @@ public enum GcDomain {
     /** Governed FILE namespace entries. */
     FILE,
     /** Table-format snapshot retained sets. */
-    SNAPSHOT
+    SNAPSHOT,
+    /** Drained materialized Training Dataset export revisions. */
+    DATASET
 }

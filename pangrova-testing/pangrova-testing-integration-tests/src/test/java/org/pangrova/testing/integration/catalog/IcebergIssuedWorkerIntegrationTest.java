@@ -158,6 +158,49 @@ public class IcebergIssuedWorkerIntegrationTest {
     }
 
     @Test
+    @Timeout(180)
+    void recoversCommittedS3DataAndDeleteAdoptionWithoutRepeatingWrites() throws Exception {
+        var loss = new IcebergAcknowledgementLoss();
+        exerciseOriginalCdcS3(loss.wrap(MigratedPostgres.create()), directory);
+        loss.requireRecovered(false);
+    }
+
+    @Test
+    @Timeout(180)
+    void recoversCommittedOssDataAndDeleteAdoptionWithoutRepeatingWrites() throws Exception {
+        var loss = new IcebergAcknowledgementLoss();
+        exerciseOriginalCdcOss(loss.wrap(MigratedPostgres.create()), directory);
+        loss.requireRecovered(false);
+    }
+
+    @Test
+    @Timeout(180)
+    void refusesUncommittedWorkerPairWithoutReinsertingEitherSlot() throws Exception {
+        var db = MigratedPostgres.create();
+        var loss = new IcebergAcknowledgementLoss(true);
+        assertThatThrownBy(() -> exerciseOriginalCdcS3(loss.wrap(db), directory))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Original Worker adoption is missing from the committed batch");
+        loss.requirePairAbsent(db);
+    }
+
+    @Test
+    @Timeout(180)
+    void recoversCommittedS3ObjectAcknowledgementsThroughPartialDeleteCompaction() throws Exception {
+        var loss = new IcebergAcknowledgementLoss();
+        exerciseAcceptedPartialCdcDeleteThenCompaction(loss.wrap(MigratedPostgres.create()), directory, StorageType.S3);
+        loss.requireRecovered(true);
+    }
+
+    @Test
+    @Timeout(180)
+    void recoversCommittedOssObjectAcknowledgementsThroughPartialDeleteCompaction() throws Exception {
+        var loss = new IcebergAcknowledgementLoss();
+        exerciseAcceptedPartialCdcDeleteThenCompaction(loss.wrap(MigratedPostgres.create()), directory, StorageType.OSS);
+        loss.requireRecovered(true);
+    }
+
+    @Test
     @Timeout(120)
     void originalCdcOfficialS3WorkerRole() throws Exception {
         exerciseOriginalCdcS3(MigratedPostgres.create(), directory);

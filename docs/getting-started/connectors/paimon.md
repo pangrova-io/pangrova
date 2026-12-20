@@ -89,6 +89,16 @@ The snapshot summary can count several physical versions of one key.
 These ordinary SDK operations do not authorize changelog writes through
 the separate receipt-backed S3 service.
 
+## Metadata for an authorized LOOKUP table
+
+For an independently enrolled fixed-bucket LOOKUP table with merge-on-read
+deletion vectors, `ANALYZE TABLE` checks the selected publication's data,
+index and changelog membership. Reported bytes include live data files only.
+An unresolved merge or missing deletion count makes the row count unknown
+(`-1`). The metadata check requires table SELECT permission, an active
+query pin and the original storage namespace. OSS also requires the logical read role. The maintenance role
+grants no SQL row reads, changelog reads or writes.
+
 ## Statistics for an authorized dynamic hash table
 
 `ANALYZE TABLE` can inspect a separately enrolled dynamic-bucket primary-key
@@ -270,6 +280,22 @@ one already selected publication. A newer head does not extend that window,
 and missing receipts fail instead of returning partial history. The internal
 read unit is not a public retained-history enumeration.
 
+For an authority-managed S3 publication, `SHOW FILES`, `SHOW PARTITIONS`,
+`table_name$files` and `table_name$partitions` each use the signed scope of
+the requested metadata relation. A grant for `$snapshots` alone does not
+authorize either relation. Use `FOR VERSION AS OF` on the SQL relation to
+read an earlier retained publication of that same table. A replacement table
+or another catalog deployment needs its own authorization.
+
+The Coordinator holds the selected publication through query drain. It checks
+the original SDK request, schema and complete manifest membership, then sends
+the original snapshot metadata and file selections under a 4 MiB aggregate
+descriptor limit. A qualified Worker reads the exact S3 manifest version
+through the task's existing tenant, catalog, deadline and object-read budget.
+A newer object with the same key cannot replace it. The metadata path reads
+neither data-file bodies nor a filesystem snapshot hint. Missing publication
+members, incompatible schemas and expired grants fail the query.
+
 For filesystem catalogs, `SHOW PARTITIONS FROM table_name` and
 `SELECT * FROM table_name$partitions` return the twelve Paimon 2.1.1
 partition fields. `FOR VERSION AS OF` selects an earlier snapshot.
@@ -279,10 +305,24 @@ Distinct partitions can have the same display label, for example when one key
 is NULL and another is the literal default name. Both partitions appear in the result.
 The filesystem catalog provides no creator, updater, creation timestamp or
 partition options. Its partitions have `done = false`. Historical reads
-also use the filesystem snapshot view. A snapshot with a deletion-vector index,
-a partition spanning different bucket counts, or an unsupported partition key
-encoding fails during planning. Current external-catalog partition properties
-require a separate catalog read path.
+also use the filesystem snapshot view. A partition spanning different bucket
+counts or an unsupported partition key encoding fails during planning. Current
+external-catalog partition properties require a separate catalog read path.
+
+For deletion-vector tables the engine pins the original main-branch snapshot
+and its index manifest under the same query and catalog. It checks each vector
+against an active data file in the same partition and bucket. The Native reader
+sums the SDK range cardinalities by binary partition. A missing cardinality
+makes that partition’s `deleted_record_count` NULL. A partition with no ranges
+returns zero. The count excludes row-level DELETE markers. Index files add
+nothing to the physical data file, byte and record totals.
+
+The index read requires a live query grant, the original snapshot schema and
+the stage metadata budget. Each pinned metadata object is limited to 64 MiB.
+The index plan accepts up to 32,768 active file identities (16 MiB), 32,768
+index entries and 32,768 vector ranges. Missing, changed or unrelated index
+manifests and ambiguous or out-of-bounds ranges fail the query. This path
+does not open deletion bitmaps or expose the catalog's virtual snapshots.
 
 The `$snapshots`, `$tags`, `$schemas`, and `$options` selectors
 retain exact raw document identities before dispatch. History selection bounds
@@ -323,8 +363,16 @@ object-store credentials or path rewrites are used.
 
 Per-file deletion metadata contains the shared object's exact offset, length,
 cardinality and physical-row domain. Native validates the SDK bitmap container,
-CRC and row bounds. Deduplicate merge reads persisted sequence/kind fields before
-projecting user columns, so a delete winner cannot resurrect an older row.
+CRC and row bounds. For an ordinary deletion vector without a retained version
+receipt, the Worker opens the authorized object once and reads the header and
+payload through the same handle. The task's deadline, cancellation and read
+grant apply to every window of up to 8 MiB. A failed identity check stops the
+scan. Retained vectors require their original exact version throughout.
+When the SDK selects a merge group, the Worker filters each member’s
+deletion vector at its original file positions before merging primary keys.
+A Parquet member must cover every physical row declared by its footer.
+Predicates on values run after the merge, so an older row cannot replace a
+newer value that failed a predicate.
 Historical metadata resolves the schema ID from the pinned Paimon snapshot.
 Ordinary bound split planning passes the verified snapshot to a query-local
 SDK scan view. Historical scans take their schema ID from that object.
@@ -573,6 +621,10 @@ The `<table>$files` relation selects the active files of a single Paimon
 snapshot. A read validates one snapshot object and verifies each selected
 manifest's location under this table, length, and SHA-256 digest. A manifest
 from another snapshot is not interchangeable even when its bytes match.
+For `$files` and `$partitions`, an explicit `FOR VERSION AS OF` uses the
+selected snapshot's original read schema. For example, after a column rename,
+historical file statistics retain the earlier field name. A current read
+uses the new name even when the DDL did not create a new data snapshot.
 Evidence hashing streams the original wire transcript rather than copying
 all manifest contexts into a second aggregate buffer. Planning still retains
 active file identifiers; this is not a constant-memory planning guarantee.

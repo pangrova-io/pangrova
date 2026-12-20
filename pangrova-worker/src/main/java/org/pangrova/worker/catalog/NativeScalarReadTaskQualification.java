@@ -64,6 +64,7 @@ public final class NativeScalarReadTaskQualification {
             var marker = QualifiedLanceScalarRead.newBuilder()
                     .setTaskSha256(ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(original)))
                     .setSelectionSha256(ProtocolChecksums.sha256(scalar.toByteArray()).getDigest())
+                    .setExactContributors(profile.contributors())
                     .setExactResidual(profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL).build();
             return original.toBuilder().addWorkerLocalStorageBindings(
                     lease.storageBinding().toBuilder().setQualifiedLanceScalarRead(marker)).build();

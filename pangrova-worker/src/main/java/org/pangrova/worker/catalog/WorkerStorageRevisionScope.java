@@ -212,6 +212,12 @@ public final class WorkerStorageRevisionScope {
         return sourceFileLocation(split, storage, profile, root, ExactSourceReadContract.require(split));
     }
 
+    static void requireAcceptedManifest(DataSplit split, ObjectStoreExecutionBinding storage, String root) {
+        var accepted = split.getFileDetail().getSystemTable().getPaimonAcceptedSnapshot();
+        var revision = org.pangrova.protocol.storage.ObjectRevisionCodec.decode(accepted.getManifestRevision());
+        sourceFileLocation(split, storage, ExactSourceReadContract.PAIMON_REVISION_PROFILE, root, revision);
+    }
+
     private static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage,
             String profile, String root, ExactObjectRevision revision) {
         if (!split.getCatalog().equals(storage.getCatalog()) || storage.getTenantId().isBlank()

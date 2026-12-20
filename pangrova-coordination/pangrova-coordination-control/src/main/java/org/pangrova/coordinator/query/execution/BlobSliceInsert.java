@@ -64,6 +64,30 @@ record BlobSliceInsert(InsertSelectStatement statement, BlobSlice slice) {
                 false, new SetQuery(List.of(row))), slice));
     }
 
+    /** The selected FILE replaces exactly one empty Blob in a single source-free target-ordered row. */
+    static int retainedFileOrdinal(Statement statement) {
+        if (!(statement instanceof InsertSelectStatement insert) || insert.overwrite()
+                || insert.columns().isPresent() || insert.selectQuery().queries().size() != 1
+                || !insert.selectQuery().orderBy().isEmpty() || insert.selectQuery().limit().isPresent()
+                || insert.selectQuery().offset().isPresent() || !singleton(insert.selectQuery().queries().get(0))) {
+            throw new IllegalArgumentException("Retained FILE requires one literal INSERT SELECT");
+        }
+        var items = insert.selectQuery().queries().get(0).selectItems();
+        var placeholder = new StructConstructor(List.of(
+                emptyField("data", BaseType.VARBINARY), emptyField("uri", BaseType.VARCHAR)));
+        int ordinal = -1;
+        for (int i = 0; i < items.size(); i++) {
+            if (literal(items.get(i))) continue;
+            if (ordinal >= 0 || !(items.get(i) instanceof ExpressionItem item)
+                    || !placeholder.equals(item.expression())) {
+                throw new IllegalArgumentException("Retained FILE requires exactly one payload-free Blob");
+            }
+            ordinal = i;
+        }
+        if (ordinal < 0) throw new IllegalArgumentException("Retained FILE requires its Blob placeholder");
+        return ordinal;
+    }
+
     private static boolean singleton(Query query) {
         return !query.distinct() && query.from().isEmpty() && query.joins().isEmpty() && query.where().isEmpty()
                 && query.groupBy().isEmpty() && query.having().isEmpty() && query.qualify().isEmpty()

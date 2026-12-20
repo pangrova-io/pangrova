@@ -341,6 +341,36 @@ class IcebergSnapshotPinProviderTest {
     }
 
     @Test
+    void expirationChecksTheOriginalMaintenanceLeaseAtTheMetadataCommit() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "expiring"), new Schema(
+                    Types.NestedField.required(1, "id", Types.LongType.get())));
+            table.newAppend().commit();
+            long retained = table.currentSnapshot().snapshotId();
+            table.newAppend().commit();
+            var base = ((org.apache.iceberg.HasTableOperations) table).operations().refresh();
+            var original = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(
+                    java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), "holder", 1,
+                    IcebergReadBinder.currentVersion(base).token());
+            var live = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var prepared = IcebergSnapshotExpiration.prepare(catalog, table, 1, System.currentTimeMillis() + 1000,
+                    java.util.Optional.of(original), () -> {
+                        if (!live.get()) throw new IllegalStateException("retired maintenance owner");
+                    });
+            live.set(false);
+            assertThatThrownBy(prepared::commit).hasMessageContaining("retired maintenance owner");
+            table.refresh();
+            assertThat(table.snapshot(retained)).isNotNull();
+            table.newAppend().commit();
+            assertThatThrownBy(() -> IcebergSnapshotExpiration.prepare(catalog, table, 1,
+                    System.currentTimeMillis() + 1000, java.util.Optional.of(original), () -> {}))
+                    .hasMessageContaining("admitted table version");
+        }
+    }
+
+    @Test
     void alteredOwnerCannotAuthorizeRetentionReleaseOrExpiration() throws IOException {
         HadoopTestGuard.assumeHadoopCompatible();
         try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {

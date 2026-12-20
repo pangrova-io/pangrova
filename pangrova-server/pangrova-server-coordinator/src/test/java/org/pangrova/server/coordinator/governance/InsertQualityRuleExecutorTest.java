@@ -37,6 +37,67 @@ class InsertQualityRuleExecutorTest {
     }
 
     @Test
+    void preservesUnknownUntilTheFinalIsNotTrueCheck() {
+        assertThat(run("NOT (id > 0)").failedRows()).isEqualTo(2);
+        assertThat(run("NOT (id <= 0 OR id = 99) AND (id IS NULL OR id > 0)").failedRows()).isEqualTo(2);
+        assertThat(run("id > 0 OR id IS NULL").failedRows()).isOne();
+        assertThat(run("NOT (id > 0 AND id IS NOT NULL)").failedRows()).isOne();
+        assertThat(run("NOT (id = NULL)").failedRows()).isEqualTo(3);
+        assertThat(run("NOT (id = NULL AND id IS NOT NULL)").failedRows()).isEqualTo(2);
+        assertThat(run("NOT (id IS NULL OR id = NULL)").failedRows()).isEqualTo(3);
+    }
+
+    @Test
+    void membershipPrefersAMatchButNeverTurnsAnUnknownMissIntoSuccess() {
+        var rows = List.of(TypedRow.builder().putLong("id", -2).build(),
+                TypedRow.builder().putLong("id", 3).build(), ROWS.get(2));
+        var executor = new InsertQualityRuleExecutor(r -> count(2, 0), () -> rows, "query");
+        assertThat(executor.execute(rule("id IN (NULL, -2)")).failedRows()).isEqualTo(2);
+        assertThat(executor.execute(rule("id NOT IN (NULL, -2)")).failedRows()).isEqualTo(3);
+        assertThat(executor.execute(rule("NOT (id IN (-2, NULL))")).failedRows()).isEqualTo(3);
+        assertThat(executor.execute(rule("id NOT IN (-2, 4)")).failedRows()).isEqualTo(2);
+        var accepted = executor.execute(rule("id IS NULL OR id IN (-2, 3)"));
+        assertThat(accepted.passed()).isTrue();
+        assertThat(accepted.totalRows()).isEqualTo(5);
+    }
+
+    @Test
+    void aHiddenUnsupportedBranchOrOversizedPredicateIsNeverCounted() {
+        String tooMany = String.join(", ", java.util.Collections.nCopies(128, "1"));
+        for (String sql : List.of("id IS NOT NULL OR missing > 1", "id = id OR id + 1 > 0",
+                "NOT (id IN (2, 3.5))", "id IN (" + tooMany + ")",
+                "NOT (".repeat(32) + "id > 0" + ")".repeat(32))) {
+            var result = run(sql);
+            assertThat(result.totalRows()).as(sql).isEqualTo(2);
+            assertThat(result.errorMessage()).isEqualTo("scope=COMMITTED_ONLY");
+        }
+    }
+
+    @Test
+    void exactDecimalBooleanAndTextRulesFollowTheSameTypedOutputColumns() {
+        var empty = TypedRow.builder().putString("label", null).putRaw("enabled", null)
+                .putRaw("amount", null).build();
+        var first = TypedRow.builder().putString("label", "Café").putRaw("enabled", true)
+                .putRaw("amount", new java.math.BigDecimal("9007199254740992.01")).build();
+        var second = TypedRow.builder().putString("label", "café").putRaw("enabled", false)
+                .putRaw("amount", new java.math.BigDecimal("9007199254740992.02")).build();
+        var executor = new InsertQualityRuleExecutor(r -> count(2, 0), () -> List.of(empty, first, second), "query");
+        var exact = executor.execute(rule("amount > 9007199254740992.01 AND label = 'café' AND NOT enabled"));
+        assertThat(exact.totalRows()).isEqualTo(5);
+        assertThat(exact.failedRows()).isEqualTo(2);
+        assertThat(executor.execute(rule("enabled IS NOT FALSE")).failedRows()).isOne();
+        assertThat(executor.execute(rule("enabled IS UNKNOWN")).failedRows()).isEqualTo(2);
+        assertThat(executor.execute(rule("enabled IS TRUE OR enabled IS FALSE")).failedRows()).isOne();
+        assertThat(executor.execute(rule("label <> 'café'")).failedRows()).isEqualTo(2);
+        assertThat(executor.execute(rule("amount IN (9007199254740992.01, NULL)")).failedRows()).isEqualTo(2);
+        for (String unsupported : List.of("label < 'café'", "label = 2", "amount > 0.0", "amount = enabled",
+                "enabled > FALSE", "label IN ('a', 'ab')")) {
+            assertThat(executor.execute(rule(unsupported)).errorMessage()).as(unsupported)
+                    .isEqualTo("scope=COMMITTED_ONLY");
+        }
+    }
+
+    @Test
     void rejectsOverflowAndNeverRewritesACommittedViolationOrAuthorizationFailure() {
         var rule = rule("id > 0");
         var overflowing = new InsertQualityRuleExecutor(r -> count(Long.MAX_VALUE, 0), () -> ROWS, "query");

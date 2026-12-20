@@ -66,6 +66,19 @@ final class TaskAdmissionRegistry {
                 TaskAdmissionOwnerKind.SOURCE_PREPARATION);
     }
 
+    /** Materialization runs inside the original Native admission, before its JNI handle exists. */
+    void requireActiveRetainedFileCopy(TaskAdmissionSealRequest seal) {
+        synchronized (entries) {
+            var entry = entries.get(seal.getAttempt().getTaskId());
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.NATIVE_EXECUTION
+                    || entry.sealed || entry.noOwnerExited || entry.drainReceipt != null) {
+                throw new IllegalStateException("Retained FILE no longer has a live original task");
+            }
+            requireSealMatch(entry, seal);
+            requireUnexpired(entry.deadline);
+        }
+    }
+
     Reservation reserveRetainedStageFileRead(TaskAdmissionSealRequest authority) {
         CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
         return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),

@@ -71,6 +71,22 @@ public final class PangrovaWorkerMain {
                         exactStage.map(TrustedFrozenStageReadWorkerRelease.Enrollment::preparation),
                         new QualifiedLanceCatalogRoles(datasets.lanceSelected(),
                                 lancePlanner.map(deployment -> deployment.bind(bootstrap)), lanceFinalizer));
+                var mutationKey = VerifiedRoleDeployment.argument(args, "--lance-oss-stable-mutation-trust-key");
+                var mutationManifest = VerifiedRoleDeployment.argument(args, "--lance-oss-stable-mutation-release");
+                if (mutationKey.isPresent() || mutationManifest.isPresent()) {
+                    var selected = datasets.lanceSelected().orElseThrow();
+                    var coordinator = VerifiedRoleDeployment.argument(args, "--dataset-coordinator-artifact")
+                            .orElseThrow();
+                    var verified = VerifiedRoleDeployment.verifiedLanceOssStableMutationWorker(
+                            mutationKey.orElseThrow(), mutationManifest.orElseThrow(), coordinator, workerArtifact);
+                    if (!selected.acceptance().release().equals(verified.acceptance().release())
+                            || !selected.observedArtifacts().equals(verified.observedArtifacts())) {
+                        throw new IllegalArgumentException("Original OSS mutation and reader releases differ");
+                    }
+                    bootstrap.installQualifiedOriginalOssMutation(
+                            new org.pangrova.protocol.catalog.LanceOssStableMutationQualification(
+                                    verified.acceptance().cohorts(), verified.observedArtifacts().inventorySha256()));
+                }
                 datasets.blobFlightEnrollment(config.workerId())
                         .ifPresent(bootstrap::installQualifiedRetainedBlobFlight);
                 exactStage.ifPresent(role -> role.install(bootstrap));

@@ -13,6 +13,10 @@ import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.OriginalArrowInputAllocation;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -80,7 +84,11 @@ public final class OriginalArrowInputAllocationCodec {
                     retained.getRetainedMedia(), binding);
             requireRetainedMediaField(retained, retained.getRetainedMedia().getDestinationColumn());
         }
-        return encode(original).equals(retained.toBuilder().clearRetainedMedia().build());
+        if (retained.hasRetainedFile()) {
+            requireRetainedFile(binding, retained.getRetainedFile().getExecutionId(),
+                    binding.getBaseSnapshot().getTenantId());
+        }
+        return encode(original).equals(retained.toBuilder().clearRetainedMedia().clearRetainedFile().build());
     }
 
     /** Attach the actual private selected media to its original logical allocation before V156 issuance. */
@@ -89,7 +97,8 @@ public final class OriginalArrowInputAllocationCodec {
             org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput media) {
         var lance = original.getLance();
         if (!original.hasLance() || !lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask()
-                || lance.getOriginalInputAllocation().hasRetainedMedia()) {
+                || lance.getOriginalInputAllocation().hasRetainedMedia()
+                || lance.getOriginalInputAllocation().hasRetainedFile()) {
             throw new IllegalArgumentException("Retained media requires the original unbound Arrow allocation");
         }
         requireRetainedMediaField(lance.getOriginalInputAllocation(), media.getDestinationColumn());
@@ -97,6 +106,51 @@ public final class OriginalArrowInputAllocationCodec {
                 .setRetainedMedia(media)).build();
         org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(media, bound);
         return original.toBuilder().setLance(bound).build();
+    }
+
+    /** Bind one already authorized, exact FILE before issuing the single original S3 APPEND task. */
+    public static WriteOutputBinding attachRetainedFile(WriteOutputBinding original, OriginalRetainedFile file) {
+        var lance = original.getLance();
+        var allocation = lance.getOriginalInputAllocation();
+        if (!lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask() || allocation.hasRetainedFile()) {
+            throw new IllegalArgumentException("Retained FILE requires the unbound original allocation");
+        }
+        var bound = lance.toBuilder().setOriginalInputAllocation(allocation.toBuilder().setRetainedFile(file.wire()))
+                .build();
+        requireRetainedFile(bound, file.executionId(), file.snapshot().tenant());
+        return original.toBuilder().setLance(bound).build();
+    }
+
+    /** Recheck the same original Worker and catalog witness. This method grants no storage access. */
+    public static void requireRetainedFile(LanceWriteBinding write, String executionId, String tenantId) {
+        if (!write.hasBaseSnapshot() || !write.getDatasetUri().startsWith("s3://")
+                || write.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                || write.getExpectedReadVersion() <= 0
+                || write.getBaseSnapshot().getVersion() != write.getExpectedReadVersion()
+                || !write.getBaseSnapshot().getDatasetUri().equals(write.getDatasetUri())) {
+            throw new IllegalArgumentException("Retained FILE requires its accepted S3 APPEND parent");
+        }
+        var parent = SourceSnapshotCodec.decode(write.getBaseSnapshot(), write.getCatalog());
+        requireFileAllocation(write.getOriginalInputAllocation(), parent, executionId, tenantId);
+    }
+
+    static void requireFileAllocation(OriginalArrowInputAllocation allocation,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot parent, String executionId, String tenantId) {
+        var file = OriginalRetainedFile.require(allocation.getRetainedFile(), executionId, tenantId);
+        if (file.revision().sizeBytes() > allocation.getMaximumObjectBytes()) {
+            throw new IllegalArgumentException("Retained FILE exceeds the original object allocation");
+        }
+        if (allocation.hasRetainedMedia() || allocation.getMaximumRows() != 1
+                || !parent.tenant().equals(tenantId) || !parent.datasetUri().startsWith("s3://")
+                || parent.exactRevisionScopeSha256().isEmpty()
+                || parent.tableId().equals(file.snapshot().tableId())
+                || parent.datasetUri().equals(file.snapshot().datasetUri())
+                || !allocation.getWriteColumnNamesList().contains(file.destination())
+                || !allocation.getLogicalSchemaSha256().equals(
+                        ProtocolChecksums.sha256(allocation.getLogicalSchemaIpc()))) {
+            throw new IllegalArgumentException("Retained FILE requires a separate held source and one Blob row");
+        }
+        requireRetainedMediaField(allocation, file.destination());
     }
 
     private static void requireRetainedMediaField(OriginalArrowInputAllocation input, String selectedColumn) {

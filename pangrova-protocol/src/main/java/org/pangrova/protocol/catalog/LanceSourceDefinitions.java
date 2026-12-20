@@ -16,6 +16,18 @@ public final class LanceSourceDefinitions {
     private LanceSourceDefinitions() { }
 
     public interface OrdinaryAppend {
+        /** Returns only the current, independently sealed ordinary OSS parent. */
+        default Optional<SourceSnapshot> currentOssMutationTarget(
+                org.pangrova.connector.api.metadata.SourceTableKey key) {
+            return Optional.empty();
+        }
+
+        /** Recheck a selected parent before issuing each exact metadata request. */
+        default SourceSnapshot requireCurrentOssMutationTarget(
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot expected) {
+            throw new UnsupportedOperationException("The original OSS mutation target is unavailable");
+        }
+
         AppendBase reopenOrdinaryAppendBase(SourceTableState original);
     }
 

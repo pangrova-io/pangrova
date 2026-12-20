@@ -16,6 +16,7 @@ class MergeFixture(CoordinatorFixture):
         self.query_id = "e9010842-988a-4fe4-b440-36e52b29d73b"
         self.accepted = self.receipt({}) | {"result_endpoint": None}
         self.code = 202
+        self.applied_preferences = ("respond-async",)
         self.state = "FINISHED"
         self.drained = True
 
@@ -62,6 +63,14 @@ class BackgroundMergeTest(unittest.TestCase):
             self.assertEqual(fixture.requests[-1][1], "/v1/query/" + fixture.query_id + "/receipt-recovery")
             for _, _, headers, _ in fixture.requests[1:]:
                 self.assertEqual(headers["X-Pangrova-Query-Route"], "test-route")
+
+    def test_missing_wrong_or_duplicate_async_confirmation_never_replays(self):
+        with coordinator(self.fixture) as url, Client(url, allow_insecure=True, max_retries=5) as client:
+            for values in ((), ("return=minimal",), ("respond-async", "respond-async")):
+                self.fixture.applied_preferences = values
+                with self.assertRaises(ProtocolError):
+                    submit_retained_history_base_merge(client, self.history, idempotency_key="merge-1")
+            self.assertEqual(len(self.fixture.requests), 3)
 
     def test_unconfirmed_submission_has_no_automatic_replay(self):
         fixture = self.fixture

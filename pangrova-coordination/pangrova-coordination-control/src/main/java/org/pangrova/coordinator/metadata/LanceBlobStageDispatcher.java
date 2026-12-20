@@ -338,8 +338,12 @@ final class LanceBlobStageDispatcher {
         var media = original.map(value -> value.wireRequest().getAllocation())
                 .filter(org.pangrova.protocol.v2.OriginalArrowInputAllocation::hasRetainedMedia)
                 .map(org.pangrova.protocol.v2.OriginalArrowInputAllocation::getRetainedMedia);
+        var file = original.map(value -> value.wireRequest().getAllocation())
+                .filter(org.pangrova.protocol.v2.OriginalArrowInputAllocation::hasRetainedFile)
+                .map(input -> org.pangrova.protocol.catalog.OriginalRetainedFile.require(
+                        input.getRetainedFile(), reservation.executionId(), reservation.base().key().tenant()));
         var selection = LanceBlobCandidateCodec.selection(candidate, issued.expected(), proof.orElseThrow(),
-                parent, media);
+                parent, media, file);
         var candidateRequest = LanceBlobCandidateObserveRequest.newBuilder()
                 .setStage(request(reservation, issued, execution)).setSelection(selection.wireSelection()).build();
         LanceBlobCandidateCodec.requireRequest(candidateRequest);

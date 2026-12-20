@@ -37,7 +37,8 @@ public final class WorkerNativeStorageTasks {
     static TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs,
             Optional<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> originalIndexOutput) {
         requireOrdinaryReaders(request);
-        if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
+        if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()
+                || request.hasWorkerLocalRetainedFile()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
         }
         if (OriginalOssBlobInputTaskLease.isOriginal(request)) {
@@ -260,7 +261,12 @@ public final class WorkerNativeStorageTasks {
                 || !storage.getTenantId().equals(tenant) || !storage.hasS3() || storage.hasOss()) {
             throw new SecurityException("Accepted Paimon metadata requires its registered S3 catalog read lease");
         }
-        lease.requireDatasetLocation(PaimonAcceptedSnapshotReadContract.requireRoot(split, tenant));
+        String root = PaimonAcceptedSnapshotReadContract.requireRoot(split, tenant);
+        lease.requireDatasetLocation(root);
+        if (split.getFileDetail().getSystemTable().getPaimonAcceptedSnapshot().hasManifestRevision()) {
+            lease.requireDatasetLocation(split.getOpaqueLocation());
+            WorkerStorageRevisionScope.requireAcceptedManifest(split, storage, root);
+        }
     }
 
     static void requireSelectedLanceRead(TaskRequest request, DataSplit split,
@@ -371,9 +377,12 @@ public final class WorkerNativeStorageTasks {
         }
     }
 
-    private static void requirePhysicalFiles(org.pangrova.protocol.v2.DataSplit split, CatalogControlLease lease) {
+    static void requirePhysicalFiles(org.pangrova.protocol.v2.DataSplit split, CatalogControlLease lease) {
         if (!split.hasFileDetail()) return;
         var detail = DataSplitProtoCodec.fileDetail(split);
+        if (detail.getPhysicalFileScan().hasDeletionVector()) {
+            lease.requireDatasetLocation(detail.getPhysicalFileScan().getDeletionVector().getOpaqueLocation());
+        }
         for (var delete : detail.getIceberg().getDeleteFilesList()) {
             lease.requireDatasetLocation(delete.getOpaqueLocation());
             if (!delete.getDeletionVectorLocation().isEmpty()) {

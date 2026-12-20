@@ -42,12 +42,13 @@ final class JdbcMaintenanceObjectSlots implements LanceIndexedFinalObjects {
 
     private record Owner(String fingerprint, UUID runId, SourceTableKey key, SourceCatalogDeployment deployment,
             UUID controlTable, UUID workerIssuance, String publication, int fileLimit, long byteLimit,
-            Set<String> exactUris, long fileBytes, long indexedByteBudget) {
+            Set<String> exactUris, long fileBytes, long indexedByteBudget, boolean icebergStage) {
         static Owner stage(CompactionStageRequest request) {
             var plan = request.attempt().plan();
             return new Owner(request.attemptSha256(), plan.run().runId(), request.key(), request.deployment(),
                     plan.run().tableId(), request.attempt().attemptId(), null, plan.budget().maxOutputFilesPerGroup(),
-                    plan.budget().maxOutputBytesPerGroup(), Set.of(), Long.MAX_VALUE, 0);
+                    plan.budget().maxOutputBytesPerGroup(), Set.of(), Long.MAX_VALUE, 0,
+                    "iceberg".equals(request.catalogBinding().getConnectorProvider()));
         }
 
         static Owner publication(LanceCompactionAuthority.Admission admission,
@@ -60,7 +61,7 @@ final class JdbcMaintenanceObjectSlots implements LanceIndexedFinalObjects {
                     2, Math.min(Math.multiplyExact(2, bound), plan.budget().maxWorkingSetBytesPerGroup()),
                     Set.of(base.datasetUri() + "/" + reservation.manifestRelativePath(),
                             base.datasetUri() + "/" + LanceCompactionAuthority.transactionRelativePath(reservation)),
-                    bound, plan.budget().maxWorkingSetBytesPerGroup());
+                    bound, plan.budget().maxWorkingSetBytesPerGroup(), false);
         }
     }
 
@@ -387,6 +388,16 @@ final class JdbcMaintenanceObjectSlots implements LanceIndexedFinalObjects {
     @Override
     public void acknowledge(Slot slot, ExactObjectRevision original) {
         slot.requireRevision(original);
+        if (owner.icebergStage()) {
+            JdbcIcebergAcknowledgement.record(
+                    recorded -> acknowledge(slot, original, () -> recorded.accept(original)),
+                    () -> acknowledged(slot));
+        } else {
+            acknowledge(slot, original, () -> {});
+        }
+    }
+
+    private void acknowledge(Slot slot, ExactObjectRevision original, Runnable written) {
         transactions.run(c -> {
             var recorded = read(c, slot);
             if (recorded.revision().isPresent()) {
@@ -397,6 +408,7 @@ final class JdbcMaintenanceObjectSlots implements LanceIndexedFinalObjects {
                 }
                 transition(c, slot, CatalogWriteObjectState.ACKNOWLEDGED, original.versionId());
             }
+            written.run();
             return null;
         });
     }

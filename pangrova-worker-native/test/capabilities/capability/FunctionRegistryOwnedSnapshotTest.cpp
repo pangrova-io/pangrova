@@ -111,6 +111,18 @@ std::vector<int64_t> execute(const core::PlanNodePtr& plan,
   return output;
 }
 
+TEST(FunctionRegistryOwnedSnapshotTest, ASecondResolverCannotReplaceAdmittedPolicy) {
+  const auto snapshot = Snapshot::capture();
+  const auto digest = snapshot->executionSelectionContractSha256();
+  auto conflicting = Snapshot::resolutionPolicy();
+  conflicting.identity = []() -> std::string_view { return "different"; };
+  EXPECT_THROW(Snapshot::installResolutionPolicy(conflicting), std::exception);
+  EXPECT_EQ(snapshot->executionSelectionContractSha256(), digest);
+  EXPECT_EQ(Snapshot::capture()->executionSelectionContractSha256(), digest);
+  conflicting.select = nullptr;
+  EXPECT_THROW(Snapshot::installResolutionPolicy(conflicting), std::exception);
+}
+
 TEST(FunctionRegistryOwnedSnapshotTest, VectorBeforeSimpleSelectionExecutesTheSelectedEntry) {
   pangrova::test::detail::ensureRuntimeInitialized();
   const std::string name = "owned_snapshot_vector_before_simple";

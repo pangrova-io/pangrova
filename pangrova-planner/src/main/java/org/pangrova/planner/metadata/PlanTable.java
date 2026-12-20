@@ -18,7 +18,7 @@ import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 @Internal
 public final class PlanTable {
     /** Read only on an already authorized target scan, never part of its declared schema. */
-    public static final String STABLE_ROW_ID = "$pangrova$stable_row_id";
+    public static final String STABLE_ROW_ID = ConnectorTableHandle.STABLE_ROW_ID;
 
     private PlanTable() {}
 

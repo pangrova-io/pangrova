@@ -8,6 +8,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaC
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobSlice;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.MediaSelection;
 import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
+import org.pangrova.protocol.catalog.OriginalRetainedFile;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -16,7 +17,14 @@ import java.util.Optional;
 @Internal
 public record OriginalInputInsertAdmission(String executionId, String tenantId,
         QualifiedTableName target, NativeOriginalInputLimits limits,
-        Optional<MediaSelection> mediaCell, Optional<OriginalArrowRetainedMediaInput> resolvedMedia) {
+        Optional<MediaSelection> mediaCell, Optional<OriginalArrowRetainedMediaInput> resolvedMedia,
+        Optional<OriginalRetainedFile> resolvedFile) {
+    public OriginalInputInsertAdmission(String executionId, String tenantId,
+            QualifiedTableName target, NativeOriginalInputLimits limits,
+            Optional<MediaSelection> mediaCell, Optional<OriginalArrowRetainedMediaInput> resolvedMedia) {
+        this(executionId, tenantId, target, limits, mediaCell, resolvedMedia, Optional.empty());
+    }
+
     public OriginalInputInsertAdmission(String executionId, String tenantId,
             QualifiedTableName target, NativeOriginalInputLimits limits) {
         this(executionId, tenantId, target, limits, Optional.empty(), Optional.empty());
@@ -35,6 +43,14 @@ public record OriginalInputInsertAdmission(String executionId, String tenantId,
         Objects.requireNonNull(limits);
         Objects.requireNonNull(mediaCell);
         Objects.requireNonNull(resolvedMedia);
+        if (resolvedFile.isPresent()) {
+            var file = resolvedFile.orElseThrow();
+            if (mediaCell.isPresent() || resolvedMedia.isPresent() || limits.maximumRows() != 1
+                    || !file.executionId().equals(executionId) || !file.snapshot().tenant().equals(tenantId)
+                    || target.equals(file.source())) {
+                throw new IllegalArgumentException("Retained FILE requires its own singleton source and owner");
+            }
+        }
         if (mediaCell.isPresent() && limits.maximumRows() != 1) {
             throw new IllegalArgumentException("Original retained media requires its singleton current execution");
         }
@@ -54,6 +70,13 @@ public record OriginalInputInsertAdmission(String executionId, String tenantId,
                 throw new IllegalArgumentException("Resolved media differs from the admitted cell or write owner");
             }
         }
+    }
+
+    /** Called only after the live execution has resolved the original exact source. */
+    public OriginalInputInsertAdmission withResolvedFile(OriginalRetainedFile file) {
+        if (resolvedFile.isPresent()) throw new IllegalStateException("FILE input is already selected");
+        return new OriginalInputInsertAdmission(executionId, tenantId, target, limits,
+                mediaCell, resolvedMedia, Optional.of(file));
     }
 
     /** The Coordinator supplies the actual resolved receipt only after original SELECT authorization. */

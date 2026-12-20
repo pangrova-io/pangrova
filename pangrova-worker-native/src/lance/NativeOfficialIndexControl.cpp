@@ -17,7 +17,7 @@
 #include "lance/LanceStorageContext.h"
 #include "lance/LanceOriginalReadOwners.h"
 #include "engine/resource/StorageReadLease.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceRetainedS3Reader.h"
 #include "lance_c_ffi.h"
 #include "pangrova/protocol/v2/lance_official_index.pb.h"
 #include "velox/common/memory/MemoryPool.h"
@@ -316,7 +316,7 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
     LanceOriginalReadOwners owners(accepted, manifest, local, request.security().tenant_id(),
         lease, plan.deadline_epoch_ms(), resource::StorageReadLease::Deadline::max(),
         [&](const proto::LanceReadObjectReceipt& original) {
-          return resource::openScopedS3RetainedReader(storage.get(), accepted, original,
+          return openRetainedS3Reader(storage.get(), accepted, original,
               local, request.security().tenant_id());
         });
     auto slots = owners.slots();

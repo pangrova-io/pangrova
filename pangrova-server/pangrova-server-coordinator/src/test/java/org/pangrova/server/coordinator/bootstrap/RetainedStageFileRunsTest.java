@@ -42,11 +42,32 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RetainedStageFileRunsTest {
+    @Test
+    void capacityPrecedesPinAndJournalAndIsReturnedOnIssuanceFailure() {
+        var reader = new RetainedStageFileRuns(1);
+        var pointer = new ExactManagedFileReference(UUID.randomUUID(), UUID.randomUUID(),
+                new BlobObjectId("b".repeat(64), "c".repeat(64), 4), "application/octet-stream", "d".repeat(64));
+        var denied = new IllegalStateException("Current SELECT is no longer available");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThatThrownBy(() -> reader.dispatch(() -> {
+                assertThatThrownBy(() -> reader.dispatch(() -> {
+                    throw new AssertionError("Over-capacity read must never pin or journal a task");
+                }, pointer, unused -> {}, unused -> {
+                    throw new AssertionError("Over-capacity read must never reach the Worker");
+                })).isInstanceOf(IllegalStateException.class).hasMessageContaining("capacity");
+                throw denied;
+            }, pointer, unused -> {}, unused -> {
+                throw new AssertionError("Denied read must never reach the Worker");
+            })).isSameAs(denied);
+        }
+    }
+
     @Test
     void reverseLookupIsPrivateAndOnlyOneOriginalClaimCanReturnData(@TempDir Path directory) throws Exception {
         var worker = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
@@ -83,14 +104,27 @@ class RetainedStageFileRunsTest {
         var check = endpoint(endpoints, RetainedStageFileExchange.CHECK);
         var close = endpoint(endpoints, RetainedStageFileExchange.CLOSE);
         var allowed = new AtomicBoolean(true);
-        Runnable authorize = () -> {
+        Consumer<RetainedStageFileIssuer.Issued> authorize = ignored -> {
             if (!allowed.get()) throw new IllegalStateException("Current SELECT is no longer available");
         };
         var bytes = new RetainedStageFileWindow.Joined(window, new byte[] {3, 5});
         assertThatThrownBy(() -> claim.calls().execute(peer, window)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> reader.dispatch(issued, pointer, authorize, () -> bytes))
+        assertThatThrownBy(() -> reader.dispatch(() -> issued, pointer, authorize, admitted -> bytes))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("claim close");
-        var result = reader.dispatch(issued, pointer, authorize, () -> {
+        assertThatThrownBy(() -> reader.dispatch(() -> issued, pointer, authorize, admitted -> {
+            try {
+                claim.calls().execute(peer, window);
+                allowed.set(false);
+                assertThatThrownBy(() -> check.calls().execute(peer, window))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("SELECT");
+                close.calls().execute(peer, window).read(RetainedStageFileExchange.Acknowledged.class).require(window);
+                return bytes;
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        })).isInstanceOf(IllegalStateException.class).hasMessageContaining("SELECT");
+        allowed.set(true);
+        var result = reader.dispatch(() -> issued, pointer, authorize, admitted -> {
             try {
                 assertThatThrownBy(() -> claim.calls().execute(other, window))
                         .isInstanceOf(IllegalArgumentException.class);
@@ -120,7 +154,7 @@ class RetainedStageFileRunsTest {
                 int port = server.address().getPort();
                 assertThat(exchange(client, port, RetainedStageFileExchange.CLAIM, "unregistered", window)
                         .statusCode()).isEqualTo(403);
-                var returned = reader.dispatch(issued, pointer, authorize, () -> {
+                var returned = reader.dispatch(() -> issued, pointer, authorize, admitted -> {
                     try {
                         var opened = exchange(client, port, RetainedStageFileExchange.CLAIM, "fixture", window);
                         assertThat(opened.statusCode()).isEqualTo(200);

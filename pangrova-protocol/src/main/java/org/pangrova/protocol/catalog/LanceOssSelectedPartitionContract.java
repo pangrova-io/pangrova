@@ -1,23 +1,49 @@
 package org.pangrova.protocol.catalog;
-import org.pangrova.protocol.source.SourceSnapshotCodec;
-import org.pangrova.protocol.source.DataSplitProtoCodec;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 
-import com.google.protobuf.InvalidProtocolBufferException;
-
 /** Shape and bounds of one original, version-pinned OSS Lance page. This is not a Worker or provider grant. */
 @Internal
 public final class LanceOssSelectedPartitionContract {
     private LanceOssSelectedPartitionContract() {}
+
+    /** Detect the required protected projection. This check alone grants no read or mutation authority. */
+    public static boolean isStableTarget(DataSplit split) {
+        return isCandidate(split) && split.getFileDetail().getScanPartition().getExactReadReceipts()
+                .getPhysicalProjectionList().contains(ConnectorTableHandle.STABLE_ROW_ID);
+    }
+
+    /** Require the complete physical read, one original parent, and one shared object-read grant. */
+    public static AcceptedSourceSnapshot requireStableTarget(TaskRequest task) {
+        if (task.getSplitsCount() == 0 || task.getExecutionOptions().getDirectResultOutput()) throw wrongPage();
+        var projection = requireProjection(task);
+        var parent = task.getSplits(0).getFileDetail().getScanPartition().getAcceptedSnapshot();
+        var partitions = new java.util.HashSet<Long>();
+        long bytes = 0;
+        for (var split : task.getSplitsList()) {
+            var partition = split.getFileDetail().getScanPartition();
+            if (!isStableTarget(split) || !parent.equals(partition.getAcceptedSnapshot())
+                    || !split.getSourceId().equals(task.getSplits(0).getSourceId())
+                    || !partitions.add(partition.getPartitionId())) {
+                throw wrongPage();
+            }
+            bytes = Math.addExact(bytes, requireSelection(task, split, projection).objectBytes());
+        }
+        if (bytes > task.getResourceGrant().getObjectStoreReadBytes()) throw wrongPage();
+        return SourceSnapshotCodec.decode(parent, task.getSplits(0).getCatalog());
+    }
 
     public record Selection(AcceptedSourceSnapshot source,
             NativeDatasetReadReceiptCodec.SelectedReadReceipts receipts, long objectBytes) {}
@@ -31,7 +57,12 @@ public final class LanceOssSelectedPartitionContract {
 
     /** The original Dataset page already owns the plan, result route, and immutable resource reservation. */
     public static Selection requirePage(TaskRequest task) {
-        if (task.getTaskKind() != TaskKind.TASK_KIND_READ || task.getSplitsCount() != 1
+        if (task.getSplitsCount() != 1 || isStableTarget(task.getSplits(0))) throw wrongPage();
+        return requireSelection(task, task.getSplits(0), requireProjection(task));
+    }
+
+    private static NativeDatasetReadPlanCodec.PhysicalProjection requireProjection(TaskRequest task) {
+        if (task.getTaskKind() != TaskKind.TASK_KIND_READ
                 || task.hasWorkerLocalCopyInput() || task.hasCdcIngest() || task.hasCompactionStage()
                 || task.getExecutionOptions().hasWrite() || task.getOperatorBindingsCount() != 0
                 || task.getWorkerLocalStorageBindingsCount() != 0 || task.getSubstraitPlan().isEmpty()
@@ -40,7 +71,15 @@ public final class LanceOssSelectedPartitionContract {
                 || task.getResourceGrant().getObjectStoreWriteBytes() != 0) {
             throw wrongPage();
         }
-        var split = task.getSplits(0);
+        try {
+            return NativeDatasetReadPlanCodec.physicalProjection(SubstraitPlanCodec.parse(task.getSubstraitPlan()));
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original Lance OSS selected page plan", malformed);
+        }
+    }
+
+    private static Selection requireSelection(TaskRequest task, DataSplit split,
+            NativeDatasetReadPlanCodec.PhysicalProjection projection) {
         var detail = split.getFileDetail();
         var partition = detail.getScanPartition();
         if (!isCandidate(split) || !split.hasCatalog() || !partition.hasExactReadReceipts()
@@ -59,14 +98,8 @@ public final class LanceOssSelectedPartitionContract {
             throw wrongPage();
         }
         DataSplitProtoCodec.requireStableSplitId(split);
-        try {
-            var projection = NativeDatasetReadPlanCodec.physicalProjection(
-                    SubstraitPlanCodec.parse(task.getSubstraitPlan()));
-            if (!projection.requireSplit(split).equals(partition.getExactReadReceipts().getPhysicalProjectionList())) {
-                throw wrongPage();
-            }
-        } catch (InvalidProtocolBufferException malformed) {
-            throw new IllegalArgumentException("Malformed original Lance OSS selected page plan", malformed);
+        if (!projection.requireSplit(split).equals(partition.getExactReadReceipts().getPhysicalProjectionList())) {
+            throw wrongPage();
         }
         var selected = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
         if (selected.manifest().revision().provider() != StorageType.OSS) throw wrongPage();

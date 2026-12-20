@@ -48,7 +48,8 @@ public final class LanceInitialOssBlobDefinition {
                     && !lance.hasOrdinaryFile() && lance.getDatasetUri().startsWith("oss://")
                     && lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
                     && lance.getExpectedReadVersion() == 0 && !lance.hasBaseSnapshot()
-                    && !lance.getOriginalInputAllocation().hasRetainedMedia();
+                    && !lance.getOriginalInputAllocation().hasRetainedMedia()
+                    && !lance.getOriginalInputAllocation().hasRetainedFile();
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original Lance write binding", malformed);
         }

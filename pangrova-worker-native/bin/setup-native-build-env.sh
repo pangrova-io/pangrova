@@ -853,9 +853,13 @@ build_velox() {
   fi
   "${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" "$PANGROVA_BOOTSTRAP_SCRIPT_DIR/materialize-velox-patch.py" \
     "$VELOX_DIR/_build/release/pangrova-velox-runtime.patch"
+  local registry_inputs
+  registry_inputs="$("${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" \
+    "$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../../pangrova-protocol/tools/function-contracts/generate_execution_selection.py" \
+    --declaration "$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../../pangrova-protocol/src/main/resources/function-contracts/execution-selection.json" \
+    --input-digest-only)"
   cmake -B _build/release -GNinja $CMAKE_LAUNCHER_FLAGS \
-    -DPANGROVA_FUNCTION_SELECTION_TOOLS="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../../pangrova-protocol/tools/function-contracts" \
-    -DPANGROVA_FUNCTION_SELECTION_DECLARATION="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../../pangrova-protocol/src/main/resources/function-contracts/execution-selection.json" \
+    -DFUNCTION_REGISTRY_INPUT_SHA256="$registry_inputs" \
     -DPANGROVA_FUNCTION_SDK_PATCH_FILE="$VELOX_DIR/_build/release/pangrova-velox-runtime.patch" \
     -DPython3_EXECUTABLE="${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3}" \
     -DCMAKE_C_COMPILER="$CC" \

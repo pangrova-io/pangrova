@@ -124,6 +124,11 @@ final class PublishedLanceSchemaOracle {
 
     static BtreeSnapshot observeBtree(DataSource database, String catalog, long version, S3Client s3,
             Path parent, boolean indexed, Map<Long, Long> expectedScores, long probeId) throws Exception {
+        return observeBtree(database, catalog, version, s3, parent, indexed ? 1 : 0, expectedScores, probeId);
+    }
+
+    static BtreeSnapshot observeBtree(DataSource database, String catalog, long version, S3Client s3,
+            Path parent, int segments, Map<Long, Long> expectedScores, long probeId) throws Exception {
         long probeScore = Objects.requireNonNull(expectedScores.get(probeId), "BTree probe must select a known row");
         var root = Files.createDirectory(parent.resolve(Long.toString(version)));
         copySnapshot(database, catalog, version, s3, root);
@@ -137,13 +142,27 @@ final class PublishedLanceSchemaOracle {
                 assert lance.__version__ == "15.0.0"
                 ds = lance.dataset(sys.argv[1])
                 assert ds.version == int(sys.argv[2])
-                indexed = sys.argv[3] == "true"
+                segments = int(sys.argv[3])
+                indexed = segments > 0
                 indices = ds.list_indices()
-                assert len(indices) == int(indexed), indices
+                assert len(indices) == segments, indices
                 if indexed:
-                    index, = indices
-                    assert (index["name"], index["type"], index["fields"]) == ("by_id", "BTree", ["id"]), index
-                    assert set(index["fragment_ids"]) == {f.fragment_id for f in ds.get_fragments()}
+                    assert len({str(index["uuid"]) for index in indices}) == segments
+                    covered = set()
+                    for index in indices:
+                        assert (index["name"], index["type"], index["fields"]) == ("by_id", "BTree", ["id"]), index
+                        ids = set(index["fragment_ids"])
+                        assert ids and not covered.intersection(ids)
+                        covered.update(ids)
+                        if segments == 3:
+                            assert len(ids) == 1
+                            print("BTREE_SEGMENT", index["uuid"], next(iter(ids)))
+                    assert covered == {f.fragment_id for f in ds.get_fragments()}
+                if segments == 3:
+                    for key, score in [(1, 10), (3, 30), (5, 50), (6, None)]:
+                        probe = ds.scanner(columns=["score"], filter=f"id = {key}")
+                        assert "ScalarIndexQuery:" in probe.explain_plan(True)
+                        assert probe.to_table().to_pylist() == ([] if score is None else [{"score": score}])
                 probe_id, probe_score = int(sys.argv[4]), int(sys.argv[5])
                 scan = ds.scanner(columns=["score"], filter=f"id = {probe_id}")
                 plan = scan.explain_plan(True)
@@ -151,10 +170,10 @@ final class PublishedLanceSchemaOracle {
                 assert scan.to_table().to_pylist() == [{"score": probe_score}]
                 print("BTREE_FRAGMENT_COUNT", len(ds.get_fragments()))
                 print("Lance SDK", lance.__version__, plan)
-                """, root.toString(), Long.toString(version), Boolean.toString(indexed),
+                """, root.toString(), Long.toString(version), Integer.toString(segments),
                 Long.toString(probeId), Long.toString(probeScore))
                 .redirectErrorStream(true).redirectOutput(report.toFile()).start();
-        return new BtreeSnapshot(checkedManifest(root, report, process, indexed), observed);
+        return new BtreeSnapshot(checkedManifest(root, report, process, segments > 0), observed);
     }
 
     static Path verifySearch(DataSource database, String catalog, long version, S3Client s3,
@@ -240,6 +259,8 @@ final class PublishedLanceSchemaOracle {
         var scope = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
                 .decode(entry.authorizationScope());
         assertThat(scope.permissions()).anyMatch(permission ->
+                permission.privilege() == org.pangrova.security.api.enums.Privilege.INSERT);
+        assertThat(scope.permissions()).anyMatch(permission ->
                 permission.readMode() == org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ
                 && permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
                 && permission.columns().equals(java.util.Set.of("payload")));
@@ -248,27 +269,49 @@ final class PublishedLanceSchemaOracle {
     static void verifyBlob(DataSource database, String catalog, S3Client s3, Path parent) throws Exception {
         String destination = System.getenv("PANGROVA_LANCE_BLOB_ORACLE_ROOT");
         var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
-        for (long version = 1; version <= 6; version++) {
+        for (long version = 1; version <= 8; version++) {
             copySnapshot(database, catalog, version, s3, Files.createDirectory(output.resolve(Long.toString(version))));
         }
-        verifyTransactions(database, catalog, 1, 6, s3);
+        verifyTransactions(database, catalog, 1, 8, s3);
         try (var connection = database.getConnection(); var query = connection.prepareStatement("""
                 SELECT parent.fingerprint,child.execution_id FROM managed_source_publications parent
                 JOIN managed_source_publications child USING(catalog_name,schema_name,table_name)
                 WHERE parent.catalog_name=? AND parent.schema_name='default' AND parent.table_name='records'
-                    AND parent.published_version IN (4,5) AND child.published_version=parent.published_version+1
+                    AND parent.published_version IN (4,5,6,7) AND child.published_version=parent.published_version+1
                     AND parent.state='ACCEPTED' AND child.state='ACCEPTED'
                 ORDER BY parent.published_version
                 """)) {
             query.setString(1, catalog);
             try (var rows = query.executeQuery()) {
-                for (int copy = 0; copy < 2; copy++) {
+                for (int copy = 0; copy < 4; copy++) {
                     assertThat(rows.next()).isTrue();
                     verifyOriginalMediaHold(database, rows.getString(1), rows.getString(2));
+                    if (copy >= 2) {
+                        verifyInlineCopy(database, rows.getString(1), rows.getString(2), copy == 2);
+                    }
                 }
                 assertThat(rows.next()).isFalse();
             }
         }
+    }
+
+    private static void verifyInlineCopy(DataSource db, String parent, String execution, boolean range)
+            throws Exception {
+        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
+        var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
+        var media = write.getOriginalInputAllocation().getRetainedMedia();
+        assertThat(media.getExecutionId()).isEqualTo(execution);
+        assertThat(media.getSelection().getAcceptedSnapshot()).isEqualTo(write.getBaseSnapshot());
+        assertThat(write.getBaseSnapshot().getMembershipId()).isEqualTo(parent);
+        assertThat(media.getSelection().getStableRowId()).isZero();
+        assertThat(media.getOriginalPlan().getBlobDescriptor().getPlacement())
+                .isEqualTo(org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_INLINE);
+        assertThat(media.getPayload().getRelativePath()).startsWith("data/");
+        assertThat(media.getSelection().getDescriptorObjectsList()).contains(media.getPayload());
+        assertThat(media.getRangeOffset()).isEqualTo(range ? 1 : 0);
+        byte[] expected = HexFormat.of().parseHex(range ? "ff00" : "41ff00");
+        assertThat(media.getRangeLength()).isEqualTo(expected.length);
+        assertThat(media.getRangeSha256().getDigest().toByteArray()).isEqualTo(Sha256Digests.sha256().digest(expected));
     }
 
     static void requireNoUnacceptedBlobStage(DataSource database, String catalog, int last) throws Exception {
@@ -439,6 +482,11 @@ final class PublishedLanceSchemaOracle {
 
     private static void verifyTransactions(DataSource database, String catalog, long before, long last, S3Client s3)
             throws Exception {
+        verifyTransactions(database, catalog, before, last, s3, "fixture-bucket");
+    }
+
+    private static void verifyTransactions(DataSource database, String catalog, long before, long last, S3Client s3,
+            String bucket) throws Exception {
         try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
                 WITH published AS (
                     SELECT p.published_version,p.fingerprint,p.execution_id,p.dataset_uri,
@@ -477,7 +525,7 @@ final class PublishedLanceSchemaOracle {
                     String revision = rows.getString("transaction_version_id");
                     long size = rows.getLong("transaction_size");
                     assertThat(size).isBetween(1L, LIMIT);
-                    try (var object = s3.getObject(r -> r.bucket("fixture-bucket").key(key).versionId(revision))) {
+                    try (var object = s3.getObject(r -> r.bucket(bucket).key(key).versionId(revision))) {
                         assertThat(object.response().versionId()).isEqualTo(revision);
                         var bytes = object.readNBytes(Math.toIntExact(size) + 1);
                         assertThat(bytes).hasSize(Math.toIntExact(size));
@@ -531,7 +579,8 @@ final class PublishedLanceSchemaOracle {
 
     private record SnapshotTarget(String catalog, String table, String bucket, String fingerprint) {}
 
-    static void verifyStageFile(DataSource database, String catalog, String table, String column,
+    static ExactManagedFileReference verifyStageFile(DataSource database, String catalog, String table,
+            String column,
             IndependentStageStorage storage, Path root, FrozenStagePublicationAssertions.Published publication)
             throws Exception {
         var target = new SnapshotTarget(catalog, table, storage.managedBucket(), publication.fingerprint());
@@ -546,6 +595,7 @@ final class PublishedLanceSchemaOracle {
                 var batches = scan.scanBatches()) {
             assertThat(dataset.version()).isEqualTo(version);
             int rows = 0;
+            ExactManagedFileReference selected = null;
             while (batches.loadNextBatch()) {
                 var batch = batches.getVectorSchemaRoot();
                 if (batch.getRowCount() == 0) continue;
@@ -564,8 +614,120 @@ final class PublishedLanceSchemaOracle {
                 assertThat(reference.mimeType()).isEqualTo("application/octet-stream");
                 assertThat(reference.object().size()).isEqualTo(source.bytes());
                 assertThat(reference.object().checksum()).isEqualTo(source.contentSha256());
+                selected = reference;
             }
             assertThat(rows).isEqualTo(1);
+            return Objects.requireNonNull(selected);
+        }
+    }
+
+    static boolean retainedFileCommitted(DataSource db, String execution, String source) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT r.state, pin.released_at
+                FROM write_commit_receipts r
+                LEFT JOIN managed_source_retained_snapshot_pins pin
+                    ON pin.owner_namespace='stage-file-read:' || r.query_id
+                    AND pin.owner_generation=0 AND pin.owner_attempt=? AND pin.fingerprint=?
+                WHERE r.query_id=?
+                """)) {
+            query.setString(1, source);
+            query.setString(2, source);
+            query.setString(3, execution);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return false;
+                assertThat(rows.getString(1)).isEqualTo("COMMITTED");
+                boolean released = rows.getTimestamp(2) != null;
+                assertThat(rows.next()).isFalse();
+                return released;
+            }
+        }
+    }
+
+    static void verifyFileCopy(DataSource db, String catalog, IndependentStageStorage storage, Path root,
+            FrozenStagePublicationAssertions.Published source, String execution, byte[] expected) throws Exception {
+        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
+        var write = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding()).getLance();
+        var allocation = write.getOriginalInputAllocation();
+        assertThat(allocation.hasRetainedFile()).isTrue();
+        assertThat(allocation.hasRetainedMedia()).isFalse();
+        var wire = allocation.getRetainedFile();
+        var held = org.pangrova.protocol.catalog.OriginalRetainedFile.require(wire,
+                execution, ProcessSecurityAuthority.TENANT);
+        var member = source.sources().get(0);
+        assertThat(held.holdId()).isEqualTo("stage-file-read:" + execution);
+        assertThat(held.snapshot().membershipId()).isEqualTo(source.fingerprint());
+        assertThat(held.snapshot().version()).isEqualTo(source.version());
+        assertThat(held.snapshot().membershipId()).isNotEqualTo(write.getBaseSnapshot().getMembershipId());
+        assertThat(held.column()).isEqualTo("attachment");
+        assertThat(held.destination()).isEqualTo("payload");
+        assertThat(held.locatorSha256()).isEqualTo(member.locatorSha256());
+        assertThat(wire.getRevision().getObjectKey()).isEqualTo(member.key());
+        assertThat(wire.getRevision().getVersionId()).isEqualTo(member.version());
+        assertThat(wire.getRevision().getSizeBytes()).isEqualTo(expected.length);
+        assertThat(held.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(expected));
+        var scope = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .decode(entry.authorizationScope());
+        assertThat(scope.permissions()).anyMatch(permission ->
+                permission.privilege() == org.pangrova.security.api.enums.Privilege.INSERT);
+        assertThat(scope.permissions()).anyMatch(permission ->
+                permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
+                && permission.readMode() == org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ
+                && permission.columns().equals(java.util.Set.of("attachment")));
+
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT count(*),bool_or(fingerprint=?),bool_or(fingerprint=?),
+                    bool_and(drained_at IS NOT NULL AND execution_drained_at IS NOT NULL)
+                FROM managed_source_task_read_roots WHERE execution_id=? GROUP BY issuance_event_id
+                """)) {
+            query.setString(1, source.fingerprint());
+            query.setString(2, write.getBaseSnapshot().getMembershipId());
+            query.setString(3, execution);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isEqualTo(2);
+                assertThat(rows.getBoolean(2)).isTrue();
+                assertThat(rows.getBoolean(3)).isTrue();
+                assertThat(rows.getBoolean(4)).isTrue();
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        var journal = new org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal(db);
+        var child = journal.getReceipt(execution).orElseThrow();
+        assertThat(child.publication().publishedVersion()).isEqualTo(2);
+        verifyTransactions(db, catalog, 1, 2, storage.objects(), storage.managedBucket());
+        Files.createDirectory(root);
+        for (int version = 1; version <= 2; version++) {
+            String fingerprint = version == 1 ? write.getBaseSnapshot().getMembershipId() : child.commitFingerprint();
+            var target = new SnapshotTarget(catalog, "records", storage.managedBucket(), fingerprint);
+            var directory = Files.createDirectory(root.resolve(Integer.toString(version)));
+            copySnapshot(db, target, version, storage.objects(), directory);
+            var python = System.getProperty("pangrova.e2e.lance.python", "python3");
+            var report = root.resolve("retained-" + version + ".log");
+            var process = new ProcessBuilder(python, "-I", "-c", """
+                    import hashlib, lance, sys
+                    assert lance.__version__ == "15.0.0"
+                    ds = lance.dataset(sys.argv[1])
+                    version = int(sys.argv[2])
+                    assert ds.version == version and ds.count_rows() == version
+                    assert ds.to_table(columns=['id'])['id'].to_pylist() == [101, 202][:version]
+                    blobs = ds.take_blobs("payload", indices=list(range(version)))
+                    assert len(blobs) == version
+                    for i, blob in enumerate(blobs):
+                        assert blob is not None
+                        try:
+                            data = blob.read()
+                            if i == 0:
+                                assert data == bytes([65, 255, 0])
+                            else:
+                                assert len(data) == int(sys.argv[3])
+                                assert hashlib.sha256(data).hexdigest() == sys.argv[4]
+                            print("Lance", lance.__version__, "version", version, "row", i,
+                                  "bytes", len(data), "sha256", hashlib.sha256(data).hexdigest())
+                        finally:
+                            blob.close()
+                    """, directory.toString(), Integer.toString(version), Integer.toString(expected.length),
+                    held.contentSha256()).redirectErrorStream(true).redirectOutput(report.toFile()).start();
+            checkedManifest(directory, report, process, false);
         }
     }
 

@@ -358,6 +358,27 @@ class NativeStorageScopeResolverTest {
         assertThrows(IllegalArgumentException.class, () -> WorkerNativeStorageTasks.prepare(unsupported, null));
     }
 
+    @Test void directAndMergeVectorsRequireTheSameLivePaimonWarehouse() {
+        var catalog = CATALOG.toBuilder().setConnectorProvider("paimon").build();
+        var storage = NativeStorageScopeResolver.create(catalog, "tenant-a", s3Properties());
+        var split = DataSplit.newBuilder().setConnectorId("paimon").setCatalog(catalog)
+                .setOpaqueLocation("s3://bucket/warehouse/data.parquet");
+        var detail = split.getFileDetailBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET);
+        var direct = detail.getPhysicalFileScanBuilder().getDeletionVectorBuilder();
+        var member = detail.getPaimonBuilder().addLsmLevelsBuilder().addFilesBuilder()
+                .setOpaqueLocation("s3://bucket/warehouse/level.parquet").getScanBuilder().getDeletionVectorBuilder();
+        direct.setOpaqueLocation("s3://bucket/warehouse/primary.dv");
+        member.setOpaqueLocation("s3://bucket/warehouse/level.dv");
+        try (var lease = new CatalogControlLease(() -> {}, storage)) {
+            WorkerNativeStorageTasks.requirePhysicalFiles(split.build(), lease);
+            direct.setOpaqueLocation("s3://bucket/warehouse-other/primary.dv");
+            assertThrows(SecurityException.class, () -> WorkerNativeStorageTasks.requirePhysicalFiles(split.build(), lease));
+            direct.setOpaqueLocation("s3://bucket/warehouse/primary.dv");
+            member.setOpaqueLocation("s3://other/warehouse/level.dv");
+            assertThrows(SecurityException.class, () -> WorkerNativeStorageTasks.requirePhysicalFiles(split.build(), lease));
+        }
+    }
+
     @Test void acceptedPaimonMetadataRedeemsOnlyTheOriginalTableRoot() {
         var split = acceptedPaimonMetadata("tenant-a", "s3://bucket/warehouse/orders");
         var request = acceptedPaimonRequest(split);

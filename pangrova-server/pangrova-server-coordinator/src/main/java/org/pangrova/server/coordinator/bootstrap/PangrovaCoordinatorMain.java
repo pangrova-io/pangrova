@@ -87,13 +87,12 @@ public final class PangrovaCoordinatorMain {
                     .ifPresent(bootstrap::configureBlobFlight);
             release.datasets().publicOssBlobRead().ifPresent(bootstrap::configureOssBlobRest);
             release.datasets().publicOssBlobFlight().ifPresent(bootstrap::configureOssBlobFlight);
-            CoordinatorRetainedStageFileDeployment.load(args,
-                    VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
-                    .ifPresent(bootstrap::configureRetainedStageFileRead);
+            configureRetainedStageFile(args, bootstrap);
             var originalResult = CoordinatorOriginalResultRelease.load(args, coordinatorArtifact);
             originalResult.ifPresent(bootstrap::configureOriginalResultContinuation);
             CoordinatorOriginalAdaptiveRelease.load(args, coordinatorArtifact, originalResult)
                     .ifPresent(bootstrap::configureOriginalAdaptiveContinuation);
+            configureLanceOssStableMutation(args, bootstrap, coordinatorArtifact, release.datasets());
             configureLanceOssOverwrite(args, bootstrap,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
             CoordinatorNativeIndexOutputDeployment.load(args,
@@ -119,6 +118,35 @@ public final class PangrovaCoordinatorMain {
             LOG.error("event=coordinator_startup_failed error={}", e.getMessage(), e);
             System.exit(1);
         }
+    }
+
+    /** The packaged and embedded hosts verify the same retained FILE proof against their running artifact. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void configureRetainedStageFile(String[] args, CoordinatorBootstrap bootstrap)
+            throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
+        CoordinatorRetainedStageFileDeployment.load(args,
+                VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
+                .ifPresent(bootstrap::configureRetainedStageFileRead);
+    }
+
+    private static void configureLanceOssStableMutation(String[] args, CoordinatorBootstrap bootstrap,
+            Path coordinator, TrustedDatasetRelease datasets)
+            throws java.io.IOException, java.security.GeneralSecurityException {
+        var key = VerifiedRoleDeployment.argument(args, "--lance-oss-stable-mutation-trust-key");
+        var manifest = VerifiedRoleDeployment.argument(args, "--lance-oss-stable-mutation-release");
+        if (key.isEmpty() && manifest.isEmpty()) return;
+        if (key.isEmpty() || manifest.isEmpty()) {
+            throw new IllegalArgumentException("Lance OSS stable mutation requires a separate key and release proof");
+        }
+        var reader = datasets.selectedOssPartition().orElseThrow(() ->
+                new IllegalArgumentException("Original OSS mutation requires an independent reader release"));
+        var writer = VerifiedRoleDeployment.verifiedLanceOssStableMutation(
+                key.orElseThrow(), manifest.orElseThrow(), coordinator);
+        if (!reader.acceptance().release().equals(writer.acceptance().release())
+                || !reader.observedArtifacts().equals(writer.observedArtifacts())) {
+            throw new IllegalArgumentException("Original OSS mutation and reader releases differ");
+        }
+        bootstrap.configureLanceOssStableMutation(writer);
     }
 
     private static void configureLanceOssOverwrite(String[] args, CoordinatorBootstrap bootstrap, Path coordinator)

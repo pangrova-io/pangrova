@@ -225,7 +225,7 @@ unsafe fn ordinary_initial_prepare_impl(
         (LanceWriteOperation::Overwrite, true, None)
             if ordinary_replacement_profile(provider, profile as i32) => None,
         (LanceWriteOperation::Update | LanceWriteOperation::Merge, true, Some((ids, _)))
-            if provider == Provider::S3 && ordinary_replacement_profile(provider, profile as i32)
+            if ordinary_replacement_profile(provider, profile as i32)
                 && frozen_rows.is_none() => {
                 let mode = if operation == LanceWriteOperation::Update { Mutation::Update } else { Mutation::Merge };
                 Some((mode, ids))

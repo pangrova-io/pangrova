@@ -113,6 +113,26 @@ class DatasetHistoryMergeClientTest {
     }
 
     @Test
+    void asynchronousAcceptanceRequiresTheExactSignedPendingReceipt() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var valid = mapper.createObjectNode().put("query_id", ID).put("state", "QUEUED")
+                .put("result_disposition", "PENDING");
+        valid.putArray("column_names");
+        var owner = valid.putObject("owner_endpoint").put("coordinator_id", "owner")
+                .put("incarnation", "instance").put("host", "localhost").put("port", 8443)
+                .put("route_ticket", "test-route");
+        assertThat(DatasetHistoryWire.submission(mapper.writeValueAsBytes(valid)).queryId()).isEqualTo(ID);
+        for (var invalid : List.of(valid.deepCopy().put("query_id", ID.toUpperCase(java.util.Locale.ROOT)),
+                valid.deepCopy().put("unexpected", "test"), valid.deepCopy().putNull("column_names"),
+                valid.deepCopy().set("owner_endpoint", owner.deepCopy().put("route_ticket", "a".repeat(4097))),
+                valid.deepCopy().set("owner_endpoint", owner.deepCopy().put("incarnation", 1)),
+                valid.deepCopy().set("owner_endpoint", owner.deepCopy().put("port", "8443")))) {
+            assertThatThrownBy(() -> DatasetHistoryWire.submission(mapper.writeValueAsBytes(invalid)))
+                    .isInstanceOf(PangrovaProtocolException.class).hasMessageNotContaining("test-route");
+        }
+    }
+
+    @Test
     void malformedReceiptCannotConfirmAMerge() throws Exception {
         var mapper = JsonMapperFactory.create();
         var valid = mapper.createObjectNode().put("executionId", ID).put("baseVersion", 2)

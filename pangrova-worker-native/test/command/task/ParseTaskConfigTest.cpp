@@ -18,6 +18,7 @@
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/EmbeddingVectorContract.h"
 #include "command/task/TaskRequestParser.h"
+#include "engine/split/CopyFileCache.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/ExactSourceIdentityFixture.h"
 #include "engine/split/ExactSourceIdentity.h"
@@ -1281,6 +1282,56 @@ TEST(ParseTaskConfigTest, ParsesPinnedPaimonFileManifestAndRejectsMixedSourceKin
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
 }
 
+TEST(ParseTaskConfigTest, RequiresTheOriginalIndexReceiptExclusivelyForPaimonPartitions) {
+  auto request = validRequest();
+  auto* data = addFileSplit(request, proto::FILE_FORMAT_METADATA_AVRO);
+  const std::string manifest = "s3://warehouse/db/orders/manifest/index-manifest-a";
+  const std::string snapshot = "s3://warehouse/db/orders/snapshot/snapshot-7";
+  data->set_connector_id("paimon");
+  data->set_source_id("db.orders$partitions");
+  data->set_source_snapshot(snapshot);
+  data->set_data_object_id(manifest);
+  data->set_opaque_location(manifest);
+  data->set_start_offset(0);
+  data->set_length(256);
+  auto* system = data->mutable_file_detail()->mutable_system_table();
+  system->set_kind(proto::SystemTableSplitDetail::PAIMON_FILES);
+  system->set_snapshot_id(7);
+  system->set_object_sha256(std::string(32, 'b'));
+  auto* context = system->mutable_paimon_files();
+  context->mutable_snapshot()->set_uri(snapshot);
+  context->mutable_snapshot()->set_length(128);
+  context->mutable_snapshot()->set_sha256(std::string(32, 'c'));
+  context->add_schemas()->set_schema_json(R"({"id":0,"fields":[],"partitionDefaultName":"missing"})");
+  auto* index = context->mutable_partition_index();
+  index->mutable_manifest()->set_uri(manifest);
+  index->mutable_manifest()->set_length(256);
+  index->mutable_manifest()->set_sha256(std::string(32, 'b'));
+  index->set_entry_count(1);
+  index->set_range_count(2);
+  auto parsed = parseTaskConfig(serializeRaw(request));
+  ASSERT_EQ(parsed.splits.size(), 1);
+  EXPECT_EQ(parsed.splits.front().system_table_paimon_files_context, context->SerializeAsString());
+
+  data->set_source_id("db.orders$files");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  data->set_source_id("db.orders$partitions");
+  index->mutable_manifest()->set_sha256(std::string(32, 'd'));
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  index->mutable_manifest()->set_sha256(std::string(32, 'b'));
+  index->set_range_count(32769);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  index->set_range_count(2);
+  index->set_snapshot_schema_id(3);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  index->set_snapshot_schema_id(0);
+  system->set_snapshot_id(8);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  system->set_snapshot_id(7);
+  context->add_files()->set_identifier_sha256(std::string(32, 'x'));
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+}
+
 TEST(ParseTaskConfigTest, ParsesPinnedPaimonSnapshotObjectAndRejectsKindDrift) {
   auto request = validRequest();
   auto* data_split = addFileSplit(request, proto::FILE_FORMAT_METADATA_JSON);
@@ -1372,6 +1423,71 @@ TEST(ParseTaskConfigTest, CatalogPaimonSnapshotRequiresOriginalAdmissionAndNoPat
   EXPECT_EQ(parsed.splits.front().system_table_paimon_accepted_json, json);
   EXPECT_EQ(parsed.splits.front().system_table_schema_id, 2);
   EXPECT_FALSE(parsed.splits.front().file_system_config);
+
+  // The manifest lane shares only the accepted snapshot identity. It also needs
+  // the exact provider version, a separate relation and the admitted S3 scope.
+  auto original = request;
+  auto* item = original.mutable_splits(0);
+  auto* detail = item->mutable_file_detail();
+  detail->set_file_format(proto::FILE_FORMAT_METADATA_AVRO);
+  item->set_source_id("lakehouse.db.orders$files");
+  item->set_opaque_location("s3://bucket/warehouse/orders/manifest/manifest-a");
+  item->set_length(1234);
+  auto* source = detail->mutable_system_table();
+  source->set_kind(proto::SystemTableSplitDetail::PAIMON_ACCEPTED_FILES);
+  source->set_object_sha256(std::string(32, 'm'));
+  auto* manifest = source->mutable_paimon_files();
+  manifest->set_read_schema_id(2);
+  manifest->mutable_snapshot()->set_uri(locator);
+  manifest->mutable_snapshot()->set_length(json.size());
+  manifest->mutable_snapshot()->set_sha256(digest);
+  auto* schema = manifest->add_schemas();
+  schema->set_schema_id(2);
+  schema->set_schema_json(R"({"id":2,"fields":[]})");
+  auto* selected = manifest->add_files();
+  selected->set_identifier_sha256(std::string(32, 'x'));
+  selected->set_file_uri("s3://bucket/warehouse/orders/bucket-0/file.parquet");
+  auto* object = source->mutable_paimon_accepted_snapshot()->mutable_manifest_revision();
+  object->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
+  object->set_object_key("warehouse/orders/manifest/manifest-a");
+  object->set_version_id("original-version");
+  object->set_size_bytes(1234);
+  std::string framed;
+  for (const auto value : std::array<std::string_view, 11>{"pangrova-object-route-v1",
+      "paimon-retained-source-v1", "S3", "bucket", "warehouse/orders", "http://127.0.0.1:9000",
+      "test-region", "warehouse/orders", "true", "", ""}) {
+    for (int shift : {24, 16, 8, 0}) framed.push_back(static_cast<char>((value.size() >> shift) & 0xff));
+    framed.append(value);
+  }
+  object->set_scope_sha256(sha256(framed));
+  auto seal = [&]() {
+    item->set_data_object_id("paimon-manifest:" + toHex(sha256(source->SerializeAsString())));
+    item->set_split_id(toHex(sha256(item->connector_id() + '\0' + item->source_id() + '\0' +
+        item->source_snapshot() + '\0' + item->data_object_id() + '\0' + item->opaque_location() + '\0' +
+        "0" + '\0' + "1234")));
+  };
+  seal();
+  EXPECT_THROW(taskConfigFromRequest(original), std::runtime_error);
+  const auto qualified = taskConfigFromRequest(original, admission);
+  ASSERT_EQ(qualified.splits.size(), 1);
+  ASSERT_NE(qualified.splits.front().exact_source, nullptr);
+  EXPECT_FALSE(qualified.splits.front().file_system_config);
+  object->set_version_id("new-version");
+  EXPECT_THROW(taskConfigFromRequest(original, admission), std::invalid_argument);
+  object->set_version_id("original-version");
+  object->set_scope_sha256(std::string(32, 'x'));
+  seal();
+  EXPECT_THROW(taskConfigFromRequest(original, admission), std::invalid_argument);
+  object->set_scope_sha256(sha256(framed));
+  item->set_source_id("lakehouse.db.orders$partitions");
+  seal();
+  EXPECT_THROW(taskConfigFromRequest(original, admission), std::runtime_error);
+  schema->set_schema_json(R"({"id":2,"fields":[],"partitionDefaultName":"missing"})");
+  seal();
+  EXPECT_TRUE(taskConfigFromRequest(original, admission).splits.front().exact_source);
+  manifest->mutable_snapshot()->set_sha256(std::string(32, 'z'));
+  seal();
+  EXPECT_THROW(taskConfigFromRequest(original, admission), std::runtime_error);
 
   accepted->set_table_root("s3://other/warehouse/orders");
   EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
@@ -1567,6 +1683,20 @@ TEST(ParseTaskConfigTest, ParsesPaimonAndOrcDetails) {
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
 }
 
+void bindPaimonVectorStorage(proto::TaskRequest& request, proto::DataSplit& data) {
+  auto* catalog = data.mutable_catalog();
+  catalog->set_connector_provider("paimon");
+  catalog->set_catalog_name("lakehouse");
+  catalog->set_catalog_incarnation_id("catalog-incarnation-1");
+  catalog->set_catalog_revision(7);
+  catalog->mutable_configuration_fingerprint()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'c'));
+  auto* storage = request.add_worker_local_storage_bindings();
+  *storage->mutable_catalog() = *catalog;
+  storage->set_tenant_id(request.security().tenant_id());
+  storage->set_warehouse_uri("/data");
+}
+
 TEST(ParseTaskConfigTest, RetainsPaimonDeletionReferenceWithoutSerializingParquetSplit) {
   auto request = validRequest();
   auto* data_split = addFileSplit(request);
@@ -1581,11 +1711,13 @@ TEST(ParseTaskConfigTest, RetainsPaimonDeletionReferenceWithoutSerializingParque
   auto* scan = detail->mutable_physical_file_scan();
   scan->set_physical_rows(100);
   auto* deletion = scan->mutable_deletion_vector();
-  deletion->set_opaque_location("/delete/positions.dv");
+  deletion->set_opaque_location("/data/delete/positions.dv");
   deletion->set_byte_length(512);
   deletion->set_byte_offset(32);
   deletion->set_physical_rows(100);
 
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
+  bindPaimonVectorStorage(request, *data_split);
   const auto config = parseTaskConfig(serializeRaw(request));
 
   ASSERT_EQ(config.splits.size(), 1U);
@@ -1595,6 +1727,60 @@ TEST(ParseTaskConfigTest, RetainsPaimonDeletionReferenceWithoutSerializingParque
   EXPECT_EQ(parsed.deletion_vector->SerializeAsString(), deletion->SerializeAsString());
   EXPECT_TRUE(parsed.lance_read_unit.empty());
   EXPECT_FALSE(parsed.index_hints);
+  EXPECT_EQ(parsed.paimon_vector_deadline_epoch_ms, request.deadline_epoch_ms());
+  EXPECT_EQ(parsed.storage_binding, request.worker_local_storage_bindings(0).SerializeAsString());
+  deletion->set_opaque_location("/delete/positions.dv");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
+}
+
+TEST(ParseTaskConfigTest, PaimonMergeMemberInheritsOriginalDeadlineWithoutTopLevelVector) {
+  auto request = validRequest();
+  auto* data = addFileSplit(request);
+  data->set_connector_id("paimon");
+  data->set_start_offset(0);
+  bindPaimonVectorStorage(request, *data);
+  auto* paimon = data->mutable_file_detail()->mutable_paimon();
+  paimon->mutable_merge_policy();
+  paimon->set_read_mode(proto::PAIMON_READ_MODE_PRIMARY_KEY);
+  paimon->set_merge_engine(proto::PAIMON_MERGE_ENGINE_DEDUPLICATE);
+  paimon->set_changelog_producer(proto::PAIMON_CHANGELOG_PRODUCER_NONE);
+  paimon->set_needs_merge(true);
+  paimon->add_primary_keys("id");
+  auto* level = paimon->add_lsm_levels();
+  auto* primary = level->add_files();
+  primary->set_opaque_location(data->opaque_location());
+  primary->set_file_format(proto::FILE_FORMAT_PARQUET);
+  primary->set_file_size(data->length());
+  primary->mutable_scan()->set_physical_rows(3);
+  primary->mutable_scan()->set_row_end(3);
+  primary->mutable_scan()->mutable_schema_evolution();
+  auto* other = level->add_files();
+  *other = *primary;
+  other->set_file_format(proto::FILE_FORMAT_LANCE);
+  other->set_opaque_location("/data/l1.lance");
+  auto* deletion = other->mutable_scan()->mutable_deletion_vector();
+  deletion->set_opaque_location("/data/delete/positions.dv");
+  deletion->set_byte_length(24);
+  deletion->set_physical_rows(3);
+  const auto config = parseTaskConfig(serializeRaw(request));
+  const auto& parsed = config.splits.front();
+  EXPECT_FALSE(parsed.deletion_vector);
+  ASSERT_TRUE(parsed.paimon);
+  ASSERT_TRUE(parsed.paimon->lsm_levels.front().files.at(1).deletion_vector);
+  EXPECT_EQ(parsed.paimon_vector_deadline_epoch_ms, request.deadline_epoch_ms());
+  EXPECT_EQ(parsed.storage_binding, request.worker_local_storage_bindings(0).SerializeAsString());
+  other->set_file_format(proto::FILE_FORMAT_PARQUET);
+  other->set_opaque_location("/data/l1.parquet");
+  const auto parquet = parseTaskConfig(serializeRaw(request));
+  const auto& member = parquet.splits.front().paimon->lsm_levels.front().files.at(1);
+  ASSERT_TRUE(member.deletion_vector);
+  EXPECT_EQ(member.deletion_vector->SerializeAsString(), deletion->SerializeAsString());
+  EXPECT_TRUE(member.lance_read_unit.empty());
+  other->mutable_scan()->set_row_start(1);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
+  other->mutable_scan()->set_row_start(0);
+  deletion->set_opaque_location("/other/positions.dv");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
 }
 
 TEST(ParseTaskConfigTest, ParsesCanonicalLanceSplit) {
@@ -2937,6 +3123,16 @@ TEST(ParseTaskConfigTest, VerifiedCopyBindsOnlyExecutionConfigAndDeductsPreNativ
   ASSERT_EQ(config.splits.size(), 1);
   EXPECT_EQ(config.splits.front().file_path, "/tmp/copy-scan-private/source.parquet");
   EXPECT_EQ(config.splits.front().expected_file_sha256, std::string(32, 'h'));
+  const auto cacheIds = pangrova::split::copyFileCacheIds(config.splits.front(), config.tenant_id);
+  ASSERT_TRUE(cacheIds.has_value());
+  EXPECT_FALSE(pangrova::split::copyFileCacheIds(config.splits.front(), "other-tenant"));
+  auto changed = request;
+  changed.mutable_copy_source_staging_command_sha256()->set_digest(std::string(32, 'z'));
+  const auto changedConfig = parseTaskConfig(serializeRaw(changed));
+  const auto changedIds = pangrova::split::copyFileCacheIds(changedConfig.splits.front(), changedConfig.tenant_id);
+  ASSERT_TRUE(changedIds.has_value());
+  EXPECT_NE(cacheIds->file, changedIds->file);
+  EXPECT_NE(cacheIds->group, changedIds->group);
   EXPECT_EQ(config.resource_limit.max_object_store_read_bytes, 10000);
   EXPECT_EQ(request.SerializeAsString(), encoded);
 }

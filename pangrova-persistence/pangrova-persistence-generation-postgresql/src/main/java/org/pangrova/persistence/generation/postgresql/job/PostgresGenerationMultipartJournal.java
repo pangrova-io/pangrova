@@ -18,6 +18,7 @@ import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.persistence.generation.api.exception.GenerationStorageException;
 import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal;
 import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority;
 import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
@@ -34,6 +35,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
@@ -113,7 +115,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
     @Override
     public State recordUpload(GenerationLease lease, int ordinal, String originalUploadId, Instant now) {
         Objects.requireNonNull(originalUploadId);
-        return current(lease, now, (connection, context) -> {
+        return acknowledge(lease, ordinal, now, Optional.empty(), (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
             if (state.uploadId().filter(originalUploadId::equals).isPresent()) return state;
             requirePhase(state, MultipartPhase.INITIATING);
@@ -137,7 +139,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
     @Override
     public State recordPart(GenerationLease lease, int ordinal, String uploadId, Part original, Instant now) {
         Objects.requireNonNull(original);
-        return current(lease, now, (connection, context) -> {
+        return acknowledge(lease, ordinal, now, Optional.of(original), (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
             requireUpload(state, uploadId);
             if (original.number() <= state.acknowledgedParts()) {
@@ -214,7 +216,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
     public State recordCompletion(GenerationLease lease, int ordinal, String uploadId,
             Completion original, Instant now) {
         Objects.requireNonNull(original);
-        return current(lease, now, (connection, context) -> {
+        return acknowledge(lease, ordinal, now, Optional.empty(), (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
             requireUpload(state, uploadId);
             if (state.completion().filter(original::equals).isPresent()) return state;
@@ -227,7 +229,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
     @Override
     public State recordVerified(GenerationLease lease, int ordinal, Verification original, Instant now) {
         Objects.requireNonNull(original);
-        return current(lease, now, (connection, context) -> {
+        return acknowledge(lease, ordinal, now, Optional.empty(), (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
             requirePhase(state, MultipartPhase.COMPLETED);
             var expected = context.contract().multipartRevision(state.targetUri(),
@@ -263,7 +265,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
 
     @Override
     public State recordAbort(GenerationLease lease, int ordinal, String uploadId, Instant now) {
-        return current(lease, now, (connection, context) -> {
+        return acknowledge(lease, ordinal, now, Optional.empty(), (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
             requireUpload(state, uploadId);
             if (state.phase() == MultipartPhase.ABORTED) return state;
@@ -462,6 +464,44 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
         if (!state.uploadId().filter(uploadId::equals).isPresent()) {
             throw new IllegalStateException("Multipart ACK differs from original upload");
         }
+    }
+
+    /** A lost PostgreSQL COMMIT reply must not cause another provider operation or journal mutation. */
+    private State acknowledge(GenerationLease lease, int ordinal, Instant now, Optional<Part> originalPart,
+            JournalWork<State> mutation) {
+        var recorded = new AtomicReference<State>();
+        try {
+            return current(lease, now, (connection, context) -> {
+                State result = mutation.execute(connection, context);
+                recorded.set(result);
+                return result;
+            });
+        } catch (GenerationStorageException uncertain) {
+            State expected = recorded.get();
+            if (expected == null || Thread.currentThread().isInterrupted()
+                    || !(uncertain.getCause() instanceof SQLException sql) || !ambiguous(sql.getSQLState())) {
+                throw uncertain;
+            }
+            // Reacquire job, page and authority locks on a new connection. Never infer a part's ETag
+            // from the cursor count, even when every field of the transfer itself matches.
+            Instant observedAt = Instant.now();
+            return current(lease, observedAt.isAfter(now) ? observedAt : now, (connection, context) -> {
+                var observed = requireState(connection, lease, ordinal);
+                if (!expected.equals(observed)) throw uncertain;
+                if (originalPart.isPresent() && !originalPart.equals(
+                        part(connection, lease, ordinal, originalPart.orElseThrow().number()))) {
+                    throw uncertain;
+                }
+                if (!Instant.now().isBefore(lease.expiresAt())) {
+                    throw new IllegalStateException("Multipart receipt observation outlived its original lease");
+                }
+                return observed;
+            });
+        }
+    }
+
+    private static boolean ambiguous(String state) {
+        return "08006".equals(state) || "08007".equals(state) || "40003".equals(state);
     }
 
     private <T> T current(GenerationLease lease, Instant now, JournalWork<T> work) {

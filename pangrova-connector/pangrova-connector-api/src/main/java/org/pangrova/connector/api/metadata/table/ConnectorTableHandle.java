@@ -13,6 +13,8 @@ import org.pangrova.common.api.annotation.Experimental;
  */
 @Experimental
 public interface ConnectorTableHandle {
+    /** Protected logical identity on an admitted stable-row scan, separate from the physical file address. */
+    String STABLE_ROW_ID = "$pangrova$stable_row_id";
 
     /** Whether this exact publication can serve a logical media selection without exposing physical addresses. */
     default boolean supportsBlobWindow(String column, long stableRowId) {

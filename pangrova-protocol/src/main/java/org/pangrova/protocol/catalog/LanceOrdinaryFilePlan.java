@@ -3,7 +3,6 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.protocol.write.NativeDatasetSchemaProfiles;
 import org.pangrova.protocol.write.OrdinaryDatasetVectorColumns;
 
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
@@ -68,6 +67,14 @@ public final class LanceOrdinaryFilePlan {
         }
         requireBaseManifest(binding, file.build());
         return file.build();
+    }
+
+    /** Reopen the same provider, object path, version, bytes and scope before private Worker selection. */
+    public static void requireStableMutationParent(LanceWriteBinding binding) {
+        if (!LanceOrdinaryPublication.updatesStableRows(binding.getOperation()) || !binding.hasOrdinaryFile()) {
+            throw new IllegalArgumentException("Stable mutation requires an ordinary file parent");
+        }
+        requireBaseManifest(binding, binding.getOrdinaryFile());
     }
 
     private static void requireBaseManifest(LanceWriteBinding binding, OrdinaryDatasetFileIssuance file) {
@@ -249,8 +256,11 @@ public final class LanceOrdinaryFilePlan {
         }
         if ("UPDATE".equals(mode) || "MERGE".equals(mode)) {
             return binding.getExpectedReadVersion() > 0
-                    && StorageObjectScope.remoteProvider(binding.getDatasetUri()).filter(StorageType.S3::equals)
-                            .isPresent()
+                    && StorageObjectScope.remoteProvider(binding.getDatasetUri()).isPresent()
+                    && (!binding.getDatasetUri().startsWith("oss://") || binding.hasBaseSnapshot()
+                            && binding.getDatasetUri().equals(binding.getBaseSnapshot().getDatasetUri())
+                            && binding.getBaseSnapshot().getVersion() == binding.getExpectedReadVersion()
+                            && binding.getBaseSnapshot().getExactRevisionScopeSha256().size() == 32)
                     && binding.getSchemaProfile() == LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_STANDARD
                     && binding.getOperation() == ("UPDATE".equals(mode)
                             ? LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE

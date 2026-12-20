@@ -1,7 +1,7 @@
 #pragma once
 
 #include "engine/resource/OrdinaryFileProviderSession.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceOriginalReadOwners.h"
 #include "lance/LanceStorageContext.h"
 
@@ -33,7 +33,7 @@ inline LanceCOrdinaryRewriteTask* openOrdinaryMaintenanceReads(
     auto authority = std::make_shared<const LanceStorageContext>(storage.SerializeAsString());
     LanceOriginalReadOwners readers(source, members, storage, source.tenant_id(), lease, deadline,
         Lease::Deadline::max(), [authority, storage, source](const auto& receipt) {
-          return resource::openScopedS3RetainedReader(authority->get(), source, receipt, storage, storage.tenant_id());
+          return openRetainedS3Reader(authority->get(), source, receipt, storage, storage.tenant_id());
         });
     auto slots = readers.slots();
     if (btree) {

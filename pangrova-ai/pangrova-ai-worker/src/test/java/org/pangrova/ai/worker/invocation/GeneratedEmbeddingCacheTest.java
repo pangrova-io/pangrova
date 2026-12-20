@@ -112,8 +112,16 @@ class GeneratedEmbeddingCacheTest {
                     var model = task.getOperatorBindings(0);
                     var inputs = List.of(arguments(model, "one"), arguments(model,
                             snapshot.equals("3") ? "different" : "two"));
-                    var values = new WorkerAiCallbackScope().call(CanonicalTaskRequests.callbackFor(task).toByteArray(),
+                    var costs = new org.pangrova.function.api.runtime.FunctionCallbackCosts();
+                    var values = new WorkerAiCallbackScope().call(
+                            CanonicalTaskRequests.callbackFor(task).toByteArray(), costs,
                             () -> function.invokeBatch(inputs));
+                    assertThat(costs.governed()).isTrue();
+                    if (snapshot.equals("2")) {
+                        assertThat(costs.transportNanos()).isZero();
+                    } else {
+                        assertThat(costs.transportNanos()).isPositive();
+                    }
                     assertThat(values).extracting(value -> ((ColumnValue.VectorValue) value).value()[0])
                             .containsExactly(1f, 2f);
                     assertThat(calls).hasValue(snapshot.equals("3") ? 2 : 1);

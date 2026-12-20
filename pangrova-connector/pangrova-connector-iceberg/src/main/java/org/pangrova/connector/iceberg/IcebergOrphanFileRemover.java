@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.cache.CacheEvictionListener;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.ManifestFile;
@@ -58,18 +59,25 @@ final class IcebergOrphanFileRemover {
 
     static SweepResult sweep(Table table, SupportsPrefixOperations prefixIO, long olderThanMs, String tableName,
             boolean dryRun, CacheEvictionListener listener) {
+        return sweep(table, prefixIO, olderThanMs, tableName, dryRun, listener, () -> {});
+    }
+
+    static SweepResult sweep(Table table, SupportsPrefixOperations prefixIO, long olderThanMs, String tableName,
+            boolean dryRun, CacheEvictionListener listener, Runnable requireAuthority) {
+        requireAuthority.run();
         try (var reachable = new IcebergReachablePaths(table.location())) {
             collectReachableFiles(table, reachable);
             reachable.seal();
-            return sweepMarked(table, prefixIO, olderThanMs, tableName, dryRun, listener, reachable);
+            return sweepMarked(table, prefixIO, olderThanMs, tableName, dryRun, listener, reachable,
+                    requireAuthority);
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg reachability operation incomplete for " + tableName, failure);
         }
     }
 
     private static SweepResult sweepMarked(Table table, SupportsPrefixOperations prefixIO, long olderThanMs,
-            String tableName, boolean dryRun, CacheEvictionListener listener, IcebergReachablePaths reachable)
-            throws IOException {
+            String tableName, boolean dryRun, CacheEvictionListener listener, IcebergReachablePaths reachable,
+            Runnable requireAuthority) throws IOException {
         long orphanCount = 0;
         long deletedCount = 0;
         long deletedBytes = 0;
@@ -77,7 +85,9 @@ final class IcebergOrphanFileRemover {
         // A failed mutation has an uncertain provider outcome: never count it or replay it here.
         // Keep completed cache hints even if a later delete or listing page fails.
         try (var hints = new RemovedFileHints(listener)) {
-            for (FileInfo fileInfo : prefixIO.listPrefix(table.location())) {
+            String root = table.location();
+            String directory = root.endsWith("/") ? root : root + "/";
+            for (FileInfo fileInfo : prefixIO.listPrefix(directory)) {
                 scannedCount++;
                 if (fileInfo.createdAtMillis() >= olderThanMs) {
                     continue;
@@ -86,10 +96,12 @@ final class IcebergOrphanFileRemover {
                 if (reachable.contains(canonicalize(location))) {
                     continue;
                 }
+                requireChild(root, location, dryRun);
                 orphanCount++;
                 if (dryRun) {
                     continue;
                 }
+                requireAuthority.run();
                 try {
                     prefixIO.deleteFile(location);
                 } catch (RuntimeException failure) {
@@ -103,6 +115,33 @@ final class IcebergOrphanFileRemover {
             }
         }
         return new SweepResult(scannedCount, orphanCount, deletedCount, deletedBytes);
+    }
+
+    /** A catalog-wide FileIO or an object prefix listing is not a table deletion grant. */
+    private static void requireChild(String root, String location, boolean dryRun) throws IOException {
+        if (StorageObjectScope.remoteProvider(root).isPresent()) {
+            StorageObjectScope.object(java.net.URI.create(root).getScheme(), root, location);
+            return;
+        }
+        var base = new org.apache.hadoop.fs.Path(root).toUri();
+        var file = new org.apache.hadoop.fs.Path(location).toUri();
+        String scheme = base.getScheme() == null ? "file" : base.getScheme();
+        String fileScheme = file.getScheme() == null ? "file" : file.getScheme();
+        String prefix = base.getPath().replaceAll("/+$", "") + "/";
+        if (!scheme.equals(fileScheme) || !java.util.Objects.equals(base.getAuthority(), file.getAuthority())
+                || !file.getPath().startsWith(prefix) || file.getPath().length() == prefix.length()
+                || !prefix.startsWith("/") || prefix.equals("/")) {
+            throw new IllegalArgumentException("Iceberg orphan candidate is outside the original table directory");
+        }
+        if (!dryRun && scheme.equals("file") && base.getAuthority() == null) {
+            var selected = java.nio.file.Path.of(file.getPath());
+            var expected = java.nio.file.Path.of(base.getPath()).toRealPath()
+                    .resolve(file.getPath().substring(prefix.length()));
+            if (!selected.toRealPath().equals(expected)
+                    || !java.nio.file.Files.isRegularFile(selected, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                throw new IllegalArgumentException("Iceberg orphan candidate is not a direct table file");
+            }
+        }
     }
 
     /** Cache hints are best effort, not physical delete receipts. */
@@ -200,6 +239,9 @@ final class IcebergOrphanFileRemover {
     private static String canonicalize(String path) {
         if (path == null) {
             return null;
+        }
+        if (path.startsWith("file:///")) {
+            return path.substring("file://".length());
         }
         int schemeIdx = path.indexOf("://");
         if (schemeIdx > 0) {

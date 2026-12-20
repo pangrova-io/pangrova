@@ -115,6 +115,57 @@ class IcebergOrphanFileRemoverTest {
     }
 
     @Test
+    void prefixListingCannotAuthorizeAnotherTableOrUnmarkAnAliasedMetadataPath() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString());
+                var hadoopIO = new HadoopFileIO(new Configuration())) {
+            var table = createTable(catalog, "protected_table");
+            var directory = localPath(table.location());
+            var foreign = Files.createDirectories(directory.resolveSibling("protected_table_history"));
+            var data = Files.writeString(foreign.resolve("retained.parquet"), "retained");
+            var metadata = directory.resolve("metadata/version-hint.text");
+            var io = new PrefixFileIO(hadoopIO) {
+                @Override public Iterable<FileInfo> listPrefix(String prefix) {
+                    assertThat(prefix).endsWith("/");
+                    return List.of(new FileInfo(metadata.toUri().toString(), 1, 0),
+                            new FileInfo(data.toString(), 8, 0));
+                }
+
+                @Override public void deleteFile(String path) {
+                    throw new AssertionError("Neither reachable metadata nor a sibling table can be deleted");
+                }
+            };
+            assertThatThrownBy(() -> IcebergOrphanFileRemover.sweep(table, io, 1, table.name()))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("outside the original table");
+            assertThat(metadata).exists();
+            assertThat(data).exists();
+        }
+    }
+
+    @Test
+    void retiredLeaseStopsTheNextDeleteInTheSameListing() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString());
+                var hadoopIO = new HadoopFileIO(new Configuration())) {
+            var table = createTable(catalog, "retired_lease");
+            var root = Files.createDirectories(localPath(table.location()).resolve("data"));
+            var first = Files.writeString(root.resolve("first.parquet"), "old");
+            var second = Files.writeString(root.resolve("second.parquet"), "old");
+            var io = new PrefixFileIO(hadoopIO) {
+                @Override public Iterable<FileInfo> listPrefix(String prefix) {
+                    return List.of(new FileInfo(first.toString(), 3, 0), new FileInfo(second.toString(), 3, 0));
+                }
+            };
+            assertThatThrownBy(() -> IcebergOrphanFileRemover.sweep(table, io, 1, table.name(), false,
+                    org.pangrova.connector.api.cache.CacheEvictionListener.NOOP, () -> {
+                        if (!Files.exists(first)) throw new IllegalStateException("lease retired");
+                    })).hasMessageContaining("lease retired");
+            assertThat(first).doesNotExist();
+            assertThat(second).exists();
+        }
+    }
+
+    @Test
     void midSweepFailurePreservesAcknowledgedHintPagesAndStopsFurtherDeletes() throws Exception {
         HadoopTestGuard.assumeHadoopCompatible();
         try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString());

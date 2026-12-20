@@ -4,5 +4,6 @@ package org.pangrova.server.bootstrap.enums;
 public enum ScalarReadKind {
     SINGLE,
     EXACT_TWO,
+    EXACT_THREE,
     EXACT_TWO_RESIDUAL
 }

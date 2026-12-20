@@ -84,10 +84,15 @@ public record GcCoordinatorReport(Map<GcDomain, DomainObservation> observations,
         return counts(GcDomain.SNAPSHOT).collected();
     }
 
+    /** Exact export revisions confirmed absent after a delete request. */
+    public int datasetArtifactsReclaimed() {
+        return counts(GcDomain.DATASET).collected();
+    }
+
     /** Total work units reported collected by domain delegates, not object-byte counts. */
     public long totalReclaimed() {
         return (long) indexOrphaned() + indexPurged() + materializationCollected()
-                + filesReclaimed() + snapshotsExpired();
+                + filesReclaimed() + snapshotsExpired() + datasetArtifactsReclaimed();
     }
 
     public Duration duration() {

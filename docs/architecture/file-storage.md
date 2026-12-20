@@ -213,6 +213,16 @@ cmake --build . --target pangrova_oss_dwio_qualification
 
 The S3 tests verify signed multipart requests, completion and abort. The
 archive test also reopens the original version through the filesystem ABI.
+Iceberg, Paimon and FILE open their signed S3 versions directly through this
+ABI. The Lance reader additionally checks the accepted manifest and SDK
+authority before handing its version handle to the same range reader.
+
+An ordinary Paimon deletion vector has a different read contract. The Worker
+opens the scoped file once through the shared Native filesystem. It keeps the
+same local file handle or requires the ETag observed by HEAD on each S3 range
+and checks the response identity, size and bounds. Reads are limited to 8 MiB
+per call. An ordinary observation carries no historical authority. A retained
+deletion vector must use its accepted provider revision and task read grant.
 The fixture supplies its private CA to the C++ SDK and sets
 `PANGROVA_NATIVE_S3_CA_BUNDLE` for the packaged reader in the child process.
 The OSS tests cover signed versioned reads, uploads, readback, cancellation
@@ -743,6 +753,37 @@ This is a private Stage proof reader, not a row-serving route. A production
 managed FILE reader must still have positive accepted table/snapshot
 membership, current query authorization and a retained reader lifecycle.
 No public managed-provider eligibility, Native or physical GC is enabled.
+
+For an accepted managed FILE snapshot, the private query host reserves a
+reverse-control slot before pinning the source or journaling a physical read.
+An overload rejection therefore creates no undrainable task. A slot covers
+the original Worker exchange and the final authorization check. Returning it
+does not release the snapshot hold. Fenced retirement requires the physical
+drain evidence for every issued read.
+
+### Copy one held FILE into a managed Lance Blob
+
+A trusted host with the independently qualified FILE reader can call
+`EmbeddedCoordinator.submitRetainedStageFileInsert` for one S3 APPEND.
+The host supplies authentication, the source table, accepted version and
+membership, the managed FILE column and its opaque exact value. The target
+must be a different managed S3 Lance table in the same tenant. The INSERT
+uses target column order and a single source-free SELECT. The destination
+Blob uses `ROW(data => CAST(NULL AS VARBINARY), uri => CAST(NULL AS VARCHAR))`.
+Other fields must be literals or cast literals. Public SQL and HTTP callers
+cannot select this private path.
+
+The Coordinator resolves the exact historical publication inside the write
+query and requires unmasked SELECT on the source column, permission to read
+raw values and INSERT on the target. A single task owns both the source
+and the accepted target parent. The selected object must be nonempty and
+at most 8 MiB. The read budget covers the complete immutable version and
+spill must cover that version plus the original Arrow allocation. The
+Worker checks the signed locator with its installed keys. The catalog
+checks the actual issued task, held snapshot and exact Stage publication
+again before accepting the candidate. The source hold follows physical
+task retirement, including after a lost response. The API accepts no
+provider URL, range, storage credentials or replacement locator.
 
 ### Canonical exact FILE row projection
 

@@ -147,6 +147,12 @@ from the original task journal. It compares the committed upload, part, completi
 with the evidence it sent. Missing or conflicting records stop the transfer. The Worker never
 repeats the provider write or a journal mutation to resolve a lost response.
 
+If PostgreSQL loses the commit reply for a receipt, the Coordinator reopens the original
+attempt under its current authorization and unexpired lease. The full recorded state must
+match. For each part it also checks the original part number, length and ETag. This includes
+receipts for confirmed aborts. An upload, part or completion whose provider response never
+arrived stays unresolved until the original evidence is available.
+
 Chunks larger than 8 MiB use the journal and an independent read of the completed version.
 For S3 the Worker submits each acknowledged ETag and CRC32 in part order. After a restart it
 recomputes the CRC32 from the original spool and validates the full digest before completion.

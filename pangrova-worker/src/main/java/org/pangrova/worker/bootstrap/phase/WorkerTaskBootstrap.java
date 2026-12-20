@@ -180,7 +180,8 @@ public final class WorkerTaskBootstrap {
                     refs.nativeCapabilityInventory());
             ordinaryFileOwner.installLanceOssSelectedRead(
                     new org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask(
-                            tm.currentAdmissionOwner(), role, actual));
+                            tm.currentAdmissionOwner(), role, actual, config.workerId(),
+                            refs.originalOssMutationQualification()));
         });
         configureTaskManager(config, refs, tm, ownership);
         registerNativeWriter(refs);

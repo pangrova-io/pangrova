@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
@@ -46,6 +47,9 @@ public interface PaimonServingCatalog {
 
     /** Exact publication qualification for the retained history lane. Ordinary reads do not qualify it. */
     default boolean supportsSnapshotHistory(Selected boundary) { return false; }
+
+    /** Manifest metadata has independently signed placement scopes for FILES and PARTITIONS. */
+    default boolean supportsManifestMetadata(Selected boundary, MetadataTableKind kind) { return false; }
 
     /** Independent registered Native role; original publication permissions continue to be checked separately. */
     default boolean supportsOssLogicalRead(PaimonOssLogicalReadSource source) { return false; }

@@ -758,6 +758,10 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                         materializationScan(queryContext)),
                 result -> result.splits().size());
         List<QuerySplit> splits = fetched.splits();
+        for (var split : splits) {
+            NativePartitionReadPlanner.requireOssMutationOwner(
+                    state.queryId(), outputStage, queryContext, split.data());
+        }
         long planEpoch = Math.addExact(generation, 1L);
         var probeFilter = state.filterForProbe(plan.stageId());
         if (probeFilter != null) {

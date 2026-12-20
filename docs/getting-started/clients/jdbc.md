@@ -96,9 +96,45 @@ try (var files = nativeConnection.files(workerConfig)) {
 }
 ```
 
+A [confirmed CLI page](cli.md#resume-one-materialized-page-at-a-time) can
+also be resumed on a new JDBC connection. Load the exact version status
+again and reconstruct the original range before decoding the trusted file.
+Read the remaining rows while the connection stays open.
+
+```java
+var original = new org.pangrova.common.client.dataset.DatasetRangeRequest(
+        status, 100, 1000, java.util.List.of("id", "payload"));
+var checkpoint = org.pangrova.client.http.DatasetRangeCheckpointCodec.decode(
+        java.nio.file.Files.readString(java.nio.file.Path.of("/private/one.json")), original);
+var remaining = checkpoint.remainingRequest(original);
+if (remaining.isPresent()) {
+    try (var cursor = datasets.openLogicalRange(remaining.get(), java.time.Duration.ofMinutes(5))) {
+        while (cursor.next()) {
+            System.out.println(cursor.ordinal());
+        }
+    }
+}
+```
+
 The [event progress](./rest-api.md#inspect-retained-event-progress) read uses the
 connection's existing authorization. Use `batch.source().originalCommitExecutionId()`
 to select that commit for enrollment even if another batch arrives.
+
+To [submit one background event merge](../../sql-reference/streaming.md#submit-one-background-merge),
+call `datasets.submitRetainedHistoryBaseMerge(history, key, timeout)` once.
+Keep the returned owner receipt private. On an open connection to the same
+deployment with the original credentials, observe that receipt without
+submitting another write.
+
+```java
+var observation = new org.pangrova.client.http.QueryObservation(java.time.Duration.ofMinutes(2));
+var result = observation.await(nativeConnection.resumeQuery(receipt),
+        org.pangrova.common.enums.QueryWaitTarget.DRAINED);
+```
+
+Require `FINISHED` and a drained query, then verify publication against
+the original commit. A timeout leaves the outcome unconfirmed. Reopen
+the same receipt for observation.
 
 Supply a [FILE transport configuration](./rest-api.md#java-sdk-streaming-file-reads)
 with the approved Worker origins. The Worker receives a scoped grant.
@@ -152,7 +188,11 @@ as needed. JDBC validates the Coordinator's terminal outcome before returning
 `false`; a query may fail after delivering rows. Close result sets with
 try-with-resources. Closing a partial result closes Flight and requests
 cancellation if its query is still active. `isBeforeFirst()` and `isLast()`
-are optional JDBC operations and are unsupported for the streaming cursor.
+can read ahead by one row without changing the cursor position. `isLast()`
+detaches the current row before the next Flight batch can replace it.
+A probe at the end waits for terminal success and can report a late query
+failure. All four position predicates return false on an empty result.
+The cursor remains forward-only.
 
 ### Transaction semantics
 

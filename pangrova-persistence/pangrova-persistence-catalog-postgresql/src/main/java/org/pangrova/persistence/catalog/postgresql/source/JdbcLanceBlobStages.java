@@ -396,12 +396,15 @@ final class JdbcLanceBlobStages {
             return new CandidateSelection(candidate,
                     LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof, Optional.empty()));
         }
-        var binding = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId()).writeOutputBinding();
+        var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+        var binding = intent.writeOutputBinding();
         var parent = JdbcLanceBlobParents.original(c, reservation, binding);
         var media = org.pangrova.protocol.catalog.LanceOriginalInputCohort.retainedMedia(binding)
                 .map(org.pangrova.protocol.catalog.LanceOriginalInputCohort.RetainedMedia::wire);
+        var file = org.pangrova.protocol.catalog.LanceOriginalInputCohort.retainedFile(
+                binding, intent.queryId(), intent.tenantId());
         return new CandidateSelection(candidate,
-                LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof, parent, media));
+                LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof, parent, media, file));
     }
 
     private static ObservedCandidate reopenCandidate(Connection c, Stage stage, CandidateSelection retained)

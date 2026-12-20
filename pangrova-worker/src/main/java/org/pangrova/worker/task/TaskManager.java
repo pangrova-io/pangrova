@@ -430,6 +430,18 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         admissionFences.verifyExecution(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
     }
 
+    /** Recheck the original task and fences for each provider window of a retained FILE write. */
+    @org.pangrova.common.api.annotation.Internal
+    public void requireCurrentRetainedFileCopy(org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
+        var attempt = seal.getAttempt();
+        if (drainExecutor.isDraining()) throw new IllegalStateException("Worker admission is draining");
+        verifyWorkerExecutionIdentity(attempt);
+        verifyControlEpochForAdmission(attempt.getControlEpoch());
+        verifyAdmissionDeadline(seal.getDeadlineEpochMs());
+        verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
+        taskAdmissions.requireActiveRetainedFileCopy(seal);
+    }
+
     /** Reserves the exact durable FILE query attempt before it can acquire any provider resource. */
     @org.pangrova.common.api.annotation.Internal
     public RetainedStageFileTaskAdmission admitRetainedStageFileRead(

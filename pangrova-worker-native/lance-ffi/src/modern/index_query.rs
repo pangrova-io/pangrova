@@ -1068,7 +1068,7 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             (manifest.version, field_id, schema_sha, manifest_bytes, files, roster)
         });
         #[cfg(not(feature = "native-owner-fixtures"))]
-        if fragment_count == 2 || exact_residual {
+        {
             crate::modern_selected_read_ffi::tests::exercise_exact_multi_scalar_abi(
                 version, field_id, schema_sha, manifest_bytes, files, roster, exact_residual,
             );

@@ -479,9 +479,10 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     let request = LanceScalarIndexReadPlanRequest { accepted_snapshot: Some(accepted.clone()),
         manifest_only: Some(manifest_only), field_id: Some(field_id), physical_projection: projection.clone(),
         deadline_epoch_ms: now + 60_000, metadata_budget_bytes: METADATA_BUDGET,
-        max_index_contributors: Some(2), exact_residual }.encode_to_vec();
+        max_index_contributors: Some(expected_roster.len() as u32), exact_residual }.encode_to_vec();
     let mut response = LanceCBuffer::empty();
     let plan_scalar = if exact_residual { lance_ffi_plan_exact_residual_scalar_index_read }
+        else if expected_roster.len() == 3 { lance_ffi_plan_exact_three_scalar_index_read }
         else { lance_ffi_plan_exact_two_scalar_index_read };
     assert_eq!(unsafe { plan_scalar(
         request.as_ptr(), request.len(), metadata_owner.as_mut_ptr(), &mut response) }, 0);
@@ -492,7 +493,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     assert!(plan.segment_uuid.is_empty());
     assert!(metadata_owner[0].owner.is_null());
     assert_eq!(plan.contributor_uuids, expected_roster);
-    assert_eq!(plan.physical_rows, if exact_residual { 6 } else { 4 });
+    assert_eq!(plan.physical_rows, if exact_residual || expected_roster.len() == 3 { 6 } else { 4 });
     assert_eq!(plan.residual_coverage_sha256.len(), if exact_residual { 32 } else { 0 });
     assert_eq!(plan.objects.iter().map(|item| &item.relative_path).collect::<Vec<_>>(),
         files.keys().collect::<Vec<_>>());
@@ -513,6 +514,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     let task = lance_ffi_selected_read_task_open(now + 60_000, 4096, METADATA_BUDGET, MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());
     let selected_open = if exact_residual { lance_ffi_selected_exact_residual_scalar_open }
+        else if expected_roster.len() == 3 { lance_ffi_selected_exact_three_scalar_open }
         else { lance_ffi_selected_exact_two_scalar_open };
     let cursor = unsafe { selected_open(
         task, selection.as_ptr(), selection.len(), owners.as_mut_ptr(), owners.len()) };
@@ -528,7 +530,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
     unsafe { lance_ffi_selected_partition_close(cursor) };
     assert_eq!(unsafe { lance_ffi_selected_read_task_close(task) }, 0);
     assert_eq!(closed.load(Ordering::Relaxed), bytes.len() + 1);
-    let expected: &[i64] = if exact_residual { &[10, 20, 30] } else { &[10, 20] };
+    let expected: &[i64] = if exact_residual || expected_roster.len() == 3 { &[10, 20, 30] } else { &[10, 20] };
     assert_eq!(payloads.as_slice(), expected);
 }
 
@@ -753,7 +755,7 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
     }
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 44);
+    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 45);
     let task = lance_ffi_selected_read_task_open(now + 60_000, 1_048_576, METADATA_BUDGET,
         MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());

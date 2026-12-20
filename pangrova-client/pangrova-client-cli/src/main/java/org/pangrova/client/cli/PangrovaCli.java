@@ -93,6 +93,9 @@ public final class PangrovaCli {
         out.println("Connection: --host --port (default " + DEFAULT_HOST + ":" + DEFAULT_PORT + ")");
         out.println("Authentication: --token | --token-env | --user with --password");
         out.println("Transport: --ssl --ssl-trust-store --ssl-trust-store-password");
+        out.println("Detached SQL: --query-job-action submit|status|cancel|await|consume --query-job-receipt FILE");
+        out.println("  consume --query-job-output FILE --query-job-timeout 10m [--result-tls-root-ca PEM]");
+        out.println("  For mutual TLS add --result-tls-certificate-chain PEM --result-tls-private-key PEM");
         out.println("SQL defaults: --catalog --schema --session-property name=value (repeatable)");
         out.println("Server discovery: --server-action info");
         out.println("Catalog metadata: --catalog-action list|schemas|tables --catalog-name --schema-name");
@@ -108,7 +111,16 @@ public final class PangrovaCli {
         out.println("  history-head --dataset-stream NAME --dataset-history-request FILE");
         out.println("  history-enroll|history-export --dataset-history-request FILE");
         out.println("  history-export --dataset-output FILE [--dataset-checkpoint TOKEN]");
-        out.println("Dataset: --dataset-action status|export (export requires --dataset-output)");
+        out.println("  --query-job-action submit-history-merge --dataset-history-request ENROLLMENT");
+        out.println("    --idempotency-key KEY --query-job-receipt FILE [--query-job-timeout 30s]");
+        out.println("  --query-job-action await --query-job-receipt FILE --query-job-target drained");
+        out.println("    --query-job-timeout 2m");
+        out.println("Dataset: --dataset-action status|export|page (export and page require --dataset-output)");
+        out.println("  page --dataset-start N --dataset-stop N [--dataset-columns JSON] [--dataset-page-rows N]");
+        out.println("    --dataset-checkpoint-out FILE [--dataset-checkpoint-in FILE]");
+        out.println("  physical-members --dataset-member-limit N [--dataset-member-after TOKEN]");
+        out.println("  physical-page --dataset-member TOKEN --dataset-page-rows N --dataset-columns JSON");
+        out.println("    --dataset-output FILE --dataset-checkpoint-out FILE [--dataset-checkpoint-in FILE]");
         out.println("See docs/getting-started/clients/cli.md for the remaining command options.");
     }
 
@@ -151,6 +163,26 @@ public final class PangrovaCli {
                 throw new java.io.UncheckedIOException("Dataset history export failed", failure);
             }
             writeReceipt(receipt, "Dataset history", out);
+            return;
+        }
+        if (parsed.execution instanceof PhysicalRun physical) {
+            Object receipt;
+            try (var client = createClient(parsed)) {
+                receipt = physical.command().execute(client.trainingDatasets(), parsed.queryTimeout);
+            } catch (IOException failure) {
+                throw new java.io.UncheckedIOException("Physical Dataset operation failed", failure);
+            }
+            writeReceipt(receipt, "Physical Dataset", out);
+            return;
+        }
+        if (parsed.execution instanceof DatasetPageRun page) {
+            Object receipt;
+            try (var client = createClient(parsed)) {
+                receipt = page.command().execute(client.trainingDatasets(), parsed.queryTimeout);
+            } catch (IOException failure) {
+                throw new java.io.UncheckedIOException("Dataset page export failed", failure);
+            }
+            writeReceipt(receipt, "Dataset page", out);
             return;
         }
         if (parsed.execution instanceof DatasetExportRun export) {
@@ -401,6 +433,10 @@ public final class PangrovaCli {
         if (stage != null) return new StageRun(stage);
         var history = DatasetHistoryCommand.parse(params);
         if (history != null) return new HistoryRun(history);
+        var physical = DatasetPhysicalCommand.parse(params);
+        if (physical != null) return new PhysicalRun(physical);
+        var page = DatasetPageCommand.parse(params);
+        if (page != null) return new DatasetPageRun(page);
         var export = DatasetExportCommand.parse(params);
         if (export != null) return new DatasetExportRun(export);
         var dataset = DatasetMetadataCommand.parse(params);
@@ -608,6 +644,8 @@ public final class PangrovaCli {
         allowed.addAll(DatasetMetadataCommand.OPTIONS);
         allowed.addAll(MediaCommand.OPTIONS);
         allowed.addAll(DatasetHistoryCommand.OPTIONS);
+        allowed.addAll(DatasetPhysicalCommand.OPTIONS);
+        allowed.addAll(DatasetPageCommand.OPTIONS);
         allowed.addAll(DatasetExportCommand.OPTIONS);
         allowed.addAll(QueryDiagnosticsCommand.OPTIONS);
         allowed.addAll(FileOperationCommand.OPTIONS);
@@ -693,7 +731,8 @@ public final class PangrovaCli {
 
     /** Each invocation owns exactly one execution mode. */
     sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun,
-            DatasetRun, DatasetExportRun, HistoryRun, MediaRun, DiagnosticsRun, LineageRun, CatalogRun, ServerInfoRun {}
+            DatasetRun, DatasetExportRun, DatasetPageRun, HistoryRun, MediaRun, DiagnosticsRun, LineageRun,
+            PhysicalRun, CatalogRun, ServerInfoRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -724,6 +763,10 @@ public final class PangrovaCli {
     record MediaRun(MediaCommand command) implements CliRun {}
 
     record HistoryRun(DatasetHistoryCommand command) implements CliRun {}
+
+    record PhysicalRun(DatasetPhysicalCommand command) implements CliRun {}
+
+    record DatasetPageRun(DatasetPageCommand command) implements CliRun {}
 
     record DatasetExportRun(DatasetExportCommand command) implements CliRun {
         DatasetExportRun {

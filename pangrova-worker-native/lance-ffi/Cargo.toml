@@ -23,7 +23,7 @@ physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "arrow-ipc/zs
 lineage-fixtures = ["physical-fixtures"]
 schema-fixtures = ["lineage-fixtures", "snapshot-reader", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete"]
 native-owner-fixtures = ["snapshot-reader"]
-native-read-abi = ["snapshot-reader", "dep:pangrova-native-filesystem", "dep:prost", "dep:prost-build", "dep:prost-types", "dep:percent-encoding"]
+native-read-abi = ["snapshot-reader", "dep:pangrova-native-filesystem", "dep:prost", "dep:percent-encoding"]
 managed-dataset-abi = ["native-read-abi", "dep:lance", "dep:lance-index", "dep:datafusion-common"]
 official-candidate = ["managed-dataset-abi", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete", "dep:serde_json", "lance/aws", "lance/oss"]
 # Qualification-only modules: fixtures, ordinary staging/change and the
@@ -60,14 +60,10 @@ url = { version = "=2.5.9", optional = true }
 chrono = { version = "=0.4.45", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
 prost = { version = "=0.14.6", optional = true }
-prost-types = { version = "=0.14.6", optional = true }
 percent-encoding = { version = "2", optional = true }
 
 [dev-dependencies]
 arrow-buffer = "=59.3.3"
-
-[build-dependencies]
-prost-build = { version = "=0.14.6", optional = true }
 
 [profile.release]
 lto = "thin"

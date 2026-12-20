@@ -394,6 +394,13 @@ record expires. Have an operator verify the original publication by query ID.
 The background request schedules one merge under the requesting user's
 permissions. It does not enable periodic maintenance.
 
+With [JDBC](../getting-started/clients/jdbc.md#dataset-stage-and-file-access),
+use `PangrovaConnection.trainingDatasets()` for submission and
+`PangrovaConnection.resumeQuery(receipt)` for observation. The
+[CLI](../getting-started/clients/cli.md#submit-one-background-event-merge)
+takes the exact enrollment output with `--query-job-action submit-history-merge`
+and reopens its private receipt with `status` or `await`.
+
 The private S3 maintenance operation accepts one committed, data-bearing batch
 on an empty, initialized version 2 event table. It requires an active source
 hold, unfiltered table `SELECT` and `ALTER`, and two distinct enrolled Workers.

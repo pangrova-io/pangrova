@@ -100,6 +100,7 @@ public final class CoordinatorBootstrap {
     private IcebergEqualityReadQualification icebergEqualityRead;
     private org.pangrova.protocol.catalog.IcebergMixedReadQualification icebergMixedRead;
     private org.pangrova.protocol.catalog.LanceOssOverwriteQualification lanceOssOverwrite;
+    private org.pangrova.protocol.catalog.LanceOssStableMutationQualification lanceOssStableMutation;
     private java.util.Optional<IcebergCompactionCatalogs> icebergCompactionCatalogs = java.util.Optional.empty();
     private org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
             org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease;
@@ -669,6 +670,11 @@ public final class CoordinatorBootstrap {
             if (mixedRead != null) {
                 nativeDatasetControl.installIcebergMixedRead(mixedRead, nativeReadReceiptPorts);
             }
+            if (lanceOssStableMutation != null) {
+                nativeDatasetControl.installOriginalOssStableMutation(lanceOssStableMutation);
+                nativeReadReceiptPorts.bindPrivateOssStableMutation(lanceOssStableMutation,
+                        releasePolicies.selectedOssPartition().orElseThrow());
+            }
             if (lanceOssOverwrite != null) {
                 nativeDatasetControl.installOriginalOssOverwrite(lanceOssOverwrite);
                 nativeReadReceiptPorts.bindPrivateOssOverwrite(lanceOssOverwrite);
@@ -1221,6 +1227,19 @@ public final class CoordinatorBootstrap {
         icebergMixedRead = java.util.Objects.requireNonNull(qualification);
     }
 
+    synchronized void configureLanceOssStableMutation(TrustedReleaseEvidence.VerifiedRole verified) {
+        if (lanceOssStableMutation != null || !lifecycle.canConfigureStartup()) {
+            throw new IllegalStateException("Lance OSS stable mutation must be configured once before startup");
+        }
+        if (verified.acceptance().role() != TrustedReleaseRole.LANCE_OSS_STABLE_ROW_MUTATION
+                || config.transport().fileCustodyPeerRoster().isEmpty()) {
+            throw new IllegalArgumentException("Lance OSS stable mutation requires signed write and task custody");
+        }
+        requireSelectedOssDeployment(config);
+        lanceOssStableMutation = new org.pangrova.protocol.catalog.LanceOssStableMutationQualification(
+                verified.acceptance().cohorts(), verified.observedArtifacts().inventorySha256());
+    }
+
     synchronized void configureLanceOssOverwrite(TrustedReleaseEvidence.VerifiedRole verified) {
         if (lanceOssOverwrite != null || !lifecycle.canConfigureStartup()) {
             throw new IllegalStateException("Lance OSS overwrite release must be configured once before startup");
@@ -1369,6 +1388,49 @@ public final class CoordinatorBootstrap {
         }
         config.requireAuthenticatedTenancy();
         return query.submitRetainedStageFile(request, caller, nativeDatasetControl);
+    }
+
+    /** Submit one authorized held FILE as a managed Blob through the normal query and write journal. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.concurrent.CompletionStage<org.pangrova.query.api.submission.QuerySubmissionResult>
+            submitRetainedStageFileInsert(String queryId, String sql, AuthenticationRequest authentication,
+                    org.pangrova.connector.api.metadata.table.QualifiedTableName target,
+                    org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits,
+                    org.pangrova.connector.api.metadata.table.QualifiedTableName source, long version,
+                    String membershipId, String field, org.pangrova.filesystem.api.blob.ExactManagedFileReference file,
+                    String destinationColumn) {
+        try (authentication) {
+            if (!isStarted() || retainedStageFileRead == null || query == null || nativeDatasetControl == null
+                    || !java.util.UUID.fromString(queryId).toString().equals(queryId)
+                    || target.equals(source) || limits.maximumRows() != 1) {
+                throw new IllegalStateException("Retained FILE INSERT requires its separate target and original owner");
+            }
+            config.requireAuthenticatedTenancy();
+            var result = security.authenticationManager().authenticate(authentication);
+            var identity = result.userIdentity();
+            if (!result.success() || identity == null
+                    || identity.principal() == null || identity.principal().isBlank()) {
+                throw new AuthenticationRequiredException("Retained FILE requires an authenticated principal");
+            }
+            var tenant = query.tenantResolver().resolve(identity).filter(ResolvedTenantContext::isActive)
+                    .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
+            if (!file.object().tenantScope().equals(org.pangrova.common.crypto.Sha256Digests
+                    .sha256Hex(tenant.tenantId()))) {
+                throw new AuthorizationDeniedException("Retained FILE belongs to another tenant");
+            }
+            var caller = new org.pangrova.query.api.session.QuerySession(queryId,
+                    java.util.Map.of("catalog", target.catalog(), "schema", target.schema()), identity,
+                    tenant.tenantId(), java.util.Optional.empty(),
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new org.pangrova.query.api.session.QuerySession.SourceSelection(
+                            java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
+            var selected = new TrustedRetainedFileInsertSource(
+                    source, version, membershipId, field, file, destinationColumn);
+            return query.submitRetainedStageFileInsert(
+                    queryId, sql, caller, target, limits, selected, nativeDatasetControl);
+        }
     }
 
     /** Trusted in-process entry for an independently installed original format publication role. */

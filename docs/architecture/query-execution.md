@@ -2568,6 +2568,21 @@ partition splits, deployed resource limits, and evidence of physical release.
 
 
 
+### Native runtime ownership
+
+The application installs one immutable scalar resolution policy before
+registering built-in functions. Each query holds a registry snapshot with
+the selected factories and policy. The SDK supplies entries and physical
+signature matching. Pangrova supplies the generated overload order and
+special-form type rules. Registration and maintenance use the same policy.
+An attempt to replace the installed policy fails before query execution.
+
+Worker shutdown stops new borrowers and drains task owners before changing
+the Velox memory manager. Live application pools, retained internal leaves,
+an attached cache or outstanding allocator bytes prevent replacement.
+The previous allocator and arbitration listener remain bound until drain.
+A subsequent startup may change capacity and the listener.
+
 ## 17. Observability Integration
 
 This section defines the metrics and tracing integration points for the query execution layer. For the full observability design, see [observability.md](./observability.md).

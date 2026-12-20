@@ -202,6 +202,8 @@ std::optional<protocol::v2::NativeObjectReadStats> PlanExecutionDriver::objectRe
   stats.set_s3_sdk_attempts(sample.s3_sdk_attempts);
   stats.set_s3_sdk_retries(sample.s3_sdk_retries);
   stats.set_s3_response_body_bytes(sample.s3_response_body_bytes);
+  stats.set_parquet_range_hit_bytes(sample.parquet_range_hit_bytes);
+  stats.set_parquet_range_fill_bytes(sample.parquet_range_fill_bytes);
   return stats;
 }
 

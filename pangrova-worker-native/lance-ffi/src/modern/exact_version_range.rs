@@ -2,7 +2,7 @@
 //! to the format-neutral Native filesystem crate. All admission remains
 //! with the current StorageContext and original Worker-local owner.
 pub(crate) use pangrova_native_filesystem::{
-    require_s3_scope, ExactStatFailure, ExactVersionReader, MAX_RANGE_BYTES,
+    ExactStatFailure, ExactVersionReader, MAX_RANGE_BYTES,
 };
 
 // Retain the existing official signer/HTTP fixture and run it against the

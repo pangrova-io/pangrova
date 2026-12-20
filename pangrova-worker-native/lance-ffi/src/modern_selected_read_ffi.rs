@@ -53,21 +53,32 @@ const MAX_SCALAR_CONTRIBUTORS: usize = 64;
 enum ScalarReadLane {
     Single,
     ExactTwo,
+    ExactThree,
     ExactResidual,
 }
 
 impl ScalarReadLane {
     fn contributor_limit(self) -> Option<usize> {
-        if self == Self::Single { None } else { Some(2) }
+        match self {
+            Self::Single => None,
+            Self::ExactTwo | Self::ExactResidual => Some(2),
+            Self::ExactThree => Some(3),
+        }
     }
 
     async fn plan(self, session: &SnapshotReadSession, manifest: [u8; 32], field: i32)
         -> std::result::Result<crate::modern_read::index_query::ScalarIndexPlan, lance_core::Error> {
-        match self {
+        let plan = match self {
             Self::Single => session.plan_indexed_i64(manifest, field).await,
             Self::ExactTwo => session.plan_scalar_contributors(manifest, field, 2).await,
+            Self::ExactThree => session.plan_scalar_contributors(manifest, field, 3).await,
             Self::ExactResidual => session.plan_scalar_exact_residual(manifest, field).await,
+        }?;
+        if self.contributor_limit().is_some_and(|count| plan.scalar_contributor_uuids().count() != count) {
+            return Err(lance_core::Error::invalid_input(
+                "The original scalar contributor count differs from its qualified read lane"));
         }
+        Ok(plan)
     }
 }
 
@@ -521,6 +532,14 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_exact_two_scalar_open(
 }
 
 #[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_selected_exact_three_scalar_open(
+    task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize,
+) -> *mut LanceCSelectedPartition {
+    selected_scalar_open(task, bytes, len, owners, owner_count, ScalarReadLane::ExactThree)
+}
+
+#[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_selected_exact_residual_scalar_open(
     task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
     owners: *mut LanceCJoinedReadOwner, owner_count: usize,
@@ -682,6 +701,13 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_exact_two_scalar_index_read(
     bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
 ) -> i32 {
     plan_scalar_index_read(bytes, len, owner, out, ScalarReadLane::ExactTwo)
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_plan_exact_three_scalar_index_read(
+    bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
+) -> i32 {
+    plan_scalar_index_read(bytes, len, owner, out, ScalarReadLane::ExactThree)
 }
 
 #[no_mangle]

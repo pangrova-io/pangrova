@@ -2,6 +2,7 @@
 #include "CanonicalTestAttempt.h"
 #include "LancePhysicalWriteFixture.h"
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -12,6 +13,7 @@
 #include <arrow/ipc/reader.h>
 #include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/executor/driver/TaskExecutor.h"
 #include "command/StatusSerializer.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
@@ -170,7 +172,11 @@ TEST_F(LancePhysicalWriteFixture, OrdinarySnapshotReadPreservesVisibleRowsAcross
     split.storage_binding = allocation.storageBinding;
     split.lance_read_unit = detail.SerializeAsString();
     split.deletion_vector = std::make_shared<const proto::DeletionVectorReference>(*deletion);
+    split.paimon_vector_deadline_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() + 60000;
+    auto budget = std::make_shared<resource::TaskObjectReadBudget>(8 + retired.size());
     pangrova::velox::PangrovaVeloxDataSource source(pool_.get(), logical, logical);
+    source.setReadBudget(budget);
     source.addSplit(std::make_shared<pangrova::velox::PangrovaConnectorSplit>(
         pangrova::velox::PangrovaVeloxConnector::kConnectorId, split));
     ContinueFuture future = folly::makeSemiFuture();
@@ -185,6 +191,8 @@ TEST_F(LancePhysicalWriteFixture, OrdinarySnapshotReadPreservesVisibleRowsAcross
     }
     EXPECT_EQ(visible, (std::vector<int64_t>{11}));
     EXPECT_EQ(source.getCompletedRows(), 3);
+    EXPECT_EQ(budget->snapshot().metadata_calls, 1);
+    EXPECT_EQ(budget->completedReturnedBytes(), 8 + retired.size());
   }
 }
 

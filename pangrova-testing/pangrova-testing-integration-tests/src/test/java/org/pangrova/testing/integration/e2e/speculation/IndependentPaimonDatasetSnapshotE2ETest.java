@@ -12,6 +12,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.sql.DataSource;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.system.FilesTable;
+import org.apache.paimon.table.system.PartitionsTable;
+import org.apache.paimon.utils.RowDataToObjectArrayConverter;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -19,6 +27,8 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.enums.MetadataTableKind;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -107,6 +117,155 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    @Test
+    @Tag("native-runtime-owner")
+    void independentlySignedManifestRelationsReopenOriginalS3VersionsThroughJdbcAndFlight() throws Exception {
+        try (var minio = minioFixture();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = startVersionedMinio(minio);
+            try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                    .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                            AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
+                processes.allowCatalog("lake", "db");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                declarePaimonCatalog(processes, endpoint);
+                processes.startSecondWorker();
+                var db = processes.metadataDataSource();
+                var catalog = new PostgresCatalogDeploymentRepository(db)
+                        .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
+                var issued = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog,
+                        ProcessSecurityAuthority.TENANT, drafts);
+                var table = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
+                var host = new JdbcPaimonServingCatalog(db, catalog.deployment());
+                var selected = host.select(table, java.util.OptionalLong.empty()).orElseThrow();
+                var old = sdkManifest(db, host, objects, issued.get(0));
+                var current = sdkManifest(db, host, objects, issued.get(1));
+                assertThat(old.files()).hasSize(1);
+                assertThat(current.files()).hasSize(2);
+                assertThat(current.partitions()).isNotEmpty();
+                assertThat(current.files()).extracting(ManifestRow::name)
+                        .containsExactlyInAnyOrderElementsOf(issued.stream()
+                                .map(item -> Path.of(item.key()).getFileName().toString()).toList());
+                // Replace only the current object version in this disposable bucket. Reading by key must now fail.
+                var replacement = objects.putObject(r -> r.bucket("fixture-bucket").key(old.manifestKey()),
+                        software.amazon.awssdk.core.sync.RequestBody.fromString("wrong manifest version"));
+                assertThat(replacement.versionId()).isNotBlank().isNotEqualTo(old.manifestVersion());
+                for (var kind : List.of(MetadataTableKind.FILES, MetadataTableKind.PARTITIONS)) {
+                    String relation = SOURCE + "$" + kind.suffix();
+                    boolean files = kind == MetadataTableKind.FILES;
+                    assertThatThrownBy(() -> manifestRows(processes, "SELECT * FROM " + relation, files))
+                            .isInstanceOf(java.sql.SQLException.class);
+                    Path report = Files.writeString(drafts.resolve("sdk-" + kind.suffix() + ".txt"),
+                            selected.publication().fingerprint() + " " + old + " " + current);
+                    processes.restartWithPaimonMetadata(selected, kind, report);
+                    var expected = files ? current.files() : current.partitions();
+                    assertThat(manifestRows(processes, "SELECT * FROM " + relation, files))
+                            .containsExactlyInAnyOrderElementsOf(expected);
+                    assertThat(manifestRows(processes, "SELECT * FROM " + relation + " FOR VERSION AS OF "
+                            + issued.get(0).publication().snapshot(), files))
+                            .containsExactlyInAnyOrderElementsOf(files ? old.files() : old.partitions());
+                    String show = "SHOW " + kind.name() + " FROM " + SOURCE;
+                    assertThat(manifestRows(processes, show, files)).containsExactlyInAnyOrderElementsOf(expected);
+                    assertThat(processes.query(show, FLIGHT).output()).contains("record_count", "file_size_in_bytes");
+                }
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Paimon manifest process diagnostics at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private record ManifestRow(String name, long records, long bytes, long files, Long deleted) {}
+    private record Oracle(List<ManifestRow> files, List<ManifestRow> partitions, String manifestKey,
+            String manifestVersion) {}
+
+    private static List<ManifestRow> manifestRows(IndependentLocalProcesses processes, String sql, boolean files)
+            throws Exception {
+        try (var c = processes.openJdbc(); var query = c.createStatement(); var rows = query.executeQuery(sql)) {
+            var result = new ArrayList<ManifestRow>();
+            while (rows.next()) {
+                String name = files ? Path.of(URI.create(rows.getString("file_path")).getPath()).getFileName().toString()
+                        : rows.getString("partition");
+                Long deleted = files ? null : rows.getLong("deleted_record_count");
+                if (!files && rows.wasNull()) deleted = null;
+                result.add(new ManifestRow(name, rows.getLong("record_count"), rows.getLong("file_size_in_bytes"),
+                        files ? 1L : rows.getLong("file_count"), deleted));
+            }
+            return List.copyOf(result);
+        }
+    }
+
+    // Only acknowledged metadata objects enter the standalone SDK catalog. No serving split or SQL result is reused.
+    private Oracle sdkManifest(DataSource db, JdbcPaimonServingCatalog host, S3Client objects,
+            PaimonIssuedWorkerIntegrationTest.Published published) throws Exception {
+        var publication = published.publication();
+        var snapshot = published.acceptedSdkSnapshot(db);
+        var owner = new SnapshotPinOwner(java.util.UUID.randomUUID().toString(), 0, "manifest-sdk-oracle");
+        var warehouse = Files.createTempDirectory(drafts, "metadata-");
+        var table = warehouse.resolve("default.db/docs");
+        var prefix = publication.root().scope().tableRoot() + "/";
+        String manifestKey = null;
+        String manifestVersion = null;
+        host.pin(publication, owner);
+        try {
+            var receipts = host.members(publication, owner, 0, 256);
+            assertThat(receipts).hasSize(Math.toIntExact(publication.memberCount()));
+            for (var item : receipts) {
+                assertThat(item.uri()).startsWith(prefix);
+                String relative = item.uri().substring(prefix.length());
+                if (!relative.startsWith("schema/") && !relative.startsWith("manifest/")) continue;
+                Path file = table.resolve(relative).normalize();
+                assertThat(file.startsWith(table)).isTrue();
+                String key = URI.create(item.uri()).getRawPath().substring(1);
+                byte[] data = objects.getObjectAsBytes(r -> r.bucket("fixture-bucket").key(key)
+                        .versionId(item.version())).asByteArray();
+                assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(data)).isEqualTo(item.sha256());
+                Files.createDirectories(file.getParent());
+                Files.write(file, data);
+                if (relative.startsWith("manifest/manifest-") && !relative.startsWith("manifest/manifest-list-")) {
+                    manifestKey = key;
+                    manifestVersion = item.version();
+                }
+            }
+            host.validate(publication, owner);
+        } finally {
+            host.revoke(publication, owner);
+        }
+        assertThat(manifestKey).isNotNull();
+        Files.createDirectories(table.resolve("snapshot"));
+        Files.writeString(table.resolve("snapshot/snapshot-" + snapshot.id()),
+                org.apache.paimon.utils.JsonSerdeUtil.toJson(snapshot));
+        var options = new Options();
+        options.setString("warehouse", warehouse.toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            var source = (FileStoreTable) catalog.getTable(Identifier.create("default", "docs"));
+            assertThat(source.latestSnapshot().orElseThrow().id()).isEqualTo(snapshot.id());
+            return new Oracle(sdkRows(new FilesTable(source), true), sdkRows(new PartitionsTable(source), false),
+                    manifestKey, manifestVersion);
+        }
+    }
+
+    private static List<ManifestRow> sdkRows(org.apache.paimon.table.Table source, boolean files) throws Exception {
+        var converter = new RowDataToObjectArrayConverter(source.rowType());
+        var columns = source.rowType().getFieldNames();
+        var builder = source.newReadBuilder();
+        var result = new ArrayList<ManifestRow>();
+        try (var rows = builder.newRead().createReader(builder.newScan().plan()).toCloseableIterator()) {
+            while (rows.hasNext()) {
+                var row = converter.convert(rows.next());
+                String name = files ? Path.of((String) row[columns.indexOf("file_path")]).getFileName().toString()
+                        : (String) row[columns.indexOf("partition")];
+                result.add(new ManifestRow(name, (Long) row[columns.indexOf("record_count")],
+                        (Long) row[columns.indexOf("file_size_in_bytes")],
+                        files ? 1L : ((Number) row[columns.indexOf("file_count")]).longValue(),
+                        files ? null : (Long) row[columns.indexOf("deleted_record_count")]));
+            }
+        }
+        return List.copyOf(result);
     }
 
     private record HistoryRow(long id, long schema, String kind, Long records) {}

@@ -136,10 +136,11 @@ public final class JdbcWriteCommitObjectAuthority {
         @Override
         public void acknowledge(CatalogWriteObjectReservation slot, ExactObjectRevision original) {
             slot.requireRevision(original);
-            execute(false, slot, c -> {
+            JdbcIcebergAcknowledgement.record(recorded -> execute(false, slot, c -> {
                 JdbcWriteReservedObjectRows.acknowledge(c, slot, original);
+                recorded.accept(original);
                 return null;
-            });
+            }), () -> acknowledged(slot));
         }
 
         @Override
@@ -184,11 +185,13 @@ public final class JdbcWriteCommitObjectAuthority {
         Objects.requireNonNull(recover);
         Objects.requireNonNull(sdk);
         requirePublicationSdk();
-        var adopted = authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
-            java.util.function.Consumer<String> verify = uri -> security.sdk().verify(intent, declaration, plan, uri);
-            return intent.cdcSource() == null ? JdbcIcebergWorkerReceipts.adopt(c, intent, plan, verify)
-                    : JdbcIcebergCdcWorkerReceipts.adopt(c, intent, plan, verify);
-        });
+        List<CatalogWriteObjectReservation.Recorded> adopted = JdbcIcebergAcknowledgement.record(
+                recorded -> authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
+                    recorded.accept(workers(c, intent, declaration, plan, JdbcWriteReservedObjectRows.Adoption.RECORD));
+                    return null;
+                }),
+                () -> authorizedContext(owner, plan, null, false, (c, intent, declaration) ->
+                        workers(c, intent, declaration, plan, JdbcWriteReservedObjectRows.Adoption.OBSERVE)));
         var authority = bind(owner, plan);
         for (var record : adopted) {
             if (record.state() == CatalogWriteObjectState.ACKNOWLEDGED) {
@@ -199,6 +202,14 @@ public final class JdbcWriteCommitObjectAuthority {
         // winners were adopted. Independently confirm those existing receipts before the complete-slot gate.
         recoverOriginalAcknowledgements(authority, recover);
         return writeIceberg(owner, plan, baseUri, sdk);
+    }
+
+    private List<CatalogWriteObjectReservation.Recorded> workers(Connection c, WriteCommitEntry intent,
+            SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan,
+            JdbcWriteReservedObjectRows.Adoption mode) throws SQLException {
+        java.util.function.Consumer<String> verify = uri -> security.sdk().verify(intent, declaration, plan, uri);
+        return intent.cdcSource() == null ? JdbcIcebergWorkerReceipts.adopt(c, intent, plan, verify, mode)
+                : JdbcIcebergCdcWorkerReceipts.adopt(c, intent, plan, verify, mode);
     }
 
     /** Exact empty CDC result, using the original catalog/authorization/fence transaction and no provider mutation. */

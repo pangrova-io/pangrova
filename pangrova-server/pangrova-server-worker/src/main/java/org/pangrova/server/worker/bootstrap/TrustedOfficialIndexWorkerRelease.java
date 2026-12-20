@@ -77,6 +77,7 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
             var profile = switch (cohort.kind()) {
                 case SINGLE -> NativeScalarIndexReadProfile.SINGLE;
                 case EXACT_TWO -> NativeScalarIndexReadProfile.EXACT_TWO;
+                case EXACT_THREE -> NativeScalarIndexReadProfile.EXACT_THREE;
                 case EXACT_TWO_RESIDUAL -> NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL;
             };
             return new LanceScalarIndexReadQualification(acceptance.acceptanceSha256(),

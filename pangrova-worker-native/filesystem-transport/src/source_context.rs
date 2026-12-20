@@ -2,7 +2,7 @@
 //! This module owns the existing route checks, not any table-format SDK registry.
 use std::collections::HashMap;
 use prost::Message;
-use pangrova_native_filesystem::location;
+use crate::location;
 use crate::canonical::pangrova::protocol::v2::{
     oss_execution_settings::AddressingMode, CatalogExecutionBinding,
     ObjectStoreExecutionBinding as Binding, OssExecutionSettings,
@@ -22,8 +22,8 @@ impl PublishedFormat {
 }
 
 #[derive(Clone)]
-pub(crate) struct FilesystemSourceContext {
-    pub(crate) catalog: CatalogExecutionBinding,
+pub struct FilesystemSourceContext {
+    catalog: CatalogExecutionBinding,
     pub(crate) warehouse: String,
     pub(crate) tenant: String,
     // These options belong only to the already qualified S3 transport.
@@ -34,7 +34,20 @@ pub(crate) struct FilesystemSourceContext {
 }
 
 impl FilesystemSourceContext {
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
+    pub fn tenant(&self) -> &str { &self.tenant }
+
+    pub fn options(&self) -> &HashMap<String, String> { &self.options }
+
+    pub fn oss(&self) -> Option<&OssExecutionSettings> { self.oss.as_ref() }
+
+    pub fn is_s3(&self) -> bool { self.warehouse.starts_with("s3://") }
+
+    pub fn s3_session(&self, runtime: std::sync::Arc<tokio::runtime::Runtime>)
+            -> Result<crate::S3Session, String> {
+        crate::S3Session::new(self.warehouse.clone(), self.options.clone(), runtime)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.is_empty() || bytes.len() > 64 * 1024 {
             return Err("Worker-local storage binding violates its 64 KiB limit".into());
         }
@@ -128,7 +141,7 @@ impl FilesystemSourceContext {
         })
     }
 
-    pub(crate) fn require_binding(
+    pub fn require_binding(
         &self,
         catalog: &CatalogExecutionBinding,
         tenant: &str,
@@ -141,7 +154,7 @@ impl FilesystemSourceContext {
         Ok(())
     }
 
-    pub(crate) fn require_uri(&self, uri: &str, tenant: Option<&str>) -> Result<(), String> {
+    pub fn require_uri(&self, uri: &str, tenant: Option<&str>) -> Result<(), String> {
         let (kind, path) = location(uri)?;
         let (root_kind, root) = location(&self.warehouse)?;
         if kind != root_kind
@@ -158,7 +171,7 @@ impl FilesystemSourceContext {
 
     /// The source scope is the original literal provider namespace, not a credential.
     /// Match the canonical ObjectLocation route proof independently at the C ABI.
-    pub(crate) fn require_source_revision_scope(&self, dataset_uri: &str, scope: &[u8]) -> Result<(), String> {
+    pub fn require_source_revision_scope(&self, dataset_uri: &str, scope: &[u8]) -> Result<(), String> {
         if scope.is_empty() { return Ok(()); } // historical source authority
         self.require_uri(dataset_uri, None)?;
         self.require_exact_scope("managed-source-v2", dataset_uri, scope)
@@ -202,7 +215,7 @@ impl FilesystemSourceContext {
             Some("true") => "false", Some("false") => "true",
             _ => return Err("Missing exact source path style".into()),
         };
-        crate::exact_version_range::require_s3_scope(profile, root_uri, endpoint, region, path_style, scope)
+        crate::require_s3_scope(profile, root_uri, endpoint, region, path_style, scope)
     }
 
 }

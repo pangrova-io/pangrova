@@ -87,6 +87,36 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         if (binding.state() == ReadSnapshotState.EMPTY) {
             throw new IllegalArgumentException("An empty binding has no splits to enumerate");
         }
+        if (binding.handle() instanceof PaimonFilesTableHandle files && files.partitionEntries()) {
+            for (var manifest : files.manifests()) {
+                if (!manifest.context().hasPartitionIndex()) continue;
+                if (!(metadata instanceof PaimonMetadata owner) || !owner.ownsReadContext(catalog, splitRegistry)) {
+                    throw new IllegalArgumentException("Paimon partition index requires the original catalog owner");
+                }
+                var authority = PaimonSplitRegistry.authority(session);
+                try (var permit = authority.enterOperation()) {
+                    splitRegistry.requireActiveQuery(authority);
+                    budget.check(files.manifests().size());
+                    // One pass to verify the snapshot bytes and one to reopen its SDK identity.
+                    long bytes = Math.multiplyExact(2L, files.snapshot().getLength());
+                    for (var source : files.manifests()) bytes = Math.addExact(bytes, source.length());
+                    if (bytes > Integer.MAX_VALUE) {
+                        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_SPLIT_LIMIT_REACHED,
+                                "Paimon partition metadata exceeds a single stage reservation");
+                    }
+                    int requested = Math.toIntExact(bytes);
+                    int granted = budget.encodedMetadata().reserve(requested);
+                    if (granted != requested) {
+                        budget.encodedMetadata().refund(granted);
+                        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_SPLIT_LIMIT_REACHED,
+                                "Paimon partition index exceeds the remaining stage metadata budget");
+                    }
+                    owner.validateReadBinding(session, binding);
+                    budget.check(files.manifests().size());
+                    return fileManifests(files);
+                }
+            }
+        }
         if (!(binding.handle() instanceof PaimonTableHandle handle)
                 || !(metadata instanceof PaimonMetadata paimonMetadata)
                 || !paimonMetadata.ownsReadContext(catalog, splitRegistry)) {
@@ -136,10 +166,10 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             if (table instanceof PaimonFilesTableHandle files) {
                 if (!files.bound()) throw new IllegalStateException("Paimon files must be bound before split planning");
                 budget.check(files.manifests().size());
-                return ConnectorSplitSource.fixed(files.manifests().stream()
-                        .map(source -> (ConnectorSplit) new PaimonFilesSystemTableSplit(
-                                qualifiedName(files.baseTable(), files.tableName()), source))
-                        .toList());
+                if (files.manifests().stream().anyMatch(source -> source.context().hasPartitionIndex())) {
+                    throw new IllegalArgumentException("Paimon partition index requires bound split planning");
+                }
+                return fileManifests(files);
             }
             if (table instanceof PaimonSystemTableHandle system) {
                 if (!system.bound()) {
@@ -158,6 +188,13 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             return planPhysicalSplits(session, new PhysicalReadSource(handle, handle.tableName()),
                     constraint, authority, null, scanBudget(budget, authority));
         }
+    }
+
+    private ConnectorSplitSource fileManifests(PaimonFilesTableHandle files) {
+        return ConnectorSplitSource.fixed(files.manifests().stream()
+                .map(source -> (ConnectorSplit) new PaimonFilesSystemTableSplit(
+                        qualifiedName(files.baseTable(), files.tableName()), source))
+                .toList());
     }
 
     private record PhysicalReadSource(PaimonTableHandle handle, String sourceId) {}

@@ -255,7 +255,7 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Abort | Yes | An uncommitted attempt can be aborted with its exact durable journal context |
 | `DELETE` | Conditional | Published ordinary S3 tables with a bounded exact snapshot and stable IDs |
 | Insert-only `MERGE` | Conditional | Published ordinary S3 target with independent source and target reads |
-| `UPDATE` and matched `MERGE` | Conditional | Bounded replacements on published ordinary scalar S3 tables with no index or one eligible B-tree |
+| `UPDATE` and matched `MERGE` | Conditional | Bounded replacements on published ordinary scalar S3 tables with no index or one eligible B-tree, or independently qualified unindexed OSS targets |
 | Column DDL before the first write | Yes | ADD, DROP, RENAME and exact CHANGE TYPE |
 | Published column DDL | Conditional | RENAME, DROP, nullable scalar ADD and bounded INTEGER to BIGINT on exact managed S3 snapshots |
 | Views | No | View creation and replacement are unsupported |
@@ -330,8 +330,29 @@ This path accepts up to 4,096 affected rows per statement, 256 affected
 parent fragments and 1,048,576 physical rows in the parent. The ordinary
 file and metadata limits still apply. A single directly published BIGINT
 B-tree with full coverage is eligible under the [index rules below](#rewriting-rows-after-a-b-tree-build).
-Other indexed tables, vector columns, managed Blobs, realtime tables and
-OSS targets are outside this path.
+Other indexed tables, vector columns, managed Blobs and realtime tables
+are outside this path.
+
+For a versioned OSS target, use an unindexed ordinary scalar table with
+exact object retention. Configure the Coordinator with
+`--lance-oss-stable-mutation-trust-key` and `--lance-oss-stable-mutation-release`.
+Install the same two mutation options on the target Worker. Also install the
+independently signed `LANCE_OSS_SELECTED_PARTITION_READ` role through
+`--dataset-trust-key` and `--dataset-release` on both processes. Use
+`--dataset-coordinator-artifact` and `--dataset-await-signed-release` on the
+Worker to bind the release to the new process incarnation. The reader and
+writer must cover the same release artifacts. Publish the mutation proof
+before completing the staged reader startup.
+
+The signed evidence must cover the tenant, catalog, target table generation,
+physical schema, storage scope, operation and live Worker incarnation.
+Qualify `UPDATE` and matched `MERGE` separately. An overwrite signature or a
+training reader signature cannot authorize these writes. The target and any
+source still require their own read authorization. A missing exact object
+version or a changed parent prevents publication. The reader is limited to
+the current target of the authorized mutation execution. These roles confer
+no general SQL `SELECT`, stable TAKE, `CREATE TABLE` or `INSERT` on OSS.
+Use an independently readable source for `MERGE`.
 
 ### Replacing all rows on versioned S3
 
@@ -444,7 +465,7 @@ enrolled Worker fails the request. Discard any incomplete output and resolve
 the desired retained version again. This read path does not enable public OSS
 writes or SQL `BLOB_SLICE` on OSS.
 
-#### Copying bytes from a managed object
+#### Copying a managed or inline Blob value
 
 Use `BLOB_SLICE(column, version, stable_row_id, offset, length)` in a
 single-row `INSERT ... SELECT` to copy a range from the current version
@@ -473,9 +494,20 @@ before publication. Supply columns in table order. Use literals or cast
 literals for the remaining values. A column list, FROM, filters and
 multiple slices are unsupported. The whole value or selected range must
 contain 1 to 67,043,328 bytes (64 MiB minus 64 KiB) and fit within a managed
-value in `_blobs/`. Larger requests fail without truncation. Inline values,
-empty values, NULL, external paths and stale versions are rejected.
-Use `read_blob` to read a small inline value.
+value in `_blobs/` or an inline cell in `data/`. Larger requests fail without
+truncation. Empty values, NULL, external paths and stale versions are rejected.
+
+For example, if stable row ID 0 in version 6 holds the inline bytes
+`41ff00`, this copies `ff00` into a new row.
+
+```sql
+INSERT INTO lake_lance.sales.assets
+SELECT CAST(707 AS BIGINT), BLOB_SLICE('payload', 6, 0, 1, 2);
+```
+
+Offsets start at zero within the selected cell. The server uses the exact
+DATA revision that supplied the descriptor and refuses any range crossing
+the cell boundary. The new row owns a copy of the selected bytes.
 
 
 ### Publishing a format-owned B-tree
@@ -543,6 +575,15 @@ ORDER BY invalidated_version;
 Each transition reports `INVALIDATED` and zero covered rows for that
 successor version. Rebuilding the same name publishes a new snapshot
 and leaves earlier transitions intact.
+
+An S3 release with the three-fragment SDK B-tree build and independent
+observation roles can use an independently enrolled three-contributor equality
+reader. The reader must match the signed Worker identity and inventory.
+The Coordinator checks all three observed segments and their original file
+versions before pinning the query. The Native reader requires three distinct,
+ordered UUIDs and complete coverage of the selected snapshot. A missing or
+duplicated segment in an admitted request fails that request. A two-segment
+reader with a residual scan has a separate authorization.
 
 ### Publishing format-owned search indexes
 

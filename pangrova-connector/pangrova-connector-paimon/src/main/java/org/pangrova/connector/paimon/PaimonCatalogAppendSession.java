@@ -363,6 +363,15 @@ public final class PaimonCatalogAppendSession {
                 () -> retained(accepted.accepted().root().scope(), location, checkpointed(members, checkpoint)));
     }
 
+    /** The selected inventory supplies every SDK metadata read under the issuing stage's byte budget. */
+    static AcceptedInput openManifestMetadata(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, LongConsumer reserveRead, Runnable checkpoint)
+            throws IOException {
+        return openAccepted(accepted, location, reserveRead, checkpoint,
+                () -> captureOrdered(accepted, members, location, checkpoint), factory -> owned(stores, factory));
+    }
+
     /** A catalog receipt cursor already in canonical ordinal order needs no second inventory sort. */
     static AcceptedInput openOrderedAccepted(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
