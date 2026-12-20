@@ -61,26 +61,26 @@ TEST_F(RuntimeInitializerTest, EmptyConfigReturnsDefaults) {
   EXPECT_EQ(config.max_memory_bytes, 8L * 1024 * 1024 * 1024);
   EXPECT_EQ(config.io_thread_count, 4);
   EXPECT_FALSE(config.cache_enabled);
-  EXPECT_EQ(config.ssd_cache_bytes, 100L * 1024 * 1024 * 1024);
+  EXPECT_EQ(config.ssd_cache_bytes, 0);
   EXPECT_EQ(config.ssd_shards, 4);
   EXPECT_EQ(config.checkpoint_interval_bytes, 64L * 1024 * 1024);
 }
 
-TEST_F(RuntimeInitializerTest, OmittedSsdConfigPreservesNativeDefaults) {
+TEST_F(RuntimeInitializerTest, OmittedSsdConfigCannotGrantDiskCapacity) {
   pangrova::protocol::v2::RuntimeInitConfig proto;
   proto.set_io_thread_count(7);
   const auto bytes = proto.SerializeAsString();
   auto config = parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end()));
   EXPECT_FALSE(config.cache_enabled);
-  EXPECT_EQ(config.ssd_cache_bytes, 100L * 1024 * 1024 * 1024);
-  EXPECT_EQ(config.ssd_shards, 4);
-  EXPECT_EQ(config.checkpoint_interval_bytes, 64L * 1024 * 1024);
+  EXPECT_EQ(config.ssd_cache_bytes, 0);
+  EXPECT_EQ(config.ssd_shards, 0);
+  EXPECT_EQ(config.checkpoint_interval_bytes, 0);
 }
 
 TEST_F(RuntimeInitializerTest, DeclaredSsdCapacityShardsAndCheckpointArePreserved) {
   pangrova::protocol::v2::RuntimeInitConfig proto;
   proto.set_cache_enabled(true);
-  proto.set_ssd_cache_bytes(32L * 1024 * 1024);
+  proto.set_ssd_cache_bytes(1024L * 1024 * 1024);
   proto.set_ssd_cache_path("/tmp/pangrova-data-cache");
   proto.set_ssd_shards(16);
   proto.set_checkpoint_interval_bytes(2L * 1024 * 1024 * 1024);
@@ -91,11 +91,38 @@ TEST_F(RuntimeInitializerTest, DeclaredSsdCapacityShardsAndCheckpointArePreserve
   const auto bytes = proto.SerializeAsString();
   auto config = parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end()));
   EXPECT_TRUE(config.cache_enabled);
-  EXPECT_EQ(config.ssd_cache_bytes, 32L * 1024 * 1024);
+  EXPECT_EQ(config.ssd_cache_bytes, 1024L * 1024 * 1024);
   EXPECT_EQ(config.ssd_cache_path, "/tmp/pangrova-data-cache");
   EXPECT_EQ(config.artifact_tenant_bytes, 8L * 1024 * 1024);
   EXPECT_EQ(config.ssd_shards, 16);
   EXPECT_EQ(config.checkpoint_interval_bytes, 2L * 1024 * 1024 * 1024);
+}
+
+TEST_F(RuntimeInitializerTest, RejectsSsdGrantsThatWouldExpandOrSilentlyDisableTheCache) {
+  pangrova::protocol::v2::RuntimeInitConfig proto;
+  proto.set_cache_enabled(true);
+  proto.set_artifact_cache_path("/tmp/artifacts");
+  proto.set_artifact_cache_bytes(32);
+  proto.set_artifact_index_memory_bytes(16);
+  proto.set_ssd_cache_path("/tmp/pages");
+  proto.set_ssd_cache_bytes(128LL << 20);
+  auto parse = [&] {
+    const auto bytes = proto.SerializeAsString();
+    return parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end()));
+  };
+  EXPECT_THROW(parse(), std::invalid_argument);
+  proto.set_ssd_shards(2);
+  EXPECT_EQ(parse().ssd_cache_bytes, 128LL << 20);
+  proto.set_ssd_cache_bytes((128LL << 20) - 1);
+  EXPECT_THROW(parse(), std::invalid_argument);
+  proto.set_ssd_cache_bytes(128LL << 20);
+  proto.set_checkpoint_interval_bytes(1);
+  EXPECT_THROW(parse(), std::invalid_argument);
+  proto.set_checkpoint_interval_bytes(0);
+  for (const auto* path : {"", "relative", "/dev/null"}) {
+    proto.set_ssd_cache_path(path);
+    EXPECT_THROW(parse(), std::invalid_argument);
+  }
 }
 
 TEST_F(RuntimeInitializerTest, RejectsInvalidTenantArtifactBudget) {
@@ -135,13 +162,13 @@ TEST_F(RuntimeInitializerTest, DeclaredRamOnlyCacheDoesNotCreateDataSsdCache) {
 
 TEST_F(RuntimeInitializerTest, DeclaredSsdCacheCanDisableCheckpointing) {
   pangrova::protocol::v2::RuntimeInitConfig proto;
-  proto.set_ssd_cache_bytes(32L * 1024 * 1024);
+  proto.set_ssd_cache_bytes(1024L * 1024 * 1024);
   proto.set_ssd_cache_path("/tmp/pangrova-data-cache");
   proto.set_ssd_shards(8);
   proto.set_checkpoint_interval_bytes(0);
   const auto bytes = proto.SerializeAsString();
   auto config = parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end()));
-  EXPECT_EQ(config.ssd_cache_bytes, 32L * 1024 * 1024);
+  EXPECT_EQ(config.ssd_cache_bytes, 1024L * 1024 * 1024);
   EXPECT_EQ(config.ssd_shards, 8);
   EXPECT_EQ(config.checkpoint_interval_bytes, 0);
 }

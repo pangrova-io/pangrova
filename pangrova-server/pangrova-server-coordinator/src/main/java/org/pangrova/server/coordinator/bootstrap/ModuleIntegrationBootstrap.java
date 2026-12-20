@@ -1,7 +1,10 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import java.util.function.Function;
+import java.util.List;
+import java.util.function.BiFunction;
+import org.pangrova.types.value.TypedRow;
+import org.pangrova.server.coordinator.governance.InsertQualityRuleExecutor;
 import org.pangrova.governance.api.quality.QualityRuleExecutor;
 import org.pangrova.governance.api.quality.WriteQualityGate;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
@@ -96,7 +99,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     private final java.util.concurrent.atomic.AtomicReference<CoordinatorQualityQueryRunner> qualityRunner =
             new java.util.concurrent.atomic.AtomicReference<>();
     private org.pangrova.transport.client.FlightResultFetcher qualityResultFetcher;
-    private Function<ExecutionAnchor, WriteQualityGate> writeQualityGate;
+    private BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> writeQualityGate;
     private LineageEventEmitter lineageEmitter;
     private org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
 
@@ -314,8 +317,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             throw failure;
         }
         writeQualityGate = writeQualityGateEnabled()
-                ? parent -> new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
-                        ruleStore, qualityReadExecutor(parent))
+                ? (parent, input) -> new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
+                        ruleStore, writeRuleExecutor(parent, input))
                 : null;
         LOG.info("event=governance_initialized ruleStore={} stableTagAuthority=true writeQualityGate={}",
                 ruleStore.getClass().getSimpleName(), writeQualityGate != null);
@@ -326,8 +329,13 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     /** Pre-commit quality gate; null when governance is disabled or the gate is turned off. */
-    Function<ExecutionAnchor, WriteQualityGate> getWriteQualityGate() {
+    BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> getWriteQualityGate() {
         return writeQualityGate;
+    }
+
+    private QualityRuleExecutor writeRuleExecutor(ExecutionAnchor parent, Supplier<List<TypedRow>> input) {
+        var committed = qualityReadExecutor(parent);
+        return parent == null ? committed : new InsertQualityRuleExecutor(committed, input, parent.executionId());
     }
 
     QualityRuleExecutor qualityReadExecutor(ExecutionAnchor parent) {

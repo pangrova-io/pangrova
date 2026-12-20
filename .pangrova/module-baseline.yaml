@@ -1229,6 +1229,7 @@ artifacts:
       - org.pangrova.coordinator.query.security
       - org.pangrova.coordinator.query.session
       - org.pangrova.coordinator.query.statement
+      - org.pangrova.coordinator.query.statement.dml
       - org.pangrova.coordinator.query.task
       - org.pangrova.coordinator.query.task.report
       - org.pangrova.coordinator.query.task.write

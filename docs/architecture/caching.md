@@ -12,6 +12,14 @@ sidebar_label: "Caching (Target)"
 
 ## 1. Cache Architecture Overview
 
+Workers can opt into the Velox page SSD tier by setting both a dedicated
+absolute directory and a positive capacity in `worker.native.cache`.
+The Worker takes an exclusive directory lock through cache shutdown. Each
+`pages-<shard>` file and its checkpoint stay inside that directory. Reads
+verify the checksums written with the pages. The Worker rejects an allocation
+that Velox would round above the requested capacity. The separate artifact
+cache uses its own directory and lock, even when the SSD page tier is off.
+
 ![Cache architecture: metadata L1 and generation-checked L2 caches, Native async cache, proposed RAM/SSD manager, and remote object storage](../../website/static/img/diagrams/caching-layers.svg)
 
 **Design goals:** reduce remote I/O, keep cache state derived and rebuildable, and separate implemented caches from the proposed unified multi-tier manager.

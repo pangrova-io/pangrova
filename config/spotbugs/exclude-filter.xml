@@ -62,6 +62,17 @@
         <Bug pattern="MS_EXPOSE_REP,SE_BAD_FIELD"/>
     </Match>
 
+    <!-- GeneratedMessage.writeReplace serializes this protoc message through
+         GeneratedMessageLite.SerializedForm. Its generated repeated strings are
+         encoded in the protobuf payload, so Java never serializes LazyStringArrayList.
+         LanceOrdinaryRowMutationTest round-trips two removed paths through both codecs.
+         Remove when SpotBugs recognizes the inherited replacement or protoc changes the field. -->
+    <Match>
+        <Class name="org.pangrova.protocol.http.OrdinaryInitialCandidate"/>
+        <Field name="removedDataPaths_" type="com.google.protobuf.LazyStringArrayList"/>
+        <Bug pattern="SE_BAD_FIELD"/>
+    </Match>
+
     <!-- protoc owns the HTTP task message package and its immutable singleton getters. -->
     <Match>
         <Package name="org.pangrova.protocol.http"/>

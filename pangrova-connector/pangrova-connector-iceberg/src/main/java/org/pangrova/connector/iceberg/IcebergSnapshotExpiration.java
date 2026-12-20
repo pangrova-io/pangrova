@@ -69,7 +69,7 @@ final class IcebergSnapshotExpiration {
     }
 
     private static ExpireSnapshots configure(Table table, int retainLast, Long olderThanMs) {
-        IcebergSnapshotPinProvider.checkedSnapshotTokens(table);
+        IcebergSnapshotPinProvider.requirePermanentOwners(table);
         ExpireSnapshots expiration = table.expireSnapshots().retainLast(retainLast)
                 .cleanupLevel(ExpireSnapshots.CleanupLevel.NONE).cleanExpiredMetadata(false);
         if (olderThanMs != null) expiration.expireOlderThan(olderThanMs);

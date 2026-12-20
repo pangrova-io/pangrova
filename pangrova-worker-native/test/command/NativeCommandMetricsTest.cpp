@@ -4,6 +4,8 @@
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
+#include "engine/resource/WorkerCacheDirectory.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
@@ -48,6 +50,10 @@ class NativeCommandMetricsTest : public ::testing::Test {
     config.artifact_cache_bytes = 64L * 1024 * 1024;
     config.artifact_index_memory_bytes = 16L * 1024 * 1024;
     initializeVeloxRuntime(config);
+    ASSERT_TRUE(std::filesystem::is_regular_file(directory_.path() / "ssd" / "pages-0"));
+    ASSERT_FALSE(std::filesystem::exists(directory_.path() / "ssd0"));
+    EXPECT_THROW((void)pangrova::resource::WorkerCacheDirectory(directory_.path() / "ssd"),
+                 std::runtime_error);
   }
 
   void TearDown() override {

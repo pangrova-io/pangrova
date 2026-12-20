@@ -157,6 +157,27 @@ class PaimonMaintenanceSafetyTest {
     }
 
     @Test
+    void sdkQuietDeleteCannotConfirmAStillHeldTag() throws Exception {
+        commitData(0);
+        var original = (FileStoreTable) catalog.getTable(tableId);
+        var blocked = new org.apache.paimon.fs.local.LocalFileIO() {
+            @Override public boolean delete(org.apache.paimon.fs.Path path, boolean recursive) {
+                return false;
+            }
+        };
+        var table = org.apache.paimon.table.FileStoreTableFactory.create(blocked,
+                original.location(), original.schema(), original.catalogEnvironment());
+        String tag = "keep";
+        original.createTag(tag);
+        var handle = org.pangrova.connector.paimon.handle.PaimonTableHandleFactory.fromTable("db", "safety", table);
+        assertThatThrownBy(() -> PaimonBranchTagOperations.dropTag(table, handle, tag))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("still present");
+        assertThat(original.tagManager().tagExists(tag)).isTrue();
+        PaimonBranchTagOperations.dropTag(original, handle, tag);
+        assertThat(original.tagManager().tagExists(tag)).isFalse();
+    }
+
+    @Test
     void sdkQuietDeleteDoesNotTurnAStillPresentOrphanIntoASuccess() throws Exception {
         FileStoreTable original = (FileStoreTable) catalog.getTable(tableId);
         var configured = new org.apache.paimon.fs.local.LocalFileIO() {

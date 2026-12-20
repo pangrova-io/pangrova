@@ -59,9 +59,9 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `worker.native.workdir` | — | Declared; JVM temporary directory used |
 | `worker.native.delete-after-load` | `true` | Declared; deletion scheduled on JVM exit |
 | `worker.native.cache.enabled` | `false` | Enable Velox async data cache |
-| `worker.native.cache.memory-bytes` | 8 GB | RAM cache budget |
+| `worker.native.cache.memory-bytes` | 8 GB | Target within the shared Velox allocator |
 | `worker.native.cache.ssd-path` | `""` | SSD cache directory |
-| `worker.native.cache.ssd-bytes` | 100 GB | SSD cache capacity |
+| `worker.native.cache.ssd-bytes` | 0 | Disabled at zero. Positive capacity requires a dedicated absolute directory and whole 64 MiB regions per shard |
 | `worker.native.cache.ssd-shards` | `8` | SSD cache shards |
 | `worker.native.cache.checkpoint-interval-bytes` | 1 GB | SSD cache index checkpoint interval |
 | `worker.registration.max-attempts` | `5` | Registration attempts |

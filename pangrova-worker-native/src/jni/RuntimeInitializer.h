@@ -34,31 +34,33 @@ struct NativeRuntimeConfig {
   int32_t io_thread_count = 4;
   bool cache_enabled = false;
   int64_t ram_cache_bytes = 8L * 1024 * 1024 * 1024;
-  int64_t ssd_cache_bytes = 100L * 1024 * 1024 * 1024;
+  int64_t ssd_cache_bytes = 0;
   std::string ssd_cache_path;
   int32_t ssd_shards = 4;
   int64_t checkpoint_interval_bytes = 64L * 1024 * 1024;
 
-  // RuntimeInitConfig scalar fields have no proto3 presence. The canonical
-  // Worker always supplies its positive shard count, even for the disabled
-  // cache sentinel. That declares its cache settings, including zero bytes
-  // (no data SSD cache) and zero checkpoint interval (no checkpoint).
-  // Omitted shard count preserves the original Native defaults for callers
-  // that did not declare these settings.
-  void applySsdSettings(int64_t bytes, const std::string& path,
-                        int32_t shards, int64_t checkpoint) {
-    if (bytes < 0 || shards < 0 || checkpoint < 0) {
+  // A zero capacity disables SSD storage. Never infer an SSD grant from
+  // an omitted shard count or checkpoint interval on the wire.
+  void validateSsdSettings() const {
+    if (ssd_cache_bytes < 0 || ssd_shards < 0 || checkpoint_interval_bytes < 0) {
       throw std::invalid_argument("Native SSD cache settings must be non-negative");
     }
-    if (shards > 0) {
-      ssd_cache_bytes = bytes;
-      ssd_shards = shards;
-      checkpoint_interval_bytes = checkpoint;
-    } else {
-      if (bytes > 0) ssd_cache_bytes = bytes;
-      if (checkpoint > 0) checkpoint_interval_bytes = checkpoint;
+    if (!cache_enabled) return;
+    if (ssd_shards <= 0) {
+      throw std::invalid_argument("Enabled cache requires a positive SSD shard count");
     }
-    if (!path.empty()) ssd_cache_path = path;
+    if (ssd_cache_bytes == 0) return;
+    if (ssd_cache_path.empty() || ssd_cache_path.front() != '/' ||
+        ssd_cache_path == "/dev/null" || ssd_cache_path.find('\0') != std::string::npos) {
+      throw std::invalid_argument("SSD cache requires an absolute local directory");
+    }
+    // Velox rounds up to a whole 64 MiB region on every shard.
+    constexpr int64_t regionBytes = 64LL << 20;
+    const auto quantum = regionBytes * ssd_shards;
+    if (ssd_cache_bytes % quantum != 0 || ssd_cache_bytes / quantum > INT32_MAX ||
+        (checkpoint_interval_bytes > 0 && checkpoint_interval_bytes < ssd_shards)) {
+      throw std::invalid_argument("Invalid SSD cache region capacity or checkpoint interval per shard");
+    }
   }
   int64_t artifact_cache_bytes = 0;
   int64_t artifact_tenant_bytes = 0;

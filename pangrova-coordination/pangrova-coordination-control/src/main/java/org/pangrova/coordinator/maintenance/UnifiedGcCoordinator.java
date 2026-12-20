@@ -148,7 +148,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
         return report;
     }
 
-    /** Exact epoch of a particular domain's already-running scheduler. */
+    /** Exact token of a particular domain's active scheduler or single authorized job. */
     public record ScheduledFence(GcDomain domain, long epoch, LongPredicate stillOwns) {
         public ScheduledFence {
             Objects.requireNonNull(domain, "domain");
@@ -157,7 +157,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
     }
 
     /**
-     * One pass on a domain's already scheduled runner. The captured token is never renewed
+     * One pass on a domain's existing runner. The captured token is never renewed
      * or replaced here, and cannot authorize another domain. Retirement policy belongs to
      * the domain owner; this path does not introduce a new cadence or retention setting.
      */

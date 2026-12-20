@@ -22,7 +22,9 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.connector.paimon.read.PaimonRowExtractor;
 import org.pangrova.connector.paimon.schema.PaimonSchemaBuilder;
 import org.pangrova.connector.paimon.write.PaimonRowConverter;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonAppendAuthority;
@@ -622,8 +624,8 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     ConnectorReadSelection inspectServing(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
             SourceCatalogDeclaration declaration, PaimonInitialSchema seed,
-            java.util.function.Predicate<PaimonOssLogicalReadSource>
-                    requireOssLogicalRead,
+            java.util.function.Function<StorageProfile, ObjectStoreAccessorProvider> providers,
+            java.util.function.Predicate<PaimonOssLogicalReadSource> requireOssLogicalRead,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
         var schema = TableSchema.fromJson(seed.json());
@@ -642,16 +644,16 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                         root.scope().namespaceId()));
         if (mow) {
             return PaimonRetainedMowScan.inspect(accepted, members, location,
-                    () -> ObjectStoreProviders.openExplicit(location.profile()), declaration, qualifiedOss,
+                    () -> providers.apply(location.profile()), declaration, qualifiedOss,
                     requireOwner, checkpoint, visitor);
         }
         if (dynamic) {
             return PaimonRetainedMergeScan.inspectDynamicHash(accepted, members, location,
-                    () -> ObjectStoreProviders.openExplicit(location.profile()), declaration, qualifiedOss,
+                    () -> providers.apply(location.profile()), declaration, qualifiedOss,
                     requireOwner, checkpoint, visitor);
         }
         return PaimonRetainedMergeScan.inspect(accepted, members, location,
-                () -> ObjectStoreProviders.openExplicit(location.profile()), declaration, qualifiedOss,
+                () -> providers.apply(location.profile()), declaration, qualifiedOss,
                 requireOwner, checkpoint, visitor);
     }
 

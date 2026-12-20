@@ -70,6 +70,25 @@ class NativeCacheMemoryBudgetTest {
     }
 
     @Test
+    void pageCacheCannotRoundPastItsOwnerOrLoseCheckpoints() {
+        long minimum = 128L << 20;
+        for (String path : new String[]{"", "relative", "/tmp/..", "/dev/null"}) {
+            org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(() ->
+                    new NativeCacheConfig(true, 128, path, minimum, 2, 0, "/disk", 64, 0, 64));
+        }
+        for (long invalid : new long[]{-1, minimum - 1, minimum + 1, Long.MAX_VALUE}) {
+            org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(() ->
+                    new WorkerBootstrapConfig.CacheConfig(true, 128, "/ssd", invalid, 2, 0, "/disk", 64, 0, 64));
+            org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(() ->
+                    new NativeCacheConfig(true, 128, "/ssd", invalid, 2, 0, "/disk", 64, 0, 64));
+        }
+        org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(() ->
+                new NativeCacheConfig(true, 128, "/ssd", minimum, 2, 1, "/disk", 64, 0, 64));
+        NativeCacheConfig.validateSsd("", 0, 2, 0);
+        NativeCacheConfig.validateSsd("/ssd", minimum, 2, 2);
+    }
+
+    @Test
     void disabledCacheIsReflectedInProto() throws Exception {
         WorkerBootstrapConfig config = WorkerBootstrapConfig.withDefaults("w-disabled");
         byte[] bytes = NativeRuntimeBootstrap.buildNativeInitConfigBytes(config, NativeCacheConfig.DISABLED);

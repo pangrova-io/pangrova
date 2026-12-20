@@ -33,6 +33,8 @@ public record NativeCacheConfig(
         long artifactIndexMemoryBytes
 ) {
 
+    private static final long SSD_REGION_BYTES = 64L << 20;
+
     public NativeCacheConfig {
         checkNotNull(ssdCachePath, "ssdCachePath must not be null");
         checkNotNull(artifactCachePath, "artifactCachePath must not be null");
@@ -40,10 +42,7 @@ public record NativeCacheConfig(
                 "artifactTenantBytes must be between zero and artifactCacheBytes");
         if (enabled) {
             checkArgument(memoryCacheBytes > 0, "memoryCacheBytes must be positive when enabled");
-            checkArgument(ssdCacheBytes >= 0, "ssdCacheBytes must be non-negative");
-            checkArgument(ssdShards > 0, "ssdShards must be positive when enabled");
-            checkArgument(checkpointIntervalBytes >= 0,
-                    "checkpointIntervalBytes must be non-negative");
+            validateSsd(ssdCachePath, ssdCacheBytes, ssdShards, checkpointIntervalBytes);
             checkArgument(!artifactCachePath.isBlank(),
                     "artifactCachePath must not be blank when enabled");
             checkArgument(artifactCacheBytes > 0,
@@ -51,6 +50,24 @@ public record NativeCacheConfig(
             checkArgument(artifactIndexMemoryBytes > 0,
                     "artifactIndexMemoryBytes must be positive when enabled");
         }
+    }
+
+    /** Validate before starting the Worker. Velox rounds capacity up to a region per shard. */
+    public static void validateSsd(String directory, long bytes, int shards, long checkpoint) {
+        checkArgument(bytes >= 0, "ssdCacheBytes must be non-negative");
+        checkArgument(shards > 0, "ssdShards must be positive when enabled");
+        checkArgument(checkpoint >= 0, "checkpointIntervalBytes must be non-negative");
+        if (bytes == 0) {
+            return;
+        }
+        java.nio.file.Path root = java.nio.file.Path.of(directory).normalize();
+        checkArgument(root.isAbsolute() && root.getParent() != null && !root.toString().equals("/dev/null"),
+                "SSD cache requires an absolute, dedicated local directory");
+        long quantum = SSD_REGION_BYTES * shards;
+        checkArgument(bytes % quantum == 0 && bytes / quantum <= Integer.MAX_VALUE,
+                "SSD capacity must grant whole 64 MiB regions per shard");
+        checkArgument(checkpoint == 0 || checkpoint >= shards,
+                "SSD checkpoint interval must allow at least one byte per shard");
     }
 
     /** Disabled sentinel — no native caching. */

@@ -68,7 +68,7 @@ final class QualityReadSql {
         }
     }
 
-    private static SqlNode parsePredicate(String expression) {
+    static org.pangrova.parser.api.ast.Expression expression(String expression) {
         // Use the production grammar. Only extract an expression after verifying that
         // user text has not added any clause to the enclosing SELECT.
         var statement = EXPRESSION_PARSER.parse("SELECT (" + expression + ")");
@@ -76,9 +76,13 @@ final class QualityReadSql {
                 || !isSingleProjection(query) || !isBareExpression(query)) {
             throw new GovernanceQueryException(expression, "Quality rule requires one SQL expression");
         }
+        return ((ExpressionItem) query.selectItems().get(0)).expression();
+    }
+
+    private static SqlNode parsePredicate(String expression) {
+        var parsed = expression(expression);
         try {
-            ExpressionItem item = (ExpressionItem) query.selectItems().get(0);
-            return new AstToSqlNodeConverter().convertExpression(item.expression());
+            return new AstToSqlNodeConverter().convertExpression(parsed);
         } catch (IllegalArgumentException failure) {
             throw new GovernanceQueryException(expression,
                     "Quality predicate cannot be compiled: " + failure.getMessage(), failure);

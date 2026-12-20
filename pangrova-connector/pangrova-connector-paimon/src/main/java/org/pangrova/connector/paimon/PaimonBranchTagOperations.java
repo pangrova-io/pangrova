@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon;
 
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,6 +29,7 @@ final class PaimonBranchTagOperations {
         if (branchName == null || branchName.isBlank()) {
             throw new IllegalArgumentException("Branch name is required");
         }
+        PaimonRetainedPublicationTag.requireOrdinaryTag(branchName);
         if (DEFAULT_BRANCH.equals(branchName)) {
             throw new IllegalArgumentException(
                     "The default main branch is not a user-managed branch: retained publication requires it");
@@ -42,6 +44,7 @@ final class PaimonBranchTagOperations {
             throw new UnsupportedOperationException(
                     "Paimon branch creation does not support a snapshot source or reference lifetime");
         }
+        options.sourceTag().ifPresent(PaimonRetainedPublicationTag::requireOrdinaryTag);
         if (options.sourceTag().isPresent()) table.createBranch(branchName, options.sourceTag().orElseThrow());
         else table.createBranch(branchName);
         LOG.info("event=branch_created table={}.{} branch={}",
@@ -62,9 +65,20 @@ final class PaimonBranchTagOperations {
                 handle.schemaName(), handle.tableName(), tagName);
     }
 
+    /** The caller validates the owner first. SDK deleteTag uses deleteQuietly even on an I/O failure. */
+    static void deleteAndConfirm(Table table, String tagName) {
+        if (!(table instanceof FileStoreTable files)) {
+            throw new UnsupportedOperationException("Paimon tag removal requires verifiable file store metadata");
+        }
+        files.deleteTag(tagName);
+        if (files.tagManager().get(tagName).isPresent()) {
+            throw new IllegalStateException("Paimon tag removal is unconfirmed: the reference is still present");
+        }
+    }
+
     static void dropTag(Table table, PaimonTableHandle handle, String tagName) {
         PaimonRetainedPublicationTag.requireOrdinaryTag(tagName);
-        table.deleteTag(tagName);
+        deleteAndConfirm(table, tagName);
         LOG.info("event=tag_dropped table={}.{} tag={}",
                 handle.schemaName(), handle.tableName(), tagName);
     }

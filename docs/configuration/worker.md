@@ -328,11 +328,11 @@ is in-process; the SSD cache persists across restarts.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `worker.native.cache.enabled` | bool | `false` | Enable the native async data cache (in-memory + optional SSD) |
-| `worker.native.cache.memory-bytes` | long | `8589934592` (8 GB) | RAM budget in bytes for the in-memory data cache |
-| `worker.native.cache.ssd-path` | string | `""` | Local filesystem path for SSD-backed cache |
-| `worker.native.cache.ssd-bytes` | long | `107374182400` (100 GB) | SSD cache capacity in bytes |
-| `worker.native.cache.ssd-shards` | int | `8` | Number of SSD cache shards for parallel I/O |
-| `worker.native.cache.checkpoint-interval-bytes` | long | `1073741824` (1 GB) | SSD cache checkpoint interval in bytes. The native engine persists its SSD cache index every N bytes so the cache survives process restart. Set to `0` to disable checkpointing |
+| `worker.native.cache.memory-bytes` | long | `8589934592` (8 GB) | RAM target for the shared Velox allocator. The allocator capacity bounds cache pages |
+| `worker.native.cache.ssd-path` | string | `""` | Absolute directory dedicated to this Worker’s SSD pages. Keep it separate from artifacts |
+| `worker.native.cache.ssd-bytes` | long | `0` | Data-page capacity. Zero disables SSD pages. Grant whole 64 MiB regions per shard |
+| `worker.native.cache.ssd-shards` | int | `8` | Number of SSD cache shards. With eight shards use a multiple of 512 MiB |
+| `worker.native.cache.checkpoint-interval-bytes` | long | `1073741824` (1 GB) | SSD cache checkpoint interval in bytes. The native engine persists its SSD cache index every N bytes so the cache survives process restart. Set to `0` to disable checkpointing. A positive interval must provide at least one byte per shard |
 | `worker.native.cache.artifact-path` | string | `""` | Dedicated local path for immutable search and model artifacts |
 | `worker.native.cache.artifact-bytes` | long | `107374182400` (100 GB) | Disk budget for cached immutable objects |
 | `worker.native.cache.artifact-tenant-bytes` | long | `0` | Maximum disk bytes per tenant for immutable objects. Zero uses the Worker artifact capacity |

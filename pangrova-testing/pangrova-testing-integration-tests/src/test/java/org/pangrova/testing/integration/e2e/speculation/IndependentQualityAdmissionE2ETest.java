@@ -111,7 +111,48 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             assertThat(owners).containsExactlyInAnyOrderEntriesOf(java.util.Map.of(
                     ProcessSecurityAuthority.TENANT, localId, ProcessSecurityAuthority.SECOND_TENANT, peerId));
         }
+        verifyCandidateRejection(processes, name, tableId, localId);
         verifyRuleRemoval(processes, name, tableId, localId, peerId);
+    }
+
+    private static void verifyCandidateRejection(IndependentLocalProcesses processes, String name,
+            UUID tableId, long localId) throws Exception {
+        String rejected;
+        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl());
+                var connection = processes.openJdbc(); var writer = connection.createStatement()) {
+            var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            long before = source.currentSnapshot().snapshotId();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(
+                    "INSERT INTO spec_catalog.default." + name + " VALUES (9),(-712345)"))
+                    .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Write blocked by quality rules")
+                    .hasMessageNotContaining("positive").hasMessageNotContaining("-712345");
+            rejected = writer.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
+                    .lastAcceptedSubmission().orElseThrow().queryId();
+            source.refresh();
+            assertThat(source.currentSnapshot().snapshotId()).isEqualTo(before);
+        }
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT count(*) FILTER (WHERE passed AND total_rows=2 AND failed_rows=0),
+                               count(*) FILTER (WHERE NOT passed AND total_rows=4 AND failed_rows=1),
+                               (SELECT count(*) FROM write_commit_journal WHERE query_id=?),
+                               (SELECT count(*) FROM write_commit_receipts WHERE query_id=?)
+                        FROM quality_check_results WHERE table_id=? AND rule_id=?
+                          AND error_message LIKE 'scope=COMMITTED_AND_APPEND%'
+                          AND error_message NOT LIKE '%-712345%'
+                        """)) {
+            query.setString(1, rejected);
+            query.setString(2, rejected);
+            query.setObject(3, tableId);
+            query.setLong(4, localId);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).as("positive candidate checked").isOne();
+                assertThat(rows.getInt(2)).as("only one of two new rows violated the rule").isOne();
+                assertThat(rows.getInt(3)).as("no publication intent").isZero();
+                assertThat(rows.getInt(4)).as("no durable receipt").isZero();
+            }
+        }
     }
 
     private static void verifyRuleRemoval(IndependentLocalProcesses processes, String name, UUID tableId,

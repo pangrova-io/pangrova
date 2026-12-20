@@ -25,8 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/file.h>
+#include "engine/resource/WorkerCacheDirectory.h"
 #include <unistd.h>
 
 #include "velox/common/file/FileSystems.h"
@@ -39,7 +38,6 @@ constexpr size_t kIoChunkBytes = 8U * 1024U * 1024U;
 constexpr std::string_view kObjectSuffix = ".bin";
 constexpr size_t kDigestHexLength = 64;
 constexpr size_t kKeyLength = 2 * kDigestHexLength;
-constexpr std::string_view kLockFile = ".pangrova-artifact-cache.lock";
 
 std::string toHex(std::string_view bytes) {
   constexpr char digits[] = "0123456789abcdef";
@@ -110,30 +108,6 @@ std::string cacheKey(const std::filesystem::path& path) {
   return key;
 }
 
-int acquireDirectoryLock(const std::filesystem::path& root) {
-  const auto lock_path = root / kLockFile;
-  const int descriptor = ::open(
-      lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-  if (descriptor < 0) {
-    throw std::runtime_error(
-        "Cannot open artifact cache ownership lock: " + lock_path.string());
-  }
-  if (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
-    ::close(descriptor);
-    throw std::runtime_error(
-        "Artifact cache directory is already owned by another Worker: " +
-        root.string());
-  }
-  return descriptor;
-}
-
-void releaseDirectoryLock(int descriptor) {
-  if (descriptor >= 0) {
-    (void)::flock(descriptor, LOCK_UN);
-    (void)::close(descriptor);
-  }
-}
-
 }  // namespace
 
 struct ImmutableArtifactCache::State {
@@ -144,7 +118,7 @@ struct ImmutableArtifactCache::State {
   std::string root;
   ArtifactCacheBookkeeping book;
   std::atomic<uint64_t> temp_sequence{0};
-  int directory_lock{-1};
+  std::unique_ptr<WorkerCacheDirectory> directory_lock;
   bool pending_local_cleanup = false;
 };
 
@@ -168,23 +142,18 @@ void ImmutableArtifactCache::configure(
   }
   const auto root = std::filesystem::absolute(root_directory).lexically_normal();
   auto root_text = root.string();
-  std::filesystem::create_directories(root);
-  struct DirectoryOwner {
-    int descriptor;
-    ~DirectoryOwner() { releaseDirectoryLock(descriptor); }
-  } directory{acquireDirectoryLock(root)};
+  auto directory = std::make_unique<WorkerCacheDirectory>(root);
   std::lock_guard<std::mutex> lock(state_->mutex);
   if (!state_->book.loads().empty()) {
     throw std::logic_error("Cannot reconfigure artifact cache during a load");
   }
-  if (!state_->root.empty() || state_->directory_lock >= 0) {
+  if (!state_->root.empty() || state_->directory_lock) {
     throw std::logic_error("Artifact cache is already configured");
   }
   state_->book.reset(capacity_bytes, tenant_bytes);
   state_->root = std::move(root_text);
   state_->pending_local_cleanup = false;
-  state_->directory_lock = directory.descriptor;
-  directory.descriptor = -1;
+  state_->directory_lock = std::move(directory);
 
   struct WarmObject {
     std::string key;
@@ -199,7 +168,7 @@ void ImmutableArtifactCache::configure(
         continue;
       }
       const auto name = item.path().filename().string();
-      if (name == kLockFile) {
+      if (item.path() == root / WorkerCacheDirectory::kLockFile) {
         continue;
       }
       if (name.find(".tmp.") != std::string::npos) {
@@ -235,9 +204,7 @@ void ImmutableArtifactCache::configure(
   } catch (...) {
     state_->book.reset(0);
     state_->root.clear();
-    const auto descriptor = state_->directory_lock;
-    state_->directory_lock = -1;
-    releaseDirectoryLock(descriptor);
+    state_->directory_lock.reset();
     throw;
   }
 }
@@ -248,9 +215,7 @@ void ImmutableArtifactCache::shutdown() {
   state_->book.reset(0);
   state_->root.clear();
   state_->pending_local_cleanup = false;
-  const int directory_lock = state_->directory_lock;
-  state_->directory_lock = -1;
-  releaseDirectoryLock(directory_lock);
+  state_->directory_lock.reset();
 }
 
 bool ImmutableArtifactCache::enabled() const {

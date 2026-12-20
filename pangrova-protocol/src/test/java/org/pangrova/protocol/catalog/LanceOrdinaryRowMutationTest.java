@@ -14,6 +14,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublication.Winner;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.http.OrdinaryInitialCandidate;
 import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
@@ -26,6 +27,10 @@ import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
@@ -44,6 +49,25 @@ class LanceOrdinaryRowMutationTest {
     private static final String CHILD = "34".repeat(32);
     private static final String MANIFEST = "_pangrova/prepared/" + PARENT + ".manifest";
     private static final String QUERY = "mutation";
+
+    @Test
+    void generatedCandidateSerializesThroughProtobufWithNonemptyRemovedPaths() throws Exception {
+        var paths = List.of("data/first.lance", "data/second.lance");
+        OrdinaryInitialCandidate candidate = OrdinaryPublicationWire.encodeCandidate(
+                new byte[]{1}, new byte[]{2}, 2, ByteString.EMPTY, paths);
+        var bytes = new ByteArrayOutputStream();
+        // GeneratedMessage.writeReplace serializes the protobuf payload, including repeated strings.
+        try (var output = new ObjectOutputStream(bytes)) {
+            output.writeObject(candidate);
+        }
+        try (var input = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            var restored = (OrdinaryInitialCandidate) input.readObject();
+            assertThat(restored.toByteString()).isEqualTo(candidate.toByteString());
+            assertThat(restored).isEqualTo(OrdinaryInitialCandidate.parseFrom(candidate.toByteArray()));
+            assertThat(LanceOrdinaryFinalObjects.Candidate.from(restored).removedDataPaths())
+                    .containsExactlyElementsOf(paths);
+        }
+    }
 
     @Test
     void onlyAnExistingStandardS3TableMayIssueTheMatchingMutation() {

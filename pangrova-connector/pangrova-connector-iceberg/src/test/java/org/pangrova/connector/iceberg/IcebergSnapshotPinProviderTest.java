@@ -29,6 +29,48 @@ class IcebergSnapshotPinProviderTest {
     @TempDir Path warehouse;
 
     @Test
+    void ordinaryRefChangesCannotImpersonateOrRemoveRetentionOwners() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), new Schema(
+                    Types.NestedField.required(1, "id", Types.LongType.get())));
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec())
+                    .withPath(table.location() + "/data/items.parquet").withFormat(FileFormat.PARQUET)
+                    .withRecordCount(1).withFileSizeInBytes(32).build()).commit();
+            long snapshot = table.currentSnapshot().snapshotId();
+            var handle = org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory.fromTable(
+                    "db", "items", table);
+            var options = org.pangrova.connector.api.metadata.BranchCreationOptions.current();
+            for (String tag : Set.of(SnapshotPinTags.forSnapshot("index", 1, "build", Long.toString(snapshot)),
+                    IcebergMaterializationPins.tagName("refresh", snapshot), "pangrova_index_unknown")) {
+                assertThatThrownBy(() -> IcebergRefOperations.createTag(table, handle, tag))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+                assertThatThrownBy(() -> IcebergRefOperations.createBranch(table, handle, tag, options))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+                table.manageSnapshots().createTag(tag, snapshot).setMaxRefAgeMs(tag, Long.MAX_VALUE).commit();
+                assertThatThrownBy(() -> IcebergRefOperations.dropTag(table, handle, tag))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+                table.refresh();
+                assertThat(table.refs().get(tag).snapshotId()).isEqualTo(snapshot);
+            }
+            String held = IcebergMaterializationPins.tagName("refresh", snapshot);
+            long deadline = System.currentTimeMillis() + 1000;
+            assertThat(IcebergSnapshotExpiration.preview(table, 1, deadline)).isZero();
+            table.manageSnapshots().setMaxRefAgeMs(held, 1L).commit();
+            assertThatThrownBy(() -> IcebergSnapshotExpiration.preview(table, 1, deadline))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            assertThatThrownBy(() -> IcebergSnapshotExpiration.commit(catalog, table, 1, deadline))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            table.refresh();
+            assertThat(table.refs()).containsKey(held);
+            IcebergRefOperations.createTag(table, handle, "release");
+            IcebergRefOperations.dropTag(table, handle, "release");
+            assertThat(table.refs()).doesNotContainKey("release");
+        }
+    }
+
+    @Test
     void datasetRetentionSurvivesRealExpiryAndRejectsWrongIncarnation() throws IOException {
         HadoopTestGuard.assumeHadoopCompatible();
         var id = TableIdentifier.of("db", "training");

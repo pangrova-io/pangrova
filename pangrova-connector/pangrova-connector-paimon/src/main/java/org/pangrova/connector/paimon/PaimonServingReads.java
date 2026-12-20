@@ -364,7 +364,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var schema = org.apache.paimon.schema.TableSchema.fromJson(chosen.observed().seed().json());
         boolean keyed = !schema.primaryKeys().isEmpty();
         if (query.isEmpty() || (keyed && !PaimonRetainedMowScan.supports(schema)
-                && !PaimonFixedPrimaryKeyCompaction.supports(schema))) {
+                && !PaimonFixedPrimaryKeyCompaction.supports(schema) && !qualifiedDynamicHash(chosen.observed()))) {
             return chosen.schema().statistics();
         }
         var authority = query.orElseThrow();
@@ -678,7 +678,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                 start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
         try {
             var checked = servingFormat(selected).inspectServing(
-                    accepted, members, config, selected.declaration(), selected.seed(), host::supportsOssLogicalRead,
+                    accepted, members, config, selected.declaration(), selected.seed(), compactionProviders,
+                    host::supportsOssLogicalRead,
                     value -> host.validate(value, owner), checkpoint, visitor);
             if (!binding.sourceIdentity().equals(checked.sourceIdentity())
                     || !binding.schemaIdentity().equals(checked.schemaIdentity()) || members.hasNext()) {

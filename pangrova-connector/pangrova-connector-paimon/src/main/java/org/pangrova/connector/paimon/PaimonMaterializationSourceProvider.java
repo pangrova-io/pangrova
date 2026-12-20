@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon;
 
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
+import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
@@ -46,7 +47,6 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
 
     private static final String CONNECTOR_ID = "paimon";
     private static final String STRATEGY_VERSION = "paimon-append-v2";
-    private static final String TAG_PREFIX = "pangrova_materialization_";
     private static final String EXACT_TOKEN_PREFIX = "paimon-snapshot-v1:";
 
     private final Catalog catalog;
@@ -299,7 +299,7 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         }
         requireTagIdentity(table, pinned, snapshotId, tag, existing.orElseThrow());
         try {
-            table.deleteTag(tag);
+            PaimonBranchTagOperations.deleteAndConfirm(table, tag);
         } catch (RuntimeException failure) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.PIN_UNSUPPORTED,
@@ -622,7 +622,8 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     }
 
     private static String tagName(String pinOwner, long snapshotId) {
-        return TAG_PREFIX + Sha256Digests.sha256Hex(pinOwner).substring(0, 32) + '_' + snapshotId;
+        return SnapshotPinTags.MATERIALIZATION_PREFIX
+                + Sha256Digests.sha256Hex(pinOwner).substring(0, 32) + '_' + snapshotId;
     }
 
     private static MaterializationSourceException missingHold(String tag) {
@@ -642,9 +643,9 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     private static void requireHeldTag(FileStoreTable table, PinnedSource pinned, long snapshotId,
             String tag, Tag observed) {
         requireTagIdentity(table, pinned, snapshotId, tag, observed);
-        if (exactToken(pinned.snapshot().snapshotToken()) && observed.getTagTimeRetained() != null) {
+        if (observed.getTagTimeRetained() != null) {
             throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
-                    "Paimon exact materialization requires a tag without a finite retention duration");
+                    "Paimon materialization requires a tag without a finite retention duration");
         }
     }
 

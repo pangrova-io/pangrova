@@ -69,6 +69,8 @@ public final class ImmutableFilterBoundary {
         command(jitter, policy, "delayForAttemptWithJitter", "(I)Ljava/lang/String;", "PREDICTABLE_RANDOM", false);
         command(jitter, policy, "delayForAttemptWithJitter", "(I)Ljava/time/Duration;", "HARD_CODE_KEY", false);
         Filter full = Filter.parseFilter(args[6]);
+        verifyCandidatePaths(Filter.parseFilter(args[10]));
+        verifyCandidatePaths(full);
         for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(args[4]))) {
             String[] part = line.split("\\\\|", -1);
             Filter borrowed = Filter.parseFilter(part[0]);
@@ -111,6 +113,29 @@ public final class ImmutableFilterBoundary {
         verifyQueryOwnership(args[6]);
         verifyPolicyStoreConstructor(args[6]);
         verifyTableStoreBorrowing(args[6]);
+    }
+
+    private static void verifyCandidatePaths(Filter filter) {
+        String owner = "org.pangrova.protocol.http.OrdinaryInitialCandidate";
+        String field = "removedDataPaths_";
+        String type = "Lcom/google/protobuf/LazyStringArrayList;";
+        String bug = "SE_BAD_FIELD";
+        candidateField(filter, owner, field, type, bug, true);
+        candidateField(filter, owner + "$Builder", field, type, bug, false);
+        candidateField(filter, "org.pangrova.protocol.http.OrdinaryPublicationProofRequest", field, type, bug, false);
+        candidateField(filter, "org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects", field, type, bug, false);
+        candidateField(filter, owner, "otherPaths_", type, bug, false);
+        candidateField(filter, owner, field, "Ljava/util/List;", bug, false);
+        candidateField(filter, owner, field, type, "SE_BAD_FIELD_STORE", false);
+    }
+
+    private static void candidateField(Filter filter, String owner, String field, String type,
+            String bug, boolean expected) {
+        BugInstance finding = new BugInstance(bug, 2).addClass(owner).addField(owner, field, type, false);
+        if (filter.match(finding) != expected) {
+            throw new AssertionError("Unexpected candidate classification: " + owner + "." + field
+                    + " type=" + type + " bug=" + bug);
+        }
     }
 
     private static void verifyTableStoreBorrowing(String path) throws Exception {
@@ -442,6 +467,19 @@ def main():
             element.tag = element.tag.rsplit('}', 1)[-1]
         classification = temporary / 'classification.xml'
         ET.ElementTree(isolated).write(classification, encoding='utf-8', xml_declaration=True)
+        candidate_matches = [match for match in full_filter.getroot()
+                             if any(child.tag.endswith('Class') and child.get('name') ==
+                                    'org.pangrova.protocol.http.OrdinaryInitialCandidate' for child in match)
+                             and any(child.tag.endswith('Field') and child.get('name') == 'removedDataPaths_'
+                                     for child in match)]
+        if len(candidate_matches) != 1:
+            raise RuntimeError('Expected one exact generated candidate path classification')
+        candidate_filter = ET.Element('FindBugsFilter')
+        candidate_filter.append(deepcopy(candidate_matches[0]))
+        for element in candidate_filter.iter():
+            element.tag = element.tag.rsplit('}', 1)[-1]
+        candidate_classification = temporary / 'candidate-classification.xml'
+        ET.ElementTree(candidate_filter).write(candidate_classification, encoding='utf-8', xml_declaration=True)
         runner_matches = [match for match in full_filter.getroot()
                           if any(child.tag.endswith('Class') and child.get('name') ==
                                  'org.pangrova.testing.testkit.security.TestTlsAuthority' for child in match)
@@ -735,7 +773,9 @@ def main():
                         'ImmutableFilterBoundary', str(classification), str(runner_classification),
                         str(security_plugin), str(jitter_classification), str(borrowed_manifest),
                         str(jdbc_manifest), str(ROOT / 'config/spotbugs/exclude-filter.xml'),
-                        str(identity_manifest), str(metadata_manifest), str(vector_manifest)], check=True)
+                        str(identity_manifest), str(metadata_manifest), str(vector_manifest),
+                        str(candidate_classification)], check=True)
+    print('PASS: generated candidate path field classified. Isolated and full filters reject six changed boundaries.')
     print('PASS: exact immutable hash classified; this Match rejects 8 changed-type/method/field/class/bug cases.')
     print('PASS: exact keytool runner classified; this Match rejects 7 class/method/signature/bug changes.')
     print('PASS: exact non-security retry jitter classified; this Match rejects 7 owner/method/signature/bug changes.')

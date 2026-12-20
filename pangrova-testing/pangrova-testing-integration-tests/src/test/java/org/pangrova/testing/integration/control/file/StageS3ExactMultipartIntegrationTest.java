@@ -26,6 +26,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
+import org.pangrova.query.api.exception.ExecutionOwnerLostException;
 import org.pangrova.protocol.v2.PreparedFileSource;
 import org.pangrova.protocol.v2.SourcePreparationResult;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
@@ -126,6 +127,9 @@ class StageS3ExactMultipartIntegrationTest {
                                     Duration.ofSeconds(30)).orElseThrow();
                             assertThat(renewed.fencingToken()).isGreaterThan(owner.owner().fencingToken());
                             try {
+                                assertThatThrownBy(() -> retirement.reclaim(manifest, candidate, USER,
+                                        owner.owner(), destination, managed))
+                                        .isInstanceOf(ExecutionOwnerLostException.class);
                                 return retirement.reclaim(manifest, candidate, USER, renewed, destination, managed)
                                         .orElseThrow();
                             } finally {

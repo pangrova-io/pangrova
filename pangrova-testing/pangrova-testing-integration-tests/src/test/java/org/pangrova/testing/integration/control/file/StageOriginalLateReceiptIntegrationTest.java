@@ -605,6 +605,25 @@ class StageOriginalLateReceiptIntegrationTest {
             JdbcStageImportJobStore jobs, StageImportManifest manifest, ExecutionAnchor owner,
             StageImportManifest.Source original, BlobObjectId content, long deadlineWindow, boolean redeem,
             WorkerExecutionIdentity actualWorker) {
+        return issueExistingSource(store, jobs, manifest, owner, original, content, deadlineWindow, redeem,
+                actualWorker, event -> {
+                    var config = new StateJournalConfig("JDBC", null, 100, 50, 24, 1000);
+                    try (var journal = new JdbcQueryStateJournal(db, config)) {
+                        journal.appendTaskIssuancesSync(List.of(event));
+                    }
+                });
+    }
+
+    static IssuedAttempt issuePredecessorSource(DataSource db, OpenedManifest opened,
+            StageImportManifest.Source source, BlobObjectId content) {
+        return issueExistingSource(opened.store(), opened.jobs(), opened.manifest(), opened.owner(), source,
+                content, 120_000, false, fixtureWorkerIdentity(), event -> StagePredecessorIssuance.insert(db, event));
+    }
+
+    private static IssuedAttempt issueExistingSource(JdbcStageImportStore store,
+            JdbcStageImportJobStore jobs, StageImportManifest manifest, ExecutionAnchor owner,
+            StageImportManifest.Source original, BlobObjectId content, long deadlineWindow, boolean redeem,
+            WorkerExecutionIdentity actualWorker, java.util.function.Consumer<TaskStateEvent> persist) {
         long deadline = System.currentTimeMillis() + deadlineWindow;
         String task = "stage-oracle-" + UUID.randomUUID();
         String domain = actualWorker.getAdmissionDomainId();
@@ -634,9 +653,7 @@ class StageOriginalLateReceiptIntegrationTest {
         var context = JournalEventContext.create(System.currentTimeMillis(), owner.ownerId());
         var event = new TaskStateEvent(context, manifest.executionId(), task, "worker", "SCHEDULED", 0, 0,
                 new TaskIssuance("localhost", 8080, owner.ownerIncarnation(), owner.fencingToken(), seal.toByteArray()));
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 50, 24, 1000))) {
-            journal.appendTaskIssuancesSync(List.of(event));
-        }
+        persist.accept(event);
         var stageAttempt = new StageImportAccess.Attempt(manifest.executionId(), task, "worker", domain, incarnation,
                 owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), 1, deadline,
                 HexFormat.of().formatHex(checksum.getDigest().toByteArray()), StagePublicationMode.EXACT_VERSIONED);

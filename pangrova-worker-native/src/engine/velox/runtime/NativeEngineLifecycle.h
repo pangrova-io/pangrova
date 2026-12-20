@@ -20,6 +20,8 @@
 
 #include <jni.h>
 
+#include "engine/resource/WorkerCacheDirectory.h"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -150,6 +152,7 @@ class NativeEngineLifecycle {
   std::shared_ptr<pangrova::velox::PangrovaVeloxConnector> connector_;
   bool draining_{false};
 
+  std::unique_ptr<pangrova::resource::WorkerCacheDirectory> ssd_directory_;
   facebook::velox::cache::AsyncDataCache* async_data_cache_ = nullptr;
   std::shared_ptr<facebook::velox::cache::AsyncDataCache> async_data_cache_holder_;
   std::unique_ptr<facebook::velox::cache::SsdCache> ssd_cache_;

@@ -89,7 +89,8 @@ final class PaimonRetainedMergeScan {
             var verified = verify(accepted, input, snapshot, bound, dynamic, checkpoint);
             var groups = groups(verified, input, checkpoint);
             long bytes = 0;
-            long rows = dynamic && !groups.isEmpty() ? -1 : 0;
+            // Both deduplicating layouts have an exact, complete bucket inventory at this point.
+            long rows = 0;
             for (var entry : groups.entrySet()) {
                 checkpoint.run();
                 owner.accept(publication);

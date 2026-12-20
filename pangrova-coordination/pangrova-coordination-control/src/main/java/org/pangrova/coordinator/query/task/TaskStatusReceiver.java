@@ -1,6 +1,10 @@
 package org.pangrova.coordinator.query.task;
 
 import java.util.function.Function;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
+import java.util.List;
+import org.pangrova.types.value.TypedRow;
 import org.pangrova.governance.api.quality.WriteQualityGate;
 import org.pangrova.coordinator.exception.UnregisteredWorkerException;
 
@@ -90,6 +94,12 @@ public final class TaskStatusReceiver {
      */
     public void setWriteQualityGate(
             Function<ExecutionAnchor, WriteQualityGate> gate) {
+        writes.setWriteQualityGate(gate == null ? null : (parent, input) -> gate.apply(parent));
+    }
+
+    /** Supplies the rows proved by the same elected attempt and immutable pre-commit intent. */
+    public void setWriteQualityGateWithInput(
+            BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> gate) {
         writes.setWriteQualityGate(gate);
     }
 

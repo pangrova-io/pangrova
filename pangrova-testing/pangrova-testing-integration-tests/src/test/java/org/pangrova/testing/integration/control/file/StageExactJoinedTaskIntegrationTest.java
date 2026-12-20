@@ -157,10 +157,17 @@ class StageExactJoinedTaskIntegrationTest {
             UUID priorWinner = null;
             StageOriginalLateReceiptIntegrationTest.Attempt latest = null;
             for (int index = 0; index < jobs; index++) {
-                var issued = qualifyReader && bytes.length > 0
-                        ? prepareOtherSource(db, http, incoming, destination, source, content, accessor)
-                        : StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
-                                incoming.profile().name(), source, content, 120_000, false);
+                StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued;
+                if (qualifyReader && bytes.length > 0) {
+                    issued = prepareOtherSource(db, http, incoming, destination, source, content, accessor);
+                } else if (upgradePending && index == 0) {
+                    var opened = StageOriginalLateReceiptIntegrationTest.openManifest(db, destination,
+                            incoming.profile().name(), List.of(source));
+                    issued = StageOriginalLateReceiptIntegrationTest.issuePredecessorSource(db, opened, source, content);
+                } else {
+                    issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
+                            incoming.profile().name(), source, content, 120_000, false);
+                }
                 if (cancelFirst) {
                     assertCancelled(db, http, incoming, issued);
                     // Reopen the same immutable source after the real unsuccessful Worker has joined.
@@ -213,17 +220,21 @@ class StageExactJoinedTaskIntegrationTest {
             StageImportManifest.Source selected, BlobObjectId selectedContent,
             org.pangrova.filesystem.api.object.ObjectStoreAccessor accessor) throws Exception {
         byte[] bytes = {87, 12, 34};
-        String path = "media/auxiliary file.bin";
+        int requests = http.requestCount();
+        assertThatThrownBy(() -> accessor.putReservedRevision(incoming, "media/auxiliary file.bin",
+                new ByteArrayInputStream(bytes), bytes.length, null))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("canonical object key");
+        assertThat(http.requestCount()).isEqualTo(requests);
+        String path = "media/auxiliary-file.bin";
         var original = accessor.putReservedRevision(incoming, path, new ByteArrayInputStream(bytes), bytes.length, null);
         var auxiliary = new StageImportManifest.Source(path, original.versionId(),
                 accessor.statRevision(incoming, original).etag(), bytes.length);
         var content = new BlobObjectId(selectedContent.tenantScope(), Sha256Digests.sha256Hex(bytes), bytes.length);
-        var issued = StageOriginalLateReceiptIntegrationTest.openIssuedSources(db, destination,
-                incoming.profile().name(), List.of(selected, auxiliary), auxiliary, content, 120_000);
+        var opened = StageOriginalLateReceiptIntegrationTest.openManifest(db, destination,
+                incoming.profile().name(), List.of(selected, auxiliary));
+        var issued = StageOriginalLateReceiptIntegrationTest.issuePredecessorSource(db, opened, auxiliary, content);
         runIssued(directory, db, http, incoming, issued, content, null, false, false, null);
-        var prior = issued.attempt();
-        return StageOriginalLateReceiptIntegrationTest.issueExistingSource(db, prior.store(), prior.jobs(),
-                prior.manifest(), prior.owner(), selected, selectedContent, 120_000, false);
+        return StageOriginalLateReceiptIntegrationTest.issuePredecessorSource(db, opened, selected, selectedContent);
     }
 
     private void assertCancelled(DataSource db, StageExactOssFixture http, ObjectLocation incoming,

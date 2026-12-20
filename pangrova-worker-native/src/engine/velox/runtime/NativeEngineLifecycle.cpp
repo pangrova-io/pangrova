@@ -486,25 +486,40 @@ void NativeEngineLifecycle::initAsyncDataCache(
     const NativeRuntimeConfig& config) {
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE && PANGROVA_HAS_VELOX_MEMORY_ALLOCATOR
   if (!velox_memory_governor_ || !velox_memory_governor_->veloxMemoryManager()) {
-    std::cerr << "level=ERROR event=velox_async_data_cache_init_failed"
-              << " reason=memory_governor_not_initialized" << std::endl;
-    return;
+    throw std::logic_error("Velox data cache requires the initialized Worker memory governor");
   }
   if (facebook::velox::cache::AsyncDataCache::getInstance()) {
     throw std::logic_error("Velox cache already belongs to another runtime");
   }
   auto* allocator = velox_memory_governor_->veloxMemoryManager()->allocator();
 
-  if (config.ssd_cache_bytes > 0 && !config.ssd_cache_path.empty()) {
-    std::filesystem::create_directories(config.ssd_cache_path);
-    // Consume the canonical Worker settings. The original Native defaults
-    // still apply when absent; an explicit zero interval disables checkpointing.
+  config.validateSsdSettings();
+  if (config.ssd_cache_bytes > 0) {
+    static_assert(facebook::velox::cache::SsdFile::kRegionSize == (64ULL << 20));
+    const auto root = std::filesystem::path(config.ssd_cache_path).lexically_normal();
+    if (root == root.root_path()) {
+      throw std::invalid_argument("SSD cache cannot own a filesystem root");
+    }
+    ssd_directory_ = std::make_unique<resource::WorkerCacheDirectory>(root);
+    // Velox appends a decimal shard ordinal and optional checkpoint suffix
+    // to a prefix. Never hand it the directory itself as that prefix.
+    for (const auto& entry : std::filesystem::directory_iterator(root)) {
+      if (entry.path().filename() == resource::WorkerCacheDirectory::kLockFile) continue;
+      if (entry.is_symlink() || !entry.is_regular_file() ||
+          std::filesystem::hard_link_count(entry.path()) != 1 ||
+          !entry.path().filename().string().starts_with("pages-")) {
+        throw std::invalid_argument("SSD cache requires a dedicated directory of private shard files");
+      }
+    }
     facebook::velox::cache::SsdCache::Config ssdConfig(
-        config.ssd_cache_path,
+        (root / "pages-").string(),
         config.ssd_cache_bytes,
         config.ssd_shards,
         /*executor=*/executor_.get(),
-        config.checkpoint_interval_bytes);
+        config.checkpoint_interval_bytes,
+        /*disableFileCow=*/false,
+        /*checksumEnabled=*/true,
+        /*checksumReadVerificationEnabled=*/true);
     ssd_cache_ =
         std::make_unique<facebook::velox::cache::SsdCache>(ssdConfig);
   }
@@ -541,6 +556,7 @@ void NativeEngineLifecycle::initAsyncDataCache(
   }
 #else
   (void)config;
+  throw std::logic_error("Worker requested a data cache unavailable in this Native build");
 #endif
 }
 
@@ -723,6 +739,10 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
     velox_memory_governor_->shutdown();
     velox_memory_governor_.reset();
   }
+#if PANGROVA_HAS_VELOX_ASYNC_CACHE && PANGROVA_HAS_VELOX_MEMORY_ALLOCATOR
+  // The allocator can retain the cache after our last reference is reset.
+  ssd_directory_.reset();
+#endif
 
   block_listener_.reset();
   if (function_catalog_startup_) {

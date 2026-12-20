@@ -155,6 +155,14 @@ response, unreachable provider or mismatched receipt cannot close retirement.
 Confirmation reads only exact-version response metadata; a returned
 body is aborted without draining it. Retrying after uncertainty is safe
 only through the durable retirement owner with the original receipt.
+A private Stage job may request a single FILE collection pass for a displaced
+single-PUT version. The signed retirement role, terminal job, original actor,
+execution lease, joined selection and unselected exact revision are required.
+The FILE pass keeps the same fencing token through provider checks and
+confirmation. Reentry can report that the version was already absent without
+counting another reclamation. There is no periodic FILE sweep. Neither an
+ordinary SQL deletion nor a table snapshot expiration grants this authority.
+
 Existing Training Dataset artifact retirement adapts its persisted
 S3-only write receipt only after the stored catalog deployment,
 generation root and job are revalidated. Its existing wire, manifest

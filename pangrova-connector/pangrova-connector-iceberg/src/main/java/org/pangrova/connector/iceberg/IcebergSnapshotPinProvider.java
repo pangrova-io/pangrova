@@ -292,6 +292,18 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
         return result.stream().distinct().toList();
     }
 
+    /** Unknown owner names confer no release authority and must survive SDK expiration too. */
+    static void requirePermanentOwners(Table table) {
+        checkedSnapshotTokens(table);
+        table.refs().forEach((name, reference) -> {
+            SnapshotPinTags.requireMaterializationTarget(name, reference.snapshotId());
+            if (SnapshotPinTags.reservedReference(name)
+                    && (!reference.isTag() || !Long.valueOf(Long.MAX_VALUE).equals(reference.maxRefAgeMs()))) {
+                throw new IllegalStateException("Protected Iceberg reference lacks independent retention");
+            }
+        });
+    }
+
     /** Check the exact expiration base before the SDK can discard any owner reference. */
     static List<String> checkedSnapshotTokens(Table table) {
         List<String> result = new ArrayList<>();

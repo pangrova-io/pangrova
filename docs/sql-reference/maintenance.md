@@ -557,6 +557,20 @@ JDBC metadata CAS have separate qualification boundaries.
 | `expire_snapshots` | `table_name [, retain_max] [, retain_min] [, dry_run]` | Local SDK expiry (may remove files); defaults come from the table policy (10 snapshots by default). Dry-run snapshot counts are estimates. Exact physical reclamation remains unqualified. |
 | `remove_orphan_files` | `table_name [, older_than_ms] [, dry_run]` | Local SDK cleanup path; minimum cutoff age 24 hours. A non-dry run checks that every candidate path is absent through the same table FileIO. A still-present path or failed check means cleanup is unconfirmed. These path observations are not proof of exact-version physical reclamation. |
 
+Ordinary Iceberg and Paimon DDL cannot create or drop tags or branches
+under `pangrova_index_` or `pangrova_materialization_`, including spelling
+variants that differ only by case. These names are also unavailable as
+branch sources. Paimon reserves `pangrova_publication_v1_` as well and
+requires each tag or branch name to be a single path component. Use the
+owning operation to release its hold. A Paimon tag that remains present
+after an SDK removal leaves the operation unconfirmed.
+
+For ordinary tables, both the expiration preview and execution check protected
+references. Paimon also checks before orphan cleanup. A temporary owner tag or
+a known tag that points to a different snapshot blocks maintenance. Verify the
+original snapshot and retention with the owner before retrying. This check
+does not serialize external writers or authorize physical version deletion.
+
 Snapshot rollback, cherry-pick, branch and tag mutation through CALL have no
 maintenance-policy contract and are rejected. Use the dedicated authorized SQL
 DDL where supported. Connector implementation availability alone does not grant

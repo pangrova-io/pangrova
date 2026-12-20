@@ -1,6 +1,8 @@
 package org.pangrova.coordinator.query.task;
 
-import java.util.function.Function;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
+import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
@@ -38,7 +40,7 @@ final class NativeTaskWriteCompletion {
     private final NativeWriteCommitTracker writeCommitTracker;
     private final WriteCommitJournal writeCommitJournal;
     private volatile WriteCommitFencer writeCommitFencer;
-    private volatile Function<ExecutionAnchor, WriteQualityGate> writeQualityGate;
+    private volatile BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> writeQualityGate;
     private volatile org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime originalSdkWrites;
 
     NativeTaskWriteCompletion(TaskStatusReceiverContext deps) {
@@ -56,7 +58,7 @@ final class NativeTaskWriteCompletion {
     WriteCommitFencer fencer() { return writeCommitFencer; }
 
     /** Installs the governance pre-commit gate; absent means writes are not gated. */
-    void setWriteQualityGate(Function<ExecutionAnchor, WriteQualityGate> gate) {
+    void setWriteQualityGate(BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> gate) {
         writeQualityGate = gate;
     }
 
@@ -71,6 +73,10 @@ final class NativeTaskWriteCompletion {
         }
         WriteResultDescriptor writeResult = report.writeResult();
         verifySelectedOriginalReceipt(queryId, report, expected, writeResult);
+        if (writeQualityGate != null) {
+            var state = writeCommitTracker.peekWriteState(queryId);
+            if (state != null) state.observeQualityInput(expected == null ? null : expected.taskRequest(), report);
+        }
         if (writeResult == null) {
             LOG.debug("event=write_task_no_commit_metadata queryId={} taskId={}",
                     queryId, report.taskId());
@@ -321,8 +327,8 @@ final class NativeTaskWriteCompletion {
         SchemaTableName table = target.get();
         boolean allowed;
         try {
-            allowed = gate.apply(anchor).allowsWrite(intent.tenantId(), intent.catalogName(),
-                    table.schema(), table.table());
+            allowed = gate.apply(anchor, () -> writeState.qualityRows(anchor, intent.fragments()))
+                    .allowsWrite(intent.tenantId(), intent.catalogName(), table.schema(), table.table());
         } catch (RuntimeException failure) {
             // A writer need not own the rule. Preserve the cause for operators only.
             String message = failure instanceof GovernanceQueryException query && query.runnerUnavailable()

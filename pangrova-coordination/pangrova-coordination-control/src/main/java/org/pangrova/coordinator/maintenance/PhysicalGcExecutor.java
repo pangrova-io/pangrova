@@ -30,7 +30,8 @@ public interface PhysicalGcExecutor {
      * <p>A coordinator grant shorter than this would ask the domain to collect resources
      * it still protects, so such a domain is declined rather than run.</p>
      *
-     * @return positive minimum retention owned by the domain
+     * @return nonnegative minimum retention owned by the domain. Zero is reserved for a domain
+     *         without an age floor and cannot satisfy a positive periodic retention grant.
      */
     Duration minimumRetention();
 

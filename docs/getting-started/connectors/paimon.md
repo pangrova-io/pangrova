@@ -72,6 +72,15 @@ nullable column. Older rows have a null value in that column. A full
 compaction produces the original and replacement rows for changed keys.
 The SDK schema history preserves the field IDs for both versions.
 
+The connector's append-only check treats a primary-key INSERT as a
+possible replacement. A positive result for a nonempty primary-key range
+requires a fixed-bucket deduplicate table with an INPUT changelog. Each
+snapshot must be an append with the same schema, and changelog rows must
+be inserts matching the physical row increase. The SDK must also prove
+that the target key ranges are disjoint with no deletes. Missing or
+delayed changelogs leave the range unproven. SQL `CHANGES` and incremental
+materialization still require tables without a primary key.
+
 `ANALYZE TABLE` reads the selected snapshot's bounded SDK batch plan.
 If any split needs a merge and the SDK cannot determine its logical
 row count, `row_count` is `-1`. The file bytes are still reported.
@@ -79,6 +88,23 @@ The snapshot summary can count several physical versions of one key.
 
 These ordinary SDK operations do not authorize changelog writes through
 the separate receipt-backed S3 service.
+
+## Statistics for an authorized dynamic hash table
+
+`ANALYZE TABLE` can inspect a separately enrolled dynamic-bucket primary-key
+publication. The catalog must authorize its exact table root, field schema,
+storage namespace and Worker cohort. OSS also requires the logical read role.
+The supported declaration is an unpartitioned deduplicating table with
+`bucket=-1`, a positive `dynamic-bucket.max-buckets` and Parquet files.
+Deletion vectors, sequence fields and changelog production are excluded.
+
+The query holds the selected publication while checking the complete original
+hash index and file inventory. File bytes cover data files. A bucket with
+multiple level-zero files, overlapping levels or unproven delete counts makes
+the table row count unknown (`-1`). After a complete compaction, run
+`ANALYZE TABLE` again. When every bucket contains one run without retracts,
+the row count is the sum across those runs. This inspection grants no
+permission to create a dynamic table or ingest new rows.
 
 ## Write-only fixed primary keys
 

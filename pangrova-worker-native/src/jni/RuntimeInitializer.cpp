@@ -42,8 +42,11 @@ NativeRuntimeConfig parseNativeConfig(const std::vector<uint8_t>& data) {
     if (proto.ram_cache_bytes() > 0) {
       config.ram_cache_bytes = proto.ram_cache_bytes();
     }
-    config.applySsdSettings(proto.ssd_cache_bytes(), proto.ssd_cache_path(),
-                            proto.ssd_shards(), proto.checkpoint_interval_bytes());
+    config.ssd_cache_bytes = proto.ssd_cache_bytes();
+    config.ssd_cache_path = proto.ssd_cache_path();
+    config.ssd_shards = proto.ssd_shards();
+    config.checkpoint_interval_bytes = proto.checkpoint_interval_bytes();
+    config.validateSsdSettings();
     if (proto.artifact_cache_bytes() > 0) {
       config.artifact_cache_bytes = proto.artifact_cache_bytes();
     }

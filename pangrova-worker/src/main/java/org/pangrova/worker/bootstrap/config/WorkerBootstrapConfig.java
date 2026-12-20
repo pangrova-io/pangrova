@@ -1,6 +1,7 @@
 package org.pangrova.worker.bootstrap.config;
 
 import org.pangrova.config.file.FileStorageConfig;
+import org.pangrova.worker.cache.NativeCacheConfig;
 
 import org.pangrova.observability.sdk.config.ObservabilityConfig;
 
@@ -435,6 +436,9 @@ public record WorkerBootstrapConfig(
             }
             checkArtifactConfiguration(
                     enabled, artifactCachePath, artifactCacheBytes, artifactIndexMemoryBytes);
+            if (enabled) {
+                NativeCacheConfig.validateSsd(ssdCachePath, ssdCacheBytes, ssdShards, checkpointIntervalBytes);
+            }
         }
 
         public static CacheConfig defaults() {

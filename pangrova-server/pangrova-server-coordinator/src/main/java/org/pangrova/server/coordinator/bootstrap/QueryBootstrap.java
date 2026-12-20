@@ -1058,7 +1058,7 @@ final class QueryBootstrap {
                 catalog, engine, writeCommitJournal);
         originalSdkWrites.ifPresent(receiver::setOriginalSdkWrites);
         if (moduleBootstrap != null && moduleBootstrap.getWriteQualityGate() != null) {
-            receiver.setWriteQualityGate(moduleBootstrap.getWriteQualityGate());
+            receiver.setWriteQualityGateWithInput(moduleBootstrap.getWriteQualityGate());
         }
         org.pangrova.coordinator.query.task.write.WriteCommitFencer fencer =
                 WriteCommitComponentFactory.createFencer(coordinationService);

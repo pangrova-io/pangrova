@@ -358,6 +358,14 @@ tag without that exact ledger owner is not proof of drain and is retained.
 A bound INTENDED job is not eligible for automatic acquisition or query
 retention; current recovery replays only unbound, admitted reservations.
 
+Paimon checks the actual tag and its retention duration. The SDK's grouped
+snapshot view omits this duration. A finite lifetime cannot qualify an index
+pin, even when another permanent tag retains the same snapshot. Index
+acquisition, discovery and release check the individual owner tag. A
+case-ambiguous name or a tag still visible after SDK deletion leaves the
+owner unresolved. Ordinary Iceberg and Paimon reference mutations cannot
+replace or detach tags in the reserved owner namespaces.
+
 Scalar construction pins also persist the exact selected physical owner before
 the connector operation. The drain and terminal-generation fences still apply.
 Iceberg acquisition and release compare the original owner against one actual

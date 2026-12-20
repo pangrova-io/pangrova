@@ -115,14 +115,14 @@ class PaimonDynamicBucketNativeShapeSdkTest {
                     PaimonManifestClosure.Budget.maximum(), () -> {});
             var exact = verifyRetainedDynamicMembership(table, first, second, before);
             for (var provider : java.util.List.of(StorageType.S3, StorageType.OSS)) {
-                verifyDynamicNativePlanning(table, first, second, before, provider);
+                verifyDynamicNativePlanning(table, first, second, before, provider, -1);
             }
             var groups = PaimonDynamicHashBucketGroups.plan(table, second, before,
                     PaimonCompactionStageMessage.MAX_FILES, Long.MAX_VALUE, () -> {});
             assertThat(groups).extracting(PaimonCompactionInputGroup::bucket)
                     .containsExactlyElementsOf(new java.util.TreeSet<>(actualBuckets));
             var settled = new java.util.ArrayList<PaimonCompactionStageMessage.Verified>();
-            String commitOwner = "private-dynamic-rewrite-" + UUID.randomUUID();
+            String commitOwner = Sha256Digests.sha256Hex("private-dynamic-rewrite-" + UUID.randomUUID());
             for (var group : groups) {
                 assertThat(group.partition()).isEqualTo(BinaryRow.EMPTY_ROW);
                 assertThat(group.totalBuckets()).isEqualTo(-1);
@@ -160,41 +160,51 @@ class PaimonDynamicBucketNativeShapeSdkTest {
             var compact = PaimonManifestClosure.inspectDynamicHashKey(after, compacted, after.fileIO(),
                     PaimonManifestClosure.Budget.maximum(), () -> {});
             PaimonCompactionDelta.inspectDynamicHash(after, second, before, compacted, compact, settled, () -> {});
+            for (var provider : java.util.List.of(StorageType.S3, StorageType.OSS)) {
+                verifyDynamicNativePlanning(after, second, compacted, compact, provider, replacement.size());
+            }
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> PaimonCompactionDelta.inspectDynamicHash(
                     after, second, before, compacted, compact, settled.subList(1, settled.size()), () -> {}))
                     .isInstanceOf(java.io.IOException.class).hasMessageContaining("settled data");
-            var publication = exact.publication();
-            var head = PaimonCatalogAppendSession.head(
-                    publication.root(), publication.revision(), publication.snapshot());
-            // Reopen typed Worker receipts and the independently built successor under the same object route.
-            var restoredStages = new java.util.ArrayList<PaimonCompactionStageMessage.Verified>();
-            try (var retainedCandidate = PaimonSharedObjectFileIOTest.snapshotInput(after, head, compact.physical(),
-                    (key, ordinal) -> stableVersion(key))) {
-                var candidateTable = PaimonRetainedSchema.open(head, publication.root().schemaFingerprint(),
-                        compacted, retainedCandidate, PaimonManifestClosure.Budget.maximum()).table();
-                for (int i = 0; i < groups.size(); i++) {
-                    var group = groups.get(i);
-                    var descriptor = new PaimonCompactionGroupCodec.Inputs(
-                            group.partition(), group.bucket(), group.totalBuckets(), group.files());
-                    restoredStages.add(PaimonCompactionStageMessage.decodeDynamicHash(candidateTable, second,
-                            exact.selected(), descriptor, PaimonCommitMessageCodec.encode(settled.get(i).message()),
-                            () -> {}));
-                }
-                var admitted = PaimonSnapshotCommitPolicy.dynamicHashCompactionMembership(
-                        head, second, compacted, exact, retainedCandidate, restoredStages, () -> {});
-                assertThat(admitted.dataFiles()).hasSameSizeAs(compact.physical().dataFiles());
-            }
-            try (var overwritten = PaimonSharedObjectFileIOTest.snapshotInput(after, head, compact.physical(),
-                    (key, ordinal) -> "replacement-" + stableVersion(key))) {
-                org.assertj.core.api.Assertions.assertThatThrownBy(() -> PaimonSnapshotCommitPolicy
-                        .dynamicHashCompactionMembership(head, second, compacted, exact, overwritten, restoredStages,
-                                () -> {})).isInstanceOf(java.io.IOException.class)
-                        .hasMessageContaining("surviving original provider version");
-            }
+            verifyCompactedMembership(after, second, compacted, compact, exact, groups, settled);
             assertThat(compact.bucketIndexes()).isEqualTo(before.bucketIndexes());
             assertThat(compact.physical().dataFiles().keySet()).isNotEqualTo(before.physical().dataFiles().keySet());
             verifyRead(catalog, first, initial, actualBuckets);
             verifyRead(catalog, compacted, replacement, actualBuckets);
+        }
+    }
+
+    private static void verifyCompactedMembership(FileStoreTable after, Snapshot second, Snapshot compacted,
+            PaimonManifestClosure.DynamicHashSelection compact, PaimonSnapshotCommitPolicy.VerifiedDynamicHash exact,
+            java.util.List<PaimonCompactionInputGroup> groups,
+            java.util.List<PaimonCompactionStageMessage.Verified> settled) throws Exception {
+        var publication = exact.publication();
+        var head = PaimonCatalogAppendSession.head(
+                publication.root(), publication.revision(), publication.snapshot());
+        // Reopen typed Worker receipts and the independently built successor under the same object route.
+        var restoredStages = new java.util.ArrayList<PaimonCompactionStageMessage.Verified>();
+        try (var retainedCandidate = PaimonSharedObjectFileIOTest.snapshotInput(after, head, compact.physical(),
+                (key, ordinal) -> stableVersion(key))) {
+            var candidateTable = PaimonRetainedSchema.open(head, publication.root().schemaFingerprint(),
+                    compacted, retainedCandidate, PaimonManifestClosure.Budget.maximum()).table();
+            for (int i = 0; i < groups.size(); i++) {
+                var group = groups.get(i);
+                var descriptor = new PaimonCompactionGroupCodec.Inputs(
+                        group.partition(), group.bucket(), group.totalBuckets(), group.files());
+                restoredStages.add(PaimonCompactionStageMessage.decodeDynamicHash(candidateTable, second,
+                        exact.selected(), descriptor, PaimonCommitMessageCodec.encode(settled.get(i).message()),
+                        () -> {}));
+            }
+            var admitted = PaimonSnapshotCommitPolicy.dynamicHashCompactionMembership(
+                    head, second, compacted, exact, retainedCandidate, restoredStages, () -> {});
+            assertThat(admitted.dataFiles()).hasSameSizeAs(compact.physical().dataFiles());
+        }
+        try (var overwritten = PaimonSharedObjectFileIOTest.snapshotInput(after, head, compact.physical(),
+                (key, ordinal) -> "replacement-" + stableVersion(key))) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> PaimonSnapshotCommitPolicy
+                    .dynamicHashCompactionMembership(head, second, compacted, exact, overwritten, restoredStages,
+                            () -> {})).isInstanceOf(java.io.IOException.class)
+                    .hasMessageContaining("surviving original provider version");
         }
     }
 
@@ -266,7 +276,8 @@ class PaimonDynamicBucketNativeShapeSdkTest {
     }
 
     private static void verifyDynamicNativePlanning(FileStoreTable table, Snapshot previous, Snapshot snapshot,
-            PaimonManifestClosure.DynamicHashSelection before, StorageType provider) throws Exception {
+            PaimonManifestClosure.DynamicHashSelection before, StorageType provider, long expectedRows)
+            throws Exception {
         var fixture = new PaimonSharedObjectFileIOTest.Owner(provider, false);
         var profile = PaimonSharedObjectFileIOTest.location(fixture).profile();
         String warehouse = (provider == StorageType.S3 ? "s3" : "oss") + "://bucket/root";
@@ -297,22 +308,28 @@ class PaimonDynamicBucketNativeShapeSdkTest {
         }
         var membership = PaimonSnapshotCommitPolicy.verifySelection(parent, snapshot, required.iterator(),
                 receipts.iterator());
-        var marked = PaimonSnapshotCommitPolicy.mark(
-                snapshot, PaimonSnapshotCommitPolicy.properties(parent, membership));
+        var kind = snapshot.commitKind() == Snapshot.CommitKind.COMPACT
+                ? PaimonAcceptedRequestKind.COMPACT : PaimonAcceptedRequestKind.APPEND;
+        var marked = PaimonSnapshotCommitPolicy.mark(snapshot, PaimonSnapshotCommitPolicy.properties(
+                parent, membership, kind == PaimonAcceptedRequestKind.COMPACT));
         var request = new org.apache.paimon.rest.requests.CommitTableRequest(
                 root.tableUuid().toString(), previous.uuid(), marked, java.util.List.of());
         var claim = new PaimonSnapshotCommitPolicy.Claim(snapshot.commitUser(),
                 PaimonSnapshotCommitPolicy.requestDigest(request));
-        var proposal = PaimonSnapshotCommitPolicy.proposal(parent, claim, membership, request);
+        var proposal = PaimonSnapshotCommitPolicy.proposal(parent, claim, membership, request, kind);
         var publication = new PaimonRetainedPublication(root, UUID.randomUUID(), snapshot.id(),
                 proposal.fingerprint(), proposal.requestDigest(), proposal.membershipDigest(), receipts.size());
-        var accepted = new PaimonAcceptedRequest(publication, proposal, PaimonAcceptedRequestKind.APPEND);
+        var accepted = new PaimonAcceptedRequest(publication, proposal, kind);
         var candidates = new java.util.ArrayList<org.pangrova.protocol.catalog.PaimonRetainedFileRead.Candidate>();
         var selection = PaimonRetainedMergeScan.inspectDynamicHash(accepted, receipts.iterator(), location,
                 () -> new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store), declaration,
                 provider == StorageType.OSS, proof -> assertThat(proof).isEqualTo(publication),
                 () -> {}, candidates::addAll);
         assertThat(selection.statistics().sourceWorkUnits()).isEqualTo(before.dataByBucket().size());
+        assertThat(selection.statistics().rowCount()).isEqualTo(expectedRows);
+        assertThat(selection.statistics().dataSize()).isEqualTo(
+                before.sdkFiles().values().stream().mapToLong(DataFileMeta::fileSize).sum());
+        PaimonDynamicStatisticsAssertions.verify(table, fixture, profile, accepted, receipts, selection.statistics());
         assertThat(candidates).hasSize(before.dataByBucket().size());
         for (var candidate : candidates) {
             var exact = candidate.descriptor();

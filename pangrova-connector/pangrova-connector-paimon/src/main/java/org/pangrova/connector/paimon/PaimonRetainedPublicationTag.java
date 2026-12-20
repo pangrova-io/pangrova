@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.table.FileStoreTable;
@@ -55,8 +56,17 @@ public final class PaimonRetainedPublicationTag {
         return tag;
     }
 
+    static boolean publicationTag(String name) {
+        return name != null && name.regionMatches(true, 0, PREFIX, 0, PREFIX.length());
+    }
+
     static void requireOrdinaryTag(String tag) {
-        if (tag != null && tag.startsWith(PREFIX)) {
+        // The SDK embeds names in a single path component, including for delete and rollback.
+        if (tag != null && (tag.indexOf('/') >= 0 || tag.indexOf('\\') >= 0)) {
+            throw new IllegalArgumentException("Paimon references require one path component");
+        }
+        SnapshotPinTags.requireOrdinaryReference(tag);
+        if (publicationTag(tag)) {
             throw new IllegalArgumentException("Publication retention tag is reserved for the catalog authority");
         }
     }

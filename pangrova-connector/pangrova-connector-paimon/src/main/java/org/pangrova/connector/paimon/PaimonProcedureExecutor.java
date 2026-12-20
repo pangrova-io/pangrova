@@ -114,6 +114,7 @@ final class PaimonProcedureExecutor {
         try {
             // The explicit procedure chooses the retention window, not permission to
             // exceed the table's SDK-configured physical maintenance work per run.
+            PaimonSnapshotPinProvider.requirePermanentOwners(fileStoreTable);
             int maxDeletes = fileStoreTable.coreOptions().snapshotExpireLimit();
             if (dryRun) {
                 expiredCount = estimateExpiredSnapshots(fileStoreTable, retainMax, maxDeletes);
@@ -204,7 +205,7 @@ final class PaimonProcedureExecutor {
         Table table = loadFreshTableByName(tableName);
         String tagName = args.getOrDefault("arg1", "");
         PaimonRetainedPublicationTag.requireOrdinaryTag(tagName);
-        table.deleteTag(tagName);
+        PaimonBranchTagOperations.deleteAndConfirm(table, tagName);
         LOG.info("event=procedure_delete_tag table={} tag={}", tableName, tagName);
         return List.of(TypedRow.builder()
                 .putString("result", "delete_tag succeeded")
@@ -316,6 +317,7 @@ final class PaimonProcedureExecutor {
     /** The SDK tracks candidates and uses deleteQuietly; its count is not a confirmed outcome. */
     static CleanOrphanFilesResult cleanOrphans(FileStoreTable table, long cutoff, boolean dryRun)
             throws java.io.IOException, java.util.concurrent.ExecutionException, InterruptedException {
+        PaimonSnapshotPinProvider.requirePermanentOwners(table);
         var result = new LocalOrphanFilesClean(table, cutoff, dryRun).clean();
         if (dryRun) {
             return result;

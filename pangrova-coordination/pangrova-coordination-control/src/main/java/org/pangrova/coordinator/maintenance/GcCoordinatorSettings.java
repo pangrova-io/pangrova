@@ -62,8 +62,8 @@ public record GcCoordinatorSettings(Map<GcDomain, Duration> retentionByDomain,
      *
      * <p>Both entries match the retention the adapting collector already applies
      * (index GC grace period and materialization {@code GcPolicy} default), so a
-     * default coordinator guards the same window instead of narrowing it. FILE and
-     * SNAPSHOT have no executor and are therefore not scheduled.</p>
+     * default coordinator guards the same window instead of narrowing it. FILE needs an explicit
+     * Stage job and original execution owner. Neither FILE nor SNAPSHOT has a periodic grant here.</p>
      */
     public static GcCoordinatorSettings defaults() {
         Map<GcDomain, Duration> retention = new EnumMap<>(GcDomain.class);

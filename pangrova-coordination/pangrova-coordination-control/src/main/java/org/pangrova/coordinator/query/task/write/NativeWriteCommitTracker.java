@@ -1,6 +1,10 @@
 package org.pangrova.coordinator.query.task.write;
 
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.rest.task.TaskStatusReport;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
@@ -351,6 +355,7 @@ public class NativeWriteCommitTracker {
         private final CdcSourceCommitIdentity cdcSource;
         private final List<byte[]> fragments = new ArrayList<>();
         private final boolean synchronousWrite;
+        private final ClosedInsertValues qualityInput = new ClosedInsertValues();
         private WriteAuthorizationReceipt completedSynchronousReceipt;
         private volatile long lastUpdateTimeMs;
 
@@ -370,6 +375,16 @@ public class NativeWriteCommitTracker {
             this.copyFile = copyFile;
             this.cdcSource = cdcSource;
             this.lastUpdateTimeMs = System.currentTimeMillis();
+        }
+
+        /** Observe only elected reports. The source is always the registered request. */
+        public synchronized void observeQualityInput(TaskRequest request, TaskStatusReport report) {
+            qualityInput.observe(request, report);
+        }
+
+        /** Empty means the original task cannot prove an entire supported append. */
+        public synchronized List<TypedRow> qualityRows(ExecutionAnchor parent, List<byte[]> commitFragments) {
+            return qualityInput.rows(parent, this, commitFragments);
         }
 
         synchronized void addFragment(byte[] fragment) {

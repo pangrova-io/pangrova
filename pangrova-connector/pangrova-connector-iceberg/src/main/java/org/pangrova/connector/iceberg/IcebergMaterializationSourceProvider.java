@@ -47,6 +47,7 @@ import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.requi
 import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.requireSnapshot;
 import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.visitSnapshotsAfter;
 import static org.pangrova.connector.iceberg.IcebergMaterializationPins.requireExact;
+import static org.pangrova.connector.iceberg.IcebergMaterializationPins.requirePermanent;
 import static org.pangrova.connector.iceberg.IcebergMaterializationPins.tagName;
 
 /**
@@ -211,7 +212,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         String tag = tagName(pinOwner, snapshotId);
         SnapshotRef existing = table.refs().get(tag);
         if (existing != null) {
-            requireExact(existing, snapshotId, tag);
+            requirePermanent(existing, snapshotId, tag);
         } else {
             try {
                 table.manageSnapshots().createTag(tag, snapshotId)
@@ -223,7 +224,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                                 + " of " + source.canonicalName(), failure);
             }
             table.refresh();
-            requireExact(table.refs().get(tag), snapshotId, tag);
+            requirePermanent(table.refs().get(tag), snapshotId, tag);
         }
         return new PinnedSource(tenant, source, expected, pinOwner);
     }
@@ -392,12 +393,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                             + pinned.source().canonicalName() + " is no longer available");
         }
         String tag = tagName(pinned.pinOwner(), snapshotId);
-        var retained = table.refs().get(tag);
-        requireExact(retained, snapshotId, tag);
-        if (!Long.valueOf(Long.MAX_VALUE).equals(retained.maxRefAgeMs())) {
-            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
-                    "Materialization proof requires a non-expiring snapshot hold");
-        }
+        requirePermanent(table.refs().get(tag), snapshotId, tag);
         return snapshotId;
     }
 

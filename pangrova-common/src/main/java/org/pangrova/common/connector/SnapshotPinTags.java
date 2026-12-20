@@ -8,11 +8,32 @@ import java.util.HexFormat;
 /** Canonical persistent owner tags shared by snapshot-retaining connectors. */
 public final class SnapshotPinTags {
     public static final String PREFIX = "pangrova_index_";
+    public static final String MATERIALIZATION_PREFIX = "pangrova_materialization_";
     public static final String GENERATED_VALUE_OWNER_PREFIX = "generated-value-generation:";
     private static final String VERSION = "_v3_";
     private static final HexFormat HEX = HexFormat.of();
 
     private SnapshotPinTags() {}
+
+    /** Keep even unknown encodings private on case-insensitive local filesystems. */
+    public static boolean reservedReference(String name) {
+        return name != null && (name.regionMatches(true, 0, PREFIX, 0, PREFIX.length())
+                || name.regionMatches(true, 0, MATERIALIZATION_PREFIX, 0, MATERIALIZATION_PREFIX.length()));
+    }
+
+    /** User reference mutations cannot impersonate or detach a durable snapshot owner. */
+    public static void requireOrdinaryReference(String name) {
+        if (reservedReference(name)) {
+            throw new IllegalArgumentException("Reference name is reserved for snapshot retention");
+        }
+    }
+
+    /** A materialization name binds its selected snapshot, without identifying who may detach it. */
+    public static void requireMaterializationTarget(String name, long snapshotId) {
+        if (name.startsWith(MATERIALIZATION_PREFIX) && !name.endsWith("_" + snapshotId)) {
+            throw new IllegalStateException("Materialization reference differs from its selected snapshot");
+        }
+    }
 
     /** Canonical neutral tuple used only by the independent generated-value generation owner. */
     public static String generatedValueOwnerId(String identityDigest) {

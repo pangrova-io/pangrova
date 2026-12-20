@@ -310,8 +310,8 @@ public final class WorkerOptions {
 
     public static final ConfigOption<Long> CACHE_SSD_BYTES = ConfigOptions.key("worker.native.cache.ssd-bytes")
             .longType()
-            .defaultValue(100L * 1024 * 1024 * 1024)
-            .withDescription("SSD cache capacity in bytes")
+            .defaultValue(0L)
+            .withDescription("Data-page SSD capacity, zero disables it. Use whole 64 MiB regions per shard.")
             .build();
 
     public static final ConfigOption<Integer> CACHE_SSD_SHARDS = ConfigOptions.key("worker.native.cache.ssd-shards")
