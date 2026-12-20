@@ -86,14 +86,14 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
                 sortedStage, deleteAware, () -> {
                     requireActive.run();
                     source.requireActive().run();
-                });
+                }, requireActive);
         if (deleteAware) {
             requireDeleteHeapReservation(request, source.request().attempt().group().workingSetBytes(),
                     limits.windowBytes(), limits.readStreams(), group.input().deletePayloadBytes());
         }
         var access = source.groups().open(group.input().members());
         var io = IcebergReservedFileIO.openCompactionStage(request, access.objects(), scope, location, stores.get(),
-                spool, limits, access.members());
+                spool, limits, access.members(), requireActive);
         try {
             return new IcebergRetainedCompactionStage(request, source, io,
                     new BaseTable(new StaticTableOperations(group.metadata(), io), original.original().admission()
@@ -123,6 +123,12 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
     static VerifiedGroup readGroup(IcebergCompactionPlanningFormat.StageHeader source,
             Supplier<ObjectStoreAccessorProvider> stores, int windowBytes, int readStreams, boolean sorted,
             boolean deleteAware, Runnable requireActive) {
+        return readGroup(source, stores, windowBytes, readStreams, sorted, deleteAware, requireActive, () -> {});
+    }
+
+    private static VerifiedGroup readGroup(IcebergCompactionPlanningFormat.StageHeader source,
+            Supplier<ObjectStoreAccessorProvider> stores, int windowBytes, int readStreams, boolean sorted,
+            boolean deleteAware, Runnable requireActive, Runnable readCheckpoint) {
         requireActive.run();
         var original = source.original().admission();
         var scope = original.parent().plan().scope();
@@ -137,7 +143,7 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
                 throw new IllegalArgumentException("Iceberg stage metadata is outside the original accepted header");
             }
             return source.metadata();
-        }, windowBytes, readStreams)) {
+        }, windowBytes, readStreams, readCheckpoint)) {
             var metadata = IcebergCompactionParent.readHeader(original, attempt.plan().table(), header);
             var selected = new BaseTable(new StaticTableOperations(metadata, header),
                     original.parent().plan().qualifiedTable());

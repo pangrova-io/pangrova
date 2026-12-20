@@ -824,8 +824,11 @@ An internal PostgreSQL registration can preserve an observation of a specific ex
 Lance version on versioned S3 or OSS. It checks the catalog's `external_read_root`, a separate
 managed warehouse, and an exact catalog deployment. For each supplied manifest or data
 file, the observer verifies the original provider version, size and SHA-256 against the
-provider body within a caller-supplied byte budget. The selected manifest must match the
-registered version and digest. An observed registration can enroll the catalog name and
+provider body within a caller-supplied byte budget. Each independent read checks
+that its storage adapter supports exact version reads before fetching metadata.
+The returned path, length and immutable version ID must match the receipt, even
+for an empty file. Data files are hashed in ranges of at most 8 MiB. The selected
+manifest must match the registered version and digest. An observed registration can enroll the catalog name and
 immutable evidence in one transaction after storage verification, or attach the same
 evidence to an already active registration. Admission rechecks the catalog and exact
 registration under the final transaction; this remains a private metadata authority.

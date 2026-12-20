@@ -30,7 +30,8 @@ public record PaimonFilesTableHandle(PaimonTableHandle baseTable, List<Manifest>
             if (context.hasPartitionIndex()) {
                 var index = context.getPartitionIndex().getManifest();
                 if (!uri.equals(index.getUri()) || length != index.getLength()
-                        || !sha256.equals(java.util.HexFormat.of().formatHex(index.getSha256().toByteArray()))) {
+                        || !Sha256Digests.equalSha256(sha256,
+                                java.util.HexFormat.of().formatHex(index.getSha256().toByteArray()))) {
                     throw new IllegalArgumentException("Paimon partition index differs from its selected manifest");
                 }
             }

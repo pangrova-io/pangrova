@@ -72,6 +72,23 @@ nullable column. Older rows have a null value in that column. A full
 compaction produces the original and replacement rows for changed keys.
 The SDK schema history preserves the field IDs for both versions.
 
+For an ordinary filesystem catalog, create the table through SQL so the
+maintenance service records its identity. Workers must have access to the
+same warehouse. While writers are idle, add the nullable column through SQL.
+
+```sql
+ALTER TABLE spec_catalog.default.evolved ADD COLUMN score BIGINT;
+```
+
+The connector applies the change through the official Paimon SDK. The existing
+snapshot keeps its original schema. After new writes, run `ANALYZE TABLE`
+and `COMPACT` on the original table. The Coordinator holds the maintenance lease while
+the connector runs the SDK full compaction. The result identifies the
+maintenance run and committed SDK snapshot. Workers read the current and
+historical rows. Use `FOR VERSION AS OF` with the earlier snapshot ID to
+read the original column set and inspect `table_name$schemas` for both
+schema IDs. This procedure does not grant access to a managed S3 deployment.
+
 The connector's append-only check treats a primary-key INSERT as a
 possible replacement. A positive result for a nonempty primary-key range
 requires a fixed-bucket deduplicate table with an INPUT changelog. Each
@@ -151,8 +168,12 @@ snapshot and publication revision. The object key must still be new.
 For an independently enrolled fixed-bucket LOOKUP table with merge-on-read
 deletion vectors, `ANALYZE TABLE` checks the selected publication's data,
 index and changelog membership. Reported bytes include live data files only.
-An unresolved merge or missing deletion count makes the row count unknown
-(`-1`). The metadata check requires table SELECT permission, an active
+After compaction, a bucket can span several positive levels. If every file
+reports zero row tombstones, the engine subtracts the exact deletion-vector
+counts from the physical row totals. For example, 132 physical records and
+one masked row give `row_count = 131`. An unresolved merge, a row tombstone
+or a missing deletion count yields an unknown row count (`-1`).
+The metadata check requires table SELECT permission, an active
 query pin and the original storage namespace. OSS also requires the logical
 read role. The maintenance role grants no SQL row reads, changelog reads
 or writes.
@@ -344,6 +365,18 @@ new opens. The Coordinator's query operation stays active until previously
 admitted backend calls and streams close. Paimon planning uses the existing
 SDK scan and its worker pool.
 
+Retained manifest planning and Worker compaction use exact object versions.
+They charge their respective byte allowance once per requested range of up
+to 8 MiB. A cancelled range keeps its full charge, including cancellation
+between admission and the provider request. Seeking outside the current
+position closes the old response and charges the next range on demand.
+
+The reader checks cancellation before and after each synchronous read. An
+in-flight provider call can still take time to return. On cancellation the
+reader discards progress for that read and closes the response. Callers
+must discard any partial buffer and close the stream. A failed response
+close leaves its provider lease outstanding until release is confirmed.
+
 The public Native metadata routes include `$files`, `$partitions`, `$branches`, `$snapshots`,
 `$tags`, `$schemas`, and `$options`; `$branches` requires the official local
 filesystem branch manager and local file URIs. The `$snapshots` schema follows Paimon 2.1.1. Its nullable `operation` and
@@ -373,13 +406,22 @@ read an earlier retained publication of that same table. A replacement table
 or another catalog deployment needs its own authorization.
 
 The Coordinator holds the selected publication through query drain. It checks
-the original SDK request, schema and complete manifest membership, then sends
-the original snapshot metadata and file selections under a 4 MiB aggregate
-descriptor limit. A qualified Worker reads the exact S3 manifest version
+the original SDK request, schema and complete manifest membership. Each live
+primary file from the SDK manifest replay must match exactly one verified file
+by path, physical identity, schema, bucket count, size and row count. Missing,
+repeated or substituted files fail planning. The Coordinator sends the original
+snapshot metadata and file selections under a 4 MiB aggregate descriptor limit. A qualified Worker reads the exact S3 manifest version
 through the task's existing tenant, catalog, deadline and object-read budget.
 A newer object with the same key cannot replace it. The metadata path reads
 neither data-file bodies nor a filesystem snapshot hint. Missing publication
 members, incompatible schemas and expired grants fail the query.
+
+For a retained LOOKUP merge-on-read table, the file and partition views count
+physical rows in live data files. Changelog files and unmatched manifest
+deletions contribute no data rows. The partition view reports deletion-vector
+cardinality separately as `deleted_record_count`. An updated key can therefore
+have one live SQL row and two physical records, one of which is masked. Each
+metadata relation needs its own grant even when ordinary row reads are authorized.
 
 For filesystem catalogs, `SHOW PARTITIONS FROM table_name` and
 `SELECT * FROM table_name$partitions` return the twelve Paimon 2.1.1
@@ -581,9 +623,11 @@ The private append path covers two different SDK read paths:
   It checks the complete bounded inventory against the catalog's member count
   and digest, including each object's exact provider scope, key and version.
   Other snapshot IDs, filesystem hints, tags and other branches cannot supply a
-  substitute. Manifest and data reads continue through exact-version filesystem
-  SPI ranges, not mutable keys. This is a **single-generation** view, not a
-  general history or listing API.
+  substitute. Each reader must independently declare support for exact-version
+  reads, even when the writer already verified its own storage provider.
+  A reader without that capability fails before requesting object metadata
+  or charging a range. The SDK reads manifests and data from the accepted
+  versions. This view covers a single generation.
 
 The append inventory walker currently qualifies ordinary append-only snapshots
 on the main branch. Keyed, delete, changelog, index and schema-transition

@@ -108,7 +108,7 @@ final class IcebergIssuedWorkerResources implements ConnectorPageSinkProvider {
         }
         try (var io = IcebergRetainedFileIO.open(original.allocation().scope().tableRoot(), location,
                 ObjectStoreProviders.openExplicit(location.profile()), Map.of(metadata.uri(), revision),
-                WINDOW_BYTES, STREAMS)) {
+                WINDOW_BYTES, STREAMS, this::active)) {
             var table = IcebergPublicationMetadata.read(io, metadata.uri());
             boolean sameVersion = parent.initial()
                     ? table.currentSnapshot() == null && table.lastSequenceNumber() == 0

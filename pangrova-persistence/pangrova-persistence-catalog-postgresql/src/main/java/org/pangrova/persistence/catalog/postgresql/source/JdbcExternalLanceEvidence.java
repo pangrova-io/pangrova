@@ -4,12 +4,10 @@ import java.io.IOException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.security.DigestInputStream;
 import javax.sql.DataSource;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -139,9 +137,7 @@ public final class JdbcExternalLanceEvidence {
         try (var provider = profile.type() == StorageType.OSS ? ObjectStoreProviders.openExplicit(profile)
                 : ObjectStoreProviders.open(StorageType.S3, loader)) {
             var source = provider.accessor(profile);
-            if (!source.supportsExactVersionReads()) {
-                throw new IllegalStateException("External observation requires exact provider version reads");
-            }
+            ExternalLanceObservation.requireExactReads(source);
             observation = observe(intent, source, observer, observationLimit, requireCurrent, replay);
         }
         requireCurrent.run();
@@ -168,7 +164,9 @@ public final class JdbcExternalLanceEvidence {
             throw new IllegalArgumentException("External selected manifest exceeds its original budget");
         }
         requireCurrent.run();
-        if (replay.isPresent()) source.statRevision(location, manifest);
+        if (replay.isPresent()) {
+            ExternalLanceObservation.verifyRevision(location, source, manifest, requireCurrent);
+        }
         byte[] bytes = new byte[Math.toIntExact(manifest.sizeBytes())];
         try (var input = source.openRevisionRange(location, manifest, 0, manifest.sizeBytes())) {
             int offset = 0;
@@ -201,7 +199,8 @@ public final class JdbcExternalLanceEvidence {
                 throw new IllegalArgumentException("External dependency inventory exceeds its original budget");
             }
             remaining -= revision.sizeBytes();
-            receipts.add(receipt(intent, path, revision, hashExact(intent, source, revision, requireCurrent)));
+            String digest = ExternalLanceObservation.hashExact(location, source, revision, requireCurrent);
+            receipts.add(receipt(intent, path, revision, digest));
         }
         var registration = new ExternalSourceRegistration(intent.key(), intent.registrationId(), intent.datasetUri(),
                 intent.version(), observed.schemaSha256(),
@@ -343,32 +342,6 @@ public final class JdbcExternalLanceEvidence {
         }
         return new Receipt(revision.scopeSha256(), intent.datasetUri() + "/" + path, revision.versionId(),
                 revision.sizeBytes(), sha);
-    }
-
-    private static String hashExact(ObservationIntent intent, ObjectStoreAccessor source, ExactObjectRevision revision,
-            Runnable requireCurrent) throws IOException {
-        requireCurrent.run();
-        var digest = Sha256Digests.sha256();
-        var location = intent.location();
-        source.statRevision(location, revision);
-        if (revision.sizeBytes() > 0) {
-            try (var input = source.openRevisionRange(location, revision, 0, revision.sizeBytes());
-                 var hashing = new DigestInputStream(input, digest)) {
-                byte[] page = new byte[64 * 1024];
-                long remaining = revision.sizeBytes();
-                while (remaining > 0) {
-                    requireCurrent.run();
-                    int count = hashing.read(page, 0, (int) Math.min(remaining, page.length));
-                    if (count <= 0) throw new IOException("External provider object ended before its observed length");
-                    remaining -= count;
-                }
-                if (hashing.read() != -1) {
-                    throw new IOException("External provider object exceeded its observed length");
-                }
-            }
-        }
-        requireCurrent.run();
-        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static void requireDeadline(ObservationIntent intent) {

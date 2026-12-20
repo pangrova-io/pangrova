@@ -1,10 +1,8 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
-import java.security.DigestInputStream;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -15,6 +13,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
@@ -88,6 +87,12 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
                 URI.create(object.uri()).getRawPath().substring(1), object.version(), object.bytes());
     }
 
+    static void requireExactReads(ObjectStoreAccessor source) {
+        if (!source.supportsExactVersionReads()) {
+            throw new IllegalStateException("External observation requires exact provider version reads");
+        }
+    }
+
     /** Reads the exact provider versions and hashes their bodies, with a caller-supplied total byte budget. */
     void verify(ObjectLocation location, ObjectStoreAccessor source, long maxBytes) throws IOException {
         verify(location, source, maxBytes, () -> {});
@@ -95,6 +100,8 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
 
     void verify(ObjectLocation location, ObjectStoreAccessor source, long maxBytes, Runnable requireCurrent)
             throws IOException {
+        // Independent readback opens a new provider, even when the original observation was qualified.
+        requireExactReads(source);
         long remaining = maxBytes;
         StorageType provider = storageType();
         for (var object : objects) {
@@ -106,38 +113,31 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
             remaining -= revision.sizeBytes();
         }
         for (var object : objects) {
-            requireCurrent.run();
-            var revision = revision(provider, object);
-            source.statRevision(location, revision);
-            var digest = sha256();
-            if (revision.sizeBytes() > 0) {
-                try (var bytes = source.openRevisionRange(location, revision, 0, revision.sizeBytes());
-                     var hashing = new DigestInputStream(bytes, digest)) {
-                    long left = revision.sizeBytes();
-                    byte[] page = new byte[64 * 1024];
-                    while (left > 0) {
-                        requireCurrent.run();
-                        int count = hashing.read(page, 0, (int) Math.min(left, page.length));
-                        if (count <= 0) throw new IOException("External Lance object differs from its admitted length");
-                        left -= count;
-                    }
-                    if (hashing.read() != -1) {
-                        throw new IOException("External Lance object exceeded its admitted length");
-                    }
-                }
-            }
-            requireCurrent.run();
-            if (!Sha256Digests.equalSha256(object.sha256(), HexFormat.of().formatHex(digest.digest()))) {
+            String digest = hashExact(location, source, revision(provider, object), requireCurrent);
+            if (!Sha256Digests.equalSha256(object.sha256(), digest)) {
                 throw new IOException("External Lance object differs from its admitted digest");
             }
         }
     }
 
-    private static MessageDigest sha256() {
-        try {
-            return MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new AssertionError(impossible);
+    static void verifyRevision(ObjectLocation location, ObjectStoreAccessor source, ExactObjectRevision revision,
+            Runnable requireCurrent) throws IOException {
+        String path = location.requireRevisionPath(source.storageType(), revision);
+        requireCurrent.run();
+        var stat = source.statRevision(location, revision);
+        requireCurrent.run();
+        if (!path.equals(stat.path()) || stat.size() != revision.sizeBytes()
+                || !revision.versionId().equals(stat.immutableVersionId())) {
+            throw new IOException("External Lance object differs from its admitted revision");
         }
+    }
+
+    /** Both observations precharge the entire object before opening the first bounded response. */
+    static String hashExact(ObjectLocation location, ObjectStoreAccessor source, ExactObjectRevision revision,
+            Runnable requireCurrent) throws IOException {
+        verifyRevision(location, source, revision, requireCurrent);
+        return ExactObjectRangeTransfer.streamRevisionTo(source, location, revision,
+                ExactObjectRangeTransfer.MAX_RANGE_BYTES, OutputStream.nullOutputStream(),
+                ignored -> {}, ignored -> {}, requireCurrent::run);
     }
 }

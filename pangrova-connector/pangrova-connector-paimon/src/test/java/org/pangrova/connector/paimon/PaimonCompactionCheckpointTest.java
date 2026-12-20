@@ -32,8 +32,22 @@ class PaimonCompactionCheckpointTest {
     }
 
     @Test
+    void parallelReadersDoNotResetEachOthersProgress() {
+        var calls = new AtomicInteger();
+        var owner = new PaimonCompactionCheckpoint(() -> {}, calls::incrementAndGet);
+        var first = PaimonCompactionCheckpoint.progress(PaimonCompactionCheckpoint.forStream(owner));
+        var second = PaimonCompactionCheckpoint.forStream(owner);
+        for (int i = 1; i < PaimonRetainedFileRead.MAX_BATCH; i++) first.run();
+        second.run();
+        assertThat(calls.get()).isOne();
+        first.run();
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
+    @Test
     void aNonRetainedCallbackIsNeverBatched() {
         Runnable original = () -> { throw new IllegalStateException("original"); };
         assertThat(PaimonCompactionCheckpoint.progress(original)).isSameAs(original);
+        assertThat(PaimonCompactionCheckpoint.forStream(original)).isSameAs(original);
     }
 }

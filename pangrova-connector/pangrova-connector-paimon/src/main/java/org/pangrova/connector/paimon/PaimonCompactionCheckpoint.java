@@ -21,6 +21,12 @@ final class PaimonCompactionCheckpoint implements Runnable {
         return checkpoint instanceof PaimonCompactionCheckpoint scoped ? scoped.progress : checkpoint;
     }
 
+    /** Parallel SDK streams must never reset another stream's progress counter. */
+    static Runnable forStream(Runnable checkpoint) {
+        return checkpoint instanceof PaimonCompactionCheckpoint scoped
+                ? new PaimonCompactionCheckpoint(scoped.cancelled, scoped.authority) : checkpoint;
+    }
+
     /** Owner and deadline checks remain mandatory at every physical open, page and publication boundary. */
     @Override public void run() {
         requireLocal();

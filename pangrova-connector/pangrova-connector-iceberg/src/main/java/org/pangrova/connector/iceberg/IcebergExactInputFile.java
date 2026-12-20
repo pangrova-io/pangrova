@@ -34,9 +34,11 @@ final class IcebergExactInputFile implements InputFile {
     private final ObjectStoreAccessor accessor;
     private final int windowBytes;
     private final LeaseSource leases;
+    private final Runnable readCheckpoint;
 
     IcebergExactInputFile(String path, String relative, ExactObjectRevision revision,
-            ObjectLocation location, ObjectStoreAccessor accessor, int windowBytes, LeaseSource leases) {
+            ObjectLocation location, ObjectStoreAccessor accessor, int windowBytes, LeaseSource leases,
+            Runnable readCheckpoint) {
         this.path = path;
         this.relative = relative;
         this.revision = revision;
@@ -44,6 +46,7 @@ final class IcebergExactInputFile implements InputFile {
         this.accessor = accessor;
         this.windowBytes = windowBytes;
         this.leases = leases;
+        this.readCheckpoint = Objects.requireNonNull(readCheckpoint);
     }
 
     interface Lease extends AutoCloseable {
@@ -59,7 +62,9 @@ final class IcebergExactInputFile implements InputFile {
     @Override public String location() { return path; }
 
     private void verify() {
+        readCheckpoint.run();
         var stat = accessor.statRevision(location, revision);
+        readCheckpoint.run();
         if (!relative.equals(stat.path()) || !revision.versionId().equals(stat.immutableVersionId())
                 || stat.size() != revision.sizeBytes()) {
             throw new IllegalStateException("Retained Iceberg object revision differs from its admission");
@@ -117,32 +122,37 @@ final class IcebergExactInputFile implements InputFile {
         }
 
         private void ensureWindow() throws IOException {
-            if (containsPosition()) return;
-            int count = (int) Math.min(window.length, revision.sizeBytes() - position);
-            // A bounded window becomes readable only after the exact response
-            // and its transport close have both completed successfully.
             try {
+                // This is the local task stop/deadline check, not a remote
+                // authority lookup. It also applies to seeks within a filled window.
+                readCheckpoint.run();
+                if (containsPosition()) return;
+                int count = (int) Math.min(window.length, revision.sizeBytes() - position);
                 leases.chargeRange(path, count);
+                readCheckpoint.run();
                 response = ExactObjectRangeWindow.open(accessor, location, revision, position, count);
-                response.readFully(window, 0, count);
-            } catch (IOException | RuntimeException | Error failure) {
+                response.readFully(window, 0, count, readCheckpoint);
                 try {
-                    close();
-                } catch (IOException | RuntimeException | Error cleanup) {
-                    if (cleanup != failure) failure.addSuppressed(cleanup);
+                    closeResponse();
+                } catch (IOException | RuntimeException | Error failure) {
+                    // Retain the original response and lease for an explicit close.
+                    closed = true;
+                    window = null;
+                    throw failure;
+                }
+                readCheckpoint.run();
+                windowStart = position;
+                windowSize = count;
+            } catch (IOException | RuntimeException | Error failure) {
+                if (!closed) {
+                    try {
+                        close();
+                    } catch (IOException | RuntimeException | Error cleanup) {
+                        if (cleanup != failure) failure.addSuppressed(cleanup);
+                    }
                 }
                 throw failure;
             }
-            try {
-                closeResponse();
-            } catch (IOException | RuntimeException | Error failure) {
-                // Retain the response and lease until a later close proves release.
-                closed = true;
-                window = null;
-                throw failure;
-            }
-            windowStart = position;
-            windowSize = count;
         }
 
         @Override

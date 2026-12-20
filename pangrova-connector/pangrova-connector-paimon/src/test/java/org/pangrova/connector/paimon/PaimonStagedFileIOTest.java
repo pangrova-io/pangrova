@@ -202,6 +202,7 @@ class PaimonStagedFileIOTest {
                         second.proposal().fingerprint(), second.proposal().requestDigest(),
                         second.proposal().membershipDigest(), second.receipts().size());
                 var accepted = new PaimonAcceptedRequest(published, second.proposal(), PaimonAcceptedRequestKind.APPEND);
+                requireIndependentReaderCapability(accepted, second, location, provider);
                 var run = new ConnectorMaintenanceRun(UUID.randomUUID(),
                         UUID.randomUUID(), "leader", 1,
                         PaimonCompactionAuthority.version(published).token());
@@ -317,6 +318,38 @@ class PaimonStagedFileIOTest {
                 assertThat(authority.membersOpened).isPositive();
             }
         }
+    }
+
+    private static void requireIndependentReaderCapability(PaimonAcceptedRequest accepted,
+            PaimonSdkAppendFixture.Capture capture, ObjectLocation location, StorageType provider) {
+        // The SDK writer used a qualified provider. A separately opened reader can expose
+        // the same SPI methods and provider type without declaring historical-read support.
+        var denied = new PaimonSharedObjectFileIOTest.Owner(provider, false);
+        denied.store.exactReads = false;
+        var meter = new PaimonStageReadBudget(1024);
+        assertThatThrownBy(() -> PaimonCatalogAppendSession.openManifestMetadata(accepted,
+                capture.receipts().iterator(), location, () -> denied, meter, () -> {}))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("requires exact version reads");
+        assertThat(denied.closes()).isOne();
+        assertThat(meter.charged()).isZero();
+        assertThat(denied.store.heads).isZero();
+        assertThat(denied.store.lists).isZero();
+        assertThat(denied.store.exactStats()).isZero();
+        assertThat(denied.store.ranges).isEmpty();
+
+        // Direct inventory views use the same gate. Ownership transfers only on success.
+        var direct = new PaimonSharedObjectFileIOTest.Owner(provider, false);
+        direct.store.exactReads = false;
+        var scope = accepted.accepted().root().scope();
+        try (direct) {
+            assertThatThrownBy(() -> PaimonSharedObjectFileIO.retained(scope.tableRoot(), location,
+                    direct, capture.acceptedInventory(scope)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("requires exact version reads");
+            assertThat(direct.closes()).isZero();
+        }
+        assertThat(direct.closes()).isOne();
     }
 
     private void assertUnjoinedStageRetainsOwner(OriginalCompactionOwner authority,

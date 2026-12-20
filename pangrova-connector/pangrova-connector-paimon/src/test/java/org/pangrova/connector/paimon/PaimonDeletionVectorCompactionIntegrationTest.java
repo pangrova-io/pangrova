@@ -108,6 +108,24 @@ class PaimonDeletionVectorCompactionIntegrationTest {
             assertThat(promoted.data().sdkFiles()).containsEntry(original, base.data().sdkFiles().get(original));
             var snapshot = reload(catalog).latestSnapshot().orElseThrow();
             verifyRead(catalog, snapshot, input, false, 2, 1);
+            var data = promoted.data();
+            var files = List.copyOf(data.sdkFiles().values());
+            assertThat(files).extracting(DataFileMeta::level).doesNotHaveDuplicates();
+            assertThat(PaimonRetainedMergeScan.knownRows(files)).isEqualTo(-1);
+            assertThat(PaimonRetainedMergeScan.knownLookupRows(files)).isEqualTo(input.size() + 1L);
+            var stats = PaimonLookupMorStatistics.statistics(promoted, () -> {});
+            assertThat(stats.rowCount()).isEqualTo(input.size());
+            assertThat(stats.dataSize()).isEqualTo(files.stream().mapToLong(DataFileMeta::fileSize).sum());
+
+            var vector = data.vectors().get(original);
+            var unknown = new DeletionFile(vector.path(), vector.offset(), vector.length(), null);
+            var partial = new PaimonManifestClosure.MowSelection(data.tableRoot(), data.snapshotId(), data.schemaId(),
+                    data.physical(), data.sdkFiles(), Map.of(original, unknown), data.indexes());
+            var incomplete = new PaimonManifestClosure.LookupMorSelection(
+                    promoted.snapshotUuid(), partial, promoted.changelog());
+            var uncertain = PaimonLookupMorStatistics.statistics(incomplete, () -> {});
+            assertThat(uncertain.rowCount()).isEqualTo(-1);
+            assertThat(uncertain.dataSize()).isEqualTo(stats.dataSize());
         }
     }
 
@@ -216,6 +234,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
             assertThat(original.data().sdkFiles()).hasSize(3);
             assertThat(original.data().vectors()).hasSize(1);
             assertThat(original.changelog()).isEmpty();
+            assertThat(PaimonLookupMorStatistics.statistics(original, () -> {}).rowCount()).isEqualTo(-1);
             if (retainedRead) {
                 assertThat(mixed.schemaId()).isZero();
                 assertThat(original.data().sdkFiles().values()).allMatch(file -> file.schemaId() == mixed.schemaId());

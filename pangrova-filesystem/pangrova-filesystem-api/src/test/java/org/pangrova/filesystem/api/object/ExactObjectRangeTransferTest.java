@@ -168,6 +168,15 @@ class ExactObjectRangeTransferTest {
     }
 
     @Test
+    void exactWindowRejectsAnUnqualifiedAccessorBeforeOpeningTheResponse() {
+        var fixture = new Readback(new byte[]{1});
+        fixture.exactReads = false;
+        assertThatThrownBy(() -> ExactObjectRangeWindow.open(fixture, fixture.location, fixture.receipt, 0, 1))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(fixture.offsets).isEmpty();
+    }
+
+    @Test
     void exactWindowSupportsBothBufferedAndStreamedConsumersWithoutChangingOwnership() throws IOException {
         var fixture = new Readback(new byte[]{1, 2, 3, 4, 5, 6});
         byte[] buffer = new byte[5];
@@ -188,6 +197,23 @@ class ExactObjectRangeTransferTest {
         }
         assertThat(fixture.offsets).containsExactly(1L, 3L);
         assertThat(fixture.closes).isEqualTo(2);
+    }
+
+    @Test
+    void bufferedWindowChecksCancellationBeforeReadingTheNextChunkOrEndMarker() throws IOException {
+        for (int size : List.of(32, 128 * 1024)) {
+            var fixture = new Readback(new byte[size]);
+            var stopped = new java.util.concurrent.CancellationException("cancelled during a read");
+            try (var window = ExactObjectRangeWindow.open(fixture, fixture.location, fixture.receipt, 0, size)) {
+                assertThatThrownBy(() -> window.readFully(new byte[size], 0, size, () -> {
+                    if (fixture.largestRead != 0) throw stopped;
+                })).isSameAs(stopped);
+                assertThat(fixture.largestRead).isEqualTo(Math.min(size, 64 * 1024));
+                assertThat(window.complete()).isEqualTo(size <= 64 * 1024);
+                assertThat(fixture.terminalReads).isZero();
+            }
+            assertThat(fixture.closes).isOne();
+        }
     }
 
     @Test
@@ -412,6 +438,7 @@ class ExactObjectRangeTransferTest {
         private int largestRead;
         private int terminalReads;
         private byte[] lastReadBuffer;
+        private boolean exactReads = true;
         private boolean shortBody;
         private boolean closeFails;
 
@@ -421,7 +448,7 @@ class ExactObjectRangeTransferTest {
         }
 
         @Override public StorageType storageType() { return StorageType.S3; }
-        @Override public boolean supportsExactVersionReads() { return true; }
+        @Override public boolean supportsExactVersionReads() { return exactReads; }
         @Override public FileStat statRevision(ObjectLocation selected, ExactObjectRevision original) {
             return statReservedRevision(selected, original);
         }

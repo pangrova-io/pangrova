@@ -34,6 +34,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
+import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.testing.integration.catalog.PaimonIssuedWorkerIntegrationTest;
@@ -153,24 +154,8 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 var replacement = objects.putObject(r -> r.bucket("fixture-bucket").key(old.manifestKey()),
                         software.amazon.awssdk.core.sync.RequestBody.fromString("wrong manifest version"));
                 assertThat(replacement.versionId()).isNotBlank().isNotEqualTo(old.manifestVersion());
-                for (var kind : List.of(MetadataTableKind.FILES, MetadataTableKind.PARTITIONS)) {
-                    String relation = SOURCE + "$" + kind.suffix();
-                    boolean files = kind == MetadataTableKind.FILES;
-                    assertThatThrownBy(() -> manifestRows(processes, "SELECT * FROM " + relation, files))
-                            .isInstanceOf(java.sql.SQLException.class);
-                    Path report = Files.writeString(drafts.resolve("sdk-" + kind.suffix() + ".txt"),
-                            selected.publication().fingerprint() + " " + old + " " + current);
-                    processes.restartWithPaimonMetadata(selected, kind, report);
-                    var expected = files ? current.files() : current.partitions();
-                    assertThat(manifestRows(processes, "SELECT * FROM " + relation, files))
-                            .containsExactlyInAnyOrderElementsOf(expected);
-                    assertThat(manifestRows(processes, "SELECT * FROM " + relation + " FOR VERSION AS OF "
-                            + issued.get(0).publication().snapshot(), files))
-                            .containsExactlyInAnyOrderElementsOf(files ? old.files() : old.partitions());
-                    String show = "SHOW " + kind.name() + " FROM " + SOURCE;
-                    assertThat(manifestRows(processes, show, files)).containsExactlyInAnyOrderElementsOf(expected);
-                    assertThat(processes.query(show, FLIGHT).output()).contains("record_count", "file_size_in_bytes");
-                }
+                verifyManifestRelations(processes, selected, drafts, issued.get(0).publication().snapshot(),
+                        old, current);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Paimon manifest process diagnostics at "
                         + processes.retainDiagnostics()));
@@ -179,9 +164,36 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         }
     }
 
-    private record ManifestRow(String name, long records, long bytes, long files, Long deleted) {}
-    private record Oracle(List<ManifestRow> files, List<ManifestRow> partitions, String manifestKey,
-            String manifestVersion) {}
+    static void verifyManifestRelations(IndependentLocalProcesses processes, PaimonServingCatalog.Selected selected,
+            Path reports, long previous, Oracle old, Oracle current) throws Exception {
+        for (var kind : List.of(MetadataTableKind.FILES, MetadataTableKind.PARTITIONS)) {
+            String relation = SOURCE + "$" + kind.suffix();
+            boolean files = kind == MetadataTableKind.FILES;
+            assertThatThrownBy(() -> manifestRows(processes, "SELECT * FROM " + relation, files))
+                    .isInstanceOf(java.sql.SQLException.class);
+            Path report = Files.writeString(reports.resolve("sdk-" + kind.suffix() + ".txt"),
+                    selected.publication().fingerprint() + " " + old + " " + current);
+            processes.restartWithPaimonMetadata(selected, kind, report);
+            var expected = files ? current.files() : current.partitions();
+            assertThat(manifestRows(processes, "SELECT * FROM " + relation, files))
+                    .containsExactlyInAnyOrderElementsOf(expected);
+            assertThat(manifestRows(processes, "SELECT * FROM " + relation + " FOR VERSION AS OF "
+                    + previous, files))
+                    .containsExactlyInAnyOrderElementsOf(files ? old.files() : old.partitions());
+            String show = "SHOW " + kind.name() + " FROM " + SOURCE;
+            assertThat(manifestRows(processes, show, files)).containsExactlyInAnyOrderElementsOf(expected);
+            assertThat(processes.query(show, FLIGHT).output()).contains("record_count", "file_size_in_bytes");
+        }
+    }
+
+    record ManifestRow(String name, long records, long bytes, long files, Long deleted) {}
+    record Oracle(List<ManifestRow> files, List<ManifestRow> partitions, String manifestKey,
+            String manifestVersion) {
+        static Oracle capture(FileStoreTable source, String key, String version) throws Exception {
+            return new Oracle(sdkRows(new FilesTable(source), true), sdkRows(new PartitionsTable(source), false),
+                    key, version);
+        }
+    }
 
     private static List<ManifestRow> manifestRows(IndependentLocalProcesses processes, String sql, boolean files)
             throws Exception {
@@ -244,8 +256,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
             var source = (FileStoreTable) catalog.getTable(Identifier.create("default", "docs"));
             assertThat(source.latestSnapshot().orElseThrow().id()).isEqualTo(snapshot.id());
-            return new Oracle(sdkRows(new FilesTable(source), true), sdkRows(new PartitionsTable(source), false),
-                    manifestKey, manifestVersion);
+            return Oracle.capture(source, manifestKey, manifestVersion);
         }
     }
 

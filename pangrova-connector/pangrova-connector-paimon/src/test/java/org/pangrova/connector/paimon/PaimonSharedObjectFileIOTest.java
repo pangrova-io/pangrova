@@ -32,6 +32,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -530,6 +532,7 @@ class PaimonSharedObjectFileIOTest {
         var reader = new Owner(provider, false);
         var fresh = stagedObjects(table, snapshot, local, reader, head, budget);
         var exact = new PaimonRetainedObjects(head.scope(), fresh);
+        requireCancelledRanges(reader, exact, parent);
         var member = fresh.entrySet().iterator().next();
         String key = member.getKey();
         var mismatched = new HashMap<>(fresh);
@@ -581,6 +584,72 @@ class PaimonSharedObjectFileIOTest {
             }
             assertThat(reader.store.ranges).hasSize(1);
             assertThat(reader.store.heads).isZero();
+        }
+    }
+
+    private enum CancellationPoint {
+        BEFORE_CHARGE, AFTER_CHARGE, AFTER_OPEN, BETWEEN_READS, DURING_READ, FINAL_CLOSE, FAILED_ABORT
+    }
+
+    private static void requireCancelledRanges(Owner source, PaimonRetainedObjects inventory,
+            PaimonOriginalAppendParent parent) throws Exception {
+        var parquet = inventory.members().entrySet().stream()
+                .filter(entry -> entry.getKey().endsWith(".parquet")).findFirst().orElseThrow();
+        var revision = parquet.getValue().revision();
+        int length = Math.toIntExact(revision.sizeBytes());
+        assertThat(length).isBetween(2, 64 * 1024);
+        for (var point : CancellationPoint.values()) {
+            var owner = new Owner(source.type, false);
+            var store = owner.store;
+            String key = location(owner).requireRevisionPath(source.type, revision);
+            store.replace(key, revision.versionId(), source.store.versions.get(revision.versionId()));
+            store.useExactResponse = true;
+            store.failAbort = point == CancellationPoint.FAILED_ABORT;
+            var meter = new PaimonStageReadBudget(length);
+            var cancelled = new AtomicBoolean();
+            var failure = new CancellationException("original reader cancelled");
+            Runnable checkpoint = () -> {
+                boolean stop = switch (point) {
+                    case BEFORE_CHARGE, BETWEEN_READS, FAILED_ABORT -> cancelled.get();
+                    case AFTER_CHARGE -> meter.charged() != 0;
+                    case AFTER_OPEN -> !store.ranges.isEmpty();
+                    case DURING_READ -> store.responseReads > 0;
+                    case FINAL_CLOSE -> store.responseCloses > 0;
+                };
+                if (stop) throw failure;
+            };
+            var io = PaimonSharedObjectFileIO.published(path(owner, "").toString(), location(owner),
+                    owner, inventory, parent, meter, new PaimonCompactionCheckpoint(checkpoint, () -> {}));
+            var input = io.newInputStream(new Path(parquet.getKey()));
+            boolean partial = point == CancellationPoint.BETWEEN_READS || point == CancellationPoint.FAILED_ABORT;
+            if (partial) assertThat(input.read()).isEqualTo('P');
+            cancelled.set(true);
+            byte[] bytes = new byte[point == CancellationPoint.FINAL_CLOSE ? length : 1];
+            assertThatThrownBy(() -> input.read(bytes, 0, bytes.length)).isSameAs(failure);
+            assertThat(input.getPos()).isEqualTo(partial ? 1L : 0L);
+            assertThatThrownBy(input::read).isInstanceOf(IOException.class).hasMessageContaining("closed");
+            assertThatThrownBy(() -> input.seek(0)).isInstanceOf(IOException.class).hasMessageContaining("closed");
+            assertThat(meter.charged()).isEqualTo(point == CancellationPoint.BEFORE_CHARGE ? 0L : length);
+            boolean opened = point != CancellationPoint.BEFORE_CHARGE && point != CancellationPoint.AFTER_CHARGE;
+            assertThat(store.ranges).hasSize(opened ? 1 : 0);
+            assertThat(store.responseReads).isEqualTo(opened && point != CancellationPoint.AFTER_OPEN ? 1 : 0);
+            assertThat(store.responseCloses).isEqualTo(point == CancellationPoint.FINAL_CLOSE ? 1 : 0);
+            int aborts = opened && point != CancellationPoint.FINAL_CLOSE ? 1 : 0;
+            assertThat(store.responseAborts).isEqualTo(aborts);
+            assertThatThrownBy(io::close).hasMessageContaining("active streams");
+            if (store.failAbort) {
+                assertThat(failure.getSuppressed()).singleElement().satisfies(
+                        cleanup -> assertThat(cleanup).hasMessageContaining("uncertain abort"));
+                assertThatThrownBy(input::close).hasMessageContaining("release failed");
+                assertThatThrownBy(io::close).hasMessageContaining("active streams");
+                assertThat(owner.closes).isZero();
+            } else {
+                assertThat(failure.getSuppressed()).isEmpty();
+                input.close();
+                io.close();
+                assertThat(owner.closes).isOne();
+            }
+            assertThat(store.responseAborts).isEqualTo(aborts);
         }
     }
 
@@ -766,6 +835,7 @@ class PaimonSharedObjectFileIOTest {
 
         @Override public StorageType storageType() { return type; }
         @Override public ObjectStoreAccessor accessor(StorageProfile profile) { return store; }
+        int closes() { return closes; }
         @Override public void close() {
             closes++;
             if (closeFailure) throw new IllegalStateException("fixture retirement failure");
@@ -784,12 +854,14 @@ class PaimonSharedObjectFileIOTest {
         int heads;
         int createCalls;
         int reservedPuts;
+        boolean exactReads = true;
         boolean reservedPutSupported = true;
         boolean losePutReply;
         private boolean failCloseOnce;
         private boolean useExactResponse;
         private boolean failAbort;
         private boolean failReadOnce;
+        private int responseReads;
         private int responseCloses;
         private int responseAborts;
 
@@ -834,7 +906,7 @@ class PaimonSharedObjectFileIOTest {
                 long length, String expectedVersion) {
             throw new AssertionError("Mutable range path must not be used");
         }
-        @Override public boolean supportsExactVersionReads() { return true; }
+        @Override public boolean supportsExactVersionReads() { return exactReads; }
         @Override public boolean supportsReservedPut(ObjectLocation location) {
             return reservedPutSupported && location.profile().type() == type;
         }
@@ -879,6 +951,7 @@ class PaimonSharedObjectFileIOTest {
                         failReadOnce = false;
                         throw new IOException("ordinary read failure");
                     }
+                    responseReads++;
                     return super.read(buffer, offset, length);
                 }
             };

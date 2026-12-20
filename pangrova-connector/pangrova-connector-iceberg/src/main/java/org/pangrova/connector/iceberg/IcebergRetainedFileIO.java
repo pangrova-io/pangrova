@@ -38,6 +38,7 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
     private final transient IcebergExactObjectScope scope;
     private final transient int windowBytes;
     private final transient int maxStreams;
+    private final transient Runnable readCheckpoint;
     private transient int active;
     private transient boolean draining;
     private transient boolean retired;
@@ -46,9 +47,15 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
     /** Transfers a dedicated provider owner even when validating the frozen receipt view fails. */
     static IcebergRetainedFileIO open(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
             Map<String, ExactObjectRevision> members, int windowBytes, int maxStreams) {
+        return open(warehouse, location, owner, members, windowBytes, maxStreams, () -> {});
+    }
+
+    static IcebergRetainedFileIO open(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
+            Map<String, ExactObjectRevision> members, int windowBytes, int maxStreams, Runnable readCheckpoint) {
         Objects.requireNonNull(owner, "owner");
         try {
-            return new IcebergRetainedFileIO(warehouse, location, owner, members, null, windowBytes, maxStreams);
+            return new IcebergRetainedFileIO(warehouse, location, owner, members, null, windowBytes, maxStreams,
+                    readCheckpoint);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
@@ -59,10 +66,16 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
     static IcebergRetainedFileIO openPlanning(String warehouse, ObjectLocation location,
             ObjectStoreAccessorProvider owner, IcebergCompactionAdmission.MetadataMembers metadataMembers,
             int windowBytes, int maxStreams) {
+        return openPlanning(warehouse, location, owner, metadataMembers, windowBytes, maxStreams, () -> {});
+    }
+
+    static IcebergRetainedFileIO openPlanning(String warehouse, ObjectLocation location,
+            ObjectStoreAccessorProvider owner, IcebergCompactionAdmission.MetadataMembers metadataMembers,
+            int windowBytes, int maxStreams, Runnable readCheckpoint) {
         Objects.requireNonNull(owner, "owner");
         try {
             return new IcebergRetainedFileIO(warehouse, location, owner, Map.of(),
-                    Objects.requireNonNull(metadataMembers), windowBytes, maxStreams);
+                    Objects.requireNonNull(metadataMembers), windowBytes, maxStreams, readCheckpoint);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
@@ -71,7 +84,8 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
 
     private IcebergRetainedFileIO(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
             Map<String, ExactObjectRevision> members, IcebergCompactionAdmission.MetadataMembers metadataMembers,
-            int windowBytes, int maxStreams) {
+            int windowBytes, int maxStreams, Runnable readCheckpoint) {
+        this.readCheckpoint = Objects.requireNonNull(readCheckpoint);
         this.location = Objects.requireNonNull(location, "location");
         this.owner = owner;
         scope = new IcebergExactObjectScope(warehouse, location, owner);
@@ -146,7 +160,8 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
         String relative = scope.relative(path);
         var revision = metadataMembers == null ? members.get(path) : planningMember(path, relative);
         if (revision == null) throw new IllegalArgumentException("Iceberg file is outside the retained object set");
-        return new IcebergExactInputFile(path, relative, revision, location, accessor, windowBytes, this);
+        return new IcebergExactInputFile(path, relative, revision, location, accessor, windowBytes, this,
+                readCheckpoint);
     }
 
     private ExactObjectRevision planningMember(String path, String relative) {

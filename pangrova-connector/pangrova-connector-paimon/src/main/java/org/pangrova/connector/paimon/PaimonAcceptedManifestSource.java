@@ -14,6 +14,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestFileMeta;
+import org.apache.paimon.table.FileStoreTable;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
@@ -76,9 +77,9 @@ final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
             var snapshot = PaimonAcceptedSnapshot.require(accepted);
             var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(), snapshot,
                     input.io(), PaimonManifestClosure.Budget.maximum());
-            source.verify(accepted, input, snapshot, bound);
+            var files = source.verify(accepted, input, snapshot, bound);
             source.requireOwner();
-            source.enumerate(input.io(), snapshot, bound,
+            source.enumerate(input.io(), snapshot, bound, files,
                     PaimonAcceptedSnapshot.metadataSplit(accepted, selection.boundary().declaration()));
             source.requireOwner();
             return source;
@@ -87,30 +88,33 @@ final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
         }
     }
 
-    private void verify(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
+    private Map<String, PaimonManifestClosure.DataFile> verify(PaimonAcceptedRequest accepted,
+            PaimonCatalogAppendSession.AcceptedInput input,
             Snapshot snapshot, PaimonRetainedSchema.Bound bound) throws IOException {
         var publication = accepted.accepted();
         if (bound.schema().primaryKeys().isEmpty()) {
-            PaimonCatalogAppendSession.requireAcceptedClosure(accepted, input, snapshot, bound, this::checkpoint);
+            return PaimonCatalogAppendSession.requireAcceptedClosure(accepted, input, snapshot, bound,
+                    this::checkpoint).dataFiles();
         } else if (PaimonRetainedMowScan.supports(bound.schema())) {
             var verified = PaimonSnapshotCommitPolicy.mowReadMembership(input.head(), snapshot, bound, input.io(),
                     this::checkpoint);
             if (!verified.sealed().membership().matches(publication)) {
                 throw new IOException("Paimon metadata differs from the original MOW publication");
             }
+            return verified.sealed().dataFiles();
         } else if (PaimonManifestClosure.supportsLookupMor(bound.schema())) {
-            PaimonSnapshotCommitPolicy.verifyLookupMorOriginal(input.head(), snapshot, bound, input.io(),
-                    publication, this::checkpoint);
+            return PaimonSnapshotCommitPolicy.verifyLookupMorOriginal(input.head(), snapshot, bound, input.io(),
+                    publication, this::checkpoint).selected().data().physical().dataFiles();
         } else if (PaimonManifestClosure.supportsDynamicHash(bound.schema())) {
-            PaimonSnapshotCommitPolicy.dynamicHashPlanningSelection(input.head(), snapshot, bound, input.io(),
-                    publication, this::checkpoint);
-        } else {
-            PaimonCatalogAppendSession.requireAcceptedFixedClosure(accepted, input, snapshot, bound, this::checkpoint);
+            return PaimonSnapshotCommitPolicy.dynamicHashPlanningSelection(input.head(), snapshot, bound, input.io(),
+                    publication, this::checkpoint).selected().physical().dataFiles();
         }
+        return PaimonCatalogAppendSession.requireAcceptedFixedClosure(accepted, input, snapshot, bound,
+                this::checkpoint).sealed().dataFiles();
     }
 
     private void enumerate(PaimonSharedObjectFileIO io, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
-            DataSplit receipt) throws IOException {
+            Map<String, PaimonManifestClosure.DataFile> files, DataSplit receipt) throws IOException {
         var table = bound.table();
         boolean partitions = selection.kind() == MetadataTableKind.PARTITIONS;
         if (partitions) PaimonPartitionReadBinder.requirePartitionTypes(table);
@@ -127,32 +131,14 @@ final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
         }
         manifests.addAll(table.manifestListReader().read(snapshot.deltaManifestList()));
         var active = FileEntry.mergeEntries(PaimonFilesReadBinder.entries(table, manifests));
-        var groups = new LinkedHashMap<String, List<PaimonManifestSourceEntry>>();
-        var buckets = new HashMap<org.apache.paimon.data.BinaryRow, Integer>();
-        for (var file : active) {
-            checkpoint();
-            if (file.kind() != FileKind.ADD) continue;
-            if (file.entry().file().schemaId() != snapshot.schemaId()
-                    || file.entry().file().externalPath().isPresent()) {
-                throw new IOException("Paimon metadata requires the exact retained root and original schema");
-            }
-            if (partitions) {
-                var previous = buckets.putIfAbsent(file.partition(), file.totalBuckets());
-                if (previous != null && previous != file.totalBuckets()) {
-                    throw new IOException("Paimon partition spans different bucket counts");
-                }
-            }
-            groups.computeIfAbsent(file.manifestName(), ignored -> new ArrayList<>()).add(file);
-        }
+        var groups = groupFiles(table, active, files, partitions, this::checkpoint);
         budget.check(groups.size());
         for (var group : groups.entrySet()) {
             var context = common.toBuilder();
             for (var file : group.getValue()) {
                 checkpoint();
-                var uri = table.store().pathFactory().bucketPath(file.partition(), file.bucket())
-                        + "/" + file.fileName();
-                context.addFiles(PaimonFilesReadContext.FileSelection.newBuilder()
-                        .setIdentifierSha256(ByteString.copyFrom(PaimonFileIdentifier.digest(file))).setFileUri(uri));
+                context.addFiles(PaimonFilesReadContext.FileSelection.newBuilder().setFileUri(file.uri())
+                        .setIdentifierSha256(ByteString.copyFrom(HexFormat.of().parseHex(file.physicalFingerprint()))));
             }
             add(io, receipt, table.store().pathFactory().toManifestFilePath(group.getKey()).toString(),
                     context.build());
@@ -161,6 +147,44 @@ final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
             var index = PaimonPartitionDeletionIndex.accepted(bound, snapshot, active, authority);
             add(io, receipt, index.getManifest().getUri(), common.toBuilder().setPartitionIndex(index).build());
         }
+    }
+
+    // The SDK replay retains the source manifest for each ADD. Bind that second view bijectively to
+    // the verified primary files before issuing any task. Tombstones, sidecars and changelogs are not DATA.
+    static Map<String, List<PaimonManifestClosure.DataFile>> groupFiles(FileStoreTable table,
+            Iterable<PaimonManifestSourceEntry> active, Map<String, PaimonManifestClosure.DataFile> files,
+            boolean partitions, Runnable checkpoint) throws IOException {
+        var remaining = new HashMap<>(files);
+        var groups = new LinkedHashMap<String, List<PaimonManifestClosure.DataFile>>();
+        var buckets = new HashMap<org.apache.paimon.data.BinaryRow, Integer>();
+        for (var file : active) {
+            checkpoint.run();
+            if (file.kind() != FileKind.ADD) continue;
+            if (file.entry().file().schemaId() != table.schema().id()
+                    || file.entry().file().externalPath().isPresent()) {
+                throw new IOException("Paimon metadata requires the exact retained root and original schema");
+            }
+            var metadata = file.entry().file();
+            String uri = table.store().pathFactory().createDataFilePathFactory(file.partition(), file.bucket())
+                    .toPath(metadata).toString();
+            var original = remaining.remove(uri);
+            if (original == null || !original.uri().equals(uri)
+                    || original.bytes() != metadata.fileSize() || original.rows() != metadata.rowCount()
+                    || original.schemaId() != metadata.schemaId() || original.totalBuckets() != file.totalBuckets()
+                    || !original.physicalFingerprint().equals(
+                            PaimonManifestClosure.physicalFingerprint(file.entry()))) {
+                throw new IOException("Paimon manifest ADD differs from the verified DATA membership");
+            }
+            if (partitions) {
+                var previous = buckets.putIfAbsent(file.partition(), file.totalBuckets());
+                if (previous != null && previous != file.totalBuckets()) {
+                    throw new IOException("Paimon partition spans different bucket counts");
+                }
+            }
+            groups.computeIfAbsent(file.manifestName(), ignored -> new ArrayList<>()).add(original);
+        }
+        if (!remaining.isEmpty()) throw new IOException("Paimon manifest replay omitted verified DATA files");
+        return groups;
     }
 
     private void add(PaimonSharedObjectFileIO io, DataSplit receipt, String uri, PaimonFilesReadContext context)

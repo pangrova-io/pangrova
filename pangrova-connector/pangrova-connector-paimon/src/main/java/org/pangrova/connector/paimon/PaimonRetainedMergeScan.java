@@ -109,7 +109,8 @@ final class PaimonRetainedMergeScan {
                 checkpoint.run();
                 owner.accept(publication);
                 if (rows >= 0) {
-                    long known = knownRows(entry.getValue().stream().map(Member::file).toList());
+                    var files = entry.getValue().stream().map(Member::file).toList();
+                    long known = verified.lookup() ? knownLookupRows(files) : knownRows(files);
                     rows = known < 0 ? -1 : Math.addExact(rows, known);
                 }
                 for (var member : entry.getValue()) {
@@ -171,12 +172,23 @@ final class PaimonRetainedMergeScan {
     // A single run without retracts is directly readable under MergeTreeSplitGenerator.
     // Multiple L0 files or different levels may overlap. Their physical counts cannot be added.
     static long knownRows(List<DataFileMeta> files) {
+        return physicalRows(files, false);
+    }
+
+    // Only a verified LOOKUP bucket has the complete DV inventory. Paimon's MergeTreeSplitGenerator
+    // permits raw reads across settled levels here. Both callers subtract the verified masks separately.
+    static long knownLookupRows(List<DataFileMeta> files) {
+        return physicalRows(files, true);
+    }
+
+    private static long physicalRows(List<DataFileMeta> files, boolean lookup) {
         if (files.isEmpty()) return 0;
         int firstLevel = files.get(0).level();
         if (firstLevel < 0 || (firstLevel == 0 && files.size() != 1)) return -1;
         long count = 0;
         for (var file : files) {
-            if (file.level() != firstLevel || file.deleteRowCount().orElse(-1L) != 0) return -1;
+            if (file.level() != firstLevel && (!lookup || file.level() <= 0)) return -1;
+            if (file.deleteRowCount().orElse(-1L) != 0) return -1;
             count = Math.addExact(count, file.rowCount());
         }
         return count;

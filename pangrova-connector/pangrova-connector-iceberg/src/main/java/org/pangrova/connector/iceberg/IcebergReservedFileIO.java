@@ -66,6 +66,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     private final transient long spoolLimit;
     private final transient int windowBytes;
     private final transient int maxReads;
+    private final transient Runnable readCheckpoint;
     private final transient Map<String, CatalogObjectMembership.Receipt> members = new HashMap<>();
     private final transient Set<String> drafted = new HashSet<>();
     private final transient Set<DraftOutput> activeDraftOutputs = new HashSet<>();
@@ -209,7 +210,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             return new IcebergReservedFileIO(allocation.scope(), location, owner,
                     (objects, accessor) -> new IcebergIssuedObjectWriter(allocation,
                             new IcebergOriginalObjectTransfer(allocation.scope(), objects, location, accessor), budget),
-                    spool, limits, admitted, null);
+                    spool, limits, admitted, null, null, null, budget::active);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
@@ -224,7 +225,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     public static IcebergReservedFileIO openCompactionStage(TaskRequest request,
             MaintenanceStageObjectAuthority.Session session, CatalogObjectMembership.Scope scope,
             ObjectLocation location, ObjectStoreAccessorProvider owner, Path spool, Limits limits,
-            Map<String, CatalogObjectMembership.Receipt> admitted) {
+            Map<String, CatalogObjectMembership.Receipt> admitted, Runnable readCheckpoint) {
         Objects.requireNonNull(owner);
         try {
             var original = CompactionStageRequest.admitted(request);
@@ -233,7 +234,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             }
             Objects.requireNonNull(session).requireActive();
             return new IcebergReservedFileIO(scope, location, owner, null, spool, limits, admitted,
-                    null, original, session);
+                    null, original, session, readCheckpoint);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
@@ -248,13 +249,15 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     private IcebergReservedFileIO(CatalogObjectMembership.Scope scope,
             ObjectLocation location, ObjectStoreAccessorProvider owner, OutputWriter storage, Path spool, Limits limits,
             Map<String, CatalogObjectMembership.Receipt> admitted, CatalogWriteObjectReservation.Plan boundPlan) {
-        this(scope, location, owner, storage, spool, limits, admitted, boundPlan, null, null);
+        this(scope, location, owner, storage, spool, limits, admitted, boundPlan, null, null, () -> {});
     }
 
     private IcebergReservedFileIO(CatalogObjectMembership.Scope scope,
             ObjectLocation location, ObjectStoreAccessorProvider owner, OutputWriter storage, Path spool, Limits limits,
             Map<String, CatalogObjectMembership.Receipt> admitted, CatalogWriteObjectReservation.Plan boundPlan,
-            CompactionStageRequest original, MaintenanceStageObjectAuthority.Session session) {
+            CompactionStageRequest original, MaintenanceStageObjectAuthority.Session session,
+            Runnable readCheckpoint) {
+        this.readCheckpoint = Objects.requireNonNull(readCheckpoint);
         this.scope = Objects.requireNonNull(scope);
         this.boundPlan = boundPlan;
         this.location = Objects.requireNonNull(location);
@@ -402,7 +405,8 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         }
         var receipt = members.get(uri);
         if (receipt == null) throw new IllegalArgumentException("Iceberg SDK file is outside its admitted object set");
-        return new IcebergExactInputFile(uri, relative, revision(uri, receipt), location, accessor, windowBytes, this);
+        return new IcebergExactInputFile(uri, relative, revision(uri, receipt), location, accessor, windowBytes,
+                this, readCheckpoint);
     }
 
     @Override

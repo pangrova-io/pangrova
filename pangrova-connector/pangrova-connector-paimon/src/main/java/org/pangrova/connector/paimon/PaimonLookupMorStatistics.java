@@ -46,7 +46,7 @@ final class PaimonLookupMorStatistics {
                     snapshot, input.io(), PaimonManifestClosure.Budget.maximum());
             var verified = PaimonSnapshotCommitPolicy.verifyLookupMorOriginal(
                     input.head(), snapshot, bound, input.io(), publication, checkpoint);
-            var stats = statistics(verified.selected().data(), checkpoint);
+            var stats = statistics(verified.selected(), checkpoint);
             var checked = PaimonRetainedReadSelection.from(publication, bound.table(), stats);
             if (!binding.sourceIdentity().equals(checked.sourceIdentity())
                     || !binding.schemaIdentity().equals(checked.schemaIdentity()) || members.hasNext()) {
@@ -60,13 +60,14 @@ final class PaimonLookupMorStatistics {
         }
     }
 
-    private static TableStatistics statistics(PaimonManifestClosure.MowSelection data, Runnable checkpoint) {
+    static TableStatistics statistics(PaimonManifestClosure.LookupMorSelection selected, Runnable checkpoint) {
+        var data = selected.data();
         long rows = 0;
         long bytes = 0;
         for (var bucket : data.buckets().values()) {
             checkpoint.run();
             var files = bucket.stream().map(file -> data.sdkFiles().get(file.uri())).toList();
-            if (PaimonRetainedMergeScan.knownRows(files) < 0) rows = -1;
+            if (PaimonRetainedMergeScan.knownLookupRows(files) < 0) rows = -1;
             for (var member : bucket) {
                 checkpoint.run();
                 var file = data.sdkFiles().get(member.uri());

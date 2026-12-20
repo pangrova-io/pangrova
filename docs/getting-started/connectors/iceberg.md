@@ -26,6 +26,19 @@ including both the data and position-delete slots of a CDC update. A missing
 provider version, an uncommitted receipt or a revoked grant stops this path. A verified object alone cannot prove catalog
 publication.
 
+### Exact Worker reads
+
+Worker compaction checks its local cancellation signal and deadline while
+reading the accepted header and group files. Issued writes check the original
+task deadline and interruption during parent metadata decoding. CDC uses its
+own task deadline and interruption checks. These checks also apply to buffered
+bytes after a seek. A provider call already in progress can take time to return.
+
+A range already charged to a delete-aware group or CDC task keeps its charge
+on cancellation. The reader discards its private buffer and closes the response.
+If the response cannot confirm release, the stream keeps its original lease
+and the storage provider cannot retire.
+
 Metadata scans use the full catalog, schema and metadata table name when assigning Native splits. Tables such as `$refs` and `$manifests` keep that identity through worker dispatch.
 
 ## Iceberg Connector

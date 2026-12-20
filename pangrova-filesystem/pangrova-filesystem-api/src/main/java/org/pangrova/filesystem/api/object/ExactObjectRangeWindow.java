@@ -34,6 +34,9 @@ public final class ExactObjectRangeWindow implements AutoCloseable {
                 || offset > revision.sizeBytes() || length > revision.sizeBytes() - offset) {
             throw new IllegalArgumentException("Exact object read window exceeds its admitted revision");
         }
+        if (!accessor.supportsExactVersionReads()) {
+            throw new UnsupportedOperationException("Exact object read window requires versioned reads");
+        }
         location.requireRevisionPath(accessor.storageType(), revision);
         return new ExactObjectRangeWindow(accessor.openRevisionRange(location, revision, offset, length), length);
     }
@@ -60,13 +63,22 @@ public final class ExactObjectRangeWindow implements AutoCloseable {
 
     /** Complete the unread window into a caller-owned buffer; close before using the bytes. */
     public void readFully(byte[] buffer, int offset, int length) throws IOException {
+        readFully(buffer, offset, length, () -> {});
+    }
+
+    /** Check local cancellation between physical reads. The caller still owns response close. */
+    public void readFully(byte[] buffer, int offset, int length, Runnable checkpoint) throws IOException {
+        Objects.requireNonNull(checkpoint);
         Objects.checkFromIndexSize(offset, length, buffer.length);
         if (length != remaining) throw new IllegalArgumentException("Buffer must cover the unread exact window");
         int copied = 0;
+        checkpoint.run();
         while (copied < length) {
-            copied += read(buffer, offset + copied, length - copied);
+            copied += read(buffer, offset + copied, Math.min(64 * 1024, length - copied));
+            checkpoint.run();
         }
         if (input.read() != -1) throw new IOException("Exact object response exceeded its admitted window");
+        checkpoint.run();
     }
 
     /**

@@ -201,9 +201,13 @@ final class PaimonSharedObjectFileIO implements FileIO {
         this.stagingDirectory = needsDrafts ? stagingDirectory.normalize() : null;
         this.metadataLimit = metadataLimit;
         this.accessor = owner.accessor(location.profile());
-        if (accessor.storageType() != owner.storageType()
-                || (mode == PaimonFileIoMode.DISCOVERY && !accessor.supportsExactVersionReads())) {
+        if (accessor.storageType() != owner.storageType()) {
             throw new IllegalArgumentException("Paimon metadata accessor differs from its owned provider");
+        }
+        // A retained reader has its own provider, even when the writer was already qualified.
+        if ((mode == PaimonFileIoMode.DISCOVERY || mode == PaimonFileIoMode.RETAINED)
+                && !accessor.supportsExactVersionReads()) {
+            throw new IllegalArgumentException("Paimon metadata reader requires exact version reads");
         }
         this.stage = config == null ? null : new PaimonWriteStage(config.plan(),
                 new PaimonReservedObjectWriter(config.plan(), config.ledger(), accessor, location,
@@ -586,6 +590,8 @@ final class PaimonSharedObjectFileIO implements FileIO {
     private final class VersionedInput extends SeekableInputStream {
         private final ExactObjectRevision admitted;
         private final Lease lease;
+        private final Runnable checkpoint = PaimonCompactionCheckpoint.forStream(readCheckpoint);
+        private final Runnable progress = PaimonCompactionCheckpoint.progress(checkpoint);
         private ExactObjectRangeWindow window;
         private long position;
         private boolean streamClosed;
@@ -622,20 +628,47 @@ final class PaimonSharedObjectFileIO implements FileIO {
             Objects.checkFromIndexSize(offset, length, buffer.length);
             if (length == 0) return 0;
             if (position == admitted.sizeBytes()) return -1;
-            if (window == null) {
-                int size = (int) Math.min(READ_WINDOW_BYTES, admitted.sizeBytes() - position);
-                readCheckpoint.run();
-                try {
-                    reserveRead.accept(size);
-                } catch (java.io.UncheckedIOException failure) {
-                    throw failure.getCause();
+            try {
+                if (window == null) openWindow();
+                progress.run();
+                int count = window.read(buffer, offset, length);
+                if (window.complete()) {
+                    closeWindow();
+                    checkpoint.run();
+                } else {
+                    progress.run();
                 }
-                window = ExactObjectRangeWindow.open(accessor, location, admitted, position, size);
+                // The caller must discard the buffer on failure. Never commit a
+                // cancelled read or a final chunk whose close did not join.
+                position += count;
+                return count;
+            } catch (IOException | RuntimeException | Error failure) {
+                // Terminate this response without replaying the read. A failed
+                // close retains both the original handle and the stream lease.
+                if (!streamClosed) {
+                    streamClosed = true;
+                    try {
+                        closeWindow();
+                    } catch (IOException | RuntimeException | Error cleanup) {
+                        if (cleanup != failure) failure.addSuppressed(cleanup);
+                    }
+                }
+                throw failure;
             }
-            int count = window.read(buffer, offset, length);
-            position += count;
-            if (window.complete()) closeWindow();
-            return count;
+        }
+
+        private void openWindow() throws IOException {
+            int size = (int) Math.min(READ_WINDOW_BYTES, admitted.sizeBytes() - position);
+            checkpoint.run();
+            try {
+                reserveRead.accept(size);
+            } catch (java.io.UncheckedIOException failure) {
+                throw failure.getCause();
+            }
+            // Cancellation can race budget admission. Keep the original charge
+            // even when the provider has not yet been entered.
+            checkpoint.run();
+            window = ExactObjectRangeWindow.open(accessor, location, admitted, position, size);
         }
 
         private void ensureOpen() throws IOException {
