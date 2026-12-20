@@ -11,6 +11,12 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 
 The private scalar index publication API admits BTree. The connector records the selected algorithm in the proposal fingerprint. The Coordinator uses that algorithm in the Worker prepare command and checks it again when reopening the request and verifying the observation.
 
+For a segmented BTree the SDK assigns each physical segment its own ID.
+The Coordinator binds every returned path, byte length and SHA-256 digest
+to the original prepare response. Only those exact members can be reserved.
+An independent Worker must observe every verified segment before the index
+becomes visible. Recovery uses the same segment IDs and reservations.
+
 ## Pinned cohort
 
 | Component | Pinned version | Evidence |

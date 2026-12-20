@@ -117,6 +117,14 @@ acceptance is not yet verified; metadata/planner checks are not a substitute for
 that gate, and a deployment without actual external shuffle cannot execute global
 jobs.
 
+If a relational export loses authorization during replay, the Coordinator
+rechecks the original subject and permissions in PostgreSQL before cancelling
+the job. The same transaction verifies the current execution owner and fences
+unfinished pages. A restored grant, an ownership transfer or a job already ready
+for publication prevents a late denial from cancelling that job. Existing
+Worker attempts still require their own drain receipts. A Shuffle deployment
+mismatch leaves the graph available for recovery after the deployment is fixed.
+
 The durable graph uses format 4. It hashes canonical operator bindings, indexed
 logical result types, exact published input pointers, observed model identities,
 and the planner's proof that eligible HASH inputs can be coalesced.

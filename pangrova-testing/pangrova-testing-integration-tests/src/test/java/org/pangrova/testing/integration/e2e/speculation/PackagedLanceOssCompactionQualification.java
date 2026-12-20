@@ -84,7 +84,8 @@ public final class PackagedLanceOssCompactionQualification {
                         processes.metadataDataSource(), root, ca, wire.endpoint(), input);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
-                failure.addSuppressed(new IllegalStateException("OSS COMPACT diagnostics: "
+                String operation = mutation ? "OSS stable mutation" : "OSS COMPACT";
+                failure.addSuppressed(new IllegalStateException(operation + " diagnostics: "
                         + processes.retainDiagnostics()));
                 throw failure;
             }

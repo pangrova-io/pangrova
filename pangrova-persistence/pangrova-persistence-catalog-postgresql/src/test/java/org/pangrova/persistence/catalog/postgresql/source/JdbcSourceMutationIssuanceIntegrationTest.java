@@ -29,6 +29,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
 import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
@@ -471,6 +472,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
 
     static void verifySdkIndexIssuance(DataSource source, boolean residual) throws Exception {
         var fixture = fixture(residual ? "scalar-sdk-residual" : "scalar-sdk-index", source, 3);
+        UUID control = registerSdkTable(source);
         var catalog = fixture.catalog();
         var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
         var table = base.table();
@@ -513,7 +515,122 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         assertThatThrownBy(() -> restarted.joinIndex(recovered, different)).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("original joined SDK output");
         assertThat(restarted.reopenIssuedIndex(plain).orElseThrow().joined().orElseThrow().wire()).isEqualTo(output);
+        requireJoinedRoster(source, recovered, output, control);
+        var reserved = restarted.reserveIndexOutputs(recovered);
+        assertThat(reserved).hasSize(proposal.sdkFragments().size() + 2);
+        assertThat(reserved).extracting(value -> value.slot().id()).doesNotHaveDuplicates();
+        assertThat(reserved).extracting(value -> value.slot().output())
+                .containsExactlyElementsOf(joined.joined().orElseThrow().candidate().outputs());
+        assertThat(reserved).allSatisfy(value -> {
+            assertThat(value.state()).isEqualTo(org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.RESERVED);
+            assertThat(value.revision()).isEmpty();
+        });
+        var afterReservation = newCatalog(source, fixture.owner());
+        var same = afterReservation.reopenIssuedIndex(plain).orElseThrow();
+        assertThat(same.invocation().invocationId()).isEqualTo(issued.invocation().invocationId());
+        assertThat(same.joined().orElseThrow().wire()).isEqualTo(output);
+        assertThat(afterReservation.reserveIndexOutputs(same)).containsExactlyElementsOf(reserved);
         assertThat(restarted.load(KEY).orElseThrow().version()).isOne();
+    }
+
+    private static UUID registerSdkTable(DataSource source) throws java.sql.SQLException {
+        var table = UUID.randomUUID();
+        try (var connection = source.getConnection(); var register = connection.prepareStatement("""
+                INSERT INTO table_control_registry(table_id,catalog_name,schema_name,table_name,format,
+                    format_table_uuid,format_location,ownership_mode,state,provenance,catalog_incarnation_id,
+                    catalog_revision,metadata_revision,version_token,owner_principal)
+                VALUES(?,'lake','db','records','LANCE','table-id',?,'MANAGED','ACTIVE','CREATED',
+                    'instance',1,1,'fixture-accepted','writer')
+                """); var name = connection.prepareStatement("""
+                INSERT INTO table_control_name_reservation(catalog_name,schema_name,table_name,table_id)
+                VALUES('lake','db','records',?)
+                """)) {
+            connection.setAutoCommit(false);
+            register.setObject(1, table);
+            register.setString(2, ROOT);
+            assertThat(register.executeUpdate()).isOne();
+            name.setObject(1, table);
+            assertThat(name.executeUpdate()).isOne();
+            connection.commit();
+        }
+        return table;
+    }
+
+    private static void requireJoinedRoster(DataSource source, LanceScalarIndexAuthority.Issued recovered,
+            LanceScalarIndexPrepareResult output, UUID control) throws java.sql.SQLException {
+        var reservation = recovered.request().reservation();
+        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
+                SELECT item.key,(item.value->>'bytes')::bigint,item.value->>'sha256'
+                FROM managed_source_mutation_preparations p
+                CROSS JOIN LATERAL jsonb_each(p.sdk_index_members) item
+                WHERE p.execution_id=? ORDER BY item.key
+                """); var tamper = connection.prepareStatement("""
+                UPDATE managed_source_mutation_preparations
+                SET sdk_index_members=sdk_index_members - CAST(? AS text) WHERE execution_id=?
+                """)) {
+            query.setString(1, reservation.executionId());
+            try (var rows = query.executeQuery()) {
+                assertThat(output.getIndexMembersCount()).isEqualTo(output.getSdkSegmentsCount());
+                for (int i = 0; i < output.getSdkSegmentsCount(); i++) {
+                    var expected = output.getIndexMembers(i);
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo("_indices/" + output.getSdkSegments(i).getPhysicalIndexUuid()
+                            + "/index.lance").isEqualTo(expected.getRelativePath());
+                    assertThat(rows.getLong(2)).isEqualTo(expected.getSizeBytes());
+                    assertThat(rows.getString(3)).isEqualTo(HexFormat.of().formatHex(
+                            expected.getContentSha256().getDigest().toByteArray()));
+                }
+                assertThat(rows.next()).isFalse();
+            }
+            tamper.setString(1, output.getIndexMembers(0).getRelativePath());
+            tamper.setString(2, reservation.executionId());
+            assertThatThrownBy(tamper::executeUpdate).isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining("SDK segment roster is immutable after the original join");
+        }
+        var member = recovered.joined().orElseThrow().candidate().outputs().get(0);
+        String path = member.relativePath();
+        byte[] digest = HexFormat.of().parseHex(member.sha256());
+        long size = member.target().sizeBytes();
+        rejectForeignMember(source, reservation, control, "_indices/" + UUID.randomUUID() + "/index.lance",
+                size, digest);
+        rejectForeignMember(source, reservation, control, path.replace("index.lance", "extra.lance"), size, digest);
+        rejectForeignMember(source, reservation, control, path, size + 1, digest);
+        digest[0] ^= 1;
+        rejectForeignMember(source, reservation, control, path, size, digest);
+    }
+
+    /** Exercise the database guard before any slot exists, so uniqueness cannot mask an admission failure. */
+    private static void rejectForeignMember(DataSource source, SourcePublicationReservation reservation,
+            UUID control, String path, long size, byte[] digest) throws java.sql.SQLException {
+        try (var c = source.getConnection();
+                var owner = c.prepareStatement("""
+                        INSERT INTO iceberg_object_owners(fingerprint,index_publication_fingerprint) VALUES(?,?)
+                        """);
+                var member = c.prepareStatement("""
+                        INSERT INTO write_commit_reserved_objects
+                            (reservation,fingerprint,execution_id,tenant_id,catalog_name,catalog_incarnation,
+                             catalog_revision,schema_name,table_name,control_table_id,provider,storage_scope,
+                             table_root,uri,object_key,bytes,sha256)
+                        VALUES(?,?,?,'tenant','lake','instance',1,'db','records',?,'S3',?,?,?,?,?,?)
+                        """)) {
+            c.setAutoCommit(false);
+            owner.setString(1, reservation.fingerprint());
+            owner.setString(2, reservation.fingerprint());
+            assertThat(owner.executeUpdate()).isOne();
+            member.setObject(1, UUID.randomUUID());
+            member.setString(2, reservation.fingerprint());
+            member.setString(3, reservation.executionId());
+            member.setObject(4, control);
+            member.setString(5, reservation.exactRevisionScopeSha256());
+            member.setString(6, ROOT);
+            member.setString(7, ROOT + "/" + path);
+            member.setString(8, "warehouse/table.lance/" + path);
+            member.setLong(9, size);
+            member.setBytes(10, digest);
+            assertThatThrownBy(member::executeUpdate).isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining("Index slot differs from its original SDK segment roster");
+            c.rollback();
+        }
     }
 
     private static LanceScalarIndexPrepareResult sdkResult(LanceScalarIndexEvidence.Request request, int offset) {

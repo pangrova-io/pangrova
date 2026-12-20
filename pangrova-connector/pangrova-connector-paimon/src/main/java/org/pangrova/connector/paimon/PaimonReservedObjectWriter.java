@@ -3,6 +3,7 @@ package org.pangrova.connector.paimon;
 import org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole;
 import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -79,18 +80,27 @@ final class PaimonReservedObjectWriter {
             if (lookup.isPresent()) {
                 kind = lookup.orElseThrow().outputRole(plan, uri).orElseThrow(
                         () -> new IllegalArgumentException("SDK output differs from its original LOOKUP role")).slot();
-            } else if (isMowIndex(uri)) {
+            } else if (ownsDeletionIndex(plan, group, uri)) {
                 kind = PaimonStagedObjectKind.MOW_DELETION_VECTOR;
             }
         }
         return new PaimonStagedObject(new java.util.UUID(0, 0), plan, uri, bytes, sha256, kind);
     }
 
-    boolean isMowIndex(String uri) {
+    boolean ownsDeletionIndex(String uri) {
         return ledger instanceof PaimonCompactionAuthority.StageReservations stage
-                && PaimonStagedObject.isMowIndexUri(plan, uri)
-                && PaimonMowCompactionReference.fromOriginalGroup(stage.attempt().group())
-                        .filter(reference -> reference.snapshot() == plan.parentSnapshot()).isPresent();
+                && ownsDeletionIndex(plan, stage.attempt().group(), uri);
+    }
+
+    /** The SDK uses its overwrite hint even for a fresh immutable deletion index. */
+    static boolean ownsDeletionIndex(PaimonStagedObject.Plan plan, CompactionPlan.Group group, String uri) {
+        if (!PaimonStagedObject.isMowIndexUri(plan, uri)) return false;
+        var lookup = PaimonLookupMorCompactionReference.fromOriginalGroup(group);
+        if (lookup.isPresent()) {
+            return lookup.orElseThrow().ownsOutput(plan, uri, PaimonLookupOutputRole.DELETION_VECTOR);
+        }
+        return PaimonMowCompactionReference.fromOriginalGroup(group)
+                .filter(reference -> reference.snapshot() == plan.parentSnapshot()).isPresent();
     }
 
     record VerifiedWrite(PaimonStagedObject slot, CatalogObjectMembership.Receipt receipt) {}

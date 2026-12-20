@@ -15,6 +15,13 @@ public final class GenerationDispatchFailure {
 
     /** Unwraps transparent asynchronous completion and preserves the proven terminal source reason. */
     public static Optional<RuntimeException> terminal(Throwable failure) {
+        Throwable cause = original(failure);
+        if (cause instanceof GenerationSourceUnsupportedException unsupported) return Optional.of(unsupported);
+        if (cause instanceof SnapshotExpiredException expired) return Optional.of(expired);
+        return Optional.empty();
+    }
+
+    static Throwable original(Throwable failure) {
         // Only transparent async wrappers preserve the original classification.
         // An arbitrary runtime failure with a nested cause remains retryable.
         Throwable cause = failure;
@@ -22,8 +29,6 @@ public final class GenerationDispatchFailure {
                 && cause.getCause() != null && cause.getCause() != cause) {
             cause = cause.getCause();
         }
-        if (cause instanceof GenerationSourceUnsupportedException unsupported) return Optional.of(unsupported);
-        if (cause instanceof SnapshotExpiredException expired) return Optional.of(expired);
-        return Optional.empty();
+        return cause;
     }
 }

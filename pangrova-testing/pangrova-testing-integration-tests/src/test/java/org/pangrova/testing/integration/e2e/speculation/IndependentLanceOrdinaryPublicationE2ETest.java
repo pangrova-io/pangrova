@@ -93,6 +93,9 @@ class IndependentLanceOrdinaryPublicationE2ETest {
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", roles.workerClasspath() + File.pathSeparator + test));
+        if ("oss-stable-mutation".equals(scenario)) {
+            command.add("-Dpangrova.e2e.lance.python=" + System.getProperty("pangrova.e2e.lance.python", "python3"));
+        }
         if (packaged) {
             for (String property : java.util.List.of("pangrova.e2e.local.lib-dir", "pangrova.e2e.local.native-lib",
                     "pangrova.e2e.local.jar-manifest", "pangrova.e2e.local.isolated-connector-candidate",

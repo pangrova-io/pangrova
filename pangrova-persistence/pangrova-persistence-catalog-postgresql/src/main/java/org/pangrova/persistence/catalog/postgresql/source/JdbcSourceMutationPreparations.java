@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
@@ -246,31 +247,43 @@ final class JdbcSourceMutationPreparations {
     }
 
     static void join(Connection connection, Issuance original, Response result) throws SQLException {
-        join(connection, original.reservation(), original.invocation(), result.bytes(), result.digest());
+        join(connection, original.reservation(), original.invocation(), result.bytes(), result.digest(), null);
     }
 
     static void joinIndex(Connection connection, LanceScalarIndexAuthority.Issued original,
             LanceScalarIndexEvidence.Prepared actual) throws SQLException {
-        join(connection, original.request().reservation(), original.invocation(), actual.bytes(), actual.digest());
+        String members = actual.candidate().sdkRoster().map(joined -> {
+            var projection = CanonicalJsonMapper.createObjectNode();
+            for (var member : joined.indexMembers()) {
+                projection.putObject(member.relativePath())
+                        .put("bytes", member.bytes()).put("sha256", member.sha256());
+            }
+            return CanonicalJsonMapper.writeValueAsStringUnchecked(projection);
+        }).orElse(null);
+        join(connection, original.request().reservation(), original.invocation(), actual.bytes(), actual.digest(),
+                members);
     }
 
     static void joinIndex(Connection connection, LanceOfficialIndexAuthority.Issued original,
             LanceOfficialIndexEvidence.Prepared actual) throws SQLException {
-        join(connection, original.request().reservation(), original.invocation(), actual.bytes(), actual.digest());
+        join(connection, original.request().reservation(), original.invocation(),
+                actual.bytes(), actual.digest(), null);
     }
 
     private static void join(Connection connection, SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, byte[] response, byte[] digest) throws SQLException {
+            SourcePrepareInvocation invocation, byte[] response, byte[] digest, String members) throws SQLException {
         JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation, digest);
         try (var statement = connection.prepareStatement("""
-                UPDATE managed_source_mutation_preparations SET response_bytes=?,response_sha256=?
+                UPDATE managed_source_mutation_preparations
+                SET response_bytes=?,response_sha256=?,sdk_index_members=CAST(? AS jsonb)
                 WHERE execution_id=? AND invocation_id=? AND (response_bytes IS NULL OR response_bytes=?)
                 """)) {
             statement.setBytes(1, response);
             statement.setBytes(2, digest);
-            statement.setString(3, reservation.executionId());
-            statement.setString(4, invocation.invocationId());
-            statement.setBytes(5, response);
+            statement.setString(3, members);
+            statement.setString(4, reservation.executionId());
+            statement.setString(5, invocation.invocationId());
+            statement.setBytes(6, response);
             if (statement.executeUpdate() != 1) {
                 throw new IllegalArgumentException("Mutation response differs from its original joined SDK result");
             }

@@ -92,7 +92,11 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
@@ -637,6 +641,73 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
                 return rows.getLong(1);
             }
         }
+    }
+
+    @Test
+    void aRevokedGraphCancelsOnlyUnfinishedWorkAndKeepsOriginalEvidence() throws Exception {
+        byte[] winner = originalWire(request);
+        assertThat(receiver.onTaskStatus(status(request, winner))).isTrue();
+        var original = stages.prepareExecution(KEY, anchor).exchanges().get(0).registration();
+        var revoked = revokeSourceSelect();
+
+        assertThat(stages.cancelRevokedExecution(KEY, anchor, Instant.now())).isTrue();
+        assertThat(stages.cancelRevokedExecution(KEY, anchor, Instant.now())).isFalse();
+        var job = builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow();
+        assertThat(job.state()).isEqualTo(GenerationJobState.CANCELLED);
+        assertThat(job.completedPages()).isOne();
+        assertStoredReport(winner);
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                SELECT p.state, j.failure_reason FROM artifact_build_jobs j
+                JOIN artifact_build_pages p USING (tenant_id, job_id)
+                WHERE j.tenant_id=? AND j.job_id=? AND p.page_id='terminal-0'
+                """)) {
+            statement.setString(1, KEY.tenantId());
+            statement.setString(2, KEY.jobId());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("CANCELLED");
+                assertThat(rows.getString(2)).isNotBlank();
+            }
+        }
+        new JdbcGrantStore(dataSource).addGrant(revoked);
+        var exchanges = ModelAuthorityFixtures.artifacts().exchanges(dataSource);
+        assertThat(exchanges.load(KEY, GenerationExecutionOwner.from(anchor)).get(0).registration())
+                .isEqualTo(original);
+    }
+
+    @Test
+    void aRegrantBeforeSettlementPreservesTheCurrentIssuedAttempt() throws Exception {
+        var revoked = revokeSourceSelect();
+        new JdbcGrantStore(dataSource).addGrant(revoked);
+        assertThat(stages.cancelRevokedExecution(KEY, anchor, Instant.now())).isFalse();
+        assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state())
+                .isEqualTo(GenerationJobState.RUNNING);
+        assertThat(receiver.onTaskStatus(status(request, originalWire(request)))).isTrue();
+        assertThat(committedAtStageFinish).isTrue();
+    }
+
+    @Test
+    void aLateDenialCannotCancelAfterAnExactOwnerTransfer() {
+        revokeSourceSelect();
+        var replacement = executions.takeOwnership(KEY.tenantId(), KEY.jobId(), "replacement-coordinator", 9);
+        assertThatThrownBy(() -> stages.cancelRevokedExecution(KEY, anchor, Instant.now()))
+                .isInstanceOf(GenerationExecutionOwnerLostException.class);
+        assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state())
+                .isEqualTo(GenerationJobState.RUNNING);
+        assertThat(stages.cancelRevokedExecution(KEY, replacement, Instant.now())).isTrue();
+        assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state())
+                .isEqualTo(GenerationJobState.CANCELLED);
+    }
+
+    private PrivilegeGrant revokeSourceSelect() {
+        var grants = new JdbcGrantStore(dataSource);
+        var grant = grants.listGrantsForRoles(Set.of("artifact_builder")).stream()
+                .filter(permission -> permission.privilege() == Privilege.SELECT
+                        && permission.coversTable("lake", "raw", "items")).findFirst().orElseThrow();
+        assertThat(grants.revokeGrant(grant.id())).isTrue();
+        assertThatThrownBy(() -> stages.prepareExecution(KEY, anchor))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        return grant;
     }
 
     @Test

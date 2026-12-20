@@ -92,24 +92,63 @@ final class OrdinaryAcceptedReadQualification {
         return root;
     }
 
+    /**
+     * Only the OSS stable mutation fixture uses this probe. Java Lance 0.39 cannot read
+     * Lance 15 inline deletion vectors. Reopen every generation, including the original
+     * parent, with the same pinned SDK over the unmodified accepted manifest and DATA.
+     */
     static java.util.Map<Long, Integer> stableRows(Path root, long version, long expectedRows) throws Exception {
+        var python = System.getProperty("pangrova.e2e.lance.python", "python3");
+        var report = root.resolveSibling(root.getFileName() + "-sdk.log");
+        var result = root.resolveSibling(root.getFileName() + "-sdk.rows");
+        var process = new ProcessBuilder(python, "-I", "-c", """
+                import lance, pyarrow as pa, struct, sys
+                assert lance.__version__ == "15.0.0", lance.__version__
+                version = int(sys.argv[2])
+                expected = int(sys.argv[3])
+                ds = lance.dataset(sys.argv[1], version=version)
+                count = ds.count_rows()
+                assert (ds.version, count) == (version, expected), (ds.version, count)
+                seen = set()
+                addresses = set()
+                scan = ds.scanner(columns=["id"], with_row_id=True, with_row_address=True, batch_size=2)
+                with open(sys.argv[4], "xb") as output:
+                    output.write(struct.pack(">QQ", ds.version, count))
+                    for batch in scan.to_batches():
+                        assert batch.schema.field("id").type == pa.int32()
+                        assert batch.schema.field("_rowid").type == pa.uint64()
+                        assert batch.schema.field("_rowaddr").type == pa.uint64()
+                        for row in batch.to_pylist():
+                            identity, address, value = row["_rowid"], row["_rowaddr"], row["id"]
+                            assert None not in (identity, address, value)
+                            assert identity not in seen and address not in addresses
+                            seen.add(identity)
+                            addresses.add(address)
+                            output.write(struct.pack(">QQi", identity, address, value))
+                assert len(seen) == len(addresses) == count
+                print("Official OSS Lance SDK", lance.__version__, "version", ds.version,
+                      "live rows", count, "stable IDs", len(seen), "physical addresses", len(addresses))
+                """, root.toString(), Long.toString(version), Long.toString(expectedRows), result.toString())
+                .redirectErrorStream(true).redirectOutput(report.toFile()).start();
+        try {
+            assertThat(process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)).as("OSS SDK probe").isTrue();
+            var evidence = Files.readString(report);
+            assertThat(process.exitValue()).as("%s", evidence).isZero();
+            org.slf4j.LoggerFactory.getLogger(OrdinaryAcceptedReadQualification.class).info("{}", evidence);
+        } finally {
+            if (process.isAlive()) process.destroyForcibly().waitFor();
+        }
         var rows = new java.util.TreeMap<Long, Integer>();
-        try (var allocator = new RootAllocator(16 * MIB);
-                var sdk = Dataset.open(allocator, root.toString(), new ReadOptions.Builder()
-                        .setVersion(Math.toIntExact(version)).build());
-                var scan = sdk.newScan(new ScanOptions.Builder().columns(List.of("id"))
-                        .withRowId(true).batchSize(2).build());
-                var batches = scan.scanBatches()) {
-            while (batches.loadNextBatch()) {
-                var batch = batches.getVectorSchemaRoot();
-                var values = (IntVector) batch.getVector("id");
-                var ids = (org.apache.arrow.vector.UInt8Vector) batch.getVector("_rowid");
-                for (int row = 0; row < batch.getRowCount(); row++) {
-                    assertThat(ids.isNull(row) || values.isNull(row)).isFalse();
-                    assertThat(rows.putIfAbsent(ids.get(row), values.get(row))).isNull();
-                }
+        var addresses = new java.util.HashSet<Long>();
+        try (var input = new java.io.DataInputStream(Files.newInputStream(result))) {
+            assertThat(input.readLong()).isEqualTo(version);
+            assertThat(input.readLong()).isEqualTo(expectedRows);
+            for (int row = 0; row < Math.toIntExact(expectedRows); row++) {
+                long id = input.readLong();
+                assertThat(addresses.add(input.readLong())).isTrue();
+                assertThat(rows.putIfAbsent(id, input.readInt())).isNull();
             }
-            assertThat(sdk.countRows()).isEqualTo(expectedRows);
+            assertThat(input.read()).isEqualTo(-1);
             assertThat(rows.size()).isEqualTo(Math.toIntExact(expectedRows));
         }
         return java.util.Map.copyOf(rows);

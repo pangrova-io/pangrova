@@ -141,6 +141,11 @@ It verifies the visible rows and the new index against the original
 bucket before publication. Older snapshots retain their original object
 versions. Changelog files never count as live data.
 
+The SDK can request overwrite mode when opening a deletion vector. The
+Worker accepts this request only for an authorized deletion index of the
+original compaction attempt. The LOOKUP group must match the parent
+snapshot and publication revision. The object key must still be new.
+
 ## Metadata for an authorized LOOKUP table
 
 For an independently enrolled fixed-bucket LOOKUP table with merge-on-read

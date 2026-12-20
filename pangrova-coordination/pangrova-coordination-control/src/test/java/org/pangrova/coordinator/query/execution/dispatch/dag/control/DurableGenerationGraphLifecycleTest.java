@@ -62,6 +62,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.strategies.placement.LoadBalancedStrategy;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.shuffle.api.capability.ShuffleCapabilityDescriptor;
 import org.pangrova.shuffle.api.ShuffleLifecycleManager;
 import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
@@ -104,6 +105,61 @@ class DurableGenerationGraphLifecycleTest {
             assertThat(fixture.events).containsExactly("bind", "window", "source", "detach", "cancel");
             assertThat(fixture.cancelReasons).containsExactly(expired.getMessage());
             assertThat(fixture.graphs.isActive(KEY)).isFalse();
+        }
+    }
+
+    @Test
+    void asyncDenialRechecksTheOriginalOwnerOnlyAfterDetachingControl() {
+        var denied = new AuthorizationDeniedException("source SELECT revoked");
+        try (var fixture = new Fixture(new java.util.concurrent.CompletionException(
+                new java.util.concurrent.ExecutionException(denied)))) {
+            assertThat(fixture.graphs.resume(KEY, fixture.anchor)).isTrue();
+            assertThat(fixture.events).containsExactly("bind", "window", "source", "detach", "recheck", "revoked");
+            assertThat(fixture.cancelReasons).isEmpty();
+            assertThat(fixture.graphs.isActive(KEY)).isFalse();
+        }
+    }
+
+    @Test
+    void synchronousReconciliationDenialDoesNotEscapeOrInvokeUnfencedCancellation() {
+        try (var fixture = new Fixture(new IllegalStateException("no source window expected"))) {
+            fixture.denyPreparation = true;
+            assertThat(fixture.graphs.resume(KEY, fixture.anchor)).isTrue();
+            assertThat(fixture.events).containsExactly("recheck", "revoked");
+            assertThat(fixture.cancelReasons).isEmpty();
+            assertThat(fixture.graphs.isActive(KEY)).isFalse();
+        }
+    }
+
+    @Test
+    void restoredAuthorityAndFailedRevocationWritesBothRespectTheBackoff() {
+        try (var fixture = new Fixture(new AuthorizationDeniedException("source SELECT revoked"))) {
+            fixture.authorityRestored = true;
+            fixture.graphs.resume(KEY, fixture.anchor);
+            fixture.graphs.resume(KEY, fixture.anchor);
+            assertThat(fixture.events).containsExactly("bind", "window", "source", "detach", "recheck");
+            fixture.clock.now = NOW.plusSeconds(11);
+            fixture.authorityRestored = false;
+            fixture.storeAvailable = false;
+            fixture.graphs.resume(KEY, fixture.anchor);
+            fixture.graphs.resume(KEY, fixture.anchor);
+            assertThat(fixture.events).hasSize(10).doesNotContain("revoked");
+            fixture.clock.now = NOW.plusSeconds(22);
+            fixture.storeAvailable = true;
+            fixture.graphs.resume(KEY, fixture.anchor);
+            assertThat(fixture.events).hasSize(16).endsWith("detach", "recheck", "revoked");
+            assertThat(fixture.cancelReasons).isEmpty();
+        }
+    }
+
+    @Test
+    void opaqueFailureWithNestedDenialCannotRevokeTheGraph() {
+        try (var fixture = new Fixture(new IllegalStateException("deployment unavailable",
+                new AuthorizationDeniedException("unrelated provider")))) {
+            fixture.graphs.resume(KEY, fixture.anchor);
+            fixture.graphs.resume(KEY, fixture.anchor);
+            assertThat(fixture.events).containsExactly("bind", "window", "source", "detach");
+            assertThat(fixture.cancelReasons).isEmpty();
         }
     }
 
@@ -160,6 +216,8 @@ class DurableGenerationGraphLifecycleTest {
         private final DAGDispatchEngine engine;
         private final DurableGenerationGraphs graphs;
         private boolean storeAvailable = true;
+        private boolean denyPreparation;
+        private boolean authorityRestored;
 
         Fixture(RuntimeException sourceFailure) {
             var spec = GenerationDispatchSpecFactory.create(KEY.jobId(), graph(), KEY.tenantId(), "trainer",
@@ -183,7 +241,11 @@ class DurableGenerationGraphLifecycleTest {
             var workers = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
             workers.registerWorker(worker);
             var store = testPort(GenerationStageExecutionStore.class, (name, args) -> switch (name) {
-                case "prepareExecution" -> new PreparedExecution(authority, job, List.of());
+                case "prepareExecution" -> {
+                    if (denyPreparation) throw new AuthorizationDeniedException("current role revoked");
+                    yield new PreparedExecution(authority, job, List.of());
+                }
+                case "cancelRevokedExecution" -> recheckRevocation(args);
                 case "prepareWindow" -> {
                     var window = (GenerationStageExecutionStore.PartitionWindow) args[0];
                     assertThat(window.job()).isEqualTo(KEY);
@@ -231,6 +293,16 @@ class DurableGenerationGraphLifecycleTest {
                     (fragment, sources, overrides, session, granularity) -> List.of(), null, null);
             graphs = new DurableGenerationGraphs(new DurableGenerationGraphs.Dependencies(
                     jobs, runtime, engine, Duration.ofSeconds(10)), clock);
+        }
+
+        private boolean recheckRevocation(Object[] args) {
+            assertThat(args).containsExactly(KEY, anchor, clock.instant());
+            assertThat(graphs.isActive(KEY)).isTrue();
+            events.add("recheck");
+            if (!storeAvailable) throw new IllegalStateException("database temporarily unavailable");
+            if (authorityRestored) return false;
+            events.add("revoked");
+            return true;
         }
 
         private boolean cancelJob(Object[] args) {

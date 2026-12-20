@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.Constraint;
@@ -130,6 +131,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
                 assertThat(verified.vectors()).hasSize(1);
                 var group = PaimonLookupMorCompactionInputs.group(table, parent, selected, 0, 16,
                         16L << 20, () -> {});
+                verifyLookupOutputSlots(table, parent, group, verified);
                 var effect = message.compactIncrement();
                 var stripped = new CommitMessageImpl(message.partition(), message.bucket(), message.totalBuckets(),
                         message.newFilesIncrement(), new org.apache.paimon.io.CompactIncrement(effect.compactBefore(),
@@ -359,6 +361,11 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         var sealed = new org.pangrova.protocol.catalog.PaimonLookupMorCompactionReference(parent.id(),
                 plan.parentRevision(), group.bucket(), group.files().size(), group.inputs().size(), group.bytes(),
                 "c".repeat(64), "d".repeat(64));
+        var issued = new CompactionPlan.Group(0,
+                new CompactionPlan.Scope("1".repeat(64), "2".repeat(64), java.util.OptionalInt.of(group.bucket())),
+                sealed.digest(), sealed.wire(), sealed.dataFiles(), sealed.bytes(), sealed.bytes());
+        var replacement = new org.pangrova.protocol.catalog.PaimonStagedObject.Plan(
+                owner, UUID.randomUUID(), parent.id(), plan.fingerprint());
         var outputs = Map.of(
                 org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole.DATA, verified.data(),
                 org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole.CHANGELOG,
@@ -367,6 +374,11 @@ class PaimonDeletionVectorCompactionIntegrationTest {
                 verified.indexes());
         outputs.forEach((role, objects) -> objects.forEach(object -> {
             String uri = root + object.uri().substring(table.location().toString().length());
+            assertThat(PaimonReservedObjectWriter.ownsDeletionIndex(plan, issued, uri))
+                    .isEqualTo(role == org.pangrova.protocol.catalog.enums.PaimonLookupOutputRole.DELETION_VECTOR);
+            assertThat(PaimonReservedObjectWriter.ownsDeletionIndex(replacement, issued, uri)).isFalse();
+            assertThat(PaimonReservedObjectWriter.ownsDeletionIndex(plan, issued, uri.replace("/root/", "/other/")))
+                    .isFalse();
             outputs.keySet().forEach(candidate -> assertThat(sealed.ownsOutput(plan, uri, candidate))
                     .as("exact SDK role %s for %s", candidate, uri).isEqualTo(role == candidate));
         }));
