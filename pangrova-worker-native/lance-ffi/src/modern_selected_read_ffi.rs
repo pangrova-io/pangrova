@@ -834,6 +834,26 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_schema(
 }
 
 #[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_project_struct_children(
+    reader: *mut LanceCSelectedPartition, pairs: *const [u32; 2], count: usize,
+) -> i32 {
+    ffi(-1, || {
+        let reader = unsafe { reader.as_mut() }.ok_or("Missing selected partition cursor")?;
+        remaining_commit_time(reader.deadline)?;
+        reader.task.require_active().map_err(|error| error.to_string())?;
+        let SelectedReader::Partition(partition) = &mut reader.reader else {
+            return Err("STRUCT pruning requires an ordinary selected partition".into());
+        };
+        if pairs.is_null() || count == 0 || count > MAX_FIELDS {
+            return Err("Missing or oversized STRUCT projection".into());
+        }
+        partition.project_struct_children(unsafe { std::slice::from_raw_parts(pairs, count) })
+            .map_err(|error| error.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_next(
     reader: *mut LanceCSelectedPartition, max_rows: u64,
     out_array: *mut FFI_ArrowArray, out_schema: *mut FFI_ArrowSchema,
@@ -874,3 +894,7 @@ pub(crate) mod tests;
 mod realtime_history_read;
 #[cfg(test)]
 pub(crate) use realtime_history_read::realtime_merge::fixture_ffi;
+
+#[cfg(all(test, feature = "official-candidate"))]
+#[path = "../sdk-tests/modern-catalog/src/selected_struct_children.rs"]
+mod selected_struct_children;

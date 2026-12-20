@@ -6,6 +6,10 @@ import org.pangrova.common.client.dataset.DatasetVersionId;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.net.UriComponents;
 
+import org.pangrova.common.client.query.SubmitQueryResponse;
+import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.common.json.JsonMapperFactory;
+
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -21,6 +25,30 @@ final class DatasetHistoryWire {
     private static final int MAX_INDEXED_SSTABLES = 254 / 4;
 
     private DatasetHistoryWire() {}
+
+    static java.util.Map<String, String> mergeRequest(DatasetClient.RetainedHistory history) {
+        if (System.currentTimeMillis() >= history.retentionUntilEpochMs()) throw DatasetReadWire.expired();
+        if (history.baseSnapshotId() != 2) throw new IllegalArgumentException("Only the v2 base can be merged");
+        return java.util.Map.of("manifestSha256", history.manifestSha256());
+    }
+
+    static SubmitQueryResponse submission(byte[] body) {
+        try {
+            SubmitQueryResponse receipt = JsonMapperFactory.reader().forType(SubmitQueryResponse.class)
+                    .readValue(DatasetReadWire.receipt(body));
+            var owner = receipt.ownerEndpoint();
+            if (owner == null || owner.routeTicket() == null || owner.routeTicket().isEmpty()
+                    || !owner.routeTicket().chars().allMatch(c -> c >= '!' && c <= '~')
+                    || receipt.resultDisposition() != ResultDisposition.PENDING
+                    || receipt.lifecycleState() != org.pangrova.common.client.enums.QueryLifecycleState.QUEUED
+                    || receipt.resultEndpoint() != null || !receipt.columnNames().isEmpty()) {
+                throw malformed();
+            }
+            return receipt;
+        } catch (java.io.IOException | IllegalArgumentException failure) {
+            throw DatasetReadWire.invalid("Background merge requires a signed owner receipt");
+        }
+    }
 
     static String sourcePath(String stream) {
         return "/v1/training-datasets/retained-history/sources/" + streamPath(stream);

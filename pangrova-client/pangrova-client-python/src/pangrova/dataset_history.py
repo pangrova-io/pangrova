@@ -11,7 +11,7 @@ from typing import BinaryIO
 from uuid import UUID
 
 from ._arrow_ipc import CompleteIpcOutput, require_ipc_output, write_ipc_batches
-from .client import Client
+from .client import Client, Query
 from .dataset import DatasetReadError, _check_expiry, _epoch_ms, _projection
 from .dataset_client import (
     _component, _dataset_deadline, _open_dataset_query_stream, _owned_read, _remaining_timeout,
@@ -20,6 +20,7 @@ from .dataset_client import (
 from .dataset_physical import PhysicalDatasetCheckpoint
 from .errors import ProtocolError
 from .models import integer, object_value, text
+from .sql_session import session_key
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,16 +124,48 @@ class HistoryBaseMerge:
     rows: int
 
 
-def merge_retained_history_base(client: Client, history: RetainedHistory, *,
-                                timeout: float | None = None) -> HistoryBaseMerge:
-    """Request one explicit merge. A missing receipt must never trigger automatic resubmission."""
+def _merge_request(history: RetainedHistory) -> tuple[str, dict]:
     if not isinstance(history, RetainedHistory):
         raise ValueError("Expected an enrolled retained history")
     _check_expiry(history.retention_until)
     if history.base_snapshot_id != 2:
         raise ValueError("Only the v2 base can be merged")
-    _, receipt = client._request_json("POST", history._path() + "/merge-base", timeout=timeout,
-                                      body={"manifestSha256": history.manifest_sha256})
+    return history._path() + "/merge-base", {"manifestSha256": history.manifest_sha256}
+
+
+def submit_retained_history_base_merge(client: Client, history: RetainedHistory, *,
+                                       idempotency_key: str, timeout: float | None = None) -> Query:
+    """Submit one explicit merge. Keep the returned query receipt private and observe it without resubmitting."""
+    path, body = _merge_request(history)
+    try:
+        key = session_key(idempotency_key)
+    except ValueError:
+        raise ValueError("Background merge requires one bounded Idempotency-Key") from None
+    _, receipt = client._request_json("POST", path, body=body, timeout=timeout, accepted=(202,),
+        headers={"Prefer": "respond-async", "Idempotency-Key": key})
+    fields = ("query_id", "state", "result_disposition", "column_names", "owner_endpoint")
+    if "result_endpoint" in receipt:
+        fields += ("result_endpoint",)
+    _fields(receipt, *fields)
+    owner = receipt["owner_endpoint"]
+    _fields(owner, "coordinator_id", "incarnation", "host", "port", "route_ticket")
+    ticket = text(owner["route_ticket"], "query route ticket")
+    query_id = text(receipt["query_id"], "merge query ID")
+    try:
+        canonical = str(UUID(query_id))
+    except ValueError:
+        raise ProtocolError("Expected a canonical merge query ID") from None
+    if (query_id != canonical or receipt["state"] != "QUEUED" or receipt["result_disposition"] != "PENDING"
+            or receipt.get("result_endpoint") is not None or receipt["column_names"] != [] or len(ticket) > 4096):
+        raise ProtocolError("Invalid background merge acceptance. The publication outcome is unknown")
+    return client.resume_query(receipt)
+
+
+def merge_retained_history_base(client: Client, history: RetainedHistory, *,
+                                timeout: float | None = None) -> HistoryBaseMerge:
+    """Request one explicit merge. A missing receipt must never trigger automatic resubmission."""
+    path, body = _merge_request(history)
+    _, receipt = client._request_json("POST", path, timeout=timeout, body=body)
     _fields(receipt, "executionId", "baseVersion", "publishedVersion", "rows")
     merged = HistoryBaseMerge(text(receipt["executionId"], "execution ID"),
                               integer(receipt["baseVersion"], "base version"),

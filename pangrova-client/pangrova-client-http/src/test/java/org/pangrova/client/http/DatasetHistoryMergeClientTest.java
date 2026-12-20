@@ -37,6 +37,7 @@ class DatasetHistoryMergeClientTest {
         var requests = new CopyOnWriteArrayList<String>();
         var bodies = new CopyOnWriteArrayList<JsonNode>();
         var statuses = new AtomicInteger(200);
+        var submissions = new CopyOnWriteArrayList<String>();
         try (var authority = new TestTlsAuthority(directory)) {
             var identity = authority.issue("history-merge", "localhost", false);
             var store = directory.resolve("history.jks");
@@ -49,6 +50,16 @@ class DatasetHistoryMergeClientTest {
                 bodies.add(JsonMapperFactory.reader().readTree(exchange.getRequestBody()));
                 byte[] bytes = JsonMapperFactory.writer().writeValueAsBytes(
                         Map.of("executionId", ID, "baseVersion", 2, "publishedVersion", 3, "rows", 10_000));
+                if (exchange.getRequestHeaders().getFirst("Prefer") != null) {
+                    var key = exchange.getRequestHeaders().getFirst("Idempotency-Key");
+                    submissions.add(exchange.getRequestHeaders().getFirst("Prefer") + " " + key);
+                    if (!"absent".equals(key)) exchange.getResponseHeaders().set("Preference-Applied", "respond-async");
+                    var owner = new org.pangrova.common.client.query.QueryOwnerEndpoint(
+                            "coord", "incarnation", "localhost", 8443, "unsigned".equals(key) ? null : "ticket");
+                    bytes = JsonMapperFactory.writer().writeValueAsBytes(
+                            new org.pangrova.common.client.query.SubmitQueryResponse(ID, "QUEUED",
+                                    org.pangrova.common.enums.ResultDisposition.PENDING, null, List.of(), owner));
+                }
                 exchange.getResponseHeaders().set("Content-Type", "application/json");
                 exchange.sendResponseHeaders(statuses.get(), bytes.length);
                 exchange.getResponseBody().write(bytes);
@@ -71,8 +82,22 @@ class DatasetHistoryMergeClientTest {
                 assertThat(requests).isEmpty();
                 assertThat(datasets.mergeRetainedHistoryBase(history, TIMEOUT))
                         .isEqualTo(new DatasetClient.HistoryBaseMerge(ID, 2, 3, 10_000));
+                statuses.set(202);
+                assertThatThrownBy(() -> datasets.submitRetainedHistoryBaseMerge(history, "wrong,key", TIMEOUT))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(() -> datasets.submitRetainedHistoryBaseMerge(merged, "merge-1", TIMEOUT))
+                        .isInstanceOf(IllegalArgumentException.class);
+                var admission = datasets.submitRetainedHistoryBaseMerge(history, "merge-1", TIMEOUT);
+                assertThat(admission.queryId()).isEqualTo(ID);
+                assertThat(admission.ownerEndpoint().routeTicket()).isEqualTo("ticket");
+                for (String key : List.of("absent", "unsigned")) {
+                    assertThatThrownBy(() -> datasets.submitRetainedHistoryBaseMerge(history, key, TIMEOUT))
+                            .isInstanceOf(PangrovaClientException.class);
+                }
                 for (int status : List.of(201, 503)) {
                     statuses.set(status);
+                    assertThatThrownBy(() -> datasets.submitRetainedHistoryBaseMerge(history, "merge-1", TIMEOUT))
+                            .isInstanceOf(PangrovaClientException.class);
                     assertThatThrownBy(() -> datasets.mergeRetainedHistoryBase(history, TIMEOUT))
                             .isInstanceOf(PangrovaClientException.class);
                 }
@@ -80,8 +105,10 @@ class DatasetHistoryMergeClientTest {
                 server.stop(0);
             }
         }
-        assertThat(requests).hasSize(3).containsOnly("POST " + PATH + " Bearer fixture-history");
-        assertThat(bodies).hasSize(3).containsOnly(JsonMapperFactory.shared().createObjectNode()
+        assertThat(submissions).containsExactly("respond-async merge-1", "respond-async absent",
+                "respond-async unsigned", "respond-async merge-1", "respond-async merge-1");
+        assertThat(requests).hasSize(8).containsOnly("POST " + PATH + " Bearer fixture-history");
+        assertThat(bodies).hasSize(8).containsOnly(JsonMapperFactory.shared().createObjectNode()
                 .put("manifestSha256", MANIFEST));
     }
 

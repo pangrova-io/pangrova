@@ -152,10 +152,23 @@ WHERE r.payload.score >= 4
 ORDER BY r.id;
 ```
 
-The reader requests each selected top-level column with its complete
-nested structure. The SQL engine then applies field access, array indexes
-and filters. A null array element remains null in the result. To read a
+The filter and array indexing in this query use the complete nested
+columns. A null array element remains null in the result. To read a
 historical version, place `FOR VERSION AS OF 1` before `AS r`.
+
+For a direct projection over an exact partition scan, the SDK can read
+individual fields of a struct. This query reads `score` once per input
+row and returns it twice, without requesting the sibling `city` column.
+
+```sql
+SELECT r.payload.score AS a, r.id, r.payload.score AS b
+FROM lake_lance.sales.records AS r;
+```
+
+The scan still verifies the original schema and storage receipts. A
+projection that also returns the whole struct keeps every child. A filter, sort or
+computed expression between projection and scan keeps the complete input.
+Storage read-ahead may include bytes adjacent to the selected columns.
 
 When a `CASE` returns a named row, field access applies to the selected
 branch. For example, this query returns `101` for a record with `id = 1`

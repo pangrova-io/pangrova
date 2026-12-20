@@ -288,6 +288,24 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return startSubmission(queryId, diagnosticLabel, session, null, write).receipt().minimalCompletionStage();
     }
 
+    /**
+     * Accept one authenticated server-authored write on the existing bounded dispatch queue.
+     * Only the acceptance is replayable. The closure belongs to this live query owner alone.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QuerySubmissionResult> submitAcceptedWrite(String queryId, String diagnosticLabel,
+            QuerySession session, QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedWrite write) {
+        java.util.Objects.requireNonNull(write, "write");
+        if (asyncSubmission == null) throw new IllegalStateException("Asynchronous query admission is unavailable");
+        if (write instanceof InternalQueryWrite || acceptance == null || !acceptance.explicitKey()
+                || acceptance.ownerEndpoint() == null || acceptance.ownerEndpoint().routeTicket() == null
+                || acceptance.ownerEndpoint().routeTicket().isBlank() || session.tenantId() == null
+                || session.tenantId().isBlank() || !queryId.equals(session.queryId())) {
+            throw new IllegalArgumentException("Accepted write requires an explicit key, owner route and tenant");
+        }
+        return startSubmission(queryId, diagnosticLabel, session, acceptance, write).receipt().minimalCompletionStage();
+    }
+
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation) {
         return startSubmission(queryId, sql, session, acceptance, admittedOperation, null, false);
@@ -450,6 +468,10 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                     : tenantAdmission.resolveTenant(session.userIdentity(), qualityParent == null
                             ? tenantUsage : tenantId -> qualityReadUsage(qualityParent, tenantId));
             String tenantId = tenant == null ? unscopedTenantId(session) : tenant.tenantId();
+            if (acceptanceRequest != null && admittedOperation instanceof QueryExecutionPort.AdmittedWrite
+                    && !tenantId.equals(session.tenantId())) {
+                throw new QueryRejectedException("Accepted write requires the original authenticated tenant");
+            }
             if (qualityParent != null && (!durableTenantCapacity || tenant == null
                     || !tenantId.equals(session.tenantId()))) {
                 throw new QueryRejectedException("Quality read requires the original durable tenant");
@@ -555,7 +577,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         }
         try {
             if (acceptanceAdmission != null) {
-                enqueueAcceptedQuery(queryId, sql, enriched, sm, operation);
+                enqueueAcceptedQuery(queryId, sql, enriched, sm, operation, admittedOperation);
                 return new StartedSubmission(null, null, acceptanceAdmission.acceptance().receipt());
             }
             if (sm.isTerminal()) {
@@ -618,10 +640,11 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     }
 
     private void enqueueAcceptedQuery(String queryId, String sql, QuerySession session,
-            QueryStateMachine state, QueryOperation admissionOperation) {
+            QueryStateMachine state, QueryOperation admissionOperation,
+            QueryExecutionPort.AdmittedOperation admittedOperation) {
         if (!state.isTerminal()) {
             if (asyncSubmission != null) {
-                asyncSubmission.startAccepted(queryId, sql, session, state,
+                asyncSubmission.startAccepted(queryId, sql, session, state, admittedOperation,
                         (operation, failure) -> finishSubmission(operation, queryId, state, failure));
             } else {
                 applyDispatchResult(queryId, state, queryDispatcher.dispatch(state, sql, session), false);

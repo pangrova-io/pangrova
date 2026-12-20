@@ -109,6 +109,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean originalSdkWrites;
     private String compactionProvider;
     private String artifactRoot;
+    private boolean automaticScalarRefresh;
     private long artifactTenantBytes;
     private String indexReadCredential;
     private Path ossQualificationCa;
@@ -387,6 +388,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         coordinatorQualification = new CoordinatorQualification(launcher, directoryProperty, directory,
                 List.of(supportingFixtures));
         return directory;
+    }
+
+    void enableIcebergScalarRefresh() {
+        configureIcebergScalarArtifacts();
+        automaticScalarRefresh = true;
     }
 
     void configureIcebergScalarArtifacts() {
@@ -747,16 +753,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     /** Signs distinct test-only observations for the selected OSS cohort of the starting Worker. */
     org.pangrova.protocol.v2.WorkerExecutionIdentity restartWithStagedPublicOssBlobFixture(
-            Path directory, Map<TrustedReleaseRole, Path> reports) throws Exception {
+            Path directory, Map<TrustedReleaseRole, Path> observations) throws Exception {
         var selectedRole = TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ;
         var roles = java.util.Set.of(TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
                 TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_READ,
                 TrustedReleaseRole.DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT);
-        if (!roles.equals(reports.keySet())) {
+        if (!roles.equals(observations.keySet())) {
             throw new IllegalArgumentException("Expected three pre-admission OSS observations");
         }
         var digests = new java.util.HashSet<String>();
-        for (Path report : reports.values()) {
+        for (Path report : observations.values()) {
             if (!digests.add(LocalRuntimeArtifacts.hash(report.toRealPath()))) {
                 throw new IllegalArgumentException("OSS test roles require distinct observation digests");
             }
@@ -800,7 +806,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             if (!digests.add(LocalRuntimeArtifacts.hash(cohortFile))) {
                 throw new IllegalStateException("Selected OSS evidence must be its own observed artifact");
             }
-            var observedReports = new java.util.EnumMap<TrustedReleaseRole, Path>(reports);
+            var observedReports = new java.util.EnumMap<TrustedReleaseRole, Path>(observations);
             observedReports.put(selectedRole, cohortFile);
             issuer.signedArguments(signing, artifacts, LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
                     role -> switch (role) {
@@ -2285,6 +2291,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 coordinatorJdbcUrl(), security.hostLdapUrl(), indexing,
                 artifactRoot == null ? workspace.resolve("indexes") : artifactRoot)
                 + (functions.configForPlugin("ai-inference").isEmpty() ? "" : "embedding.enabled: true\n")
+                + (automaticScalarRefresh ? "indexing.consistency.auto-rebuild-enabled: true\n"
+                        + "indexing.consistency.check-interval-minutes: 1\n" : "")
                 + (indexing && !functions.configForPlugin("ai-inference").isEmpty()
                         ? "indexing.commit-listener.enabled: true\n" : "")
                 + (realtime || artifactRoot != null && artifactRoot.startsWith("s3://")

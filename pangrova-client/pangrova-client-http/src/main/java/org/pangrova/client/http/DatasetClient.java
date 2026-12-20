@@ -25,6 +25,7 @@ import org.pangrova.transport.client.DetachableResultCursor;
 import java.io.IOException;
 import java.nio.channels.WritableByteChannel;
 import java.time.Duration;
+import org.pangrova.common.client.query.SubmitQueryResponse;
 import java.time.Instant;
 import java.util.Iterator;
 import java.util.HashSet;
@@ -173,11 +174,15 @@ public final class DatasetClient {
 
     /** Explicitly merge the frozen source once. Never resubmit automatically after an uncertain outcome. */
     public HistoryBaseMerge mergeRetainedHistoryBase(RetainedHistory history, Duration timeout) {
-        if (System.currentTimeMillis() >= history.retentionUntilEpochMs()) throw DatasetReadWire.expired();
-        if (history.baseSnapshotId() != 2) throw new IllegalArgumentException("Only the v2 base can be merged");
-        var body = Map.of("manifestSha256", history.manifestSha256());
         return DatasetHistoryWire.merge(transport.open(transport.current(), history.path() + "/merge-base",
-                body, new QueryObservation(timeout)));
+                DatasetHistoryWire.mergeRequest(history), new QueryObservation(timeout)));
+    }
+
+    /** Submit one background operation and retain its owner receipt for PangrovaRestClient.resumeQuery. */
+    public SubmitQueryResponse submitRetainedHistoryBaseMerge(RetainedHistory history, String idempotencyKey,
+            Duration timeout) {
+        return DatasetHistoryWire.submission(transport.submitMerge(history.path() + "/merge-base",
+                DatasetHistoryWire.mergeRequest(history), idempotencyKey, new QueryObservation(timeout)));
     }
 
     /** Frozen PK and Bloom membership of one shard version. Compare versions only in the same shard scope. */

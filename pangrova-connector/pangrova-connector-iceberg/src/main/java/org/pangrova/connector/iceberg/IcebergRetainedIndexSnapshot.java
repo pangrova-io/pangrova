@@ -61,6 +61,26 @@ record IcebergRetainedIndexSnapshot(IcebergAcceptedReads reads, ConnectorSession
         });
     }
 
+    boolean canReuseAfterAppend(ConnectorReadSelection prior, ConnectorReadSelection target,
+            List<SnapshotDataFile> priorFiles, List<SnapshotDataFile> targetFiles, List<SnapshotDataFile> retained) {
+        var first = selected(prior);
+        var second = selected(target);
+        if (!first.tableUuid().equals(second.tableUuid()) || !first.tableRoot().equals(second.tableRoot())
+                || first.sequence() >= second.sequence()
+                || !IcebergRetainedScalarAppend.unchanged(first.members(), second.members(),
+                        priorFiles, targetFiles, retained)) {
+            return false;
+        }
+        return reads.withTable(first, table -> {
+            IcebergReadBinder.validate(table, (IcebergTableHandle) prior.handle(), prior);
+            return IcebergRetainedScalarAppend.deleteFree(table, priorFiles.size());
+        }) && reads.withTable(second, table -> {
+            IcebergReadBinder.validate(table, (IcebergTableHandle) target.handle(), target);
+            return IcebergRetainedScalarAppend.appendedTo(
+                    table, first.snapshot(), priorFiles.size(), targetFiles.size());
+        });
+    }
+
     ColumnValueReader reader(ConnectorReadSelection binding, List<SnapshotDataFile> requested) {
         var original = selected(binding);
         var handle = (IcebergTableHandle) binding.handle();

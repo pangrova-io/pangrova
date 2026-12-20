@@ -1360,8 +1360,12 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command("CREATE TABLE " + SOURCE
                         + " (id BIGINT, payload STRUCT(city VARCHAR, score INT), nums ARRAY(INT))", FLIGHT);
                 String insert = "INSERT INTO " + SOURCE + " VALUES ";
+                // The sibling must exceed the SDK footer read-ahead even after compression.
+                byte[] content = new byte[24 * 1024];
+                new java.util.Random(184).nextBytes(content);
+                String sibling = java.util.Base64.getEncoder().encodeToString(content);
                 processes.command(insert + "(1, ROW(city => 'Tokyo', score => 4), ARRAY[11, 12]),"
-                        + "(2, ROW(city => 'Rome', score => 1), ARRAY[21, 22])", FLIGHT);
+                        + "(2, ROW(city => '" + sibling + "', score => 1), ARRAY[21, 22])", FLIGHT);
                 var db = processes.metadataDataSource();
                 long first = acceptedVersion(db);
                 assertThat(first).isPositive();
@@ -1372,6 +1376,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     String projection = "SELECT r.nums[2], r.payload.city, r.id, r.nums[1] FROM " + SOURCE;
                     String filter = " AS r WHERE r.payload.score >= 4 ORDER BY r.id";
                     for (String suffix : List.of(" FOR VERSION AS OF " + first, "")) {
+                        verifyStructReadBytes(processes, sql, suffix, sibling);
                         String computed = "SELECT g.item.adjusted_id FROM (SELECT r.id, CASE "
                                 + "WHEN r.payload.score >= 4 THEN "
                                 + "ROW(adjusted_id => r.id + 100, city => r.payload.city) "
@@ -1408,6 +1413,76 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    private static void verifyStructReadBytes(IndependentLocalProcesses processes, java.sql.Statement statement,
+            String version, String sibling) throws Exception {
+        var sql = statement.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class);
+        String select = "SELECT r.payload.score AS a, r.id, ";
+        String from = " AS b FROM " + SOURCE + version + " AS r";
+        var expected = new ArrayList<>(List.of(List.of(1L, 4L), List.of(2L, 1L)));
+        if (version.isEmpty()) expected.add(List.of(3L, 7L));
+        try (var result = sql.executeQuery(select + "r.payload.score" + from)) {
+            var rows = new ArrayList<List<Long>>();
+            while (result.next()) {
+                assertThat(result.getLong(3)).isEqualTo(result.getLong(1));
+                rows.add(List.of(result.getLong(2), result.getLong(1)));
+            }
+            assertThat(rows).containsExactlyInAnyOrderElementsOf(expected);
+        }
+        String narrow = sql.lastAcceptedSubmission().orElseThrow().queryId();
+        long selected = structReadBytes(processes, narrow, expected.size());
+        try (var result = sql.executeQuery(select + "r.payload.city" + from)) {
+            var rows = new ArrayList<List<Long>>();
+            while (result.next()) {
+                long id = result.getLong(2);
+                assertThat(result.getString(3)).isEqualTo(Map.of(1L, "Tokyo", 2L, sibling, 3L, "Paris").get(id));
+                rows.add(List.of(id, result.getLong(1)));
+            }
+            assertThat(rows).containsExactlyInAnyOrderElementsOf(expected);
+        }
+        String wide = sql.lastAcceptedSubmission().orElseThrow().queryId();
+        long complete = structReadBytes(processes, wide, expected.size());
+        org.slf4j.LoggerFactory.getLogger(IndependentLancePartitionDatasetE2ETest.class)
+                .info("Lance STRUCT narrowQuery={} narrowBytes={} wideQuery={} wideBytes={}",
+                        narrow, selected, wide, complete);
+        assertThat(selected).isPositive().isLessThan(complete - 8192);
+    }
+
+    private static long structReadBytes(IndependentLocalProcesses processes, String query, int rows) {
+        var reports = new java.util.HashMap<org.pangrova.protocol.v2.TaskAttemptId,
+                org.pangrova.protocol.v2.TaskReport>();
+        await("released STRUCT scan receipts for " + query).atMost(Duration.ofSeconds(35)).until(() -> {
+            if (!Boolean.TRUE.equals(processes.status(query).drained())) return false;
+            for (var delivery : processes.reports().deliveries()) {
+                var wire = delivery.report();
+                if (!query.equals(wire.queryId()) || wire.terminalEvidence() == null
+                        || delivery.response().get() == null || delivery.response().get().statusCode() != 200) continue;
+                var report = wire.terminalEvidence().report();
+                if (report.getState() == org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED
+                        && report.getExecutionDrainState() == org.pangrova.protocol.v2.ExecutionDrainState
+                                .EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED) {
+                    assertThat(report.getAttempt().getQueryOrJobId()).isEqualTo(query);
+                    reports.put(report.getAttempt(), report);
+                }
+            }
+            return reports.values().stream().flatMap(report -> report.getNativeTaskStats().getOperatorStatsList().stream())
+                    .filter(stat -> stat.getOperatorType().equals("TableScan"))
+                    .mapToLong(stat -> stat.getOutputRows()).sum() == rows;
+        });
+        long returned = 0;
+        for (var report : reports.values()) {
+            long charged = report.getUsage().getObjectStoreReadBytes();
+            if (charged == 0 && !report.hasNativeObjectReads()) continue;
+            assertThat(report.hasNativeObjectReads()).isTrue();
+            var reads = report.getNativeObjectReads();
+            assertThat(reads.getFailedCalls()).isZero();
+            assertThat(reads.getRequestedBytes()).isEqualTo(charged);
+            assertThat(reads.getReturnedBytes()).isEqualTo(charged);
+            if (charged > 0) assertThat(reads.getPayloadCalls()).isPositive();
+            returned = Math.addExact(returned, reads.getReturnedBytes());
+        }
+        return returned;
     }
 
     private static void requireKeys(IndependentLocalProcesses processes, String version, Long... expected)

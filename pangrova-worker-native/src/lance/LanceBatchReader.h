@@ -62,7 +62,8 @@ class LanceBatchReader {
   // no ordinary reader, route fallback or task admission can be selected here.
   LanceBatchReader(facebook::velox::memory::MemoryPool* pool,
       const facebook::velox::RowTypePtr& exactPhysicalType,
-      std::unique_ptr<LanceSelectedPartitionReader> selectedCursor);
+      std::unique_ptr<LanceSelectedPartitionReader> selectedCursor,
+      const facebook::velox::RowTypePtr& originalScan = nullptr);
 
   ~LanceBatchReader();
 

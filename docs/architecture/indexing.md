@@ -587,7 +587,22 @@ lifecycle. A compatible READY forward refresh may reuse immutable scalar file
 mappings only with the retained source identity, same physical/schema owner and field-ID
 namespace, connector-proved pairwise scalar values, and a complete forward file
 delta matching both inventories and published base coverage. Iceberg uses its
-immutable physical file values. Paimon permits append-only reuse only with both
+immutable physical file values.
+
+For Iceberg tables with original publication receipts, automatic scalar
+refresh can reuse the entire previous generation's file mappings after one
+direct append. Enable `indexing.consistency.auto-rebuild-enabled` to run
+the periodic refresh. The previous index must be READY and fully cover its
+original snapshot. Both SDK snapshots must share the same physical table,
+field namespace and schema, have no delete manifests, and prove the same
+number of data files as their exact selected inventories. Every original
+Parquet file must retain its row count, size, storage revision and checksum.
+The service builds new artifacts only for added files and publishes the
+complete successor generation. A changed object version at the same path,
+a skipped generation or a different operation disqualifies reuse. A full
+replacement still requires independent source authorization.
+
+Paimon permits append-only reuse only with both
 exact selected raw snapshots, the same physical owner, schema ID, declaration
 and options, no merged/deletion-vector read, and equal complete retained SDK
 file metadata. Selected-source field IDs alone are not reuse evidence.

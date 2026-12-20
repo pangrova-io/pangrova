@@ -61,6 +61,11 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void scalarIndexReusesExactBaseMappingsAfterAnAppend(@TempDir Path reports) throws Exception {
+        verifyInstalledFormats(reports, Fleet.REFRESH, IndependentLocalProcesses::enableIcebergScalarRefresh);
+    }
+
+    @Test
     void scalarIndexesRetainIndependentPublicationsAcrossCompaction(@TempDir Path reports) throws Exception {
         verifyInstalledFormats(reports, Fleet.INDEX);
     }
@@ -127,7 +132,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX }
+    private enum Fleet { ICEBERG, SHARED, CONCURRENT, RECOVERY, FINAL_PAGE, INDEX, REFRESH }
 
     private static void verifyInstalledFormats(Path reports, Fleet fleet) throws Exception {
         verifyInstalledFormats(reports, fleet, ignored -> { });
@@ -219,7 +224,18 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     sql.execute("INSERT INTO lake.db.docs VALUES (7), (9)");
                     var first = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                     assertThat(first.identity().sequence()).isEqualTo(1);
-                    verifySdk(endpoint, catalog.properties(), first, 7L, 9L);
+                    var firstFiles = verifySdk(endpoint, catalog.properties(), first, 7L, 9L);
+                    if (fleet == Fleet.REFRESH) {
+                        var refresh = IcebergScalarRefreshAssertions.build(
+                                db, sql, endpoint, first.identity().snapshot(), firstFiles);
+                        sql.execute("INSERT INTO lake.db.docs VALUES (11)");
+                        var next = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                        var files = verifySdk(endpoint, catalog.properties(), next, 7L, 9L, 11L);
+                        refresh.verify(sql, next.identity().snapshot(), files);
+                        verifySql(sql, "", 7L, 9L, 11L);
+                        verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
+                        return;
+                    }
                     verifySql(sql, "", 7L, 9L);
                     sql.execute("INSERT INTO lake.db.docs VALUES (11)");
                     var second = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
@@ -436,7 +452,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     // Read this bounded fixture directly from MinIO, without the engine's connector or file service.
-    private static void verifySdk(URI endpoint, Map<String, String> properties,
+    private static Map<String, Long> verifySdk(URI endpoint, Map<String, String> properties,
             IcebergOriginalWriteParent head, Long... expected) throws Exception {
         try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                 .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
@@ -480,12 +496,14 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             if (head.initial()) {
                 assertThat(metadata.currentSnapshot()).isNull();
                 assertThat(expected).isEmpty();
-                return;
+                return Map.of();
             }
             assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(head.identity().snapshot());
             var found = new ArrayList<Long>();
+            var files = new java.util.HashMap<String, Long>();
             try (var tasks = table.newScan().planFiles()) {
                 for (var task : tasks) {
+                    assertThat(files.put(task.file().location(), task.file().recordCount())).isNull();
                     assertThat(task.deletes()).isEmpty();
                     try (var records = Parquet.read(io.newInputFile(task.file().location()))
                             .project(table.schema())
@@ -496,6 +514,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                 }
             }
             assertThat(found).containsExactlyInAnyOrder(expected);
+            return Map.copyOf(files);
         }
     }
 

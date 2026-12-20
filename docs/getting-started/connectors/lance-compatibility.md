@@ -16,7 +16,7 @@ The private scalar index publication API admits BTree. The connector records the
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 43 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 44 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -24,7 +24,7 @@ The private scalar index publication API admits BTree. The connector records the
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-declares C ABI 43, including the internal selected-partition cursor and original
+declares C ABI 44, including the internal selected-partition cursor and original
 managed S3 member reader. These use the same official SDK and Worker-owned exact
 read lease; they do not expand public READ or materialization qualification. `build-lance-ffi.sh` seals the archive and re-verifies
 the archive, header and canonical protocol inputs; the provenance gate rejects
@@ -32,14 +32,14 @@ an archive whose exported symbols differ from the header. The private mutation a
 and the durable catalog publication lifecycle before public use.
 
 Version 3 realtime publication and store observation require the catalog's original
-S3 manifest and DATA receipts. ABI 43 supplies both joined read owners for the
+S3 manifest and DATA receipts. ABI 44 supplies both joined read owners for the
 entire operation, including each SDK reopen. The merged base file is read by
 version and verified against its original size and SHA-256. A missing version
 or a different digest fails the operation. The empty version 2 base cannot
 supply a merged file.
 
 The linked C++ qualification probe reads original row positions from historical
-datasets and exercises ordinary compaction through ABI 43. It replans the
+datasets and exercises ordinary compaction through ABI 44. It replans the
 three fixture groups, reads two closed output members and verifies release of
 all 14 source owners. The write probe passes Arrow C Data into the physical
 writer and checks the returned receipt against an independent SDK readback.
@@ -105,7 +105,7 @@ full Rust/C++/JNI/package requalification.
 | Format or capability | Legacy 0.1 | V2.0 | V2.1 | Managed Pangrova status |
 |---|---|---|---|---|
 | Scalar columns | Fixture verified | Supported | Fixture verified | Managed create/append/overwrite uses V2.0; V2.1 scalar SDK readback does not qualify managed reads or writes |
-| `LIST` and `STRUCT` | Fixture verified | Conditional | Rejected by pinned SDK structural encoder | [Ordinary S3 V2.0](lance.md#reading-nested-values-on-versioned-s3) supports named struct fields and integer arrays across append and historical reads. The reader requests complete top-level columns. |
+| `LIST` and `STRUCT` | Fixture verified | Conditional | Rejected by pinned SDK structural encoder | [Ordinary S3 V2.0](lance.md#reading-nested-values-on-versioned-s3) supports named struct fields and integer arrays across append and historical reads. Direct STRUCT projections can prune unreferenced immediate children on ordinary exact partitions. LIST access keeps the complete column. |
 | Arrow `MAP` | Rejected | Rejected | Rejected | Managed CREATE and write allocation reject `MAP`, including nested Maps, before publication; pinned SDK rejects `Map` |
 | Legacy blob-marked `LargeBinary` | Not qualified | Fixture verified | Not qualified | V2.0 file encoding can be produced independently; managed dataset publication rejects `blob_dataset_version` |
 | Blob v2 (`lance.blob.v2` extension) | Not supported | Not supported | Not supported | Separate [managed S3 writes and reads](lance.md#managed-blob-v2-on-s3) use the official V2.2 SDK outside the file versions shown here |
@@ -254,7 +254,7 @@ after deleting every row, and appends with retained inline deletions. Each
 new row receives an ID above the previous allocation boundary. Earlier IDs
 stay reserved even after the last fragment disappears. A whole-table
 replacement allocates fresh fields and rows. Its first append preserves the
-replacement IDs. C ABI 43 passes the original operation to the finalizer so
+replacement IDs. C ABI 44 passes the original operation to the finalizer so
 an append sidecar cannot be used to replace a dataset.
 
 The same Java JNI cohort has an upstream OSS provider with explicit endpoint,

@@ -49,6 +49,7 @@ import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal.CdcEventProgress;
 import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.lifecycle.QueryOperation;
 import org.pangrova.query.api.session.QuerySession;
@@ -87,6 +88,7 @@ public final class TrainingDatasetReadService {
     private final TrainingDatasetLifecycleStore lifecycle;
     private final ReadSubmitter submitRead;
     private final MetadataSubmitter submitMetadataWrite;
+    private final AcceptedWriteSubmitter submitAcceptedWrite;
     private final Consumer<String> cancelRead;
     private final SnapshotDispatcher dispatchSnapshot;
     private final Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> nativeReadReceipts;
@@ -117,6 +119,12 @@ public final class TrainingDatasetReadService {
     private interface ReadSubmitter {
         CompletionStage<QuerySubmissionResult> submit(String readId, String label, QuerySession session,
                 QueryExecutionPort.AdmittedRead read);
+    }
+
+    @FunctionalInterface
+    private interface AcceptedWriteSubmitter {
+        CompletionStage<QuerySubmissionResult> submit(String queryId, String label, QuerySession session,
+                QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedWrite operation);
     }
 
     @FunctionalInterface
@@ -263,6 +271,7 @@ public final class TrainingDatasetReadService {
         // mutable query, execution or task managers. Method handles capture the
         // exact owner instances; cancellation is intent, never drain proof.
         submitRead = queryOwner::submitAdmittedRead;
+        submitAcceptedWrite = queryOwner::submitAcceptedWrite;
         submitMetadataWrite = (id, label, session, operation) ->
                 queryOwner.submitAdmittedWrite(id, label, session, operation::dispatch);
         cancelRead = queryOwner::cancelQuery;
@@ -330,6 +339,8 @@ public final class TrainingDatasetReadService {
             long committedBytes, long baseVersion, long baseRowCount) {}
 
     public final class RetainedHistoryAccess {
+        private static final String MERGE_LABEL = "REALTIME MERGE RETAINED BASE";
+
         private RetainedHistoryAccess() {}
 
         /** Authorize before the journal query and verify every receipt before returning any selector. */
@@ -358,8 +369,18 @@ public final class TrainingDatasetReadService {
         /** Explicit mutation. A normal history read never changes the live source. */
         public CompletionStage<HistoryBaseMerge> mergeBase(Key key, String manifestSha256, QuerySession caller) {
             var role = requireHistoryRole();
-            return runDatasetMetadataQuery(caller, "REALTIME MERGE RETAINED BASE", submitMetadataWrite,
-                    (session, expiry) -> mergeOriginalHistory(key, manifestSha256, session, expiry, role));
+            return runAdmittedDatasetOperation(caller, MERGE_LABEL, submitMetadataWrite,
+                    (session, state) -> mergeOriginalHistory(key, manifestSha256, session, state, role));
+        }
+
+        /** Explicit one-shot submission. Only the original authenticated query may execute the mutation. */
+        public CompletionStage<QuerySubmissionResult> submitMergeBase(Key key, String manifestSha256,
+                QuerySession caller, QueryAcceptanceRequest request) {
+            var role = requireHistoryRole();
+            statements.preflightHistoryMerge(key, caller, manifestSha256);
+            return submitAcceptedWrite.submit(caller.queryId(), MERGE_LABEL, caller, request,
+                    (state, session) -> dispatchMetadataOperation(state, session,
+                            () -> mergeOriginalHistory(key, manifestSha256, session, state, role)));
         }
 
         public CompletionStage<OpenedRealtimeHistoryStage> openStage(Key key, String manifestSha256,
@@ -1014,19 +1035,10 @@ public final class TrainingDatasetReadService {
             MetadataSubmitter submitter, BiFunction<QuerySession, QueryStateMachine, T> action) {
         String queryId = UUID.randomUUID().toString();
         var resultValue = new AtomicReference<T>();
-        return submitter.submit(queryId, label, caller.withQueryId(queryId), (state, session) -> {
-            try (var operation = enterReadOperation.apply(session.queryId())) {
-                if (!state.hasJournalOwnership() || state.journalGrant() == null
-                        || !state.journalGrant().executionId().equals(session.queryId())) {
-                    throw new IllegalStateException("Dataset metadata operation requires an admitted query owner");
-                }
-                if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-                resultValue.set(Objects.requireNonNull(action.apply(session, state)));
-                state.markNoResult();
-                state.toFinisher().run();
-                return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
-            }
-        }).thenApply(result -> {
+        var submitted = submitter.submit(queryId, label, caller.withQueryId(queryId),
+                (state, session) -> dispatchMetadataOperation(state, session,
+                        () -> resultValue.set(Objects.requireNonNull(action.apply(session, state)))));
+        return submitted.thenApply(result -> {
             if (!queryId.equals(result.queryId()) || result.state() != QueryState.FINISHED
                     || result.resultDisposition() != ResultDisposition.NONE) {
                 throw new IllegalStateException("Dataset metadata query did not finish");
@@ -1035,6 +1047,21 @@ public final class TrainingDatasetReadService {
         }).whenComplete((result, failure) -> {
             if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(queryId));
         });
+    }
+
+    private CompletionStage<QueryDispatchOutcome> dispatchMetadataOperation(
+            QueryStateMachine state, QuerySession session, Runnable action) {
+        try (var operation = enterReadOperation.apply(session.queryId())) {
+            if (!state.hasJournalOwnership() || state.journalGrant() == null
+                    || !state.journalGrant().executionId().equals(session.queryId())) {
+                throw new IllegalStateException("Dataset metadata operation requires an admitted query owner");
+            }
+            if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
+            action.run();
+            state.markNoResult();
+            state.toFinisher().run();
+            return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
+        }
     }
 
     /** Internal original history enrollment and publication through the existing admitted query owner. */
@@ -1067,7 +1094,8 @@ public final class TrainingDatasetReadService {
     public record HistoryBaseMerge(String executionId, long baseVersion, long publishedVersion, long rows) {}
 
     private HistoryBaseMerge mergeOriginalHistory(Key key, String manifestSha256, QuerySession session,
-            Instant expiry, HistoryReadRole role) {
+            QueryStateMachine state, HistoryReadRole role) {
+        var expiry = state.journalGrant().expiresAt();
         var maintenance = statements.authorizeHistoryMerge(key, session, manifestSha256);
         var history = maintenance.history();
         var planner = historyPlanner(history.descriptor());
@@ -1088,6 +1116,7 @@ public final class TrainingDatasetReadService {
         var limits = new NativeDatasetReadReceiptPort.ReadPlanningLimits(deadline,
                 NativeRealtimeHistoryReadCodec.MAX_METADATA_BYTES);
         var columns = org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.names();
+        requireLiveMerge(state, deadline);
         var frozen = planner.observeRetainedRealtimeEventStage(history.connector(), selection, "", columns,
                 limits, grant, writer, horizon).orElseThrow(
                         () -> new IllegalStateException("No original committed stage to materialize"));
@@ -1100,10 +1129,17 @@ public final class TrainingDatasetReadService {
         if (admitted.getNativeMemoryBytes() < grant.nativeMemoryBytes()) {
             throw new IllegalStateException("Realtime merge exceeds the current Worker memory grant");
         }
+        requireLiveMerge(state, deadline);
         var published = publisher.mergeRetainedBase(history.connector(), selection, frozen, successor, writer,
                 grant, limits);
         return new HistoryBaseMerge(session.queryId(), selection.base().version(), published.table().version(),
                 published.table().rows());
+    }
+
+    private void requireLiveMerge(QueryStateMachine state, long deadline) {
+        if (state.isTerminal() || !state.hasJournalOwnership() || clock.millis() >= deadline) {
+            throw new IllegalStateException("Realtime maintenance lost its original active query grant");
+        }
     }
 
     private RealtimeEventHistoryAuthority.ReadPlanner historyPlanner(CatalogDescriptor descriptor) {

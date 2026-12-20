@@ -371,6 +371,29 @@ With the Python SDK, import `merge_retained_history_base` from
 `merge_retained_history_base(client, history, timeout=120)`.
 Both clients send a single request.
 
+#### Submit one background merge
+
+For a background operation send the same POST and body with both
+`Prefer: respond-async` and `Idempotency-Key`. Choose a unique key of
+1 to 256 visible ASCII characters, excluding commas. Keep the same key
+and exact request when reconciling a lost submission response. The
+Coordinator needs signed query routing and asynchronous query dispatch.
+A `202` response with `Preference-Applied: respond-async` confirms durable
+acceptance. Only the original owner may dispatch the operation. A duplicate
+submission within the acceptance retention window returns the original
+receipt. Changing the target or manifest under that key is rejected.
+
+In Java, call
+`datasets.submitRetainedHistoryBaseMerge(history, key, Duration.ofSeconds(30))`.
+Keep the receipt private. Use `rest.resumeQuery(receipt)` to follow the
+original query and wait for `QueryWaitTarget.DRAINED` with an absolute
+deadline. Require a successful terminal state and check event progress
+against the original commit. An owner outage can leave the operation
+unconfirmed. Do not submit again with another key or after the acceptance
+record expires. Have an operator verify the original publication by query ID.
+The background request schedules one merge under the requesting user's
+permissions. It does not enable periodic maintenance.
+
 The private S3 maintenance operation accepts one committed, data-bearing batch
 on an empty, initialized version 2 event table. It requires an active source
 hold, unfiltered table `SELECT` and `ALTER`, and two distinct enrolled Workers.

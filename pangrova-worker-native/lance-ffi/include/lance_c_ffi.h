@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 43u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 44u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -617,11 +617,16 @@ int32_t lance_ffi_realtime_merge_observe(LanceCSelectedReadTask* task,
     const LanceCRealtimeMergeInput* request, LanceCJoinedReadOwner* owners, size_t count,
     const LanceCRealtimeMergeSlice (*outputs)[3]);
 // Original full accepted base schema. Each next batch contains exactly
-// the frozen physical projection in its original order. Before and after
+// the frozen roots in their original order. Before and after
 // each schema/next, host checks its original lease active; cached Arrow
 // output alone is not evidence that the host task may still consume it.
 int32_t lance_ffi_selected_partition_schema(const LanceCSelectedPartition* reader,
     struct ArrowSchema* out_schema);
+// Once before first next, strict ordered subset of direct STRUCT children.
+// Each pair is a frozen root ordinal and original child ordinal. Omitted
+// roots stay complete. Only ordinary selected partitions may narrow.
+int32_t lance_ffi_selected_partition_project_struct_children(LanceCSelectedPartition* reader,
+    const uint32_t (*pairs)[2], size_t count);
 // 1=batch, 0=exhausted, -1=error. Cursor serialized by caller; successful
 // Arrow C Data output owns buffers independently of cursor lifetime.
 int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,

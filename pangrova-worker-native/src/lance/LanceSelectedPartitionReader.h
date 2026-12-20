@@ -274,6 +274,14 @@ class LanceSelectedPartitionReader final {
     requireActive();
   }
 
+  void projectStructChildren(const uint32_t (*pairs)[2], size_t count) {
+    requireActive();
+    if (lance_ffi_selected_partition_project_struct_children(handle_.get(), pairs, count) != 0) {
+      throw LanceSelectedReadTask::failure("Cannot narrow original selected STRUCT columns");
+    }
+    requireActive();
+  }
+
   // Successful output always retains the pre/post host check even if all
   // bytes came from SDK caches. Caller must close this cursor after any
   // terminal failure including a downstream Arrow import failure.

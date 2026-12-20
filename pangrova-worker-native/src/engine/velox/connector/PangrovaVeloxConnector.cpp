@@ -1153,7 +1153,7 @@ void PangrovaVeloxDataSource::openLanceReader(
         throw std::invalid_argument("Selected Lance read differs from the original frozen scan occurrence");
       }
       lance_reader_ = std::make_unique<pangrova::lance::LanceBatchReader>(
-          pool_, physicalType, selectedTask->open(unit, read_budget_));
+          pool_, physicalType, selectedTask->open(unit, read_budget_), scan_schema_);
     } else {
       lance_reader_ = std::make_unique<pangrova::lance::LanceBatchReader>(
           pool_, physicalType, filePath, version, physicalNames,

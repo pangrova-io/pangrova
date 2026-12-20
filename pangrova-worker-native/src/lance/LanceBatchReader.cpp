@@ -8,6 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
 
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
@@ -145,6 +146,39 @@ facebook::velox::RowTypePtr resolvePhysicalProjection(
   return facebook::velox::ROW(std::move(names), std::move(types));
 }
 
+// The table handle still owns the full pre-optimization STRUCT. Translate a
+// strict named subsequence back into its original ordinals only after checking
+// the complete physical tree against the handle, including nested names.
+void restrictStructChildren(LanceSelectedPartitionReader& cursor,
+    const facebook::velox::RowTypePtr& original, const facebook::velox::RowTypePtr& requested) {
+  uint32_t pairs[256][2];
+  size_t count = 0;
+  for (uint32_t root = 0; root < requested->size(); ++root) {
+    const auto& field = original->childAt(root);
+    const auto& narrowed = requested->childAt(root);
+    if (*field == *narrowed) continue;
+    if (!field->isRow() || !narrowed->isRow() || !narrowed->size() ||
+        narrowed->size() >= field->size() || count + narrowed->size() > std::size(pairs)) {
+      throw std::invalid_argument("Selected projection must preserve each STRUCT root");
+    }
+    const auto& all = field->asRow();
+    const auto& selected = narrowed->asRow();
+    if (std::unordered_set<std::string>(all.names().begin(), all.names().end()).size() != all.size()) {
+      throw std::invalid_argument("Ambiguous original STRUCT child name");
+    }
+    uint32_t ordinal = 0;
+    for (uint32_t i = 0; i < selected.size(); ++i) {
+      while (ordinal < all.size() && all.nameOf(ordinal) != selected.nameOf(i)) ++ordinal;
+      if (ordinal == all.size() || !(*all.childAt(ordinal) == *selected.childAt(i))) {
+        throw std::invalid_argument("Selected STRUCT child differs from the accepted field");
+      }
+      pairs[count][0] = root;
+      pairs[count++][1] = ordinal++;
+    }
+  }
+  cursor.projectStructChildren(pairs, count);
+}
+
 }  // namespace
 
 LanceBatchReader::LanceBatchReader(
@@ -225,7 +259,8 @@ LanceBatchReader::LanceBatchReader(
 
 LanceBatchReader::LanceBatchReader(facebook::velox::memory::MemoryPool* pool,
     const facebook::velox::RowTypePtr& exactPhysicalType,
-    std::unique_ptr<LanceSelectedPartitionReader> selectedCursor)
+    std::unique_ptr<LanceSelectedPartitionReader> selectedCursor,
+    const facebook::velox::RowTypePtr& originalScan)
     : selected_cursor_(std::move(selectedCursor)), pool_(pool), output_type_(exactPhysicalType) {
   if (!pool_ || !output_type_ || output_type_->size() == 0 || !selected_cursor_) {
     throw std::invalid_argument("Selected Lance reader requires its exact physical projection and task pool");
@@ -236,13 +271,19 @@ LanceBatchReader::LanceBatchReader(facebook::velox::memory::MemoryPool* pool,
   columnar_pool_ = std::make_shared<memory::ColumnarMemoryPool>(pool_->shared_from_this());
   columnar::ArrowCData data;
   selected_cursor_->schema(&data.schema);
-  auto physicalType = resolvePhysicalProjection(output_type_, importDatasetType(data.schema),
+  const bool narrowed = originalScan && originalScan->names() == output_type_->names() &&
+      !originalScan->equivalent(*output_type_);
+  const auto& complete = narrowed ? originalScan : output_type_;
+  auto physicalType = resolvePhysicalProjection(complete, importDatasetType(data.schema),
       output_type_->names(), false);
-  // Ordinary reads may synthesize a missing column or count carrier. A
-  // selected receipt already freezes every physical field in ordinal order:
-  // neither substitution nor a second SDK projection is permitted.
-  if (physicalType->names() != output_type_->names() || !physicalType->equivalent(*output_type_)) {
+  if (physicalType->names() != complete->names() || !physicalType->equivalent(*complete)) {
     throw std::runtime_error("Selected Lance schema differs from the frozen physical projection");
+  }
+  if (narrowed) {
+    if (!(*physicalType == *complete)) {
+      throw std::runtime_error("Selected STRUCT field identity differs from the accepted manifest");
+    }
+    restrictStructChildren(*selected_cursor_, physicalType, output_type_);
   }
   selected_cursor_->requireActive();
 }

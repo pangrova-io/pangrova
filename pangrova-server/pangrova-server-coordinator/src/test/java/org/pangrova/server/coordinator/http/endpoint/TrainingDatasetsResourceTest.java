@@ -15,6 +15,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.SourceVersion;
@@ -34,6 +35,48 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TrainingDatasetsResourceTest {
+
+    @Test
+    void backgroundMergeRequiresOneExplicitBoundedKeyAndPreference() {
+        assertThat(TrainingDatasetsResource.asynchronousMerge(null, null)).isFalse();
+        assertThat(TrainingDatasetsResource.asynchronousMerge("respond-async", "unique-key")).isTrue();
+        assertThatThrownBy(() -> TrainingDatasetsResource.asynchronousMerge(null, "key"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.asynchronousMerge("respond-async", null))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var invalid : List.of("", "key key", "key,key", "x".repeat(257))) {
+            assertThatThrownBy(() -> TrainingDatasetsResource.asynchronousMerge("respond-async", invalid))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> TrainingDatasetsResource.asynchronousMerge("respond-async, other", "key"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void acceptedMergeBindsTheTenantVersionManifestAndSignedOriginalOwner() {
+        var endpoint = new org.pangrova.common.client.query.QueryOwnerEndpoint("owner", "instance", "host", 8080);
+        try (var peers = new QueryPeerRouting("a".repeat(64))) {
+            var receipts = new TrainingDatasetsResource.MergeReceipts(() -> endpoint, peers);
+            var key = new Key(new TrainingDatasetId("tenant", "lake", "raw", "events"), 1);
+            var other = new Key(new TrainingDatasetId("other", "lake", "raw", "events"), 1);
+            String manifest = "a".repeat(64);
+            var original = receipts.issue("alice", "first", key, manifest, "key");
+            var ticket = original.ownerEndpoint().routeTicket();
+            assertThat(peers.authenticatesReceipt(ticket, "first", "alice")).isTrue();
+            assertThat(peers.authenticatesReceipt(ticket, "first", "mallory")).isFalse();
+            assertThat(peers.authenticatesReceipt(ticket, "other", "alice")).isFalse();
+            var replay = receipts.issue("alice", "replay", key, manifest, "key");
+            assertThat(replay.idempotencyKeyDigest()).isEqualTo(original.idempotencyKeyDigest())
+                    .isNotEqualTo(QueryRequestFingerprint.keyDigest("key"));
+            assertThat(replay.requestFingerprint()).isEqualTo(original.requestFingerprint());
+            for (var conflict : List.of(receipts.issue("alice", "id", other, manifest, "key"),
+                    receipts.issue("alice", "id", new Key(key.id(), 2), manifest, "key"),
+                    receipts.issue("alice", "id", key, "b".repeat(64), "key"))) {
+                assertThat(conflict.idempotencyKeyDigest()).isEqualTo(original.idempotencyKeyDigest());
+                assertThat(conflict.requestFingerprint()).isNotEqualTo(original.requestFingerprint());
+            }
+        }
+    }
 
     @Test
     void mergeRequiresOnlyTheOriginalManifest() {

@@ -136,8 +136,8 @@ final class QueryAsyncSubmission {
 
     /** Enqueues accepted work without creating a second, readiness-based receipt. */
     void startAccepted(String queryId, String sql, QuerySession session, QueryStateMachine state,
-            BiConsumer<QueryOperation, Throwable> exited) {
-        var context = new Context(queryId, sql, session, state, null);
+            QueryExecutionPort.AdmittedOperation operation, BiConsumer<QueryOperation, Throwable> exited) {
+        var context = new Context(queryId, sql, session, state, operation);
         long queuedAt = metrics.dispatchEnqueuedAt();
         try {
             executor.execute(() -> {

@@ -99,6 +99,69 @@ fn field_map(file: &DataFile) -> Result<BTreeMap<u32, u32>> {
         .collect())
 }
 
+fn physical_projection(file: &DataFile, schema: &Schema) -> Result<ReaderProjection> {
+    let version = file.file_version()?;
+    let projection = versions::reader_projection_from_field_ids(
+        version,
+        schema,
+        &field_map(file)?,
+    )?;
+    let expected_columns: usize = schema
+        .fields
+        .iter()
+        .map(|field| versions::physical_column_count(version, field))
+        .sum();
+    if projection.column_indices.len() != expected_columns || expected_columns == 0 {
+        return Err(invalid(
+            "Accepted carrier does not supply every projected physical column",
+        ));
+    }
+    Ok(projection)
+}
+
+/// Ordinals address the frozen root projection and its original immediate
+/// STRUCT children. Bind them once to accepted IDs, never raw names or paths.
+#[derive(Default)]
+pub(crate) struct StructChildren(BTreeMap<i32, Vec<Field>>);
+
+impl StructChildren {
+    pub(crate) fn bind(schema: &Schema, pairs: &[[u32; 2]]) -> Result<Self> {
+        if pairs.is_empty() || pairs.len() > MAX_FIELDS || pairs.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(invalid("Expected bounded unique STRUCT child ordinals in physical order"));
+        }
+        let mut selected = Self::default();
+        for &[root, child] in pairs {
+            let field = schema.fields.get(root as usize)
+                .ok_or_else(|| invalid("STRUCT root is outside the frozen projection"))?;
+            if !matches!(field.data_type(), arrow_schema::DataType::Struct(_)) {
+                return Err(invalid("Child projection requires an ordinary STRUCT"));
+            }
+            let children = selected.0.entry(field.id).or_default();
+            let original = field.children.get(child as usize)
+                .ok_or_else(|| invalid("Child is outside the admitted STRUCT"))?;
+            children.push(original.clone());
+            if children.len() >= field.children.len() {
+                return Err(invalid("STRUCT projection must be a strict subset"));
+            }
+        }
+        Ok(selected)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn restrict(&self, schema: &Schema) -> Schema {
+        let mut narrowed = schema.clone();
+        for field in &mut narrowed.fields {
+            if let Some(children) = self.0.get(&field.id) {
+                field.children.clone_from(children);
+            }
+        }
+        narrowed
+    }
+}
+
 fn plan_fragment(
     manifest: &Manifest,
     fragment: &Fragment,
@@ -172,21 +235,7 @@ fn plan_fragment(
             fields,
             metadata: schema.metadata.clone(),
         };
-        let projection = versions::reader_projection_from_field_ids(
-            version,
-            &carrier_schema,
-            &field_map(file)?,
-        )?;
-        let expected_columns: usize = carrier_schema
-            .fields
-            .iter()
-            .map(|field| versions::physical_column_count(version, field))
-            .sum();
-        if projection.column_indices.len() != expected_columns || expected_columns == 0 {
-            return Err(invalid(
-                "Accepted carrier does not supply every projected physical column",
-            ));
-        }
+        let projection = physical_projection(file, &carrier_schema)?;
         carriers.push(CarrierProjection {
             file: index,
             positions,
@@ -426,6 +475,19 @@ impl OpenedFragmentProjection {
         metadata: &MetadataReadBudget,
         contract: ProjectionSchemaContract,
     ) -> Result<Self> {
+        Self::open_with_children(manifest, objects, fragment, schema, metadata, contract,
+            &StructChildren::default()).await
+    }
+
+    pub(crate) async fn open_with_children(
+        manifest: &Manifest,
+        objects: &AcceptedObjects,
+        fragment: &Fragment,
+        schema: &Schema,
+        metadata: &MetadataReadBudget,
+        contract: ProjectionSchemaContract,
+        children: &StructChildren,
+    ) -> Result<Self> {
         objects.require_manifest(manifest)?;
         if let ProjectionSchemaContract::SemanticV3(identity) = contract {
             if !identity.matches(&ArrowSchema::from(&manifest.schema)) {
@@ -452,28 +514,36 @@ impl OpenedFragmentProjection {
         for carrier in plan.carriers {
             let file = &fragment.files[carrier.file];
             let exact = objects.file(manifest, file)?;
+            // Prove the entire original tree above. Only now narrow physical
+            // column indices, retaining structural headers and validity bits.
+            let narrowed = (!children.is_empty()).then(|| children.restrict(&carrier.schema));
+            let projection = match &narrowed {
+                Some(fields) => physical_projection(file, fields)?,
+                None => carrier.projection,
+            };
             let reader = open_scoped_file_with_budget(
                 exact.clone(),
                 file.file_version()?,
                 physical_rows,
-                Some(carrier.projection),
+                Some(projection),
                 metadata.clone(),
             )
             .await?;
             verify_physical_types(&reader, file, &carrier.schema, &manifest.schema, contract)?;
             carriers.push(OpenedCarrier {
                 positions: carrier.positions,
-                schema: Arc::new(ArrowSchema::from(&carrier.schema)),
+                schema: Arc::new(ArrowSchema::from(narrowed.as_ref().unwrap_or(&carrier.schema))),
                 exact,
                 reader,
             });
         }
+        let output = (!children.is_empty()).then(|| children.restrict(schema));
         Ok(Self {
             authority: objects.authority.clone(),
             fragment: u32::try_from(fragment.id)
                 .map_err(|_| invalid("Invalid accepted partition ID"))?,
             physical_rows,
-            schema: Arc::new(ArrowSchema::from(schema)),
+            schema: Arc::new(ArrowSchema::from(output.as_ref().unwrap_or(schema))),
             carriers,
             absent: plan.absent,
         })

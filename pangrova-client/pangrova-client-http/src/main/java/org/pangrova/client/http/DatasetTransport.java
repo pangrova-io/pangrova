@@ -57,6 +57,12 @@ final class DatasetTransport {
         return exchange(DatasetHttpOperation.OPEN, current(), path, body, bounded(observation), limit);
     }
 
+    byte[] submitMerge(String path, Object body, String key, QueryObservation observation) {
+        return exchange(DatasetHttpOperation.SUBMIT_MERGE, current(), path, body, bounded(observation),
+                DatasetMetadataWire.MAX_RESPONSE_BYTES,
+                org.pangrova.common.client.query.SqlSessionIdempotencyKeys.requireValid(key));
+    }
+
     private Duration bounded(QueryObservation observation) {
         long remaining = Math.max(1, observation.deadlineEpochMillis() - System.currentTimeMillis());
         Duration budget = Duration.ofMillis(remaining);
@@ -78,6 +84,11 @@ final class DatasetTransport {
 
     private byte[] exchange(DatasetHttpOperation operation, EndpointSelector.Selection selected, String path,
             Object body, Duration limit, int responseLimit) {
+        return exchange(operation, selected, path, body, limit, responseLimit, null);
+    }
+
+    private byte[] exchange(DatasetHttpOperation operation, EndpointSelector.Selection selected, String path,
+            Object body, Duration limit, int responseLimit, String key) {
         var builder = HttpRequest.newBuilder(URI.create(selected.baseUrl() + path))
                 .timeout(limit).header("Accept", "application/json");
         if (body == null) {
@@ -86,6 +97,9 @@ final class DatasetTransport {
             builder.method(operation.method(), HttpRequest.BodyPublishers.ofByteArray(serializer.apply(body, path)))
                     .header("Content-Type", "application/json");
         }
+        if (operation == DatasetHttpOperation.SUBMIT_MERGE) {
+            builder.header("Prefer", "respond-async").header("Idempotency-Key", key);
+        }
         headers.accept(builder);
         var response = executor.executeBounded(routing.bind(selected, builder.build()),
                 responseLimit, operation.purpose());
@@ -93,6 +107,10 @@ final class DatasetTransport {
         if (response.statusCode() != operation.expected()) {
             throw operation.purpose().invalid("Dataset " + operation.name().toLowerCase(java.util.Locale.ROOT)
                     + " requires HTTP " + operation.expected(), response.statusCode());
+        }
+        if (operation == DatasetHttpOperation.SUBMIT_MERGE
+                && !response.headers().allValues("Preference-Applied").equals(java.util.List.of("respond-async"))) {
+            throw DatasetReadWire.invalid("Background merge did not confirm asynchronous admission");
         }
         return response.body();
     }

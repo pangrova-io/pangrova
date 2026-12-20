@@ -26,6 +26,9 @@ import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
 import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
+import org.pangrova.common.client.query.QueryOwnerEndpoint;
+import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
@@ -60,6 +63,7 @@ public final class TrainingDatasetsResource {
     private final Clock clock;
     private final boolean physicalQualificationEnabled;
 
+    private final Optional<MergeReceipts> mergeReceipts;
     private final HistoryDirectory historySources;
     private final java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress;
 
@@ -68,6 +72,23 @@ public final class TrainingDatasetsResource {
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
             HistoryDirectory historySources,
             java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress) {
+        this(reads, tenants, traces, clock, physicalQualificationEnabled, historySources, historyProgress,
+                Optional.empty());
+    }
+
+    /** Attach the existing authenticated query routing owner when installing the HTTP resources. */
+    public TrainingDatasetsResource withQueryReceipts(java.util.function.Supplier<QueryOwnerEndpoint> owner,
+            QueryPeerRouting peers) {
+        return new TrainingDatasetsResource(reads, tenants, traces, clock, physicalQualificationEnabled,
+                historySources, historyProgress, Optional.of(new MergeReceipts(owner, peers)));
+    }
+
+    private TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
+            ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
+            HistoryDirectory historySources,
+            java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress,
+            Optional<MergeReceipts> mergeReceipts) {
+        this.mergeReceipts = mergeReceipts;
         this.historyProgress = java.util.Objects.requireNonNull(historyProgress);
         this.historySources = java.util.Objects.requireNonNull(historySources);
         this.physicalQualificationEnabled = physicalQualificationEnabled;
@@ -395,6 +416,36 @@ public final class TrainingDatasetsResource {
         return digest;
     }
 
+    static boolean asynchronousMerge(String preference, String key) {
+        if (preference == null && key == null) return false;
+        if (!"respond-async".equalsIgnoreCase(preference)) {
+            throw new IllegalArgumentException("Explicit asynchronous maintenance requires Prefer: respond-async");
+        }
+        SqlSessionIdempotencyKeys.requireValid(key);
+        return true;
+    }
+
+    record MergeReceipts(java.util.function.Supplier<QueryOwnerEndpoint> owner, QueryPeerRouting peers) {
+        private static final byte MERGE_KEY_PREFIX = (byte) 0xfe;
+
+        QueryAcceptanceRequest issue(String principal, String queryId, Key dataset, String manifest, String key) {
+            var id = dataset.id();
+            var ticket = peers.issue(owner.get(), queryId, principal);
+            String keyDigest = digest(List.of("retained-merge-key-v1", key));
+            String request = digest(List.of("retained-merge-v1", id.tenantId(), id.catalogName(), id.schemaName(),
+                    id.datasetName(), Long.toString(dataset.version()), manifest));
+            return new QueryAcceptanceRequest(principal, keyDigest, request, ticket);
+        }
+
+        private static String digest(List<String> fields) {
+            var digest = Sha256Digests.sha256();
+            // Ordinary explicit SQL keys are UTF-8. Fresh query keys start with 0xff.
+            digest.update(MERGE_KEY_PREFIX);
+            for (String field : fields) Sha256Digests.updateUtf8Frame(digest, field);
+            return java.util.HexFormat.of().formatHex(digest.digest());
+        }
+    }
+
     /** Explicit private maintenance of the source already bound to the retained dataset. */
     @POST
     @Path("/{catalog}/{schema}/{name}/versions/{version}/retained-history/merge-base")
@@ -402,8 +453,28 @@ public final class TrainingDatasetsResource {
             @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
             @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
         var session = session(context);
-        history().mergeBase(key(session, catalog, schema, name, version), requestManifest(request), session)
-                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+        var history = history();
+        var dataset = key(session, catalog, schema, name, version);
+        var manifest = requestManifest(request);
+        String idempotency = context.getHeaderString("Idempotency-Key");
+        if (!asynchronousMerge(context.getHeaderString("Prefer"), idempotency)) {
+            history.mergeBase(dataset, manifest, session)
+                    .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+            return;
+        }
+        var receipts = mergeReceipts.orElseThrow(
+                () -> new jakarta.ws.rs.ServiceUnavailableException("Signed query receipts are unavailable"));
+        var acceptance = receipts.issue(session.userIdentity().principal(), session.queryId(), dataset,
+                manifest, idempotency);
+        history.submitMergeBase(dataset, manifest, session, acceptance).thenApply(QueryResponseMapper::submission)
+                .whenComplete((receipt, failure) -> {
+                    if (failure == null) {
+                        response.resume(noStore(Response.accepted(receipt))
+                                .header("Preference-Applied", "respond-async").build());
+                    } else {
+                        resumeFailure(response, failure);
+                    }
+                });
     }
 
     static PhysicalRequest parseHistoryStage(JsonNode request, boolean completed) {

@@ -38,6 +38,7 @@ use crate::{
     },
     schema_projection::{
         projected_file_indices, select_schema, OpenedFragmentProjection, ProjectionSchemaContract,
+        StructChildren,
     },
     semantic_schema_v3::SemanticSchemaIdentityV3,
 };
@@ -585,6 +586,7 @@ impl SnapshotReadSession {
             columns: None,
             visibility: None,
             projection: None,
+            children: StructChildren::default(),
             metadata: MetadataReadBudget::new(self.metadata_budget),
             progress: ReadProgress::default(),
         })
@@ -1565,6 +1567,7 @@ pub(crate) struct PartitionReader {
     columns: Option<Vec<String>>,
     visibility: Option<PartitionVisibility>,
     projection: Option<PartitionProjection>,
+    children: StructChildren,
     metadata: MetadataReadBudget,
     progress: ReadProgress,
     // Drop visibility and file readers before releasing their admitted session.
@@ -1588,6 +1591,10 @@ pub(crate) struct JoinedPartitionReader {
 }
 
 impl JoinedPartitionReader {
+    pub(crate) fn project_struct_children(&mut self, pairs: &[[u32; 2]]) -> Result<()> {
+        self.reader.reader.project_struct_children(pairs)
+    }
+
     pub(crate) fn export_schema(&self) -> Result<FFI_ArrowSchema> {
         self.reader.export_schema()
     }
@@ -1682,8 +1689,23 @@ impl PartitionReader {
         Ok(FFI_ArrowSchema::try_from(&self.session.schema())?)
     }
 
+    fn project_struct_children(&mut self, pairs: &[[u32; 2]]) -> Result<()> {
+        if !self.progress.projection_mutable() || !self.children.is_empty() {
+            return Err(invalid("STRUCT projection must precede the first read and be supplied once"));
+        }
+        let roots = self.columns.as_ref().ok_or_else(|| invalid("Missing original frozen projection"))?;
+        let names = roots.iter().map(String::as_str).collect::<Vec<_>>();
+        if names.iter().any(|name| matches!(*name, ROW_POSITION | STABLE_ROW_ID)) {
+            return Err(invalid("STRUCT projection requires ordinary columns"));
+        }
+        let original = select_schema(&self.session.manifest, &names)?;
+        self.children = StructChildren::bind(&original, pairs)?;
+        Ok(())
+    }
+
     pub(crate) fn set_projection(&mut self, columns: &[&str]) -> Result<()> {
-        if !self.progress.projection_mutable() || columns.is_empty() || columns.len() > MAX_FIELDS {
+        if !self.progress.projection_mutable() || !self.children.is_empty()
+            || columns.is_empty() || columns.len() > MAX_FIELDS {
             return Err(invalid(
                 "Invalid projection or accepted reader already started",
             ));
@@ -1824,7 +1846,7 @@ impl PartitionReader {
     async fn open_projection(&self) -> Result<PartitionProjection> {
         let columns = self.projection_columns();
         let names = columns.iter().map(String::as_str).collect::<Vec<_>>();
-        let schema = self.projected_schema(&names)?;
+        let mut schema = self.projected_schema(&names)?;
         let ordinary = names
             .iter()
             .copied()
@@ -1834,6 +1856,9 @@ impl PartitionReader {
             None
         } else {
             let selected = select_schema(&self.session.manifest, &ordinary)?;
+            if !self.children.is_empty() {
+                schema = Arc::new(Schema::from(&self.children.restrict(&selected)));
+            }
             let contract = match &self.session.membership {
                 ReadMembership::CatalogV3 {
                     schema_identity, ..
@@ -1841,13 +1866,14 @@ impl PartitionReader {
                 _ => ProjectionSchemaContract::Ordinary,
             };
             Some(
-                OpenedFragmentProjection::open(
+                OpenedFragmentProjection::open_with_children(
                     &self.session.manifest,
                     &self.session.objects,
                     self.fragment(),
                     &selected,
                     &self.metadata,
                     contract,
+                    &self.children,
                 )
                 .await?,
             )

@@ -270,7 +270,8 @@ public final class CoordinatorHttpServer {
             if (deps.authenticationManager() == null) {
                 throw new IllegalArgumentException("Training Dataset endpoints require user authentication");
             }
-            config.register(deps.trainingDatasetsResource());
+            var datasets = deps.trainingDatasetsResource();
+            config.register(queryPeers == null ? datasets : datasets.withQueryReceipts(ownerEndpoint, queryPeers));
         }
         registerStageResources(config, deps);
         registerSqlSessionResource(config, deps, queryPeers);

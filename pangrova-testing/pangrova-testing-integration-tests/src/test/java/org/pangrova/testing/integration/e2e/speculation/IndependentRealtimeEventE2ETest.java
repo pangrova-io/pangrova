@@ -86,7 +86,13 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         runFromOriginalCommit(directory, Scenario.MERGE_BASE);
     }
 
-    private enum Scenario { RETAINED_HISTORY, MERGE_BASE }
+    @Test
+    void aSingleOwnerAcceptsAndFinishesTheBackgroundMergeOnce(
+            @org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
+        runFromOriginalCommit(directory, Scenario.BACKGROUND_MERGE);
+    }
+
+    private enum Scenario { RETAINED_HISTORY, MERGE_BASE, BACKGROUND_MERGE }
 
     private void runFromOriginalCommit(Path directory, Scenario scenario) throws Exception {
         try (var kafka = new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.0"));
@@ -136,7 +142,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     assertThat(unpinned.exitCode()).isNotZero();
                     assertThat(unpinned.errors() + unpinned.output()).contains("immutable retained shard selection");
                     verifyFrozenHistory(processes, s3, original, wal, broker, directory, scenario);
-                    if (scenario == Scenario.MERGE_BASE) return;
+                    if (scenario != Scenario.RETAINED_HISTORY) return;
                     sendRecord(broker, RECORD.replace("original event", "x".repeat(131072)), 3);
                     await("over-budget event fences its revision without a fourth commit")
                             .atMost(Duration.ofSeconds(90)).untilAsserted(() ->
@@ -299,16 +305,13 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     .isEqualTo(version);
             assertThat(api.request("POST", path + "/head/orders_stream", body).statusCode()).isEqualTo(400);
             verifyOriginalCatalogPage(processes, original);
-            if (scenario == Scenario.MERGE_BASE) {
+            if (scenario != Scenario.RETAINED_HISTORY) {
                 var bad = mapper.createObjectNode().put("manifestSha256", version.manifestSha256())
                         .put("baseVersion", 2);
                 assertThat(api.request("POST", path + "/merge-base", bad).statusCode()).isEqualTo(400);
-                var merged = datasets.mergeRetainedHistoryBase(version, timeout);
-                assertThat(merged.baseVersion()).isEqualTo(2);
-                assertThat(merged.publishedVersion()).isEqualTo(3);
-                assertThat(merged.rows()).isOne();
+                String execution = mergeBase(client, version, timeout, scenario);
                 RealtimeBaseOracle.verify(s3, processes.metadataDataSource(), directory,
-                        merged.executionId(), wal.eventId(), original.shard());
+                        execution, wal.eventId(), original.shard());
                 var accepted = new DatasetClient.HistoryProgress(source, 1, 1, progress.committedBytes(), 3, 1, 3L);
                 assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(accepted);
                 var bytes = new java.io.ByteArrayOutputStream();
@@ -318,13 +321,13 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 assertThat(historical.indexProgress().baseVersion()).isEqualTo(2);
                 verifyFrozenRows(bytes.toByteArray(), wal.eventId());
                 retainOriginalVersions(s3);
-                RealtimeBaseOracle.replaceMergedHeads(s3, processes.metadataDataSource(), merged.executionId());
+                RealtimeBaseOracle.replaceMergedHeads(s3, processes.metadataDataSource(), execution);
                 String record = RECORD.replace("original event", "after base publication");
                 sendRecord(broker, record, 1);
                 await("the merged generation commits the next event and advances its Kafka offset")
                         .atMost(timeout).untilAsserted(() ->
-                                RealtimeBaseOracle.verifyMergedBatch(processes, original, merged.executionId()));
-                var batch = RealtimeBaseOracle.verifyMergedBatch(processes, original, merged.executionId());
+                                RealtimeBaseOracle.verifyMergedBatch(processes, original, execution));
+                var batch = RealtimeBaseOracle.verifyMergedBatch(processes, original, execution);
                 assertThat(verifyReceipt(processes, "COMMITTED", 2)).isEqualTo(original);
                 verifyCapacity(client, "RUNNING", "AVAILABLE");
                 retainOriginalVersions(s3);
@@ -440,6 +443,33 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     .info("Frozen event execution={} wal={} manifest={} plan={} member={}", original.execution(),
                             wal.sha256(), version.manifestSha256(), replay.planSha256(), replay.memberId());
         }
+    }
+
+    private static String mergeBase(org.pangrova.client.http.PangrovaRestClient client,
+            DatasetClient.RetainedHistory version, Duration timeout, Scenario scenario) {
+        var datasets = client.trainingDatasets();
+        if (scenario == Scenario.MERGE_BASE) {
+            var merged = datasets.mergeRetainedHistoryBase(version, timeout);
+            assertThat(merged.baseVersion()).isEqualTo(2);
+            assertThat(merged.publishedVersion()).isEqualTo(3);
+            assertThat(merged.rows()).isOne();
+            return merged.executionId();
+        }
+        String key = UUID.randomUUID().toString();
+        var receipt = datasets.submitRetainedHistoryBaseMerge(version, key, timeout);
+        var operation = client.resumeQuery(receipt);
+        long deadline = Math.addExact(System.currentTimeMillis(), timeout.toMillis());
+        var result = operation.awaitStatus(org.pangrova.common.enums.QueryWaitTarget.DRAINED, deadline);
+        while (!Boolean.TRUE.equals(result.drained()) && System.currentTimeMillis() < deadline) {
+            result = operation.awaitStatus(org.pangrova.common.enums.QueryWaitTarget.DRAINED, deadline);
+        }
+        assertThat(result.queryId()).isEqualTo(receipt.queryId());
+        assertThat(result.state()).isEqualTo("FINISHED");
+        assertThat(result.drained()).isTrue();
+        var replay = datasets.submitRetainedHistoryBaseMerge(version, key, timeout);
+        assertThat(replay.queryId()).isEqualTo(receipt.queryId());
+        assertThat(replay.ownerEndpoint().routeTicket().equals(receipt.ownerEndpoint().routeTicket())).isTrue();
+        return receipt.queryId();
     }
 
     private record CommittedPage(String plan, String digest, String transaction) {}

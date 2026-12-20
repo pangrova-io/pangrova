@@ -1065,6 +1065,10 @@ class MemoryReclaimer:
 
 The Worker reports real-time resource state to the Coordinator via heartbeats, forming a scheduling-resource closed loop. The Coordinator makes scheduling decisions based on this feedback, avoiding assigning new tasks to high-pressure Workers.
 
+During graceful shutdown the Worker stops scheduling heartbeats, waits for the
+active HTTP exchange to finish, and then closes the heartbeat transport before
+deregistration. A drain timeout remains a shutdown failure.
+
 ### 14.1 Worker Heartbeat Fields
 
 The Worker posts a JSON `HeartbeatRequest` to `/v1/worker/heartbeat`. The

@@ -161,7 +161,11 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
 
     private boolean hasCompatibleFileValueContract(ConnectorReadSelection prior, ConnectorReadSelection target) {
         return hasVisibilityIndependentScalarValues(prior) && hasVisibilityIndependentScalarValues(target)
-                && prior.schemaIdentity().equals(target.schemaIdentity())
+                && sameFieldNamespace(prior, target);
+    }
+
+    private static boolean sameFieldNamespace(ConnectorReadSelection prior, ConnectorReadSelection target) {
+        return prior.schemaIdentity().equals(target.schemaIdentity())
                 && prior.schemaIdentity().orElseThrow().stability()
                         == org.pangrova.connector.api.enums.FieldIdStability.NON_REUSABLE_NAMESPACE;
     }
@@ -178,6 +182,15 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     public boolean canReuseScalarMappingValues(ConnectorReadSelection prior, ConnectorReadSelection target,
             List<SnapshotDataFile> priorFiles, List<SnapshotDataFile> targetFiles,
             List<SnapshotDataFile> retainedFiles) {
+        var original = retained(prior);
+        var next = retained(target);
+        if (original.isPresent() || next.isPresent()) {
+            if (original.isEmpty() || next.isEmpty()) return false;
+            var source = original.orElseThrow();
+            return source.name().equals(next.orElseThrow().name()) && sameFieldNamespace(prior, target)
+                    && prior.physicalOwner().equals(target.physicalOwner())
+                    && source.canReuseAfterAppend(prior, target, priorFiles, targetFiles, retainedFiles);
+        }
         return hasCompatibleFileValueContract(prior, target)
                 && IcebergPositionDeleteScalarReuse.provesOrdinary(
                         catalog, prior, target, priorFiles, targetFiles, retainedFiles);

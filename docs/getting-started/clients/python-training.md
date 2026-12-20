@@ -209,6 +209,34 @@ a batch originally committed on base 2 and merged into base 3. New batches
 on base 3 have `merged_into_version=None`. To train on a fixed batch,
 [enroll the original commit](../../sql-reference/streaming.md) before reading.
 
+### Submit one background base merge
+
+Pause producers and follow the [first-generation maintenance requirements](../../sql-reference/streaming.md#first-generation-maintenance-boundary).
+The dataset owner can submit a frozen version 2 batch once. Use the
+`RetainedHistory` handle returned by enrollment as `history`. Supply one
+application-generated idempotency key kept with that operation.
+
+```python
+from pangrova.dataset_history import submit_retained_history_base_merge
+
+query = submit_retained_history_base_merge(
+    client, history, idempotency_key=operation_key, timeout=30
+)
+receipt = query.receipt
+# Store the receipt securely before waiting. It contains a signed routing ticket.
+status = query.wait("DRAINED", timeout=120)
+if status.state != "FINISHED" or status.disposition != "NONE":
+    raise RuntimeError("Check the original publication before resuming producers")
+```
+
+HTTP 202 confirms acceptance only. After a disconnect, restore your saved
+receipt with `client.resume_query(receipt)` and observe the same query.
+Keep the receipt out of logs. Closing a nonterminal query handle requests
+cancellation. The SDK never resubmits the merge. If acceptance or completion
+is uncertain, reconcile the original publication before any further write.
+Use `retained_history_progress` to check that the same commit reached
+`merged_into_version == 3` before resuming producers.
+
 ## Logical retained snapshot
 
 ```python
