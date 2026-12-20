@@ -26,6 +26,7 @@ enum LocalReleaseEvidence {
     OSS_STABLE_MUTATION("lance-oss-stable-mutation"),
     NATIVE_INDEX_OUTPUT("native-index-output"),
     NATIVE_INDEX_READ("native-index-read"),
+    NATIVE_INDEX_RETIREMENT("native-index-retirement"),
     PAIMON_WRITE("paimon-write"),
     ICEBERG_WRITE("iceberg-write"),
     EXTERNAL_METADATA("external-metadata"),

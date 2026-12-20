@@ -76,7 +76,14 @@ final class IcebergDdlOperations {
     private static boolean exclusiveMain(org.apache.iceberg.TableMetadata metadata, long snapshot) {
         // A reader can pin the very same snapshot without changing the current head.
         var main = metadata.ref(org.apache.iceberg.SnapshotRef.MAIN_BRANCH);
-        return metadata.currentSnapshot() != null && metadata.currentSnapshot().snapshotId() == snapshot
+        // A rollback can restore main without removing the later snapshot and its files.
+        // The allocation authorizes just the original publication, never the rest of a table's history.
+        var current = metadata.currentSnapshot();
+        return current != null && current.snapshotId() == snapshot && current.parentId() == null
+                && metadata.lastSequenceNumber() == current.sequenceNumber()
+                && metadata.snapshots().size() == 1 && metadata.snapshotLog().size() == 1
+                && metadata.snapshotLog().get(0).snapshotId() == snapshot
+                && metadata.statisticsFiles().isEmpty() && metadata.partitionStatisticsFiles().isEmpty()
                 && metadata.refs().size() == 1 && main != null && main.isBranch() && main.snapshotId() == snapshot;
     }
 

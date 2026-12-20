@@ -16,6 +16,41 @@ class JdbcNativeIndexRetirementDiscoveryTest {
     private static final Instant NOW = Instant.parse("2026-12-01T00:00:00Z");
 
     @Test
+    void droppingTheDescriptorRetiresOnlyTheNativeManifestInTheSameTransaction() throws Exception {
+        try (var db = MigratedPostgres.create().getConnection()) {
+            seedPublication(db, "drop-owner", "live", null);
+            seedRetiredPublication(db, "drop-owner", "old", NOW);
+            var cutoff = Instant.now().plus(Duration.ofDays(1));
+            db.setAutoCommit(false);
+            execute(db, "UPDATE index_descriptors SET state='DROPPED',updated_at=? WHERE index_id='live'", NOW);
+            assertThat(JdbcNativeIndexRetiredOutputs.poll(db, "drop-owner", cutoff, 2))
+                    .extracting(NativeRetiredPublication::indexId).containsExactly("old", "live");
+            db.rollback();
+            assertThat(JdbcNativeIndexRetiredOutputs.poll(db, "drop-owner", cutoff, 2))
+                    .extracting(NativeRetiredPublication::indexId).containsExactly("old");
+            execute(db, "UPDATE index_descriptors SET state='DROPPED',updated_at=? WHERE index_id='live'", NOW);
+            db.commit();
+            execute(db, "UPDATE index_descriptors SET state='DROPPED' WHERE index_id='old'");
+            try (var query = db.createStatement(); var rows = query.executeQuery("""
+                    SELECT m.index_id,m.retirement_reason,p.state,j.native_index_reclaimed_at
+                    FROM index_generation_manifests m JOIN artifact_snapshot_pins p USING(index_id,generation)
+                    JOIN artifact_build_jobs j ON j.job_id=p.job_id AND j.tenant_id=p.tenant_id
+                    WHERE p.tenant_id='drop-owner' ORDER BY m.index_id
+                    """)) {
+                for (var index : java.util.List.of("live", "old")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo(index);
+                    assertThat(rows.getString(2)).isEqualTo(index.equals("live") ? "index_dropped" : "superseded");
+                    assertThat(rows.getString(3)).isEqualTo("PINNED");
+                    assertThat(rows.getTimestamp(4)).isNull();
+                }
+                assertThat(rows.next()).isFalse();
+            }
+            db.rollback();
+        }
+    }
+
+    @Test
     void filtersTheOriginalTenantBeforeApplyingTheBoundedPage() throws Exception {
         verifyDiscovery(MigratedPostgres.create());
     }
@@ -81,6 +116,11 @@ class JdbcNativeIndexRetirementDiscoveryTest {
 
     private static void seedRetiredPublication(Connection connection, String tenant, String index, Instant retired)
             throws Exception {
+        seedPublication(connection, tenant, index, retired);
+    }
+
+    private static void seedPublication(Connection connection, String tenant, String index, Instant retired)
+            throws Exception {
         // Same PG-only ledger shape as SnapshotPinReleaseFenceIntegrationTest; no provider calls.
         String job = index + "-job";
         String schema = "a".repeat(64);
@@ -88,9 +128,9 @@ class JdbcNativeIndexRetirementDiscoveryTest {
         execute(connection, """
                 INSERT INTO index_descriptors (tenant_id,index_id,index_name,catalog_name,schema_name,table_name,
                      column_names,index_type,properties,state,generation,build_snapshot_id,created_at,updated_at)
-                VALUES (?,?,?,'lake','raw','items','["body"]'::jsonb,'INVERTED','{}'::jsonb,'DROPPED',0,
+                VALUES (?,?,?,'lake','raw','items','["body"]'::jsonb,'INVERTED','{}'::jsonb,?,0,
                         'snapshot-a',?,?)
-                """, tenant, index, index, NOW, NOW);
+                """, tenant, index, index, retired == null ? "READY" : "DROPPED", NOW, NOW);
         execute(connection, """
                 INSERT INTO artifact_build_jobs (tenant_id,job_id,artifact_id,artifact_type,staging_generation,
                      source_id,source_snapshot,staging_uri,format_id,format_major,format_minor,schema_sha256,
@@ -110,8 +150,9 @@ class JdbcNativeIndexRetirementDiscoveryTest {
                      format_id,format_major,format_minor,schema_sha256,writer_build_id,object_count,row_count,
                      total_bytes,manifest_sha256,publication_epoch,state,published_at,retired_at,retirement_reason)
                 VALUES (?,0,'lake.raw.items','snapshot-a','TEXT_INDEX','pangrova.bm25.segment',1,0,?,'writer-a',
-                        1,1,1,?,1,'RETIRED',?,?,'superseded')
-                """, index, schema, manifest, NOW, retired);
+                        1,1,1,?,1,?,?,?,?)
+                """, index, schema, manifest, retired == null ? "ACTIVE" : "RETIRED", NOW, retired,
+                retired == null ? null : "superseded");
         execute(connection, """
                 INSERT INTO artifact_build_pages (tenant_id,job_id,page_id,stage_id,partition_id,page_ordinal,
                      page_kind,state,next_available_at,max_attempts,created_at,updated_at,

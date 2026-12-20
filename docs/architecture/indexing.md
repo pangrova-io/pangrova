@@ -598,8 +598,8 @@ delta matching both inventories and published base coverage. Iceberg uses its
 immutable physical file values.
 
 For Iceberg tables with original publication receipts, automatic scalar
-refresh can reuse the entire previous generation's file mappings after one
-direct append. Enable `indexing.consistency.auto-rebuild-enabled` to run
+refresh can reuse the previous generation's file mappings across successive
+appends. Enable `indexing.consistency.auto-rebuild-enabled` to run
 the periodic refresh. The previous index must be READY and fully cover its
 original snapshot. Both SDK snapshots must share the same physical table,
 field namespace and schema, have no delete manifests, and prove the same
@@ -607,8 +607,10 @@ number of data files as their exact selected inventories. Every original
 Parquet file must retain its row count, size, storage revision and checksum.
 The service builds new artifacts only for added files and publishes the
 complete successor generation. A changed object version at the same path,
-a skipped generation or a different operation disqualifies reuse. A full
-replacement still requires independent source authorization.
+a missing parent, a schema change or a non-append operation disqualifies
+reuse. Each parent link must account for a positive number of added files.
+The check reads the selected metadata and follows at most one link per
+added file. A full replacement still requires independent source authorization.
 
 Paimon permits append-only reuse only with both
 exact selected raw snapshots, the same physical owner, schema ID, declaration
@@ -682,6 +684,30 @@ a path copied into a later generation. Unknown legacy layouts, changed roots or
 scope mismatches retain their durable receipt for explicit reconciliation.
 Quiesce old scalar writers before applying V129; path-fenced writes require
 READ COMMITTED isolation so absence is checked against fresh metadata.
+
+### Native text and vector artifact retirement
+
+The Coordinator needs a separately signed retirement role for the tenant
+and storage root that produced the index. Supply all three deployment
+arguments together, `--native-index-retirement-trust-key`,
+`--native-index-retirement-release` and `--native-index-retirement-settings`.
+The signed configuration binds the storage route and the retirement
+credential reference. Keep this credential separate from the Worker read
+credential. On versioned S3, scope it to read and delete specific versions
+under the original artifact prefix.
+
+`DROP INDEX` retires the active Native manifest in the same transaction as
+the descriptor. Existing readers keep their original pins. After the
+grace period, the collector matches the retired generation to
+the original published job and snapshot pin. An outstanding reader blocks
+reclamation. Each pass examines at most eight publications and four
+outputs per publication. It records absence for the exact version of each
+object, preserving newer versions at the same key. A subsequent pass can
+seal the job only after confirming the published object count, total bytes
+and all version receipts. Intermediate work files such as BM25 statistics
+shards are outside the published manifest totals. They still require their
+own exact deletion receipts. A successful SQL drop alone cannot establish
+physical removal.
 
 ### Scalar failure and recovery
 

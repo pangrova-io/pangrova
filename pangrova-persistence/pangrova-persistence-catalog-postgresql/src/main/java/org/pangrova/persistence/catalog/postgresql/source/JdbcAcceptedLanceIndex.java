@@ -118,23 +118,24 @@ final class JdbcAcceptedLanceIndex {
                     AND p.manifest_relative_path=? AND p.manifest_size=? AND p.schema_sha256=?
                     AND ordinary_remapped_btree_parent(p)
                 """)) {
-            statement.setString(1, source.membershipId());
-            statement.setString(2, key.tenant());
-            statement.setString(3, key.table().schema());
-            statement.setString(4, key.table().table());
-            statement.setString(5, source.tableId());
-            statement.setLong(6, source.version());
-            statement.setString(7, source.exactRevisionScopeSha256());
-            statement.setString(8, field.orElse(null));
-            statement.setString(9, source.deployment().catalog());
-            statement.setString(10, source.deployment().incarnation());
-            statement.setLong(11, source.acceptedOriginRevision());
-            statement.setString(12, source.datasetUri());
-            statement.setLong(13, source.generation());
-            statement.setBytes(14, source.manifestSha256());
-            statement.setString(15, source.manifestRelativePath());
-            statement.setLong(16, source.manifestSize());
-            statement.setBytes(17, source.schemaSha256());
+            int index = 1;
+            statement.setString(index++, source.membershipId());
+            statement.setString(index++, key.tenant());
+            statement.setString(index++, key.table().schema());
+            statement.setString(index++, key.table().table());
+            statement.setString(index++, source.tableId());
+            statement.setLong(index++, source.version());
+            statement.setString(index++, source.exactRevisionScopeSha256());
+            statement.setString(index++, field.orElse(null));
+            statement.setString(index++, source.deployment().catalog());
+            statement.setString(index++, source.deployment().incarnation());
+            statement.setLong(index++, source.acceptedOriginRevision());
+            statement.setString(index++, source.datasetUri());
+            statement.setLong(index++, source.generation());
+            statement.setBytes(index++, source.manifestSha256());
+            statement.setString(index++, source.manifestRelativePath());
+            statement.setLong(index++, source.manifestSize());
+            statement.setBytes(index, source.schemaSha256());
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
                 var roster = decodeRemappedRoster(rows.getString("roster"));

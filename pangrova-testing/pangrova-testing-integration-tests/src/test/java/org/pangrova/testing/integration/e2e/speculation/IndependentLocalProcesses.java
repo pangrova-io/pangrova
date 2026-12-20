@@ -114,6 +114,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean exactParquetCheckpoints;
     private long artifactTenantBytes;
     private String indexReadCredential;
+    private String indexRetirementCredential;
     private Path ossQualificationCa;
     private Path externalRegistrationTrustStore;
     private Path externalReaderCa;
@@ -1064,6 +1065,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             throw new IllegalStateException("Expected a new Worker on the original index inventory");
         }
         coordinatorReleaseArguments = roles.coordinatorArguments(current);
+        indexRetirementCredential = deployment.retirementCredential().orElse(null);
         enrollOrdinaryWorkers();
     }
 
@@ -2436,6 +2438,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if ("coordinator".equals(name) || externalReaderCa != null && name.equals(workerId(1))) {
             builder.environment().putAll(externalRegistrationEnvironment);
         }
+        builder.environment().remove(NativeIndexFixture.RETIREMENT);
+        if ("coordinator".equals(name) && indexRetirementCredential != null) {
+            builder.environment().put(NativeIndexFixture.RETIREMENT, indexRetirementCredential);
+        }
         if (stageStorage != null) {
             stageStorage.configureEnvironment(builder.environment());
             if (name.startsWith(nodeName + "-worker-")) {
@@ -2529,6 +2535,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 coordinatorJdbcUrl(), security.hostLdapUrl(), indexing,
                 artifactRoot == null ? workspace.resolve("indexes") : artifactRoot)
                 + (functions.configForPlugin("ai-inference").isEmpty() ? "" : "embedding.enabled: true\n")
+                + (indexRetirementCredential == null ? ""
+                        : "indexing.gc.interval-minutes: 1\nindexing.gc.grace-period-minutes: 0\n")
                 + (automaticScalarRefresh ? "indexing.consistency.auto-rebuild-enabled: true\n"
                         + "indexing.consistency.check-interval-minutes: 1\n" : "")
                 + (indexing && !functions.configForPlugin("ai-inference").isEmpty()

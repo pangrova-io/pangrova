@@ -22,7 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class IcebergRetainedScalarAppendTest {
     @Test
-    void onlyAdjacentAppendOfTheSameSchemaAndDeleteFreeInventoriesQualifies() throws Exception {
+    void onlyCompleteAppendAncestryOfTheSameSchemaAndDeleteFreeInventoriesQualifies() throws Exception {
         try (var catalog = new InMemoryCatalog()) {
             catalog.initialize("scalar", Map.of("warehouse", "s3://fixture/warehouse"));
             catalog.createNamespace(Namespace.of("db"));
@@ -36,11 +36,18 @@ class IcebergRetainedScalarAppendTest {
             assertThat(IcebergRetainedScalarAppend.appendedTo(table, initial, 1, 2)).isTrue();
             assertThat(IcebergRetainedScalarAppend.appendedTo(table, initial, 1, 3)).isFalse();
             long third = append(table, "c");
-            assertThat(IcebergRetainedScalarAppend.appendedTo(table, initial, 1, 3)).isFalse();
+            assertThat(IcebergRetainedScalarAppend.appendedTo(table, initial, 1, 3)).isTrue();
+            assertThat(IcebergRetainedScalarAppend.appendedTo(table, initial, 2, 3)).isFalse();
+            assertThat(IcebergRetainedScalarAppend.appendedTo(table, second, 1, 3)).isFalse();
+            assertThat(IcebergRetainedScalarAppend.appendedTo(table, Long.MAX_VALUE, 1, 3)).isFalse();
             assertThat(IcebergRetainedScalarAppend.appendedTo(table, second, 2, 3)).isTrue();
+            table.expireSnapshots().expireSnapshotId(second).cleanExpiredFiles(false).commit();
+            assertThat(table.snapshot(second)).isNull();
+            assertThat(IcebergRetainedScalarAppend.appendedTo(table, initial, 1, 3)).isFalse();
             table.updateSchema().addColumn("extra", Types.IntegerType.get()).commit();
             append(table, "d");
             assertThat(IcebergRetainedScalarAppend.appendedTo(table, third, 3, 4)).isFalse();
+            assertThat(IcebergRetainedScalarAppend.appendedTo(table, initial, 1, 4)).isFalse();
             table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
                     .withPath(table.location() + "/data/del.parquet").withRecordCount(1)
                     .withFileSizeInBytes(64).build()).commit();

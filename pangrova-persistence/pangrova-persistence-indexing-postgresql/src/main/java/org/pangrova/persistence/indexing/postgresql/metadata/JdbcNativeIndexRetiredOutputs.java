@@ -275,6 +275,8 @@ final class JdbcNativeIndexRetiredOutputs {
     /**
      * Seal the original published job only after every immutable member has
      * a committed provider observation and the original manifest totals agree.
+     * Publication excludes intermediate WORK_UNIT objects from its totals, but
+     * retirement requires a version receipt for those objects too.
      * This does not release the pin or delete any metadata.
      */
     static boolean sealRetirement(Connection connection, NativeRetiredPublication publication, Instant now,
@@ -293,9 +295,10 @@ final class JdbcNativeIndexRetiredOutputs {
                   AND j.published_object_count>0 AND j.published_total_bytes>0
                   AND EXISTS (SELECT 1 FROM artifact_build_outputs o
                       WHERE o.tenant_id=j.tenant_id AND o.job_id=j.job_id
-                      HAVING COUNT(*)=j.published_object_count AND SUM(o.size_bytes)=j.published_total_bytes
+                      HAVING COUNT(*) FILTER (WHERE o.object_scope<>'WORK_UNIT')=j.published_object_count
+                         AND SUM(o.size_bytes) FILTER (WHERE o.object_scope<>'WORK_UNIT')=j.published_total_bytes
                          AND COUNT(*) FILTER (WHERE o.native_index_reclaimed_at IS NOT NULL
-                              AND o.exact_revision_version IS NOT NULL)=j.published_object_count)
+                              AND o.exact_revision_version IS NOT NULL)=COUNT(*))
                 """)) {
             org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant(update, 1, now);
             update.setString(2, publication.tenantId());

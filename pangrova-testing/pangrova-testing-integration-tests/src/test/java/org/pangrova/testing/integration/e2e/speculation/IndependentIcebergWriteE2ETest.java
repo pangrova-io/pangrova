@@ -268,9 +268,15 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                         sql.execute("INSERT INTO lake.db.docs VALUES (11)");
                         var next = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                         var files = verifySdk(endpoint, catalog.properties(), next, 7L, 9L, 11L);
-                        refresh.verify(sql, next.identity().snapshot(), files);
+                        var second = refresh.verify(sql, next.identity().snapshot(), files, 11);
                         verifySql(sql, "", 7L, 9L, 11L);
                         verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
+                        sql.execute("INSERT INTO lake.db.docs VALUES (13)");
+                        var last = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                        var latest = verifySdk(endpoint, catalog.properties(), last, 7L, 9L, 11L, 13L);
+                        second.verify(sql, last.identity().snapshot(), latest, 13);
+                        verifySql(sql, "", 7L, 9L, 11L, 13L);
+                        verifySql(sql, " FOR VERSION AS OF " + next.identity().snapshot(), 7L, 9L, 11L);
                         return;
                     }
                     verifySql(sql, "", 7L, 9L);

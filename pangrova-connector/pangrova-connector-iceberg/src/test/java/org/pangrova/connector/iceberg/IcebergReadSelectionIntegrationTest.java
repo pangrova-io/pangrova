@@ -439,6 +439,36 @@ class IcebergReadSelectionIntegrationTest {
     }
 
     @Test
+    void retiringAnOriginalGenerationCannotPurgeALaterSnapshotAfterRollback() throws Exception {
+        try (var catalog = catalog()) {
+            String name = "retained_after_rollback";
+            var table = create(catalog, name);
+            write(table, 2);
+            long original = table.currentSnapshot().snapshotId();
+            var metadata = new IcebergMetadata(catalog, "bound");
+            var key = new SchemaTableName("db", name);
+            var allocation = metadata.getTableIdentity(SESSION, metadata.getTableHandle(SESSION, key)).orElseThrow();
+            write(table, 3);
+            long later = table.currentSnapshot().snapshotId();
+            table.manageSnapshots().rollbackTo(original).commit();
+            var current = metadata.getTableHandle(SESSION, key);
+            assertThat(metadata.getTableIdentity(SESSION, current)).contains(allocation);
+            assertThat(bind(metadata, name).snapshotId()).hasValue(original);
+            assertThatThrownBy(() -> metadata.retireMaterializationOutput(
+                    SESSION, current, allocation, java.util.OptionalLong.of(original)))
+                    .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                    .hasMessageContaining("changed before retirement");
+            var retained = catalog.loadTable(TableIdentifier.of("db", name));
+            assertThat(retained.refs().keySet()).containsExactly("main");
+            assertThat(retained.currentSnapshot().snapshotId()).isEqualTo(original);
+            assertThat(retained.snapshot(later)).isNotNull();
+            try (var files = retained.newScan().useSnapshot(later).planFiles()) {
+                assertThat(files).hasSize(2);
+            }
+        }
+    }
+
+    @Test
     void refsBindingPinsMetadataObjectAcrossReferenceChanges() throws Exception {
         try (var catalog = catalog()) {
             Table table = create(catalog, "reference_rows");

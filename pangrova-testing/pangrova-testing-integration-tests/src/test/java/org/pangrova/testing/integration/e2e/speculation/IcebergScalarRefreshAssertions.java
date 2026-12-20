@@ -12,6 +12,7 @@ import java.net.URI;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -20,9 +21,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /** Match each active mapping to an independent SDK file and the actual immutable MinIO artifact. */
-record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Generation initial) {
+record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<String, Generation> generations) {
     private static final String BUCKET = "fixture-bucket";
     private static final String PREFIX = "warehouse/indexes/";
+
+    private static final List<String> TYPES = List.of("BLOOM_FILTER", "HASH", "BTREE", "BITMAP");
 
     private record Artifact(String uri, String digest, String version, String snapshot, long rows) {}
 
@@ -30,27 +33,41 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Generat
 
     static IcebergScalarRefreshAssertions build(DataSource database, Statement sql, URI endpoint,
             long snapshot, Map<String, Long> files) throws Exception {
-        new IcebergScalarCompactionAssertions(database, sql).build("idx_append", "BLOOM_FILTER", snapshot);
-        var original = published(database, endpoint, snapshot, files);
-        assertThat(original).isNotNull();
-        assertThat(original.files()).hasSize(1);
-        return new IcebergScalarRefreshAssertions(database, endpoint, original);
+        var builder = new IcebergScalarCompactionAssertions(database, sql);
+        var original = new HashMap<String, Generation>();
+        for (var type : TYPES) {
+            if ("BTREE".equals(type)) {
+                var denied = org.junit.jupiter.api.Assertions.assertThrows(SQLException.class,
+                        () -> sql.execute("CREATE INDEX " + name(type) + " ON lake.db.docs (id) USING BTREE"));
+                assertThat(denied.getMessage()).contains("METADATA-0013", "native MIN_MAX");
+                sql.execute("CREATE INDEX " + name(type) + " ON lake.db.docs (id) USING BTREE FORCE");
+                builder.verifyBuild(name(type), snapshot);
+            } else {
+                builder.build(name(type), type, snapshot);
+            }
+            var generation = published(database, endpoint, snapshot, files, type);
+            assertThat(generation).isNotNull();
+            assertThat(generation.files()).hasSize(1);
+            original.put(type, generation);
+        }
+        return verified(database, endpoint, original);
     }
 
-    void verify(Statement sql, long snapshot, Map<String, Long> files) throws Exception {
-        var refreshed = await("same scalar index on appended snapshot").atMost(150, TimeUnit.SECONDS)
-                .pollInterval(1, TimeUnit.SECONDS)
-                .until(() -> published(database, endpoint, snapshot, files), Objects::nonNull);
-        assertThat(refreshed.id()).isEqualTo(initial.id());
-        assertThat(refreshed.number()).isEqualTo(initial.number() + 1);
-        assertThat(refreshed.manifest()).isNotEqualTo(initial.manifest());
-        assertThat(refreshed.files()).hasSize(2).containsAllEntriesOf(initial.files());
-        var delta = new HashMap<>(refreshed.files());
-        delta.keySet().removeAll(initial.files().keySet());
-        var added = delta.values().iterator().next();
-        assertThat(added.snapshot()).isEqualTo(Long.toString(snapshot));
-        assertThat(added.uri()).contains("/g" + refreshed.number() + "/");
-        for (long id : new long[]{9, 11, 19}) {
+    private static String name(String type) {
+        return "idx_append_" + type.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    IcebergScalarRefreshAssertions verify(Statement sql, long snapshot, Map<String, Long> files, long newest)
+            throws Exception {
+        var generationsAfter = new HashMap<String, Generation>();
+        for (var type : TYPES) {
+            var next = await("refreshed " + type + " snapshot " + snapshot).atMost(150, TimeUnit.SECONDS)
+                    .pollInterval(1, TimeUnit.SECONDS)
+                    .until(() -> published(database, endpoint, snapshot, files, type), Objects::nonNull);
+            verifyIncrement(generations.get(type), next, snapshot);
+            generationsAfter.put(type, next);
+        }
+        for (long id : new long[]{9, newest, 19}) {
             try (var rows = sql.executeQuery("SELECT id FROM lake.db.docs WHERE id=" + id)) {
                 if (id != 19) {
                     assertThat(rows.next()).isTrue();
@@ -59,14 +76,45 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Generat
                 assertThat(rows.next()).isFalse();
             }
         }
+        return verified(database, endpoint, generationsAfter);
+    }
+
+    private static void verifyIncrement(Generation initial, Generation refreshed, long snapshot) {
+        assertThat(refreshed.id()).isEqualTo(initial.id());
+        assertThat(refreshed.number()).isEqualTo(initial.number() + 1);
+        assertThat(refreshed.manifest()).isNotEqualTo(initial.manifest());
+        assertThat(refreshed.files()).hasSize(initial.files().size() + 1)
+                .containsAllEntriesOf(initial.files());
+        var delta = new HashMap<>(refreshed.files());
+        delta.keySet().removeAll(initial.files().keySet());
+        var added = delta.values().iterator().next();
+        assertThat(added.snapshot()).isEqualTo(Long.toString(snapshot));
+        assertThat(added.uri()).contains("/g" + refreshed.number() + "/");
         LoggerFactory.getLogger(IcebergScalarRefreshAssertions.class).info(
                 "Iceberg index={} snapshot={} generation={} prior={} manifest={} reused={} added={}",
                 refreshed.id(), snapshot, refreshed.number(), initial.manifest(), refreshed.manifest(),
                 initial.files().values().iterator().next().digest(), added.digest());
     }
 
-    private static Generation published(DataSource db, URI endpoint, long snapshot, Map<String, Long> files)
-            throws SQLException {
+    private static IcebergScalarRefreshAssertions verified(DataSource db, URI endpoint,
+            Map<String, Generation> current) {
+        var artifacts = current.values().stream().flatMap(g -> g.files().values().stream()).toList();
+        assertThat(current.values()).extracting(Generation::id).doesNotHaveDuplicates();
+        assertThat(artifacts).extracting(Artifact::uri).doesNotHaveDuplicates();
+        try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                        AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
+            var versions = objects.listObjectVersions(r -> r.bucket(BUCKET)
+                    .prefix(PREFIX).maxKeys(artifacts.size() + 1));
+            assertThat(versions.isTruncated()).isFalse();
+            assertThat(versions.versions()).hasSize(artifacts.size());
+            assertThat(versions.deleteMarkers()).isEmpty();
+        }
+        return new IcebergScalarRefreshAssertions(db, endpoint, Map.copyOf(current));
+    }
+
+    private static Generation published(DataSource db, URI endpoint, long snapshot, Map<String, Long> files,
+            String type) throws SQLException {
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT d.index_id,d.generation,g.manifest_sha256,g.object_count,g.row_count AS total_rows,
                        m.data_file_path,m.index_file_path,m.checksum,m.index_size_bytes,m.row_count,m.snapshot_token
@@ -74,12 +122,14 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Generat
                 JOIN index_file_mappings m USING (index_id,generation)
                 JOIN index_scalar_snapshot_pins p USING (index_id,generation)
                 JOIN iceberg_catalog_publications a ON a.fingerprint=p.iceberg_fingerprint
-                WHERE d.index_name='idx_append' AND d.catalog_name='lake' AND d.schema_name='db'
+                WHERE d.index_name=? AND d.index_type=? AND d.catalog_name='lake' AND d.schema_name='db'
                   AND d.table_name='docs' AND d.state='READY' AND g.state='ACTIVE'
                   AND g.source_snapshot=? AND a.snapshot_id=?
                 """)) {
-            query.setString(1, Long.toString(snapshot));
-            query.setLong(2, snapshot);
+            query.setString(1, name(type));
+            query.setString(2, type);
+            query.setString(3, Long.toString(snapshot));
+            query.setLong(4, snapshot);
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) return null;
                 var id = rows.getString("index_id");
@@ -108,10 +158,6 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Generat
                                 rows.getString("snapshot_token"), rows.getLong("row_count")))).isNull();
                     } while (rows.next());
                     assertThat(artifacts.keySet()).isEqualTo(files.keySet());
-                    var versions = objects.listObjectVersions(r -> r.bucket(BUCKET).prefix(PREFIX).maxKeys(8));
-                    assertThat(versions.isTruncated()).isFalse();
-                    assertThat(versions.versions()).hasSize(files.size());
-                    assertThat(versions.deleteMarkers()).isEmpty();
                 }
                 return new Generation(id, number, manifest, Map.copyOf(artifacts));
             }

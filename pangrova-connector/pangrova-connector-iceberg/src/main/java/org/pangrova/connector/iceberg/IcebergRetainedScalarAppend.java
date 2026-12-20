@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.DataOperations;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.pangrova.connector.api.index.SnapshotDataFile;
@@ -10,14 +11,16 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 /** Pairwise evidence for the complete inventories already selected by the scalar refresh owner. */
 final class IcebergRetainedScalarAppend {
     private IcebergRetainedScalarAppend() {}
 
     static boolean deleteFree(Table table, int files) {
-        var snapshot = table.currentSnapshot();
+        return deleteFree(table, table.currentSnapshot(), files);
+    }
+
+    private static boolean deleteFree(Table table, Snapshot snapshot, int files) {
         return snapshot != null && snapshot.summary() != null
                 && Integer.toString(files).equals(snapshot.summary().get(SnapshotSummary.TOTAL_DATA_FILES_PROP))
                 && snapshot.deleteManifests(table.io()).isEmpty();
@@ -25,14 +28,38 @@ final class IcebergRetainedScalarAppend {
 
     static boolean appendedTo(Table table, long prior, int baseFiles, int totalFiles) {
         var snapshot = table.currentSnapshot();
-        if (totalFiles <= baseFiles || !deleteFree(table, totalFiles)
-                || !DataOperations.APPEND.equals(snapshot.operation())
-                || !Objects.equals(snapshot.parentId(), prior)) return false;
-        var parent = table.snapshot(prior);
-        return parent != null && parent.schemaId() != null && parent.schemaId().equals(snapshot.schemaId())
-                && snapshot.sequenceNumber() > parent.sequenceNumber()
-                && Integer.toString(totalFiles - baseFiles).equals(
-                        snapshot.summary().get(SnapshotSummary.ADDED_FILES_PROP));
+        if (baseFiles <= 0 || totalFiles <= baseFiles || !deleteFree(table, snapshot, totalFiles)) return false;
+        int remaining = totalFiles;
+        // Only follow links in the selected metadata. Each step must account for one or more
+        // newly selected files, bounding work by the delta without opening historical manifests.
+        while (remaining > baseFiles) {
+            if (snapshot.snapshotId() == prior || snapshot.parentId() == null || snapshot.schemaId() == null
+                    || !DataOperations.APPEND.equals(snapshot.operation())) return false;
+            var summary = snapshot.summary();
+            if (summary == null
+                    || !Integer.toString(remaining).equals(summary.get(SnapshotSummary.TOTAL_DATA_FILES_PROP))
+                    || !"0".equals(summary.getOrDefault(SnapshotSummary.DELETED_FILES_PROP, "0"))
+                    || !"0".equals(summary.getOrDefault(SnapshotSummary.ADDED_DELETE_FILES_PROP, "0"))
+                    || !"0".equals(summary.getOrDefault(SnapshotSummary.REMOVED_DELETE_FILES_PROP, "0"))) return false;
+            int added = addedFiles(summary.get(SnapshotSummary.ADDED_FILES_PROP));
+            if (added <= 0 || added > remaining - baseFiles) return false;
+            var parent = table.snapshot(snapshot.parentId());
+            if (parent == null || !snapshot.schemaId().equals(parent.schemaId())
+                    || snapshot.sequenceNumber() <= parent.sequenceNumber()) return false;
+            remaining -= added;
+            snapshot = parent;
+        }
+        return snapshot.snapshotId() == prior;
+    }
+
+    private static int addedFiles(String value) {
+        if (value == null) return 0;
+        try {
+            int count = Integer.parseInt(value);
+            return Integer.toString(count).equals(value) ? count : 0;
+        } catch (NumberFormatException invalid) {
+            return 0;
+        }
     }
 
     // The Coordinator already proved base coverage and selected both exact SDK inventories. Match the

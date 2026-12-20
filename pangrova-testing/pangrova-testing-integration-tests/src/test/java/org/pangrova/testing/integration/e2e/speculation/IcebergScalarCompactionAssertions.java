@@ -12,6 +12,10 @@ import static org.awaitility.Awaitility.await;
 record IcebergScalarCompactionAssertions(DataSource database, Statement sql) {
     String build(String name, String type, long snapshot) throws Exception {
         sql.execute("CREATE INDEX " + name + " ON lake.db.docs (id) USING " + type);
+        return verifyBuild(name, snapshot);
+    }
+
+    String verifyBuild(String name, long snapshot) throws Exception {
         var fingerprint = await("published scalar index " + name).atMost(60, TimeUnit.SECONDS)
                 .until(() -> publication(name, snapshot), java.util.Objects::nonNull);
         org.slf4j.LoggerFactory.getLogger(IcebergScalarCompactionAssertions.class).info(
