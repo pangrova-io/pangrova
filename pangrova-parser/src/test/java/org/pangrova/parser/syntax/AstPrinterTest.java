@@ -194,6 +194,18 @@ class AstPrinterTest {
     void printIndexLifecycleStatements() {
         assertRoundTrip("CREATE INDEX idx1 ON t1 (name) USING BLOOM_FILTER");
         assertRoundTrip("DROP INDEX idx1 ON t1");
+        assertRoundTrip("ALTER INDEX idx1 ON t1 REBUILD");
+        assertRoundTrip("ALTER INDEX by_id ON lake.db.t1 REBUILD WITH ('storage'='format','snapshot'='3')");
+    }
+
+    @Test
+    void duplicateIndexOptionsCannotChangeTheStorageNamespaceOrSnapshot() {
+        for (var ddl : java.util.List.of("ALTER INDEX by_id ON t REBUILD",
+                "CREATE INDEX by_id ON t (id) USING BTREE")) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> parser.parse(ddl
+                    + " WITH ('storage'='format','snapshot'='3','snapshot'='4')"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Duplicate index property");
+        }
     }
 
     // ── CALL ──

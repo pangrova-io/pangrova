@@ -182,9 +182,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
             long snapshot = formatSnapshot(stmt, indexType, columns);
             var publication = new OfficialIndexPublicationExecutor(deps.catalogRegistry(), accessControl)
                     .publishFormat(context, tableRef, snapshot, columns.get(0), stmt.indexName(), indexType);
-            return List.of(TypedRow.builder().putString("index_name", stmt.indexName())
-                    .putString("state", "PUBLISHED").putRaw("source_snapshot", snapshot)
-                    .putRaw("published_snapshot", publication.reference().version()).build());
+            return formatResult(stmt.indexName(), snapshot, publication.reference().version());
         }
         IndexDdlValidation.checkNativeCapabilityOverlap(
                 tableRef.catalog(), columns, indexType, stmt.force(), accessors);
@@ -218,10 +216,21 @@ public final class IndexDdlExecutor implements AutoCloseable {
     }
 
     static long formatSnapshot(CreateIndexStatement statement, IndexType type, List<String> columns) {
-        var options = statement.properties();
         if (!Set.of(IndexType.BTREE, IndexType.INVERTED, IndexType.VECTOR).contains(type)
-                || columns.size() != 1 || statement.ifNotExists() || statement.force()
-                || !"format".equals(options.get("storage")) || !options.keySet().equals(Set.of("storage", "snapshot"))
+                || columns.size() != 1 || statement.ifNotExists() || statement.force()) {
+            throw new IllegalArgumentException("Expected a supported format index, one field and an exact snapshot");
+        }
+        return formatSnapshot(statement.properties());
+    }
+
+    private static List<TypedRow> formatResult(String index, long source, long published) {
+        return List.of(TypedRow.builder().putString("index_name", index)
+                .putString("state", "PUBLISHED").putRaw("source_snapshot", source)
+                .putRaw("published_snapshot", published).build());
+    }
+
+    static long formatSnapshot(Map<String, String> options) {
+        if (!"format".equals(options.get("storage")) || !options.keySet().equals(Set.of("storage", "snapshot"))
                 || !options.get("snapshot").matches("[1-9][0-9]{0,18}")) {
             throw new IllegalArgumentException("Expected a supported format index, one field and an exact snapshot");
         }
@@ -386,6 +395,12 @@ public final class IndexDdlExecutor implements AutoCloseable {
         requireTenantId(tenantId);
         QualifiedTableName tableRef = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
         checkAccess(tableRef, user, true);
+        if (!stmt.properties().isEmpty()) {
+            long snapshot = formatSnapshot(stmt.properties());
+            var publication = new OfficialIndexPublicationExecutor(deps.catalogRegistry(), accessControl)
+                    .rebuildFormat(context, tableRef, snapshot, stmt.indexName());
+            return formatResult(stmt.indexName(), snapshot, publication.reference().version());
+        }
         IndexDescriptor target = findRebuildableIndex(
                 tableRef, stmt.indexName(), tenantId);
         var session = SessionContextConverter.toConnectorSession(context, tableRef.catalog(), tableRef.schema());

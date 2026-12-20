@@ -7,6 +7,14 @@ import com.sun.net.httpserver.HttpHandler;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableException;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.v2.CapabilityDescriptor;
+import org.pangrova.protocol.v2.CapabilityKind;
+import org.pangrova.protocol.v2.CapabilityLimits;
+import org.pangrova.protocol.v2.ExecutionMode;
+import org.pangrova.protocol.v2.ExecutionPlacement;
+import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -59,6 +67,7 @@ import org.pangrova.protocol.catalog.enums.LanceBlobRetirementState;
 
 /** Real loopback metadata transport; the authority/SDK inventory are recording fixtures, not Native execution. */
 class LanceBlobStageDispatcherTest {
+    private static final long INPUT_BYTES = 4096;
     private static final String INTENT = "4a".repeat(32);
     private static final String MANIFEST = "_pangrova/prepared/" + INTENT + ".manifest";
     private static final UUID TX = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
@@ -208,15 +217,34 @@ class LanceBlobStageDispatcherTest {
             var observerTarget = candidateObserver(observer);
             assertThat(dispatcher.reconcileRetirement(reservation, execution, () -> {})).isEmpty();
             assertThat(calls).isEmpty();
-            var first = dispatcher.complete(reservation, GRANT, execution, () -> endpoint, observerTarget, () -> {});
+            var disabled = stageWorker("disabled", observerEndpoint.getPort(), 0);
+            var small = stageWorker("small", 8081, INPUT_BYTES - 1);
+            var eligible = stageWorker("stage", endpoint.getPort(), INPUT_BYTES);
+            var alias = TestWorkerInfoBuilder.active("alias", "127.0.0.1", observerEndpoint.getPort(), 9090,
+                    eligible.workerExecutionIdentity());
+            var sameEndpoint = stageWorker("same-port", endpoint.getPort(), 0);
+            for (var unavailable : List.of(
+                    List.of(disabled, small, eligible.withHealthState(HealthState.DECOMMISSIONING)),
+                    List.of(eligible), List.of(eligible, disabled.withHealthState(HealthState.DECOMMISSIONING)),
+                    List.of(eligible, alias), List.of(eligible, sameEndpoint))) {
+                assertThatThrownBy(() -> dispatcher.completePublication(reservation, GRANT, execution,
+                        bytes -> WorkerNativeDatasetControl.selectBlobStageProducer(unavailable, bytes),
+                        observerTarget, () -> {})).isInstanceOf(NativeDatasetWorkerUnavailableException.class);
+                assertThat(authority.issues).isZero();
+                assertThat(calls).isEmpty();
+            }
+            // Only the producer needs the Arrow input cache, an independent observer can have it disabled.
+            var first = dispatcher.complete(reservation, GRANT, execution,
+                    bytes -> WorkerNativeDatasetControl.selectBlobStageProducer(
+                            List.of(disabled, small, eligible), bytes), observerTarget, () -> {});
             assertThat(first).isEmpty();
             assertThat(authority.issues).isEqualTo(1);
             var second = dispatcher.prepare(reservation, GRANT, execution,
-                    () -> { throw new AssertionError("original Worker must be reused"); }, () -> {});
+                    bytes -> { throw new AssertionError("original Worker must be reused"); }, () -> {});
             assertThat(second.orElseThrow().evidence().inventory()).isEqualTo(inventory());
             assertThat(authority.observations).isEqualTo(1);
             assertThat(dispatcher.prepare(reservation, GRANT, execution,
-                    () -> { throw new AssertionError("durable stage inventory must be reopened"); }, () -> {}))
+                    bytes -> { throw new AssertionError("durable stage inventory must be reopened"); }, () -> {}))
                     .isPresent();
             assertThat(calls).containsExactly(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE);
@@ -303,7 +331,7 @@ class LanceBlobStageDispatcherTest {
             ackUnavailable.set(true);
             int attemptsBeforeReplay = retireAcks.get();
             assertThat(dispatcher.complete(reservation, GRANT, execution,
-                    () -> { throw new AssertionError("Candidate recovery must not schedule another Worker"); },
+                    bytes -> { throw new AssertionError("Candidate recovery must not schedule another Worker"); },
                     ignored -> { throw new AssertionError("Candidate must reuse its independent observation"); },
                     () -> {})).contains(observed);
             assertThat(retireAcks.get() - attemptsBeforeReplay).isEqualTo(2);
@@ -312,7 +340,7 @@ class LanceBlobStageDispatcherTest {
             assertThat(candidateRequests).hasSize(1);
             ackUnavailable.set(false);
             assertThat(dispatcher.completePublication(reservation, GRANT, execution,
-                    () -> { throw new AssertionError("Retired candidate must not schedule another Worker"); },
+                    bytes -> { throw new AssertionError("Retired candidate must not schedule another Worker"); },
                     ignored -> { throw new AssertionError("Retired candidate must reuse its observation"); },
                     () -> {})).hasValueSatisfying(prepared -> {
                         assertThat(prepared.rows()).isEqualTo(observed.getRows());
@@ -336,8 +364,35 @@ class LanceBlobStageDispatcherTest {
         assertThat(WorkerNativeDatasetControl.selectIndependentObserver(List.of(initial, second, third, draining), producer))
                 .isEqualTo(next);
         assertThat(WorkerNativeDatasetControl.selectIndependentObserver(List.of(second, third), producer)).isEqualTo(next);
+        var duplicate = TestWorkerInfoBuilder.active("duplicate", "host-a", 8080, 9090,
+                second.workerExecutionIdentity());
+        assertThatThrownBy(() -> WorkerNativeDatasetControl.selectIndependentObserver(
+                List.of(initial, duplicate, second), producer))
+                .isInstanceOf(NativeDatasetWorkerUnavailableException.class);
         assertThatThrownBy(() -> WorkerNativeDatasetControl.selectIndependentObserver(List.of(initial, draining), producer))
                 .isInstanceOf(NativeDatasetWorkerUnavailableException.class);
+    }
+
+    private static WorkerInfo stageWorker(String id, int port, long capacity) {
+        var inventory = TestWorkerInfoBuilder.canonicalInventory().toBuilder();
+        // The function exporter has no local cache. A cache-enabled Worker also
+        // registers the overlay descriptor before it can advertise a ceiling.
+        if (capacity > 0) {
+            inventory.addCapabilities(CapabilityDescriptor.newBuilder()
+                    .setRef(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef().toBuilder()
+                            .setImplementationBuildId("native-test"))
+                    .setKind(CapabilityKind.CAPABILITY_KIND_MATERIALIZER)
+                    .setPlacement(ExecutionPlacement.EXECUTION_PLACEMENT_NATIVE)
+                    .addExecutionModes(ExecutionMode.EXECUTION_MODE_BATCH)
+                    .setRequiredPrivilege("SELECT")
+                    .setLimits(CapabilityLimits.newBuilder().setMaxInputBytes(capacity).setMaxOutputBytes(capacity))
+                    .addSupportedArtifactFormats(BuiltInCapabilityCatalog.generatedValuesArtifactFormat()
+                            .toBuilder().setWriterBuildId("native-test")))
+                    .setImmutableArtifactCacheCapacityBytes(capacity);
+        }
+        return new WorkerInfo(id, "127.0.0.1", port, 9090, 0, HealthState.ACTIVE, MemoryPressure.NONE,
+                0.0, capacity == INPUT_BYTES ? 2 : 0, 1024L * 1024 * 1024, java.time.Instant.now(), 1.0, null, 2,
+                null, List.of(), null, inventory.build(), 0, TestWorkerInfoBuilder.executionIdentity(id));
     }
 
     private static SourcePublicationReservation reservation() {
@@ -392,7 +447,8 @@ class LanceBlobStageDispatcherTest {
                 SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected) {
             var wire = LanceBlobStageInputRequest.newBuilder().setPublicationIntentSha256(bytes(INTENT))
                     .setTransactionUuid(bytes("102030405060708090a0b0c0d0e0f001")).setTimestampNanos(1234567)
-                    .setStageBytes(expected.stageBytes()).setMetadataBytes(expected.metadataBytes()).setRows(4).build();
+                    .setStageBytes(expected.stageBytes()).setMetadataBytes(expected.metadataBytes())
+                    .setRows(4).setInputObjectBytes(INPUT_BYTES).build();
             return new InputRequest(
                     wire, reservation.base().datasetUri());
         }

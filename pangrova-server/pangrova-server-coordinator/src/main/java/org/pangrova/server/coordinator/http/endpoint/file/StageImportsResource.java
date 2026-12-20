@@ -40,13 +40,17 @@ public final class StageImportsResource {
     private final StageImportJobService service;
     private final TenantResolver tenants;
 
-    /** Only the existing governed composition is permitted to expose the public resource. */
+    /** Only governed imports or an explicitly enabled, fully qualified exact writer may serve clients. */
     public StageImportsResource(StageImportJobService service, TenantResolver tenants) {
         this.service = Objects.requireNonNull(service);
         if (!service.publicImportEnabled()) {
             throw new IllegalArgumentException("Private exact Stage cannot expose a public import resource");
         }
         this.tenants = Objects.requireNonNull(tenants);
+    }
+
+    StageImportJobService service() {
+        return service;
     }
 
     /** Creates an idempotent logical import intent; actual object reads happen on admitted Workers. */

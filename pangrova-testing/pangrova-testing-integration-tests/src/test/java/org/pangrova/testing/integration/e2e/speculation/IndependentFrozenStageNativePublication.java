@@ -3,7 +3,9 @@ package org.pangrova.testing.integration.e2e.speculation;
 import org.awaitility.Awaitility;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.common.client.stage.StageImportStatus;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StageImportState;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.config.file.FileStorageConfig;
@@ -50,6 +52,7 @@ final class IndependentFrozenStageNativePublication {
     static void exercise(Path root, IndependentStageStorage storage, IndependentLocalProcesses processes)
             throws Exception {
         processes.enableSecondTenant();
+        processes.enableInsertOnlyWriter(CATALOG, "records");
         processes.allowCatalog(CATALOG, "default");
         processes.configureStageStorage(storage);
         processes.enableOrdinaryWriteReceipts();
@@ -72,6 +75,9 @@ final class IndependentFrozenStageNativePublication {
         var keys = new FileCapabilityKeys(generation, Map.of(generation,
                 SecretReference.of("ENV", "PANGROVA_E2E_FILE_CAPABILITY_KEY")));
         var worker = processes.bindFrozenStageWorkers(root, keys, 1, 1 << 20);
+        // Only the first process holds the signed FILE role. The managed Blob write
+        // also needs an independent process to verify its published members.
+        processes.startSecondWorker();
         processes.enrollOrdinaryWorkers();
         long bootstrapCoordinator = processes.coordinatorPid();
         processes.bootCanonicalFrozenStageCoordinator(root);
@@ -90,7 +96,6 @@ final class IndependentFrozenStageNativePublication {
         var request = new StageImportRequest(UUID.randomUUID(), destination.stageId(), destination.tableId(),
                 StageSourceSelection.expectedExact(List.of(
                         new StageSourceSelection.Source(key, uploaded.versionId(), (long) input.length))));
-        processes.restartWithFrozenStageQualification(root);
         var db = processes.metadataDataSource();
         FrozenStageTerminalGate.Snapshot beforeTerminal;
         OutputObjects outputBeforeTerminal;
@@ -98,7 +103,12 @@ final class IndependentFrozenStageNativePublication {
             var pending = root.resolve("request.pending");
             JsonMapperFactory.shared().writeValue(pending.toFile(), request);
             Files.move(pending, root.resolve("request.json"), StandardCopyOption.ATOMIC_MOVE);
-            awaitSubmission(processes, root);
+            // The first admission must be through the installed JDBC client and the production main.
+            // The subsequent embedded restart independently replays that same request.
+            try (var connection = processes.openJdbc()) {
+                var imports = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).stageImports();
+                assertThat(imports.submitImport(request).importId()).isEqualTo(request.importId());
+            }
             beforeTerminal = gate.awaitCommittedBeforeTerminal(TIMEOUT);
             outputBeforeTerminal = observeOutputObjects(storage);
             // Kill, rather than drain, the Coordinator while only its terminal UPDATE is blocked.
@@ -114,6 +124,25 @@ final class IndependentFrozenStageNativePublication {
                         .flatMap(StageImportJobStore.Job::terminal).isPresent());
         var job = jobs.find(request.importId(), ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
         assertThat(job.orElseThrow().terminal()).contains(StageImportTerminal.PUBLISHED);
+        // The client exposes the admitted source manifest. The Native child publishes a
+        // separate output manifest, verified against the SDK snapshot and PG below.
+        var admitted = job.orElseThrow().manifest().orElseThrow();
+        var source = admitted.sources().get(0);
+        assertThat(source.immutableVersion()).isEqualTo(uploaded.versionId());
+        StageImportStatus observed;
+        try (var connection = processes.openJdbc()) {
+            var imports = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).stageImports();
+            observed = imports.status(request.importId());
+            assertThat(observed.state()).isEqualTo(StageImportState.PUBLISHED);
+            assertThat(observed.manifestSha256()).isEqualTo(admitted.sha256());
+            assertThat(imports.submitImport(request)).isEqualTo(observed);
+            assertThat(imports.sources(request.importId(), 1)).singleElement().satisfies(row -> {
+                assertThat(row.relativePath()).isEqualTo(key);
+                assertThat(row.sourceSha256()).isEqualTo(source.sha256());
+                assertThat(row.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(input));
+                assertThat(row.sizeBytes()).isEqualTo((long) input.length);
+            });
+        }
         var first = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
                 ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
         assertThat(first.version()).isEqualTo(beforeTerminal.version());
@@ -157,6 +186,25 @@ final class IndependentFrozenStageNativePublication {
         var replay = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
                 ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
         assertThat(replay).isEqualTo(first);
+        // The landing key now has a different head. All public clients must identify the original version.
+        var cli = processes.cliReceipt(List.of("--stage-import-action", "status",
+                "--stage-import-id", request.importId().toString()), false);
+        assertThat(JsonMapperFactory.shared().treeToValue(cli, StageImportStatus.class)).isEqualTo(observed);
+        try (var client = processes.coordinatorClientBuilder().build()) {
+            var page = client.stageImports().sourcePage(request.importId(), 0, 1);
+            assertThat(page.status()).isEqualTo(observed);
+            assertThat(page.nextOffset()).isNull();
+            assertThat(page.sources()).singleElement().satisfies(row -> {
+                assertThat(row.relativePath()).isEqualTo(key);
+                assertThat(row.sourceSha256()).isEqualTo(source.sha256());
+                assertThat(row.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(input));
+                assertThat(row.sizeBytes()).isEqualTo((long) input.length);
+            });
+        }
+        processes.verifyInstalledStagePublication(request.importId(), admitted.sha256(), key,
+                source.sha256(), Sha256Digests.sha256Hex(input), input.length);
+        assertThat(FrozenStagePublicationAssertions.observePublished(db, request.importId(),
+                ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER)).isEqualTo(first);
         requireExactBytes(storage, scope, input, replay);
         var reference = PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
                 root.resolve("reopened-stage-snapshot"), replay);
@@ -174,8 +222,11 @@ final class IndependentFrozenStageNativePublication {
         processes.command("CREATE TABLE " + table + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
                 + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", flight);
         OriginalBlobAdmissionEvidence.install(db);
-        processes.command("INSERT INTO " + table + " SELECT CAST(101 AS BIGINT), "
-                + "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))", flight);
+        // The same-tenant writer can publish a literal to this target. The SDK checks row 101 below.
+        try (var connection = processes.openInsertOnlyJdbc(); var writer = connection.createStatement()) {
+            writer.execute("INSERT INTO " + table + " SELECT CAST(101 AS BIGINT), "
+                    + "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))");
+        }
         var rejected = processes.executeSql("INSERT INTO " + table + " SELECT CAST(202 AS BIGINT), "
                 + "ROW(data => CAST(NULL AS VARBINARY), uri => 's3://unbound/object')", flight);
         assertThat(rejected.exitCode()).isNotZero();
@@ -235,6 +286,13 @@ final class IndependentFrozenStageNativePublication {
         var filters = new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(db);
         var masks = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(db);
         long held = filePins(db, fingerprint);
+        try (var connection = processes.openInsertOnlyJdbc(); var writer = connection.createStatement()) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.execute(sql))
+                    .isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining(org.pangrova.common.enums.PangrovaErrorCode.ACCESS_DENIED.getCode())
+                    .hasMessageContaining("SELECT").hasMessageContaining(CATALOG + ".default." + TABLE);
+        }
+        assertThat(filePins(db, fingerprint)).isEqualTo(held);
         try (var other = processes.openSecondTenantJdbc(); var peer = other.createStatement()) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> peer.execute(sql))
                     .isInstanceOf(java.sql.SQLException.class);

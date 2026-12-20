@@ -2,7 +2,10 @@ package org.pangrova.coordinator.indexing.ddl;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata.InvalidatedBtree;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
@@ -45,6 +48,7 @@ class OfficialIndexPublicationExecutorTest {
         var valid = new org.pangrova.parser.api.ast.statement.CreateIndexStatement("by_id", table, fields,
                 "BTREE", false, Map.of("storage", "format", "snapshot", "13"), false);
         assertThat(IndexDdlExecutor.formatSnapshot(valid, type, fields)).isEqualTo(13);
+        assertThat(IndexDdlExecutor.formatSnapshot(valid.properties())).isEqualTo(13);
         var inverted = org.pangrova.indexing.api.enums.IndexType.INVERTED;
         var vector = org.pangrova.indexing.api.enums.IndexType.VECTOR;
         for (var index : java.util.List.of(inverted, vector)) {
@@ -65,8 +69,12 @@ class OfficialIndexPublicationExecutorTest {
         assertThatThrownBy(() -> IndexDdlExecutor.formatSnapshot(valid,
                 org.pangrova.indexing.api.enums.IndexType.BITMAP, fields)).isInstanceOf(IllegalArgumentException.class);
         for (var bad : java.util.List.of(Map.of("storage", "format"),
+                Map.of("snapshot", "13"), Map.of("storage", "artifact", "snapshot", "13"),
+                Map.of("storage", "format", "snapshot", "9223372036854775808"),
                 Map.of("storage", "format", "snapshot", "01"), Map.of("storage", "format", "snapshot", "0"),
                 Map.of("storage", "format", "snapshot", "1", "extra", "true"))) {
+            assertThatThrownBy(() -> IndexDdlExecutor.formatSnapshot(bad))
+                    .isInstanceOf(IllegalArgumentException.class);
             var invalid = new org.pangrova.parser.api.ast.statement.CreateIndexStatement("by_id", table, fields,
                     "BTREE", false, bad, false);
             assertThatThrownBy(() -> IndexDdlExecutor.formatSnapshot(invalid, type, fields))
@@ -128,11 +136,35 @@ class OfficialIndexPublicationExecutorTest {
                 .isEqualTo(DeferredAuthorizationScope.raw(TABLE, Set.of("body"), TABLE));
         assertThatThrownBy(() -> OfficialIndexPublicationExecutor.authorize(
                 access(new ArrayList<>(), false, true), USER, scalar)).isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> OfficialIndexPublicationExecutor.authorize(
+                access(new ArrayList<>(), true, false), USER, scalar)).isInstanceOf(AccessDeniedException.class);
         var accepted = snapshot("tenant", 11, "a".repeat(64), "b".repeat(64));
         assertThat(OfficialIndexPublicationExecutor.requirePublished(scalar, "tenant", accepted)).isSameAs(accepted);
         assertThatThrownBy(() -> OfficialIndexPublicationExecutor.requirePublished(scalar, "tenant",
                 snapshot("tenant", 12, "a".repeat(64), "b".repeat(64))))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void rebuildBindsTheExactInvalidatedSourceAndFieldEvenAfterANameIsReused() {
+        var base = snapshot("tenant", 10, "a".repeat(64), "b".repeat(64));
+        var source = SourceRetentionIdentity.from(base.reference());
+        var original = new InvalidatedBtree(source, "by_id", 7, "id");
+        var previous = base.table();
+        var target = new SourceTableState(previous.key(), previous.tableId(), previous.datasetUri(),
+                previous.generation(), 6, 11, previous.rows(), previous.schemaSha256(), new byte[] {2});
+        var budget = new SourceScalarIndexIntent.Budget(8, 16, 1, 4, 28);
+        java.util.function.Function<InvalidatedBtree, SourceScalarIndexIntent> propose = retired ->
+                new SourceScalarIndexIntent("rebuild", base, target, 7, "id", "by_id",
+                        org.pangrova.connector.api.enums.SourceScalarIndexKind.BTREE, budget, Optional.of(retired));
+        assertThat(propose.apply(original).rebuild()).contains(original);
+        var stale = new SourceRetentionIdentity(10, "e".repeat(64), source.manifestSha256(), source.schemaSha256());
+        for (var retired : java.util.List.of(new InvalidatedBtree(stale, "by_id", 7, "id"),
+                new InvalidatedBtree(source, "by_id", 8, "id"), new InvalidatedBtree(source, "by_id", 7, "ID"),
+                new InvalidatedBtree(source, "other", 7, "id"))) {
+            assertThatThrownBy(() -> propose.apply(retired)).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("original invalidation");
+        }
     }
 
     private static SourceSnapshot snapshot(String tenant, long version, String schema, String scope) {

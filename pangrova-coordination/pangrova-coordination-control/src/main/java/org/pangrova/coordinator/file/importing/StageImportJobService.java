@@ -79,6 +79,9 @@ public final class StageImportJobService implements AutoCloseable {
 
     /** A separately qualified internal handoff, using the same Stage job and parent reconciliation fence. */
     public interface ExactWriteHandoff {
+        boolean clientImportsEnabled();
+        void requireDestination(StageImportJobStore.Submission submission);
+
         /** Terminal only when the original Stage owner has reconciled durable evidence. */
         Optional<StageImportTerminal> advance(StageImportManifest manifest, UserIdentity identity,
                 ExecutionAnchor parent);
@@ -161,11 +164,21 @@ public final class StageImportJobService implements AutoCloseable {
         this.maxJobs = maxJobs;
     }
 
-    public boolean publicImportEnabled() {
+    private boolean governedImport() {
         return publicationMode == StagePublicationMode.GOVERNED_CONTENT;
     }
 
-    /** Idempotent public governed admission; exact qualification has no public entry. */
+    /** Private preparation and read credentials alone never expose the client lifecycle. */
+    public boolean publicImportEnabled() {
+        return governedImport() || exactWriteHandoff.filter(ExactWriteHandoff::clientImportsEnabled).isPresent();
+    }
+
+    /** Both HTTP surfaces must use the same durable queue, subject authority and publication mode. */
+    public boolean usesSource(StageImportStore store, StageImportCurrentAuthority current) {
+        return imports == store && authority == current && publicationMode == current.publicationMode();
+    }
+
+    /** The installed role determines the publication mode. Request fields cannot select it. */
     public Status submit(String tenantId, UserIdentity authenticated, StageImportRequest request) {
         requirePublic();
         return submitCurrentMode(tenantId, authenticated, request);
@@ -173,7 +186,7 @@ public final class StageImportJobService implements AutoCloseable {
 
     /** Private host invocation only; never registered as a public resource or child permit. */
     public void submitPrivateExact(String tenantId, UserIdentity authenticated, StageImportRequest request) {
-        if (publicImportEnabled()) throw new AccessDeniedException("No private exact Stage host");
+        if (governedImport()) throw new AccessDeniedException("No private exact Stage host");
         submitCurrentMode(tenantId, authenticated, request);
     }
 
@@ -201,7 +214,7 @@ public final class StageImportJobService implements AutoCloseable {
         return status(jobs.submit(submission, current(submission)));
     }
 
-    /** Reports governed import status under its current original authority. */
+    /** Reports import status under its current original authority. */
     public Status describe(UUID id, String tenantId, UserIdentity authenticated) {
         requirePublic();
         var job = required(id, tenantId, authenticated);
@@ -227,7 +240,7 @@ public final class StageImportJobService implements AutoCloseable {
 
     /** Private host cancellation retains the original frozen intent and all exact physical roots. */
     public void cancelPrivateExact(UUID id, String tenantId, UserIdentity authenticated) {
-        if (publicImportEnabled()) throw new AccessDeniedException("No private exact Stage host");
+        if (governedImport()) throw new AccessDeniedException("No private exact Stage host");
         cancelCurrentMode(id, tenantId, authenticated);
     }
 
@@ -241,7 +254,7 @@ public final class StageImportJobService implements AutoCloseable {
             try {
                 ownership.acquire(cancelled.submission().executionId()).ifPresent(owner -> {
                     var manifest = cancelled.manifest().orElseThrow();
-                    if (!publicImportEnabled()
+                    if (!governedImport()
                             && imports.observeFrozenExactIntent(manifest, actor, owner).isPresent()) {
                         // A cancelled read cannot start further I/O; an uncertain original remains retained.
                         releaseFrozenParentWhenJoined(manifest, actor, owner);
@@ -278,8 +291,11 @@ public final class StageImportJobService implements AutoCloseable {
                         // A successor, not this stale process, owns future reconciliation.
                         blocked.addSuppressed(fenceLost);
                     }
-                    LOG.debug("event=stage_import_deferred importId={} cause={}", id,
-                            blocked.getClass().getSimpleName());
+                    if (LOG.isDebugEnabled()) {
+                        var frames = blocked.getStackTrace();
+                        LOG.debug("event=stage_import_deferred importId={} cause={} origin={}", id,
+                                blocked.getClass().getSimpleName(), frames.length == 0 ? "unknown" : frames[0]);
+                    }
                 }
             }
             return advanced;
@@ -297,7 +313,7 @@ public final class StageImportJobService implements AutoCloseable {
         requireQualifiedTerminal(job);
         if (job.terminal().isPresent()) {
             ownership.release(anchor);
-        } else if (!publicImportEnabled() && job.manifest().isPresent()) {
+        } else if (!governedImport() && job.manifest().isPresent()) {
             var actor = current(job.submission());
             var manifest = job.manifest().orElseThrow();
             if (recoverExactTerminal(job, manifest, actor, anchor)) return;
@@ -353,8 +369,8 @@ public final class StageImportJobService implements AutoCloseable {
             return true;
         }
         var manifest = job.manifest().orElseThrow();
-        if (!publicImportEnabled() && recoverExactTerminal(job, manifest, identity, owner)) return true;
-        if (!publicImportEnabled() && imports.observeFrozenExactIntent(manifest, identity, owner).isPresent()) {
+        if (!governedImport() && recoverExactTerminal(job, manifest, identity, owner)) return true;
+        if (!governedImport() && imports.observeFrozenExactIntent(manifest, identity, owner).isPresent()) {
             if (exactWriteHandoff.isEmpty()) {
                 // A preparation-only host never re-mints or dispatches a frozen child.
                 releaseFrozenParentWhenJoined(manifest, identity, owner);
@@ -372,7 +388,7 @@ public final class StageImportJobService implements AutoCloseable {
         }
         var state = imports.seal(manifest, identity, owner);
         if (state.published().isPresent()) {
-            if (!publicImportEnabled()) throw new IllegalStateException("Private Stage has no qualified publication");
+            if (!governedImport()) throw new IllegalStateException("Private Stage has no qualified publication");
             finish(job, StageImportTerminal.PUBLISHED, owner);
             return true;
         }
@@ -382,7 +398,7 @@ public final class StageImportJobService implements AutoCloseable {
         }
         preparation.recoverPredecessors(manifest, identity, owner);
         if (jobs.owned(id, owner).cancelRequested()) {
-            if (publicImportEnabled()) {
+            if (governedImport()) {
                 preparation.cleanupPending(manifest, identity, owner);
                 cancelOwned(job, state, identity, owner);
             } else {
@@ -392,7 +408,7 @@ public final class StageImportJobService implements AutoCloseable {
             }
             return true;
         }
-        if (!publicImportEnabled()) return advanceExact(job, manifest, identity, owner);
+        if (!governedImport()) return advanceExact(job, manifest, identity, owner);
         var pending = manifest.sources().stream()
                 .filter(source -> !state.joinedSources().contains(source.sha256())).findFirst();
         if (pending.isPresent()) {
@@ -520,6 +536,7 @@ public final class StageImportJobService implements AutoCloseable {
 
     private UserIdentity current(StageImportJobStore.Submission submission) {
         requireMode(submission);
+        exactWriteHandoff.ifPresent(handoff -> handoff.requireDestination(submission));
         UserIdentity identity = authority.current(submission);
         if (identity == null || !submission.principal().equals(identity.principal()) || !identity.groups().isEmpty()) {
             throw new AccessDeniedException("Stage requires current durable principal authority");
@@ -534,7 +551,7 @@ public final class StageImportJobService implements AutoCloseable {
     }
 
     private void requireQualifiedTerminal(StageImportJobStore.Job job) {
-        if (!publicImportEnabled() && exactWriteHandoff.isEmpty()
+        if (!governedImport() && exactWriteHandoff.isEmpty()
                 && job.terminal().filter(value -> value == StageImportTerminal.PUBLISHED)
                 .isPresent()) {
             throw new IllegalStateException("Private Stage has no qualified publication");

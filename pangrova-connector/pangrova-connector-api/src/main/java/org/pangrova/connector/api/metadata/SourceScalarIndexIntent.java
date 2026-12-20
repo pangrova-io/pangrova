@@ -12,7 +12,8 @@ import java.util.Objects;
  */
 @Experimental
 public record SourceScalarIndexIntent(String executionId, SourceSnapshot base, SourceTableState target,
-        int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget) {
+        int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget,
+        java.util.Optional<ScalarIndexPublicationMetadata.InvalidatedBtree> rebuild) {
 
     /** Explicit bounds of the original admitted operation; workers must still reserve their actual resources. */
     public record Budget(long sourceReadBytes, long indexWriteBytes, int maximumIndexMembers,
@@ -47,6 +48,13 @@ public record SourceScalarIndexIntent(String executionId, SourceSnapshot base, S
                 || reference.exactRevisionScopeSha256().isEmpty()) {
             throw new IllegalArgumentException("Scalar index requires its exact original accepted source");
         }
+        rebuild.ifPresent(declaration -> {
+            if (!declaration.source().equals(SourceRetentionIdentity.from(reference))
+                    || !declaration.index().equals(indexName) || !declaration.field().equals(fieldName)
+                    || declaration.fieldId() != fieldId || kind != SourceScalarIndexKind.BTREE) {
+                throw new IllegalArgumentException("Scalar rebuild differs from its original invalidation");
+            }
+        });
         requireTarget(previous, target);
     }
 

@@ -20,7 +20,8 @@ import java.util.UUID;
 
 /** Private original source publication authority for the first official exact BTree cohort. */
 @Internal
-public interface LanceScalarIndexAuthority {
+public interface LanceScalarIndexAuthority extends LanceSourceDefinitions.BtreeInvalidation {
+
     /** Issuance is durable before dispatch; an already issued unknown result is not resubmitted. */
     record Issued(Request request, SourcePrepareInvocation invocation, Optional<Prepared> joined,
             boolean firstDispatch) {

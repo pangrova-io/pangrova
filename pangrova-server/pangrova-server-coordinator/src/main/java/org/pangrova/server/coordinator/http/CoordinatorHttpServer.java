@@ -286,13 +286,12 @@ public final class CoordinatorHttpServer {
                     || deps.internalAuthSecret().isBlank() || deps.stageImportSourceResource() == null) {
                 throw new IllegalArgumentException("Stage import requires authenticated source preparation");
             }
-            var exact = deps.stageImportSourceResource().exactPublication();
-            if (exact.isPresent() == (deps.stageImportsResource() != null)) {
-                throw new IllegalArgumentException("Stage import requires exactly one installed publication mode");
-            }
-            if (exact.isPresent()) config.register(exact.orElseThrow());
-            else config.register(deps.stageImportsResource());
-            config.register(deps.stageImportSourceResource());
+            var source = deps.stageImportSourceResource();
+            var client = deps.stageImportsResource();
+            source.requireClientBinding(client);
+            source.exactPublication().ifPresent(config::register);
+            if (client != null) config.register(client);
+            config.register(source);
         }
     }
 

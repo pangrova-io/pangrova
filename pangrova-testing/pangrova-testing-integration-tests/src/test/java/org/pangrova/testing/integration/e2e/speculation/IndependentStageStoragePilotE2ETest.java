@@ -94,7 +94,8 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
     @Test
     void originalPrivateNativeWorkerPublishesAndReplaysTheSameFileSnapshot(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
-        try (var storage = IndependentStageStorage.frozenStage(); var processes = new IndependentLocalProcesses()) {
+        try (var storage = IndependentStageStorage.frozenStage();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             try {
                 IndependentFrozenStageNativePublication.exercise(directory, storage, processes);
                 storage.requireExactTraffic();

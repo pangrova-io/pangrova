@@ -559,6 +559,14 @@ class StageOriginalLateReceiptIntegrationTest {
     /** Local format oracle supplies the actual selected base; no Pangrova catalog acceptance is simulated. */
     static OpenedManifest openManifestAtBase(DataSource db, ObjectLocation destination, String sourceProfile,
             List<StageImportManifest.Source> originals, long selectedFormatBase) {
+        var opened = discoverManifestAtBase(db, destination, sourceProfile, originals, selectedFormatBase);
+        opened.store().seal(opened.manifest(), USER, opened.owner());
+        return opened;
+    }
+
+    /** Same boundary as the end of the production discovery pass, before the first private seal. */
+    static OpenedManifest discoverManifestAtBase(DataSource db, ObjectLocation destination, String sourceProfile,
+            List<StageImportManifest.Source> originals, long selectedFormatBase) {
         var fence = new JdbcExecutionTransactionFence();
         var jobs = new JdbcStageImportJobStore(db, fence);
         // Actual production issuance check; the unrelated subject/catalog fixture is never exercised.
@@ -578,7 +586,6 @@ class StageOriginalLateReceiptIntegrationTest {
                 Duration.ofMinutes(5)).orElseThrow();
         originals.forEach(source -> jobs.discover(submission.importId(), source, owner));
         var manifest = jobs.sealDiscovery(submission.importId(), owner).manifest().orElseThrow();
-        store.seal(manifest, USER, owner);
         return new OpenedManifest(jobs, store, manifest, owner);
     }
 

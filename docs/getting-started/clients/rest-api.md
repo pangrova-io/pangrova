@@ -177,9 +177,21 @@ and decoding time use their own measurements.
 The operator field `jvmFunctions` groups completed Java callbacks by
 `SCALAR`, `BATCH` and `GOVERNED`. Each group reports batches, selected rows
 and elapsed nanoseconds for decoding, boxing, JNI preparation, Java argument
-wrapping, invocation, normalization and result writeback. `transportNanos`
-sums physical provider attempt intervals inside invocation. Parallel attempts
-can overlap. `copiedBytes` counts transferred string, binary and vector payloads
+wrapping, invocation, normalization and result writeback. A `CASE` expression
+counts only rows selected for the Java call. A row used by two calls counts
+once in each call. Empty selections contribute no batch.
+
+`decodeNanos` measures Native input decoding and row selection. `prepareNanos`
+covers acquiring the JNI environment and callback generation, preparing the
+outer batch array and copying the task context. `boxNanos` covers the per-row
+argument arrays and values. `invokeNanos` measures the Java function body,
+including any provider wait. `transportNanos` sums physical provider attempt
+intervals inside invocation. Parallel attempts can overlap, so adding these
+two counters would double count time. `writeNanos` includes copying the Java
+results back to the selected Velox rows. These counters describe individual
+phases and exclude callback scope setup and teardown in Java.
+
+`copiedBytes` counts transferred string, binary and vector payloads
 in both directions. `allocatedBytes` is available only when the JVM measured
 callback-thread allocations in every batch. Track GC time separately with
 the process gauge `jvm.gc.time`. No argument values or authority bytes enter

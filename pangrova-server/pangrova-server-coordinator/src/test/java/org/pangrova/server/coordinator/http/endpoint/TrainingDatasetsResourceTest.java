@@ -260,6 +260,19 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void retainedRangeOwnsItsBatchesAndRequiresTheDeclaredCount() {
+        var source = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "a");
+        var batch = new TrainingDatasetsResource.HistoryBatch(0, source);
+        var selected = new java.util.ArrayList<>(List.of(batch));
+        var range = new TrainingDatasetsResource.HistoryRange(1, selected);
+        selected.clear();
+        assertThat(range.batches()).containsExactly(batch);
+        assertThatThrownBy(() -> range.batches().clear()).isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> new TrainingDatasetsResource.HistoryRange(1, selected))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void intervalRequiresBothRequestedEndpointsAndNeverAcceptsStorageSelectors() {
         var first = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "z");
         var last = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "a");

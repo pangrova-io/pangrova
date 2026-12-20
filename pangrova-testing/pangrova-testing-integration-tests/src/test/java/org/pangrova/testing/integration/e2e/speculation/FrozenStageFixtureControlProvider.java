@@ -18,11 +18,12 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-/** Test role SPI exposing only the existing frozen FILE routes. No compaction placement or grants. */
+/** Install the authenticated FILE routes for preparation and retained reads without compaction grants. */
 public final class FrozenStageFixtureControlProvider implements CoordinatorCompactionDeploymentFactory {
     static final String NAME = "frozen-stage-fixture";
     static final String MANIFEST = "manifest";
@@ -55,9 +56,10 @@ public final class FrozenStageFixtureControlProvider implements CoordinatorCompa
                     8, 2, 8, Duration.ofSeconds(10));
             return new CoordinatorCompactionDeployment(ignored -> Optional.empty(),
                     (worker, security, work) -> Optional.empty(), 1, Duration.ofSeconds(15),
-                    roles -> CompactionStageControlTransport.start(transport, (session, authorization) ->
-                            authenticates(session, authorization, expectedAuthorization, binding.workerLeaf())
-                                    ? Optional.of(peer) : Optional.empty(), roles.frozenStageReadEndpoints()));
+                    roles -> CompactionStageControlTransport.startMutualTls(transport,
+                            (session, authorization) -> authenticates(session, authorization, expectedAuthorization,
+                                    binding.workerLeaf()) ? Optional.of(peer) : Optional.empty(),
+                            roles.withFrozenStageRead(List.of())));
         } catch (java.io.IOException failure) {
             throw new IllegalArgumentException("Cannot read the isolated Stage fixture transport", failure);
         }

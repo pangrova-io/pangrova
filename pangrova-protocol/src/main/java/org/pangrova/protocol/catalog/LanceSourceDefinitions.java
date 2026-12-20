@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
+import org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata.InvalidatedBtree;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableState;
 
@@ -14,6 +15,11 @@ import java.util.Optional;
 @Internal
 public final class LanceSourceDefinitions {
     private LanceSourceDefinitions() { }
+
+    /** Read only the declaration retired by this exact current ordinary write. */
+    public interface BtreeInvalidation {
+        InvalidatedBtree requireInvalidatedBtree(SourceSnapshot selected, String name);
+    }
 
     public interface OrdinaryAppend {
         /** Returns only the current, independently sealed ordinary OSS parent. */

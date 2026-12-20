@@ -853,6 +853,7 @@ showIndexes
 
 alterIndex
     : ALTER INDEX indexName=identifier ON qualifiedName REBUILD
+      (WITH LPAREN stringPropertyList RPAREN)?
     ;
 
 // --- Clustering DDL ---

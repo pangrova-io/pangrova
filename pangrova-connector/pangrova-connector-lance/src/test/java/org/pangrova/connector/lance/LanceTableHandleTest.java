@@ -41,6 +41,8 @@ class LanceTableHandleTest {
         var metadata = new LanceMetadata("catalog", "oss://bucket", () -> {
             throw new AssertionError("Unexpected access to S3 index authority");
         }, java.util.Optional.empty());
+        assertThatThrownBy(() -> metadata.invalidatedBtree(session, table, 1, "by_id"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("S3 snapshot");
         assertThatThrownBy(() -> metadata.scalarIndexFieldId(session, table, 1, "id"))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("S3 snapshot");
         assertThatThrownBy(() -> metadata.officialIndexField(session, table, 1, "id"))

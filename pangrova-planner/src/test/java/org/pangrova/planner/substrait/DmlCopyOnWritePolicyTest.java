@@ -551,6 +551,24 @@ class DmlCopyOnWritePolicyTest {
     }
 
     @Test
+    void stableWriterRejectsInsertOnlyMergeAndMissingSetValues() {
+        var compiler = stableCompiler();
+        var insert = compiler.compileStatementToPlannedQuery(compiler.parseToAst(
+                "MERGE INTO target_rows t USING source_rows s ON t.id = s.id "
+                        + "WHEN NOT MATCHED THEN INSERT (id, tenant, score) VALUES (s.id, s.tenant, s.score)"));
+        assertThat(insert.usesStableRowUpdate()).isFalse();
+        assertThatThrownBy(() -> StableRowMutation.input((LogicalTableModify) insert.plan()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("distinct declared target columns");
+
+        var update = (LogicalTableModify) compiler.compileStatementToPlannedQuery(
+                compiler.parseToAst("UPDATE target_rows SET score = tenant")).plan();
+        var project = (LogicalProject) update.getInput();
+        var missingValues = update.copy(update.getTraitSet(), List.of(project.getInput()));
+        assertThatThrownBy(() -> StableRowMutation.input(missingValues))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("complete protected SET projection");
+    }
+
+    @Test
     void stableUpdateRequiresAnExactSnapshotAndUsesTheOriginalUnfilteredScan() {
         var compiler = stableCompiler();
         var statement = compiler.parseToAst("UPDATE target_rows SET score = tenant");

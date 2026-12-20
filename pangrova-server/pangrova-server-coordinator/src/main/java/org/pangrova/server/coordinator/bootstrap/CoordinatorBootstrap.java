@@ -1530,11 +1530,15 @@ public final class CoordinatorBootstrap {
 
     java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource
             .OriginalRead> externalIcebergProof() {
-        if (icebergMixedRead == null || !icebergMixedRead.hasExternalCohorts()) return java.util.Optional.empty();
+        final org.pangrova.protocol.catalog.IcebergMixedReadQualification installed;
+        synchronized (this) {
+            installed = icebergMixedRead;
+        }
+        if (installed == null || !installed.hasExternalCohorts()) return java.util.Optional.empty();
         if (releasePolicies.externalMetadata().readPlanning().isEmpty()) {
             throw new IllegalStateException("External Iceberg reads require signed frozen planning");
         }
-        var verifier = query.externalIcebergVerifier(icebergMixedRead, externalMetadataControl().orElseThrow());
+        var verifier = query.externalIcebergVerifier(installed, externalMetadataControl().orElseThrow());
         return java.util.Optional.of(verifier::requireOriginal);
     }
 

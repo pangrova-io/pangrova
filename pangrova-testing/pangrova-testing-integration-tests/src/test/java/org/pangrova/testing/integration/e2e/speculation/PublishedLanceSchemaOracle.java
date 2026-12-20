@@ -635,9 +635,13 @@ final class PublishedLanceSchemaOracle {
             query.setString(3, execution);
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) return false;
-                assertThat(rows.getString(1)).isEqualTo("COMMITTED");
+                // Submission precedes member verification. A PENDING journal row still
+                // owns the original pin and must not tear down the independent observer.
+                String state = rows.getString(1);
                 boolean released = rows.getTimestamp(2) != null;
                 assertThat(rows.next()).isFalse();
+                if ("PENDING".equals(state)) return false;
+                assertThat(state).isEqualTo("COMMITTED");
                 return released;
             }
         }

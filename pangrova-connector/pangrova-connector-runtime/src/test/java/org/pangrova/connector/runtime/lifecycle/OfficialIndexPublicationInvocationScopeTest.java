@@ -66,7 +66,7 @@ class OfficialIndexPublicationInvocationScopeTest {
                         assertThat(method.getName()).isEqualTo("publishQualifiedScalarIndex");
                         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(plugin);
                         assertThat(args).containsExactly(null, selected, 7, "amount", "amount_index",
-                                budget, authorization);
+                                budget, authorization, java.util.Optional.empty());
                         calls.incrementAndGet();
                         throw denied;
                     });
@@ -74,11 +74,12 @@ class OfficialIndexPublicationInvocationScopeTest {
             assertThat(scoped.getMetadata(null)).isNotInstanceOf(OfficialIndexPublicationMetadata.class);
             var publisher = (ScalarIndexPublicationMetadata) scoped.getMetadata(null);
             assertThatThrownBy(() -> publisher.publishQualifiedScalarIndex(
-                    null, selected, 7, "amount", "amount_index", budget, authorization)).isSameAs(denied);
+                    null, selected, 7, "amount", "amount_index", budget, authorization, java.util.Optional.empty()))
+                    .isSameAs(denied);
             assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
             scoped.shutdown();
             assertThatThrownBy(() -> publisher.publishQualifiedScalarIndex(
-                    null, selected, 7, "amount", "amount_index", budget, authorization))
+                    null, selected, 7, "amount", "amount_index", budget, authorization, java.util.Optional.empty()))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("shutting down or closed");
             assertThat(calls).hasValue(1);
         }

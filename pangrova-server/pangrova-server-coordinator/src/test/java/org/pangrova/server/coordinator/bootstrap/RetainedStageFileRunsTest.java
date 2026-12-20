@@ -49,6 +49,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RetainedStageFileRunsTest {
     @Test
+    void qualifiedListenerIncludesBothIndependentFileRolesWithoutDuplicateRoutes() {
+        var frozen = new FrozenStageReadRuns(1);
+        var retained = new RetainedStageFileRuns(1);
+        var services = new CoordinatorStageServices(Map.of(
+                FrozenStageReadRuns.class, () -> frozen, RetainedStageFileRuns.class, () -> retained));
+        var paths = services.withFrozenStageRead(List.of()).stream().map(endpoint -> endpoint.path()).toList();
+        assertThat(paths).hasSize(10).doesNotHaveDuplicates()
+                .containsAll(services.frozenStageReadEndpoints().stream().map(endpoint -> endpoint.path()).toList())
+                .contains(RetainedStageFileExchange.CLAIM, RetainedStageFileExchange.CHECK,
+                        RetainedStageFileExchange.CLOSE);
+    }
+
+    @Test
     void capacityPrecedesPinAndJournalAndIsReturnedOnIssuanceFailure() {
         var reader = new RetainedStageFileRuns(1);
         var pointer = new ExactManagedFileReference(UUID.randomUUID(), UUID.randomUUID(),

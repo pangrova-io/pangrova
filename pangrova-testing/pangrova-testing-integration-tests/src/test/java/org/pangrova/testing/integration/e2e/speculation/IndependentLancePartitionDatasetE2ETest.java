@@ -384,7 +384,27 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                             db, CATALOG, first + 2, s3, oracle, false, updated, 12);
                     assertThat(rewritten.rows().get(12L).stableId()).isEqualTo(original.rows().get(2L).stableId());
                     assertThat(rewritten.address(12)).isNotEqualTo(original.address(2));
-                    publishBtree(processes, first + 2);
+                    long invalidated = first + 2;
+                    var rebuild = "ALTER INDEX by_id ON " + SOURCE + " REBUILD";
+                    var options = " WITH ('storage'='format','snapshot'='" + invalidated + "')";
+                    for (var invalid : List.of(rebuild, rebuild.replace("by_id", "other") + options,
+                            rebuild + " WITH ('storage'='format','snapshot'='" + (first + 1) + "')")) {
+                        assertThatThrownBy(() -> sql.execute(invalid)).isInstanceOf(java.sql.SQLException.class);
+                        assertThat(acceptedVersion(db)).isEqualTo(invalidated);
+                    }
+                    try (var result = sql.executeQuery(rebuild + options)) {
+                        assertThat(result.next()).isTrue();
+                        assertThat(result.getString("index_name")).isEqualTo("by_id");
+                        assertThat(result.getString("state")).isEqualTo("PUBLISHED");
+                        assertThat(result.getLong("source_snapshot")).isEqualTo(invalidated);
+                        assertThat(result.getLong("published_snapshot")).isEqualTo(first + 3);
+                        assertThat(result.next()).isFalse();
+                    }
+                    verifyBtreePublication(db, invalidated);
+                    assertThatThrownBy(() -> sql.execute(rebuild
+                            + " WITH ('storage'='format','snapshot'='" + (first + 3) + "')"))
+                            .isInstanceOf(java.sql.SQLException.class);
+                    assertThat(acceptedVersion(db)).isEqualTo(first + 3);
                     String changes = CATALOG + ".default.changes";
                     processes.command("CREATE TABLE " + changes + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
                     processes.command("INSERT INTO " + changes
@@ -427,7 +447,10 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         var ddl = "CREATE INDEX by_id ON " + SOURCE
                 + " (id) USING BTREE WITH ('storage'='format','snapshot'='" + source + "')";
         assertThat(processes.query(ddl, FLIGHT).output()).contains("by_id", "PUBLISHED");
-        var db = processes.metadataDataSource();
+        verifyBtreePublication(processes.metadataDataSource(), source);
+    }
+
+    private static void verifyBtreePublication(DataSource db, long source) throws Exception {
         assertThat(acceptedVersion(db)).isEqualTo(source + 1);
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                 SELECT p.published_version, ordinary_direct_btree_parent(p)

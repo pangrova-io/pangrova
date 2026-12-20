@@ -132,16 +132,23 @@ final class IndependentStageStorage implements AutoCloseable {
         if (frozen) {
             exact = new FrozenStageS3Route(directory, endpoint, managed, PREFIX);
             trust("stage-owner", directory.resolve("stage-owner.pem"));
-            requireOwnerChecks();
-        }
-        var settings = S3BlobStorageSettingsParser.parse(workerProperties(directory));
-        try (var storage = new S3BlobStorage(objects, settings)) {
-            backend = storage.backendIdentitySha256();
+            backend = checkedBackendIdentity();
+        } else {
+            var settings = S3BlobStorageSettingsParser.parse(workerProperties(directory));
+            try (var storage = new S3BlobStorage(objects, settings)) {
+                backend = storage.backendIdentitySha256();
+            }
         }
     }
 
-    private void requireOwnerChecks() throws Exception {
+    private String checkedBackendIdentity() throws Exception {
         var config = new HashMap<>(workerProperties(directory));
+        var settings = S3BlobStorageSettingsParser.parse(config);
+        // The direct MinIO client is only an independent observer of the frozen managed objects.
+        try (var observer = new S3BlobStorage(objects, settings)) {
+            assertThatThrownBy(observer::backendIdentitySha256)
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("client endpoint differs");
+        }
         var installed = BlobStorageFactory.select(config, ServiceLoader.load(BlobStorageFactory.class));
         assertThat(installed.exactManagedLocation(config)).isPresent();
         config.put("file.storage.s3.endpoint", endpoint.toString());
@@ -162,7 +169,8 @@ final class IndependentStageStorage implements AutoCloseable {
                 .credentialsProvider(credentials()).serviceConfiguration(S3Configuration.builder()
                         .pathStyleAccessEnabled(true).build())
                 .httpClientBuilder(Apache5HttpClient.builder().proxyConfiguration(proxy)
-                        .tlsTrustManagersProvider(managers::getTrustManagers)).build()) {
+                        .tlsTrustManagersProvider(managers::getTrustManagers)).build();
+                var storage = new S3BlobStorage(client, settings)) {
             assertThat(client.getBucketVersioning(request -> request.bucket(managed)
                     .expectedBucketOwner(FrozenStageS3Route.OWNER)).status()).isEqualTo(BucketVersioningStatus.ENABLED);
             assertThatThrownBy(() -> client.getBucketVersioning(request -> request.bucket(managed)))
@@ -172,6 +180,7 @@ final class IndependentStageStorage implements AutoCloseable {
                     .expectedBucketOwner("123456789013")))
                     .isInstanceOfSatisfying(S3Exception.class,
                             failure -> assertThat(failure.statusCode()).isEqualTo(403));
+            return storage.backendIdentitySha256();
         }
     }
 

@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-/** Loads explicitly enrolled exact FILE roles without adding a public route or selecting another Worker. */
+/** Loads the enrolled exact FILE roles. Client exposure is a separate runtime decision. */
 @Internal
 public final class CoordinatorExactStageReleaseDeployment {
     private static final int MAX_SETTINGS_BYTES = 32 * 1024;

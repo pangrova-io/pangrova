@@ -48,6 +48,24 @@ The service uses the existing durable query acceptance and retirement journal.
 If these prerequisites are not met, no SQL session lifecycle endpoint is
 installed; legacy request-scoped settings remain available.
 
+## Exact Stage imports
+
+The Coordinator keeps exact managed FILE preparation private by default.
+To enable the existing [Stage import lifecycle](../getting-started/catalogs/volumes-stages-files.md#stage-import-source-selection)
+on the signed deployment, set the Coordinator JVM option
+`-Dpangrova.stage-import.exact-client-enabled=true`. Supply the trust key,
+release bundle and enrollment settings through
+`--exact-stage-coordinator-trust-key`, `--exact-stage-coordinator-release`
+and `--exact-stage-coordinator-settings`. The bundle must independently
+qualify preparation, frozen reads and Native publication on the same
+artifacts. The Worker identity and the destination are bound to that release.
+
+Startup rejects client enablement without the qualified writer. Leave
+`pangrova.stage-import.managed-backend-sha256` unset on this deployment.
+That property selects the separate governed import runtime.
+Clients use their own tenant and table permissions. Enabling imports never
+grants raw object access or physical reclamation.
+
 ## Signed Dataset deployment
 
 To serve physical pages for a qualified S3 snapshot with multiple sources,

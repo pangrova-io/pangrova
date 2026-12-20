@@ -48,6 +48,17 @@ public final class StageImportSourceResource {
         this.currentAnchor = Objects.requireNonNull(coordination)::requireExecutionAnchor;
     }
 
+    /** Validate both routes together before registration. A private exact host can omit client access. */
+    public void requireClientBinding(StageImportsResource client) {
+        if (client == null) {
+            if (authority.publicationMode() != org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED) {
+                throw new IllegalArgumentException("Governed Stage imports require the client lifecycle");
+            }
+        } else if (!client.service().usesSource(store, authority)) {
+            throw new IllegalArgumentException("Stage client and Worker routes require the same publication authority");
+        }
+    }
+
     /** The companion endpoint shares this exact store and live execution anchor, never a public route. */
     public java.util.Optional<StageExactPublicationResource> exactPublication() {
         return authority.publicationMode() == org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED

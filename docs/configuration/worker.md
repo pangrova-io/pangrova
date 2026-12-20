@@ -397,6 +397,10 @@ an admitted tenant. When a tenant reaches its limit, only that tenant's
 unpinned files can make room for another download. The Worker can still
 evict unpinned files across tenants under global pressure. This ceiling
 does not reserve space or limit parsed index RAM or Velox scan pages.
+The Worker advertises the effective per-tenant ceiling when it registers.
+The Coordinator checks this limit before assigning training pages or
+issuing a new managed Blob preparation. Pinned objects and active fills
+can reduce available space at execution time.
 
 Use a dedicated empty directory on first deployment. Warm restarts recover
 tenant usage from opaque file names and enforce both limits before serving

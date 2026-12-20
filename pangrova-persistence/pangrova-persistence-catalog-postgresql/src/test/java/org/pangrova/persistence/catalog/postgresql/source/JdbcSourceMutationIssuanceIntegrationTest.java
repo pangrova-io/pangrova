@@ -395,6 +395,8 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var fixture = fixture("scalar-index", source);
         var catalog = fixture.catalog();
         var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
+        assertThatThrownBy(() -> catalog.requireInvalidatedBtree(base, "by_label"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("no such invalidated B-tree");
         var table = base.table();
         var target = new SourceTableState(KEY, table.tableId(), ROOT, table.generation(), table.revision() + 1,
                 table.version() + 1, table.rows(), table.schemaSha256(), new byte[]{2});

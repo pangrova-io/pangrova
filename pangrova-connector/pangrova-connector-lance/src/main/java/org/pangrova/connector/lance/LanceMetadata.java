@@ -732,6 +732,17 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
 
     @Override
+    public InvalidatedBtree invalidatedBtree(ConnectorSession session, ConnectorTableHandle table, long version,
+            String index) {
+        var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
+        if (!selected.publishedOrdinaryS3() || selected.version() != version || selected.rowCount() <= 0) {
+            throw new IllegalArgumentException("B-tree rebuild requires the current nonempty S3 snapshot");
+        }
+        return store.get().invalidatedBtree(selected, index);
+    }
+
+    @Override
     public int scalarIndexFieldId(ConnectorSession session, ConnectorTableHandle table, long version, String field) {
         var selected = requireTable(session, table);
         LanceSchemaEvolutionPlan.requireUserColumnName(field);
@@ -787,7 +798,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     public SourceSnapshot publishQualifiedScalarIndex(ConnectorSession session, ConnectorTableHandle table,
             int stableFieldId, String field, String index,
             SourceScalarIndexIntent.Budget budget,
-            byte[] originalAuthorizationScope) {
+            byte[] originalAuthorizationScope, Optional<InvalidatedBtree> rebuild) {
         var selected = requireTable(session, table);
         requireOrdinaryTable(selected);
         var owner = session.getQueryAuthority().orElseThrow();
@@ -804,7 +815,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
             var intent = new SourceScalarIndexIntent(
                     owner.queryId(), new SourceSnapshot(LanceCatalogStore.state(original), accepted.reference()),
                     LanceCatalogStore.state(next), stableFieldId, field, index,
-                    SourceScalarIndexKind.BTREE, budget);
+                    SourceScalarIndexKind.BTREE, budget, rebuild);
             return nativeControl().publishScalarIndex(session, intent, originalAuthorizationScope);
         }
     }

@@ -709,7 +709,10 @@ public final class JdbcStageImportStore implements StageImportStore {
                 query.setObject(1, manifest.importId());
                 query.setString(2, manifest.sha256());
                 try (var rows = query.executeQuery()) {
-                    if (!rows.next()) throw denied();
+                    if (!rows.next()) {
+                        requireDiscoveryAwaitingSeal(connection, manifest);
+                        return Optional.empty();
+                    }
                     var version = rows.getObject(1, Long.class);
                     if (rows.getBoolean(4)) {
                         if (version != null) throw denied();
@@ -726,6 +729,31 @@ public final class JdbcStageImportStore implements StageImportStore {
                 }
             }
         });
+    }
+
+    /**
+     * Recovery probes for a terminal decision before the first private seal. Discovery only recorded the
+     * public job digest. Under the original job lock, distinguish that boundary from a missing or replaced
+     * private manifest after child handoff. This observation grants no preparation or submission rights.
+     */
+    private static void requireDiscoveryAwaitingSeal(Connection connection, StageImportManifest manifest)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM stage_import_jobs j
+                WHERE j.import_id=? AND j.tenant_id=? AND j.principal=? AND j.execution_id=?
+                    AND j.manifest_sha256=? AND j.submission_json->>'publicationMode'='EXACT_VERSIONED'
+                    AND NOT j.child_submission_started AND j.terminal IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM stage_import_manifests m WHERE m.import_id=j.import_id)
+                """)) {
+            query.setObject(1, manifest.importId());
+            query.setString(2, manifest.tenantId());
+            query.setString(3, manifest.principal());
+            query.setString(4, manifest.executionId());
+            query.setString(5, manifest.sha256());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw denied();
+            }
+        }
     }
 
     @Override

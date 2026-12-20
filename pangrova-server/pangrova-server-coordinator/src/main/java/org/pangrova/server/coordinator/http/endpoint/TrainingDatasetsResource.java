@@ -264,7 +264,14 @@ public final class TrainingDatasetsResource {
 
     public record HistoryBatch(int ordinal, HistorySource source) {}
 
-    public record HistoryRange(int batchCount, List<HistoryBatch> batches) {}
+    public record HistoryRange(int batchCount, List<HistoryBatch> batches) {
+        public HistoryRange {
+            batches = List.copyOf(batches);
+            if (batchCount != batches.size()) {
+                throw new IllegalArgumentException("History batch count differs from the selected range");
+            }
+        }
+    }
 
     /** Returns an inclusive, bounded list of authorized batches from a single stream incarnation. */
     @POST

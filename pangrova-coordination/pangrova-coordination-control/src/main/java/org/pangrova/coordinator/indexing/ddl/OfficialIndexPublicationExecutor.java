@@ -27,6 +27,7 @@ import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiFunction;
 
@@ -107,12 +108,25 @@ public final class OfficialIndexPublicationExecutor {
     /** Resolve the admitted SQL target once, then use the same guarded publication as the trusted host. */
     SourceSnapshot publishFormat(QuerySession session, QualifiedTableName table, long snapshot,
             String field, String index, IndexType type) {
+        return publishFormat(session, table, snapshot, Optional.of(field), index, type);
+    }
+
+    SourceSnapshot rebuildFormat(QuerySession session, QualifiedTableName table, long snapshot, String index) {
+        return publishFormat(session, table, snapshot, Optional.empty(), index, IndexType.BTREE);
+    }
+
+    private SourceSnapshot publishFormat(QuerySession session, QualifiedTableName table, long snapshot,
+            Optional<String> requested, String index, IndexType type) {
         var owner = session.queryAuthority().orElseThrow();
         try (var operation = owner.enterOperation()) {
             if (!owner.queryId().equals(session.queryId()) || owner.isClosed()) {
                 throw new IllegalStateException("Format index requires its original query");
             }
-            var scope = authorize(access, Objects.requireNonNull(session.userIdentity()), table, field);
+            var actor = Objects.requireNonNull(session.userIdentity());
+            if (requested.isEmpty()) {
+                access.checkCanAlterTable(actor, table.catalog(), table.schema(), table.table());
+            }
+            var requestedScope = requested.map(column -> authorize(access, actor, table, column));
             var connector = SessionContextConverter.toConnectorSession(session, table.catalog(), table.schema());
             var catalog = queryCatalogs.apply(table.catalog(), connector);
             var descriptor = catalog.handle().getDescriptor();
@@ -122,15 +136,30 @@ public final class OfficialIndexPublicationExecutor {
                     new SchemaTableName(table.schema(), table.table())), "Missing format index target");
             var identity = selected.tableIdentity().orElseThrow();
             if (type == IndexType.BTREE && catalog.metadata() instanceof ScalarIndexPublicationMetadata scalar) {
+                var rebuild = requested.isEmpty()
+                        ? Optional.of(scalar.invalidatedBtree(connector, selected, snapshot, index))
+                        : Optional.<ScalarIndexPublicationMetadata.InvalidatedBtree>empty();
+                String field = requested.orElseGet(() -> rebuild.orElseThrow().field());
+                var scope = requestedScope.orElseGet(() -> authorize(access, actor, table, field));
                 int fieldId = scalar.scalarIndexFieldId(connector, selected, snapshot, field);
+                if (rebuild.isPresent()) {
+                    var previous = rebuild.orElseThrow();
+                    if (!index.equals(previous.index()) || fieldId != previous.fieldId()
+                            || previous.source().version() != snapshot) {
+                        throw new IllegalArgumentException("B-tree rebuild target changed since invalidation");
+                    }
+                }
                 var target = new ExactTarget(table, deployment, identity, snapshot, fieldId, field, index);
                 var accepted = scalar.publishQualifiedScalarIndex(connector, selected, fieldId, field, index,
-                        SQL_BTREE_BUDGET, scope);
+                        SQL_BTREE_BUDGET, scope, rebuild);
                 return requirePublished(target, session.tenantId(), accepted);
             }
-            if (!(catalog.metadata() instanceof OfficialIndexPublicationMetadata publication)) {
+            if (requested.isEmpty()
+                    || !(catalog.metadata() instanceof OfficialIndexPublicationMetadata publication)) {
                 throw new UnsupportedOperationException("Catalog cannot publish this format index");
             }
+            String field = requested.orElseThrow();
+            var scope = requestedScope.orElseThrow();
             var resolved = publication.officialIndexField(connector, selected, snapshot, field);
             var spec = resolved.specification();
             requireIndexType(type, spec);
@@ -162,7 +191,7 @@ public final class OfficialIndexPublicationExecutor {
                 throw new IllegalStateException("Original scalar index catalog publication is unavailable");
             }
             return publication.publishQualifiedScalarIndex(connector, selected, request.fieldId(),
-                    request.field(), request.index(), request.budget(), scope);
+                    request.field(), request.index(), request.budget(), scope, Optional.empty());
         });
     }
 

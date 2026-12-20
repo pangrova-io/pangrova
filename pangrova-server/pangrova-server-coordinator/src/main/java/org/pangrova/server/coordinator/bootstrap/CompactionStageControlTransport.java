@@ -90,7 +90,7 @@ public final class CompactionStageControlTransport implements CoordinatorCompact
     }
 
     /** Require a verified TLS leaf before the deployment checks the exact enrolled Worker and credential. */
-    static CompactionStageControlTransport startMutualTls(Settings settings, PeerAuthenticator peers,
+    public static CompactionStageControlTransport startMutualTls(Settings settings, PeerAuthenticator peers,
             List<Endpoint<?>> endpoints) {
         return start(settings, peers, endpoints, true);
     }

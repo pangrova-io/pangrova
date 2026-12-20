@@ -412,15 +412,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
         String indexType = parent.extractIdentifierText(ctx.indexTypeName)
                 .toUpperCase(java.util.Locale.ROOT);
         boolean ifNotExists = ctx.EXISTS() != null;
-        Map<String, String> properties = Map.of();
-        if (ctx.stringPropertyList() != null) {
-            Map<String, String> props = new LinkedHashMap<>();
-            for (PangrovaSqlParser.StringPropertyContext sp : ctx.stringPropertyList().stringProperty()) {
-                props.put(AstDdlDmlBuilder.stripQuotes(sp.key.getText()),
-                        AstDdlDmlBuilder.stripQuotes(sp.value.getText()));
-            }
-            properties = props;
-        }
+        var properties = indexProperties(ctx.stringPropertyList());
         boolean force = ctx.FORCE() != null;
         return new CreateIndexStatement(indexName, tableName, columns, indexType,
                 ifNotExists, properties, force);
@@ -443,7 +435,19 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
     public AlterIndexStatement visitAlterIndex(PangrovaSqlParser.AlterIndexContext ctx) {
         String indexName = parent.extractIdentifierText(ctx.indexName);
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        return new AlterIndexStatement(indexName, tableName);
+        return new AlterIndexStatement(indexName, tableName, indexProperties(ctx.stringPropertyList()));
+    }
+
+    private static Map<String, String> indexProperties(PangrovaSqlParser.StringPropertyListContext properties) {
+        if (properties == null) return Map.of();
+        Map<String, String> result = new LinkedHashMap<>();
+        for (var entry : properties.stringProperty()) {
+            String key = AstDdlDmlBuilder.stripQuotes(entry.key.getText());
+            if (result.putIfAbsent(key, AstDdlDmlBuilder.stripQuotes(entry.value.getText())) != null) {
+                throw new IllegalArgumentException("Duplicate index property: " + key);
+            }
+        }
+        return result;
     }
 
     @Override

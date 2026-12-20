@@ -33,7 +33,7 @@ import java.net.URI;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Optional;
-import java.util.function.Supplier;
+import java.util.function.LongFunction;
 import java.util.function.Function;
 import org.pangrova.protocol.catalog.enums.LanceBlobRetirementState;
 
@@ -62,7 +62,7 @@ final class LanceBlobStageDispatcher {
 
     /** Continue one durable private write from its original elected task cohort, not a fresh producer. */
     Optional<LanceBlobCandidateObserveResult> complete(SourcePublicationReservation reservation,
-            LanceBlobStageEvidence.Expected expected, Execution execution, Supplier<URI> worker,
+            LanceBlobStageEvidence.Expected expected, Execution execution, LongFunction<URI> worker,
             Function<URI, ObserverTarget> observer,
             Runnable requireCurrent) {
         requireCurrent.run();
@@ -85,7 +85,7 @@ final class LanceBlobStageDispatcher {
     /** Prepare source publication only after the original independent Native observation is durable. */
     Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> completePublication(
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
-            Execution execution, Supplier<URI> worker, Function<URI, ObserverTarget> observer,
+            Execution execution, LongFunction<URI> worker, Function<URI, ObserverTarget> observer,
             Runnable requireCurrent) {
         if (complete(reservation, expected, execution, worker, observer, requireCurrent).isEmpty()) {
             return Optional.empty();
@@ -95,7 +95,7 @@ final class LanceBlobStageDispatcher {
     }
 
     Optional<Prepared> prepare(SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
-            Execution execution, Supplier<URI> selectWorker, Runnable requireCurrent) {
+            Execution execution, LongFunction<URI> selectWorker, Runnable requireCurrent) {
         requireCurrent.run();
         if (!execution.security().getTenantId().equals(reservation.base().key().tenant())) {
             throw new IllegalArgumentException("Blob stage differs from its original publication tenant");
@@ -105,7 +105,7 @@ final class LanceBlobStageDispatcher {
                 existing.map(LanceBlobStageAuthority.StageGrant::expected).orElse(expected));
         byte[] digest = original.sha256();
         var issued = existing.orElseGet(() -> authority.issueBlobStage(reservation, expected,
-                selectWorker.get().toString(), digest));
+                selectWorker.apply(original.wireRequest().getInputObjectBytes()).toString(), digest));
         var invocation = issued.invocation();
         if (!invocation.executionId().equals(reservation.executionId())
                 || !invocation.fingerprint().equals(reservation.fingerprint())

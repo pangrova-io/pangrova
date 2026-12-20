@@ -402,6 +402,17 @@ staged input and output must each meet their corresponding object and byte
 budgets. Overwrite, row mutations and schema changes are unavailable for
 this profile.
 
+Enable `worker.native.cache.enabled` and set `worker.native.cache.artifact-path`
+on each Worker that prepares writes. The tenant allowance must fit all elected
+Arrow input objects at once, including Arrow overhead. The Coordinator checks the
+registered capacity before issuing a new preparation. It also requires
+a second active Worker with a different control endpoint and execution
+identity for independent verification. The observer does not need to cache
+the Arrow input. The Coordinator checks observer availability again during
+verification. These checks do not reserve disk space. Native enforces the
+tenant limit and current availability. Recovery uses the original preparation
+and Worker.
+
 #### Reading a Blob window
 
 Project ordinary columns by name to avoid fetching the media. Use
@@ -588,9 +599,26 @@ types. This capability does not extend to appends or table replacements.
 The new version has no active index coverage, including when an update
 matches no rows. The old version keeps its original B-tree and row
 addresses. A query against the new version scans its current data.
-To rebuild the B-tree, issue the same `CREATE INDEX` with the new snapshot
-number. The ordinary build requirements still apply. Fragments with
-inline deletions require compaction before a fresh build.
+To rebuild the B-tree immediately after the mutation, use the name recorded
+at invalidation and the **current** snapshot number. For example, if an
+update invalidated `by_id` at snapshot 3, run
+
+```sql
+ALTER INDEX by_id ON lake.default.records REBUILD
+WITH ('storage'='format', 'snapshot'='3');
+```
+
+This command builds a new B-tree over the entire accepted snapshot. The
+Coordinator checks the original stable field ID and requires ALTER and raw
+SELECT access to that field. A row filter, column mask, active index, stale
+snapshot, different table generation or missing invalidation stops the
+operation. The build and independent observation roles must support full
+coverage. A residual read or partial build grant cannot authorize this operation.
+
+The ordinary build limits still apply. If inline deletions require compaction
+or a later write has moved the head, use `CREATE INDEX` against the resulting
+snapshot once it meets the build requirements. The explicit rebuild only
+recognizes the immediate invalidating version.
 
 The new Lance transaction records the original name, field, segment UUID
 and version in `pangrova.invalidated_index`. Operators with access to the

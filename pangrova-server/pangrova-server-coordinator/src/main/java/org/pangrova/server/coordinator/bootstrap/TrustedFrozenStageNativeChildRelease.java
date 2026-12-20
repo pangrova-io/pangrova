@@ -65,6 +65,16 @@ final class TrustedFrozenStageNativeChildRelease {
         return worker;
     }
 
+    /** Check the signed target before creating a job, copying bytes or revealing an existing job. */
+    void requireDestination(StageImportJobStore.Submission submission) {
+        if (!Sha256Digests.equalSha256(sourceScope, submission.backendSha256())
+                || !Sha256Digests.equalSha256(targetCohort,
+                        TrustedExactStageRelease.nativeChildTargetScope(sourceScope, submission.destination()))) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Stage import is outside the installed FILE destination");
+        }
+    }
+
     void requireTarget(String backend, StageImportStore.StageWriteIntent target,
             CapabilityInventory actualInventory) {
         CapabilityInventoryCodec.validate(actualInventory);

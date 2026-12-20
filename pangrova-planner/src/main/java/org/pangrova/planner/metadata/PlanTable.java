@@ -72,9 +72,9 @@ public final class PlanTable {
 
     /** An UPDATE assignment requires the connector's exact selected stable-row capability. */
     public static boolean usesStableRowUpdate(TableModify modify) {
+        var updates = modify.getUpdateColumnList();
         return (modify.getOperation() == TableModify.Operation.UPDATE
-                || (modify.getOperation() == TableModify.Operation.MERGE
-                    && modify.getUpdateColumnList() != null && !modify.getUpdateColumnList().isEmpty()))
+                || (modify.getOperation() == TableModify.Operation.MERGE && updates != null && !updates.isEmpty()))
                 && selectedHandle(modify).filter(ConnectorTableHandle::supportsStableRowUpdate).isPresent();
     }
 

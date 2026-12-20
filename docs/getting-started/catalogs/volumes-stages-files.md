@@ -101,6 +101,13 @@ typed request to `POST /v1/stage-imports`. The target is an existing managed
 Lance FILE column, and the source is an authorized versioned S3 external Stage.
 Other provider/format combinations are not qualified by this operation.
 
+For a [signed exact deployment](../../configuration/coordinator.md#exact-stage-imports),
+enable the client lifecycle on the Coordinator. The server checks the enrolled
+backend, physical destination, catalog incarnation, revision and FILE column
+before accepting a job. Preparation alone leaves this endpoint disabled.
+Use the same JDBC `stageImports()`, REST, CLI or Python Stage client as for
+governed imports. The request cannot switch publication modes.
+
 ```json
 {
   "importId": "11111111-1111-4111-8111-111111111111",
@@ -153,6 +160,11 @@ revision, and destination authority as the existing job status. It does not take
 an execution lease, read source or managed payloads, issue FILE grants, or
 change an import.
 
+The status field `manifestSha256` identifies the source manifest sealed at
+discovery. Compare this value across clients or after a restart to verify
+the same import. The destination table stores a separate snapshot digest
+that identifies the newly published data.
+
 Each response contains `status` (the existing job status object), `offset`,
 `nextOffset` (null at the end), and `sources`. The page size is 1–128,
 default 64. Requested relative names are in canonical Java string order with
@@ -167,7 +179,7 @@ job contract.
 | `ordinal`, `relativePath` | Immutable requested logical source membership; no provider location |
 | `phase` | Highest positively observed checkpoint: `DISCOVERY_PENDING`, `DISCOVERED`, `PREPARED`, `VERIFIED`, `JOINED`, `PUBLISHED` |
 | `sourceSha256`, `sizeBytes` | Exact opaque source identity digest and discovered byte size (absent before discovery); not a content checksum |
-| `contentSha256`, `mimeType` | Original verified content metadata, absent until governed FILE verification; private exact publication reservations/selections are not public verification |
+| `contentSha256`, `mimeType` | Original content metadata after governed verification or a matching successful exact Worker join. A reservation or selection alone provides no content evidence. |
 | `discoveryFailureCode` | Explicit null except for the single positively observed rejection: `STAGE_SOURCE_VERSION_CHANGED`, `STAGE_SOURCE_SIZE_MISMATCH` or `STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE`; no admitted discovery metadata |
 
 `JOINED` is the original successful Worker-result lineage, not child table

@@ -272,6 +272,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         coordinatorPort = chosenPort;
     }
 
+    void enableInsertOnlyWriter(String catalog, String table) {
+        security.enableInsertOnlyWriter(catalog, table);
+    }
+
     void enableSecondTenant() {
         security.enableSecondTenant();
     }
@@ -1560,7 +1564,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         restartFrozenStageCoordinator(directory, true, () -> {});
     }
 
-    /** Replays through the authenticated typed submission hook, with no public exact FILE endpoint. */
+    /** Replays the original JDBC admission through the authenticated typed submission hook. */
     void restartWithFrozenStageQualification(Path directory) throws Exception {
         restartWithFrozenStageQualification(directory, () -> {});
     }
@@ -1968,6 +1972,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return openJdbc(ProcessSecurityAuthority.USER, ProcessSecurityAuthority.PASSWORD);
     }
 
+    java.sql.Connection openInsertOnlyJdbc() throws java.sql.SQLException {
+        return openJdbc(ProcessSecurityAuthority.INSERT_ONLY_USER, security.insertPassword());
+    }
+
     java.sql.Connection openPeerWriterJdbc() throws java.sql.SQLException {
         return openJdbc(ProcessSecurityAuthority.PEER_WRITER, security.writerPassword());
     }
@@ -2068,6 +2076,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
         String receipt = verifyInstalledClient(python, "ranked_search.py",
                 "Python ranked query=.+ width=" + width + " id=2", sql, Integer.toString(width), Float.toString(score));
         return receipt.substring("Python ranked query=".length(), receipt.indexOf(" width="));
+    }
+
+    void verifyInstalledStagePublication(UUID id, String manifest, String key, String source,
+            String content, int size) throws Exception {
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python == null || python.isBlank()) {
+            throw new IllegalStateException("Set pangrova.e2e.dataset.python to the installed Stage SDK interpreter");
+        }
+        verifyInstalledClient(Path.of(python), "stage_selection.py", "Python Stage import=" + id
+                + " manifest=" + manifest + " source=" + source + " content=" + content,
+                "--publication", id.toString(), manifest, key, source, content, Integer.toString(size));
     }
 
     void verifyInstalledStageSelection(Path python, String stage) throws Exception {
@@ -2293,8 +2312,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
         if (stageStorage != null) {
             command.addAll(stageStorage.jvmOptions());
-            if ("coordinator".equals(name) && !canonicalFrozenStageCoordinator
-                    && !FrozenStageCoordinatorFixtureMain.class.getName().equals(mainClass)) {
+            if ("coordinator".equals(name) && (canonicalFrozenStageCoordinator
+                    || FrozenStageCoordinatorFixtureMain.class.getName().equals(mainClass))) {
+                command.add("-Dpangrova.stage-import.exact-client-enabled=true");
+            } else if ("coordinator".equals(name)) {
                 command.add("-Dpangrova.stage-import.managed-backend-sha256=" + stageStorage.backendSha256());
             }
         }

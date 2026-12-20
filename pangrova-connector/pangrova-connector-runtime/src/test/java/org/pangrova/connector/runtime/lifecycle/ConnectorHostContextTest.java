@@ -2,6 +2,8 @@ package org.pangrova.connector.runtime.lifecycle;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
+import org.pangrova.protocol.catalog.LanceSourceDefinitions;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
@@ -24,6 +26,40 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ConnectorHostContextTest {
+    @Test
+    void btreeInvalidationLookupCrossesThePluginBoundaryWithoutPublicationAuthority() throws Exception {
+        var host = Thread.currentThread().getContextClassLoader();
+        var denied = new IllegalArgumentException("missing invalidation");
+        var source = (ManagedSourceCatalog) Proxy.newProxyInstance(host,
+                new Class<?>[] {ManagedSourceCatalog.class, LanceScalarIndexAuthority.class},
+                (proxy, method, arguments) -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+                    assertThat(method.getName()).isEqualTo("requireInvalidatedBtree");
+                    assertThat(arguments[1]).isEqualTo("by_id");
+                    throw denied;
+                });
+        var context = new ConnectorContext() {
+            @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() {
+                return Optional.empty();
+            }
+            @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() {
+                return Optional.of(source);
+            }
+        };
+        try (var format = new URLClassLoader(new URL[0], host)) {
+            var scoped = ConnectorHostContext.capture(context, format);
+            ConnectorServiceLease.withContext(format, () -> {
+                var sdkSource = scoped.managedSourceCatalog().orElseThrow();
+                assertThat(sdkSource).isInstanceOf(LanceSourceDefinitions.BtreeInvalidation.class)
+                        .isNotInstanceOf(LanceScalarIndexAuthority.class);
+                var read = (LanceSourceDefinitions.BtreeInvalidation) sdkSource;
+                assertThatThrownBy(() -> read.requireInvalidatedBtree(null, "by_id")).isSameAs(denied);
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(format);
+                return null;
+            });
+        }
+    }
+
     @Test
     void externalMetadataPortRetainsTheOriginalHostContext() throws Exception {
         var host = Thread.currentThread().getContextClassLoader();

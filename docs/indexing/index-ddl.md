@@ -63,6 +63,20 @@ DROP INDEX IF EXISTS idx_events_user ON prod.analytics.events;
 ALTER INDEX idx_orders_status ON prod.analytics.orders REBUILD;
 ```
 
+The plain form addresses the descriptor registered in Pangrova. To rebuild
+an invalidated, format-owned Lance B-tree, specify both options explicitly.
+
+```sql
+ALTER INDEX by_id ON lake.default.records REBUILD
+WITH ('storage'='format', 'snapshot'='3');
+```
+
+The format form uses the current snapshot that invalidated this exact index
+and rebuilds all eligible rows. A same-named descriptor in the other namespace
+is never selected. The command rejects missing, duplicate or extra options.
+See [Lance B-tree invalidation](../getting-started/connectors/lance.md#rewriting-rows-after-a-b-tree-build)
+for snapshot and authorization requirements.
+
 ## SHOW INDEXES
 
 ```sql
@@ -131,7 +145,10 @@ does not establish object health, query latency or ANN Recall@K.
 
 ## Result and error contracts
 
-- `CREATE INDEX` and `ALTER INDEX ... REBUILD` return one row with `index_id`
+- Format-owned builds and rebuilds return `index_name`, `state`,
+  `source_snapshot` and `published_snapshot` after publication. A successful
+  rebuild reports `PUBLISHED` and advances the table version by one.
+- Descriptor `CREATE INDEX` and `ALTER INDEX ... REBUILD` return one row with `index_id`
   and `state`. The state describes the accepted descriptor transition, not build
   completion.
 - `CREATE INDEX IF NOT EXISTS` returns the existing descriptor's real `index_id`

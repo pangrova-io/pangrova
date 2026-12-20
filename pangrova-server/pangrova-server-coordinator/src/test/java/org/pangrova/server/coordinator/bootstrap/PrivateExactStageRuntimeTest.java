@@ -209,6 +209,16 @@ class PrivateExactStageRuntimeTest {
                 .isInstanceOf(java.security.GeneralSecurityException.class);
     }
 
+    private static StageImportJobStore.Submission submission(String backend, String physicalTable) {
+        var destination = new StageImportJobStore.Destination("table",
+                new StageImportRows.Target("lake", "public", "images", "object"), physicalTable,
+                "catalog-incarnation", 7, 21);
+        return new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", UUID.randomUUID(),
+                Instant.EPOCH, "profile", UUID.randomUUID(), 1, destination, backend,
+                org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED,
+                org.pangrova.common.file.StageSourceSelection.discoverCurrent(java.util.List.of("image.bin")));
+    }
+
     private void assertIndependentFrozenNativeWrite(TrustedExactStageRelease deployment,
             java.security.KeyPair keys, TrustedReleaseEvidence.Observation original,
             String backend, org.pangrova.protocol.v2.CapabilityInventory actual) throws Exception {
@@ -242,6 +252,11 @@ class PrivateExactStageRuntimeTest {
                 .isInstanceOf(IllegalArgumentException.class);
         var qualified = new TrustedFrozenStageNativeChildRelease(withChild);
         qualified.requireTarget(backend, write, actual);
+        qualified.requireDestination(submission(backend, "physical"));
+        assertThatThrownBy(() -> qualified.requireDestination(submission(backend, "replacement")))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        assertThatThrownBy(() -> qualified.requireDestination(submission("f".repeat(64), "physical")))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
         assertThat(qualified.requireWorker(List.of(worker))).isSameAs(worker);
         var restarted = TestWorkerInfoBuilder.active(worker.workerId(), worker.host(), 8080, 8081,
                 new WorkerExecutionIdentity(worker.workerExecutionIdentity().admissionDomainId(),

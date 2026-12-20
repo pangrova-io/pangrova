@@ -151,8 +151,8 @@ class StagePrivateOrchestrationIntegrationTest {
             var originals = List.of(original(accessor, incoming, "a.bin", first),
                     original(accessor, incoming, "b.bin", second));
             var contents = Map.of(originals.get(0).sha256(), object(first), originals.get(1).sha256(), object(second));
-            var opened = StageOriginalLateReceiptIntegrationTest.openManifest(db, destination,
-                    incoming.profile().name(), originals);
+            var opened = StageOriginalLateReceiptIntegrationTest.discoverManifestAtBase(db, destination,
+                    incoming.profile().name(), originals, 0);
             var generations = StageExactIntentFixture.generations(directory.resolve("poller-keys"));
             var anchors = new JdbcExecutionAnchorStore(db);
             var ownership = actualOwnership(anchors);
@@ -190,13 +190,37 @@ class StagePrivateOrchestrationIntegrationTest {
                     assertThat(service.publicImportEnabled()).isFalse();
                     assertThatThrownBy(() -> service.describe(id, "tenant", USER))
                             .isInstanceOf(AccessDeniedException.class);
+                    var owner = opened.owner();
+                    var manifest = opened.manifest();
+                    var altered = opened.jobs().owned(id, owner).submission()
+                            .manifest(manifest.discoveredAt().plusSeconds(1), originals);
+                    assertThatThrownBy(() -> store.observeFrozenWriteTerminal(altered, USER, owner))
+                            .isInstanceOf(AccessDeniedException.class);
+                    service.recoverClaim(owner);
+                    assertThat(store.observeFrozenWriteTerminal(manifest, USER, owner)).isEmpty();
+                    assertThatThrownBy(() -> store.observeJoinedExactFiles(id, manifest.sha256(), USER, owner))
+                            .isInstanceOf(AccessDeniedException.class);
                     assertThat(service.pollOnce()).isOne();
+                    assertThatThrownBy(() -> store.observeFrozenWriteTerminal(altered, USER, owner))
+                            .isInstanceOf(AccessDeniedException.class);
                     assertThat(store.observeJoinedExactFiles(id, opened.manifest().sha256(), USER, opened.owner()))
                             .hasSize(1);
                     assertThat(service.pollOnce()).isOne();
                     assertThat(store.observeJoinedExactFiles(id, opened.manifest().sha256(), USER, opened.owner()))
                             .hasSize(2);
                     int completedRequests = http.requestCount();
+                    for (int page = 0; page < originals.size(); page++) {
+                        var original = originals.get(page);
+                        var rows = opened.jobs().sources(id, "tenant", USER.principal(), page, 1).orElseThrow();
+                        assertThat(rows.sources()).singleElement().satisfies(entry -> {
+                            assertThat(entry.relativePath()).isEqualTo(original.relativePath());
+                            assertThat(entry.sourceSha256()).isEqualTo(original.sha256());
+                            assertThat(entry.contentSha256()).isEqualTo(contents.get(original.sha256()).checksum());
+                            assertThat(entry.phase().name()).isEqualTo("JOINED");
+                        });
+                    }
+                    assertThat(opened.jobs().sources(id, "tenant", "other", 0, 1)).isEmpty();
+                    assertThat(http.requestCount()).isEqualTo(completedRequests);
                     assertThat(service.pollOnce()).isOne();
                     assertThat(anchors.current(opened.manifest().executionId())).isEmpty();
                     assertThat(opened.jobs().runnable(StagePublicationMode.EXACT_VERSIONED, 8)).isEmpty();

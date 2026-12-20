@@ -85,8 +85,8 @@ public final class CoordinatorStageServices {
                 bound);
     }
 
-    /** Existing qualified listeners gain only the explicitly installed FILE read role, never an implicit route. */
-    List<CompactionStageControlTransport.Endpoint<?>> withFrozenStageRead(
+    /** Compose the listener's routes with each independently installed FILE role, including retained reads. */
+    public List<CompactionStageControlTransport.Endpoint<?>> withFrozenStageRead(
             List<CompactionStageControlTransport.Endpoint<?>> existing) {
         var routes = new java.util.ArrayList<>(existing);
         if (roles.containsKey(FrozenStageReadRuns.class)) routes.addAll(frozenStageReadEndpoints());

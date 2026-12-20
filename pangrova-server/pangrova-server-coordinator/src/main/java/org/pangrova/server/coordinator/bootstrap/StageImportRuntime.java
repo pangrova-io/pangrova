@@ -36,6 +36,7 @@ import org.pangrova.file.worker.WorkerFileClient;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
 import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
@@ -65,8 +66,10 @@ import java.util.UUID;
 /** Optional first-cohort Stage composition; only explicit trusted backend identity enables the surface. */
 final class StageImportRuntime implements AutoCloseable {
     private static final String BACKEND_PROPERTY = "pangrova.stage-import.managed-backend-sha256";
+    private static final String EXACT_CLIENT_PROPERTY = "pangrova.stage-import.exact-client-enabled";
     private static final int POLL_BATCH = 8;
     private static final Duration DISPLACED_RETIREMENT_LEASE = Duration.ofSeconds(30);
+    private final boolean exactClientEnabled;
     private final Dependencies deps;
     private final JdbcStageImportJobStore jobs;
     private final JdbcStageImportStore imports;
@@ -92,6 +95,10 @@ final class StageImportRuntime implements AutoCloseable {
     /** Only an independently verified deployment can replace governed preparation with an exact-only host. */
     static StageImportRuntime create(Dependencies deps, Optional<TrustedExactStageRelease> release,
             SecretResolver secrets) {
+        if (Boolean.getBoolean(EXACT_CLIENT_PROPERTY)
+                && release.flatMap(TrustedExactStageRelease::frozenNativeChild).isEmpty()) {
+            throw new IllegalStateException("Exact Stage clients require an independently qualified Native writer");
+        }
         if (release.isEmpty()) return create(deps);
         if (!System.getProperty(BACKEND_PROPERTY, "").isBlank()) {
             throw new IllegalStateException("A Stage host must have one publication mode");
@@ -151,6 +158,7 @@ final class StageImportRuntime implements AutoCloseable {
             Optional<TrustedExactStageRelease.FrozenRead> frozenRead,
             Optional<TrustedFrozenStageNativeChildRelease> frozenNativeChild) {
         this.frozenNativeChild = Objects.requireNonNull(frozenNativeChild);
+        this.exactClientEnabled = frozenNativeChild.isPresent() && Boolean.getBoolean(EXACT_CLIENT_PROPERTY);
         this.exactQualification = Objects.requireNonNull(exactQualification);
         this.frozenRead = Objects.requireNonNull(frozenRead)
                 .map(read -> new FrozenReadHost(read, new FrozenStageReadRuns(read.maxConcurrent())));
@@ -273,7 +281,17 @@ final class StageImportRuntime implements AutoCloseable {
                         new FileSpaceAccessService.StageHeadScope(submission.stageId(), submission.stageRevision(),
                                 submission.profileName(), submission.profileIncarnation().toString(),
                                 submission.profileRevision()), path)), prep, child), POLL_BATCH, publicationMode,
-                exactKeys, frozenNativeChild.map(ignored -> new StageImportJobService.ExactWriteHandoff() {
+                exactKeys, frozenNativeChild.map(installed -> new StageImportJobService.ExactWriteHandoff() {
+                    @Override
+                    public boolean clientImportsEnabled() {
+                        return exactClientEnabled;
+                    }
+
+                    @Override
+                    public void requireDestination(StageImportJobStore.Submission submission) {
+                        installed.requireDestination(submission);
+                    }
+
                     @Override
                     public Optional<StageImportTerminal> advance(
                             org.pangrova.file.api.importing.StageImportManifest manifest,
@@ -452,8 +470,8 @@ final class StageImportRuntime implements AutoCloseable {
     }
 
     synchronized StageImportsResource publicResource() {
-        return publicationMode == StagePublicationMode.GOVERNED_CONTENT
-                ? new StageImportsResource(Objects.requireNonNull(service), deps.tenants()) : null;
+        if (publicationMode == StagePublicationMode.EXACT_VERSIONED && !exactClientEnabled) return null;
+        return new StageImportsResource(requireLiveService(), deps.tenants());
     }
 
     StageImportSourceResource privateResource() {

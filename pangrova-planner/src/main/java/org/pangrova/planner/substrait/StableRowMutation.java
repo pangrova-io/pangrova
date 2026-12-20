@@ -69,9 +69,10 @@ public final class StableRowMutation {
                 || names.stream().anyMatch(PlanTable.STABLE_ROW_ID::equalsIgnoreCase)) {
             throw new IllegalArgumentException("Stable row assignments require distinct declared target columns");
         }
-        if (modify.getOperation() == TableModify.Operation.MERGE) return merge(modify, gather, names);
+        var assignments = List.copyOf(updates);
+        if (modify.getOperation() == TableModify.Operation.MERGE) return merge(modify, gather, names, assignments);
         if (!(modify.getInput() instanceof LogicalProject project)
-                || project.getProjects().size() != names.size() + updates.size()
+                || project.getProjects().size() != names.size() + assignments.size()
                 || !project.getVariablesSet().isEmpty()) {
             throw new IllegalArgumentException("Stable UPDATE requires the complete protected SET projection");
         }
@@ -81,7 +82,7 @@ public final class StableRowMutation {
             }
         }
         RelNode matched = gather.apply(extendTarget(modify, project.getInput()));
-        return updated(modify, project, matched, names, UnaryOperator.identity());
+        return updated(modify, project, matched, names, assignments, UnaryOperator.identity());
     }
 
     private static RelNode extendTarget(LogicalTableModify modify, RelNode input) {
@@ -113,8 +114,7 @@ public final class StableRowMutation {
     }
 
     private static RelNode updated(LogicalTableModify modify, LogicalProject project, RelNode matched,
-            List<String> names, UnaryOperator<RexNode> remap) {
-        var updates = modify.getUpdateColumnList();
+            List<String> names, List<String> updates, UnaryOperator<RexNode> remap) {
         var fields = PlanTable.require(modify).getRowType().getFieldList();
         var builder = modify.getCluster().getRexBuilder();
         var values = new ArrayList<RexNode>();
@@ -138,14 +138,15 @@ public final class StableRowMutation {
         return LogicalProject.create(input, List.of(), values, output);
     }
 
-    private static RelNode merge(LogicalTableModify modify, UnaryOperator<RelNode> gather, List<String> names) {
+    private static RelNode merge(LogicalTableModify modify, UnaryOperator<RelNode> gather, List<String> names,
+            List<String> assignments) {
         var action = OriginalMergeAction.selected(modify);
         var project = PlanTable.originalMergeProjection(modify);
         var original = (LogicalJoin) project.getInput();
         int sourceWidth = original.getLeft().getRowType().getFieldCount();
         int targetWidth = names.size() + 1;
         if (!action.updates() || original.getJoinType() != (action.inserts() ? JoinRelType.LEFT : JoinRelType.INNER)
-                || project.getProjects().size() < names.size() + modify.getUpdateColumnList().size()) {
+                || project.getProjects().size() < names.size() + assignments.size()) {
             throw new IllegalArgumentException("Stable MERGE requires the protected matched UPDATE action");
         }
         var target = gather.apply(extendTarget(modify, original.getRight()));
@@ -157,7 +158,7 @@ public final class StableRowMutation {
         var checked = new MergeMutationLowering.SingleMatch(swapped.getTraitSet(), swapped);
         var marker = RexInputRef.of(targetWidth + sourceWidth, swapped.getRowType());
         var matched = LogicalFilter.create(checked, builder.makeCall(SqlStdOperatorTable.IS_NOT_NULL, marker));
-        var updates = updated(modify, project, matched, names, value -> value.accept(new RexShuttle() {
+        var updates = updated(modify, project, matched, names, assignments, value -> value.accept(new RexShuttle() {
             @Override
             public RexNode visitInputRef(RexInputRef ref) {
                 int ordinal = ref.getIndex() < sourceWidth

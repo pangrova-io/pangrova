@@ -2738,7 +2738,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 stageBytes, LanceBlobCandidateCodec.MAX_METADATA_BYTES);
         var dispatch = blobStageDispatch(session, reservation);
         var publication = dispatch.dispatcher().completePublication(reservation, grant, dispatch.execution(),
-                this::endpoint, this::independentObservationTarget, dispatch.current());
+                this::blobStageEndpoint, this::independentObservationTarget, dispatch.current());
         // Only the existing catalog CAS can establish a committed source. Public
         // managed Blob CREATE admission remains independently gated.
         return publication.isPresent()
@@ -2788,7 +2788,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             SourcePublicationReservation reservation,
             org.pangrova.protocol.catalog.LanceBlobStageEvidence.Expected grant) {
         var context = blobStageDispatch(session, reservation);
-        return context.dispatcher().prepare(reservation, grant, context.execution(), this::endpoint, context.current());
+        return context.dispatcher().prepare(reservation, grant, context.execution(),
+                this::blobStageEndpoint, context.current());
     }
 
     /** Native Worker writes and independently verifies every original immutable member before retirement. */
@@ -2950,6 +2951,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
             if (!(sourceCatalog instanceof LanceScalarIndexAuthority authority)) {
                 throw new IllegalStateException("Original scalar index publication authority is unavailable");
+            }
+            if (intent.rebuild().isPresent() && (signedResidual || !intent.rebuild().orElseThrow().equals(
+                    authority.requireInvalidatedBtree(intent.base(), intent.indexName())))) {
+                throw new IllegalArgumentException("B-tree rebuild requires its exact invalidation and full coverage");
             }
             var sources = readReceiptAuthority.orElseThrow();
             var proposal = scalarIndexProposal(intent, principal.getPrincipal(), sources);
@@ -3581,6 +3586,25 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         return workerEndpoint(worker);
     }
 
+    private URI blobStageEndpoint(long inputBytes) {
+        return selectBlobStageProducer(dependencies.workers().get(), inputBytes);
+    }
+
+    /** Native holds all elected Arrow object leases together until the SDK has consumed the stream. */
+    static URI selectBlobStageProducer(List<WorkerInfo> workers, long inputBytes) {
+        if (inputBytes <= 0) throw new IllegalArgumentException("Missing elected Blob stage input bytes");
+        // WorkerInfo admits positive capacity only with validated immutable materialization readiness.
+        var producer = workers.stream()
+                .filter(worker -> worker.healthState() == HealthState.ACTIVE)
+                .filter(worker -> worker.capabilityInventory().getImmutableArtifactCacheCapacityBytes() >= inputBytes)
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .map(WorkerNativeDatasetControl::workerEndpoint)
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        // Preflight only. Member verification and candidate observation reselect from the live registry.
+        selectIndependentObserverWorker(workers, producer);
+        return producer;
+    }
+
     /** Independent candidate observations use another active registered process. */
     private URI independentObservationEndpoint(URI producer) {
         return selectIndependentObserver(dependencies.workers().get(), producer);
@@ -3598,12 +3622,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     private static WorkerInfo selectIndependentObserverWorker(List<WorkerInfo> workers, URI producer) {
-        var original = workers.stream().filter(worker -> workerEndpoint(worker).equals(producer))
-                .map(WorkerInfo::workerExecutionIdentity).findFirst();
+        var producerIdentities = workers.stream().filter(worker -> workerEndpoint(worker).equals(producer))
+                .map(WorkerInfo::workerExecutionIdentity).collect(Collectors.toUnmodifiableSet());
         return workers.stream()
                 .filter(worker -> worker.healthState() == HealthState.ACTIVE)
                 .filter(worker -> !workerEndpoint(worker).equals(producer))
-                .filter(worker -> original.filter(worker.workerExecutionIdentity()::equals).isEmpty())
+                .filter(worker -> !producerIdentities.contains(worker.workerExecutionIdentity()))
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }

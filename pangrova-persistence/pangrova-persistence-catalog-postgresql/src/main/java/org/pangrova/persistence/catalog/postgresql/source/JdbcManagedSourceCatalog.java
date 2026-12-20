@@ -26,6 +26,7 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 
 import org.pangrova.connector.api.metadata.SourceTableKey;
 
+import org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata.InvalidatedBtree;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent;
@@ -2622,6 +2623,47 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             }
             default -> throw new IllegalArgumentException("Missing original scalar index command phase");
         }
+    }
+
+    @Override
+    public InvalidatedBtree requireInvalidatedBtree(SourceSnapshot selected, String name) {
+        var reference = selected.reference();
+        var key = selected.table().key();
+        if (!deployment.equals(reference.deployment()) || !reference.datasetUri().startsWith("s3://")
+                || reference.exactRevisionScopeSha256().isEmpty() || !reference.tenant().equals(key.tenant())) {
+            throw new IllegalArgumentException("B-tree rebuild requires the original S3 source deployment");
+        }
+        return transaction(connection -> {
+            guard.requireCatalog(connection, key.tenant());
+            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+            requireCurrentMutationBase(connection, selected);
+            try (var statement = connection.prepareStatement("""
+                    SELECT indexed_column,field_id FROM managed_lance_btree_invalidations
+                    WHERE invalidated_membership=? AND invalidated_version=? AND index_name=?
+                      AND tenant_id=? AND catalog_name=? AND schema_name=? AND table_name=? AND table_id=?
+                      AND status='INVALIDATED' AND covered_rows=0
+                    """)) {
+                statement.setString(1, reference.membershipId());
+                statement.setLong(2, reference.version());
+                statement.setString(3, name);
+                statement.setString(4, key.tenant());
+                statement.setString(5, deployment.catalog());
+                statement.setString(6, key.table().schema());
+                statement.setString(7, key.table().table());
+                statement.setString(8, reference.tableId());
+                try (var rows = statement.executeQuery()) {
+                    if (!rows.next()) {
+                        throw new IllegalArgumentException("Current snapshot has no such invalidated B-tree");
+                    }
+                    int fieldId = rows.getInt("field_id");
+                    if (rows.wasNull()) throw new IllegalStateException("Missing invalidated B-tree field ID");
+                    String field = rows.getString("indexed_column");
+                    if (rows.next()) throw new IllegalStateException("Ambiguous invalidated B-tree");
+                    JdbcLanceOrdinaryFinalSlots.requireSealed(connection, reference);
+                    return new InvalidatedBtree(SourceRetentionIdentity.from(reference), name, fieldId, field);
+                }
+            }
+        });
     }
 
     @Override public LanceScalarIndexAuthority.Issued issueIndex(LanceScalarIndexEvidence.Request request,

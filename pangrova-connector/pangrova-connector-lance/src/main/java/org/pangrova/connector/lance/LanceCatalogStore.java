@@ -234,6 +234,16 @@ final class LanceCatalogStore {
         return new Snapshot(decode(source.snapshot().table()), source.snapshot().reference());
     }
 
+    org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata.InvalidatedBtree invalidatedBtree(
+            LanceTableHandle table, String name) {
+        requireCatalog(table.catalog());
+        if (!(authority instanceof LanceSourceDefinitions.BtreeInvalidation indices)) {
+            throw new UnsupportedOperationException("Original scalar index authority is unavailable");
+        }
+        var selected = state(table);
+        return indices.requireInvalidatedBtree(authority.snapshot(selected), name);
+    }
+
     Snapshot loadSnapshot(LanceTableHandle selector) {
         requireCatalog(selector.catalog());
         var snapshot = authority.snapshot(state(selector));

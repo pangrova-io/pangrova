@@ -40,6 +40,10 @@ import static org.awaitility.Awaitility.await;
 /** Owns real directory authentication and isolated migrated PostgreSQL state. */
 final class ProcessSecurityAuthority implements AutoCloseable {
     static final String USER = "spec_user";
+    static final String INSERT_ONLY_USER = "spec_insert_only";
+    private static final String INSERT_ONLY_ROLE = "spec_target_insert";
+    private final String insertPassword = UUID.randomUUID().toString();
+    private PrivilegeGrant insertOnly;
     static final String PEER_WRITER = "quality_peer_writer";
     private final String writerPassword = UUID.randomUUID().toString();
     static final String SECOND_USER = "quality_peer";
@@ -114,6 +118,22 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     }
 
     private int concurrentQueries = 2;
+
+    void enableInsertOnlyWriter(String catalog, String table) {
+        if (storageCreated || insertOnly != null || !catalog.matches("[a-z_][a-z0-9_]*")
+                || !table.matches("[a-z_][a-z0-9_]*")) {
+            throw new IllegalStateException("Expected one exact INSERT target before process startup");
+        }
+        insertOnly = PrivilegeGrant.of(INSERT_ONLY_ROLE, Privilege.INSERT, "TABLE", catalog, "default", table, null);
+        byte[] writerEntry = ldif(INSERT_ONLY_USER, insertPassword).getBytes(StandardCharsets.UTF_8);
+        ldap.withCopyToContainer(Transferable.of(writerEntry),
+                "/container/service/slapd/assets/config/bootstrap/ldif/custom/insert-writer.ldif");
+    }
+
+    String insertPassword() {
+        if (insertOnly == null) throw new IllegalStateException("INSERT writer is not configured");
+        return insertPassword;
+    }
 
     void enableSecondTenant() {
         if (storageCreated) throw new IllegalStateException("Process permissions are already initialized");
@@ -200,6 +220,12 @@ final class ProcessSecurityAuthority implements AutoCloseable {
                 new ResourceQuota(1L << 30, concurrentQueries, 2, 300_000, 4L << 30, 100, 40L << 30, 4L << 30),
                 List.copyOf(catalogs), List.copyOf(schemas), null, Map.of(), Instant.now(), USER));
         tenants.addUserToTenant(TENANT, USER, TenantRole.OWNER);
+        if (insertOnly != null) {
+            roles.createRole(Role.of(INSERT_ONLY_ROLE));
+            roles.grantRoleToUser(UserRoleAssignment.of(INSERT_ONLY_USER, INSERT_ONLY_ROLE));
+            grants.addGrant(insertOnly);
+            tenants.addUserToTenant(TENANT, INSERT_ONLY_USER, TenantRole.MEMBER);
+        }
         if (secondTenant) {
             roles.grantRoleToUser(UserRoleAssignment.of(SECOND_USER, "spec_process_operator"));
             tenants.createTenant(new Tenant(SECOND_TENANT, "Quality peer", TenantStatus.ACTIVE,
