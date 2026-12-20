@@ -1417,7 +1417,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
           events.members_size() <= 0 || events.members_size() + 2 > 256 ||
           events.physical_projection_size() == 0 || stage.shard_id().size() != 16 ||
           stage.shard_version() == 0 || stage.writer_epoch() == 0 || stage.rows() == 0 ||
-          stage.rows() > 10'000 || accepted.version() != 2 || !accepted.has_catalog() ||
+          stage.rows() > 10'000 || (accepted.version() != 2 && accepted.version() != 3) ||
+          !accepted.has_catalog() ||
           accepted.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
           accepted.tenant_id() != request.security().tenant_id() ||
           accepted.dataset_uri() != split.opaque_location() ||

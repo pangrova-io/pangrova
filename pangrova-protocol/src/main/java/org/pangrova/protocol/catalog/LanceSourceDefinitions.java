@@ -35,6 +35,11 @@ public final class LanceSourceDefinitions {
                 String principal, byte[] authorizationScope);
     }
 
+    /** Read an accepted, independently verified merged generation by its exact table identity. */
+    public interface RealtimeMergedBase {
+        Optional<SourceSnapshot> reopenRealtimeMergedBase(SourceTableState selected);
+    }
+
     public record AppendBase(SourceSnapshot snapshot, CatalogObjectMembership.ExactReceipt manifest) {
         public AppendBase {
             Objects.requireNonNull(snapshot);

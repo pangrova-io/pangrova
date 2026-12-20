@@ -19,6 +19,21 @@ class CliDatasetHistoryTest {
     @TempDir Path directory;
 
     @Test
+    void progressAcceptsOnlyTheStreamSelector() {
+        var options = List.of("--dataset-action", "history-progress", "--dataset-stream", "orders");
+        assertThat(PangrovaCli.parseArgs(options.toArray(String[]::new)).execution)
+                .isEqualTo(new PangrovaCli.HistoryRun(new DatasetHistoryCommand.Progress("orders")));
+        assertThatThrownBy(() -> PangrovaCli.parseArgs(new String[]{"--dataset-action", "history-progress"}))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (String option : List.of("--dataset-history-request", "--dataset-output", "--dataset-version")) {
+            var invalid = new ArrayList<>(options);
+            invalid.addAll(List.of(option, "1"));
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(invalid.toArray(String[]::new)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void sourceAndEnrollmentAreExplicitAndNeverFollowTheStreamOnExport() throws Exception {
         var source = PangrovaCli.parseArgs(new String[]{"--dataset-action", "history-source", "--dataset-stream", "s"});
         assertThat(source.execution).isEqualTo(new PangrovaCli.HistoryRun(new DatasetHistoryCommand.Source("s")));

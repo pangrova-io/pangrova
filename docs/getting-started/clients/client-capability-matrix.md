@@ -104,7 +104,7 @@ Narrowed forms:
 - **JDBC streaming cursor** is forward-only; `isBeforeFirst()` and `isLast()`
   raise an unsupported-operation error.
 - **CLI streaming** renders bounded pages of the same result cursor.
-- **CLI training-dataset API** exposes `status`, `export`, `history-source`,
+- **CLI training-dataset API** exposes `status`, `export`, `history-source`, `history-progress`,
   `history-range`, `history-materialize`, `history-head`, `history-enroll` and
   `history-export`. Export writes a
   new local IPC file for a complete retained snapshot or explicit materialized

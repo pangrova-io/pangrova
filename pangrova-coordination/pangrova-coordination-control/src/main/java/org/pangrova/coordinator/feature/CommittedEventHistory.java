@@ -20,6 +20,19 @@ final class CommittedEventHistory {
 
     private record Partition(String topic, int partition) {}
 
+    static Optional<TrainingDatasetReadService.CommittedProgress> progress(QuerySession caller,
+            QualifiedTableName table, String stream, String epoch, WriteCommitJournal.CdcEventProgress progress,
+            Function<String, Optional<WriteCommitReceipt>> lookup) {
+        var batches = verify(caller, table, stream, epoch, progress.checkpoints(), lookup);
+        if (batches.size() != 1 || batches.get(0).baseSnapshotId() != progress.sourceVersion()
+                || !batches.get(0).executionId().equals(progress.checkpoints().get(0).queryId())) {
+            return Optional.empty();
+        }
+        return Optional.of(new TrainingDatasetReadService.CommittedProgress(batches.get(0),
+                progress.committedRows(), progress.committedStages(), progress.committedBytes(),
+                progress.baseVersion(), progress.baseRowCount()));
+    }
+
     static List<TrainingDatasetReadService.CommittedBatch> verify(QuerySession caller, QualifiedTableName table,
             String stream, String epoch, List<CdcWriteCheckpoint> checkpoints,
             Function<String, Optional<WriteCommitReceipt>> lookup) {

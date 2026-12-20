@@ -2189,8 +2189,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var worker = currentRealtimeHistoryWorker(target);
             var request = org.pangrova.protocol.v2.LanceRealtimeHistoryObserveRequest.newBuilder()
                     .setStage(NativeRealtimeHistoryReadCodec.stage(selection, stage, catalogBinding()))
-                    .addObservedMembers(NativeRealtimeHistoryReadCodec.member(
-                            selection.base(), page.transaction(), true))
+                    .addAllObservedMembers(NativeRealtimeHistoryReadCodec.baseMembers(
+                            selection.base(), page, bounded.metadataBytes()))
                     .setManifest(NativeRealtimeHistoryReadCodec.manifest(
                             selection.base(), original.closure().manifest()))
                     .setSecurity(context.security()).setExecutionId(query.queryId()).setExecutionOwner(context.owner())

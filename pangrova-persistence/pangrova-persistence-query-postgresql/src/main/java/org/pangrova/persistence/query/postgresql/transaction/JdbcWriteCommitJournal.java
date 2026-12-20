@@ -201,7 +201,8 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_commit_ordinal,
                     cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text,
                     cdc_source_provider, cdc_source_incarnation, write_mode, realtime_merge_base,
-                    realtime_merge_predecessor, realtime_merge_rows
+                    realtime_merge_predecessor, realtime_merge_rows, realtime_merge_stages, realtime_merge_bytes,
+                    tenant_id, catalog_name, table_name, base_snapshot_id
                 FROM write_commit_receipts
                 WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state = 'COMMITTED'
             )
@@ -218,6 +219,33 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                                   WHERE (r->>'decodedEnvelopes')::bigint IS DISTINCT FROM 0)
                     ORDER BY cdc_commit_ordinal DESC LIMIT 1)
             ORDER BY cdc_commit_ordinal ASC LIMIT ?
+            """;
+    // Keep every trailing control even when it has no joined publication. A changed head is
+    // admissible only for the exact original commit named by its accepted generation plan.
+    private static final String CDC_EVENT_PROGRESS = """
+            SELECT c.*, active.published_version, active.row_count FROM (
+            """ + CDC_EVENT_HEAD + """
+            ) c LEFT JOIN LATERAL (
+                SELECT p.published_version,p.row_count
+                FROM managed_source_publications b
+                JOIN managed_source_heads h
+                    USING(catalog_name,catalog_incarnation,tenant_id,schema_name,table_name,table_id,
+                          generation,dataset_uri)
+                JOIN managed_source_publications p
+                    USING(catalog_name,catalog_incarnation,tenant_id,schema_name,table_name,table_id,
+                          generation,dataset_uri)
+                LEFT JOIN managed_realtime_merge_plans m ON m.fingerprint=p.fingerprint
+                WHERE b.fingerprint=c.realtime_merge_base AND b.state='ACCEPTED'
+                  AND b.tenant_id=c.tenant_id AND b.catalog_name=c.catalog_name
+                  AND b.schema_name||'.'||b.table_name=c.table_name AND b.published_version=c.base_snapshot_id
+                  AND p.state='ACCEPTED' AND p.published_version=h.visible_version AND p.base_revision+1=h.revision
+                  AND p.schema_sha256=h.schema_sha256 AND p.row_count=h.row_count AND p.payload=h.payload
+                  AND ((p.published_version=2 AND p.realtime_initialization AND p.row_count=0)
+                    OR (p.published_version=3 AND p.base_version=2 AND NOT p.realtime_initialization
+                        AND p.payload=m.target_payload AND p.row_count>0))
+                  AND (p.fingerprint=b.fingerprint OR (p.inherited_membership=b.fingerprint
+                    AND p.base_version=b.published_version AND m.commit_fingerprint=c.commit_fingerprint))
+            ) active ON true ORDER BY c.cdc_commit_ordinal
             """;
     private static final String CDC_HISTORY = CDC_HISTORY_SCOPE + """
                 AND (?::text IS NULL OR cdc_commit_ordinal >=
@@ -892,12 +920,39 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
     }
 
     @Override
+    public Optional<CdcEventProgress> committedCdcEventProgress(String tenantId, String streamId, String sourceEpoch) {
+        try (var connection = dataSource.getConnection();
+                var statement = connection.prepareStatement(CDC_EVENT_PROGRESS)) {
+            bindEventHead(statement, tenantId, streamId, sourceEpoch);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next() || rows.getObject("published_version") == null) return Optional.empty();
+                long source = rows.getLong("base_snapshot_id");
+                long committed = rows.getLong("realtime_merge_rows");
+                long stages = rows.getLong("realtime_merge_stages");
+                long bytes = rows.getLong("realtime_merge_bytes");
+                long base = rows.getLong("published_version");
+                long baseRows = rows.getLong("row_count");
+                return Optional.of(new CdcEventProgress(readHistoryFromFirst(rows), source,
+                        committed, stages, bytes, base, baseRows));
+            }
+        } catch (SQLException failure) {
+            throw new JournalWriteException("Cannot resolve the committed event progress", failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    private static void bindEventHead(PreparedStatement statement, String tenantId, String streamId,
+            String sourceEpoch) throws SQLException {
+        statement.setString(1, tenantId);
+        statement.setString(2, streamId);
+        statement.setString(3, sourceEpoch);
+        statement.setInt(4, MAX_CDC_HISTORY_BATCHES + 1);
+    }
+
+    @Override
     public List<CdcWriteCheckpoint> committedCdcEventHead(String tenantId, String streamId, String sourceEpoch) {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(CDC_EVENT_HEAD)) {
-            statement.setString(1, tenantId);
-            statement.setString(2, streamId);
-            statement.setString(3, sourceEpoch);
-            statement.setInt(4, MAX_CDC_HISTORY_BATCHES + 1);
+            bindEventHead(statement, tenantId, streamId, sourceEpoch);
             return readHistory(statement);
         } catch (SQLException failure) {
             throw new JournalWriteException("Cannot resolve the committed event head", failure,
@@ -925,33 +980,37 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     private static List<CdcWriteCheckpoint> readHistory(java.sql.PreparedStatement statement) throws SQLException {
         try (var rows = statement.executeQuery()) {
-            var result = new ArrayList<CdcWriteCheckpoint>();
-            String previousData = null;
-            String base = null;
-            while (rows.next()) {
-                if (result.size() == MAX_CDC_HISTORY_BATCHES) {
-                    throw new IllegalArgumentException("CDC history range exceeds its batch bound");
-                }
-                var checkpoint = readCheckpoint(rows);
-                // An explicit interval may start mid-prefix. Every later data receipt must
-                // extend the same accepted publication, even across control-only commits.
-                if ("CDC_EVENT_APPEND".equals(rows.getString("write_mode")) && !checkpoint.provenEmptyEvents()) {
-                    String current = rows.getString("realtime_merge_base");
-                    long decoded = checkpoint.cdcSource().eventTimeEvidence().orElseThrow().ranges().stream()
-                            .mapToLong(range -> range.decodedEnvelopes()).reduce(0L, Math::addExact);
-                    if (current == null || rows.getLong("realtime_merge_rows") != decoded
-                            || previousData != null && (!current.equals(base)
-                            || !previousData.equals(rows.getString("realtime_merge_predecessor")))) {
-                        throw new IllegalStateException(
-                                "Retained event interval has no complete original merge prefix");
-                    }
-                    previousData = checkpoint.commitFingerprint();
-                    base = current;
-                }
-                result.add(checkpoint);
-            }
-            return List.copyOf(result);
+            return rows.next() ? readHistoryFromFirst(rows) : List.of();
         }
+    }
+
+    private static List<CdcWriteCheckpoint> readHistoryFromFirst(ResultSet rows) throws SQLException {
+        var result = new ArrayList<CdcWriteCheckpoint>();
+        String previousData = null;
+        String base = null;
+        do {
+            if (result.size() == MAX_CDC_HISTORY_BATCHES) {
+                throw new IllegalArgumentException("CDC history range exceeds its batch bound");
+            }
+            var checkpoint = readCheckpoint(rows);
+            // An explicit interval may start mid-prefix. Every later data receipt must
+            // extend the same accepted publication, even across control-only commits.
+            if ("CDC_EVENT_APPEND".equals(rows.getString("write_mode")) && !checkpoint.provenEmptyEvents()) {
+                String current = rows.getString("realtime_merge_base");
+                long decoded = checkpoint.cdcSource().eventTimeEvidence().orElseThrow().ranges().stream()
+                        .mapToLong(range -> range.decodedEnvelopes()).reduce(0L, Math::addExact);
+                if (current == null || rows.getLong("realtime_merge_rows") != decoded
+                        || previousData != null && (!current.equals(base)
+                        || !previousData.equals(rows.getString("realtime_merge_predecessor")))) {
+                    throw new IllegalStateException(
+                            "Retained event interval has no complete original merge prefix");
+                }
+                previousData = checkpoint.commitFingerprint();
+                base = current;
+            }
+            result.add(checkpoint);
+        } while (rows.next());
+        return List.copyOf(result);
     }
 
     private static CdcWriteCheckpoint readCheckpoint(ResultSet row) throws SQLException {

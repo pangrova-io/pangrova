@@ -61,11 +61,14 @@ public final class TrainingDatasetsResource {
     private final boolean physicalQualificationEnabled;
 
     private final HistoryDirectory historySources;
+    private final java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress;
 
     /** Binds authenticated Dataset reads, optional qualification and the original stream journal lookup. */
     public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
-            HistoryDirectory historySources) {
+            HistoryDirectory historySources,
+            java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress) {
+        this.historyProgress = java.util.Objects.requireNonNull(historyProgress);
         this.historySources = java.util.Objects.requireNonNull(historySources);
         this.physicalQualificationEnabled = physicalQualificationEnabled;
         this.reads = java.util.Objects.requireNonNull(reads);
@@ -214,6 +217,22 @@ public final class TrainingDatasetsResource {
     public record HistorySource(String stream, String catalog, String schema, String table, long baseSnapshotId,
             String originalCommitExecutionId) {}
 
+    /** Counts cover the selected commit alone. The base may already include exactly this batch. */
+    public record HistoryProgress(HistorySource source, long committedRows, long committedStages,
+            long committedBytes, long baseVersion, long baseRowCount,
+            @JsonInclude(JsonInclude.Include.ALWAYS) Long mergedIntoVersion) {
+        /** Bind public metrics to the source selected by the same authorized read. */
+        public HistoryProgress(HistorySource source, TrainingDatasetReadService.CommittedProgress progress) {
+            this(source, progress.committedRows(), progress.committedStages(), progress.committedBytes(),
+                    progress.baseVersion(), progress.baseRowCount(),
+                    progress.baseVersion() == source.baseSnapshotId() ? null : progress.baseVersion());
+            if (source.baseSnapshotId() != progress.batch().baseSnapshotId()
+                    || !source.originalCommitExecutionId().equals(progress.batch().executionId())) {
+                throw new IllegalArgumentException("Progress differs from the authorized original commit");
+            }
+        }
+    }
+
     @FunctionalInterface
     public interface HistoryDirectory {
         List<HistorySource> select(QuerySession caller, String stream, Optional<HistoryInterval> interval);
@@ -274,6 +293,18 @@ public final class TrainingDatasetsResource {
         var caller = session(context);
         history();
         return noStore(Response.ok(committedSource(caller, stream))).build();
+    }
+
+    /** Latest committed data batch and the exact active base. This does not open a read or freeze a dataset. */
+    @GET
+    @Path("/retained-history/sources/{stream}/progress")
+    public Response historyProgress(@PathParam("stream") String stream, @Context ContainerRequestContext context) {
+        var caller = session(context);
+        history();
+        requireStream(stream);
+        var progress = historyProgress.apply(caller, stream).orElseThrow(
+                () -> new jakarta.ws.rs.NotFoundException("No committed event progress is available"));
+        return noStore(Response.ok(progress)).build();
     }
 
     private static void requireStream(String stream) {

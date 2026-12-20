@@ -137,7 +137,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
         LanceCompactionAuthority, LanceCompactionAuthority.Provider, LanceOrdinaryFileAuthority,
         LanceScalarIndexAuthority, LanceOfficialIndexAuthority, SourceRealtimeEventInitializationAuthority,
-        RealtimeEventHistoryAuthority, StageFileSnapshotAuthority, RealtimeMergeAuthority.Provider {
+        RealtimeEventHistoryAuthority, StageFileSnapshotAuthority, RealtimeMergeAuthority.Provider,
+        LanceSourceDefinitions.RealtimeMergedBase {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -4196,6 +4197,30 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public Optional<SourceSnapshot> reopenRealtimeMergedBase(SourceTableState selected) {
+        if (selected.version() != 3 || !selected.datasetUri().startsWith("s3://")) return Optional.empty();
+        return transaction(connection -> {
+            guard.requireCatalog(connection, selected.key().tenant());
+            var current = head(connection, selected.key(), false);
+            requireStableIncarnation(current, selected);
+            if (selected.version() > current.version()) {
+                throw new IllegalStateException("Realtime merge version is not visible");
+            }
+            var retained = retainedSnapshot(connection, selected);
+            requireBase(retained.table(), selected);
+            if (retained.table().rows() != selected.rows()) {
+                throw new IllegalStateException("Realtime merge differs from its accepted row count");
+            }
+            var merged = JdbcRealtimeEventAcceptedSource.merged(connection, deployment, retained.reference());
+            if (merged.isEmpty()) return Optional.empty();
+            if (!merged.orElseThrow().key().equals(selected.key())) {
+                throw new IllegalStateException("Retained realtime generation belongs to another table");
+            }
+            return Optional.of(retained);
+        });
+    }
+
+    @Override
     public RealtimeEventHistoryAuthority.Page readRetainedEventStagePage(
             RealtimeEventHistoryAuthority.Selection selection, String afterStageSha256, int limit) {
         var base = selection.base();
@@ -4211,14 +4236,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var selected = new JdbcRetainedRealtimeEventStages.Selection(selection.key(), base, selection.owner(),
                     selection.commitFingerprint(), selection.stream(), selection.checkpoint(), selection.source());
             var page = JdbcRetainedRealtimeEventStages.read(connection, selected, afterStageSha256, limit);
-            var initialized = JdbcRealtimeEventAcceptedSource.initialized(connection, deployment, base);
-            if (!initialized.key().equals(selection.key())) {
+            var retained = JdbcRealtimeEventAcceptedSource.retained(connection, deployment, base);
+            if (!retained.key().equals(selection.key())) {
                 throw new IllegalStateException("Original realtime transaction belongs to another table");
             }
             return new RealtimeEventHistoryAuthority.Page(selection.commitFingerprint(), expected, selection.source(),
                     selection.stream(), selection.checkpoint(), page.stages().stream()
                         .map(JdbcManagedSourceCatalog::retainedEventStage).toList(), page.nextStageSha256(),
-                    initialized.transaction());
+                    retained.transaction(), retained.data());
         });
     }
 

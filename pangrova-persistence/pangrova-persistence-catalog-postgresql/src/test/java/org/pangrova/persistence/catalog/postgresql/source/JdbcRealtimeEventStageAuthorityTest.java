@@ -14,12 +14,17 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.state.JdbcTaskIssuanceTransaction;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.Observation;
 import org.pangrova.protocol.catalog.RealtimeEventTaskContract;
 import org.pangrova.protocol.catalog.RealtimeEventAcknowledgement;
 import org.pangrova.protocol.catalog.RealtimeEventStageAuthority;
@@ -76,6 +81,64 @@ class JdbcRealtimeEventStageAuthorityTest {
 
     @Test void originalEventFragmentsKeepExactVersionsAndReplayWithoutSecondPut() throws Exception {
         verify(MigratedPostgres.create(), directory);
+    }
+
+    @Test
+    void ordinarySingleDataVersionThreeNeverAuthorizesRealtimeReadsOrWrites() throws Exception {
+        var db = MigratedPostgres.create();
+        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", "")) {
+            var original = seed(db, fixture.endpoint());
+            AcceptedSourceSnapshot ordinary;
+            try (var c = db.getConnection(); var update = c.createStatement()) {
+                c.setAutoCommit(false);
+                ordinary = JdbcSourceExactClosuresIntegrationTest.createOrdinaryAcceptedOverwrite(c, original);
+                assertThat(update.executeUpdate("""
+                        UPDATE managed_source_heads SET revision=4,visible_version=3,row_count=1
+                        WHERE table_id='table-id' AND visible_version=2
+                        """)).isOne();
+                assertThatThrownBy(() -> JdbcRealtimeEventAcceptedSource.retained(c, DEPLOYMENT, ordinary))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("sealed original merge");
+                c.commit();
+            }
+            var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
+            var selected = new SourceTableState(key, ordinary.tableId(), ROOT, 1, 4, 3, 1,
+                    ordinary.schemaSha256(), new byte[]{1});
+            var catalog = new JdbcManagedSourceCatalog(db, DEPLOYMENT,
+                    ignored -> { throw new AssertionError("Reopening an accepted version cannot issue a write"); },
+                    new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(), models(),
+                    (c, principal, scope) -> { throw new AssertionError("A version check cannot authorize a write"); });
+            assertThat(catalog.reopenRealtimeMergedBase(selected)).isEmpty();
+            var replaced = new SourceTableState(key, ordinary.tableId(), ROOT, 1, 4, 3, 1,
+                    ordinary.schemaSha256(), new byte[]{2});
+            assertThatThrownBy(() -> catalog.reopenRealtimeMergedBase(replaced))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("CAS conflict");
+
+            var authority = new JdbcRealtimeEventPublicationAuthority(db, models(),
+                    (c, principal, scope) -> java.util.Set.of());
+            assertThatThrownBy(() -> authority.requireObservation(new Observation(
+                    ordinary, "writer", authorization("db", "another"))))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("base changed");
+            assertThatThrownBy(() -> authority.requireObservation(new Observation(ordinary, "writer", authorization())))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("sealed original merge");
+            assertThatThrownBy(() -> authority.requireObservation(new Observation(original, "writer", authorization())))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("base changed");
+        }
+    }
+
+    private static CurrentModelAuthority models() {
+        return new CurrentModelAuthority() {
+            @Override public List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot>
+                    observe(java.sql.Connection c, String principal, java.util.Set<String> names) {
+                assertThat(names).isEmpty();
+                return List.of();
+            }
+
+            @Override public void requireCurrent(java.sql.Connection c, String principal,
+                    List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot> models) {
+                assertThat(principal).isEqualTo("writer");
+                assertThat(models).isEmpty();
+            }
+        };
     }
 
     static void verify(DataSource db, Path directory) throws Exception {
@@ -196,19 +259,7 @@ class JdbcRealtimeEventStageAuthorityTest {
                 new org.pangrova.persistence.query.api.commit.CdcPreparedExecution(intent, List.of(evidence)));
         var context = journal.realtimeEventPublicationContext(intent, anchor.fencingToken());
         assertThat(context.tryBeginPublication()).isTrue();
-        var models = new org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority() {
-            @Override public List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot>
-                    observe(java.sql.Connection c, String principal, java.util.Set<String> names) {
-                assertThat(names).isEmpty();
-                return List.of();
-            }
-
-            @Override public void requireCurrent(java.sql.Connection c, String principal,
-                    List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot> models) {
-                assertThat(principal).isEqualTo("writer");
-                assertThat(models).isEmpty();
-            }
-        };
+        var models = models();
         var authority = new JdbcRealtimeEventPublicationAuthority(db, models, (c, principal, scope) -> {
             assertThat(c.getAutoCommit()).isFalse();
             assertThat(principal).isEqualTo("writer");
@@ -216,8 +267,7 @@ class JdbcRealtimeEventStageAuthorityTest {
                     .isEqualTo(receipt);
             return java.util.Set.of();
         });
-        authority.requireObservation(new org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.Observation(
-                base, "writer", receipt));
+        assertThat(authority.requireObservation(new Observation(base, "writer", receipt))).isEmpty();
         var claim = new org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.Claim(anchor, original, context);
         var verified = authority.requireVerifiedStages(claim);
         assertThat(verified).hasSize(2);
@@ -352,6 +402,7 @@ class JdbcRealtimeEventStageAuthorityTest {
         // Both shard PUTs can have succeeded before the source checkpoint advances.
         requirePendingBlocksMerge(db, base);
         requireCommitSharesTheOriginalBase(db, anchor.executionId());
+        assertThat(journal.committedCdcEventProgress("tenant", "events", "event-checkpoint")).isEmpty();
         for (int attempt = 0; attempt < 2; attempt++) {
             assertThat(journal.recordTerminalOutcome(intent, anchor.fencingToken(),
                     org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED)).isTrue();
@@ -362,6 +413,11 @@ class JdbcRealtimeEventStageAuthorityTest {
         }
         assertThat(journal.committedCdcRange("tenant", "events", "event-checkpoint", java.util.Optional.empty(),
                 anchor.executionId())).extracting(item -> item.commitFingerprint()).containsExactly(fingerprint);
+        // This fixture deliberately uses an ordinary accepted append with four base rows.
+        // Even genuine terminal stages cannot make it an initialized realtime generation.
+        assertThat(journal.committedCdcEventProgress("tenant", "events", "event-checkpoint")).isEmpty();
+        assertThat(journal.committedCdcEventProgress("other", "events", "event-checkpoint")).isEmpty();
+        assertThat(journal.committedCdcEventProgress("tenant", "events", "other")).isEmpty();
         try (var c = db.getConnection(); var read = c.prepareStatement("""
                 SELECT realtime_event_terminal_cohort(query_id,commit_fingerprint,base_snapshot_id,
                     cdc_event_time_evidence,NULL) AS exact, realtime_merge_base, realtime_merge_predecessor,
@@ -467,8 +523,13 @@ class JdbcRealtimeEventStageAuthorityTest {
     }
 
     private static org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization() {
+        return authorization("db", "records");
+    }
+
+    private static org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization(String schema,
+            String table) {
         var declaration = new org.pangrova.connector.api.commit.WriteDeclarationSnapshot(
-                new org.pangrova.connector.api.metadata.table.QualifiedTableName("scope", "db", "records"),
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName("scope", schema, table),
                 "0".repeat(64), "1".repeat(64), false);
         var permission = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
                 declaration.table(), java.util.Set.of(), org.pangrova.security.api.enums.Privilege.INSERT,

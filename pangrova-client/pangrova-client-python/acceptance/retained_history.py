@@ -13,6 +13,7 @@ from pangrova import Client
 from pangrova.dataset_history import (
     enroll_retained_history, export_history_stage_arrow_ipc, next_history_stage, pin_realtime_head,
     retained_history_source, retained_history_range, materialize_history_range_arrow_ipc,
+    retained_history_progress,
 )
 
 
@@ -53,8 +54,15 @@ def main(name, definition, *arguments):
         source = retained_history_source(client, "orders_stream")
         check.assertEqual(source.original_commit_execution_id, execution)
         check.assertEqual((source.catalog, source.schema, source.table, source.base_snapshot_id),
-                          ("events_catalog", "default", "orders", 2))
-        if name == "orders_head":
+                          ("events_catalog", "default", "orders", 3 if name == "orders_merged" else 2))
+        latest = retained_history_progress(client, "orders_stream")
+        check.assertEqual(latest.source, source)
+        check.assertEqual((latest.committed_rows, latest.committed_stages), (1, 1))
+        check.assertGreater(latest.committed_bytes, 0)
+        check.assertEqual(latest.base_version, source.base_snapshot_id)
+        check.assertEqual(latest.base_row_count, 1 if name == "orders_merged" else 0)
+        check.assertIsNone(latest.merged_into_version)
+        if name in ("orders_head", "orders_merged"):
             head = pin_realtime_head(client, source.catalog, source.schema, name, 1, source.stream,
                                      json.loads(definition), timeout=90)
             check.assertEqual(head.source, source)

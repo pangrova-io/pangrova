@@ -78,12 +78,16 @@ public interface RealtimeEventHistoryAuthority {
     /** Immutable bounded page in canonical stage digest order, not provider listing or current shard order. */
     record Page(String commitFingerprint, SourceRetentionIdentity base, CdcSourceIncarnation source,
             String stream, String checkpoint, List<Stage> stages, String nextStageSha256,
-            CatalogObjectMembership.ExactReceipt transaction) {
+            CatalogObjectMembership.ExactReceipt transaction, List<CatalogObjectMembership.ExactReceipt> data) {
         public Page {
             Objects.requireNonNull(transaction);
+            data = List.copyOf(data);
             Sha256Digests.requireSha256(commitFingerprint, "original commit fingerprint");
             Objects.requireNonNull(base);
             Objects.requireNonNull(source);
+            if ((base.version() != 2 && base.version() != 3) || data.size() != base.version() - 2) {
+                throw new IllegalArgumentException("Retained event page lacks its exact base generation");
+            }
             stages = List.copyOf(stages);
             if (stream == null || stream.isBlank() || checkpoint == null || checkpoint.isBlank()
                     || stages.size() > MAX_PAGE || nextStageSha256 == null) {
@@ -112,11 +116,7 @@ public interface RealtimeEventHistoryAuthority {
             limits.requireCurrent();
             requireIdentity(selection);
             requireCursor(after, limit);
-            if (!transaction.uri().startsWith(selection.base().datasetUri() + "/_transactions/1-")
-                    || !transaction.uri().endsWith(".txn")
-                    || !transaction.revision().scopeSha256().equals(selection.base().exactRevisionScopeSha256())) {
-                throw new IllegalArgumentException("Original realtime transaction differs from the held base");
-            }
+            NativeRealtimeHistoryReadCodec.baseMembers(selection.base(), this, limits.metadataBytes());
             for (var stage : stages) {
                 if (!Sha256Digests.equalSha256(stage.original().scopeSha256(),
                         selection.base().exactRevisionScopeSha256())) {

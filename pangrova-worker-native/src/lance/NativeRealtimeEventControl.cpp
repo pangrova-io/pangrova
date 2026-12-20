@@ -191,6 +191,52 @@ void requireSdk(int32_t code) {
   if (code != 0) throw std::runtime_error("Official realtime event SDK operation remains unconfirmed");
 }
 
+// One full proof of both original receipts plus one cumulative range grant
+// shared by all publication lookups. Store observation only needs the proof.
+template <typename Request, typename Operation>
+void withEventBase(const Request& request, const pb::AcceptedSourceSnapshotRef& accepted,
+    const pb::ObjectStoreExecutionBinding& local, const lance::LanceStorageContext& storage,
+    bool publication, Operation operation) {
+  require(lance_ffi_abi_version() == PANGROVA_LANCE_C_FFI_ABI_VERSION);
+  const auto wire = accepted.SerializeAsString();
+  LanceCRealtimeEventBase base{};
+  base.accepted_base = reinterpret_cast<const uint8_t*>(wire.data());
+  base.accepted_base_len = wire.size();
+  if (accepted.version() == 2) {
+    require(!request.has_merged_base());
+    operation(base);
+    return;
+  }
+  const auto& merged = request.merged_base();
+  require(accepted.version() == 3 && request.has_merged_base() && known(merged) &&
+      merged.has_manifest() && merged.has_data() && known(merged.manifest()) && known(merged.data()) &&
+      accepted.size_bytes() <= 8ULL * 1024 * 1024 && merged.data().revision().size_bytes() > 0 &&
+      merged.data().revision().size_bytes() <= kMaximumMemory);
+  const auto bytes = merged.SerializeAsString();
+  base.merged = reinterpret_cast<const uint8_t*>(bytes.data());
+  base.merged_len = bytes.size();
+  base.read_bytes = accepted.size_bytes() + merged.data().revision().size_bytes() +
+      (publication ? kExactReadRangeBytes : 0);
+  auto budget = std::make_shared<TaskObjectReadBudget>(base.read_bytes);
+  const std::array<const pb::LanceReadObjectReceipt*, 2> members{&merged.manifest(), &merged.data()};
+  auto until = StorageReadLease::Deadline::max();
+  auto lease = std::make_shared<StorageReadLease>(budget, until, 1, kExactReadRangeBytes);
+  try {
+    lance::LanceOriginalReadOwners owners(accepted, members, local, request.security().tenant_id(),
+        lease, request.deadline_epoch_ms(), until, [&](const auto& member) {
+          return openScopedS3RetainedReader(storage.get(), accepted, member, local, request.security().tenant_id());
+        });
+    auto slots = owners.slots();
+    base.owners = slots.data();
+    base.owner_count = slots.size();
+    operation(base);
+  } catch (...) {
+    lease->revokeAndDrain();
+    throw;
+  }
+  lease->revokeAndDrain();
+}
+
 }  // namespace
 
 pb::RuntimeCommandResponse NativeRealtimeEventControl::observe(const pb::RuntimeCommand& command) {
@@ -201,12 +247,12 @@ pb::RuntimeCommandResponse NativeRealtimeEventControl::observe(const pb::Runtime
     const auto& accepted = request.accepted_base();
     requireBase(accepted, request.security(), request.target_worker_id(), request.target_worker(),
         request.deadline_epoch_ms());
-    lance::LanceStorageContext storage(workerLocalStorage(command.worker_local_storage_bindings(),
-        accepted.catalog(), request.security().tenant_id(), accepted.dataset_uri()));
-    const auto wire = accepted.SerializeAsString();
+    const auto& local = requireWorkerLocalStorage(command.worker_local_storage_bindings(), accepted.catalog(),
+        request.security().tenant_id(), accepted.dataset_uri());
+    lance::LanceStorageContext storage(local.SerializeAsString());
     LanceCBuffer observed{};
-    requireSdk(lance_ffi_realtime_event_store_observe(storage.get(),
-        reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), &observed));
+    withEventBase(request, accepted, local, storage, false,
+        [&](const auto& base) { requireSdk(lance_ffi_realtime_event_store_observe(storage.get(), &base, &observed)); });
     try {
       require(observed.data && observed.len > 0 && observed.len <= 1024 && request.deadline_epoch_ms() > nowMillis());
       pb::LanceRealtimeEventStoreObserveResult result;
@@ -414,10 +460,7 @@ pb::RuntimeCommandResponse NativeRealtimeEventControl::publish(
     TaskReadBuffer bytes(pool, fragment.original_revision().size_bytes());
     readOriginal(request, local, storage, bytes);
     require(request.deadline_epoch_ms() > nowMillis());
-    const auto acceptedWire = accepted.SerializeAsString();
     LanceCRealtimeEventOptions options{};
-    options.accepted_base = reinterpret_cast<const uint8_t*>(acceptedWire.data());
-    options.accepted_base_len = acceptedWire.size();
     options.event_store_incarnation = request.output().event_store_incarnation().c_str();
     std::copy_n(fragment.shard_id().data(), sizeof(options.shard), options.shard);
     std::copy_n(fragment.content_sha256().data(), sizeof(options.fragment_sha256), options.fragment_sha256);
@@ -429,8 +472,12 @@ pb::RuntimeCommandResponse NativeRealtimeEventControl::publish(
     options.retained_writer_epoch = request.retained_writer_epoch();
     options.deadline_epoch_ms = request.deadline_epoch_ms();
     LanceCRealtimeEventReceipt actual{};
-    requireSdk(lance_ffi_realtime_events_publish(storage.get(), &options,
-        reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &actual));
+    withEventBase(request, accepted, local, storage, true,
+        [&](const auto& base) {
+          options.base = &base;
+          requireSdk(lance_ffi_realtime_events_publish(storage.get(), &options,
+              reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &actual));
+        });
     // A late joined SDK result is still a durable fact, but is not a successful current owner operation.
     require(request.deadline_epoch_ms() > nowMillis() && actual.base_version == accepted.version() &&
         actual.shard_version > 0 && actual.writer_epoch > 0 && actual.matched_rows == fragment.rows() &&

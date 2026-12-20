@@ -3,6 +3,7 @@ package org.pangrova.connector.lance;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceSourceDefinitions;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
@@ -238,6 +239,43 @@ final class LanceCatalogStore {
         var snapshot = authority.snapshot(state(selector));
         return new Snapshot(decode(snapshot.table()), snapshot.reference());
     }
+
+    /** Reopen only a catalog-observed first merge, never an ordinary append with the same table shape. */
+    Optional<AcceptedSourceSnapshot> reopenRealtimeMergedBase(LanceTableHandle selected) {
+        if (!LanceRealtimeTableDeclaration.mergedCandidate(selected)
+                || !(authority instanceof LanceSourceDefinitions.RealtimeMergedBase merged)
+                || !(authority instanceof AcceptedSourceClosure.Lookup exact)) {
+            return Optional.empty();
+        }
+        requireCatalog(selected.catalog());
+        return merged.reopenRealtimeMergedBase(state(selected)).map(snapshot -> {
+            var reference = snapshot.reference();
+            if (!selected.equals(decode(snapshot.table())) || !authority.deployment().equals(reference.deployment())
+                    || !LanceRealtimeTableDeclaration.identifies(selected, reference)) {
+                throw new IllegalStateException("Merged event base differs from the selected table");
+            }
+            var closure = exact.acceptedExactClosure(reference).orElseThrow(
+                    () -> new IllegalStateException("Merged event base lacks its accepted object closure"));
+            if (closure.dataObjects() != 1 || !closure.publication().equals(SourceRetentionIdentity.from(reference))) {
+                throw new IllegalStateException("Merged event base requires its exact single DATA object");
+            }
+            var manifest = closure.manifest();
+            if (!manifest.uri().equals(reference.datasetUri() + "/" + reference.manifestRelativePath())
+                    || manifest.revision().sizeBytes() != reference.manifestSize()
+                    || !manifest.sha256().equals(LanceTableHandle.hex(reference.manifestSha256()))) {
+                throw new IllegalStateException("Merged event manifest differs from the accepted publication");
+            }
+            manifest.toMembershipReceipt(new CatalogObjectMembership.Scope(
+                    reference.exactRevisionScopeSha256(), reference.datasetUri()));
+            return reference;
+        });
+    }
+
+    Optional<AcceptedSourceSnapshot> currentRealtimeMergedBase(LanceTableHandle selected) {
+        return reopenRealtimeMergedBase(selected).filter(ignored ->
+                selected.equals(load(selected.catalog(), selected.tenantId(), selected.table())));
+    }
+
     Snapshot loadRealtimeInitializationSource(LanceTableHandle selector, String executionId, String principal,
             byte[] authorizationScope) {
         requireCatalog(selector.catalog());

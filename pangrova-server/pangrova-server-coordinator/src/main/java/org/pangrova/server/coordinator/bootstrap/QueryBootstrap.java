@@ -1347,30 +1347,56 @@ final class QueryBootstrap {
                 java.util.Objects.requireNonNull(trainingDatasetReads));
     }
 
-    /** Resolve the current stream incarnation through its own fenced journal checkpoint. */
     private java.util.List<TrainingDatasetsResource.HistorySource> retainedHistorySources(
             QuerySession session, String stream,
             java.util.Optional<TrainingDatasetsResource.HistoryInterval> interval) {
-        if (streamingBootstrap == null || writeCommitJournal == null) return java.util.List.of();
+        return retainedHistorySelection(session, stream, (table, epoch) -> {
+            var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
+            var selected = history.committedBatches(session, table, stream, epoch, () -> interval
+                    .map(bounds -> writeCommitJournal.committedCdcRange(session.tenantId(), stream, epoch,
+                            bounds.first(), bounds.last()))
+                    .orElseGet(() -> writeCommitJournal.committedCdcEventHead(session.tenantId(), stream, epoch)));
+            return java.util.Optional.of(selected.stream()
+                    .map(batch -> historySource(stream, table, batch)).toList());
+        }).orElseGet(java.util.List::of);
+    }
+
+    private java.util.Optional<TrainingDatasetsResource.HistoryProgress> retainedHistoryProgress(
+            QuerySession session, String stream) {
+        return retainedHistorySelection(session, stream, (table, epoch) -> {
+            var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
+            return history.committedProgress(session, table, stream, epoch,
+                            () -> writeCommitJournal.committedCdcEventProgress(session.tenantId(), stream, epoch))
+                    .map(progress -> new TrainingDatasetsResource.HistoryProgress(
+                            historySource(stream, table, progress.batch()), progress));
+        });
+    }
+
+    private static TrainingDatasetsResource.HistorySource historySource(String stream,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+            org.pangrova.coordinator.feature.TrainingDatasetReadService.CommittedBatch batch) {
+        return new TrainingDatasetsResource.HistorySource(stream, table.catalog(), table.schema(),
+                table.table(), batch.baseSnapshotId(), batch.executionId());
+    }
+
+    /** Resolve and recheck the exact tenant, stream incarnation and target around every authorized journal read. */
+    private <T> java.util.Optional<T> retainedHistorySelection(QuerySession session, String stream,
+            java.util.function.BiFunction<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    String, java.util.Optional<T>> lookup) {
+        if (streamingBootstrap == null || writeCommitJournal == null) return java.util.Optional.empty();
         var described = streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
                 .filter(state -> state.targetKind() == org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE);
-        if (described.isEmpty()) return java.util.List.of();
+        if (described.isEmpty()) return java.util.Optional.empty();
         var state = described.orElseThrow();
         var table = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(
                 java.util.List.of(state.targetTable().split("\\.")));
-        var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
         var epoch = state.checkpointId();
-        var selected = history.committedBatches(session, table, stream, epoch, () -> interval
-                .map(bounds -> writeCommitJournal.committedCdcRange(session.tenantId(), stream, epoch,
-                        bounds.first(), bounds.last()))
-                .orElseGet(() -> writeCommitJournal.committedCdcEventHead(session.tenantId(), stream, epoch)));
+        var selected = lookup.apply(table, epoch);
         if (streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
                 .filter(current -> current.targetKind() == state.targetKind()
                         && epoch.equals(current.checkpointId()) && state.targetTable().equals(current.targetTable()))
-                .isEmpty()) return java.util.List.of();
-        return selected.stream()
-                .map(batch -> new TrainingDatasetsResource.HistorySource(stream, table.catalog(), table.schema(),
-                        table.table(), batch.baseSnapshotId(), batch.executionId())).toList();
+                .isEmpty()) return java.util.Optional.empty();
+        return selected;
     }
 
     TrainingDatasetsResource trainingDatasetsResource() {
@@ -1378,7 +1404,7 @@ final class QueryBootstrap {
         return new TrainingDatasetsResource(
                 trainingDatasetReads, moduleBootstrap.getTenantResolver(), new OtelExecutionTraceContextFactory(),
                 java.time.Clock.systemUTC(), config.physicalDatasetQualificationEnabled(),
-                this::retainedHistorySources);
+                this::retainedHistorySources, this::retainedHistoryProgress);
     }
 
     org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource() {

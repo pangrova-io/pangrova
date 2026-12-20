@@ -8,9 +8,24 @@ import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
+import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import java.io.ByteArrayInputStream;
+import java.nio.ByteBuffer;
+import java.util.HexFormat;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -156,5 +171,175 @@ final class RealtimeBaseOracle {
         }
         assertThat(hashes).containsOnlyKeys("MANIFEST", "TRANSACTION", "DATA");
         return hashes;
+    }
+
+    /** Inspect the staged Arrow body at the original provider version independently of the progress query. */
+    static long stagedBytes(S3Client s3, DataSource db, String execution) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT object_key,object_version,bytes FROM write_commit_reserved_objects
+                WHERE execution_id=? AND state='VERIFIED' AND realtime_event_terminal IS NOT NULL
+                """)) {
+            query.setString(1, execution);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                String key = row.getString(1);
+                String version = row.getString(2);
+                var object = s3.headObject(r -> r.bucket(BUCKET).key(key).versionId(version));
+                assertThat(object.versionId()).isEqualTo(version);
+                assertThat(object.contentLength()).isPositive().isEqualTo(row.getLong(3));
+                assertThat(row.next()).isFalse();
+                return object.contentLength();
+            }
+        }
+    }
+
+    /** Make every current key unusable. Reopening the accepted version now requires its exact provider receipts. */
+    static void replaceMergedHeads(S3Client s3, DataSource db, String execution) throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT w.kind,w.object_key,w.version_id
+                FROM managed_realtime_merge_outputs w
+                JOIN managed_source_publications p USING(fingerprint)
+                WHERE p.execution_id=? AND p.published_version=3 AND p.state='ACCEPTED' AND w.state='VERIFIED'
+                """)) {
+            query.setString(1, execution);
+            var replaced = new java.util.ArrayList<String>();
+            try (var row = query.executeQuery()) {
+                while (row.next()) {
+                    var key = row.getString("object_key");
+                    var version = row.getString("version_id");
+                    assertThat(s3.headObject(r -> r.bucket(BUCKET).key(key)).versionId()).isEqualTo(version);
+                    var newer = s3.putObject(r -> r.bucket(BUCKET).key(key),
+                            software.amazon.awssdk.core.sync.RequestBody.fromString("outside accepted generation"));
+                    assertThat(newer.versionId()).isNotBlank().isNotEqualTo(version);
+                    assertThat(s3.headObject(r -> r.bucket(BUCKET).key(key)).versionId()).isEqualTo(newer.versionId());
+                    assertThat(s3.headObject(r -> r.bucket(BUCKET).key(key).versionId(version))
+                            .objectLockRetainUntilDate()).isAfter(java.time.Instant.now());
+                    replaced.add(row.getString("kind"));
+                }
+            }
+            assertThat(replaced).containsExactlyInAnyOrder("MANIFEST", "TRANSACTION", "DATA");
+        }
+    }
+
+    record MergedBatch(String execution, String fingerprint, String eventId, long version, long writerEpoch) {}
+
+    /** The first new batch on v3 consumes Kafka offset one, with no v2 predecessor in this generation. */
+    static MergedBatch verifyMergedBatch(IndependentLocalProcesses processes,
+            IndependentRealtimeEventE2ETest.Receipt original, String mergeExecution) throws Exception {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT r.query_id,r.commit_fingerprint,r.cdc_source_provider,r.cdc_source_incarnation,
+                               o.committed_offset,s.realtime_event_terminal->>'shardId' AS shard,
+                               s.realtime_event_terminal->>'shardVersion' AS version,
+                               s.realtime_event_terminal->>'writerEpoch' AS epoch
+                        FROM write_commit_receipts r
+                        JOIN managed_source_publications p ON p.fingerprint=r.realtime_merge_base
+                        JOIN managed_realtime_merge_plans m ON m.fingerprint=p.fingerprint
+                        JOIN write_commit_receipts first ON first.commit_fingerprint=m.commit_fingerprint
+                        JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id
+                        JOIN ingestion_stream_offsets o ON o.stream_name=r.cdc_stream_id
+                        WHERE p.execution_id=? AND p.state='ACCEPTED' AND p.published_version=3 AND p.base_version=2
+                          AND first.query_id=? AND first.commit_fingerprint=? AND first.state='COMMITTED'
+                          AND first.realtime_merge_base=p.inherited_membership AND first.base_snapshot_id=2
+                          AND first.cdc_commit_ordinal<r.cdc_commit_ordinal AND first.tenant_id=r.tenant_id
+                          AND first.cdc_stream_id=r.cdc_stream_id AND first.cdc_source_epoch=r.cdc_source_epoch
+                          AND first.cdc_source_provider=r.cdc_source_provider
+                          AND first.cdc_source_incarnation=r.cdc_source_incarnation
+                          AND r.state='COMMITTED' AND r.write_mode='CDC_EVENT_APPEND' AND r.base_snapshot_id=3
+                          AND r.cdc_stream_id='orders_stream' AND r.realtime_merge_predecessor IS NULL
+                          AND r.realtime_pending_base IS NULL AND r.realtime_merge_rows=1
+                          AND r.realtime_merge_stages=1 AND r.realtime_merge_bytes=s.bytes
+                          AND o.topic=? AND o.partition_id=0 AND jsonb_array_length(r.cdc_offset_ranges)=1
+                          AND r.cdc_offset_ranges->0->>'topic'=o.topic AND r.cdc_offset_ranges->0->>'partition'='0'
+                          AND r.cdc_offset_ranges->0->>'startOffset'='1' AND r.cdc_offset_ranges->0->>'endOffset'='2'
+                          AND s.state='VERIFIED' AND s.realtime_event_terminal->>'baseVersion'='3'
+                          AND s.realtime_event_terminal->>'commitFingerprint'=r.commit_fingerprint
+                          AND s.realtime_event_terminal->>'matchedRows'='1'
+                        """)) {
+            query.setString(1, mergeExecution);
+            query.setString(2, original.execution());
+            query.setString(3, original.fingerprint());
+            query.setString(4, IndependentRealtimeEventE2ETest.TOPIC);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getLong("committed_offset")).isEqualTo(2);
+                assertThat(row.getString("shard")).isEqualTo(original.shard());
+                var digest = IndependentRealtimeEventE2ETest.partitionDigest("pangrova.realtime-event.v1",
+                        row.getString("cdc_source_provider"),
+                        row.getString("cdc_source_incarnation"));
+                var position = ByteBuffer.allocate(Long.BYTES + Integer.BYTES).putLong(1L).putInt(0).array();
+                var result = new MergedBatch(row.getString("query_id"), row.getString("commit_fingerprint"),
+                        HexFormat.of().formatHex(digest.digest(position)),
+                        row.getLong("version"), row.getLong("epoch"));
+                assertThat(result.version()).isPositive();
+                assertThat(result.writerEpoch()).isPositive();
+                assertThat(row.next()).isFalse();
+                return result;
+            }
+        }
+    }
+
+    /** Reopen the already pinned v3 page and compare every retained provider version with the original rows. */
+    static void verifyMergedPage(IndependentLocalProcesses processes, MergedBatch batch) throws Exception {
+        var db = processes.metadataDataSource();
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.catalog_name,p.catalog_incarnation,p.catalog_revision,p.tenant_id,p.fingerprint,
+                       p.manifest_sha256,p.schema_sha256,h.owner_namespace,h.owner_generation,h.owner_attempt,
+                       r.cdc_stream_id,r.cdc_source_epoch,r.cdc_source_provider,r.cdc_source_incarnation,
+                       s.object_version,tx.version_id AS transaction_version,d.version_id AS data_version,
+                       m.version_id AS manifest_version
+                FROM write_commit_receipts r
+                JOIN managed_source_publications p ON p.fingerprint=r.realtime_merge_base
+                JOIN managed_source_retained_snapshot_pins h ON h.fingerprint=p.fingerprint
+                    AND h.tenant_id=p.tenant_id AND h.released_at IS NULL AND h.published_version=3
+                JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id AND s.realtime_event_slot IS NOT NULL
+                JOIN managed_realtime_merge_outputs tx ON tx.fingerprint=p.fingerprint AND tx.kind='TRANSACTION'
+                JOIN managed_realtime_merge_outputs d ON d.fingerprint=p.fingerprint AND d.kind='DATA'
+                JOIN managed_realtime_merge_outputs m ON m.fingerprint=p.fingerprint AND m.kind='MANIFEST'
+                WHERE r.query_id=? AND r.commit_fingerprint=? AND r.state='COMMITTED' AND r.base_snapshot_id=3
+                  AND h.owner_namespace LIKE 'training-dataset:%' AND p.state='ACCEPTED'
+                  AND tx.state='VERIFIED' AND d.state='VERIFIED' AND m.state='VERIFIED'
+                """)) {
+            query.setString(1, batch.execution());
+            query.setString(2, batch.fingerprint());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                var deployment = new SourceCatalogDeployment(row.getString("catalog_name"),
+                        row.getString("catalog_incarnation"), row.getLong("catalog_revision"));
+                var key = new SourceTableKey(row.getString("tenant_id"), new SchemaTableName("default", "orders"));
+                var pin = new SnapshotPinOwner(row.getString("owner_namespace"), row.getInt("owner_generation"),
+                        row.getString("owner_attempt")).requireTrainingDataset();
+                var catalog = new JdbcManagedSourceCatalog(db, deployment,
+                        ignored -> { throw new AssertionError("History read requested a mutation lease"); },
+                        new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
+                        new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
+                var identity = new SourceRetentionIdentity(3, row.getString("fingerprint"),
+                        HexFormat.of().formatHex(row.getBytes("manifest_sha256")),
+                        HexFormat.of().formatHex(row.getBytes("schema_sha256")));
+                var snapshot = catalog.validateRetainedSnapshot(key, identity, pin);
+                var base = catalog.reopenRealtimeMergedBase(snapshot.table()).orElseThrow().reference();
+                assertThat(SourceRetentionIdentity.from(base)).isEqualTo(identity);
+                assertThat(catalog.acceptedExactClosure(base).orElseThrow().manifest().revision().versionId())
+                        .isEqualTo(row.getString("manifest_version"));
+                var retained = new RealtimeEventHistoryAuthority.Selection(key, base, pin, batch.fingerprint(),
+                        row.getString("cdc_stream_id"), row.getString("cdc_source_epoch"),
+                        new CdcSourceIncarnation(row.getString("cdc_source_provider"),
+                                row.getString("cdc_source_incarnation")));
+                var page = catalog.readRetainedEventStagePage(retained, "", 1);
+                page.requireSelection(retained, "", 1, NativeDatasetReadReceiptPort.ReadPlanningLimits.standard());
+                assertThat(page.nextStageSha256()).isEmpty();
+                assertThat(page.transaction().revision().versionId()).isEqualTo(row.getString("transaction_version"));
+                assertThat(page.data()).hasSize(1);
+                assertThat(page.data().get(0).revision().versionId()).isEqualTo(row.getString("data_version"));
+                assertThat(page.stages()).hasSize(1);
+                var stage = page.stages().get(0);
+                assertThat(stage.original().versionId()).isEqualTo(row.getString("object_version"));
+                assertThat(stage.firstOffset()).isEqualTo(1);
+                assertThat(stage.lastOffsetExclusive()).isEqualTo(2);
+                assertThat(stage.shardVersion()).isEqualTo(batch.version());
+                assertThat(stage.writerEpoch()).isEqualTo(batch.writerEpoch());
+                assertThat(row.next()).isFalse();
+            }
+        }
     }
 }

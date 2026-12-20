@@ -7,6 +7,7 @@ import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.v2.LanceRealtimeMergedBase;
 
 import java.util.List;
 import java.util.Objects;
@@ -17,7 +18,47 @@ import java.util.UUID;
 @Internal
 public interface RealtimeEventPublicationAuthority {
     /** Observes an already admitted exact event target with the same real write authority. */
-    void requireObservation(Observation original);
+    Optional<MergedBase> requireObservation(Observation original);
+
+    /** Exact physical inputs of a nonempty base, established within the publication authorization. */
+    record MergedBase(CatalogObjectMembership.ExactReceipt manifest, CatalogObjectMembership.ExactReceipt data) {
+        public MergedBase {
+            Objects.requireNonNull(manifest);
+            Objects.requireNonNull(data);
+        }
+
+        /** Only the initial empty generation can be opened without exact merged objects. */
+        public static Optional<LanceRealtimeMergedBase> encode(AcceptedSourceSnapshot source,
+                Optional<MergedBase> original) {
+            var result = original.map(base -> LanceRealtimeMergedBase.newBuilder()
+                    .setManifest(NativeRealtimeHistoryReadCodec.manifest(source, base.manifest()))
+                    .setData(NativeRealtimeHistoryReadCodec.member(source, base.data(), false).getReceipt()).build());
+            requireWire(source, result);
+            return result;
+        }
+
+        /** Validate exact provider scope and size before dispatch or local memory admission. */
+        public static void requireWire(AcceptedSourceSnapshot source, Optional<LanceRealtimeMergedBase> original) {
+            if (source.version() == 2 && original.isEmpty()) return;
+            if (source.version() != 3 || original.isEmpty() || !source.datasetUri().startsWith("s3://")
+                    || source.manifestSize() <= 0
+                    || source.manifestSize() > NativeRealtimeHistoryReadCodec.MAX_METADATA_BYTES) {
+                throw new IllegalArgumentException("Realtime publication lacks its exact accepted generation");
+            }
+            var base = original.orElseThrow();
+            var data = base.getData();
+            if (!base.getUnknownFields().asMap().isEmpty() || !base.hasManifest() || !base.hasData()
+                    || !data.getRelativePath().matches("data/[^/]+\\.lance")
+                    || data.getRevision().getSizeBytes() <= 0
+                    || data.getRevision().getSizeBytes() > NativeRealtimeHistoryReadCodec.MAX_DECODED_BYTES) {
+                throw new IllegalArgumentException("Realtime publication requires a single bounded DATA member");
+            }
+            NativeRealtimeHistoryReadCodec.requireManifest(source, base.getManifest());
+            var file = NativeDatasetReadReceiptCodec.decodeObject(source.datasetUri(), data);
+            file.toMembershipReceipt(new CatalogObjectMembership.Scope(
+                    source.exactRevisionScopeSha256(), source.datasetUri()));
+        }
+    }
 
     record Observation(AcceptedSourceSnapshot base, String principal, WriteAuthorizationReceipt authorization) {
         public Observation {

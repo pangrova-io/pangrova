@@ -5,6 +5,7 @@ import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
@@ -47,7 +48,7 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
     }
 
     @Override
-    public void requireObservation(Observation original) {
+    public Optional<MergedBase> requireObservation(Observation original) {
         try (var c = connections.open()) {
             c.setAutoCommit(false);
             try {
@@ -59,8 +60,9 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
                 String table = name.schema() + "." + name.table();
                 guard.requireRealtimeEventAuthority(c, original.principal(), base.tenant(),
                         base.deployment().catalog(), table, original.authorization());
-                requireCurrentBase(c, base, table);
+                var merged = requireCurrentBase(c, base, name);
                 c.commit();
+                return merged;
             } catch (SQLException | RuntimeException | Error failure) {
                 try {
                     c.rollback();
@@ -132,7 +134,7 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
                 guard.requireCatalog(connection, base.tenant());
                 guard.requireRealtimeEventAuthority(connection, intent.principal(), intent.tenantId(),
                         intent.catalogName(), intent.tableName(), intent.authorizationReceipt());
-                requireCurrentBase(connection, base, intent.tableName());
+                requireCurrentBase(connection, base, intent.authorizationReceipt().declaration().table());
                 T result = action.apply(connection, requireCohort(connection, claim, intent));
                 connection.commit();
                 return result;
@@ -171,30 +173,52 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
         }
     }
 
-    private static void requireCurrentBase(Connection c, AcceptedSourceSnapshot base, String table)
-            throws SQLException {
+    private static Optional<MergedBase> requireCurrentBase(Connection c, AcceptedSourceSnapshot base,
+            QualifiedTableName table) throws SQLException {
+        if (!base.deployment().catalog().equals(table.catalog())) {
+            throw new SecurityException("Original event store authorization belongs to another catalog");
+        }
         try (var read = c.prepareStatement("""
-                SELECT 1 FROM managed_source_heads WHERE catalog_name=? AND catalog_incarnation=?
-                    AND tenant_id=? AND schema_name||'.'||table_name=? AND table_id=? AND dataset_uri=?
-                    AND generation=? AND visible_version=? AND schema_sha256=? FOR SHARE
+                SELECT 1 FROM managed_source_heads h
+                JOIN managed_source_publications p
+                    USING(catalog_name,catalog_incarnation,tenant_id,schema_name,table_name,table_id,
+                          generation,dataset_uri)
+                WHERE h.catalog_name=? AND h.catalog_incarnation=? AND h.tenant_id=?
+                    AND h.schema_name=? AND h.table_name=? AND h.table_id=? AND h.dataset_uri=?
+                    AND h.generation=? AND h.visible_version=? AND h.schema_sha256=?
+                    AND p.fingerprint=? AND p.state='ACCEPTED' AND h.visible_version=p.published_version
+                    AND h.revision=p.base_revision+1 AND h.schema_sha256=p.schema_sha256
+                    AND h.row_count=p.row_count AND h.payload=p.payload FOR SHARE OF h,p
                 """)) {
-            read.setString(1, base.deployment().catalog());
-            read.setString(2, base.deployment().incarnation());
-            read.setString(3, base.tenant());
-            read.setString(4, table);
-            read.setString(5, base.tableId());
-            read.setString(6, base.datasetUri());
-            read.setLong(7, base.generation());
-            read.setLong(8, base.version());
-            read.setBytes(9, base.schemaSha256());
+            int column = 1;
+            read.setString(column++, table.catalog());
+            read.setString(column++, base.deployment().incarnation());
+            read.setString(column++, base.tenant());
+            read.setString(column++, table.schema());
+            read.setString(column++, table.table());
+            read.setString(column++, base.tableId());
+            read.setString(column++, base.datasetUri());
+            read.setLong(column++, base.generation());
+            read.setLong(column++, base.version());
+            read.setBytes(column++, base.schemaSha256());
+            read.setString(column, base.membershipId());
             try (var row = read.executeQuery()) {
                 if (!row.next()) throw new IllegalStateException("Original event store base changed");
+                if (base.version() == 3) {
+                    var retained = JdbcRealtimeEventAcceptedSource.retained(c, base.deployment(), base);
+                    if (!retained.key().table().schema().equals(table.schema())
+                            || !retained.key().table().table().equals(table.table())) {
+                        throw new IllegalStateException("Original merged event table changed");
+                    }
+                    return retained.merged();
+                }
             }
         }
         JdbcSourceNamespace.requireCurrent(c, base.deployment(), base.datasetUri());
-        if (JdbcSourceExactClosures.accepted(c, base).isEmpty()) {
+        if (base.version() != 2 || JdbcSourceExactClosures.accepted(c, base).isEmpty()) {
             throw new IllegalStateException("Realtime event publication lacks its accepted original exact closure");
         }
+        return Optional.empty();
     }
 
     private static void requireIntent(Claim claim, WriteCommitEntry intent) {

@@ -7,6 +7,7 @@ import org.pangrova.connector.api.enums.RealtimeCdcWriteQualification;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
@@ -46,7 +47,7 @@ class LanceRealtimeMergeTargetTest {
     }
 
     @Test
-    void qualifiedWriterCannotAllocateANewBatchOnTheMergedBase() {
+    void qualifiedWriterCannotAllocateANewBatchWithoutAnOriginalMergeAuthority() {
         var control = (NativeDatasetControlPlane) Proxy.newProxyInstance(
                 NativeDatasetControlPlane.class.getClassLoader(),
                 new Class<?>[] {NativeDatasetControlPlane.class, RealtimeCdcPublicationControl.class},
@@ -55,7 +56,7 @@ class LanceRealtimeMergeTargetTest {
                     throw new AssertionError("Unexpected Native allocation: " + method.getName());
                 });
         var metadata = new LanceMetadata("events", "s3://bucket/warehouse",
-                () -> { throw new AssertionError("Unexpected source allocation"); }, Optional.of(control));
+                LanceRealtimeMergeTargetTest::withoutMergeAuthority, Optional.of(control));
         var session = LanceSplitManagerTest.session("tenant");
         var original = selected(true, SCOPE);
         var target = LanceMetadata.realtimeSuccessor(original, original.reference(), 1);
@@ -77,7 +78,7 @@ class LanceRealtimeMergeTargetTest {
     @Test
     void missingWorkersCannotHideAnUnsupportedTarget() {
         var metadata = new LanceMetadata("events", "s3://bucket/warehouse",
-                () -> { throw new AssertionError("Unexpected source allocation"); }, Optional.empty());
+                LanceRealtimeMergeTargetTest::withoutMergeAuthority, Optional.empty());
         var session = LanceSplitManagerTest.session("tenant");
         var original = selected(true, SCOPE);
         var merged = LanceCatalogStore.decode(LanceMetadata.realtimeSuccessor(
@@ -109,7 +110,13 @@ class LanceRealtimeMergeTargetTest {
                 new SourceTableKey("tenant", NAME), base, 1)).isInstanceOf(SecurityException.class);
     }
 
-    private static LanceCatalogStore.Snapshot selected(boolean event, String scope) {
+    private static LanceCatalogStore withoutMergeAuthority() {
+        return new LanceCatalogStore((ManagedSourceCatalog) Proxy.newProxyInstance(
+                ManagedSourceCatalog.class.getClassLoader(), new Class<?>[] {ManagedSourceCatalog.class},
+                (proxy, method, args) -> { throw new AssertionError("Unexpected catalog call: " + method); }));
+    }
+
+    static LanceCatalogStore.Snapshot selected(boolean event, String scope) {
         var columns = RealtimeCdcEventSchema.columns().stream()
                 .map(column -> new LanceColumn(column.name(), column.type(),
                         PangrovaTypeConverter.toType(column.type()).getTypeSignature())).toList();

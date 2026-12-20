@@ -178,6 +178,18 @@ public interface RealtimeMergeAuthority {
             return NativeRealtimeMergeCodec.digest(worker).toByteArray();
         }
 
+        /** Bind a reopened generation to the versions independently inspected before adoption. */
+        public void requireObserved(ExactReceipt manifest, ExactReceipt transaction, ExactReceipt data) {
+            var root = source().datasetUri();
+            var observed = request.getObserve();
+            if (!observing()
+                    || !observed.getManifest().equals(NativeDatasetReadReceiptCodec.encodeObject(root, manifest))
+                    || !observed.getTransaction().equals(NativeDatasetReadReceiptCodec.encodeObject(root, transaction))
+                    || !observed.getData().equals(NativeDatasetReadReceiptCodec.encodeObject(root, data))) {
+                throw new IllegalArgumentException("Merged base differs from the independently observed versions");
+            }
+        }
+
         /** Rebuild the expected observation using the exact catalog receipts and the issued peer. */
         public Command observation(Prepared prepared, ExactReceipt manifest, ExactReceipt transaction,
                 ExactReceipt data) {

@@ -81,6 +81,7 @@ verification to connect a client.
 | `--media-version`, `--media-row-id` | — | Positive version and nonnegative stable row ID |
 | `--media-manifest`, `--media-offset`, `--media-length`, `--media-output` | — | Required for reads. Use the descriptor digest, zero-based byte offset, positive byte count and a new output path. |
 | `--dataset-action history-source` / `--dataset-stream <name>` | — | Discover the original commit execution ID of a retained stream |
+| `--dataset-action history-progress` / `--dataset-stream <name>` | — | Inspect the latest committed data batch and its Lance base |
 | `--dataset-action history-range` / `--dataset-stream <name>` | — | List a closed interval of committed batches using `--dataset-history-request` |
 | `--dataset-action history-materialize` / `--dataset-stream <name>` | — | Export all stages of a committed interval to a single new IPC file |
 | `--dataset-action history-head` / `--dataset-stream <name>` | — | Pin the latest committed batch to a separate read version |
@@ -215,6 +216,19 @@ as the top-level `originalCommitExecutionId` and restore
 `definition.source_snapshots` using the returned qualified table name
 and decimal `source.baseSnapshotId` as a string. This keeps the export
 bound to the recorded commit as ingestion continues.
+
+### Inspect the latest committed event batch
+
+```bash
+bin/pangrova-cli.sh --dataset-action history-progress --dataset-stream orders_stream
+```
+
+The [progress response](./rest-api.md#inspect-retained-event-progress) reports
+the rows, stages and bytes in the latest nonempty batch. Control events alone
+leave this selection unchanged. Check `source.baseSnapshotId` for the original
+base and `baseVersion` for the current base. The command leaves the stream
+running and does not pin a read. To freeze that batch, save
+`source.originalCommitExecutionId` and use it with `history-enroll`.
 
 ### List committed batches
 

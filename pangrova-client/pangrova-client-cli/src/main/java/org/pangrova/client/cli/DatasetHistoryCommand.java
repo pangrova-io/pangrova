@@ -31,6 +31,12 @@ sealed interface DatasetHistoryCommand {
         }
     }
 
+    record Progress(String stream) implements DatasetHistoryCommand {
+        @Override public DatasetClient.HistoryProgress execute(DatasetClient client, Duration timeout) {
+            return client.retainedHistoryProgress(stream);
+        }
+    }
+
     record Range(String stream, Optional<String> first, String last) implements DatasetHistoryCommand {
         @Override public java.util.List<DatasetClient.HistorySource> execute(DatasetClient client, Duration timeout) {
             return client.retainedHistoryRange(stream, first, last, timeout);
@@ -121,7 +127,7 @@ sealed interface DatasetHistoryCommand {
         String action = params.getOrDefault(ACTION, "");
         var allowed = new java.util.HashSet<>(PangrovaCli.CONNECTION_OPTIONS);
         switch (action) {
-            case "history-source" -> allowed.addAll(Set.of(ACTION, STREAM));
+            case "history-source", "history-progress" -> allowed.addAll(Set.of(ACTION, STREAM));
             case "history-range" -> allowed.addAll(Set.of(ACTION, STREAM, REQUEST, "--query-timeout"));
             case "history-head", "history-enroll", "history-export", "history-materialize" -> {
                 allowed.addAll(DatasetMetadataCommand.OPTIONS);
@@ -148,6 +154,7 @@ sealed interface DatasetHistoryCommand {
             if (!allowed.contains(key)) throw new IllegalArgumentException("History action does not accept " + key);
         }
         if (action.equals("history-source")) return new Source(required(params, STREAM));
+        if (action.equals("history-progress")) return new Progress(required(params, STREAM));
         var request = BoundedRequestInput.parse(Path.of(required(params, REQUEST)), MAX_REQUEST_BYTES,
                 JsonNode.class, "Dataset history");
         if (action.equals("history-range")) return endpoints(params, request, 0);

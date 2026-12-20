@@ -47,6 +47,7 @@ import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.persistence.query.api.commit.WriteCommitJournal.CdcEventProgress;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.lifecycle.QueryOperation;
@@ -324,6 +325,10 @@ public final class TrainingDatasetReadService {
     /** Minimal authorized selector for an original event batch, without broker or storage internals. */
     public record CommittedBatch(String executionId, long baseSnapshotId) {}
 
+    /** One latest data-bearing commit and the accepted generation active at its observation. */
+    public record CommittedProgress(CommittedBatch batch, long committedRows, long committedStages,
+            long committedBytes, long baseVersion, long baseRowCount) {}
+
     public final class RetainedHistoryAccess {
         private RetainedHistoryAccess() {}
 
@@ -333,6 +338,15 @@ public final class TrainingDatasetReadService {
                 Supplier<List<org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint>> lookup) {
             statements.authorizeHistorySource(caller, table);
             return CommittedEventHistory.verify(caller, table, stream, epoch, lookup.get(), originalHistoryReceipts);
+        }
+
+        /** Exact journal evidence stays inside the same authorization boundary as ordinary head discovery. */
+        public Optional<CommittedProgress> committedProgress(QuerySession caller,
+                org.pangrova.connector.api.metadata.table.QualifiedTableName table, String stream, String epoch,
+                Supplier<Optional<CdcEventProgress>> lookup) {
+            statements.authorizeHistorySource(caller, table);
+            return lookup.get().flatMap(progress -> CommittedEventHistory.progress(
+                    caller, table, stream, epoch, progress, originalHistoryReceipts));
         }
 
         public CompletionStage<TrainingDatasetLifecycleStore.Version> enroll(

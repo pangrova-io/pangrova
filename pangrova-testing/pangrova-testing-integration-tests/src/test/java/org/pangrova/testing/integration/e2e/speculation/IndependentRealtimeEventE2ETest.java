@@ -8,6 +8,7 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
+import org.pangrova.client.http.DatasetClient;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -59,7 +60,7 @@ import static org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS;
 @E2ETest
 class IndependentRealtimeEventE2ETest extends ContainerTestBase {
     private static final String BUCKET = "fixture-bucket";
-    private static final String TOPIC = "observed-events";
+    static final String TOPIC = "observed-events";
     private static final String TABLE = "events_catalog.default.orders";
 
     private static final String RECORD = """
@@ -285,6 +286,10 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(source.originalCommitExecutionId()).isEqualTo(original.execution());
             assertThat(source.baseSnapshotId()).isEqualTo(2);
             assertThat(source.catalog() + "." + source.schema() + "." + source.table()).isEqualTo(TABLE);
+            var progress = new DatasetClient.HistoryProgress(source, 1, 1,
+                    RealtimeBaseOracle.stagedBytes(s3, processes.metadataDataSource(), original.execution()),
+                    2, 0, null);
+            assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(progress);
             var discovered = processes.cliReceipt(List.of("--dataset-action", "history-source",
                     "--dataset-stream", "orders_stream"), false);
             assertThat(discovered.path("originalCommitExecutionId").asText()).isEqualTo(original.execution());
@@ -304,18 +309,48 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 assertThat(merged.rows()).isOne();
                 RealtimeBaseOracle.verify(s3, processes.metadataDataSource(), directory,
                         merged.executionId(), wal.eventId(), original.shard());
+                var accepted = new DatasetClient.HistoryProgress(source, 1, 1, progress.committedBytes(), 3, 1, 3L);
+                assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(accepted);
                 var bytes = new java.io.ByteArrayOutputStream();
                 var historical = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),
                         java.nio.channels.Channels.newChannel(bytes), timeout);
                 assertThat(historical.rowCount()).isOne();
                 assertThat(historical.indexProgress().baseVersion()).isEqualTo(2);
                 verifyFrozenRows(bytes.toByteArray(), wal.eventId());
-                sendRecord(broker, RECORD.replace("original event", "after base publication"), 1);
-                await("the sealed generation rejects a new batch before allocation and offset acknowledgement")
-                        .atMost(Duration.ofSeconds(90)).untilAsserted(() ->
-                                verifyStreamFence(processes, "cannot accept new realtime event batches", 1, 1));
-                verifyCapacity(client, "FAILED", "INACTIVE");
-                assertThat(verifyReceipt(processes, "COMMITTED", 1)).isEqualTo(original);
+                retainOriginalVersions(s3);
+                RealtimeBaseOracle.replaceMergedHeads(s3, processes.metadataDataSource(), merged.executionId());
+                String record = RECORD.replace("original event", "after base publication");
+                sendRecord(broker, record, 1);
+                await("the merged generation commits the next event and advances its Kafka offset")
+                        .atMost(timeout).untilAsserted(() ->
+                                RealtimeBaseOracle.verifyMergedBatch(processes, original, merged.executionId()));
+                var batch = RealtimeBaseOracle.verifyMergedBatch(processes, original, merged.executionId());
+                assertThat(verifyReceipt(processes, "COMMITTED", 2)).isEqualTo(original);
+                verifyCapacity(client, "RUNNING", "AVAILABLE");
+                retainOriginalVersions(s3);
+                var latest = datasets.retainedHistorySource("orders_stream");
+                assertThat(latest.originalCommitExecutionId()).isEqualTo(batch.execution());
+                assertThat(latest.baseSnapshotId()).isEqualTo(3);
+                var next = new DatasetClient.HistoryProgress(latest, 1, 1,
+                        RealtimeBaseOracle.stagedBytes(s3, processes.metadataDataSource(), batch.execution()),
+                        3, 1, null);
+                assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(next);
+                var cli = processes.cliReceipt(List.of("--dataset-action", "history-progress",
+                        "--dataset-stream", "orders_stream"), false);
+                assertThat(mapper.treeToValue(cli, DatasetClient.HistoryProgress.class)).isEqualTo(next);
+                verifyCommittedHead(datasets, latest, definition, batch.eventId(), record, timeout,
+                        processes, directory, historical.indexProgress());
+                RealtimeBaseOracle.verifyMergedPage(processes, batch);
+                bytes.reset();
+                try (var connection = processes.openJdbc()) {
+                    var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).trainingDatasets();
+                    assertThat(jdbc.retainedHistoryProgress("orders_stream")).isEqualTo(next);
+                    var reopened = jdbc.enrollRetainedHistory(id, original.execution(), definition, timeout);
+                    assertThat(reopened).isEqualTo(version);
+                    assertThat(jdbc.exportHistoryStageArrowIpc(reopened, java.util.Optional.empty(),
+                            java.nio.channels.Channels.newChannel(bytes), timeout)).isEqualTo(historical);
+                    verifyFrozenRows(bytes.toByteArray(), wal.eventId());
+                }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 return;
             }
@@ -361,6 +396,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     await("pending successor before journal completion").atMost(Duration.ofSeconds(90))
                             .until(() -> CdcJournalCompletionFault.successorAwaitingCommit(reader));
                     assertThat(datasets.retainedHistorySource("orders_stream")).isEqualTo(source);
+                    assertThat(datasets.retainedHistoryProgress("orders_stream")).isEqualTo(progress);
                     assertThat(datasets.retainedHistoryRange("orders_stream", java.util.Optional.empty(),
                             source.originalCommitExecutionId(), timeout)).containsExactly(source);
                     assertThat(CdcJournalCompletionFault.successorAwaitingCommit(reader)).isTrue();
@@ -390,7 +426,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             interval.put("firstExecutionId", control).put("lastExecutionId", latest.originalCommitExecutionId());
             assertThat(api.request("POST", rangePath, interval).statusCode()).isEqualTo(404);
             retainOriginalVersions(s3);
-            verifyCommittedHead(datasets, latest, definition, wal, timeout, processes, directory, frozen);
+            assertThat(latest.baseSnapshotId()).isEqualTo(frozen.baseVersion());
+            verifyCommittedHead(datasets, latest, definition, wal.successorId(), RECORD.replace("original event",
+                    "later event"), timeout, processes, directory, frozen);
             verifyCommittedRange(processes, datasets, source, latest, definition, wal, directory);
             var replay = new org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint(
                     candidate.checkpoint().planSha256(), candidate.checkpoint().memberId(), -1, false);
@@ -499,11 +537,12 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
 
     private static void verifyCommittedHead(org.pangrova.client.http.DatasetClient datasets,
             org.pangrova.client.http.DatasetClient.HistorySource latest, Map<String, ?> definition,
-            OriginalWal wal, Duration timeout, IndependentLocalProcesses processes, Path directory,
+            String eventId, String record, Duration timeout, IndependentLocalProcesses processes, Path directory,
             org.pangrova.client.http.DatasetClient.HistoryIndexProgress frozen) throws Exception {
         var projection = new java.util.HashMap<>(definition);
         projection.remove("source_snapshots");
-        var id = new org.pangrova.common.client.dataset.DatasetVersionId("events_catalog", "default", "orders_head", 1);
+        String name = latest.baseSnapshotId() == 3 ? "orders_merged" : "orders_head";
+        var id = new org.pangrova.common.client.dataset.DatasetVersionId("events_catalog", "default", name, 1);
         var head = datasets.pinRealtimeHead(id, "orders_stream", projection, timeout);
         assertThat(head.source()).isEqualTo(latest);
         assertThat(datasets.pinRealtimeHead(id, "orders_stream", projection, timeout)).isEqualTo(head);
@@ -511,7 +550,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 Map.of("definition", projection));
         var file = Files.write(directory.resolve("head.json"), request);
         var cli = processes.cliReceipt(List.of("--dataset-action", "history-head", "--dataset-stream", "orders_stream",
-                "--dataset-catalog", "events_catalog", "--dataset-schema", "default", "--dataset-name", "orders_head",
+                "--dataset-catalog", "events_catalog", "--dataset-schema", "default", "--dataset-name", name,
                 "--dataset-version", "1", "--dataset-history-request", file.toString()), false);
         assertThat(cli.path("source").path("originalCommitExecutionId").asText())
                 .isEqualTo(latest.originalCommitExecutionId());
@@ -522,24 +561,23 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         assertThat(result.rowCount()).isOne();
         var progress = result.indexProgress();
         assertThat(progress.shardScopeSha256()).isEqualTo(frozen.shardScopeSha256());
-        assertThat(progress.baseVersion()).isEqualTo(frozen.baseVersion());
+        assertThat(progress.baseVersion()).isEqualTo(latest.baseSnapshotId());
         assertThat(progress.shardVersion()).isGreaterThan(frozen.shardVersion());
         assertThat(progress.indexedSstables()).isEqualTo(frozen.indexedSstables() + 1);
         assertThat(progress.physicalCohortSha256()).isNotEqualTo(frozen.physicalCohortSha256());
         assertThat(datasets.nextHistoryStage(head.history(), result.checkpoint(), timeout)).isEmpty();
-        String record = RECORD.replace("original event", "later event");
-        verifyEventRows(draft.toByteArray(), wal.successorId(), record);
+        verifyEventRows(draft.toByteArray(), eventId, record);
         String python = System.getProperty("pangrova.e2e.dataset.python");
         if (python != null) {
             processes.verifyInstalledHistoryClient(Path.of(python), id.name(),
                     org.pangrova.common.json.JsonMapperFactory.shared().writeValueAsString(projection),
-                    latest.originalCommitExecutionId(), wal.successorId(),
+                    latest.originalCommitExecutionId(), eventId,
                     org.pangrova.common.crypto.Sha256Digests.sha256Hex(record.getBytes(StandardCharsets.UTF_8)),
                     head.history().manifestSha256(), result.checkpoint().planSha256(), result.checkpoint().memberId());
         }
         org.slf4j.LoggerFactory.getLogger(IndependentRealtimeEventE2ETest.class)
                 .info("Realtime head execution={} event={} manifest={} plan={} member={}",
-                        latest.originalCommitExecutionId(), wal.successorId(), head.history().manifestSha256(),
+                        latest.originalCommitExecutionId(), eventId, head.history().manifestSha256(),
                         result.checkpoint().planSha256(), result.checkpoint().memberId());
     }
 
@@ -863,7 +901,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         }
     }
 
-    private record Receipt(String fingerprint, String shard, long version, long writerEpoch, String request,
+    record Receipt(String fingerprint, String shard, long version, long writerEpoch, String request,
             String execution) {}
 
     private static Receipt verifyReceipt(IndependentLocalProcesses processes, String state, long offset)
@@ -963,7 +1001,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         return new OriginalWal(org.pangrova.common.crypto.Sha256Digests.sha256Hex(ipc), eventId, successorId);
     }
 
-    private static MessageDigest partitionDigest(String domain, String provider, String incarnation)
+    static MessageDigest partitionDigest(String domain, String provider, String incarnation)
             throws java.security.NoSuchAlgorithmException {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         digest.update(domain.getBytes(StandardCharsets.UTF_8));

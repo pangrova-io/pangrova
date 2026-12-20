@@ -6,15 +6,37 @@ import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableException;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.v2.LanceRealtimeMergedBase;
 import org.pangrova.scheduler.api.enums.HealthState;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WorkerRealtimeEventPublisherTest {
+    @Test
+    void proofsBindThePresenceAndProviderVersionsOfTheAcceptedBase() {
+        var builder = LanceRealtimeMergedBase.newBuilder();
+        builder.getDataBuilder().setRelativePath("data/original.lance").getRevisionBuilder().setVersionId("v1");
+        builder.getManifestBuilder().setRelativePath("original.manifest").getRevisionBuilder().setVersionId("v1");
+        var original = Optional.of(builder.build());
+        WorkerRealtimeEventPublisher.requireSameBase(original, true, builder.build());
+        assertThatThrownBy(() -> WorkerRealtimeEventPublisher.requireSameBase(original, false, builder.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> WorkerRealtimeEventPublisher.requireSameBase(Optional.empty(), true, builder.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        builder.getDataBuilder().getRevisionBuilder().setVersionId("replaced");
+        assertThatThrownBy(() -> WorkerRealtimeEventPublisher.requireSameBase(original, true, builder.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        builder.getDataBuilder().getRevisionBuilder().setVersionId("v1");
+        builder.getManifestBuilder().getRevisionBuilder().setVersionId("replaced");
+        assertThatThrownBy(() -> WorkerRealtimeEventPublisher.requireSameBase(original, true, builder.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     @Test
     void missingCdcWorkersDeferRecoveryWhileMismatchedNativeArtifactsRemainUnqualified() {
         var inventory = TestWorkerInfoBuilder.canonicalInventory();

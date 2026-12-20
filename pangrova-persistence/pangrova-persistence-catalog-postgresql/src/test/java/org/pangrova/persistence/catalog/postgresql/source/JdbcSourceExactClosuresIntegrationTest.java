@@ -652,6 +652,15 @@ class JdbcSourceExactClosuresIntegrationTest {
         return createAppend(connection, scope).appended();
     }
 
+    static AcceptedSourceSnapshot createOrdinaryAcceptedOverwrite(Connection connection, AcceptedSourceSnapshot base)
+            throws Exception {
+        var data = receipt("data/ordinary.lance", "fixture-ordinary", 19, base.exactRevisionScopeSha256());
+        var overwrite = physicalCandidate(2, Optional.of(base), "3", false, data, 4, 1);
+        sealFixture(connection, overwrite, List.of(data), JdbcSourcePreparationInvocations::acknowledge);
+        verifyAccepted(connection, overwrite.header().candidate(), List.of(data));
+        return overwrite.header().candidate();
+    }
+
     private static Chain createAppend(Connection connection, String scope) throws Exception {
         return createAppend(connection, scope, JdbcSourcePreparationInvocations::acknowledge);
     }

@@ -413,13 +413,23 @@ impl CommitHandler for CatalogCommitHandler {
     }
 }
 
-/// Serves the verified accepted manifest bytes to the SDK while every other
-/// path keeps its original physical authority. SDK aggregate transactions become
+/// The original joined read task owns both immutable objects until every
+/// SDK reopen has completed. A live MemWAL remains external to these files.
+pub(crate) struct PinnedBase {
+    pub(crate) manifest: bytes::Bytes,
+    pub(crate) data_path: Path,
+    pub(crate) data_bytes: u64,
+    pub(crate) data: Arc<dyn ObjectStore>,
+}
+
+/// Serves the verified manifest and, for a pinned base, only the original
+/// data receipt below its data directory. SDK aggregate transactions become
 /// exact immutable creates; the accepted manifest itself can never be rewritten.
 #[derive(Debug)]
 struct FrozenManifestStore {
     physical: Arc<dyn ObjectStore>,
     frozen: InMemory,
+    data: Option<(Path, Arc<dyn ObjectStore>)>,
     path: Option<Path>,
     transactions: Path,
 }
@@ -431,8 +441,12 @@ impl std::fmt::Display for FrozenManifestStore {
 }
 
 impl FrozenManifestStore {
+    fn pinned_data(&self, path: &Path) -> Option<&Arc<dyn ObjectStore>> {
+        self.data.as_ref().filter(|(root, _)| path.prefix_matches(root)).map(|(_, store)| store)
+    }
     fn require_mutable(&self, path: &Path) -> object_store::Result<()> {
-        if self.path.as_ref() == Some(path) || path.prefix_matches(&self.transactions) {
+        if self.path.as_ref() == Some(path) || path.prefix_matches(&self.transactions)
+            || self.pinned_data(path).is_some() {
             Err(frozen_error())
         } else {
             Ok(())
@@ -527,7 +541,10 @@ impl ObjectStore for FrozenManifestStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         if self.path.as_ref() == Some(path) {
             self.frozen.get_opts(path, options).await
+        } else if let Some(store) = self.pinned_data(path) {
+            store.get_opts(path, options).await
         } else if path.prefix_matches(&self.transactions) {
+            if self.data.is_some() { return Err(frozen_error()); }
             control_metadata::sdk_get(
                 self.physical.as_ref(),
                 path,
@@ -545,8 +562,10 @@ impl ObjectStore for FrozenManifestStore {
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let frozen_path = self.path.clone();
+        let pinned = self.data.as_ref().map(|(root, _)| root.clone());
         let guarded = locations.map(move |location| match location {
-            Ok(path) if frozen_path.as_ref() == Some(&path) => Err(frozen_error()),
+            Ok(path) if frozen_path.as_ref() == Some(&path)
+                || pinned.as_ref().is_some_and(|root| path.prefix_matches(root)) => Err(frozen_error()),
             other => other,
         });
         self.physical.delete_stream(guarded.boxed())
@@ -569,6 +588,7 @@ impl ObjectStore for FrozenManifestStore {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        if self.pinned_data(from).is_some() { return Err(frozen_error()); }
         self.require_mutable(to)?;
         self.physical.copy_opts(from, to, options).await
     }
@@ -579,6 +599,7 @@ impl ObjectStore for FrozenManifestStore {
         to: &Path,
         options: RenameOptions,
     ) -> object_store::Result<()> {
+        if self.pinned_data(from).is_some() { return Err(frozen_error()); }
         self.require_mutable(to)?;
         self.physical.rename_opts(from, to, options).await
     }
@@ -607,7 +628,15 @@ pub(crate) async fn open_for_uncommitted_write(
     storage: &StorageContext,
     reference: &AcceptedSourceSnapshotRef,
 ) -> std::result::Result<Dataset, String> {
-    open_admitted(storage, reference, |base, location| {
+    open_for_pinned_write(storage, reference, None).await
+}
+
+pub(crate) async fn open_for_pinned_write(
+    storage: &StorageContext,
+    reference: &AcceptedSourceSnapshotRef,
+    pinned: Option<&PinnedBase>,
+) -> std::result::Result<Dataset, String> {
+    open_admitted(storage, reference, pinned, |base, location| {
         Arc::new(RefusingCommitHandler { base, location })
     })
     .await
@@ -622,13 +651,14 @@ pub(crate) async fn open_with_handler(
     reference: &AcceptedSourceSnapshotRef,
     handler: Arc<dyn CommitHandler>,
 ) -> std::result::Result<Dataset, String> {
-    open_admitted(storage, reference, |_base, _location| handler).await
+    open_admitted(storage, reference, None, |_base, _location| handler).await
 }
 
 #[allow(deprecated)]
 async fn open_admitted<F>(
     storage: &StorageContext,
     reference: &AcceptedSourceSnapshotRef,
+    pinned: Option<&PinnedBase>,
     handler_for: F,
 ) -> std::result::Result<Dataset, String>
 where
@@ -649,15 +679,12 @@ where
     .await
     .map_err(|error| error.to_string())?;
     let path = object_path(&base, &reference.manifest_relative_path)?;
-    let bytes = control_metadata::read(
-        store.inner.as_ref(),
-        &path,
-        Some(reference.size_bytes as usize),
-        MAX_MANIFEST_BYTES,
-        None,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let bytes = match pinned {
+        Some(source) if source.manifest.len() as u64 == reference.size_bytes => source.manifest.clone(),
+        Some(_) => return Err("Pinned manifest length differs from its accepted membership".into()),
+        None => control_metadata::read(store.inner.as_ref(), &path, Some(reference.size_bytes as usize),
+            MAX_MANIFEST_BYTES, None).await.map_err(|error| error.to_string())?.into(),
+    };
     let accepted_digest = reference
         .manifest_sha256
         .as_ref()
@@ -670,12 +697,13 @@ where
     let manifest_path = path.clone();
     let frozen = InMemory::new();
     frozen
-        .put(&path, PutPayload::from(bytes::Bytes::from(bytes)))
+        .put(&path, PutPayload::from(bytes))
         .await
         .map_err(|error| error.to_string())?;
     let cache = Arc::new(FrozenManifestStore {
         physical: store.inner.clone(),
         frozen,
+        data: pinned.map(|source| (base.clone().join("data"), source.data.clone())),
         path: Some(path),
         transactions: base.clone().join("_transactions"),
     });
@@ -726,6 +754,19 @@ where
         != expected_schema
     {
         return Err("Accepted source physical schema differs from its frozen membership".into());
+    }
+    if let Some(source) = pinned {
+        let manifest = dataset.manifest();
+        let [fragment] = manifest.fragments.as_slice() else {
+            return Err("Pinned base requires one original fragment".into());
+        };
+        if !manifest.base_paths.is_empty() || !fragment.overlays.is_empty()
+            || fragment.deletion_file.is_some() || fragment.files.len() != 1
+            || fragment.files[0].base_id.is_some()
+            || fragment.files[0].file_size_bytes.get().map(|size| size.get()) != Some(source.data_bytes)
+            || object_path(&base, &format!("data/{}", fragment.files[0].path))? != source.data_path {
+            return Err("Pinned base disagrees with its sole original data receipt".into());
+        }
     }
     Ok(dataset)
 }
@@ -833,6 +874,7 @@ pub(crate) fn preparation_store(
     let cache = Arc::new(FrozenManifestStore {
         physical: store.inner.clone(),
         frozen: InMemory::new(),
+        data: None,
         path: None,
         transactions: base.clone().join("_transactions"),
     });

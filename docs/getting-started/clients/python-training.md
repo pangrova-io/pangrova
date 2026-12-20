@@ -190,6 +190,25 @@ ordered consumer's atomic output/checkpoint commits using SQLite. These
 fixtures do not prove deployed mixed-format Native execution, trainer
 throughput, or physical object-store read performance.
 
+## Inspect the latest committed event batch
+
+```python
+import os
+from pangrova import Client
+from pangrova.dataset_history import retained_history_progress
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    batch = retained_history_progress(client, "orders_stream", timeout=30)
+    print(batch.source.original_commit_execution_id, batch.committed_rows)
+    print(batch.source.base_snapshot_id, batch.base_version, batch.merged_into_version)
+```
+
+The [progress read](./rest-api.md#inspect-retained-event-progress) reports
+the latest nonempty batch. A value of `3` in `merged_into_version` identifies
+a batch originally committed on base 2 and merged into base 3. New batches
+on base 3 have `merged_into_version=None`. To train on a fixed batch,
+[enroll the original commit](../../sql-reference/streaming.md) before reading.
+
 ## Logical retained snapshot
 
 ```python

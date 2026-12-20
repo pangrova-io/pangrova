@@ -6,6 +6,7 @@ import org.pangrova.common.cdc.CdcEventIdentity;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -226,6 +227,19 @@ public final class NativeRealtimeHistoryReadCodec {
         requireBaseMembers(source.version(), request.getObservedMembersList(),
                 request.getMetadataBytes() - manifest.revision().sizeBytes());
         return source;
+    }
+
+    /** Bind the original transaction and any catalog-sealed base file before resolving shard dependencies. */
+    public static List<LanceRealtimeHistoryPhysicalMember> baseMembers(AcceptedSourceSnapshot source,
+            RealtimeEventHistoryAuthority.Page page, long metadataBytes) {
+        if (!page.base().equals(SourceRetentionIdentity.from(source))) {
+            throw new IllegalArgumentException("Retained page belongs to a different source generation");
+        }
+        var roster = new ArrayList<LanceRealtimeHistoryPhysicalMember>(1 + page.data().size());
+        roster.add(member(source, page.transaction(), true));
+        for (var file : page.data()) roster.add(member(source, file, false));
+        requireBaseMembers(source.version(), roster, metadataBytes - source.manifestSize());
+        return List.copyOf(roster);
     }
 
     static void requireBaseMembers(long version, List<LanceRealtimeHistoryPhysicalMember> roster,

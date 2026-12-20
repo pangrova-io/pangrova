@@ -9,6 +9,13 @@ import "pangrova/protocol/v2/connector.proto";
 import "pangrova/protocol/v2/task.proto";
 import "pangrova/protocol/v2/lance_realtime.proto";
 
+// Exact catalog-owned versions for the independently verified first merged generation.
+// Required only for an accepted v3 base. The empty initialized v2 has no base data.
+message LanceRealtimeMergedBase {
+  LanceReadObjectReceipt manifest = 1;
+  LanceReadObjectReceipt data = 2;
+}
+
 // Private, independently enrolled official MemWAL observation. It observes the same immutable
 // accepted schema and actual directory; it cannot create an event table or an ordinary snapshot.
 message LanceRealtimeEventStoreObserveRequest {
@@ -19,6 +26,7 @@ message LanceRealtimeEventStoreObserveRequest {
   uint64 deadline_epoch_ms = 5;
   // Original write-authority admission, independently revalidated by the same catalog owner.
   bytes write_authorization_scope = 6;
+  LanceRealtimeMergedBase merged_base = 7;
 }
 
 message LanceRealtimeEventStoreObserveResult {
@@ -46,6 +54,7 @@ message LanceRealtimeEventPublishRequest {
   // reopen these exact historical SDK versions; it cannot acquire a new writer epoch.
   uint64 retained_shard_version = 13;
   uint64 retained_writer_epoch = 14;
+  LanceRealtimeMergedBase merged_base = 15;
 }
 
 message LanceRealtimeEventPublishResult {

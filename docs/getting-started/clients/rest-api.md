@@ -1176,6 +1176,34 @@ read lifecycle fails.
 | `MATERIALIZED` | `MATERIALIZED_RANGE` | Exact immutable output manifest | Generation, row counts, order, epoch and export job identity |
 
 
+### Inspect retained event progress
+
+`GET /v1/training-datasets/retained-history/sources/{stream}/progress`
+takes the stream as one URL-encoded path segment. Use the same authenticated
+client as for [retained event history](../../sql-reference/streaming.md).
+A successful read returns the latest nonempty committed batch visible to
+the caller. A trailing control-only commit leaves that batch selected. HTTP
+404 indicates that no readable batch is available.
+
+```java
+var progress = client.trainingDatasets().retainedHistoryProgress("orders_stream");
+var executionId = progress.source().originalCommitExecutionId();
+```
+
+The JSON object has seven fields. `source` contains `stream`, `catalog`,
+`schema`, `table`, `baseSnapshotId` and `originalCommitExecutionId`.
+`committedRows`, `committedStages` and `committedBytes` count only that
+batch. `baseVersion` and `baseRowCount` describe the current Lance base.
+
+| Original `source.baseSnapshotId` | `baseVersion` | `baseRowCount` | `mergedIntoVersion` |
+| --- | --- | --- | --- |
+| 2 | 2 | 0 | `null` |
+| 2 | 3 | Rows in the merged single stage | 3 |
+| 3 | 3 | Rows already in the base | `null` |
+
+The read neither pins the batch nor starts a merge. Save the original
+execution ID to enroll this batch independently of later commits.
+
 ### Read retained Blob bytes
 
 Use the Dataset version's `manifestSha256`, the directly projected Blob column,

@@ -238,6 +238,38 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void progressExposesOnlyTheSelectedBatchAndExactActiveBase() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var first = new TrainingDatasetReadService.CommittedBatch("first", 2);
+        var next = new TrainingDatasetReadService.CommittedBatch("next", 3);
+        for (var progress : List.of(new TrainingDatasetReadService.CommittedProgress(first, 2, 1, 88, 2, 0),
+                new TrainingDatasetReadService.CommittedProgress(first, 2, 1, 88, 3, 2),
+                new TrainingDatasetReadService.CommittedProgress(next, 1, 1, 42, 3, 2))) {
+            var batch = progress.batch();
+            var source = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events",
+                    batch.baseSnapshotId(), batch.executionId());
+            var receipt = new TrainingDatasetsResource.HistoryProgress(source, progress);
+            var json = mapper.readTree(mapper.writeValueAsBytes(receipt));
+            assertThat(json.size()).isEqualTo(7);
+            assertThat(json.get("source")).isEqualTo(mapper.readTree(mapper.writeValueAsBytes(source)));
+            assertThat(json.get("committedRows").longValue()).isEqualTo(progress.committedRows());
+            assertThat(json.get("committedStages").longValue()).isEqualTo(progress.committedStages());
+            assertThat(json.get("committedBytes").longValue()).isEqualTo(progress.committedBytes());
+            assertThat(json.get("baseVersion").longValue()).isEqualTo(progress.baseVersion());
+            assertThat(json.get("baseRowCount").longValue()).isEqualTo(progress.baseRowCount());
+            if (batch == first && progress.baseVersion() == 3) {
+                assertThat(json.get("mergedIntoVersion").longValue()).isEqualTo(3L);
+            } else {
+                assertThat(json.get("mergedIntoVersion").isNull()).isTrue();
+            }
+            var other = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events",
+                    batch.baseSnapshotId(), "another");
+            assertThatThrownBy(() -> new TrainingDatasetsResource.HistoryProgress(other, progress))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void headSelectionOnlyUsesTheResolvedCheckpointAndItsOwnBase() throws Exception {
         var source = new TrainingDatasetsResource.HistorySource("orders", "lake", "db", "events", 2, "commit-1");
         var mapper = JsonMapperFactory.create();

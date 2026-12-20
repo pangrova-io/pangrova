@@ -3,9 +3,12 @@ package org.pangrova.worker.dataset;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.NativeRealtimeEventInitializationCodec;
+import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.MergedBase;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.LanceRealtimeMergedBase;
 import org.pangrova.protocol.v2.LanceRealtimeEventPublishRequest;
 import org.pangrova.protocol.v2.LanceRealtimeMergeRequest;
 import org.pangrova.protocol.v2.LanceRealtimeEventPublishResult;
@@ -176,7 +179,8 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         }
         authority.requireOriginal(command, request.getDeadlineEpochMs());
         try (var lease = lease(base, request.getSecurity())) {
-            return callObserved(command, request, lease, OBSERVATION_MEMORY);
+            long extra = reserveBaseBytes(lease, base, request.hasMergedBase(), request.getMergedBase(), false);
+            return callObserved(command, request, lease, Math.addExact(OBSERVATION_MEMORY, extra));
         }
     }
 
@@ -220,8 +224,23 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         var base = request.getOutput().getAcceptedBase();
         try (var lease = lease(base, request.getSecurity())) {
             lease.requireDatasetLocation(base.getDatasetUri() + "/" + stage.getRelativePath());
-            return callPublish(command, request, lease, Math.addExact(request.getNativeMemoryBytes(), size));
+            long extra = reserveBaseBytes(lease, base, request.hasMergedBase(), request.getMergedBase(), true);
+            long requested = Math.addExact(request.getNativeMemoryBytes(), Math.addExact(size, extra));
+            return callPublish(command, request, lease, requested);
         }
+    }
+
+    private static long reserveBaseBytes(CatalogControlLease lease, AcceptedSourceSnapshotRef base,
+            boolean present, LanceRealtimeMergedBase merged, boolean publish) {
+        MergedBase.requireWire(SourceSnapshotCodec.decode(base, base.getCatalog()),
+                present ? Optional.of(merged) : Optional.empty());
+        if (!present) return 0;
+        lease.requireDatasetLocation(base.getDatasetUri() + "/" + merged.getManifest().getRelativePath());
+        lease.requireDatasetLocation(base.getDatasetUri() + "/" + merged.getData().getRelativePath());
+        // Frozen metadata and its decode buffer coexist with one checksum chunk or SDK range.
+        long range = publish ? Math.min(merged.getData().getRevision().getSizeBytes(), OBSERVATION_MEMORY)
+                : 64L * 1024;
+        return Math.addExact(Math.multiplyExact(2L, base.getSizeBytes()), Math.max(range, 64L * 1024));
     }
 
     private byte[] callPublish(RuntimeCommand command, LanceRealtimeEventPublishRequest request,

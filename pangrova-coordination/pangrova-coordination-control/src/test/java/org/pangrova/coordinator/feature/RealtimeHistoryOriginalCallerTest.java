@@ -12,6 +12,7 @@ import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
+import org.pangrova.persistence.query.api.commit.WriteCommitJournal.CdcEventProgress;
 import org.pangrova.persistence.query.api.commit.WriteCommitReceipt;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
@@ -113,6 +114,40 @@ class RealtimeHistoryOriginalCallerTest {
         var definition = new TrainingDatasetDefinitionValidator.SourceSelector(name, "2");
         org.junit.jupiter.api.Assertions.assertThrows(org.pangrova.common.exception.PangrovaException.class,
                 () -> TrainingDatasetStatementService.requireOriginalHistoryReceipt(caller, definition, control));
+    }
+
+    @Test
+    void progressRequiresTheOriginalBatchAndEveryTrailingControl() {
+        var caller = new QuerySession("progress", Map.of(),
+                new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant", Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                java.util.OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        var name = new QualifiedTableName("lake", "raw", "events");
+        var first = batch("first", 0, 0, "source", "tenant");
+        var control = batch("control", 0, 1, "source", "tenant", true);
+        var checkpoints = List.of(first, control).stream().map(receipt -> new CdcWriteCheckpoint(receipt.queryId(),
+                receipt.commitFingerprint(), receipt.state(), receipt.cdcSource())).toList();
+        var merged = new CdcEventProgress(checkpoints, 2, 1, 1, 84, 3, 1);
+        var receipts = Map.of("first", first, "control", control);
+        var actual = CommittedEventHistory.progress(caller, name, "stream", "checkpoint", merged,
+                id -> Optional.ofNullable(receipts.get(id))).orElseThrow();
+        assertEquals(new TrainingDatasetReadService.CommittedProgress(
+                new TrainingDatasetReadService.CommittedBatch("first", 2), 1, 1, 84, 3, 1), actual);
+        for (var invalid : List.of(batch("control", 0, 1, "source", "other", true),
+                batch("control", 0, 1, "different", "tenant", true))) {
+            assertTrue(CommittedEventHistory.progress(caller, name, "stream", "checkpoint", merged,
+                    id -> Optional.of(id.equals("first") ? first : invalid)).isEmpty());
+        }
+        assertTrue(CommittedEventHistory.progress(caller, name, "stream", "checkpoint", merged,
+                id -> Optional.of(first).filter(receipt -> receipt.queryId().equals(id))).isEmpty());
+        var replaced = new CdcEventProgress(checkpoints, 3, 1, 1, 84, 3, 1);
+        assertTrue(CommittedEventHistory.progress(caller, name, "stream", "checkpoint", replaced,
+                id -> Optional.ofNullable(receipts.get(id))).isEmpty());
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new CdcEventProgress(checkpoints, 2, 2, 1, 84, 2, 0));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new CdcEventProgress(checkpoints, 2, 1, 1, 84, 3, 2));
     }
 
     private static List<TrainingDatasetReadService.CommittedBatch> verify(QuerySession caller, QualifiedTableName table,

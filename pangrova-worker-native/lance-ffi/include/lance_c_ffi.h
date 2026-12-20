@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 42u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 43u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -163,9 +163,19 @@ typedef PangrovaFsBuffer LanceCBuffer;
 /* Private original event-table authority. The accepted catalog manifest
  * is frozen. All input rows come from one already journaled stage receipt;
  * only the original current-owner Worker may enter this bridge. */
-typedef struct LanceCRealtimeEventOptions {
+typedef struct LanceCRealtimeEventBase {
   const uint8_t* accepted_base;
   size_t accepted_base_len;
+  /* v2 carries no merged bytes or owners. v3 requires canonical LanceRealtimeMergedBase
+   * and two distinct original joined owners, in manifest, DATA order. */
+  const uint8_t* merged;
+  size_t merged_len;
+  struct LanceCJoinedReadOwner* owners;
+  size_t owner_count;
+  uint64_t read_bytes;
+} LanceCRealtimeEventBase;
+typedef struct LanceCRealtimeEventOptions {
+  const LanceCRealtimeEventBase* base;
   const char* event_store_incarnation;
   uint8_t shard[16];
   uint8_t fragment_sha256[32];
@@ -190,7 +200,7 @@ int32_t lance_ffi_realtime_event_table_schema(const struct ArrowSchema* input,
     struct ArrowSchema* output, uint8_t* output_sha256, size_t output_len);
 /* Output contains the actual observed official MemWAL directory identity. */
 int32_t lance_ffi_realtime_event_store_observe(const LanceCStorage* storage,
-    const uint8_t* accepted, size_t accepted_len, LanceCBuffer* output);
+    const LanceCRealtimeEventBase* base, LanceCBuffer* output);
 /* Receives exactly one original bounded IPC batch. Retained version and epoch are both
  * zero only for publication; otherwise the exact historical read cannot acquire a writer. */
 int32_t lance_ffi_realtime_events_publish(const LanceCStorage* storage,

@@ -384,6 +384,10 @@ fn exercise_ffi(selection: Vec<u8>, deadline: u64, committed: [u8; 32], data: Ve
     assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 1);
     assert_eq!(unsafe { lance_ffi_realtime_merge_close(stage) }, 0);
     std::fs::remove_dir(&spill).unwrap();
+    let accepted = LanceRealtimeHistoryReadSelection::decode(selection.as_slice()).unwrap()
+        .stage.unwrap().accepted_base.unwrap();
+    runtime().unwrap().block_on(crate::realtime_event_memwal_ffi::verify_merged_readers(
+        accepted, id.clone(), &manifest, &relative, &output));
     let receipts = [
         receipt(Provider::S3, &format!("_pangrova/prepared/{id}.manifest"), &manifest).encode_to_vec(),
         receipt(Provider::S3, &format!("_transactions/2-{uuid}.txn"), &transaction).encode_to_vec(),

@@ -27,6 +27,7 @@ import org.pangrova.protocol.v2.LanceRealtimeEventPublishRequest;
 import org.pangrova.protocol.v2.LanceRealtimeEventPublishResult;
 import org.pangrova.protocol.v2.LanceRealtimeEventStoreObserveRequest;
 import org.pangrova.protocol.v2.LanceRealtimeEventStoreObserveResult;
+import org.pangrova.protocol.v2.LanceRealtimeMergedBase;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -40,6 +41,7 @@ import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Original coordinator/catalog-side realtime operation over the existing Native control and registered Worker. */
@@ -109,15 +111,29 @@ public final class WorkerRealtimeEventPublisher {
 
     String observe(CatalogExecutionBinding catalog, SecurityContext security, AcceptedSourceSnapshot base,
             WriteAuthorizationReceipt authorization) {
-        authority.requireObservation(new RealtimeEventPublicationAuthority.Observation(base,
-                security.getPrincipal(), authorization));
+        return observeStore(catalog, security, base, authorization).incarnation();
+    }
+
+    private record ObservedStore(String incarnation, Optional<LanceRealtimeMergedBase> mergedBase) { }
+
+    private Optional<LanceRealtimeMergedBase> authorizedBase(AcceptedSourceSnapshot base, SecurityContext security,
+            WriteAuthorizationReceipt authorization) {
+        var proof = new RealtimeEventPublicationAuthority.Observation(base, security.getPrincipal(), authorization);
+        return RealtimeEventPublicationAuthority.MergedBase.encode(base, authority.requireObservation(proof));
+    }
+
+    private ObservedStore observeStore(CatalogExecutionBinding catalog, SecurityContext security,
+            AcceptedSourceSnapshot base, WriteAuthorizationReceipt authorization) {
+        var original = authorizedBase(base, security, authorization);
         var worker = select();
         long deadline = deadline();
-        var request = LanceRealtimeEventStoreObserveRequest.newBuilder()
+        var builder = LanceRealtimeEventStoreObserveRequest.newBuilder()
                 .setAcceptedBase(SourceSnapshotCodec.encode(base, catalog)).setSecurity(security)
                 .setTargetWorkerId(worker.workerId()).setTargetWorker(worker.workerExecutionIdentity().toProto())
                 .setDeadlineEpochMs(deadline)
-                .setWriteAuthorizationScope(ByteString.copyFrom(authorization.authorizationScope())).build();
+                .setWriteAuthorizationScope(ByteString.copyFrom(authorization.authorizationScope()));
+        original.ifPresent(builder::setMergedBase);
+        var request = builder.build();
         try {
             var result = client.call(endpoint(worker),
                     command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE, request), deadline)
@@ -127,9 +143,9 @@ public final class WorkerRealtimeEventPublisher {
                     || result.getEventStoreIncarnation().length() > 1024) {
                 throw new IllegalStateException("Official event observation differs from its original request");
             }
-            authority.requireObservation(new RealtimeEventPublicationAuthority.Observation(base,
-                    security.getPrincipal(), authorization));
-            return result.getEventStoreIncarnation();
+            requireSameBase(authorizedBase(base, security, authorization), request.hasMergedBase(),
+                    request.getMergedBase());
+            return new ObservedStore(result.getEventStoreIncarnation(), original);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalStateException("Original event observation is unconfirmed", malformed);
         }
@@ -148,8 +164,8 @@ public final class WorkerRealtimeEventPublisher {
         var staged = authority.requireVerifiedStages(claim);
         requireSameFragments(staged, fragments);
         // Empty source tasks still prove the actual original official event-store identity.
-        if (!allocation.eventStoreIncarnation().equals(observe(catalog, security, allocation.acceptedBase(),
-                context.authorizationReceipt()))) {
+        var observed = observeStore(catalog, security, allocation.acceptedBase(), context.authorizationReceipt());
+        if (!allocation.eventStoreIncarnation().equals(observed.incarnation())) {
             throw new IllegalStateException("Original event store incarnation changed before publication");
         }
         var output = RealtimeEventTaskContract.publication(claim,
@@ -159,7 +175,7 @@ public final class WorkerRealtimeEventPublisher {
             if (!prepared.stage().empty()) {
                 requireCurrent(owner);
                 rows = Math.addExact(rows,
-                        publishStage(security, claim, output, prepared));
+                        publishStage(security, claim, output, prepared, observed));
             }
         }
         requireCurrent(owner);
@@ -177,7 +193,7 @@ public final class WorkerRealtimeEventPublisher {
         if (terminalRows != rows) {
             throw new IllegalStateException("Original terminal event cohort differs from its observed rows");
         }
-        if (!allocation.eventStoreIncarnation().equals(observe(catalog, security, allocation.acceptedBase(),
+        if (!observed.equals(observeStore(catalog, security, allocation.acceptedBase(),
                 context.authorizationReceipt()))) {
             throw new IllegalStateException("Original event store incarnation changed during publication");
         }
@@ -187,7 +203,7 @@ public final class WorkerRealtimeEventPublisher {
 
     private long publishStage(SecurityContext security, RealtimeEventPublicationAuthority.Claim claim,
             org.pangrova.protocol.v2.RealtimeEventOutputAllocation output,
-            RealtimeEventPublicationAuthority.VerifiedStage prepared) {
+            RealtimeEventPublicationAuthority.VerifiedStage prepared, ObservedStore observed) {
         var owner = claim.owner();
         String fingerprint = claim.context().commitFingerprint();
         var worker = select();
@@ -205,6 +221,7 @@ public final class WorkerRealtimeEventPublisher {
                 .setTargetWorker(worker.workerExecutionIdentity().toProto()).setDeadlineEpochMs(deadline)
                 .setNativeMemoryBytes(NATIVE_EVENT_BYTES)
                 .setOriginalObjectReadBytes(prepared.originalObjectReadBytes());
+        observed.mergedBase().ifPresent(builder::setMergedBase);
         prepared.terminal().ifPresent(terminal -> builder.setRetainedShardVersion(terminal.shardVersion())
                 .setRetainedWriterEpoch(terminal.writerEpoch()));
         var request = builder.build();
@@ -280,8 +297,15 @@ public final class WorkerRealtimeEventPublisher {
         }
         var receipt = DeferredAuthorizationScopeCodec.decodeWriteReceipt(
                 request.getWriteAuthorizationScope().toByteArray());
-        authority.requireObservation(new RealtimeEventPublicationAuthority.Observation(base,
-                request.getSecurity().getPrincipal(), receipt));
+        requireSameBase(authorizedBase(base, request.getSecurity(), receipt),
+                request.hasMergedBase(), request.getMergedBase());
+    }
+
+    static void requireSameBase(Optional<LanceRealtimeMergedBase> original, boolean present,
+            LanceRealtimeMergedBase supplied) {
+        if (original.isPresent() != present || (present && !original.orElseThrow().equals(supplied))) {
+            throw new IllegalArgumentException("Realtime request differs from the authorized base revisions");
+        }
     }
 
     private void provePublication(String workerId, WorkerExecutionIdentity peer,
@@ -312,6 +336,8 @@ public final class WorkerRealtimeEventPublisher {
                 || !request.getSecurity().getPrincipal().equals(intent.principal())) {
             throw new IllegalArgumentException("Original event control differs from its exact immutable intent");
         }
+        requireSameBase(authorizedBase(base, request.getSecurity(), claim.context().authorizationReceipt()),
+                request.hasMergedBase(), request.getMergedBase());
         var verified = authority.requireVerifiedStages(claim);
         var selected = verified.stream().filter(stage -> !stage.stage().empty()
                 && stage.stage().wire().equals(request.getStage())

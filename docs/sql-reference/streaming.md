@@ -243,6 +243,22 @@ request may select a different commit. To reopen an earlier selection,
 use its recorded execution ID and base snapshot with the explicit
 history API below.
 
+### Check the current event base
+
+Use [event progress](../getting-started/clients/rest-api.md#inspect-retained-event-progress)
+to inspect the latest committed data batch and its published base in a
+single read. The row, stage and byte counts describe only that batch.
+Pending writes and later control records leave its identity unchanged.
+
+| Point in the stream | `source.baseSnapshotId` | `baseVersion` | `mergedIntoVersion` |
+|---|---:|---:|---|
+| First data batch commits | 2 | 2 | `null` |
+| That batch becomes the published base | 2 | 3 | 3 |
+| A new data batch commits on the merged base | 3 | 3 | `null` |
+
+For physical index coverage, read the pinned stage's `indexProgress`.
+A committed batch alone does not establish which index files were retained.
+
 ### Read a range of committed event batches
 
 Use execution IDs from authorized history discovery as inclusive boundaries.
@@ -261,6 +277,9 @@ list. Choose closer recorded boundaries to narrow a range. Explicit endpoints
 must identify committed event batches. An unknown, control-only or reversed
 endpoint returns HTTP 404. A change of physical source or a gap between
 admitted intervals on one partition also prevents reading the range.
+A range must stay on a single base version. When a merge separates two
+batches, export each interval separately using its own first and last
+execution IDs.
 
 Each control-only receipt still participates in tenant, source and continuity
 checks. Only batches with decoded events receive an ordinal, count toward
@@ -323,13 +342,27 @@ Do not repeat the request after a timeout. Verify the original publication
 with the operator before attempting any further maintenance. The existing
 frozen history continues to refer to version 2.
 
-Treat this operation as the end of ingestion for this event table. Stop
-producers and verify the final committed offset before requesting the merge.
-New batches require the empty, initialized version 2 base. If another event
-arrives after publication, the stream revision transitions to `FAILED` before
-allocating a write or advancing its committed offset. The event remains
-subject to Kafka retention. A temporary loss of qualified Workers does not
-by itself make the target permanently invalid.
+Pause producers and check the last committed offset before requesting the
+merge. After publication, resume the same stream. Its next batch uses
+version 3 and the same event store. The head still identifies the last
+committed batch until a new data-bearing batch commits. Then the head and
+its pinned training read identify version 3. A read pinned before the merge
+continues to use the original version 2 objects.
+
+The catalog must prove that version 3 is the observed successor of the
+initialized table. Workers verify the original manifest and data file by
+S3 version, size and SHA-256. A replacement at the same key cannot satisfy
+that proof. Publication allows up to 8 MiB of cumulative SDK range reads
+against the verified data file in addition to its checksum pass. This limit
+is separate from the staged event read budget. Missing evidence or an
+exhausted budget prevents acknowledgement of the new offset. A temporary
+loss of qualified Workers does not by itself invalidate the target.
+
+Java and Python retained history handles bind the base selected at enrollment
+or returned with the head. The client verifies the base in each stage receipt
+before reading Arrow data. For an explicit freeze, use the discovered
+`baseSnapshotId` as the value in `source_snapshots`. A second merge of
+the same table is unavailable.
 
 Choose one client for each publication. With a Java retained history handle,
 call `rest.trainingDatasets().mergeRetainedHistoryBase(history, Duration.ofMinutes(2))`.
@@ -423,7 +456,7 @@ check query success and release the lease before saving this observation.
 
 | Field | Meaning for this stage |
 |---|---|
-| `baseVersion` | Accepted Lance base version, currently 2 |
+| `baseVersion` | Accepted Lance base at commit time, either 2 or 3. A batch committed on version 2 keeps that value after the merge. |
 | `shardScopeSha256` | Opaque shard identity scoped to the tenant, table generation and event store |
 | `shardVersion`, `writerEpoch` | Exact shard manifest version and writer epoch from the committed publication |
 | `indexedSstables` | Number of frozen SSTables with a retained manifest, both primary-key B-tree files and a Bloom filter |

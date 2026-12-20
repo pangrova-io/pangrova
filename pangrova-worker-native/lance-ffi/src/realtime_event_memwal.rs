@@ -289,8 +289,9 @@ pub(crate) fn require_event_lance_schema(original: &lance_core::datatypes::Schem
 /// Uses the existing accepted immutable manifest and official SDK index metadata.
 /// No current-version lookup, ordinary data append, or catalog publication is involved.
 pub(crate) async fn observe_admitted_event_store(storage: &StorageContext,
-    reference: &AcceptedSourceSnapshotRef) -> std::result::Result<String, String> {
-    let dataset = modern_managed::open_for_uncommitted_write(storage, reference).await?;
+    reference: &AcceptedSourceSnapshotRef, pinned: Option<&modern_managed::PinnedBase>)
+        -> std::result::Result<String, String> {
+    let dataset = modern_managed::open_for_pinned_write(storage, reference, pinned).await?;
     event_store_incarnation(&dataset).await.map_err(|error| error.to_string())
 }
 
@@ -308,10 +309,11 @@ async fn event_store_incarnation(dataset: &Dataset) -> Result<String> {
 /// manifest remains frozen; only official MemWAL shard state is writable. Every
 /// observation independently reopens that same original accepted manifest.
 pub(crate) async fn publish_admitted_events(storage: &StorageContext,
-    reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
+    reference: &AcceptedSourceSnapshotRef, pinned: Option<&modern_managed::PinnedBase>,
+    original_dir: &str, shard: Uuid,
     expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize, deadline_epoch_ms: u64)
         -> std::result::Result<EventPublication, String> {
-    let dataset = modern_managed::open_for_uncommitted_write(storage, reference).await?;
+    let dataset = modern_managed::open_for_pinned_write(storage, reference, pinned).await?;
     if event_store_incarnation(&dataset).await.map_err(|error| error.to_string())? != original_dir {
         return Err("Realtime event store differs from its original Native observation".into());
     }
@@ -320,7 +322,7 @@ pub(crate) async fn publish_admitted_events(storage: &StorageContext,
     let (_, base) = LanceStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
         &reference.dataset_uri, &storage.static_params()).await.map_err(|error| error.to_string())?;
     publish_events(&dataset, &base, shard, expected, extent, memory_bytes, deadline_epoch_ms, || async {
-        modern_managed::open_for_uncommitted_write(storage, reference).await.map(Arc::new)
+        modern_managed::open_for_pinned_write(storage, reference, pinned).await.map(Arc::new)
             .map_err(|error| Error::invalid_input(error))
     }).await.map_err(|error| error.to_string())
 }
@@ -328,15 +330,16 @@ pub(crate) async fn publish_admitted_events(storage: &StorageContext,
 /// Reobserve an already terminal source fragment at the exact immutable SDK shard
 /// version. This path never opens a writer or moves the source partition epoch.
 pub(crate) async fn observe_admitted_event_version(storage: &StorageContext,
-    reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
+    reference: &AcceptedSourceSnapshotRef, pinned: Option<&modern_managed::PinnedBase>,
+    original_dir: &str, shard: Uuid,
     expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize,
     retained_version: u64, retained_epoch: u64) -> std::result::Result<EventPublication, String> {
     // Recovery observation only. The write owner never supplies query output.
     if memory_bytes == 0 || memory_bytes > MAX_EVENT_BYTES || retained_version == 0 || retained_epoch == 0 {
         return Err("Invalid original historical MemWAL observation grant".into());
     }
-    let original = modern_managed::open_for_uncommitted_write(storage, reference).await?;
-    let reader = Arc::new(modern_managed::open_for_uncommitted_write(storage, reference).await?);
+    let original = modern_managed::open_for_pinned_write(storage, reference, pinned).await?;
+    let reader = Arc::new(modern_managed::open_for_pinned_write(storage, reference, pinned).await?);
     let (_, base) = LanceStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
         &reference.dataset_uri, &storage.static_params()).await.map_err(|error| error.to_string())?;
     observe_retained_events(&original, reader, &base, original_dir, shard, expected, extent,
@@ -973,15 +976,46 @@ mod tests {
         });
         // The same official retained publication now also exercises its
         // fixed-version independent physical planner and pull reader.
-        verify_multi_group_history();
+        verify_multi_group_history(false);
     }
 
     #[test]
     fn exact_retained_stream_crosses_key_groups_and_consumes_borrowed_rows_in_source_order() {
-        verify_multi_group_history();
+        verify_multi_group_history(false);
     }
 
-    fn verify_multi_group_history() {
+    fn event_group(schema: &Arc<Schema>, start: i64, partition: i32) -> RecordBatch {
+        let rows = POINT_LOOKUP_KEYS + 2;
+        let end = start + rows as i64;
+        let offsets = (start..end).collect::<Vec<_>>();
+        let ids = offsets.iter().map(|offset| event_id("fixture", "fixture-group-source", "orders", partition,
+            *offset, 0)).collect::<Vec<_>>();
+        let digests = offsets.iter().map(|offset| format!("{:x}", Sha256::digest(offset.to_be_bytes())))
+            .collect::<Vec<_>>();
+        let image = typed_image(100);
+        RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(StringArray::from(ids)),
+            Arc::new(StringArray::from(vec!["fixture"; rows])),
+            Arc::new(StringArray::from(vec!["fixture-group-source"; rows])),
+            Arc::new(StringArray::from(vec!["orders"; rows])),
+            Arc::new(Int32Array::from(vec![partition; rows])),
+            Arc::new(Int64Array::from(offsets)),
+            Arc::new(Int32Array::from(vec![0; rows])),
+            Arc::new(StringArray::from(vec!["INSERT"; rows])),
+            Arc::new(BinaryArray::from(vec![None::<&[u8]>; rows])),
+            Arc::new(BinaryArray::from(vec![Some(image.as_slice()); rows])),
+            Arc::new(StringArray::from(vec!["orders"; rows])),
+            Arc::new(StringArray::from(vec![format!("{:x}", Sha256::digest(b"schema")); rows])),
+            Arc::new(StringArray::from(digests)),
+        ]).unwrap()
+    }
+
+    #[test]
+    fn merged_base_publishes_and_reopens_both_shards_and_preserves_original_history() {
+        verify_multi_group_history(true);
+    }
+
+    fn verify_multi_group_history(merge_first: bool) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let directory = std::env::temp_dir().join(format!("pangrova-event-groups-{}", Uuid::new_v4()));
@@ -994,30 +1028,10 @@ mod tests {
                 uri.as_str(), Some(WriteParams { enable_stable_row_ids: true,
                     ..Default::default() })).await.unwrap();
             dataset.initialize_mem_wal().execute().await.unwrap();
-            let rows = POINT_LOOKUP_KEYS + 2;
             let start = 20_i64;
+            let expected = event_group(&schema, start, 0);
+            let rows = expected.num_rows();
             let end = start + rows as i64;
-            let offsets = (start..end).collect::<Vec<_>>();
-            let ids = offsets.iter().map(|offset| event_id("fixture", "fixture-group-source", "orders", 0,
-                *offset, 0)).collect::<Vec<_>>();
-            let digests = offsets.iter().map(|offset| format!("{:x}", Sha256::digest(offset.to_be_bytes())))
-                .collect::<Vec<_>>();
-            let image = typed_image(100);
-            let expected = RecordBatch::try_new(schema.clone(), vec![
-                Arc::new(StringArray::from(ids)),
-                Arc::new(StringArray::from(vec!["fixture"; rows])),
-                Arc::new(StringArray::from(vec!["fixture-group-source"; rows])),
-                Arc::new(StringArray::from(vec!["orders"; rows])),
-                Arc::new(Int32Array::from(vec![0; rows])),
-                Arc::new(Int64Array::from(offsets)),
-                Arc::new(Int32Array::from(vec![0; rows])),
-                Arc::new(StringArray::from(vec!["INSERT"; rows])),
-                Arc::new(BinaryArray::from(vec![None::<&[u8]>; rows])),
-                Arc::new(BinaryArray::from(vec![Some(image.as_slice()); rows])),
-                Arc::new(StringArray::from(vec!["orders"; rows])),
-                Arc::new(StringArray::from(vec![format!("{:x}", Sha256::digest(b"schema")); rows])),
-                Arc::new(StringArray::from(digests)),
-            ]).unwrap();
             let root = Path::from_filesystem_path(&directory).unwrap();
             let shard = source_shard("fixture", "fixture-group-source", "orders", 0);
             let extent = OriginalFragmentExtent { rows, first_offset: start, last_offset_exclusive: end };
@@ -1026,6 +1040,17 @@ mod tests {
                 async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
             }).await.unwrap();
             assert_eq!((first.matched_rows, first.inserted_rows), (rows, rows));
+
+            if merge_first {
+                let grant = crate::modern_read::realtime_event_history::RetainedEventReadGrant {
+                    directory: event_store_incarnation(&dataset).await.unwrap(), shard,
+                    shard_version: first.shard_version, writer_epoch: first.writer_epoch,
+                    extent, read_bytes: 64 << 20, decoded_bytes: 4 << 20,
+                };
+                verify_next_generation(&dataset, &root, &grant, expected).await;
+                std::fs::remove_dir_all(directory).unwrap();
+                return;
+            }
 
             let mut later_fields = expected.slice(0, 1).columns().to_vec();
             let later_key = event_id("fixture", "fixture-group-source", "orders", 0, end, 0);
@@ -1096,6 +1121,48 @@ mod tests {
             assert_eq!((exact.matched_rows, exact.inserted_rows), (rows, 0));
             std::fs::remove_dir_all(directory).unwrap();
         });
+    }
+
+    async fn verify_next_generation(original: &Dataset, root: &Path,
+        first: &crate::modern_read::realtime_event_history::RetainedEventReadGrant, prefix: RecordBatch) {
+        use crate::modern_read::realtime_event_history::{fixture_stream_history, RetainedEventReadGrant};
+        use lance::dataset::{MergeInsertBuilder, WhenNotMatched};
+        use lance_table::system_index::mem_wal::CompactedSsTable;
+        let store = ShardManifestStore::new(original.object_store(None).await.unwrap(),
+            root, &first.directory, first.shard, 16);
+        let version = store.read_version(first.shard_version).await.unwrap();
+        let marker = CompactedSsTable::new(first.shard, version.sstables[0].generation);
+        let (merged, _) = MergeInsertBuilder::try_new(Arc::new(original.clone()), vec![EVENT_KEY.to_owned()])
+            .unwrap().when_not_matched(WhenNotMatched::InsertAll)
+            .mark_sstables_as_compacted(first.directory.clone(), vec![marker])
+            .try_build().unwrap().execute_batches(vec![prefix.clone()]).await.unwrap();
+        assert_eq!(merged.version_id(), 3);
+        let start = first.extent.last_offset_exclusive;
+        let uri = merged.uri().to_owned();
+        let reopen = || async { Ok(Arc::new(Dataset::open(&uri).await?)) };
+        for partition in [0, 1] {
+            let batch = event_group(&prefix.schema(), start, partition);
+            let shard = source_shard("fixture", "fixture-group-source", "orders", partition);
+            let rows = batch.num_rows();
+            let extent = OriginalFragmentExtent {
+                rows, first_offset: start, last_offset_exclusive: start + rows as i64,
+            };
+            let written = publish_events(&merged, root, shard, batch.clone(), extent,
+                4 << 20, deadline(120_000), reopen).await.unwrap();
+            assert_eq!((written.base_version, written.matched_rows, written.inserted_rows), (3, rows, rows));
+            let replay = publish_events(&merged, root, shard, batch.clone(), extent,
+                4 << 20, deadline(120_000), reopen).await.unwrap();
+            assert_eq!((replay.base_version, replay.matched_rows, replay.inserted_rows), (3, rows, 0));
+            let grant = RetainedEventReadGrant { directory: first.directory.clone(), shard, extent,
+                shard_version: written.shard_version, writer_epoch: written.writer_epoch,
+                read_bytes: first.read_bytes, decoded_bytes: first.decoded_bytes };
+            let proof = fixture_stream_history(&merged, root, &grant, batch, &mut |_| Ok(())).await.unwrap();
+            assert_eq!((proof.base_version, proof.shard_version, proof.writer_epoch),
+                (3, written.shard_version, written.writer_epoch));
+            assert_eq!(proof.matched_rows, rows);
+        }
+        let old = fixture_stream_history(original, root, first, prefix, &mut |_| Ok(())).await.unwrap();
+        assert_eq!((old.base_version, old.shard_version), (2, first.shard_version));
     }
 
 }

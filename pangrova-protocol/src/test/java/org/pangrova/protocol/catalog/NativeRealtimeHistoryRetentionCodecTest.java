@@ -9,10 +9,12 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.MergedBase;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -34,6 +36,7 @@ import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -55,6 +58,26 @@ class NativeRealtimeHistoryRetentionCodecTest {
     @Test
     void requiresTheOriginalSealedCarrierForTheMergedBase() {
         verifyHistory(3);
+    }
+
+    private static void verifyPublicationBase(AcceptedSourceSnapshot base, CatalogObjectMembership.ExactReceipt manifest,
+            CatalogObjectMembership.ExactReceipt data, CatalogObjectMembership.ExactReceipt transaction) {
+        var original = Optional.of(new MergedBase(manifest, data));
+        if (base.version() == 2) {
+            assertEquals(Optional.empty(), MergedBase.encode(base, Optional.empty()));
+            assertThrows(IllegalArgumentException.class, () -> MergedBase.encode(base, original));
+            return;
+        }
+        var wire = MergedBase.encode(base, original).orElseThrow();
+        assertEquals(data, NativeDatasetReadReceiptCodec.decodeObject(ROOT, wire.getData()));
+        assertThrows(IllegalArgumentException.class, () -> MergedBase.requireWire(base, Optional.empty()));
+        assertThrows(IllegalArgumentException.class, () ->
+                MergedBase.requireWire(base, Optional.of(wire.toBuilder().clearManifest().build())));
+        assertThrows(IllegalArgumentException.class, () ->
+                MergedBase.encode(base, Optional.of(new MergedBase(manifest, transaction))));
+        var oversized = receipt("data/large.lance", "large", 64 * MIB + 1, data.sha256());
+        assertThrows(IllegalArgumentException.class, () ->
+                MergedBase.encode(base, Optional.of(new MergedBase(manifest, oversized))));
     }
 
     private static void verifyHistory(long version) {
@@ -82,11 +105,28 @@ class NativeRealtimeHistoryRetentionCodecTest {
                 Sha256Digests.sha256Hex("original-transaction"));
         var physical = receipt(version == 2 ? "_versions/history" : "data/merged.lance", "member", 128,
                 Sha256Digests.sha256Hex("history"));
+        verifyPublicationBase(base, manifest, physical, transaction);
         var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
         String digest = CatalogObjectMembership.retained(scope, List.of(transaction.toMembershipReceipt(scope),
                 physical.toMembershipReceipt(scope)).iterator()).digest(scope);
         var pinned = NativeRealtimeHistoryReadCodec.member(base, transaction, true);
         var member = NativeRealtimeHistoryReadCodec.member(base, physical, version == 2);
+        var page = new RealtimeEventHistoryAuthority.Page(selection.commitFingerprint(),
+                SourceRetentionIdentity.from(base), source, selection.stream(), selection.checkpoint(),
+                List.of(stage), "", transaction, version == 2 ? List.of() : List.of(physical));
+        page.requireSelection(selection, "", 1, NativeDatasetReadReceiptPort.ReadPlanningLimits.standard());
+        assertEquals(version == 2 ? List.of(pinned) : List.of(pinned, member),
+                NativeRealtimeHistoryReadCodec.baseMembers(base, page, MIB));
+        assertThrows(IllegalArgumentException.class, () ->
+                NativeRealtimeHistoryReadCodec.baseMembers(base, page, base.manifestSize() + 127));
+        assertThrows(IllegalArgumentException.class, () -> new RealtimeEventHistoryAuthority.Page(
+                selection.commitFingerprint(), SourceRetentionIdentity.from(base), source, selection.stream(),
+                selection.checkpoint(), List.of(stage), "", transaction, version == 2 ? List.of(physical) : List.of()));
+        var wrong = new RealtimeEventHistoryAuthority.Page(selection.commitFingerprint(),
+                SourceRetentionIdentity.from(base), source, selection.stream(), selection.checkpoint(),
+                List.of(stage), "", physical, page.data());
+        assertThrows(IllegalArgumentException.class, () -> wrong.requireSelection(selection, "", 1,
+                NativeDatasetReadReceiptPort.ReadPlanningLimits.standard()));
         long deadline = Instant.parse("2030-01-01T00:00:00Z").toEpochMilli();
         long horizon = deadline + 3600000;
         long fixedProviderUntil = horizon + 60000;

@@ -23,7 +23,6 @@ import org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
-import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.StableRowDelete;
@@ -235,18 +234,21 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     public Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
             ConnectorSession session, ConnectorTableHandle table) {
         var selector = requireTable(session, table);
-        if (selector.version() != 2 || !selector.datasetUri().startsWith("s3://")
+        if ((selector.version() != 2 && selector.version() != 3) || !selector.datasetUri().startsWith("s3://")
                 || !LanceRealtimeTableDeclaration.declared(selector.properties()) || controlPlane.isEmpty()) {
             return Optional.empty();
         }
         var observed = snapshots.select(session, selector);
         var original = observed.table();
-        if (original.version() != 2 || original.rowCount() != 0
-                || !LanceRealtimeTableDeclaration.declared(original.properties())
-                || !LanceRealtimeCdcOutputHandle.exactColumns(original)) {
-            throw new IllegalStateException("Selected event table differs from its exact initialized base");
-        }
         var publication = observed.publication().orElseThrow();
+        // Time-travel handles can carry the current row count. Only the reopened table is authoritative.
+        if (!LanceRealtimeTableDeclaration.initialized(original)) {
+            var merged = store.get().reopenRealtimeMergedBase(original);
+            if (merged.isEmpty()) return Optional.empty();
+            if (!LanceRealtimeTableDeclaration.samePublication(merged.orElseThrow(), publication)) {
+                throw new IllegalStateException("Selected event table differs from its exact merged publication");
+            }
+        }
         if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(publication.exactRevisionScopeSha256())) {
             return Optional.empty();
         }
@@ -282,22 +284,9 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         var table = selected.table();
         var actual = selected.reference();
         if (rows < 1 || rows > org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.MAX_STAGE_ROWS
-                || table.version() != 2 || table.rowCount() != 0
-                || !table.datasetUri().startsWith("s3://")
-                || !LanceRealtimeTableDeclaration.declared(table.properties())
-                || !LanceRealtimeCdcOutputHandle.exactColumns(table)
-                || !table.catalog().equals(actual.deployment().catalog()) || !table.tenantId().equals(actual.tenant())
-                || !table.tableId().equals(actual.tableId()) || !table.datasetUri().equals(actual.datasetUri())
-                || actual.generation() != 1 || actual.version() != 2
-                || !java.util.Arrays.equals(table.schemaFence(), actual.schemaSha256())
-                || !actual.deployment().equals(base.deployment()) || !actual.tenant().equals(base.tenant())
-                || !actual.tableId().equals(base.tableId()) || actual.generation() != base.generation()
-                || !actual.datasetUri().equals(base.datasetUri()) || actual.manifestSize() != base.manifestSize()
-                || !actual.namingScheme().equals(base.namingScheme())
-                || actual.acceptedOriginRevision() != base.acceptedOriginRevision()
-                || actual.exactRevisionScopeSha256().isEmpty()
-                || !actual.exactRevisionScopeSha256().equals(base.exactRevisionScopeSha256())
-                || !SourceRetentionIdentity.from(actual).equals(SourceRetentionIdentity.from(base))) {
+                || !table.datasetUri().startsWith("s3://") || !LanceRealtimeTableDeclaration.initialized(table)
+                || !LanceRealtimeTableDeclaration.identifies(table, actual)
+                || !LanceRealtimeTableDeclaration.samePublication(actual, base)) {
             throw new IllegalArgumentException("Realtime merge differs from its exact initialized source or budget");
         }
         var target = new LanceTableHandle(table.catalog(), table.tenantId(), table.table(), table.tableId(),
@@ -949,19 +938,29 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         }
     }
 
+    private record RealtimeAdmission(RealtimeCdcWriteQualification qualification,
+            Optional<AcceptedSourceSnapshot> mergedBase) {}
+
+    private RealtimeAdmission admitRealtimeBatch(LanceTableHandle pinned) {
+        Optional<AcceptedSourceSnapshot> merged = Optional.empty();
+        if (!LanceRealtimeTableDeclaration.initialized(pinned)) {
+            if (LanceRealtimeTableDeclaration.mergedCandidate(pinned)) {
+                merged = store.get().currentRealtimeMergedBase(pinned);
+            }
+            if (merged.isEmpty()) {
+                return new RealtimeAdmission(RealtimeCdcWriteQualification.UNSUPPORTED_TARGET, Optional.empty());
+            }
+        }
+        boolean available = realtimeControl()
+                .filter(RealtimeCdcPublicationControl::realtimeEventsQualified).isPresent();
+        return new RealtimeAdmission(available ? RealtimeCdcWriteQualification.READY
+                : RealtimeCdcWriteQualification.RUNTIME_UNAVAILABLE, merged);
+    }
+
     @Override
     public RealtimeCdcWriteQualification realtimeCdcWriteQualification(
             ConnectorSession session, ConnectorTableHandle table) {
-        var pinned = requireTable(session, table);
-        // Only the initialized base admits new batches with readable retained history.
-        // Original journal replay uses its own accepted membership and bypasses allocation.
-        if (pinned.version() != 2 || pinned.rowCount() != 0
-                || !LanceRealtimeTableDeclaration.declared(pinned.properties())
-                || !LanceRealtimeCdcOutputHandle.exactColumns(pinned)) {
-            return RealtimeCdcWriteQualification.UNSUPPORTED_TARGET;
-        }
-        return realtimeControl().filter(RealtimeCdcPublicationControl::realtimeEventsQualified).isPresent()
-                ? RealtimeCdcWriteQualification.READY : RealtimeCdcWriteQualification.RUNTIME_UNAVAILABLE;
+        return admitRealtimeBatch(requireTable(session, table)).qualification();
     }
 
     @Override
@@ -969,13 +968,14 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
             ConnectorSession session, ConnectorTableHandle table,
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization) {
         var pinned = requireTable(session, table);
-        var qualification = realtimeCdcWriteQualification(session, pinned);
+        var admission = admitRealtimeBatch(pinned);
+        var qualification = admission.qualification();
         if (qualification != RealtimeCdcWriteQualification.READY) {
             throw new UnsupportedOperationException(qualification == RealtimeCdcWriteQualification.UNSUPPORTED_TARGET
-                    ? "New Lance event batches require the initialized v2 event table"
+                    ? "New Lance event batches require an initialized v2 or verified merged v3 event table"
                     : "Lance realtime event runtime is not qualified");
         }
-        var accepted = store.get().loadSnapshot(pinned).reference();
+        var accepted = admission.mergedBase().orElseGet(() -> store.get().loadSnapshot(pinned).reference());
         var directory = realtimeControl().orElseThrow().observeRealtimeEventStore(session, accepted, authorization);
         var allocation = new RealtimeCdcEventAllocation(
                 accepted, directory, UUID.randomUUID());

@@ -587,7 +587,8 @@ pub(crate) async fn fixture_stream_history(dataset: &Dataset, root: &Path,
     let sdk = dataset.object_store(None).await?;
     let fixture = sdk.inner.clone();
     let mut inventory = HashMap::new();
-    let base = fixture_manifest_path(&fixture, root, 2).await?;
+    let version = dataset.version_id();
+    let base = fixture_manifest_path(&fixture, root, version).await?;
     fixture_add(&fixture, &mut inventory, &base, true).await?;
     if let Some(tx) = dataset.manifest().transaction_file.as_ref() {
         fixture_add(&fixture, &mut inventory, &root.clone().join("_transactions").join(leaf(tx)?),
@@ -612,7 +613,7 @@ pub(crate) async fn fixture_stream_history(dataset: &Dataset, root: &Path,
             fixture_add(&fixture, &mut inventory, &path, false).await?;
         }
     }
-    let location = manifest_location(root, &base, 2, inventory[&base].object.size())?;
+    let location = manifest_location(root, &base, version, inventory[&base].object.size())?;
     // Exercise the actual parent-first Native planning loop. The test oracle
     // lends only an independently observed exact receipt when the SDK asks
     // for its fixed name (never discover a later shard or list a directory).
@@ -622,6 +623,13 @@ pub(crate) async fn fixture_stream_history(dataset: &Dataset, root: &Path,
         .ok_or_else(|| invalid("Fixture initialization lacks its original transaction"))?;
     let path = root.clone().join("_transactions").join(leaf(transaction)?);
     selected.insert(path.clone(), inventory[&path].clone());
+    if version == 3 {
+        assert!(open_history(root, &location, selected.clone(), grant, 4 << 20).await.is_err());
+        let file = &dataset.manifest().fragments[0].files[0];
+        let path = root.clone().join("data").join(leaf(&file.path)?);
+        fixture_add(&fixture, &mut inventory, &path, false).await?;
+        selected.insert(path.clone(), inventory[&path].clone());
+    }
     let mut complete = false;
     for _ in 0..4 {
         match open_history(root, &location, selected.clone(), grant, 4 << 20).await? {
@@ -649,9 +657,11 @@ pub(crate) async fn fixture_stream_history(dataset: &Dataset, root: &Path,
     }
     let proof = stream_history(root, &location, selected.clone(), grant, 4 << 20,
         expected.clone(), output).await?;
-    crate::modern_selected_read_ffi::fixture_ffi(root, &location, selected.clone(), grant, expected.clone())
-        .await.map_err(invalid)?;
-    merge::qualify_candidate(root, &location, selected.clone(), grant, expected.clone()).await?;
+    if version == 2 {
+        crate::modern_selected_read_ffi::fixture_ffi(root, &location, selected.clone(), grant, expected.clone())
+            .await.map_err(invalid)?;
+        merge::qualify_candidate(root, &location, selected.clone(), grant, expected.clone()).await?;
+    }
     let HistoryOpen::Ready { base, cache } = open_history(root, &location, selected,
         grant, 4 << 20).await? else {
         return Err(invalid("Fixed SDK fixture cursor has no complete roster"));

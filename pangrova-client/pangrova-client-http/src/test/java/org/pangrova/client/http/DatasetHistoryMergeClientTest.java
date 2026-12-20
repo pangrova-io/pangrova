@@ -64,6 +64,11 @@ class DatasetHistoryMergeClientTest {
                         .isInstanceOf(PangrovaClientException.class);
                 assertThat(requests).isEmpty();
                 var history = history(Instant.now().plusSeconds(60).toEpochMilli());
+                var merged = new DatasetClient.RetainedHistory(history.id(), MANIFEST, history.columns(),
+                        history.outputSchemaSha256(), history.retentionUntilEpochMs(), 3);
+                assertThatThrownBy(() -> datasets.mergeRetainedHistoryBase(merged, TIMEOUT))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThat(requests).isEmpty();
                 assertThat(datasets.mergeRetainedHistoryBase(history, TIMEOUT))
                         .isEqualTo(new DatasetClient.HistoryBaseMerge(ID, 2, 3, 10_000));
                 for (int status : List.of(201, 503)) {
@@ -89,7 +94,8 @@ class DatasetHistoryMergeClientTest {
         for (var invalid : List.of(valid.deepCopy().put("rows", 0), valid.deepCopy().put("rows", 10_001),
                 valid.deepCopy().put("rows", true), valid.deepCopy().put("rows", 1.0),
                 valid.deepCopy().put("executionId", "invalid"), valid.deepCopy().put("executionId", ID.toUpperCase()),
-                valid.deepCopy().put("baseVersion", 1), valid.deepCopy().put("publishedVersion", 4),
+                valid.deepCopy().put("baseVersion", 1), valid.deepCopy().put("baseVersion", 3),
+                valid.deepCopy().put("publishedVersion", 4),
                 valid.deepCopy().put("unexpected", "value"), valid.deepCopy().without("baseVersion"))) {
             assertThatThrownBy(() -> DatasetHistoryWire.merge(mapper.writeValueAsBytes(invalid)))
                     .isInstanceOf(PangrovaProtocolException.class);
@@ -98,6 +104,6 @@ class DatasetHistoryMergeClientTest {
 
     private static DatasetClient.RetainedHistory history(long expiry) {
         return new DatasetClient.RetainedHistory(new DatasetVersionId("lake data", "events", "frozen", 17),
-                MANIFEST, List.of("event_id"), "b".repeat(64), expiry);
+                MANIFEST, List.of("event_id"), "b".repeat(64), expiry, 2);
     }
 }

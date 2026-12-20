@@ -263,6 +263,12 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
     }
 
     @Override
+    public Optional<CdcEventProgress> committedCdcEventProgress(String tenantId, String streamId, String sourceEpoch) {
+        // This journal has no managed publication or original object transfer evidence.
+        return Optional.empty();
+    }
+
+    @Override
     public List<CdcWriteCheckpoint> committedCdcEventHead(String tenantId, String streamId, String sourceEpoch) {
         var history = committed.get(new StreamGeneration(tenantId, streamId, sourceEpoch));
         return history == null ? List.of() : history.eventHead();

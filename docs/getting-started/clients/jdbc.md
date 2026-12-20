@@ -88,12 +88,17 @@ and paths. SQL session defaults do not select a Dataset version or a Stage.
 var nativeConnection = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
 var datasets = nativeConnection.trainingDatasets();
 var status = datasets.versionStatus(datasetId);
+var batch = datasets.retainedHistoryProgress("orders_stream");
 var imports = nativeConnection.stageImports();
 var progress = imports.status(importId);
 try (var files = nativeConnection.files(workerConfig)) {
     var current = files.stat(location);
 }
 ```
+
+The [event progress](./rest-api.md#inspect-retained-event-progress) read uses the
+connection's existing authorization. Use `batch.source().originalCommitExecutionId()`
+to select that commit for enrollment even if another batch arrives.
 
 Supply a [FILE transport configuration](./rest-api.md#java-sdk-streaming-file-reads)
 with the approved Worker origins. The Worker receives a scoped grant.

@@ -27,6 +27,7 @@ import java.nio.channels.WritableByteChannel;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Iterator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -99,6 +100,15 @@ public final class DatasetClient {
         return DatasetHistoryWire.source(transport.version(DatasetHistoryWire.sourcePath(stream)), stream);
     }
 
+    /** Latest committed data batch and its accepted Lance base. The counters describe only this batch. */
+    public record HistoryProgress(HistorySource source, long committedRows, long committedStages,
+            long committedBytes, long baseVersion, long baseRowCount, Long mergedIntoVersion) {}
+
+    public HistoryProgress retainedHistoryProgress(String stream) {
+        var path = DatasetHistoryWire.sourcePath(stream) + "/progress";
+        return DatasetHistoryWire.progress(transport.version(path), stream);
+    }
+
     /** Inclusive committed batches in durable order. Empty first starts at the stream generation's first batch. */
     public List<HistorySource> retainedHistoryRange(String stream, Optional<String> firstExecutionId,
             String lastExecutionId, Duration timeout) {
@@ -122,10 +132,7 @@ public final class DatasetClient {
      */
     public RealtimeHead pinRealtimeHead(DatasetVersionId id, String stream,
             Map<String, ?> definition, Duration timeout) {
-        if (definition.containsKey("source_snapshots")) {
-            throw new IllegalArgumentException("Only the Coordinator selects the committed head");
-        }
-        var body = Map.of("definition", Map.copyOf(definition));
+        var body = DatasetHistoryWire.headRequest(definition);
         var path = versionPath(id) + "/retained-history/head/" + DatasetHistoryWire.streamPath(stream);
         var result = transport.open(transport.current(), path, body, new QueryObservation(timeout));
         return DatasetHistoryWire.head(result, id, stream);
@@ -133,20 +140,18 @@ public final class DatasetClient {
 
     /** Original private publication. It grants no public snapshot, count or row-level paging. */
     public record RetainedHistory(DatasetVersionId id, String manifestSha256, List<String> columns,
-            String outputSchemaSha256, long retentionUntilEpochMs) {
+            String outputSchemaSha256, long retentionUntilEpochMs, long baseSnapshotId) {
         public RetainedHistory {
             Objects.requireNonNull(id);
             columns = List.copyOf(columns);
-            if (!Sha256Digests.isSha256Hex(manifestSha256) || !Sha256Digests.isSha256Hex(outputSchemaSha256)
-                    || retentionUntilEpochMs <= 0 || columns.isEmpty() || columns.stream().anyMatch(String::isBlank)
-                    || new java.util.HashSet<>(columns).size() != columns.size()) {
+            if (!DatasetHistoryWire.supportedBase(baseSnapshotId) || !Sha256Digests.isSha256Hex(manifestSha256)
+                    || !Sha256Digests.isSha256Hex(outputSchemaSha256) || retentionUntilEpochMs <= 0 || columns.isEmpty()
+                    || columns.stream().anyMatch(String::isBlank) || new HashSet<>(columns).size() != columns.size()) {
                 throw new IllegalArgumentException("Invalid retained history publication");
             }
         }
 
-        private String path() {
-            return versionPath(id) + "/retained-history";
-        }
+        private String path() { return versionPath(id) + "/retained-history"; }
     }
 
     /** Enrolls the exact committed event source. An identical retry reopens the same private version. */
@@ -157,11 +162,11 @@ public final class DatasetClient {
 
     private RetainedHistory enrollRetainedHistory(DatasetVersionId id, String executionId,
             Map<String, ?> definition, QueryObservation budget) {
-        requireHistoryExecution(executionId);
-        var body = Map.of("originalCommitExecutionId", executionId, "definition", Map.copyOf(definition));
-        var result = transport.open(transport.current(), versionPath(id) + "/retained-history",
-                body, budget);
-        return DatasetHistoryWire.version(result, id);
+        var frozen = org.pangrova.common.json.JsonMapperFactory.shared().valueToTree(Map.copyOf(definition));
+        long base = DatasetHistoryWire.enrollmentBase(frozen);
+        var body = Map.of("originalCommitExecutionId", requireHistoryExecution(executionId), "definition", frozen);
+        var result = transport.open(transport.current(), versionPath(id) + "/retained-history", body, budget);
+        return DatasetHistoryWire.version(result, id, base);
     }
 
     public record HistoryBaseMerge(String executionId, long baseVersion, long publishedVersion, long rows) {}
@@ -169,6 +174,7 @@ public final class DatasetClient {
     /** Explicitly merge the frozen source once. Never resubmit automatically after an uncertain outcome. */
     public HistoryBaseMerge mergeRetainedHistoryBase(RetainedHistory history, Duration timeout) {
         if (System.currentTimeMillis() >= history.retentionUntilEpochMs()) throw DatasetReadWire.expired();
+        if (history.baseSnapshotId() != 2) throw new IllegalArgumentException("Only the v2 base can be merged");
         var body = Map.of("manifestSha256", history.manifestSha256());
         return DatasetHistoryWire.merge(transport.open(transport.current(), history.path() + "/merge-base",
                 body, new QueryObservation(timeout)));
@@ -198,12 +204,7 @@ public final class DatasetClient {
 
     private HistoryStageCandidate readHistoryStage(RetainedHistory history, Optional<DatasetPhysicalCheckpoint> from,
             QueryObservation budget, StageWriter writer) throws IOException {
-        if (from.isPresent() && (from.get().exhausted() || from.get().confirmedPosition() != -1)) {
-            throw new IllegalArgumentException("Expected a whole retained history stage start");
-        }
-        var body = org.pangrova.common.json.JsonMapperFactory.shared().createObjectNode()
-                .put("manifestSha256", history.manifestSha256())
-                .put("checkpointToken", from.map(DatasetPhysicalCheckpoint::token).orElse(null));
+        var body = DatasetHistoryWire.stageRequest(history, from);
         var stage = new DatasetHistoryWire.Stage(history, from);
         var admission = admit(Instant.ofEpochMilli(history.retentionUntilEpochMs()), history.path() + "/open-stage",
                 body, stage::decode, node -> node.path("read"), budget, this::closePhysicalRead);
@@ -278,7 +279,10 @@ public final class DatasetClient {
 
     private HistoryBatchCandidate appendHistoryBatch(HistorySource source, RetainedHistory history,
             QueryObservation budget, FlightResultFetcher.IpcSequence sequence) throws IOException {
-        var seen = new java.util.HashSet<String>();
+        if (source.baseSnapshotId() != history.baseSnapshotId()) {
+            throw DatasetReadWire.invalid("History enrollment differs from its selected base snapshot");
+        }
+        var seen = new HashSet<String>();
         var start = Optional.<DatasetPhysicalCheckpoint>empty();
         long rows = 0;
         while (true) {
@@ -286,9 +290,6 @@ public final class DatasetClient {
                 throw DatasetReadWire.invalid("History traversal repeated a stage or exceeded its manifest bound");
             }
             var candidate = readHistoryStage(history, start, budget, sequence::appendStage);
-            if (candidate.indexProgress().baseVersion() != source.baseSnapshotId()) {
-                throw DatasetReadWire.invalid("History stage differs from its selected base snapshot");
-            }
             seen.add(candidate.checkpoint().memberId());
             rows = Math.addExact(rows, candidate.rowCount());
             start = nextHistoryStage(history, candidate.checkpoint(), budget);

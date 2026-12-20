@@ -7,7 +7,7 @@ import unittest
 
 from pangrova.dataset_history import (
     enroll_retained_history, export_history_stage_arrow_ipc, next_history_stage, pin_realtime_head,
-    merge_retained_history_base, HistoryBaseMerge,
+    merge_retained_history_base, HistoryBaseMerge, retained_history_progress,
     retained_history_source, retained_history_range, materialize_history_range_arrow_ipc,
 )
 from pangrova.dataset import DatasetReadError
@@ -63,6 +63,47 @@ class HistoryTest(unittest.TestCase):
         return enroll_retained_history(self, "lake", "db", "training", 1, source.original_commit_execution_id,
                                        {"source_snapshots": {"lake.db.source": str(source.base_snapshot_id)}})
 
+    def test_progress_distinguishes_original_merged_and_new_batches(self):
+        source = dict(self.source, stream="orders stream")
+        batch = {"source": source, "committedRows": 10001, "committedStages": 2, "committedBytes": 65536,
+                 "baseVersion": 2, "baseRowCount": 0, "mergedIntoVersion": None}
+
+        def read(receipt):
+            def request(method, path, **options):
+                self.assertEqual(method, "GET")
+                self.assertEqual(path, "/v1/training-datasets/retained-history/sources/orders%20stream/progress")
+                self.assertEqual(options, {"timeout": 30})
+                return 200, receipt
+
+            self._request_json = request
+            return retained_history_progress(self, "orders stream", timeout=30)
+
+        original = read(batch)
+        self.assertEqual(original.committed_rows, 10001)
+        self.assertIsNone(original.merged_into_version)
+        merged = dict(batch, baseVersion=3, committedRows=4, committedStages=1, baseRowCount=4, mergedIntoVersion=3)
+        self.assertEqual(read(merged), replace(original, committed_rows=4, committed_stages=1, base_version=3,
+                                               base_row_count=4, merged_into_version=3))
+        next_batch = dict(batch, baseVersion=3, baseRowCount=4,
+                          source=dict(source, baseSnapshotId=3, originalCommitExecutionId="new"))
+        latest = read(next_batch)
+        self.assertEqual(latest.source.original_commit_execution_id, "new")
+        self.assertEqual(latest.source.base_snapshot_id, 3)
+        self.assertIsNone(latest.merged_into_version)
+        missing = batch.copy()
+        del missing["mergedIntoVersion"]
+        for invalid in (missing, dict(batch, extra=1), dict(batch, committedStages=False),
+                        dict(batch, committedRows=1), dict(batch, committedStages=0),
+                        dict(batch, committedBytes=0), dict(batch, committedBytes=2**63),
+                        dict(batch, committedRows=2**63), dict(batch, baseRowCount=1),
+                        dict(batch, source=dict(source, stream="other")), dict(merged, committedStages=2),
+                        dict(merged, baseRowCount=3), dict(merged, mergedIntoVersion=None),
+                        dict(merged, mergedIntoVersion=4), dict(merged, mergedIntoVersion=3.0),
+                        dict(merged, source=next_batch["source"]), dict(next_batch, baseVersion=4),
+                        dict(next_batch, baseRowCount=0), dict(next_batch, baseRowCount=2**63)):
+            with self.subTest(invalid=invalid), self.assertRaises(ProtocolError):
+                read(invalid)
+
     def test_merge_requires_exact_transition_and_never_replays(self):
         history = self._history()
         self.requests.clear()
@@ -82,7 +123,7 @@ class HistoryTest(unittest.TestCase):
                          HistoryBaseMerge(self.read_id, 2, 3, 10_000))
         self.assertEqual(self.requests, [expected])
         for result in (receipt | {"extra": False}, receipt | {"baseVersion": 1},
-                       receipt | {"publishedVersion": 4}, receipt | {"executionId": "invalid"},
+                       receipt | {"baseVersion": 3}, receipt | {"publishedVersion": 4}, receipt | {"executionId": "invalid"},
                        receipt | {"executionId": self.read_id.upper()}, receipt | {"rows": True},
                        receipt | {"rows": 0}, receipt | {"rows": 10_001}, receipt | {"rows": 1.0},
                        {key: value for key, value in receipt.items() if key != "rows"}, None):
@@ -94,6 +135,42 @@ class HistoryTest(unittest.TestCase):
         self.requests.clear()
         with self.assertRaises(DatasetReadError):
             merge_retained_history_base(self, replace(history, retention_until=datetime.now(timezone.utc)))
+        self.assertFalse(self.requests)
+
+    def test_merged_stage_and_original_stage_must_match_their_own_enrollments(self):
+        original = self._history()
+        self.source["baseSnapshotId"] = 3
+        merged = self._history()
+        self.assertEqual(self.requests[-1][2]["definition"]["source_snapshots"], {"lake.db.source": "3"})
+        head = pin_realtime_head(self, "lake", "db", "training", 1, "stream", {})
+        self.assertEqual(head.history, merged)
+        self.assertEqual(head.history.base_snapshot_id, head.source.base_snapshot_id)
+        self.assertNotEqual(merged, original)
+        self.progress["baseVersion"] = 3
+        candidate = export_history_stage_arrow_ipc(self, merged, BytesIO())
+        self.assertEqual((candidate.row_count, candidate.index_progress.base_version), (1, 3))
+        self.requests.clear()
+        with self.assertRaises(ValueError):
+            merge_retained_history_base(self, merged)
+        self.assertFalse(self.requests)
+        self.open_result = lambda *args: self.fail("wrong base reached Flight")
+        for history, observed in ((original, 3), (merged, 2), (merged, 4), (original, 1)):
+            self.progress["baseVersion"] = observed
+            with self.assertRaises(ProtocolError):
+                export_history_stage_arrow_ipc(self, history, BytesIO())
+            self.assertEqual(self.requests[-1][0], "DELETE")
+
+    def test_unknown_bases_and_noncanonical_source_tokens_fail_closed(self):
+        for unknown in (1, 4, 3.0, True):
+            self.source["baseSnapshotId"] = unknown
+            with self.assertRaises(ProtocolError):
+                retained_history_source(self, "stream")
+        self.requests.clear()
+        for invalid in ({}, {"orders": 2}, {"orders": "03"}, {"orders": "1"}, {"orders": "4"},
+                        {"orders": "3", "other": "2"}):
+            with self.assertRaises(ValueError):
+                enroll_retained_history(self, "lake", "db", "training", 1, "cdc-run",
+                                        {"source_snapshots": invalid})
         self.assertFalse(self.requests)
 
     def test_exact_source_and_version(self):
