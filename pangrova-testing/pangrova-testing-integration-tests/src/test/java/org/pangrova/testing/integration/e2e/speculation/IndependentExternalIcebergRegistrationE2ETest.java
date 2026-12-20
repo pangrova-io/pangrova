@@ -2,6 +2,7 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -38,6 +39,7 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @E2ETest
+@Tag("native-runtime-owner")
 class IndependentExternalIcebergRegistrationE2ETest extends ContainerTestBase {
     private static final String CATALOG = "v161_oss_fixture";
     private static final String ROOT = "oss://v161-fixture/external";

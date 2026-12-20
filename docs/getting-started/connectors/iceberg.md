@@ -132,6 +132,12 @@ parent and preserve the exact OSS versions of the data and metadata objects.
 A later upload to the same key cannot replace a retained object in that
 publication. Keep versioning enabled and retain the referenced versions.
 
+For a managed format version 2 table, run `COMPACT lake.db.docs` with
+Workers authorized for Iceberg compaction. The task reads the object
+versions recorded for the selected snapshot and publishes a replacement
+snapshot. Check the input and output file counts in the SQL result.
+Keep the input versions while any retained snapshot still references them.
+
 The signed writer grants no ordinary Worker scan or metadata-table access
 to the managed OSS warehouse. Reading a registered external OSS snapshot
 requires an independent registration, a separate read grant and its own

@@ -648,6 +648,14 @@ the original fingerprint and the same row remained readable.
 
 ### Qualifying catalog-managed snapshot writes on S3 and OSS
 
+For a versioned OSS warehouse, use the Pangrova metastore and qualify
+`PAIMON_ORIGINAL_SDK_WRITE` for the catalog before creating a managed table.
+On a single-bucket Parquet table with a primary key, an `INSERT` can replace
+an existing key and add another key in the same snapshot. Keep the original
+OSS object versions for retained snapshots. Reopening an earlier snapshot
+requires its accepted commit request and the exact versions of its members.
+The write grant does not authorize ordinary Worker scans.
+
 The official Paimon 2.1.1 `CommitTableRequest` carries a table ID, nullable
 `baseSnapshotUuid`, snapshot and partition statistics. The connector now binds
 that UUID to the original accepted parent (null for the initial empty head),

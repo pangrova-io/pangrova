@@ -374,7 +374,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private static java.util.UUID compact(java.sql.Statement sql, int inputs, int outputs)
+    static java.util.UUID compact(java.sql.Statement sql, int inputs, int outputs)
             throws java.sql.SQLException {
         java.util.UUID run;
         try (var receipt = sql.executeQuery("COMPACT lake.db.docs")) {
@@ -453,7 +453,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyCompaction(javax.sql.DataSource db, java.util.UUID table, java.util.UUID run,
+    static void verifyCompaction(javax.sql.DataSource db, java.util.UUID table, java.util.UUID run,
             int pages) throws java.sql.SQLException {
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                 SELECT a.run_id, i.task_id, i.worker_id, i.drained_at, r.state, p.page_ordinal, p.group_count,

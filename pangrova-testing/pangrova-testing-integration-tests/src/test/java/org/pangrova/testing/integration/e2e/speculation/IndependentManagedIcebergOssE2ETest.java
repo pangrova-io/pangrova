@@ -40,6 +40,7 @@ import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 
@@ -151,6 +152,56 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             assertThat(request.method()).isEqualTo("GET");
             assertThat(request.query()).isEqualTo("versionId=" + original.revision().versionId());
         });
+        compactOriginalFiles(processes, wire, stores, latest);
+    }
+
+    private static void compactOriginalFiles(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
+            OssObjectStoreAccessorProvider stores, Prepared latest) throws Exception {
+        var db = processes.metadataDataSource();
+        var reads = new JdbcIcebergOriginalWriteReads(db);
+        var deployment = latest.declaration().deployment();
+        Long[] expected = {11L, 22L, 33L, 44L, 55L, 66L, 77L};
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            for (long value : new long[]{55, 66, 77}) {
+                sql.execute("INSERT INTO lake.db.docs VALUES (" + value + ")");
+            }
+            var before = reads.parent(deployment, KEY, OptionalLong.empty());
+            assertThat(before.controlTableId()).isEqualTo(latest.controlTableId());
+            var identity = before.parent().identity();
+            assertThat(identity.sequence()).isEqualTo(latest.parent().identity().sequence() + 3);
+            var inputs = verifyOriginal(db, wire, stores, before, true, expected);
+            assertThat(inputs).hasSize(5).doesNotHaveDuplicates();
+            var inventory = members(db, before);
+            wire.clearRequests();
+            var run = IndependentIcebergWriteE2ETest.compact(sql, 5, 1);
+            IndependentIcebergWriteE2ETest.verifyCompaction(db, before.controlTableId(), run, 1);
+            // Isolate the service's reads and writes from the subsequent independent SDK oracle.
+            var requests = List.copyOf(wire.requests());
+            for (String path : inputs) {
+                var source = inventory.get(path).revision();
+                assertThat(requests).anySatisfy(request -> {
+                    assertThat(request.method()).isEqualTo("GET");
+                    assertThat(request.path()).isEqualTo("/fixture-bucket/" + source.objectKey());
+                    assertThat(request.query()).isEqualTo("versionId=" + source.versionId());
+                });
+            }
+            var after = reads.parent(deployment, KEY, OptionalLong.empty());
+            var published = after.parent().identity();
+            assertThat(after.controlTableId()).isEqualTo(before.controlTableId());
+            assertThat(published.tableUuid()).isEqualTo(identity.tableUuid());
+            assertThat(published.sequence()).isEqualTo(identity.sequence() + 1);
+            assertThat(published.snapshot()).isNotEqualTo(identity.snapshot());
+            assertThat(published.membershipDigest()).isNotEqualTo(identity.membershipDigest());
+            var outputs = verifyOriginal(db, wire, stores, after, true, expected);
+            assertThat(outputs).hasSize(1).doesNotContainAnyElementsOf(inputs);
+            var output = members(db, after).get(outputs.get(0)).revision();
+            assertThat(requests).filteredOn(request -> "PUT".equals(request.method())
+                    && request.path().equals("/fixture-bucket/" + output.objectKey())).hasSize(1);
+            var retained = reads.parent(deployment, KEY, OptionalLong.of(identity.snapshot()));
+            assertThat(retained).isEqualTo(before);
+            assertThat(verifyOriginal(db, wire, stores, retained, false, expected))
+                    .containsExactlyInAnyOrderElementsOf(inputs);
+        }
     }
 
     private static Map<String, RetainedIcebergSnapshot.Member> members(DataSource db, Prepared head)
@@ -171,7 +222,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyOriginal(DataSource db, OssVersionedObjectFixture wire,
+    private static List<String> verifyOriginal(DataSource db, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Prepared head, boolean current, Long... expected) throws Exception {
         var identity = head.parent().identity();
         assertThat(identity.tableRoot()).startsWith(WAREHOUSE + "/");
@@ -214,7 +265,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             if (head.parent().initial()) {
                 assertThat(metadata.currentSnapshot()).isNull();
                 assertThat(expected).isEmpty();
-                return;
+                return List.of();
             }
             assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(identity.snapshot());
             assertThat(selected).containsKey(metadata.currentSnapshot().manifestListLocation());
@@ -222,10 +273,12 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                 assertThat(selected).containsKey(manifest.path());
             }
             var table = new BaseTable(new StaticTableOperations(metadata, io), "lake.db.docs");
+            var dataFiles = new ArrayList<String>();
             try (var plan = table.newScan().planFiles()) {
                 for (var task : plan) {
                     assertThat(selected).containsKey(task.file().location());
                     assertThat(task.deletes()).isEmpty();
+                    dataFiles.add(task.file().location());
                 }
             }
             var found = new ArrayList<Long>();
@@ -237,6 +290,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                     "OSS Iceberg snapshot={} sequence={} membership={} metadata={} objects={}",
                     identity.snapshot(), identity.sequence(), identity.membershipDigest(),
                     head.parent().metadata().sha256(), selected.size());
+            return List.copyOf(dataFiles);
         }
     }
 

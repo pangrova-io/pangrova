@@ -2,6 +2,7 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -42,6 +43,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** A later snapshot and a newer version at each key must not replace the signed original Lance observation. */
 @E2ETest
+@Tag("native-runtime-owner")
 class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
     private static final String CATALOG = "lance_registered";
     private static final String TABLE = CATALOG + ".db.events";

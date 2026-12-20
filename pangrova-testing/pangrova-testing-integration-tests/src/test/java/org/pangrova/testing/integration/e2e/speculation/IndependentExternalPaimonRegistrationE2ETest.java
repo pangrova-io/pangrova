@@ -11,6 +11,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -57,6 +58,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** A metadata-only registration cannot mint a managed reader or retire any original provider object. */
 @E2ETest
+@Tag("native-runtime-owner")
 class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
     private static final String CATALOG = "paimon_registered";
     private static final String TABLE = CATALOG + ".db.events";

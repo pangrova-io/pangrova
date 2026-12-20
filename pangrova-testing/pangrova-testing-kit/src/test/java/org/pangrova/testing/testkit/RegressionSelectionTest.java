@@ -81,7 +81,9 @@ class RegressionSelectionTest {
         var linked = selectors(ossQualification);
         assertThat(linked).containsExactlyInAnyOrder("IndependentOssMaterializedDatasetE2ETest",
                 "IndependentLanceOrdinaryPublicationE2ETest", "IndependentOssManagedBlobPublicationE2ETest",
-                "IndependentIcebergCompactionE2ETest");
+                "IndependentIcebergCompactionE2ETest", "IndependentManagedIcebergOssE2ETest",
+                "IndependentManagedPaimonOssE2ETest", "IndependentExternalIcebergRegistrationE2ETest",
+                "IndependentExternalLanceRegistrationE2ETest", "IndependentExternalPaimonRegistrationE2ETest");
         var owners = runtimeOwnerSelectors();
         assertThat(owners).containsAll(linked);
         owners.removeAll(linked);

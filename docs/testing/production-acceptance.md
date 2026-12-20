@@ -134,6 +134,13 @@ against a local service. A public cloud account requires a separate run.
 Absent methods, skipped tests, mismatched runtimes and failed assertions have
 separate outcomes. The report records digests and process IDs and omits raw logs.
 
+Run each OSS suite in its own JVM with the OSS reader linked. The
+managed Iceberg and Paimon suites check the original object versions with
+the format SDKs. The Iceberg suite also checks the compaction receipt
+and reopens the input snapshot. The external registration suites exercise
+separate read grants for Iceberg, Lance and Paimon. Keep their results
+separate from managed warehouse scan qualification.
+
 For a GitHub Actions image capture, pass `--origin image` and
 `--provenance "$stage/image-provenance.properties"`. Run the tests with
 `-Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image"`. The capture
