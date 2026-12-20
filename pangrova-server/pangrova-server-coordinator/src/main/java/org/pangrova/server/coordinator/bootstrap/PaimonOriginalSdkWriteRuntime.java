@@ -150,15 +150,21 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             return WriteRecoveryOutcome.DEFERRED;
         }
         if (!sameOwner(owner, intent)) {
-            if (owner.fencingToken() == intent.executionFencingToken() || !"INSERT".equals(intent.writeMode())
-                    || !hasEmptyAppend(intent)) {
+            if (owner.fencingToken() == intent.executionFencingToken() || intent.executionFencingToken() <= 0) {
                 return WriteRecoveryOutcome.DEFERRED;
             }
-            // Only the original explicitly elected zero-output cohort may finish under a newer
-            // current recovery fence. The catalog revalidates that same original durable intent,
-            // all issued finished attempts and the locked parent without authoring provider data.
             requireOrdinaryIntent(descriptor, handle, intent);
-            catalog(descriptor, intent.tenantId()).finishEmptyAppend(owner, table(handle));
+            if (!"INSERT".equals(intent.writeMode()) && hasEmptyMutation(intent)) {
+                return WriteRecoveryOutcome.DEFERRED;
+            }
+            var catalog = catalog(descriptor, intent.tenantId());
+            var table = table(handle);
+            if ("INSERT".equals(intent.writeMode()) && hasEmptyAppend(intent)) {
+                catalog.finishEmptyAppend(owner, table);
+            } else if (!catalog.replaySealed(owner, table, intent.commitFingerprint())) {
+                // A successor cannot create a prepare, stage new objects or rerun the original worker.
+                return WriteRecoveryOutcome.DEFERRED;
+            }
         } else {
             commit(owner, descriptor, handle, intent);
         }

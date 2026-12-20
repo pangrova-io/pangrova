@@ -551,7 +551,8 @@ public interface MaterializationRepository {
     void renewQueryReaderPins(List<ReaderId> readers, Instant expiresAt, Instant heartbeatAt);
 
     /**
-     * Deletes one bounded page of expired query reader pins.
+     * Deletes one bounded page of expired query reader pins whose execution
+     * anchors are gone. A takeover keeps the original reader protected.
      * Refresh-attempt pins require explicit release.
      *
      * @param now current instant

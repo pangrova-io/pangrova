@@ -570,10 +570,11 @@ public final class JdbcPaimonCatalogAuthority {
     /** Retain the originating provider acknowledgement, never a latest-key observation. */
     public void acknowledgeStage(ExecutionAnchor owner, PaimonStagedObject slot, ExactObjectRevision revision) {
         slot.requireOrdinary();
-        receipt(owner, slot.plan(), c -> {
+        JdbcObjectAcknowledgement.record(recorded -> receipt(owner, slot.plan(), c -> {
             JdbcPaimonStagedObjects.acknowledge(c, slot, revision);
+            recorded.accept(revision);
             return null;
-        });
+        }), () -> observedStage(owner, slot));
     }
 
     /** Recover only the exact acknowledgement already retained for this execution. */

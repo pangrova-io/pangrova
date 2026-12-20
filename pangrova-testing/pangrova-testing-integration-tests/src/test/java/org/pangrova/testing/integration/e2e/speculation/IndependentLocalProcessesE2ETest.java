@@ -7,12 +7,18 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.query.QueryStatusResponse;
+import org.pangrova.common.client.query.SqlSessionOpenRequest;
+import org.pangrova.common.client.query.SqlSessionRevisionResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -22,6 +28,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Public SQL/result transport against one Coordinator JVM and two independent Native Worker JVMs. */
 @E2ETest
@@ -505,6 +512,117 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
             assertThat(scores).containsExactly(45L);
         }
         assertThat(processes.status(id).drained()).isTrue();
+    }
+
+    @Test
+    void durableSessionSharesOneRevisionAndTypedRowsAcrossClients(
+            @org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
+        var defaults = Map.of("catalog", "spec_catalog", "schema", "default", "timezone", "UTC");
+        String sql = "SELECT id, label, CAST(id AS DECIMAL(12, 2)) AS amount, CAST(NULL AS BIGINT) AS missing FROM "
+                + customers.substring(customers.lastIndexOf('.') + 1) + " WHERE id=42";
+        try (var http = processes.coordinatorClientBuilder().build(); var connection = processes.openJdbc()) {
+            var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+            var opened = http.openSqlSession(new SqlSessionOpenRequest(defaults, 600_000),
+                    UUID.randomUUID().toString());
+            UUID session = opened.sessionId();
+            UUID mutation;
+            SqlSessionRevisionResponse selected;
+            try {
+                assertThat(opened.revision()).isZero();
+                assertThat(opened.properties()).isEqualTo(defaults);
+                assertThat(jdbc.getSqlSession(session)).isEqualTo(opened);
+                long deadline = System.currentTimeMillis() + 60_000;
+                var set = http.beginSessionQuery("SET 'timezone' = 'Europe/Paris'", Map.of(),
+                        opened.selection(), UUID.randomUUID().toString());
+                mutation = UUID.fromString(set.submission().queryId());
+                try (var rows = http.openResult(ProcessQueryResults.awaitResult(set, deadline), deadline)) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.value(0).toString()).isEqualTo(session.toString());
+                    assertThat(rows.value(1)).isEqualTo(1L);
+                    assertThat(rows.next()).isFalse();
+                }
+                assertThat(awaitPhysicalDrain(set, deadline).state()).isEqualTo("FINISHED");
+                selected = jdbc.getSqlSessionReceipt(session, mutation);
+                assertThat(selected.revision()).isOne();
+                assertThat(selected.properties()).isEqualTo(Map.of(
+                        "catalog", "spec_catalog", "schema", "default", "timezone", "Europe/Paris"));
+                assertThat(http.getSqlSession(session)).isEqualTo(selected);
+                assertThatThrownBy(() -> http.submitSessionQuery(sql, Map.of(), opened.selection(),
+                        UUID.randomUUID().toString())).isInstanceOfSatisfying(PangrovaClientException.class,
+                                failure -> assertThat(failure.errorCode()).isEqualTo("SESSION_REVISION_CONFLICT"));
+                var read = http.beginSessionQuery(sql, Map.of(), selected.selection(), UUID.randomUUID().toString());
+                deadline = System.currentTimeMillis() + 60_000;
+                try (var rows = http.openResult(ProcessQueryResults.awaitResult(read, deadline), deadline)) {
+                    assertThat(rows.next()).isTrue();
+                    assertSessionValues(rows.value(0), rows.value(1), rows.value(2), rows.value(3));
+                    assertThat(rows.next()).isFalse();
+                }
+                assertThat(awaitPhysicalDrain(read, deadline).state()).isEqualTo("FINISHED");
+                try (var statement = connection.createStatement()) {
+                    var bound = statement.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class);
+                    try (var rows = bound.executeSessionQuery(sql, selected.selection(), Map.of(),
+                            UUID.randomUUID().toString())) {
+                        assertThat(rows.next()).isTrue();
+                        assertSessionValues(rows.getObject(1), rows.getString(2), rows.getBigDecimal(3),
+                                rows.getObject(4));
+                        assertThat(rows.wasNull()).isTrue();
+                        assertThat(rows.next()).isFalse();
+                    }
+                    String cli = consumeSelectedSession(directory, selected, sql);
+                    processes.verifyInstalledSqlSession(session, mutation, sql);
+                    org.slf4j.LoggerFactory.getLogger(getClass()).info(
+                            "SQL session={} revision=1 SET={} HTTP={} JDBC={} CLI={}", session, mutation,
+                            read.submission().queryId(), bound.lastAcceptedSubmission().orElseThrow().queryId(), cli);
+                }
+                assertThat(http.getSqlSession(session)).isEqualTo(selected);
+            } finally {
+                jdbc.closeSqlSession(session);
+            }
+            assertThat(http.getSqlSessionReceipt(session, mutation)).isEqualTo(selected);
+        }
+    }
+
+    private static void assertSessionValues(Object id, Object label, Object amount, Object missing) {
+        assertThat(id).isEqualTo(42L);
+        assertThat(label.toString()).isEqualTo("label-42");
+        assertThat(amount).isEqualTo(new BigDecimal("42.00"));
+        assertThat(missing).isNull();
+    }
+
+    private static String consumeSelectedSession(Path directory, SqlSessionRevisionResponse selected, String query)
+            throws Exception {
+        var sql = Files.writeString(directory.resolve("session.sql"), query);
+        var receipt = directory.resolve("session.json");
+        var output = directory.resolve("session.arrow");
+        var submitted = processes.cliReceipt(List.of("--query-job-action", "submit", "--query-job-receipt",
+                receipt.toString(), "--file", sql.toString(), "--sql-session-id", selected.sessionId().toString(),
+                "--sql-session-revision", Long.toString(selected.revision()),
+                "--idempotency-key", UUID.randomUUID().toString()), false);
+        String id = submitted.required("query_id").asText();
+        var consumed = processes.cliReceipt(List.of("--query-job-action", "consume", "--query-job-receipt",
+                receipt.toString(), "--query-job-output", output.toString(), "--query-job-timeout", "90s"), true);
+        assertThat(consumed.required("query_id").asText()).isEqualTo(id);
+        assertThat(consumed.required("state").asText()).isEqualTo("FINISHED");
+        assertThat(consumed.required("drained").asBoolean()).isTrue();
+        assertThat(consumed.required("result_rows").asLong()).isOne();
+        assertThat(consumed.required("result_sha256").asText()).isEqualTo(
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(Files.readAllBytes(output)));
+        try (var allocator = new org.apache.arrow.memory.RootAllocator(8 << 20);
+                var input = Files.newInputStream(output);
+                var ipc = new org.apache.arrow.vector.ipc.ArrowStreamReader(input, allocator)) {
+            int rows = 0;
+            while (ipc.loadNextBatch()) {
+                var batch = ipc.getVectorSchemaRoot();
+                assertThat(batch.getFieldVectors()).hasSize(4);
+                for (int i = 0; i < batch.getRowCount(); i++) {
+                    assertSessionValues(batch.getVector(0).getObject(i), batch.getVector(1).getObject(i),
+                            batch.getVector(2).getObject(i), batch.getVector(3).getObject(i));
+                    rows++;
+                }
+            }
+            assertThat(rows).isOne();
+        }
+        return id;
     }
 
     @Test

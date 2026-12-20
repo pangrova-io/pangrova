@@ -353,7 +353,8 @@ class JdbcLanceCompactionReservationIntegrationTest {
             var plannedSource = openAndSealOriginalPlan(source, owner, principal, plan, page, pages);
             var issued = pages.issue(page).issued();
             var stage = issueWorker(source, owner, issued.attempts().get(0), principal, enroller);
-            var catalog = catalog(source, owner);
+            var loss = new LostObjectCommit();
+            var catalog = catalog(loss.wrap(source), owner);
             var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
             var admission = new LanceCompactionAuthority.Admission(principal, plan, base);
             var stageRequest = CompactionStageRequest.admitted(stage.request());
@@ -376,11 +377,12 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 var relative = row.slot().output().uri().substring(ROOT.length() + 1);
                 try (var input = java.nio.channels.FileChannel.open(file.path(), StandardOpenOption.READ)) {
                     var verified = ReservedObjectTransfer.submitPrepared(accessor, location, relative,
-                            new StageTransfer(session, row.slot()), input, "application/octet-stream");
+                            new StageTransfer(session, row.slot(), loss), input, "application/octet-stream");
                     assertThat(verified.sha256()).isEqualTo(file.output().sha256());
                     assertThat(verified.revision()).isEqualTo(session.acknowledged(row.slot()));
                 }
             }
+            assertThat(loss.commits).isEqualTo(slots.size());
             var verified = session.verifiedOutputs();
             assertThat(verified).hasSize(inventory.size());
             assertThat(session.reserveAll(inventory.stream().map(PhysicalOutput::output).toList()))
@@ -742,14 +744,56 @@ class JdbcLanceCompactionReservationIntegrationTest {
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    /** Lose only the reply to the actual acknowledgement commit, after PostgreSQL made it durable. */
+    private static final class LostObjectCommit {
+        private boolean armed;
+        private int commits;
+
+        DataSource wrap(DataSource data) {
+            return DataSource.class.cast(java.lang.reflect.Proxy.newProxyInstance(DataSource.class.getClassLoader(),
+                    new Class<?>[]{DataSource.class}, (proxy, method, args) -> {
+                        Object result = invoke(data, method, args);
+                        return result instanceof Connection connection ? wrapConnection(connection) : result;
+                    }));
+        }
+
+        private Connection wrapConnection(Connection connection) {
+            return Connection.class.cast(java.lang.reflect.Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                    new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                        Object result = invoke(connection, method, args);
+                        if (armed && method.getName().equals("commit")) {
+                            armed = false;
+                            commits++;
+                            throw new SQLException("Lost maintenance acknowledgement after commit", "08006");
+                        }
+                        return result;
+                    }));
+        }
+
+        private static Object invoke(Object target, java.lang.reflect.Method method, Object[] args) throws Throwable {
+            try {
+                return method.invoke(target, args);
+            } catch (java.lang.reflect.InvocationTargetException failure) {
+                throw failure.getCause();
+            }
+        }
+    }
+
     private record StageTransfer(MaintenanceStageObjectAuthority.Session session,
-            MaintenanceStageObjectAuthority.Slot slot) implements ReservedObjectTransfer.OriginalReservation {
+            MaintenanceStageObjectAuthority.Slot slot, LostObjectCommit loss)
+            implements ReservedObjectTransfer.OriginalReservation {
+        StageTransfer(MaintenanceStageObjectAuthority.Session session, MaintenanceStageObjectAuthority.Slot slot) {
+            this(session, slot, null);
+        }
         @Override public ReservedObjectTransfer.Intent intent() {
             return new ReservedObjectTransfer.Intent(slot.target(), slot.output().sha256());
         }
         @Override public void requireCurrent() { session.requireActive(); }
         @Override public void start() { session.start(slot); }
-        @Override public void acknowledge(ExactObjectRevision original) { session.acknowledge(slot, original); }
+        @Override public void acknowledge(ExactObjectRevision original) {
+            if (loss != null) loss.armed = true;
+            session.acknowledge(slot, original);
+        }
         @Override public ExactObjectRevision acknowledged() { return session.acknowledged(slot); }
         @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision original, String digest) {
             var receipt = session.confirm(slot, original, digest);

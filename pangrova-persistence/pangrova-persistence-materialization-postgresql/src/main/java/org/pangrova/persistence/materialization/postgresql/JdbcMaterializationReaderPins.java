@@ -23,10 +23,17 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 /**
  * Lease and reader-pin statements of the materialization repository.
  *
- * <p>Pins are the read-side fence of generation GC. Query pins have a lease;
- * refresh-attempt pins protect the base until explicit release, not mere expiry.</p>
+ * <p>Refresh readers require explicit release. A SQL reader's lease controls read admission;
+ * expiry alone cannot establish that its execution has physically drained.</p>
  */
 final class JdbcMaterializationReaderPins {
+
+    // execution_id is the global primary key. Takeover changes the owner, incarnation and
+    // fencing token in place, even while the old workers are draining. This predicate
+    // blocks reclamation without authorizing reads or renewing expired pins.
+    static final String DURABLE_GC_HOLD = "(p.reader_kind='REFRESH_ATTEMPT' OR "
+            + "(p.reader_kind='QUERY' AND EXISTS (SELECT 1 FROM execution_anchor x "
+            + "WHERE x.execution_id=p.reader_id)))";
 
     private final DataSource dataSource;
     private final JdbcMaterializationSql sql;
@@ -205,10 +212,11 @@ final class JdbcMaterializationReaderPins {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement("""
                      WITH expired AS MATERIALIZED (
-                         SELECT generation_id,reader_id FROM materialization.reader_pins
-                         WHERE reader_kind='QUERY' AND expires_at<=?
-                         ORDER BY expires_at,generation_id,reader_id
-                         LIMIT ? FOR UPDATE SKIP LOCKED
+                         SELECT p.generation_id,p.reader_id FROM materialization.reader_pins p
+                         WHERE p.reader_kind='QUERY' AND p.expires_at<=? AND NOT
+                     """ + DURABLE_GC_HOLD + """
+                         ORDER BY p.expires_at,p.generation_id,p.reader_id
+                         LIMIT ? FOR UPDATE OF p SKIP LOCKED
                      )
                      DELETE FROM materialization.reader_pins p USING expired e
                      WHERE p.generation_id=e.generation_id AND p.reader_id=e.reader_id

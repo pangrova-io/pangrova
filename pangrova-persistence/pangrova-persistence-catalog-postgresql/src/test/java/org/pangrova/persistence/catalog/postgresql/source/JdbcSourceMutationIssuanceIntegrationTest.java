@@ -72,12 +72,15 @@ import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import org.pangrova.protocol.v2.SchemaEvolutionOperation;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.query.api.exception.ExecutionOwnerLostException;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.postgresql.ds.PGSimpleDataSource;
 
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
@@ -90,6 +93,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -153,6 +158,66 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         assertThat(recovered.firstDispatch()).isFalse();
         assertThat(fixture.catalog().load(KEY).orElseThrow().version()).isOne();
         requireStored(fixture.source(), setup.intent().executionId(), "DELETE_ROWS", 1L);
+    }
+
+    @Test
+    void lostRowOutputCommitReplyReopensOnlyTheOriginalVersionUnderCurrentAuthority() throws Exception {
+        var source = (PGSimpleDataSource) MigratedPostgres.create();
+        var setup = prepareRow("row-ack-reconciliation", source);
+        var fixture = setup.fixture();
+        var catalog = fixture.catalog();
+        var intent = setup.intent();
+        var issued = setup.issued();
+        for (var kind : List.of(SourceMutationOutputKind.TRANSACTION, SourceMutationOutputKind.MANIFEST)) {
+            var output = SourceMutationOutput.frozenRowDeletion(
+                    issued.reservation(), issued.request(), issued.joined().orElseThrow(), kind).output();
+            catalog.reserveRowOutput(intent, issued, output);
+            catalog.startRowOutput(intent, issued, output);
+            var revision = output.target().acknowledged("fixture-" + kind.name());
+            boolean retire = kind == SourceMutationOutputKind.MANIFEST;
+            try (var wire = new PostgresCommitWireFault(source.getServerNames()[0], source.getPortNumbers()[0])) {
+                var relayed = newCatalog(relay(source, wire), fixture.owner());
+                var caller = Executors.newSingleThreadExecutor();
+                try {
+                    wire.armCommitResponseLoss();
+                    var ack = caller.submit(() -> relayed.acknowledgeRowOutput(intent, issued, output, revision));
+                    try {
+                        assertThat(wire.awaitActualCommit()).isTrue();
+                        assertThat(catalog.acknowledgedRowOutput(intent, issued, output)).isEqualTo(revision);
+                        if (retire) assertThat(fixture.anchors().yield(fixture.owner().get())).isTrue();
+                    } finally {
+                        wire.allowReconciliation();
+                    }
+                    if (retire) {
+                        assertThatThrownBy(() -> ack.get(10, TimeUnit.SECONDS))
+                                .hasCauseInstanceOf(ExecutionOwnerLostException.class);
+                    } else {
+                        ack.get(10, TimeUnit.SECONDS);
+                        assertThatThrownBy(() -> catalog.startRowOutput(intent, issued, output))
+                                .isInstanceOf(IllegalStateException.class);
+                        assertThatThrownBy(() -> catalog.acknowledgeRowOutput(intent, issued, output,
+                                output.target().acknowledged("another-version")))
+                                .isInstanceOf(IllegalStateException.class);
+                        assertThat(catalog.acknowledgedRowOutput(intent, issued, output)).isEqualTo(revision);
+                    }
+                } finally {
+                    caller.shutdownNow();
+                }
+            }
+        }
+    }
+
+    private static PGSimpleDataSource relay(PGSimpleDataSource source, PostgresCommitWireFault wire) {
+        var relayed = new PGSimpleDataSource();
+        relayed.setURL(source.getURL());
+        relayed.setServerNames(new String[]{java.net.InetAddress.getLoopbackAddress().getHostAddress()});
+        relayed.setPortNumbers(new int[]{wire.port()});
+        relayed.setUser(source.getUser());
+        relayed.setPassword(source.getPassword());
+        relayed.setCurrentSchema(source.getCurrentSchema());
+        relayed.setSslMode("disable");
+        relayed.setGssEncMode("disable");
+        return relayed;
     }
 
     @Test

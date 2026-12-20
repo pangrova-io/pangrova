@@ -760,6 +760,70 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     }
 
     @Test
+    void expiredQueryPinBlocksGenerationGcUntilPhysicalReleaseAcrossTakeover() throws Exception {
+        var source = MigratedPostgres.create();
+        verifySuccessiveScheduledPublications(source);
+        var reader = new JdbcMaterializationRepository(source);
+        var gc = new JdbcMaterializationRepository(source);
+        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var retired = gc.findCollectableGenerations(now, now, 10).get(0);
+        // The candidate and pending decision predate the reader, so a fresh scan alone cannot protect it.
+        var pending = gc.beginGcDecision(retired, GcLedgerEntry.pending(retired.id(), "reader race", now))
+                .orElseThrow();
+        var actor = new Principal("system:materialization-gc");
+        var collected = new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.GC_COLLECTED,
+                retired.object(), Optional.empty(), Optional.of(retired.producingAttempt()), Optional.of(retired.id()),
+                Optional.empty(), actor, actor, "reader race", now);
+        String query = "generation-reader-" + UUID.randomUUID();
+        insertQueryAnchor(source, query);
+        var pinned = new ReaderPin(retired.id(), ReaderId.query(new QueryId(query)), "reader",
+                now.minusSeconds(2), now.minusSeconds(3));
+        reader.pinActiveQueryReader(pinned);
+
+        // Even a one-row expiry page must advance past the older, still anchored pin.
+        var orphan = ReaderId.query(new QueryId("unanchored-" + UUID.randomUUID()));
+        reader.pinReader(new ReaderPin(retired.id(), orphan, "reader", now.minusSeconds(1), now.minusSeconds(2)));
+        assertThat(gc.purgeExpiredReaderPins(now, 1)).isOne();
+        assertGenerationProtected(gc, retired, pending, collected, pinned, now);
+        expireAnchor(source, query);
+        assertGenerationProtected(gc, retired, pending, collected, pinned, now);
+        takeOverQueryAnchor(source, query);
+        assertThatThrownBy(() -> reader.pinActiveQueryReader(pinned)).isInstanceOf(MaterializationException.class);
+        assertGenerationProtected(gc, retired, pending, collected, pinned, now);
+
+        try (var connection = source.getConnection(); var drain = connection.prepareStatement("""
+                UPDATE execution_anchor SET recovery_drain_state=2
+                WHERE execution_id=? AND owner_id='successor' AND owner_incarnation='next-boot'
+                    AND recovery_drain_state=1
+                """)) {
+            drain.setString(1, query);
+            assertThat(drain.executeUpdate()).isOne();
+        }
+        // Even a drained predecessor does not release this pin until terminal cleanup consumes it.
+        assertGenerationProtected(gc, retired, pending, collected, pinned, now);
+        reader.releaseReaderPins(pinned.reader());
+        assertThat(gc.findReaderPins(retired.id())).isEmpty();
+        assertThat(gc.scanGenerationGcPage(now, now, 10).candidates()).extracting(Generation::id)
+                .contains(retired.id());
+        var dropped = new AtomicBoolean();
+        assertThat(gc.collectGeneration(retired, pending, collected,
+                () -> assertThat(dropped.compareAndSet(false, true)).isTrue())).isTrue();
+        assertThat(dropped.get()).isTrue();
+        assertThat(gc.findGeneration(retired.id()).orElseThrow().state()).isEqualTo(GenerationState.COLLECTED);
+    }
+
+    private static void assertGenerationProtected(MaterializationRepository gc, Generation retired,
+            GcLedgerEntry pending, MaterializationEvent collected, ReaderPin pinned, Instant now) {
+        assertThat(gc.purgeExpiredReaderPins(now, 1)).isZero();
+        assertThat(gc.findReaderPins(retired.id())).containsExactly(pinned);
+        assertThat(gc.scanGenerationGcPage(now, now, 10).candidates()).extracting(Generation::id)
+                .doesNotContain(retired.id());
+        assertThat(gc.collectGeneration(retired, pending, collected, () -> {
+            throw new AssertionError("Generation drop reached an anchored reader");
+        })).isFalse();
+    }
+
+    @Test
     void ordinaryCrashLeftoversAndExpiredRefreshReadersAreNotReleaseEvidence() throws Exception {
         exerciseConservativeRetention(MigratedPostgres.create());
     }
@@ -1217,6 +1281,18 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
             MaterializationRepository repository, GenerationId generation, Instant now) throws SQLException {
         String queryId = "pin-proof-" + java.util.UUID.randomUUID();
         var pin = new ReaderPin(generation, ReaderId.query(new QueryId(queryId)), "reader", now.plusSeconds(60), now);
+        insertQueryAnchor(dataSource, queryId);
+        repository.pinActiveQueryReader(pin);
+        assertReaderPinCount(dataSource, pin, 1);
+        takeOverQueryAnchor(dataSource, queryId);
+        assertThat(catchThrowable(() -> repository.pinActiveQueryReader(pin))).isInstanceOf(
+                MaterializationException.class);
+        assertReaderPinCount(dataSource, pin, 1);
+        repository.releaseReaderPin(generation, pin.reader());
+        assertReaderPinCount(dataSource, pin, 0);
+    }
+
+    private static void insertQueryAnchor(DataSource dataSource, String queryId) throws SQLException {
         try (var connection = dataSource.getConnection(); var insert = connection.prepareStatement("""
                 INSERT INTO execution_anchor (execution_id, owner_id, owner_incarnation, fencing_token,
                     acquired_at, expires_at)
@@ -1226,21 +1302,19 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
             insert.setString(1, queryId);
             assertThat(insert.executeUpdate()).isOne();
         }
-        repository.pinActiveQueryReader(pin);
-        assertReaderPinCount(dataSource, pin, 1);
+    }
+
+    private static void takeOverQueryAnchor(DataSource dataSource, String queryId) throws SQLException {
         try (var connection = dataSource.getConnection(); var takeover = connection.prepareStatement("""
                 UPDATE execution_anchor SET owner_id='successor', owner_incarnation='next-boot',
-                    fencing_token=nextval('execution_anchor_token_seq'), recovery_drain_state=1
+                    fencing_token=nextval('execution_anchor_token_seq'), recovery_drain_state=1,
+                    acquired_at=clock_timestamp(), expires_at=clock_timestamp() + INTERVAL '1 minute',
+                    version=version+1
                 WHERE execution_id=?
                 """)) {
             takeover.setString(1, queryId);
             assertThat(takeover.executeUpdate()).isOne();
         }
-        assertThat(catchThrowable(() -> repository.pinActiveQueryReader(pin))).isInstanceOf(
-                MaterializationException.class);
-        assertReaderPinCount(dataSource, pin, 1);
-        repository.releaseReaderPin(generation, pin.reader());
-        assertReaderPinCount(dataSource, pin, 0);
     }
 
     private static void assertReaderNamespacesIsolated(MaterializationRepository repository,

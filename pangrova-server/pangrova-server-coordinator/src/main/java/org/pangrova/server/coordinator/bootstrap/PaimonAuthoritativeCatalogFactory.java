@@ -625,6 +625,24 @@ public final class PaimonAuthoritativeCatalogFactory {
             return jdbc.committedPublication(owner, plan);
         }
 
+        /** Only the original journal's immutable preparation can cross an execution fence. */
+        boolean replaySealed(ExecutionAnchor owner, UUID table, String fingerprint) {
+            var sealed = jdbc.preparedForReplay(owner);
+            if (sealed.isEmpty()) return false;
+            var proposal = sealed.orElseThrow();
+            if (!table.equals(proposal.tableUuid()) || !fingerprint.equals(proposal.fingerprint())) {
+                throw new SecurityException("Paimon recovery differs from the sealed write intent");
+            }
+            try {
+                replay(owner, table);
+                return true;
+            } catch (RuntimeException failure) {
+                throw failure;
+            } catch (Exception failure) {
+                throw new IllegalStateException("Original Paimon SDK replay is unconfirmed", failure);
+            }
+        }
+
         /** Uncertain replies replay the original sealed bytes; no schema, rows, provider or fresh write. */
         public PaimonRetainedPublication replay(ExecutionAnchor owner, UUID table) throws Exception {
             var input = jdbc.appendInput(owner, table);

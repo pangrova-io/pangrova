@@ -357,6 +357,12 @@ OSS credentials. This outbound check works with the Worker's inbound
 or missing proof fails the read. Registration alone grants no execution rights.
 The external proof applies only to the original bounded READ task.
 
+During registration, the Coordinator reserves the readback budget for the
+entire inventory before opening storage objects. It verifies each original
+path, size and immutable version ID before hashing the content in ranges of
+at most 8 MiB. A different version fails verification even if the bytes match.
+The range size does not increase the configured observation budget.
+
 ## Qualified Paimon compaction
 
 The distributed Paimon COMPACT deployment is opt-in through the Coordinator role

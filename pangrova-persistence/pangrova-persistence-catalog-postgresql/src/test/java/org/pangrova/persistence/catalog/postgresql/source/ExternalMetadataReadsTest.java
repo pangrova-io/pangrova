@@ -6,6 +6,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.Selection;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
@@ -71,6 +72,28 @@ class ExternalMetadataReadsTest {
                 snapshotRevision, schemaRevision, snapshotRevision, schemaRevision);
         assertThat(checkpoints.get()).isPositive();
     }
+
+    @Test
+    void metadataAndIndependentDigestCloseEachExactWindowBeforeTheNextRead() throws Exception {
+        String root = "s3://fixture/external";
+        var route = ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.S3, root,
+                "https://s3.fixture.example", "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+        int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
+        byte[] bytes = new byte[window + 3];
+        bytes[window - 1] = 11;
+        bytes[window] = 12;
+        bytes[window + 2] = 13;
+        var revision = route.exactRevision("events/manifest", "manifest-v1", bytes.length);
+        var accessor = new FixtureAccessor(Map.of(revision, bytes));
+        var selection = new Selection(root, root + "/events/manifest", 1, route.revisionScopeSha256(), bytes.length);
+        var reader = new ExternalMetadataReads(selection, route, accessor, () -> {});
+        var object = reader.read(selection.metadataUri(), bytes.length);
+        assertThat(object.receipt().sha256()).isEqualTo(Sha256Digests.sha256Hex(bytes));
+        reader.verifyReadback();
+        assertThat(accessor.offsets).containsExactly(0L, (long) window, 0L, (long) window);
+        assertThat(accessor.open).isFalse();
+    }
+
     @Test
     void closureReadbackFailsBeforeIoOnBudgetAndHashesOnlyAdmittedProviderVersions() throws Exception {
         String root = "s3://fixture/external";
@@ -98,6 +121,13 @@ class ExternalMetadataReadsTest {
         assertThat(actual.heads).isEmpty();
         assertThat(actual.stats).containsExactly(revision);
         assertThat(actual.reads).containsExactly(revision);
+        var replaced = new FixtureAccessor(Map.of(revision, original, later, original));
+        replaced.observed = later;
+        assertThatThrownBy(() -> ExternalIcebergClosureReadback.verify(
+                body, route, replaced, original.length, () -> {}))
+                .isInstanceOf(java.io.IOException.class).hasMessageContaining("admitted revision");
+        assertThat(replaced.stats).containsExactly(revision);
+        assertThat(replaced.reads).isEmpty();
         var alteredBody = new FixtureAccessor(Map.of(revision, new byte[original.length]));
         assertThatThrownBy(() -> ExternalIcebergClosureReadback.verify(
                 body, route, alteredBody, original.length, () -> {}))
@@ -106,6 +136,9 @@ class ExternalMetadataReadsTest {
 
     private static final class FixtureAccessor implements ObjectStoreAccessor {
         private final Map<ExactObjectRevision, byte[]> objects;
+        private final List<Long> offsets = new ArrayList<>();
+        private boolean open;
+        private ExactObjectRevision observed;
         private final List<String> heads = new ArrayList<>();
         private final List<ExactObjectRevision> stats = new ArrayList<>();
         private final List<ExactObjectRevision> reads = new ArrayList<>();
@@ -126,7 +159,7 @@ class ExternalMetadataReadsTest {
 
         @Override public FileStat statRevision(ObjectLocation location, ExactObjectRevision revision) {
             stats.add(revision);
-            return stat(location, revision);
+            return stat(location, observed == null ? revision : observed);
         }
 
         private FileStat stat(ObjectLocation location, ExactObjectRevision revision) {
@@ -138,10 +171,18 @@ class ExternalMetadataReadsTest {
         @Override public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision revision,
                 long offset, long length) {
             stat(location, revision);
-            assertThat(offset).isZero();
-            assertThat(length).isEqualTo(revision.sizeBytes());
+            assertThat(open).isFalse();
+            assertThat(length).isEqualTo(Math.min(revision.sizeBytes() - offset,
+                    ExactObjectRangeTransfer.MAX_RANGE_BYTES));
             reads.add(revision);
-            return new ByteArrayInputStream(objects.get(revision));
+            offsets.add(offset);
+            open = true;
+            return new ByteArrayInputStream(objects.get(revision), Math.toIntExact(offset), Math.toIntExact(length)) {
+                @Override public void close() throws java.io.IOException {
+                    super.close();
+                    open = false;
+                }
+            };
         }
 
         @Override public InputStream openRange(ObjectLocation l, String p, long o, long n, String version) {

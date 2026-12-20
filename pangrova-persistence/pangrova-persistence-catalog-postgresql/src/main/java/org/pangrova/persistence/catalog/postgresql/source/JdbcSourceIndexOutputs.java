@@ -116,6 +116,18 @@ final class JdbcSourceIndexOutputs {
         return reserve(connection, plan(prepared)).stream().map(value -> recorded(prepared, value)).toList();
     }
 
+    static ExactObjectRevision acknowledged(Connection connection, Prepared prepared, Slot slot)
+            throws SQLException {
+        return require(connection, plan(prepared), slot(slot)).revision().orElseThrow(() ->
+                new IllegalStateException("Original index acknowledgement is unknown"));
+    }
+
+    static ExactObjectRevision acknowledged(Connection connection, LanceOfficialIndexEvidence.Prepared prepared,
+            LanceOfficialIndexAuthority.Slot slot) throws SQLException {
+        return require(connection, plan(prepared), slot(slot)).revision().orElseThrow(() ->
+                new IllegalStateException("Original index acknowledgement is unknown"));
+    }
+
     static Recorded memberForProof(Connection connection, Prepared prepared, UUID id, int ordinal)
             throws SQLException {
         return recorded(prepared, memberForProof(connection, plan(prepared), id, ordinal));

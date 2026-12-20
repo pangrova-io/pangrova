@@ -49,7 +49,7 @@ final class JdbcIcebergCompactionMetadataAuthority implements CatalogWriteObject
     @Override
     public void acknowledge(CatalogWriteObjectReservation slot, ExactObjectRevision original) {
         slot.requireRevision(original);
-        JdbcIcebergAcknowledgement.record(recorded -> execute(slot, c -> {
+        JdbcObjectAcknowledgement.record(recorded -> execute(slot, c -> {
             JdbcWriteReservedObjectRows.acknowledge(c, slot, original);
             recorded.accept(original);
             return null;

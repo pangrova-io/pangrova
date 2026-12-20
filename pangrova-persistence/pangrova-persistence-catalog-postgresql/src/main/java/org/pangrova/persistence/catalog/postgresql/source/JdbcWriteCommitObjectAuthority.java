@@ -136,7 +136,7 @@ public final class JdbcWriteCommitObjectAuthority {
         @Override
         public void acknowledge(CatalogWriteObjectReservation slot, ExactObjectRevision original) {
             slot.requireRevision(original);
-            JdbcIcebergAcknowledgement.record(recorded -> execute(false, slot, c -> {
+            JdbcObjectAcknowledgement.record(recorded -> execute(false, slot, c -> {
                 JdbcWriteReservedObjectRows.acknowledge(c, slot, original);
                 recorded.accept(original);
                 return null;
@@ -185,7 +185,7 @@ public final class JdbcWriteCommitObjectAuthority {
         Objects.requireNonNull(recover);
         Objects.requireNonNull(sdk);
         requirePublicationSdk();
-        List<CatalogWriteObjectReservation.Recorded> adopted = JdbcIcebergAcknowledgement.record(
+        List<CatalogWriteObjectReservation.Recorded> adopted = JdbcObjectAcknowledgement.record(
                 recorded -> authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
                     recorded.accept(workers(c, intent, declaration, plan, JdbcWriteReservedObjectRows.Adoption.RECORD));
                     return null;

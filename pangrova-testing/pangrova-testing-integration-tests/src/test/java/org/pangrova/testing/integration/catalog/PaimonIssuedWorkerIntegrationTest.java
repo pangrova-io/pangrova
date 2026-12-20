@@ -637,15 +637,16 @@ public class PaimonIssuedWorkerIntegrationTest {
                         Optional.of(reads));
                 var emptyRead = PaimonOriginalEmptyReadFixture.capture(db, descriptor)) {
             byte[] priorWire = null;
-            for (int round = -1; round <= 6; round++) {
+            // Last two inserts transfer the lease after and before durable SDK prepare respectively.
+            for (int round = -1; round <= 8; round++) {
                 boolean emptyAppend = round == -1 || round == 6;
                 boolean delete = round == 2 || round == 3;
-                boolean merge = round >= 4 && !emptyAppend;
+                boolean merge = round == 4 || round == 5;
                 boolean empty = emptyAppend || round == 3 || round == 5;
                 String mode = merge ? "MERGE" : delete ? "DELETE" : "INSERT";
                 var plan = servingMutation(db, descriptor, catalog, table, mode);
                 var owner = owner(db);
-                if (!empty) {
+                if (!empty && round <= 6) {
                     owners.add(owner);
                 }
                 var issuer = new Issuer(db, journal, catalog, false, (anchor, planned, handle, output) ->
@@ -710,6 +711,14 @@ public class PaimonIssuedWorkerIntegrationTest {
                             owner, issued, intent, round < 0 ? 0L : 4L);
                     continue;
                 }
+                if (round > 6) {
+                    if (round == 7) {
+                        interruptPublication(db, () -> original.commit(owner, descriptor, issued.handle(), intent));
+                    }
+                    recoverNonemptyAppend(db, originalRole.open(discover(db), db), descriptor, catalog, table,
+                            providerRequests, owner, issued, intent, plan, round == 7);
+                    continue;
+                }
                 var committed = original.commit(owner, descriptor, issued.handle(), intent);
                 assertThat(committed.rowsWritten()).isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 16L);
                 if (empty) {
@@ -767,6 +776,76 @@ public class PaimonIssuedWorkerIntegrationTest {
         }
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
+        }
+    }
+
+    /** Reject the first catalog CAS, after the independent SDK preparation transaction has committed. */
+    private static void interruptPublication(DataSource db, Runnable publish) throws Exception {
+        try (var connection = db.getConnection(); var sql = connection.createStatement()) {
+            sql.execute("CREATE FUNCTION reject_publication() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                    + "BEGIN RAISE EXCEPTION 'fixture interrupted publication'; END; $$");
+            sql.execute("CREATE TRIGGER reject_publication BEFORE INSERT ON paimon_catalog_publications "
+                    + "FOR EACH ROW EXECUTE FUNCTION reject_publication()");
+            try {
+                assertThatThrownBy(publish::run).hasStackTraceContaining("fixture interrupted publication");
+            } finally {
+                sql.execute("DROP TRIGGER reject_publication ON paimon_catalog_publications");
+                sql.execute("DROP FUNCTION reject_publication()");
+            }
+        }
+    }
+
+    private static void recoverNonemptyAppend(DataSource db,
+            org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime restarted, CatalogDescriptor descriptor,
+            Catalog catalog, UUID table, java.util.function.IntSupplier providerRequests, ExecutionAnchor owner,
+            Issued issued, WriteCommitEntry intent, Planned plan, boolean sealed) throws Exception {
+        var journal = new JdbcWriteCommitJournal(db);
+        assertThat(journal.getEntry(owner.executionId()).orElseThrow().state()).isEqualTo(WriteCommitState.PENDING);
+        byte[] request = preparedWire(db, intent);
+        if (sealed) assertThat(request).isNotEmpty();
+        else assertThat(request).isNull();
+        var anchors = new JdbcExecutionAnchorStore(db);
+        assertThat(anchors.yield(owner)).isTrue();
+        var recovery = anchors.claimExpired("recovery", UUID.randomUUID().toString(), Duration.ofMinutes(2), 16)
+                .stream().filter(value -> value.executionId().equals(owner.executionId())).findFirst().orElseThrow();
+        assertThat(recovery.fencingToken()).isGreaterThan(owner.fencingToken());
+        int before = providerRequests.getAsInt();
+        assertThat(restarted.recover(descriptor, issued.handle(), intent, owner.fencingToken()))
+                .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.DEFERRED);
+        if (sealed) {
+            var other = pending(plan, owner, intent.fragments(), "INSERT", "different-principal");
+            assertThatThrownBy(() -> restarted.recover(descriptor, issued.handle(), other, recovery.fencingToken()))
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("sealed write intent");
+        }
+        assertThat(journal.getEntry(owner.executionId()).orElseThrow().state()).isEqualTo(WriteCommitState.PENDING);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThat(restarted.recover(descriptor, issued.handle(), intent, recovery.fencingToken()))
+                    .isEqualTo(sealed ? org.pangrova.coordinator.enums.WriteRecoveryOutcome.COMMITTED
+                            : org.pangrova.coordinator.enums.WriteRecoveryOutcome.DEFERRED);
+        }
+        var terminal = journal.getEntry(owner.executionId()).orElseThrow();
+        assertThat(terminal.state()).isEqualTo(sealed ? WriteCommitState.COMMITTED : WriteCommitState.PENDING);
+        assertThat(terminal.commitFingerprint()).isEqualTo(intent.commitFingerprint());
+        assertThat(terminal.executionFencingToken()).isEqualTo(owner.fencingToken());
+        assertThat(preparedWire(db, intent)).isEqualTo(request);
+        if (sealed) {
+            assertThat(terminal.publication().publishedVersion()).isEqualTo(plan.snapshot() + 1);
+            assertThat(catalog.replay(recovery, table).snapshot()).isEqualTo(plan.snapshot() + 1);
+        } else {
+            assertThat(terminal.publication()).isNull();
+        }
+        assertThat(providerRequests.getAsInt()).isEqualTo(before);
+        assertThat(catalog.planAppend("tenant", table).snapshot()).isEqualTo(plan.snapshot() + (sealed ? 1 : 0));
+    }
+
+    private static byte[] preparedWire(DataSource db, WriteCommitEntry intent) throws Exception {
+        try (var connection = db.getConnection(); var read = connection.prepareStatement(
+                "SELECT p.request_wire FROM paimon_catalog_preparations p "
+                        + "JOIN paimon_catalog_membership_seals USING(fingerprint) WHERE fingerprint=?")) {
+            read.setString(1, intent.commitFingerprint());
+            try (var row = read.executeQuery()) {
+                return row.next() ? row.getBytes(1) : null;
+            }
         }
     }
 
@@ -1387,6 +1466,11 @@ public class PaimonIssuedWorkerIntegrationTest {
     }
 
     static void record(DataSource db, Planned plan, ExecutionAnchor owner, List<byte[]> fragments, String mode) {
+        new JdbcWriteCommitJournal(db).recordIntent(pending(plan, owner, fragments, mode, "alice"));
+    }
+
+    private static WriteCommitEntry pending(Planned plan, ExecutionAnchor owner, List<byte[]> fragments,
+            String mode, String principal) {
         var table = new QualifiedTableName("lake", "db", "docs");
         var privileges = "MERGE".equals(mode) ? List.of(Privilege.INSERT, Privilege.DELETE, Privilege.UPDATE)
                 : List.of("DELETE".equals(mode) ? Privilege.DELETE : Privilege.INSERT);
@@ -1398,11 +1482,11 @@ public class PaimonIssuedWorkerIntegrationTest {
         long base = plan.snapshot() == 0 ? -1 : plan.snapshot();
         String id = owner.executionId();
         var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(id, plan.root().tenant(), "lake",
-                "db.docs", mode, base, plan.outputWire(), "alice", auth, null), fragments);
-        new JdbcWriteCommitJournal(db).recordIntent(new WriteCommitEntry(id, "lake", "db.docs",
+                "db.docs", mode, base, plan.outputWire(), principal, auth, null), fragments);
+        return new WriteCommitEntry(id, "lake", "db.docs",
                 WriteCommitState.PENDING, System.currentTimeMillis(), fragments, mode, fingerprint, plan.root().tenant(),
-                "alice", auth, base, plan.outputWire(), fingerprint, owner.ownerId(), owner.ownerIncarnation(),
-                owner.fencingToken(), null, null, null));
+                principal, auth, base, plan.outputWire(), fingerprint, owner.ownerId(), owner.ownerIncarnation(),
+                owner.fencingToken(), null, null, null);
     }
 
     public record Published(PaimonRetainedPublication publication, String key) {

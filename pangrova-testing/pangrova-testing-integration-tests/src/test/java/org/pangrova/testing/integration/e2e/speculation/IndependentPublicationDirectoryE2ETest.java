@@ -4,8 +4,10 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.enums.QueryWaitTarget;
+import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog;
+import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.transport.client.exception.TransportException;
@@ -194,10 +196,27 @@ class IndependentPublicationDirectoryE2ETest extends ContainerTestBase {
             consumeAndDrain(client, refreshed, latestEndpoint, List.of(42L, 71L), deadline);
             assertThat(readerPins(writer.metadataDataSource(), latestQueryId)).isEmpty();
             assertThat(readerPins(writer.metadataDataSource(), priorQueryId)).containsExactly(successor);
+            verifyGcRetainsUndrainedResult(writer.metadataDataSource(), priorQueryId, successor);
             consumeAndDrain(client, recreated, priorEndpoint, List.of(42L), deadline);
             assertThat(readerPins(writer.metadataDataSource(), priorQueryId)).isEmpty();
             assertThat(writer.activeTenantReservations()).isZero();
         }
+    }
+
+    private static void verifyGcRetainsUndrainedResult(DataSource authority, String queryId, UUID generation)
+            throws SQLException {
+        var gc = new JdbcMaterializationRepository(authority);
+        // Advance only the collector's clock. The client still owns its original, unread Flight result.
+        var pin = gc.findReaderPins(new GenerationId(generation)).stream()
+                .filter(value -> queryId.equals(value.reader().id())).findFirst().orElseThrow();
+        var afterLease = pin.expiresAt().plus(Duration.ofHours(1));
+        gc.purgeExpiredReaderPins(afterLease, 64);
+        assertThat(readerPins(authority, queryId)).containsExactly(generation);
+        assertThat(gc.findCollectableGenerations(afterLease, afterLease, 64))
+                .noneMatch(candidate -> candidate.id().value().equals(generation));
+        org.slf4j.LoggerFactory.getLogger(IndependentPublicationDirectoryE2ETest.class)
+                .info("GC retained query={} generation={} lease={} collector={}",
+                        queryId, generation, pin.expiresAt(), afterLease);
     }
 
     private static void requireAbsent(IndependentLocalProcesses reader) throws Exception {

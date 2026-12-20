@@ -262,6 +262,12 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Maintenance | Conditional | `COMPACT` requires an independently qualified Worker deployment. `OPTIMIZE`, `VACUUM`, and local connector procedures are unavailable |
 | System tables | No | `$snapshots`, `$files`, and similar suffixes are not served |
 
+If PostgreSQL loses the commit reply for a maintenance object receipt,
+the host reopens that reservation under the current authorization. It
+accepts only the exact version returned by the original upload. The
+Worker must still verify the stored bytes. A missing or different receipt
+stops publication without another upload.
+
 For `COMPACT` on a published ordinary S3 table, the connector checks the
 current snapshot against its accepted manifest and data inventory. The
 deployment must authorize that catalog, tenant and Worker fleet. An absent

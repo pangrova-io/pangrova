@@ -1,7 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.net.URI;
 import java.util.HexFormat;
 import java.util.List;
@@ -13,7 +12,6 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
@@ -113,31 +111,11 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
             remaining -= revision.sizeBytes();
         }
         for (var object : objects) {
-            String digest = hashExact(location, source, revision(provider, object), requireCurrent);
+            String digest = ExternalMetadataReads.hashExact(location, source, revision(provider, object),
+                    requireCurrent);
             if (!Sha256Digests.equalSha256(object.sha256(), digest)) {
                 throw new IOException("External Lance object differs from its admitted digest");
             }
         }
-    }
-
-    static void verifyRevision(ObjectLocation location, ObjectStoreAccessor source, ExactObjectRevision revision,
-            Runnable requireCurrent) throws IOException {
-        String path = location.requireRevisionPath(source.storageType(), revision);
-        requireCurrent.run();
-        var stat = source.statRevision(location, revision);
-        requireCurrent.run();
-        if (!path.equals(stat.path()) || stat.size() != revision.sizeBytes()
-                || !revision.versionId().equals(stat.immutableVersionId())) {
-            throw new IOException("External Lance object differs from its admitted revision");
-        }
-    }
-
-    /** Both observations precharge the entire object before opening the first bounded response. */
-    static String hashExact(ObjectLocation location, ObjectStoreAccessor source, ExactObjectRevision revision,
-            Runnable requireCurrent) throws IOException {
-        verifyRevision(location, source, revision, requireCurrent);
-        return ExactObjectRangeTransfer.streamRevisionTo(source, location, revision,
-                ExactObjectRangeTransfer.MAX_RANGE_BYTES, OutputStream.nullOutputStream(),
-                ignored -> {}, ignored -> {}, requireCurrent::run);
     }
 }

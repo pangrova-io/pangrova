@@ -2314,10 +2314,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public void acknowledgeSchemaOutput(SourceSchemaEvolutionIntent intent, Issuance issued,
             SourceMutationOutput output, ExactObjectRevision revision) {
-        schemaOutputTransaction(intent, issued, output, c -> {
+        JdbcObjectAcknowledgement.record(recorded -> schemaOutputTransaction(intent, issued, output, c -> {
             JdbcSourceMutationOutputs.acknowledge(c, output, revision);
-            return null;
-        });
+            return new PendingAcknowledgement(revision, recorded);
+        }), () -> acknowledgedSchemaOutput(intent, issued, output));
     }
 
     @Override public ExactObjectRevision acknowledgedSchemaOutput(SourceSchemaEvolutionIntent intent,
@@ -2366,10 +2366,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public void acknowledgeRowOutput(SourceRowDeletionIntent intent, Issuance issued,
             SourceMutationOutput output, ExactObjectRevision revision) {
-        rowOutputTransaction(intent, issued, output, c -> {
+        JdbcObjectAcknowledgement.record(recorded -> rowOutputTransaction(intent, issued, output, c -> {
             JdbcSourceMutationOutputs.acknowledge(c, output, revision);
-            return null;
-        });
+            return new PendingAcknowledgement(revision, recorded);
+        }), () -> acknowledgedRowOutput(intent, issued, output));
     }
 
     @Override public ExactObjectRevision acknowledgedRowOutput(SourceRowDeletionIntent intent,
@@ -2804,10 +2804,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public void acknowledgeIndexOutput(LanceScalarIndexAuthority.Issued issued,
             LanceScalarIndexAuthority.Slot slot, ExactObjectRevision exact) {
-        indexOutputs(issued, (connection, prepared) -> {
-            JdbcSourceIndexOutputs.acknowledge(connection, prepared, slot, exact);
-            return null;
-        });
+        JdbcObjectAcknowledgement.<ExactObjectRevision>record(recorded -> indexOutputs(issued,
+                (connection, prepared) -> {
+                    JdbcSourceIndexOutputs.acknowledge(connection, prepared, slot, exact);
+                    return new PendingAcknowledgement(exact, recorded);
+                }), () -> indexOutputs(issued, (connection, prepared) ->
+                        JdbcSourceIndexOutputs.acknowledged(connection, prepared, slot)));
     }
 
     @Override public ExactReceipt confirmIndexOutput(LanceScalarIndexAuthority.Issued issued,
@@ -3187,10 +3189,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public void acknowledgeIndexOutput(LanceOfficialIndexAuthority.Issued issued,
             LanceOfficialIndexAuthority.Slot slot, ExactObjectRevision exact) {
-        indexOutputs(issued, (connection, prepared) -> {
-            JdbcSourceIndexOutputs.acknowledge(connection, prepared, slot, exact);
-            return null;
-        });
+        JdbcObjectAcknowledgement.<ExactObjectRevision>record(recorded -> indexOutputs(issued,
+                (connection, prepared) -> {
+                    JdbcSourceIndexOutputs.acknowledge(connection, prepared, slot, exact);
+                    return new PendingAcknowledgement(exact, recorded);
+                }), () -> indexOutputs(issued, (connection, prepared) ->
+                        JdbcSourceIndexOutputs.acknowledged(connection, prepared, slot)));
     }
 
     @Override public ExactReceipt confirmIndexOutput(LanceOfficialIndexAuthority.Issued issued,
@@ -3485,10 +3489,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 });
             }
             @Override public void acknowledge(SourceMutationOutput output, ExactObjectRevision revision) {
-                access(output, c -> {
+                JdbcObjectAcknowledgement.record(recorded -> access(output, c -> {
                     JdbcSourceOutputSlots.REALTIME.acknowledge(c, output, revision);
-                    return null;
-                });
+                    return new PendingAcknowledgement(revision, recorded);
+                }), () -> acknowledged(output));
             }
             @Override public ExactObjectRevision acknowledged(SourceMutationOutput output) {
                 return access(output, c -> JdbcSourceOutputSlots.REALTIME.acknowledged(c, output));
@@ -3744,10 +3748,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public void acknowledgeRealtimeOutput(SourceRealtimeEventInitializationIntent intent, Issuance issued,
             SourceMutationOutput output, ExactObjectRevision revision) {
-        realtimeOutputTransaction(intent, issued, output, c -> {
+        JdbcObjectAcknowledgement.record(recorded -> realtimeOutputTransaction(intent, issued, output, c -> {
             JdbcSourceMutationOutputs.acknowledge(c, output, revision);
-            return null;
-        });
+            return new PendingAcknowledgement(revision, recorded);
+        }), () -> acknowledgedRealtimeOutput(intent, issued, output));
     }
 
     @Override public ExactObjectRevision acknowledgedRealtimeOutput(SourceRealtimeEventInitializationIntent intent,
@@ -5083,10 +5087,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public void acknowledgeBlobMember(SourcePublicationReservation reservation, int ordinal,
             ExactObjectRevision revision) {
-        blobStageTransaction(reservation, c -> {
+        JdbcObjectAcknowledgement.record(recorded -> blobStageTransaction(reservation, c -> {
             JdbcLanceBlobStages.acknowledge(c, reservation, ordinal, revision);
-            return null;
-        });
+            return new PendingAcknowledgement(revision, recorded);
+        }), () -> acknowledgedBlobMember(reservation, ordinal).orElseThrow(() ->
+                new IllegalStateException("Original Blob member acknowledgement is unknown")));
     }
 
     @Override public Optional<ExactObjectRevision> acknowledgedBlobMember(
@@ -6018,11 +6023,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         statement.setBytes(HEAD_PAYLOAD_PARAMETER, table.payload());
     }
 
+    // A slot update still precedes the final execution fence. Only expose its immutable
+    // version for reconciliation after that fence has returned and COMMIT is next.
+    private record PendingAcknowledgement(ExactObjectRevision revision, Consumer<ExactObjectRevision> recorded) {}
+
     private <T> T transaction(SqlOperation<T> operation) {
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
                 T result = operation.execute(connection);
+                if (result instanceof PendingAcknowledgement ack) ack.recorded().accept(ack.revision());
                 connection.commit();
                 return result;
             } catch (RuntimeException | SQLException failure) {

@@ -165,20 +165,10 @@ public final class JdbcExternalLanceEvidence {
         }
         requireCurrent.run();
         if (replay.isPresent()) {
-            ExternalLanceObservation.verifyRevision(location, source, manifest, requireCurrent);
+            ExternalMetadataReads.verifyRevision(location, source, manifest, requireCurrent);
         }
         byte[] bytes = new byte[Math.toIntExact(manifest.sizeBytes())];
-        try (var input = source.openRevisionRange(location, manifest, 0, manifest.sizeBytes())) {
-            int offset = 0;
-            while (offset < bytes.length) {
-                requireCurrent.run();
-                int count = input.read(bytes, offset, Math.min(64 * 1024, bytes.length - offset));
-                if (count <= 0) throw new IOException("External selected manifest ended before its observed length");
-                offset += count;
-            }
-            requireCurrent.run();
-            if (input.read() != -1) throw new IOException("External selected manifest exceeded its observed length");
-        }
+        ExternalMetadataReads.readExactBody(location, source, manifest, bytes, requireCurrent);
         requireCurrent.run();
         var observed = observer.observe(manifestPath, bytes, intent.version(), intent.deadlineEpochMs());
         observed.requireOriginal(deployment, intent.key().tenant(), intent.version(), intent.deadlineEpochMs(),
@@ -199,7 +189,7 @@ public final class JdbcExternalLanceEvidence {
                 throw new IllegalArgumentException("External dependency inventory exceeds its original budget");
             }
             remaining -= revision.sizeBytes();
-            String digest = ExternalLanceObservation.hashExact(location, source, revision, requireCurrent);
+            String digest = ExternalMetadataReads.hashExact(location, source, revision, requireCurrent);
             receipts.add(receipt(intent, path, revision, digest));
         }
         var registration = new ExternalSourceRegistration(intent.key(), intent.registrationId(), intent.datasetUri(),

@@ -177,6 +177,10 @@ consistency harness must pin down.
    property map. JDBC forwards arbitrary `setClientInfo` values as session
    properties. Repeat `--session-property name=value` for CLI SQL submissions.
    The `--catalog` and `--schema` shortcuts share the same keys.
+   To resume a durable SQL session in another client, pass both the session
+   ID and its current revision. A successful `SET` advances the revision.
+   Read the mutation receipt before sharing the new revision. The CLI takes
+   `--sql-session-id`, `--sql-session-revision` and `--idempotency-key`.
 4. **Secret handling.** Only the CLI can read a secret from an environment
    variable. The other three require the secret to be passed in process.
 5. **Retries.** Java clients share the HTTP SDK retry policy for eligible

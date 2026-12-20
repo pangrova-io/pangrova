@@ -118,6 +118,12 @@ rewritten plan scans the physical generation table stored under
 `<catalog>.__pangrova_materializations.__pg_mat_<32 hex>`, and the reader pin
 for that generation is leased through the same path as Dynamic Table reads.
 
+An expired query lease prevents new reads. Garbage collection also checks
+whether the query still has a durable execution record. While that record
+exists, the generation stays protected, including during Coordinator
+takeover when Workers may still be finishing an earlier read. Once the
+execution has drained, the usual retention and pin checks apply.
+
 Session properties:
 
 | Property | Default | Effect |

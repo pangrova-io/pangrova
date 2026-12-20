@@ -257,8 +257,24 @@ class PaimonCatalogAuthorityIntegrationTest {
                 sql(db, GRANT);
                 assertThatThrownBy(() -> contender.observedStage(candidate.owner(), slot))
                         .hasMessageContaining("unknown");
+                var rollback = new MultipartCommitLoss(MultipartCommitLoss.Outcome.ROLLED_BACK);
+                var interrupted = new JdbcPaimonCatalogAuthority(rollback.wrap(db), deployment, security);
+                rollback.arm();
+                assertThatThrownBy(() -> interrupted.acknowledgeStage(candidate.owner(), slot, rev))
+                        .isInstanceOf(IllegalStateException.class);
+                assertThat(rollback.injections()).isOne();
+                assertThatThrownBy(() -> contender.observedStage(candidate.owner(), slot))
+                        .hasMessageContaining("unknown");
+                assertThatThrownBy(() -> authority.beginStage(candidate.owner(), slot))
+                        .hasMessageContaining("do not resubmit");
+                var loss = new MultipartCommitLoss(MultipartCommitLoss.Outcome.COMMITTED);
+                var recording = new JdbcPaimonCatalogAuthority(loss.wrap(db), deployment, security);
+                loss.arm();
+                recording.acknowledgeStage(candidate.owner(), slot, rev);
+                assertThat(loss.injections()).isOne();
+            } else {
+                authority.acknowledgeStage(candidate.owner(), slot, rev);
             }
-            authority.acknowledgeStage(candidate.owner(), slot, rev);
             assertThat(contender.observedStage(candidate.owner(), slot)).isEqualTo(rev);
             var otherRev = new ExactObjectRevision(slot.provider(), slot.scope(), slot.objectKey(), "replacement", slot.bytes());
             assertThatThrownBy(() -> authority.acknowledgeStage(candidate.owner(), slot, otherRev))

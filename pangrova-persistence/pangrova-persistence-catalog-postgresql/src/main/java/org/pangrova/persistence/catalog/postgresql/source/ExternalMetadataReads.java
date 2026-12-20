@@ -1,26 +1,27 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReader;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.Observation;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.Selection;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.filesystem.api.object.ExactObjectRangeWindow;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 
 import java.io.IOException;
-import java.security.DigestInputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
 /** Host-owned bounded metadata reads and independent exact-version readback. No external writes or listing. */
 final class ExternalMetadataReads implements MetadataReader {
-    private static final int PAGE_BYTES = 64 * 1024;
     private final Selection selection;
     private final ObjectLocation location;
     private final ObjectStoreAccessor accessor;
@@ -63,7 +64,7 @@ final class ExternalMetadataReads implements MetadataReader {
                 || revision.sizeBytes() <= 0 || revision.sizeBytes() > Math.min(remaining, limit)) {
             throw new IOException("External metadata object exceeds its original bounded inventory");
         }
-        if (expected.isPresent()) accessor.statRevision(location, revision);
+        if (expected.isPresent()) verifyRevision(location, accessor, revision, requireCurrent);
         byte[] bytes = new byte[Math.toIntExact(revision.sizeBytes())];
         readExactBody(location, accessor, revision, bytes, requireCurrent);
         remaining -= revision.sizeBytes();
@@ -116,43 +117,49 @@ final class ExternalMetadataReads implements MetadataReader {
 
     static void verifyExactBody(ObjectLocation location, ObjectStoreAccessor accessor, MetadataReceipt receipt,
             Runnable requireCurrent) throws IOException {
-        requireCurrent.run();
-        var revision = receipt.revision();
-        accessor.statRevision(location, revision);
-        var digest = Sha256Digests.sha256();
-        try (var source = accessor.openRevisionRange(location, revision, 0, revision.sizeBytes());
-                var input = new DigestInputStream(source, digest)) {
-            byte[] page = new byte[PAGE_BYTES];
-            long left = revision.sizeBytes();
-            while (left > 0) {
-                requireCurrent.run();
-                int count = input.read(page, 0, (int) Math.min(left, page.length));
-                if (count <= 0) throw new IOException("External metadata readback ended before its exact length");
-                left -= count;
-            }
-            requireCurrent.run();
-            if (input.read() != -1) throw new IOException("External metadata readback exceeded its exact length");
-        }
-        requireCurrent.run();
-        if (!Sha256Digests.equalSha256(receipt.sha256(), HexFormat.of().formatHex(digest.digest()))) {
+        String digest = hashExact(location, accessor, receipt.revision(), requireCurrent);
+        if (!Sha256Digests.equalSha256(receipt.sha256(), digest)) {
             throw new IOException("External metadata readback differs from its original receipt");
         }
     }
 
-    static void readExactBody(ObjectLocation location, ObjectStoreAccessor accessor,
-            org.pangrova.common.file.ExactObjectRevision revision, byte[] bytes, Runnable requireCurrent)
-            throws IOException {
-        try (var input = accessor.openRevisionRange(location, revision, 0, revision.sizeBytes())) {
-            int offset = 0;
-            while (offset < bytes.length) {
-                requireCurrent.run();
-                int count = input.read(bytes, offset, Math.min(bytes.length - offset, PAGE_BYTES));
-                if (count <= 0) throw new IOException("External metadata object ended before its exact length");
-                offset += count;
-            }
-            requireCurrent.run();
-            if (input.read() != -1) throw new IOException("External metadata object exceeded its exact length");
+    static void verifyRevision(ObjectLocation location, ObjectStoreAccessor source, ExactObjectRevision revision,
+            Runnable requireCurrent) throws IOException {
+        String path = location.requireRevisionPath(source.storageType(), revision);
+        requireCurrent.run();
+        var stat = source.statRevision(location, revision);
+        requireCurrent.run();
+        if (!path.equals(stat.path()) || stat.size() != revision.sizeBytes()
+                || !revision.versionId().equals(stat.immutableVersionId())) {
+            throw new IOException("External object differs from its admitted revision");
         }
+    }
+
+    /** Callers reserve the entire object before opening the first bounded response. */
+    static String hashExact(ObjectLocation location, ObjectStoreAccessor source, ExactObjectRevision revision,
+            Runnable requireCurrent) throws IOException {
+        verifyRevision(location, source, revision, requireCurrent);
+        return ExactObjectRangeTransfer.streamRevisionTo(source, location, revision,
+                ExactObjectRangeTransfer.MAX_RANGE_BYTES, OutputStream.nullOutputStream(),
+                ignored -> {}, ignored -> {}, requireCurrent::run);
+    }
+
+    static void readExactBody(ObjectLocation location, ObjectStoreAccessor accessor,
+            ExactObjectRevision revision, byte[] bytes, Runnable requireCurrent)
+            throws IOException {
+        if (bytes.length != revision.sizeBytes() || bytes.length == 0) {
+            throw new IOException("External metadata requires the entire nonempty revision");
+        }
+        int offset = 0;
+        while (offset < bytes.length) {
+            requireCurrent.run();
+            int length = Math.min(bytes.length - offset, ExactObjectRangeTransfer.MAX_RANGE_BYTES);
+            try (var window = ExactObjectRangeWindow.open(accessor, location, revision, offset, length)) {
+                window.readFully(bytes, offset, length, requireCurrent);
+            }
+            offset += length;
+        }
+        requireCurrent.run();
     }
 
     private String relativePath(String uri) {

@@ -7,8 +7,8 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Observe one ambiguous receipt transaction under fresh authority, without repeating the physical write. */
-final class JdbcIcebergAcknowledgement {
-    private JdbcIcebergAcknowledgement() {}
+final class JdbcObjectAcknowledgement {
+    private JdbcObjectAcknowledgement() {}
 
     /** Supply the immutable result only after every slot passed the original mutation checks. */
     static <T> T record(Consumer<Consumer<T>> transaction, Supplier<T> reopen) {

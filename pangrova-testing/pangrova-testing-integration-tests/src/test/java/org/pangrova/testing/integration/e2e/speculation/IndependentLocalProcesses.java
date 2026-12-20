@@ -2105,6 +2105,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return receipt.substring("Python bound query=".length(), receipt.indexOf(" value="));
     }
 
+    void verifyInstalledSqlSession(UUID session, UUID mutation, String sql) throws Exception {
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python == null || python.isBlank()) {
+            throw new IllegalStateException("Set pangrova.e2e.dataset.python to the installed SQL SDK interpreter");
+        }
+        verifyInstalledClient(Path.of(python), "parameterized_sql.py",
+                "Python session=" + session + " revision=1 query=[a-f0-9-]{36} rows=1",
+                "--session", sql, session.toString(), mutation.toString());
+    }
+
     void verifyInstalledServerInfo(Path python, String version) throws Exception {
         verifyInstalledClient(python, "server_info.py", "Server Python build=" + java.util.regex.Pattern.quote(version)
                 + " api=2 minimum=2", version);

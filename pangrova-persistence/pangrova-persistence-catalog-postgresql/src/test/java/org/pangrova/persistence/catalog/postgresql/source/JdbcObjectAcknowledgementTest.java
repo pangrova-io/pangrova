@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class JdbcIcebergAcknowledgementTest {
+class JdbcObjectAcknowledgementTest {
     private static final ExactObjectRevision FIRST = revision("version-1");
     private static final ExactObjectRevision SECOND = revision("version-2");
 
@@ -20,7 +20,7 @@ class JdbcIcebergAcknowledgementTest {
         var attempts = new AtomicInteger();
         var reads = new AtomicInteger();
         var expected = List.of(FIRST, SECOND);
-        var committed = JdbcIcebergAcknowledgement.record(recorded -> {
+        var committed = JdbcObjectAcknowledgement.record(recorded -> {
             attempts.incrementAndGet();
             recorded.accept(expected);
         }, () -> {
@@ -31,7 +31,7 @@ class JdbcIcebergAcknowledgementTest {
         assertThat(attempts).hasValue(1);
         assertThat(reads).hasValue(0);
 
-        var observed = JdbcIcebergAcknowledgement.record(recorded -> {
+        var observed = JdbcObjectAcknowledgement.record(recorded -> {
             attempts.incrementAndGet();
             recorded.accept(expected);
             throw failure("08006");
@@ -48,7 +48,7 @@ class JdbcIcebergAcknowledgementTest {
     void partialOrChangedBatchNeverProvesTheOriginalAcknowledgement() {
         for (var incomplete : List.of(List.of(FIRST), List.of(SECOND, FIRST), List.of(FIRST, FIRST))) {
             var uncertain = failure("08007");
-            assertThatThrownBy(() -> JdbcIcebergAcknowledgement.record(recorded -> {
+            assertThatThrownBy(() -> JdbcObjectAcknowledgement.record(recorded -> {
                 recorded.accept(List.of(FIRST, SECOND));
                 throw uncertain;
             }, () -> incomplete)).isSameAs(uncertain);
@@ -59,7 +59,7 @@ class JdbcIcebergAcknowledgementTest {
     void neverReopensOnMissingMutationResultOrKnownFailure() {
         var unavailable = failure("08006");
         var reads = new AtomicInteger();
-        assertThatThrownBy(() -> JdbcIcebergAcknowledgement.record(recorded -> {
+        assertThatThrownBy(() -> JdbcObjectAcknowledgement.record(recorded -> {
             throw unavailable;
         }, () -> {
             reads.incrementAndGet();
@@ -67,7 +67,7 @@ class JdbcIcebergAcknowledgementTest {
         })).isSameAs(unavailable);
         for (var rejected : List.of(failure("40001"), failure("40P01"), failure("23503"), failure("42501"),
                 new IllegalStateException("fenced"))) {
-            assertThatThrownBy(() -> JdbcIcebergAcknowledgement.record(recorded -> {
+            assertThatThrownBy(() -> JdbcObjectAcknowledgement.record(recorded -> {
                 recorded.accept(FIRST);
                 throw rejected;
             }, () -> {
@@ -82,7 +82,7 @@ class JdbcIcebergAcknowledgementTest {
     void observationRequiresCurrentAuthority() {
         var uncertain = failure("40003");
         var denied = new SecurityException("execution lease expired");
-        assertThatThrownBy(() -> JdbcIcebergAcknowledgement.record(recorded -> {
+        assertThatThrownBy(() -> JdbcObjectAcknowledgement.record(recorded -> {
             recorded.accept(FIRST);
             throw uncertain;
         }, () -> { throw denied; })).isSameAs(denied);

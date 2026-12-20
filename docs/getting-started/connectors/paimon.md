@@ -12,7 +12,11 @@ commit identity. If that operation throws, the connector does not restart it
 based on words such as "conflict" in the exception message: a lost publication
 response may still represent a committed snapshot. Recovery must reconcile the
 durable commit fingerprint before replay; an exception alone does not prove
-that staged files are safe to delete. During compaction, if PostgreSQL commits
+that staged files are safe to delete. If an ordinary write loses the PostgreSQL
+commit reply for an object receipt, the host checks the original staging
+slot with current permissions. Only the original immutable version can
+confirm the receipt. An unresolved write cannot start a second upload.
+During compaction, if PostgreSQL commits
 an object's acknowledgement but its response is lost, the coordinator checks
 the durable staging slot for that exact object version before continuing.
 
@@ -617,6 +621,13 @@ The private append path covers two different SDK read paths:
   writer advances the head first, this append must be replanned as a new
   execution. An ambiguous response to an already prepared commit instead
   replays the exact retained request; it does not replan the write.
+  After Coordinator takeover the current execution owner can resume a
+  nonempty write only from the original sealed SDK request and membership.
+  Recovery rechecks the current grants, deployment, table and commit
+  fingerprint. It can confirm an accepted publication or publish against
+  the original parent without staging objects or reissuing worker tasks.
+  A missing seal leaves the nonempty write pending. An elected empty append
+  can finish from its verified zero-row receipts without a new snapshot.
 - The SDK opens a path when it asks for a specific snapshot ID. The historical
   filesystem view exposes only that accepted ID, projecting the snapshot JSON
   embedded in the original catalog request. It never writes a snapshot file.
