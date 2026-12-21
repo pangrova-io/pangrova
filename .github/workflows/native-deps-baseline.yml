@@ -12,6 +12,15 @@ on:
     branches: [main]
     paths:
       - 'pangrova-worker-native/dependency-versions.txt'
+      - 'pangrova-worker-native/patches/**'
+      - 'pangrova-worker-native/bin/**'
+      - 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json'
+      - 'pangrova-protocol/tools/function-contracts/**'
+      - '.github/actions/setup-native-build/**'
+      - '.github/actions/setup-macos-native-cache/**'
+      - '.github/actions/prepare-macos-native-sdk/**'
+      - '.github/workflows/native-deps-baseline.yml'
+      - '.github/workflows/native-platform.yml'
 
 permissions:
   contents: read
@@ -41,6 +50,8 @@ jobs:
     name: Warm baseline (${{ matrix.platform.name }})
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 360
+    env:
+      CCACHE_COMPILERCHECK: content
     permissions:
       contents: read
       packages: write

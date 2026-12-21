@@ -45,6 +45,8 @@ jobs:
     name: Build and test
     runs-on: ${{ fromJSON(inputs.platform).runner }}
     if: ${{ !cancelled() && !inputs.sdk-only }}
+    env:
+      CCACHE_COMPILERCHECK: content
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,14 +68,16 @@ jobs:
 
       - name: Cache dependency archives
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        id: linux-archives-cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.pangrova/velox/archive-cache
           key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
 
       - name: Cache native dependency prefixes
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        id: linux-prefix-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.pangrova/native-deps
@@ -82,7 +86,8 @@ jobs:
 
       - name: Cache Velox build layer
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        id: linux-velox-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.pangrova/velox/_build/release/_deps
@@ -92,12 +97,14 @@ jobs:
 
       - name: Cache compiler results
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        id: linux-compiler-cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
           key: pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-${{ github.sha }}
           restore-keys: |
             pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
+            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-
 
       - name: Restore Linux dependency baseline image
         # Opt-in: set repository variable PANGROVA_NATIVE_DEPS_IMAGE=ghcr.
@@ -151,6 +158,7 @@ jobs:
             pangrova-macos-native-ccache-v1-${{ runner.arch }}-
 
       - name: Setup native build environment
+        id: native-setup
         uses: ./.github/actions/run-native-step
         with:
           log: native-setup
@@ -161,6 +169,33 @@ jobs:
               export SKIP_DEPS=1 SKIP_VELOX=1
             fi
             bash -x ./pangrova-worker-native/bin/setup-native-build-env.sh
+
+      # Only save validated prerequisites, independently of downstream qualification.
+      - name: Save Linux dependency archives
+        if: success() && runner.os == 'Linux' && steps.native-setup.outcome == 'success' && steps.linux-archives-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.pangrova/velox/archive-cache
+          key: ${{ steps.linux-archives-cache.outputs.cache-primary-key }}
+
+      - name: Save Linux native dependency prefixes
+        if: success() && runner.os == 'Linux' && steps.native-setup.outcome == 'success' && steps.linux-prefix-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.pangrova/native-deps
+            ~/.pangrova/velox/deps-install
+          key: ${{ steps.linux-prefix-cache.outputs.cache-primary-key }}
+
+      - name: Save Linux Velox build layer
+        if: success() && runner.os == 'Linux' && steps.native-setup.outcome == 'success' && steps.linux-velox-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.pangrova/velox/_build/release/_deps
+            ~/.pangrova/velox/_build/release/lib
+            ~/.pangrova/velox/_build/release/CMakeCache.txt
+          key: ${{ steps.linux-velox-cache.outputs.cache-primary-key }}
 
       - name: Build required Lance C FFI
         uses: ./.github/actions/run-native-step
@@ -221,6 +256,22 @@ jobs:
           command: |
             cmake --build build --target all
 
+      # Keep compiler results after a successful build even if qualification fails later.
+      # Cache content never replaces this run's catalogue, JNI or CTest gates.
+      - name: Save completed Linux Native compiler results
+        if: success() && runner.os == 'Linux' && steps.native-cmake-build.outcome == 'success' && steps.linux-compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.linux-compiler-cache.outputs.cache-primary-key }}
+
+      - name: Save completed macOS Native compiler results
+        if: success() && runner.os == 'macOS' && steps.native-cmake-build.outcome == 'success' && steps.macos-native-compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.macos-native-compiler-cache.outputs.cache-primary-key }}
+
       # Retain actual current-source catalogue bytes before any later comparison
       # can stop the job. This is evidence, not an automatic golden update.
       - name: Capture actual Native function catalogue
@@ -250,18 +301,12 @@ jobs:
           retention-days: 14
 
       - name: Compare the unmodified Native catalogue with the checkout contract
+        id: native-catalogue-compare
         shell: bash
         run: |
           java -cp "$(cat "$RUNNER_TEMP/native-java-fixture/classpath.txt")" \
             org.pangrova.testing.testkit.function.ActualNativeCatalogue \
             "$RUNNER_TEMP/native-catalogue/actual-native-catalogue.bin"
-
-      - name: Save completed macOS Native compiler results
-        if: runner.os == 'macOS' && steps.macos-native-compiler-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/ccache
-          key: ${{ steps.macos-native-compiler-cache.outputs.cache-primary-key }}
 
       - name: Report native link inputs
         if: failure() && steps.native-cmake-build.outcome == 'failure'
@@ -273,10 +318,6 @@ jobs:
           if [[ -f build/build.ninja ]]; then
             ninja -C build -t commands "$NATIVE_LIBRARY" | tail -n 1
           fi
-
-      - name: Report compiler cache usage
-        run: ccache --show-stats || true
-        working-directory: pangrova-worker-native
 
       - name: Enforce native layout and JNI boundary
         run: ./.pangrova/scripts/check-native-boundaries.sh
@@ -298,6 +339,52 @@ jobs:
           command: |
             python3 bin/run-native-tests.py --prepared-java "$RUNNER_TEMP/native-java-fixture" \
               -- --output-junit test-results.xml
+
+      - name: Report Native cache and phase evidence
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          LINUX_ARCHIVES: ${{ steps.linux-archives-cache.outputs.cache-hit }}
+          LINUX_PREFIX: ${{ steps.linux-prefix-cache.outputs.cache-hit }}
+          LINUX_VELOX: ${{ steps.linux-velox-cache.outputs.cache-hit }}
+          LINUX_COMPILER: ${{ steps.linux-compiler-cache.outputs.cache-hit }}
+          MACOS_COMPILER: ${{ steps.macos-native-compiler-cache.outputs.cache-hit }}
+          NATIVE_SETUP: ${{ steps.native-setup.outcome }}
+          NATIVE_BUILD: ${{ steps.native-cmake-build.outcome }}
+          NATIVE_CATALOGUE: ${{ steps.native-catalogue-compare.outcome }}
+          NATIVE_TESTS: ${{ steps.native-tests.outcome }}
+        run: |
+          cache_status() {
+            case "$1" in
+              true) printf 'exact hit' ;;
+              false) printf 'prefix match' ;;
+              *) printf 'no match' ;;
+            esac
+          }
+          {
+            echo '### Native cache and phase evidence'
+            echo '| Step | Result |'
+            echo '|---|---|'
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              printf '| Dependency archive cache | %s |\n' "$(cache_status "$LINUX_ARCHIVES")"
+              printf '| Dependency prefix cache | %s |\n' "$(cache_status "$LINUX_PREFIX")"
+              printf '| Velox build cache | %s |\n' "$(cache_status "$LINUX_VELOX")"
+              printf '| Compiler cache | %s |\n' "$(cache_status "$LINUX_COMPILER")"
+            else
+              printf '| Compiler cache | %s |\n' "$(cache_status "$MACOS_COMPILER")"
+            fi
+            printf '| Native setup | %s |\n' "${NATIVE_SETUP:-not started}"
+            printf '| CMake build | %s |\n' "${NATIVE_BUILD:-not started}"
+            printf '| Native catalogue comparison | %s |\n' "${NATIVE_CATALOGUE:-not started}"
+            printf '| CTest | %s |\n' "${NATIVE_TESTS:-not started}"
+            echo
+            if command -v ccache >/dev/null && [[ -d "$HOME/.cache/ccache" ]]; then
+              echo 'Compiler cache counters (may include restored history):'
+              echo '~~~text'
+              ccache --show-stats || true
+              echo '~~~'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload native test results
         if: always()

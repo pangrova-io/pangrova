@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -182,34 +183,68 @@ fi
         self.assertNotIn("install flex\n", trace)
         self.assertNotIn("ripgrep", trace)
 
-    def test_macos_compiler_cache_is_installed_and_exported(self):
-        self.executable(self.bin / "brew", """
-printf '%s\\n' "$*" >> "$TRACE"
-if [ "$*" = "install ccache" ]; then
-    printf '#!/bin/sh\\nprintf "ccache 4\\\\n"\\n' > "$HOME/bin/ccache"
-    chmod +x "$HOME/bin/ccache"
-fi
+    def macos_cache_fixture(self, failure=""):
+        archive = self.root / "release.tar.gz"
+        release = self.root / "release/ccache"
+        self.executable(release, 'printf "ccache version %s\n" "$CCACHE_FIXTURE_VERSION"')
+        with tarfile.open(archive, "w:gz") as fixture:
+            fixture.add(release, arcname="ccache-4.14.4-darwin/ccache")
+        self.executable(self.bin / "brew", 'echo "unexpected brew call" >> "$TRACE"; exit 1')
+        self.executable(self.bin / "curl", """
+printf 'download %s\n' "$*" >> "$TRACE"
+test "$CACHE_FAILURE" != download || exit 22
+while [ "$#" -gt 0 ] && [ "$1" != '--output' ]; do shift; done
+test "$#" -eq 2 || exit 1
+cp "$CCACHE_FIXTURE_ARCHIVE" "$2"
 """)
-        environment, _, trace = self.run_action("Provision compiler cache (macOS)", MACOS_CACHE_ACTION)
-        self.assertIn("install ccache", trace)
+        self.executable(self.bin / "shasum", """
+printf 'check %s\n' "$*" >> "$TRACE"
+test "$*" = '-a 256 --check --status' || exit 1
+read -r digest archive
+printf 'digest %s\n' "$digest" >> "$TRACE"
+test -f "$archive" && test "$CACHE_FAILURE" != checksum
+""")
+        self.executable(self.bin / "xcrun", """
+printf '%s\n' "$*" >> "$TRACE"
+test "$1 $2 $3 $4" = 'lipo -verify_arch x86_64 arm64' &&
+    test -x "$5" && test "$CACHE_FAILURE" != arch
+""")
+        paths = {kind: self.root / f"github-{kind}" for kind in ("env", "path")}
+        result = subprocess.run(
+            ["bash", "-e", "-c", action_script("Provision compiler cache (macOS)", MACOS_CACHE_ACTION)],
+            env=dict(self.env, RUNNER_TEMP=str(self.root), TRACE=str(self.root / "trace"), CACHE_FAILURE=failure,
+                     CCACHE_FIXTURE_ARCHIVE=str(archive),
+                     CCACHE_FIXTURE_VERSION="4.14.3" if failure == "version" else "4.14.4",
+                     GITHUB_ENV=str(paths["env"]), GITHUB_PATH=str(paths["path"])),
+            text=True, capture_output=True)
+        return result, paths
+
+    def test_macos_compiler_cache_installs_only_the_verified_release(self):
+        self.executable(self.bin / "ccache", 'echo "unexpected PATH ccache" >> "$TRACE"; exit 1')
+        result, paths = self.macos_cache_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        trace = (self.root / "trace").read_text()
+        self.assertIn("https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz", trace)
+        self.assertIn("digest de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72", trace)
+        self.assertIn("lipo -verify_arch x86_64 arm64", trace)
+        self.assertNotIn("unexpected", trace)
+        tool_dir = Path(paths["path"].read_text().strip())
+        self.assertTrue(os.access(tool_dir / "ccache", os.X_OK))
+        self.assertFalse((tool_dir / "ccache.tar.gz").exists())
+        environment = paths["env"].read_text()
         self.assertIn(f"CCACHE_DIR={self.root}/.cache/ccache", environment)
         self.assertIn("CCACHE_COMPILERCHECK=content", environment)
-        self.assertIn("CMAKE_CXX_COMPILER_LAUNCHER=ccache", environment)
-        self.assertIn("CMAKE_C_COMPILER_LAUNCHER=ccache", environment)
-
-    def test_macos_compiler_cache_reuses_working_binary(self):
-        self.executable(self.bin / "ccache", 'printf "%s\\n" "$*" >> "$TRACE"')
-        self.executable(self.bin / "brew", 'exit 1')
-        environment, _, trace = self.run_action("Provision compiler cache (macOS)", MACOS_CACHE_ACTION)
-        self.assertIn("--version", trace)
         self.assertIn("CCACHE_MAXSIZE=3G", environment)
+        self.assertIn(f"CMAKE_CXX_COMPILER_LAUNCHER={tool_dir}/ccache", environment)
+        self.assertIn(f"CMAKE_C_COMPILER_LAUNCHER={tool_dir}/ccache", environment)
 
-    def test_macos_compiler_cache_install_failure_is_not_ignored(self):
-        self.executable(self.bin / "brew", "exit 1")
-        env = dict(self.env, GITHUB_ENV=str(self.root / "github-env"))
-        result = subprocess.run(["bash", "-e", "-c", action_script("Provision compiler cache (macOS)", MACOS_CACHE_ACTION)],
-                                env=env, text=True, capture_output=True)
-        self.assertNotEqual(result.returncode, 0)
+    def test_macos_compiler_cache_failure_never_exports_a_launcher(self):
+        for failure in ("download", "checksum", "arch", "version"):
+            with self.subTest(failure=failure):
+                result, paths = self.macos_cache_fixture(failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(paths["env"].exists())
+                self.assertFalse(paths["path"].exists())
 
     def test_macos_action_installs_bison_when_only_the_system_version_exists(self):
         self.macos_tooling(bison_installed=False)

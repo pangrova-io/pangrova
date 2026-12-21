@@ -901,6 +901,93 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('inputs.name', sanitizer_caches['Cache compiler results'])
         self.assertIn('-asan-deps-', self._cache_steps(asan_deps)['Cache compiler results'])
 
+    def test_native_cache_saves_are_bound_to_their_completed_stage(self):
+        native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
+        cache = self._cache_steps(native)
+        dependency_saves = ('Save Linux dependency archives', 'Save Linux native dependency prefixes',
+                            'Save Linux Velox build layer')
+        compiler_saves = ('Save completed Linux Native compiler results', 'Save completed macOS Native compiler results')
+        steps = (
+            ('Cache dependency archives', dependency_saves[0], 'linux-archives-cache', 'Linux', 'native-setup'),
+            ('Cache native dependency prefixes', dependency_saves[1], 'linux-prefix-cache', 'Linux', 'native-setup'),
+            ('Cache Velox build layer', dependency_saves[2], 'linux-velox-cache', 'Linux', 'native-setup'),
+            ('Cache compiler results', compiler_saves[0], 'linux-compiler-cache', 'Linux', 'native-cmake-build'),
+            ('Restore macOS Native compiler results', compiler_saves[1], 'macos-native-compiler-cache',
+             'macOS', 'native-cmake-build'),
+        )
+        for restore, save, cache_id, os_name, stage in steps:
+            with self.subTest(save=save):
+                self.assertIn('uses: actions/cache/restore@v6', cache[restore])
+                self.assertIn(f'id: {cache_id}\n', cache[restore])
+                self.assertIn('uses: actions/cache/save@v6', cache[save])
+                self.assertIn(f"if: success() && runner.os == '{os_name}' && steps.{stage}.outcome == 'success'",
+                              cache[save])
+                self.assertIn(f"steps.{cache_id}.outputs.cache-hit != 'true'", cache[save])
+                self.assertIn(f"key: ${{{{ steps.{cache_id}.outputs.cache-primary-key }}}}", cache[save])
+                path_pattern = r'(?m)^          path: ([\s\S]*?)^          key:'
+                self.assertEqual(re.search(path_pattern, cache[restore]).group(1),
+                                 re.search(path_pattern, cache[save]).group(1))
+                self.assertNotIn('always()', cache[save])
+        for name in dependency_saves:
+            self.assertLess(native.index('name: Setup native build environment'), native.index(f'name: {name}'))
+            self.assertLess(native.index(f'name: {name}'), native.index('name: Build required Lance C FFI'))
+        for name in compiler_saves:
+            self.assertLess(native.index('name: CMake build'), native.index(f'name: {name}'))
+            self.assertLess(native.index(f'name: {name}'),
+                            native.index('name: Compare the unmodified Native catalogue with the checkout contract'))
+        self.assertIn('CCACHE_COMPILERCHECK: content', native)
+        self.assertIn('pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-',
+                      cache['Cache compiler results'])
+
+    def test_native_cache_admission_on_success_failure_and_fork(self):
+        native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
+        cache = self._cache_steps(native)
+        dependency = 'Save Linux Velox build layer'
+        compilers = ('Save completed Linux Native compiler results', 'Save completed macOS Native compiler results')
+        # A minimal evaluator for the actual four-factor step predicates, not a substitute for hosted cache I/O.
+        def admitted(name, runner, status, outcomes, hit):
+            condition = re.search(r'(?m)^        if: (.+)$', cache[name]).group(1)
+            match = re.fullmatch(
+                r"success\(\) && runner\.os == '([^']+)' && steps\.([-\w]+)\.outcome == 'success'"
+                r" && steps\.([-\w]+)\.outputs\.cache-hit != 'true'", condition)
+            self.assertIsNotNone(match, condition)
+            os_name, stage, cache_id = match.groups()
+            return status and runner == os_name and outcomes[stage] == 'success' and hit.get(cache_id) != 'true'
+
+        complete = {'native-setup': 'success', 'native-cmake-build': 'success'}
+        setup_failed = {'native-setup': 'failure', 'native-cmake-build': 'skipped'}
+        compile_failed = {'native-setup': 'success', 'native-cmake-build': 'failure'}
+        self.assertTrue(admitted(dependency, 'Linux', True, complete, {}))
+        self.assertFalse(admitted(dependency, 'Linux', False, setup_failed, {}))
+        self.assertFalse(admitted(dependency, 'Linux', True, complete, {'linux-velox-cache': 'true'}))
+        for name, runner in zip(compilers, ('Linux', 'macOS'), strict=True):
+            self.assertTrue(admitted(name, runner, True, complete, {}))
+            self.assertFalse(admitted(name, runner, False, compile_failed, {}))
+            self.assertFalse(admitted(name, 'Windows', True, complete, {}))
+            # Comparison/CTest outcomes are intentionally not inputs: publication already occurred.
+            self.assertNotRegex(cache[name].split('        uses:', 1)[0],
+                                r'native-catalogue|native-tests|pull_request_target')
+        ci = (WORKFLOWS / 'ci.yml').read_text()
+        header = ci.split('\njobs:', 1)[0]
+        self.assertIn('\n  pull_request:\n', header)
+        self.assertNotIn('pull_request_target', header)
+        self.assertNotIn('packages: write', native)
+        self.assertNotIn('cache-mode:', native)
+        self.assertIn('persist-credentials: false', native)
+        self.assertIn('actions: read', header)
+
+    def test_trusted_native_warmup_tracks_cache_inputs_without_pr_writers(self):
+        baseline = (WORKFLOWS / 'native-deps-baseline.yml').read_text()
+        triggers = baseline.split('\npermissions:', 1)[0]
+        for path in ('pangrova-worker-native/dependency-versions.txt', 'pangrova-worker-native/patches/**',
+                     'pangrova-worker-native/bin/**', '.github/actions/setup-native-build/**',
+                     '.github/actions/setup-macos-native-cache/**', 'pangrova-protocol/tools/function-contracts/**',
+                     'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json'):
+            self.assertIn(f"      - '{path}'", triggers)
+        self.assertIn('branches: [main]', triggers)
+        self.assertNotIn('pull_request', triggers)
+        self.assertIn('CCACHE_COMPILERCHECK: content', baseline)
+
     def test_native_platform_stage_names_do_not_depend_on_skipped_input_evaluation(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         platform_workflow = (ROOT / '.github/workflows/native-platform.yml').read_text()
