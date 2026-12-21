@@ -54,9 +54,17 @@ WORKDIR /workspace
 # Source edits must not rebuild all third-party libraries. Cache only dependency
 # sources/builds; the installed archives remain in the resulting image layer.
 COPY pangrova-worker-native/bin/setup-native-build-env.sh /workspace/pangrova-worker-native/bin/setup-native-build-env.sh
+COPY pangrova-worker-native/cmake/dependency-checks/re2/ /workspace/pangrova-worker-native/cmake/dependency-checks/re2/
+RUN --mount=type=cache,id=pangrova-native-deps-${TARGETARCH},target=/tmp/pangrova-native-build,sharing=locked \
+    SKIP_VELOX=1 pangrova-worker-native/bin/setup-native-build-env.sh
+COPY deploy/docker/build-static-system-deps.sh /workspace/build-static-system-deps.sh
+COPY pangrova-worker-native/jni_exported_symbols.map /workspace/pangrova-worker-native/jni_exported_symbols.map
+RUN bash /workspace/build-static-system-deps.sh /workspace/pangrova-worker-native/jni_exported_symbols.map /opt/pangrova-system-sources
+
+# Velox patches and function-contract inputs affect the Velox build, not the
+# protobuf/gRPC/RE2 prefix or the Ubuntu static package rebuild above.
 COPY pangrova-worker-native/bin/apply-velox-patches.sh /workspace/pangrova-worker-native/bin/apply-velox-patches.sh
 COPY pangrova-worker-native/bin/record-function-provenance.sh /workspace/pangrova-worker-native/bin/record-function-provenance.sh
-COPY pangrova-worker-native/cmake/dependency-checks/re2/ /workspace/pangrova-worker-native/cmake/dependency-checks/re2/
 COPY pangrova-worker-native/tools/function-contracts/FunctionGenerationIdentity.cpp /workspace/pangrova-worker-native/tools/function-contracts/FunctionGenerationIdentity.cpp
 COPY pangrova-worker-native/bin/materialize-velox-patch.py /workspace/pangrova-worker-native/bin/
 COPY pangrova-worker-native/patches/velox-runtime.json pangrova-worker-native/patches/velox-runtime-*.patch /workspace/pangrova-worker-native/patches/
@@ -70,11 +78,6 @@ COPY pangrova-protocol/tools/function-contracts/type_formula.py /workspace/pangr
 COPY pangrova-protocol/tools/function-contracts/registration_catalog.py /workspace/pangrova-protocol/tools/function-contracts/registration_catalog.py
 COPY pangrova-protocol/tools/function-contracts/scalar_implementations.py /workspace/pangrova-protocol/tools/function-contracts/scalar_implementations.py
 COPY pangrova-protocol/src/main/resources/function-contracts/execution-selection.json /workspace/pangrova-protocol/src/main/resources/function-contracts/execution-selection.json
-RUN --mount=type=cache,id=pangrova-native-deps-${TARGETARCH},target=/tmp/pangrova-native-build,sharing=locked \
-    SKIP_VELOX=1 pangrova-worker-native/bin/setup-native-build-env.sh
-COPY deploy/docker/build-static-system-deps.sh /workspace/build-static-system-deps.sh
-COPY pangrova-worker-native/jni_exported_symbols.map /workspace/pangrova-worker-native/jni_exported_symbols.map
-RUN bash /workspace/build-static-system-deps.sh /workspace/pangrova-worker-native/jni_exported_symbols.map /opt/pangrova-system-sources
 COPY pangrova-worker-native/patches/velox-codeload-archives.patch /workspace/pangrova-worker-native/patches/velox-codeload-archives.patch
 COPY pangrova-worker-native/patches/velox-verified-dependency-archives.patch /workspace/pangrova-worker-native/patches/velox-verified-dependency-archives.patch
 COPY pangrova-worker-native/dependency-versions.txt /workspace/pangrova-worker-native/dependency-versions.txt

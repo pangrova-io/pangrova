@@ -52,5 +52,33 @@ def validate(cold, warm):
         print(f"{name}: cold {cold_state}; warm {warm_state or 'not emitted (terminal cache hit)'}")
 
 
+def validate_change(cold, changed):
+    for name in ("system-protobuf-grpc", "static-system", "velox"):
+        cold_cmd, cold_state = unique(cold, name, LAYERS[name])
+        cmd, state = unique(changed, name, LAYERS[name])
+        if name == "velox":
+            if cold_cmd is not None or cmd is None or not state.startswith("DONE "):
+                raise ValueError("Velox: expected absent in prefix, executed after perturbation")
+            print(f"{name}: {state}")
+            continue
+        if cold_cmd is None or not cold_state.startswith("DONE "):
+            raise ValueError(f"{name}: missing genuinely executed prefix layer")
+        if name == "system-protobuf-grpc" and cmd is None:
+            # The cached static layer closes this same-stage predecessor chain.
+            # Its own log entry may be elided by BuildKit.
+            print(f"{name}: not emitted (requires cached static-system descendant)")
+            continue
+        expected = state is not None and state == "CACHED"
+        if cmd != cold_cmd or not expected:
+            raise ValueError(f"{name}: unexpected cache behavior under Velox-only source change")
+        print(f"{name}: {state}")
+
+
 if __name__ == "__main__":
-    validate(completed_steps(sys.argv[1]), completed_steps(sys.argv[2]))
+    prior, after = map(completed_steps, sys.argv[2:])
+    if sys.argv[1] == "pair":
+        validate(prior, after)
+    elif sys.argv[1] == "invalidation":
+        validate_change(prior, after)
+    else:
+        raise ValueError("Expected pair or invalidation")
