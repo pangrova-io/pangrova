@@ -188,6 +188,54 @@ TEST(ExactSourceIdentityTest, RejectsStrippedOrChangedReceiptAndUnsupportedReadS
   EXPECT_THROW(split::requireExactSourceIdentity(changed), std::invalid_argument);
 }
 
+void checkScalarHintOnAcceptedPaimon(const DataSplit& submitted) {
+  auto selected = submitted;
+  auto* hint = selected.mutable_file_detail()->add_index_eval_hints();
+  hint->set_data_file_path(submitted.opaque_location());
+  hint->set_index_id("1eb51c6f-76ef-42a6-9288-68c59af0ef6d");
+  hint->set_index_type("BTREE");
+  hint->set_generation(2);
+  hint->set_index_root_uri("s3://session-test/wh/indexes");
+  hint->set_index_size_bytes(123);
+  hint->set_index_sha256(std::string(32, 'h'));
+  hint->mutable_predicate()->set_column("id");
+  hint->mutable_predicate()->mutable_equal_to()->mutable_value()->set_int64_value(7);
+  auto* receipt = hint->mutable_original_revision();
+  receipt->set_provider(ExactObjectRevisionRef::PROVIDER_S3);
+  receipt->set_scope_sha256(std::string(32, 'i'));
+  receipt->set_size_bytes(123);
+  receipt->set_version_id("original-index-version");
+  // The file hash is the SHA-256 prefix of the immutable SDK corpus row s3-1-1.pb's data URI.
+  const auto prefix = "wh/indexes/v3/lake/db/docs/" + hint->index_id();
+  const std::string suffix = "/e6d8e704-c064-42dc-acf8-1bc68ea85211/a294928fc174ff0b3b7cec6263a2037e.idx";
+  auto setPath = [&](const std::string& key) {
+    receipt->set_object_key(key);
+    hint->set_index_file_path("s3://session-test/" + key);
+  };
+  setPath(prefix + "/g0" + suffix);
+  EXPECT_EQ(split::requireExactSourceIdentity(selected).read_name, submitted.split_id());
+  EXPECT_EQ(split::inspectPaimonExactSourceIdentity(selected), submitted.split_id());
+  for (const auto& component : {"/g3", "/g00", "/g-1", "/../g1"}) {
+    setPath(prefix + component + suffix);
+    EXPECT_THROW(split::requireExactSourceIdentity(selected), std::invalid_argument);
+  }
+  setPath(prefix + "/g0" + suffix + ".idx");
+  EXPECT_THROW(split::requireExactSourceIdentity(selected), std::invalid_argument);
+  setPath(prefix + "/g2" + suffix);
+  hint->set_data_file_path(submitted.opaque_location() + ".other");
+  EXPECT_THROW(split::requireExactSourceIdentity(selected), std::invalid_argument);
+  hint->set_data_file_path(submitted.opaque_location());
+  receipt->set_version_id("null");
+  EXPECT_THROW(split::requireExactSourceIdentity(selected), std::invalid_argument);
+  receipt->set_version_id("original-index-version");
+  receipt->set_scope_sha256(submitted.exact_source_revision().scope_sha256());
+  EXPECT_THROW(split::requireExactSourceIdentity(selected), std::invalid_argument);
+  receipt->set_scope_sha256(std::string(32, 'i'));
+  EXPECT_EQ(split::requireExactSourceIdentity(selected).read_name, submitted.split_id());
+  selected.mutable_file_detail()->mutable_paimon()->set_needs_merge(true);
+  EXPECT_THROW(split::requireExactSourceIdentity(selected), std::invalid_argument);
+}
+
 TEST(ExactSourceIdentityTest, InspectsActualPaimonRetainedSdkDescriptorsWithoutAdmittingReaders) {
   const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
       "resources" / "paimon" / "exact-source-sdk-2.1.1.tsv";
@@ -237,6 +285,7 @@ TEST(ExactSourceIdentityTest, InspectsActualPaimonRetainedSdkDescriptorsWithoutA
       const auto admitted = split::requireExactSourceIdentity(submitted);
       EXPECT_EQ(admitted.table_root, submitted.paimon_exact_table_root());
       EXPECT_EQ(admitted.provider_version, receipt.version_id());
+      checkScalarHintOnAcceptedPaimon(submitted);
       submitted.set_paimon_exact_table_root("s3://session-test/wh/db");
       EXPECT_THROW(split::requireExactSourceIdentity(submitted), std::invalid_argument);
     }

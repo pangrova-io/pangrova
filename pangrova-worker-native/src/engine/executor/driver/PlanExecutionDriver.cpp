@@ -189,6 +189,7 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   }
   if (cancelled_.load()) return nullptr;
   auto runnerConfig = makeRunnerConfig(config_, converter, execution->spillPolicy);
+  runnerConfig.read_budget = execution->artifactContext->read_budget;
   if (std::any_of(config_.splits.begin(), config_.splits.end(),
           [](const auto& split) { return static_cast<bool>(split.selected_lance); })) {
     if (config_.deadline_epoch_ms <= 0 || config_.resource_limit.max_object_store_read_bytes <= 0 ||

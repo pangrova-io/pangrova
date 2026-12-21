@@ -148,6 +148,13 @@ final class PaimonScalarIndexAssertions {
         }
     }
 
+    static void requirePruning(IndependentLocalProcesses processes, String queryId, Map<String, List<Long>> keys,
+            long id) {
+        long expected = keys.values().stream().filter(values -> !values.contains(id)).count();
+        assertThat(expected).isPositive().isLessThan(keys.size());
+        ScalarIndexReadAssertions.requireCounts(processes, queryId, keys.size(), expected);
+    }
+
     static void verifyBtree(Artifact artifact, byte[] bytes, List<Long> keys) {
         assertThat(bytes).hasSize(Math.toIntExact(artifact.revision().sizeBytes()));
         assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(artifact.checksum());

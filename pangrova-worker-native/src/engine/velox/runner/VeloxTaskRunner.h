@@ -48,6 +48,7 @@ class ResultPayloadQueue;
 }
 
 namespace pangrova::lance { class SelectedLanceTaskFactory; }
+namespace pangrova::resource { class TaskObjectReadBudget; }
 
 namespace pangrova::velox {
 
@@ -69,6 +70,7 @@ struct VeloxTaskRunnerConfig {
   std::string dependency_version_hash;
   std::string trace_id;
   int64_t deadline_epoch_ms = 0;
+  std::shared_ptr<resource::TaskObjectReadBudget> read_budget;
   int32_t max_provider_concurrency = 0;
   int64_t max_provider_items = 0;
   int64_t max_provider_attempts = 0;

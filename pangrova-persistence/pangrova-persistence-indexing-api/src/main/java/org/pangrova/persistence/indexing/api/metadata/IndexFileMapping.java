@@ -1,8 +1,13 @@
 package org.pangrova.persistence.indexing.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
 
 import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Tracks the mapping between a data file and its corresponding index file.
@@ -21,6 +26,9 @@ import java.time.Instant;
  * @param sequenceNum     ordering sequence within a snapshot
  * @param createdAt       creation timestamp
  * @param lastVerifiedAt  epoch millis of last GC verification scan
+ * @param originalRevision immutable object version, supplied only for qualified remote query selections
+ * @param catalogIncarnation catalog deployment owning the selected object
+ * @param catalogRevision catalog revision owning the selected object
  */
 @Experimental
 public record IndexFileMapping(
@@ -34,12 +42,35 @@ public record IndexFileMapping(
         String snapshotToken,
         long sequenceNum,
         Instant createdAt,
-        long lastVerifiedAt) {
+        long lastVerifiedAt,
+        Optional<ExactObjectRevision> originalRevision,
+        String catalogIncarnation,
+        long catalogRevision) {
+
+    /** Local artifacts and lifecycle metadata do not confer remote read authority. */
+    public IndexFileMapping(String indexId, String dataFilePath, String indexFilePath, long rowCount,
+            long indexSizeBytes, String checksum, int generation, String snapshotToken, long sequenceNum,
+            Instant createdAt, long lastVerifiedAt) {
+        this(indexId, dataFilePath, indexFilePath, rowCount, indexSizeBytes, checksum, generation, snapshotToken,
+                sequenceNum, createdAt, lastVerifiedAt, Optional.empty(), "", 0);
+    }
 
     public IndexFileMapping {
         requireIdentities(indexId, dataFilePath, indexFilePath);
         requireCounts(rowCount, indexSizeBytes, generation, sequenceNum, lastVerifiedAt);
         requireChecksum(checksum);
+        Objects.requireNonNull(catalogIncarnation, "catalogIncarnation");
+        if (originalRevision.isPresent()) {
+            var original = originalRevision.orElseThrow();
+            if (catalogIncarnation.isBlank() || catalogRevision <= 0 || indexSizeBytes <= 0
+                    || original.provider() != StorageType.S3
+                    || !original.matchesArtifact(StorageObjectScope.canonical("s3", indexFilePath),
+                            indexSizeBytes, original.versionId())) {
+                throw new IllegalArgumentException("Scalar index selection differs from its original revision");
+            }
+        } else if (!catalogIncarnation.isEmpty() || catalogRevision != 0) {
+            throw new IllegalArgumentException("Partial scalar index deployment");
+        }
         if (createdAt == null) {
             throw new IllegalArgumentException("createdAt must not be null");
         }

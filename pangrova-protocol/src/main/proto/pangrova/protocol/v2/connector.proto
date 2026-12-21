@@ -111,6 +111,11 @@ message IndexEvalHintDetail {
   IndexPredicate predicate = 6;
   uint64 index_size_bytes = 7;
   bytes index_sha256 = 8; // 32 bytes, over the entire published index artifact.
+  // Required together for a remote scalar artifact. The enclosing split owns
+  // the catalog binding. The root is a strict child of that warehouse and
+  // uses the scalar index profile, independent of the source file's scope.
+  ExactObjectRevisionRef original_revision = 9;
+  string index_root_uri = 10;
 }
 
 message ColumnStatistics {

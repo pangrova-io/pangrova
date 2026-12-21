@@ -8,7 +8,7 @@
 #include "pangrova_fs_ffi.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
-namespace pangrova::split { struct ExactSourceIdentity; }
+namespace pangrova::split { struct ExactSourceIdentity; struct ExactSourceReadContext; }
 
 namespace pangrova::resource {
 
@@ -23,6 +23,11 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
     const split::ExactSourceIdentity& source,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
+// A scalar index is a dependent object of one admitted source, with its own
+// retained root and scope. Its ordinal refers to the original sealed split.
+std::unique_ptr<ScopedObjectVersionReader> openScopedS3ScalarIndexReader(
+    const split::ExactSourceReadContext& context, int ordinal, const std::string& tenant);
 
 struct S3VersionReaderCloser {
   void operator()(PangrovaFsVersionReader* reader) const noexcept { pangrova_fs_version_reader_close(reader); }

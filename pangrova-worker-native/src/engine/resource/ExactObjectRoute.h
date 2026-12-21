@@ -31,7 +31,8 @@ enum class ExactObjectRouteProfile {
   OrdinarySource, IcebergWarehouse, PaimonRetainedSource, ArtifactGeneration, ManagedSource,
   IcebergExternalRead,
   PaimonExternalRead,
-  LanceExternalRead
+  LanceExternalRead,
+  ScalarIndex
 };
 
 struct ExactObjectRouteIdentity {

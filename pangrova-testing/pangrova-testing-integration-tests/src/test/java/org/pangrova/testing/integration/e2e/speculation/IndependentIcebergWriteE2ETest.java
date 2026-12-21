@@ -283,19 +283,25 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                         return;
                     }
                     verifySql(sql, "", 7L, 9L);
-                    sql.execute("INSERT INTO lake.db.docs VALUES (11)");
+                    // Both files span 8, so Iceberg min/max pushdown cannot account for the HASH skip.
+                    boolean indexed = fleet == Fleet.INDEX;
+                    sql.execute(indexed ? "INSERT INTO lake.db.docs VALUES (8), (11)"
+                            : "INSERT INTO lake.db.docs VALUES (11)");
+                    Long[] secondRows = indexed ? new Long[] {7L, 8L, 9L, 11L} : new Long[] {7L, 9L, 11L};
                     var second = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
                     assertThat(second.identity().sequence()).isEqualTo(2);
                     if (fleet == Fleet.ICEBERG) {
                         verifyMetadata(sql, first.identity().snapshot(), second.identity().snapshot());
                     }
-                    verifySdk(endpoint, catalog.properties(), second, 7L, 9L, 11L);
-                    verifySql(sql, "", 7L, 9L, 11L);
+                    var secondFiles = verifySdk(endpoint, catalog.properties(), second, secondRows);
+                    verifySql(sql, "", secondRows);
                     verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
-                    if (fleet == Fleet.INDEX) {
+                    if (indexed) {
+                        assertThat(secondFiles).hasSize(2);
                         var source = reads.parent(catalog.deployment(), key, OptionalLong.empty());
                         var pins = new IcebergScalarCompactionAssertions(db, sql);
                         var before = pins.build("idx_before", "HASH", second.identity().snapshot());
+                        verifyIndexedRead(processes, sql, secondFiles.size(), 1);
                         var run = compact(sql, 2, 1);
                         verifyCompaction(db, source.controlTableId(), run, 1);
                         var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
@@ -304,12 +310,14 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                         assertThat(compacted).isNotEqualTo(before);
                         pins.verify("idx_before", before, second.identity().snapshot());
                         pins.verify("idx_after", compacted, after.identity().snapshot());
-                        verifySql(sql, "", 7L, 9L, 11L);
-                        verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), 7L, 9L, 11L);
+                        verifySql(sql, "", secondRows);
+                        verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), secondRows);
                         sql.execute("DROP INDEX idx_before ON lake.db.docs");
                         pins.verify("idx_after", compacted, after.identity().snapshot());
-                        verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), 7L, 9L, 11L);
-                        verifySdk(endpoint, catalog.properties(), after, 7L, 9L, 11L);
+                        verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), secondRows);
+                        var rewritten = verifySdk(endpoint, catalog.properties(), after, secondRows);
+                        assertThat(rewritten).hasSize(1);
+                        verifyIndexedRead(processes, sql, rewritten.size(), 0);
                         return;
                     }
                     sql.execute("INSERT OVERWRITE lake.db.docs VALUES (17), (19)");
@@ -620,6 +628,17 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             assertThat(rows.getLong(1)).isEqualTo(second);
             assertThat(rows.next()).isFalse();
         }
+    }
+
+    private static void verifyIndexedRead(IndependentLocalProcesses processes, java.sql.Statement sql,
+            int files, int skipped) throws Exception {
+        try (var rows = sql.executeQuery("SELECT id FROM lake.db.docs WHERE id=8")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(8L);
+            assertThat(rows.next()).isFalse();
+        }
+        var query = sql.unwrap(PangrovaStatement.class).lastAcceptedSubmission().orElseThrow().queryId();
+        ScalarIndexReadAssertions.requireCounts(processes, query, files, skipped);
     }
 
     private static void verifySql(java.sql.Statement sql, String version, Long... expected) throws Exception {

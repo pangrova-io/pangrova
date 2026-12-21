@@ -765,7 +765,12 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                         .versionId(revision.versionId()).range("bytes=0-" + (revision.sizeBytes() - 1)));
                 assertThat(object.response().versionId()).isEqualTo(revision.versionId());
                 PaimonScalarIndexAssertions.verifyBtree(artifact, object.asByteArray(), keys.get(entry.getKey()));
+                var replacement = objects.putObject(r -> r.bucket(root.profile().bucket()).key(revision.objectKey()),
+                        software.amazon.awssdk.core.sync.RequestBody.fromString("unrelated newer object"));
+                assertThat(replacement.versionId()).isNotBlank().isNotEqualTo(revision.versionId());
             }
+            var read = processes.query("SELECT payload FROM " + TABLE + " WHERE id=9", FLIGHT);
+            PaimonScalarIndexAssertions.requirePruning(processes, read.queryId(), keys, 9L);
             try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                 try (var rows = sql.executeQuery("SELECT payload FROM " + TABLE + " WHERE id=9 ORDER BY payload")) {
                     for (long value : List.of(9L, 25L)) {

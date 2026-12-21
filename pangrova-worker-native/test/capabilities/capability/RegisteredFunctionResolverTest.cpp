@@ -43,8 +43,7 @@ TEST(RegisteredFunctionResolverTest, OwnedScalarBucketsFollowTheStableLiveRegist
   const std::vector<TypePtr> cases{TINYINT(), BIGINT(), DOUBLE(), DECIMAL(12, 3)};
   for (const auto& type : cases) {
     SCOPED_TRACE(type->toString());
-    std::vector<TypePtr> coercions;
-    const auto liveExact = exec::simpleFunctions().resolveFunction("abs", {type}, false, coercions);
+    const auto liveExact = exec::simpleFunctions().resolveFunction("abs", {type});
     const auto ownedExact = owned->bindScalar("abs", {type});
     ASSERT_TRUE(liveExact);
     ASSERT_TRUE(ownedExact);

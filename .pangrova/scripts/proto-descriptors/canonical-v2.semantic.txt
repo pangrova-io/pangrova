@@ -2256,6 +2256,8 @@ file {
     field { name: "predicate" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.IndexPredicate" json_name: "predicate" }
     field { name: "index_size_bytes" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "indexSizeBytes" }
     field { name: "index_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "indexSha256" }
+    field { name: "original_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "originalRevision" }
+    field { name: "index_root_uri" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexRootUri" }
   }
   message_type {
     name: "ColumnStatistics"

@@ -816,6 +816,21 @@ paths use their own durable artifact formats.
 
 ## Scalar file-pruning query path
 
+On managed S3, a scalar hint for an ordinary Iceberg or append-only Paimon
+scan needs two independently scoped object versions. The source receipt
+identifies the data file. The active index mapping must match the artifact
+receipt, tenant, catalog incarnation and revision, data path, size and
+checksum. Only whole Parquet files without delete or merge dependencies
+qualify. A hint cannot turn an external registration, an OSS build, or a
+primary-key merge into an authorized S3 scan.
+
+The Worker validates the index root under the authorized warehouse and
+recomputes its storage scope separately from the table root. The Native
+reader uses the recorded version ID under the task's read budget and
+deadline. It never retries the current object at the same key. Index
+evidence is optional for planning. A malformed version binding attached to
+an exact scan is rejected before storage access.
+
 Predicate analysis retains the selected immutable index descriptor. The ordinary
 query dispatch path derives its snapshot from the already admitted
 `ConnectorReadSelection`, not the optional time-travel override map. The typed

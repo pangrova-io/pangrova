@@ -192,8 +192,7 @@ TEST(FunctionRegistryOwnedSnapshotTest, EqualPriorityDistinctSimpleOverloadsHave
     // bigint. The old unordered bucket traversal could choose either marker.
     EXPECT_TRUE(first.signature()->argumentTypeAt(0).baseName().starts_with("__user_T"));
     EXPECT_EQ(second.signature()->argumentTypeAt(0).baseName(), "bigint");
-    std::vector<TypePtr> coercions;
-    const auto live = exec::simpleFunctions().resolveFunction(name, tie, false, coercions);
+    const auto live = exec::simpleFunctions().resolveFunction(name, tie);
     const auto owned = snapshot->bindScalar(name, tie);
     ASSERT_TRUE(live);
     ASSERT_TRUE(owned);
@@ -230,12 +229,10 @@ TEST(FunctionRegistryOwnedSnapshotTest, EqualPriorityDistinctSimpleOverloadsHave
       const auto candidates = exactCandidates(arguments);
       ASSERT_EQ(count, candidates.size());
       EXPECT_EQ(registered[winner], candidates.front());
-      std::vector<TypePtr> noCoercions;
-      const auto exactLive = exec::simpleFunctions().resolveFunction(name, arguments, false, noCoercions);
+      const auto exactLive = exec::simpleFunctions().resolveFunction(name, arguments);
       const auto exactOwned = snapshot->bindScalar(name, arguments);
       ASSERT_TRUE(exactLive);
       ASSERT_TRUE(exactOwned);
-      EXPECT_TRUE(noCoercions.empty());
       EXPECT_EQ(exactLive->toDebugString(), registered[winner]->getMetadata().toDebugString());
       EXPECT_EQ(exactOwned->implementation.simple, registered[winner]);
 
@@ -243,12 +240,13 @@ TEST(FunctionRegistryOwnedSnapshotTest, EqualPriorityDistinctSimpleOverloadsHave
       EXPECT_EQ(execute(plan, nullptr, 0, false), (std::vector<int64_t>(3, marker)));
       EXPECT_EQ(execute(plan, snapshot), (std::vector<int64_t>(3, marker)));
     }
-    const std::vector<TypePtr> unbound{VARCHAR(), VARCHAR()};
-    EXPECT_TRUE(exactCandidates(unbound).empty());
-    std::vector<TypePtr> noCoercions;
-    EXPECT_FALSE(exec::simpleFunctions().resolveFunction(name, unbound, false, noCoercions));
-    EXPECT_TRUE(noCoercions.empty());
-    EXPECT_FALSE(snapshot->bindScalar(name, unbound));
+    // The public exact resolver must also reject a match requiring INTEGER to BIGINT widening.
+    for (const auto& firstType : std::vector<TypePtr>{VARCHAR(), INTEGER()}) {
+      const std::vector<TypePtr> unbound{firstType, VARCHAR()};
+      EXPECT_TRUE(exactCandidates(unbound).empty());
+      EXPECT_FALSE(exec::simpleFunctions().resolveFunction(name, unbound));
+      EXPECT_FALSE(snapshot->bindScalar(name, unbound));
+    }
   }
 }
 
@@ -623,7 +621,7 @@ TEST(FunctionRegistryOwnedSnapshotTest, ColumnStatsExecutionRetainsRetiredAggreg
   ASSERT_NE(input, nullptr);
   core::QueryConfig config(
       std::unordered_map<std::string, std::string>{
-          {"require_function_registry_snapshot", requireOwner ? "true" : "false"}}, admitted);
+          {"require_function_registry_snapshot", "true"}}, admitted);
   const auto query = core::QueryCtx::create(pangrova::jni::globalExecutor().get(), std::move(config));
   const auto pool = query->pool()->addLeafChild("owned-column-stats");
   ASSERT_TRUE(pool->trackUsage());

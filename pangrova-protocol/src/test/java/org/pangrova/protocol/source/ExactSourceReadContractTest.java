@@ -7,6 +7,8 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.indexing.api.evaluation.SplitIndexEvalResult;
+import org.pangrova.protocol.index.IndexEvalHintProtoCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
@@ -22,6 +24,7 @@ import org.pangrova.protocol.v2.SystemTableSplitDetail;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergReadMode;
 import org.pangrova.protocol.v2.IcebergSplitDetail;
+import org.pangrova.protocol.v2.IndexEvalHintDetail;
 import org.pangrova.protocol.v2.LsmLevelDetail;
 import org.pangrova.protocol.v2.PaimonChangelogProducer;
 import org.pangrova.protocol.v2.PaimonMergeEngine;
@@ -187,6 +190,82 @@ class ExactSourceReadContractTest {
         assertThatThrownBy(() -> DataSplitProtoCodec.requireStableSplitId(rootOnly)).hasMessageContaining("lacks");
         assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(rootOnly))
                 .hasMessageContaining("lacks");
+    }
+
+    @Test
+    void managedScalarHintsBindTheOriginalIndexAndPreserveBothDataIdentities() {
+        String root = "s3://bucket/warehouse";
+        var receipt = revision(StorageType.S3, "version-a");
+        var hint = acceptedIndex();
+        for (var exact : List.of(ExactSourceReadContract.attachIceberg(split(URI), receipt, root),
+                ExactSourceReadContract.attachPaimon(paimonSplit(), receipt, root))) {
+            assertThat(ExactSourceReadContract.indexPruningFilePaths(exact)).containsExactly(URI);
+            var selected = withIndex(exact, hint);
+            var hints = IndexEvalHintProtoCodec.extractHints(selected);
+            assertThat(hints).singleElement().satisfies(value ->
+                    assertThat(value.originalRevision()).contains(ObjectRevisionCodec.decode(hint.getOriginalRevision())));
+            var result = new SplitIndexEvalResult(Map.of(), Map.of(URI, hints));
+            assertThat(IndexEvalHintProtoCodec.withHints(exact, result)).isEqualTo(selected);
+            var rebound = exact.toBuilder().setCatalog(exact.getCatalog().toBuilder()
+                    .setCatalogIncarnationId("recreated")).build();
+            assertThatThrownBy(() -> IndexEvalHintProtoCodec.withHints(rebound, result))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("catalog");
+            assertThatThrownBy(() -> IndexEvalHintProtoCodec.withHints(selected, result))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("previously bound");
+            assertThat(DataSplitProtoCodec.requireStableSplitId(selected)).isEqualTo(exact.getSplitId());
+            assertThat(ExactSourceReadContract.require(selected)).isEqualTo(receipt);
+            ExactSourceReadContract.requireTaskReaderSupported(selected, TaskKind.TASK_KIND_READ);
+            assertThatThrownBy(() -> ExactSourceReadContract.requireTaskReaderSupported(selected,
+                    TaskKind.TASK_KIND_WRITE)).isInstanceOf(IllegalArgumentException.class);
+            var artifact = hint.getOriginalRevision();
+            for (var changed : List.of(hint.toBuilder().clearOriginalRevision(),
+                    hint.toBuilder().clearIndexRootUri(), hint.toBuilder().clearPredicate(),
+                    hint.toBuilder().setDataFilePath(URI + ".other"),
+                    hint.toBuilder().setIndexRootUri(root + "/other"),
+                    hint.toBuilder().setIndexId("b4007adc-7633-4be7-9038-68936900bccf"),
+                    hint.toBuilder().setIndexSizeBytes(32), hint.toBuilder().clearIndexSha256(),
+                    hint.toBuilder().setOriginalRevision(artifact.toBuilder().setVersionId("null")),
+                    hint.toBuilder().setOriginalRevision(artifact.toBuilder().setScopeSha256(
+                            exact.getExactSourceRevision().getScopeSha256())))) {
+                assertThatThrownBy(() -> ExactSourceReadContract.require(withIndex(exact, changed.build())))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            for (var rewritten : List.of("/g3/", "/g00/", "/../")) {
+                var bad = hint.toBuilder().setIndexFilePath(hint.getIndexFilePath().replace("/g0/", rewritten))
+                        .setOriginalRevision(artifact.toBuilder()
+                                .setObjectKey(artifact.getObjectKey().replace("/g0/", rewritten))).build();
+                assertThatThrownBy(() -> ExactSourceReadContract.require(withIndex(exact, bad)))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        }
+        var oss = ExactSourceReadContract.attachIceberg(split(URI.replace("s3:", "oss:")),
+                revision(StorageType.OSS, "original"), root.replace("s3:", "oss:"));
+        assertThat(ExactSourceReadContract.indexPruningFilePaths(oss)).isEmpty();
+        assertThatThrownBy(() -> ExactSourceReadContract.require(withIndex(oss, hint)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> DataSplitProtoCodec.requireStableSplitId(withIndex(split(URI), hint)))
+                .hasMessageContaining("lacks its exact");
+        var unbound = ExactSourceReadContract.attach(split(URI), receipt);
+        assertThat(ExactSourceReadContract.indexPruningFilePaths(unbound)).isEmpty();
+        assertThatThrownBy(() -> ExactSourceReadContract.require(withIndex(unbound, hint)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static DataSplit withIndex(DataSplit data, IndexEvalHintDetail hint) {
+        return data.toBuilder().setFileDetail(data.getFileDetail().toBuilder().addIndexEvalHints(hint)).build();
+    }
+
+    private static IndexEvalHintDetail acceptedIndex() {
+        var index = "1eb51c6f-76ef-42a6-9288-68c59af0ef6d";
+        var key = "warehouse/indexes/v3/lake/db/records/" + index + "/g0/e6d8e704-c064-42dc-acf8-1bc68ea85211/"
+                + org.pangrova.common.crypto.Sha256Digests.sha256Hex(URI).substring(0, 32) + ".idx";
+        var artifact = new ExactObjectRevision(StorageType.S3, "b".repeat(64), key, "idx-v1", 123);
+        var hint = IndexEvalHintDetail.newBuilder().setIndexId(index).setIndexType("BTREE").setGeneration(2)
+                .setIndexFilePath("s3://bucket/" + key).setIndexRootUri("s3://bucket/warehouse/indexes")
+                .setOriginalRevision(ObjectRevisionCodec.encode(artifact)).setIndexSizeBytes(artifact.sizeBytes())
+                .setIndexSha256(ByteString.copyFrom(new byte[32])).setDataFilePath(URI);
+        hint.getPredicateBuilder().setColumn("id").getEqualToBuilder().getValueBuilder().setInt64Value(7);
+        return hint.build();
     }
 
     @Test

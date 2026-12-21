@@ -865,7 +865,8 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
     for (const auto& split_config : override->second) {
       bool index_evaluated = false;
       if (!index::IndexHintFilter::shouldKeepTypedSplit(
-              split_config.index_hints.get(), split_config.file_path, &index_evaluated)) {
+              split_config.index_hints.get(), split_config.file_path, &index_evaluated,
+              {split_config.exact_source.get(), config_.read_budget, config_.max_memory_bytes})) {
         ++index_split_total;
         ++index_split_skipped;
         continue;
@@ -893,7 +894,8 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
     if (splitConfig.selected_lance) continue;  // Exact original occurrence above.
     bool index_evaluated = false;
     if (!index::IndexHintFilter::shouldKeepTypedSplit(
-            splitConfig.index_hints.get(), splitConfig.file_path, &index_evaluated)) {
+            splitConfig.index_hints.get(), splitConfig.file_path, &index_evaluated,
+            {splitConfig.exact_source.get(), config_.read_budget, config_.max_memory_bytes})) {
       ++index_split_total;
       ++index_split_skipped;
       continue;

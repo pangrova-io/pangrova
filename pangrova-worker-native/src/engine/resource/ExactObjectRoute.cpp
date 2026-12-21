@@ -41,6 +41,7 @@ std::string_view profileName(ExactObjectRouteProfile profile) {
     case ExactObjectRouteProfile::IcebergWarehouse: return "iceberg-warehouse";
     case ExactObjectRouteProfile::PaimonRetainedSource: return "paimon-retained-source-v1";
     case ExactObjectRouteProfile::ArtifactGeneration: return "artifact-generation-v2";
+    case ExactObjectRouteProfile::ScalarIndex: return "scalar-index";
     case ExactObjectRouteProfile::ManagedSource: return "managed-source-v2";
     case ExactObjectRouteProfile::LanceExternalRead: return "lance-external-observation-v1";
     case ExactObjectRouteProfile::PaimonExternalRead:
@@ -586,11 +587,15 @@ ExactObjectRoute requireRetainedExactObjectRoute(const ExactObjectRevisionRef& o
       || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
       || fingerprint.algorithm() != Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
       || !known(fingerprint)
-      || (profile != ExactObjectRouteProfile::ArtifactGeneration && profile != ExactObjectRouteProfile::ManagedSource)
+      || (profile != ExactObjectRouteProfile::ArtifactGeneration && profile != ExactObjectRouteProfile::ManagedSource
+          && profile != ExactObjectRouteProfile::ScalarIndex)
       || root.empty() || root.size() > 8192) {
     throw std::invalid_argument("Invalid exact retained object authority");
   }
   const auto catalogBytes = catalog.SerializeAsString();
+  if (profile == ExactObjectRouteProfile::ScalarIndex && original.provider() != ExactObjectRevisionRef::PROVIDER_S3) {
+    throw std::invalid_argument("Scalar index requires an admitted exact S3 source");
+  }
   return requireExactObjectRoute({original.provider(), uri, original.object_key(),
       original.scope_sha256(), catalogBytes, root, profile}, storage, tenant);
 }

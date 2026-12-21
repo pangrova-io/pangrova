@@ -1,6 +1,19 @@
 package org.pangrova.indexing.pruning;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectScope;
+import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.IcebergReadMode;
+import org.pangrova.protocol.v2.IcebergSplitDetail;
 import org.pangrova.connector.api.index.predicate.CompositeEqual;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.OrPredicate;
@@ -28,6 +41,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
@@ -105,6 +119,69 @@ class IndexSplitFilterContractTest {
                 assertThat(evaluated.evalResult().hintsForFile(path)).hasSize(n < 80 ? 1 : 0);
             }
         }
+    }
+
+    @Test
+    void remoteHintsRequireTheSelectedPublicationVersionAndCatalog() {
+        var hint = hint(List.of("value"), new EqualTo("value", 7L));
+        var source = exactIceberg(StorageType.S3);
+        String path = source.indexPruningFilePaths().get(0);
+        String artifact = "s3://bucket/wh/index.idx";
+        var revision = new ExactObjectRevision(StorageType.S3, "b".repeat(64), "wh/index.idx", "v1", 256);
+        var mapped = new IndexFileMapping(hint.indexId(), path, artifact, 1, 256, "a".repeat(64), 0, "1", 0,
+                Instant.EPOCH, 0, Optional.of(revision), "original", 2);
+        var evaluated = (IndexEvaluatedSplit) remoteSelection(source, hint, mapped);
+        var issued = evaluated.evalResult().hintsForFile(path).get(0);
+        assertThat(issued.originalRevision()).contains(revision);
+        assertThat(issued.catalogIncarnation()).isEqualTo("original");
+        assertThat(issued.catalogRevision()).isEqualTo(2);
+        var changed = new IndexFileMapping(hint.indexId(), path, artifact, 1, 256, mapped.checksum(), 0, "1", 0,
+                Instant.EPOCH, 0, Optional.of(revision), "replacement", 2);
+        assertThat(remoteSelection(source, hint, changed)).isSameAs(source);
+        var unknown = new IndexFileMapping(hint.indexId(), path, artifact, 1, 256, mapped.checksum(), 0, "1", 0,
+                Instant.EPOCH, 0);
+        assertThat(remoteSelection(source, hint, unknown)).isSameAs(source);
+        assertThat(exactIceberg(StorageType.OSS).indexPruningFilePaths()).isEmpty();
+    }
+
+    private static ConnectorSplit remoteSelection(ConnectorSplit source, IndexHint hint, IndexFileMapping mapping) {
+        var scope = new ObjectScope("tenant", "lake", "raw", "original", 2);
+        var selected = new IndexFileSelection(0, "1", "source", IndexType.BTREE, Optional.of(scope));
+        var metadata = (IndexMetadataStore) Proxy.newProxyInstance(IndexMetadataStore.class.getClassLoader(),
+                new Class<?>[] {IndexMetadataStore.class}, (proxy, method, arguments) -> {
+                    assertThat(method.getName()).isEqualTo("batchGetIndexArtifacts");
+                    assertThat(arguments[0]).isEqualTo(Map.of(hint.indexId(), selected));
+                    return Map.of(hint.indexId(), Map.of(mapping.dataFilePath(), mapping));
+                });
+        try (var filter = new IndexSplitFilter(metadata, new IndexEvalConfig(null, 5000, 8))) {
+            return filter.filterSplits(List.of(source), List.of(hint), "lake", null, "1", "source", Map.of(), 0)
+                    .get(0);
+        }
+    }
+
+    private static CanonicalConnectorSplit exactIceberg(StorageType provider) {
+        String root = provider.name().toLowerCase(java.util.Locale.ROOT) + "://bucket/wh/data";
+        String path = root + "/file.parquet";
+        var file = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "iceberg", "lake.raw.items", "1", path, path, 0, 64, Map.of(),
+                FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                        .setIceberg(IcebergSplitDetail.newBuilder()
+                                .setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                                .setSnapshotId(1).setDataFileSizeBytes(64)).build()));
+        var raw = file.toBuilder().setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+                .setCatalogIncarnationId("original").setCatalogRevision(2).setConnectorProvider("iceberg")
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32]))).build();
+        var revision = new ExactObjectRevision(provider, "c".repeat(64), "wh/data/file.parquet", "original", 64);
+        var original = ExactSourceReadContract.attachIceberg(raw, revision, root);
+        return new CanonicalConnectorSplit() {
+            @Override public org.pangrova.protocol.v2.DataSplit toDataSplit() {
+                return original;
+            }
+
+            @Override public List<String> indexPruningFilePaths() {
+                return ExactSourceReadContract.indexPruningFilePaths(original);
+            }
+        };
     }
 
     @Test

@@ -16,6 +16,7 @@ import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
+import org.pangrova.protocol.v2.TaskKind;
 
 import java.util.HexFormat;
 import java.util.Map;
@@ -159,6 +160,31 @@ public final class WorkerStorageRevisionScope {
                 credentials(settings.getAccessKey(), settings.getSecretKey(), settings.getSecurityToken()));
         verify(scope, location);
         return location;
+    }
+
+    /** A source receipt does not grant access to a separate index namespace. */
+    static void requireScalarHints(TaskKind kind, DataSplit split, ObjectStoreExecutionBinding storage) {
+        if (!split.hasExactSourceRevision()) {
+            for (var hint : split.getFileDetail().getIndexEvalHintsList()) {
+                if (hint.hasOriginalRevision() || !hint.getIndexRootUri().isEmpty()
+                        || org.pangrova.common.file.StorageObjectScope.remoteProvider(hint.getIndexFilePath())
+                                .isPresent()) {
+                    throw new SecurityException("A remote scalar index requires its original source binding");
+                }
+            }
+            return;
+        }
+        if (kind != TaskKind.TASK_KIND_READ || !split.getCatalog().equals(storage.getCatalog())
+                || !storage.hasS3() || storage.hasOss()) {
+            throw new SecurityException("Scalar index requires the original read task and S3 deployment");
+        }
+        ExactSourceReadContract.require(split);
+        for (var hint : split.getFileDetail().getIndexEvalHintsList()) {
+            NativeStorageScopeResolver.requireLocation(storage, hint.getIndexRootUri());
+            var scope = hint.getOriginalRevision().getScopeSha256();
+            requireQualifiedS3(scope, storage);
+            verify(scope, location("scalar-index", hint.getIndexRootUri(), storage, Map.of()));
+        }
     }
 
     /** Private source-file qualification uses the same pure route, never a new provider client or latest HEAD. */

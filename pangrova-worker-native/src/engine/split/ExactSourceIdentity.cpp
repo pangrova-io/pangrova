@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -528,9 +529,91 @@ std::vector<ExactSourceIdentity> requirePaimonMorMembers(const DataSplit& split)
   }
   return members;
 }
+bool canonicalIndexUuid(std::string_view id) {
+  if (id.size() != 36) return false;
+  for (size_t i = 0; i < id.size(); ++i) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (id[i] != '-') return false;
+    } else if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[noreturn]] void invalidScalarHint() {
+  throw std::invalid_argument("Expected a scalar index revision on its exact managed data file");
+}
+
+// A scalar artifact is independently versioned. Its route is checked again against
+// the live task binding before I/O. It never replaces the original data identity.
+DataSplit requireScalarOriginal(const DataSplit& split) {
+  const auto& detail = split.file_detail();
+  const auto& source = split.exact_source_revision();
+  const auto s3 = ExactObjectRevisionRef::PROVIDER_S3;
+  if (!split.has_exact_source_revision() || source.provider() != s3 || split.has_external_iceberg_read() ||
+      split.has_external_paimon_read() || split.has_lance_exact_table_root() ||
+      split.has_iceberg_exact_table_root() == split.has_paimon_exact_table_root() ||
+      detail.file_format() != FILE_FORMAT_PARQUET) invalidScalarHint();
+  if (split.has_iceberg_exact_table_root()) {
+    if (!detail.has_iceberg() || !detail.iceberg().delete_files().empty() ||
+        detail.read_unit_case() != FileSplitDetail::READ_UNIT_NOT_SET) invalidScalarHint();
+  } else if (!detail.has_paimon() || detail.paimon().read_mode() != PAIMON_READ_MODE_APPEND) {
+    invalidScalarHint();
+  }
+
+  auto table = split.source_id();
+  if (std::count(table.begin(), table.end(), '.') != 2 || table.find('/') != std::string::npos ||
+      table.substr(0, table.find('.')) != split.catalog().catalog_name()) invalidScalarHint();
+  const auto schema = table.find('.') + 1;
+  const auto last = table.rfind('.');
+  if (javaBlank(table.substr(schema, last - schema)) || javaBlank(table.substr(last + 1))) invalidScalarHint();
+  std::replace(table.begin(), table.end(), '.', '/');
+  const auto& root = detail.index_eval_hints(0).index_root_uri();
+  const auto bucket = resource::requireExactObjectLocation(s3, split.opaque_location(), false).first;
+  if (resource::requireExactObjectLocation(s3, root, false).first != bucket) invalidScalarHint();
+  const auto prefix = root + "/v3/" + table + "/";
+  const auto suffix = "/" + hex(digest(split.opaque_location())).substr(0, 32) + ".idx";
+  for (const auto& hint : detail.index_eval_hints()) {
+    const auto& type = hint.index_type();
+    const auto& receipt = hint.original_revision();
+    const auto& path = hint.index_file_path();
+    const auto& predicate = hint.predicate();
+    if (!known(hint) || !known(predicate) || javaBlank(predicate.column()) ||
+        predicate.predicate_case() == IndexPredicate::PREDICATE_NOT_SET ||
+        (type != "BLOOM_FILTER" && type != "BTREE" && type != "NGRAM_BLOOM_FILTER" && type != "BITMAP" &&
+            type != "HASH") || hint.index_root_uri() != root || hint.data_file_path() != split.opaque_location() ||
+        hint.index_sha256().size() != 32 || hint.index_size_bytes() < 20 ||
+        hint.index_size_bytes() > 50ULL * 1024 * 1024 ||
+        !canonicalIndexUuid(hint.index_id()) || hint.generation() < 0 || !hint.has_original_revision() ||
+        !resource::validExactObjectRevisionEnvelope(receipt) || receipt.provider() != s3 ||
+        javaBlank(receipt.version_id()) || receipt.scope_sha256() == source.scope_sha256() ||
+        receipt.scope_sha256() != detail.index_eval_hints(0).original_revision().scope_sha256() ||
+        receipt.size_bytes() != hint.index_size_bytes() ||
+        resource::requireExactObjectLocation(s3, path, false).second != receipt.object_key()) invalidScalarHint();
+    const auto base = prefix + hint.index_id() + "/g";
+    if (!path.starts_with(base) || !path.ends_with(suffix)) invalidScalarHint();
+    const auto start = base.size();
+    const auto end = path.find('/', start);
+    if (end == std::string::npos || end <= start || end + 37 + suffix.size() != path.size() ||
+        !canonicalIndexUuid(std::string_view(path).substr(end + 1, 36))) invalidScalarHint();
+    int32_t physical = -1;
+    const auto parsed = std::from_chars(path.data() + start, path.data() + end, physical);
+    if (parsed.ec != std::errc{} || parsed.ptr != path.data() + end || physical < 0 ||
+        physical > hint.generation() || std::to_string(physical) != path.substr(start, end - start)) {
+      invalidScalarHint();
+    }
+  }
+  auto original = split;
+  original.mutable_file_detail()->clear_index_eval_hints();
+  return original;
+}
 }  // namespace
 
 ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
+  if (!split.file_detail().index_eval_hints().empty()) {
+    return requireExactSourceIdentity(requireScalarOriginal(split));
+  }
   if (split.has_paimon_exact_table_root()) {
     if (split.has_external_paimon_read()) {
       const auto& marker = split.external_paimon_read();
@@ -599,6 +682,9 @@ ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
 }
 
 std::string inspectPaimonExactSourceIdentity(const DataSplit& split) {
+  if (!split.file_detail().index_eval_hints().empty()) {
+    return inspectPaimonExactSourceIdentity(requireScalarOriginal(split));
+  }
   const auto& receipt = requireSourceReceipt(split, "paimon",
       "Exact source receipt requires its Paimon storage deployment");
   const auto& catalog = split.catalog();
@@ -702,7 +788,8 @@ namespace {
 ExactSourceIdentity inspectIcebergDeleteCandidate(const DataSplit& original, bool mixed) {
   const auto& iceberg = original.file_detail().iceberg();
   if (!original.has_iceberg_exact_table_root() || original.has_paimon_exact_table_root() ||
-      original.has_lance_exact_table_root() || iceberg.delete_files().empty()) {
+      original.has_lance_exact_table_root() || !original.file_detail().index_eval_hints().empty() ||
+      iceberg.delete_files().empty()) {
     throw std::invalid_argument("Expected a sealed Iceberg equality candidate");
   }
   const auto& receipt = requireSourceReceipt(original, "iceberg", "Invalid Iceberg equality base receipt");

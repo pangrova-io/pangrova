@@ -3072,6 +3072,21 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       if (inserted) found->second = s3ReadConfig(storage);
       parsed.file_system_config = found->second;
     }
+    for (const auto& hint : detail.index_eval_hints()) {
+      if (!hint.has_original_revision() && hint.index_root_uri().empty()) continue;
+      if (!parsed.exact_source || !parsed.exact_source->storage || originalAdmissionDigest.size() != 32 ||
+          request.task_kind() != proto::TASK_KIND_READ || request.execution_options().has_write() ||
+          request.deadline_epoch_ms() <= 0 || request.resource_grant().native_memory_bytes() <= 0 ||
+          request.resource_grant().object_store_read_bytes() <= 0 ||
+          !split.has_exact_source_revision() || split.exact_source_revision().provider() !=
+              proto::ExactObjectRevisionRef::PROVIDER_S3 || detail.has_system_table() ||
+          hint.data_file_path() != parsed.file_path || hint.original_revision().size_bytes() != hint.index_size_bytes()) {
+        throw std::invalid_argument("Remote scalar index requires a sealed exact S3 read and its original grant");
+      }
+      (void)resource::requireRetainedExactObjectRoute(hint.original_revision(), hint.index_file_path(),
+          split.catalog(), hint.index_root_uri(), resource::ExactObjectRouteProfile::ScalarIndex,
+          *parsed.exact_source->storage, request.security().tenant_id());
+    }
     if (parsed.file_format == split::FileFormatType::LANCE) {
       const auto partition_key = split.source_id() + '\0' + split.source_snapshot() + '\0' +
           split.opaque_location() + '\0' + (detail.has_scan_partition()

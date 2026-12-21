@@ -58,6 +58,7 @@ import org.pangrova.config.YamlConfigLoader;
 import org.pangrova.config.constants.ConnectorOptions;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 public class ReleaseRoleConfigurationProbe {
     public static void main(String[] args) throws Exception {
         String role = args[0];
@@ -73,7 +74,8 @@ public class ReleaseRoleConfigurationProbe {
         var processRoles = role.equals("standalone") ? List.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER)
                 : List.of(ConnectorRole.valueOf(role.toUpperCase(Locale.ROOT)));
         for (var processRole : processRoles) {
-            try (var inventory = ConnectorPluginInventory.open(loader, processRole, selected)) {
+            try (var inventory = ConnectorPluginInventory.open(loader, processRole, selected,
+                    ConnectorServiceContracts.INSTANCE)) {
                 for (int index = 2; index < args.length; index++) {
                     String connector = args[index];
                     var factory = inventory.registry().require(connector);

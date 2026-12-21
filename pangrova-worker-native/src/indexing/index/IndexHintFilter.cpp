@@ -10,8 +10,11 @@
 #include "indexing/index/FileIndexFilter.h"
 #include "indexing/index/MembershipIndexReader.h"
 #include "engine/observability/PangrovaLog.h"
+#include "engine/resource/ScopedVersionReadLease.h"
+#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "engine/split/ExactSourceIdentity.h"
 #include "pangrova/protocol/v2/connector.pb.h"
-#include "engine/split/PathUtils.h"
+#include "engine/split/LocalFileUri.h"
 #include "velox/common/file/File.h"
 #include "velox/common/file/FileSystems.h"
 
@@ -46,26 +49,69 @@ uint32_t crc32(const unsigned char* bytes, size_t length) {
   return ~crc;
 }
 
-std::string readIndexArtifact(const proto::IndexEvalHintDetail& hint) {
+std::string readOriginalIndex(const proto::IndexEvalHintDetail& hint, size_t ordinal,
+    const ScalarIndexReadContext& context) {
+  using namespace pangrova::resource;
+  const auto* source = context.source;
+  const auto& budget = context.budget;
+  const auto length = hint.index_size_bytes();
+  if (!source || !source->storage || !budget || budget->tenantId().empty() ||
+      !source->deadline_epoch_ms || context.maximum_memory_bytes <= 0 ||
+      length > static_cast<uint64_t>(context.maximum_memory_bytes) ||
+      length > budget->admittedReadBytes() - budget->requestedBytes() ||
+      ordinal >= static_cast<size_t>(source->split.file_detail().index_eval_hints_size()) ||
+      source->split.file_detail().index_eval_hints(static_cast<int>(ordinal)).SerializeAsString() !=
+          hint.SerializeAsString() ||
+      hint.data_file_path() != source->split.opaque_location() ||
+      hint.original_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 ||
+      hint.original_revision().size_bytes() != length) {
+    return {};
+  }
+  // One task-owned cumulative grant. Only the joined range reservations
+  // charge bytes, including failed backend calls.
+  const auto deadline = budget->exactReadDeadline(source->deadline_epoch_ms);
+  const auto until = deadline ? deadline->callDeadline() : std::nullopt;
+  if (!until) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  auto lease = std::make_shared<StorageReadLease>(budget, *until, 1, kExactReadRangeBytes);
+  auto reader = ScopedVersionReadLease::openRetained(hint.original_revision(), lease,
+      source->deadline_epoch_ms, *until, [&](const auto&) {
+        return openScopedS3ScalarIndexReader(*source, static_cast<int>(ordinal), budget->tenantId());
+      });
+  std::string bytes(length, '\0');
+  forEachBoundedReadRange(0, length, [&](uint64_t offset, uint64_t size) {
+    const auto status = reader.readAt(offset,
+        {reinterpret_cast<uint8_t*>(bytes.data()) + offset, static_cast<size_t>(size)}, *until);
+    if (status != RangeStatus::OK) throw ScopedRangeReadError(status);
+  });
+  reader.requireActive(*until);
+  return bytes;
+}
+
+std::string readLocalIndex(const std::string& uri, uint64_t length) {
+  const auto path = uri.starts_with("file:") ? split::decodeLocalFileUri(uri) : uri;
+  if (!path.starts_with('/') || path.starts_with("//") || path.find('\0') != std::string::npos) return {};
+  auto fs = facebook::velox::filesystems::getFileSystem(path, nullptr);
+  if (!fs) return {};
+  auto file = fs->openFileForRead(path);
+  if (file->size() != length) return {};
+  std::string bytes(length, '\0');
+  if (file->pread(0, length, bytes.data()).size() != length) return {};
+  return bytes;
+}
+
+std::string readIndexArtifact(const proto::IndexEvalHintDetail& hint, size_t ordinal,
+    const ScalarIndexReadContext& context) {
   const auto length = hint.index_size_bytes();
   if (length < kIndexHeaderBytes + kIndexTrailerBytes || length > kMaxIndexBytes ||
       hint.index_sha256().size() != SHA256_DIGEST_LENGTH) {
     return {};
   }
-  const auto path = split::normalizeToS3Uri(split::stripFilePrefix(hint.index_file_path()));
-  auto fs = facebook::velox::filesystems::getFileSystem(path, nullptr);
-  if (!fs) {
-    return {};
-  }
-  auto file = fs->openFileForRead(path);
-  if (file->size() != length) {
-    return {};
-  }
-  std::string bytes(length, '\0');
-  const auto read = file->pread(0, length, bytes.data());
+  auto bytes = context.source || hint.has_original_revision() || !hint.index_root_uri().empty()
+      ? readOriginalIndex(hint, ordinal, context)
+      : readLocalIndex(hint.index_file_path(), length);
   std::array<unsigned char, SHA256_DIGEST_LENGTH> sha256;
   unsigned int digestSize = 0;
-  if (read.size() != length ||
+  if (bytes.size() != length ||
       EVP_Digest(bytes.data(), bytes.size(), sha256.data(), &digestSize, EVP_sha256(), nullptr) != 1 ||
       digestSize != sha256.size() ||
       std::string_view(reinterpret_cast<const char*>(sha256.data()), digestSize) != hint.index_sha256()) {
@@ -180,12 +226,14 @@ bool bloomProvesAbsent(const proto::IndexPredicate& predicate,
 bool IndexHintFilter::shouldKeepTypedSplit(
     const std::vector<proto::IndexEvalHintDetail>* hints,
     const std::string& data_file_path,
-    bool* evaluated) {
+    bool* evaluated,
+    const ScalarIndexReadContext& context) {
   if (evaluated) {
     *evaluated = false;
   }
   if (!hints) return true;
-  for (const auto& hint : *hints) {
+  for (size_t ordinal = 0; ordinal < hints->size(); ++ordinal) {
+    const auto& hint = hints->at(ordinal);
     if (hint.data_file_path() != data_file_path ||
         (hint.index_type() != "BLOOM_FILTER" && hint.index_type() != "BTREE" &&
          hint.index_type() != "NGRAM_BLOOM_FILTER" && hint.index_type() != "BITMAP" &&
@@ -193,11 +241,18 @@ bool IndexHintFilter::shouldKeepTypedSplit(
         hint.index_file_path().empty() || !hint.has_predicate()) {
       continue;
     }
-    if (evaluated) {
-      *evaluated = true;
-    }
     try {
-      const auto bytes = readIndexArtifact(hint);
+      const auto bytes = readIndexArtifact(hint, ordinal, context);
+      if (bytes.empty()) continue;
+      if (context.source) {
+        const auto& budget = context.budget;
+        if (budget->stopped()) throw resource::ScopedRangeReadError(resource::RangeStatus::REVOKED);
+        const auto deadline = budget->requireExactReadDeadline(context.source->deadline_epoch_ms);
+        if (!deadline || !deadline->callDeadline()) {
+          throw resource::ScopedRangeReadError(resource::RangeStatus::DEADLINE);
+        }
+      }
+      if (evaluated) *evaluated = true;
       if (hint.index_type() == "BITMAP") {
         if (scalar::bitmapExcludes(indexPayload(bytes, 6), hint.predicate())) return false;
       } else if (hint.index_type() == "HASH") {
@@ -226,9 +281,12 @@ bool IndexHintFilter::shouldKeepTypedSplit(
           return false;
         }
       }
-    } catch (const std::exception& failure) {
-      PANGROVA_LOG_WARN << "event=native_index_artifact_read_failed file="
-                        << hint.index_file_path() << " error=" << failure.what();
+    } catch (const resource::ScopedRangeReadError& failure) {
+      if (failure.status() == resource::RangeStatus::REVOKED ||
+          failure.status() == resource::RangeStatus::DEADLINE) throw;
+      PANGROVA_LOG_WARN << "event=native_index_artifact_read_failed status=" << static_cast<int>(failure.status());
+    } catch (const std::exception&) {
+      PANGROVA_LOG_WARN << "event=native_index_artifact_read_failed";
       // Index I/O is advisory. Any inaccessible artifact retains the split.
     }
   }

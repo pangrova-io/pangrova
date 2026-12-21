@@ -4,6 +4,7 @@ import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.indexing.api.evaluation.CatalogIndexEvaluation;
+import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectScope;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
@@ -104,15 +105,22 @@ public final class IndexSplitFilter implements AutoCloseable {
                 .distinct().toList();
         long metadataStart = System.nanoTime();
         Map<String, IndexFileSelection> selections = new HashMap<>();
+        var deployment = IndexSplitSourceProof.originalCatalog(splits);
         for (IndexHint hint : indexHints) {
+            var index = hint.descriptor();
+            var scope = deployment.filter(catalog -> catalogName.equals(catalog.getCatalogName())
+                    && index.catalogName().equals(catalog.getCatalogName()))
+                    .map(catalog -> new ObjectScope(index.tenantId(), index.catalogName(), index.schemaName(),
+                            catalog.getCatalogIncarnationId(), catalog.getCatalogRevision()));
             var selection = new IndexFileSelection(
-                    hint.generation(), querySnapshotToken, sourceIdentity, hint.indexType());
+                    hint.generation(), querySnapshotToken, sourceIdentity, hint.indexType(), scope);
             var previous = selections.putIfAbsent(hint.indexId(), selection);
             if (previous != null && !previous.equals(selection)) {
                 throw new IllegalArgumentException("Conflicting generation selections for " + hint.indexId());
             }
         }
-        var indexFileMappings = metadataStore.batchGetIndexArtifacts(selections, dataFilePaths);
+        var indexFileMappings = selectedArtifacts(selections, metadataStore.batchGetIndexArtifacts(
+                selections, dataFilePaths));
         if (evalConfig.evalMetrics() != null) {
             evalConfig.evalMetrics().recordMetadataBatchLatency(
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - metadataStart));
@@ -129,9 +137,9 @@ public final class IndexSplitFilter implements AutoCloseable {
         if (effectiveHints.isEmpty()) {
             return splits;
         }
-        // Resolve NativeIndexEvaluator and capabilities ONCE
-        NativeIndexEvaluator nativeEvaluator = resolveNativeEvaluator(
-                catalogName, accessorResolver);
+        // Path-only L1 readers have no authority to open a versioned artifact.
+        NativeIndexEvaluator nativeEvaluator = deployment.isPresent() ? null
+                : resolveNativeEvaluator(catalogName, accessorResolver);
         List<NativeIndexCapability> nativeCapabilities = nativeEvaluator != null
                 ? resolveNativeCapabilities(catalogName, accessorResolver)
                 : List.of();
@@ -158,6 +166,30 @@ public final class IndexSplitFilter implements AutoCloseable {
         }
 
         return result;
+    }
+
+    private static Map<String, Map<String, IndexFileMapping>> selectedArtifacts(
+            Map<String, IndexFileSelection> selections, Map<String, Map<String, IndexFileMapping>> artifacts) {
+        var selected = new HashMap<String, Map<String, IndexFileMapping>>();
+        selections.forEach((id, selection) -> {
+            var files = new HashMap<String, IndexFileMapping>();
+            artifacts.getOrDefault(id, Map.of()).forEach((path, mapping) -> {
+                if (!mapping.indexId().equals(id) || !mapping.dataFilePath().equals(path)
+                        || mapping.generation() != selection.generation()) return;
+                if (mapping.originalRevision().isPresent()) {
+                    var deployment = selection.objectScope();
+                    if (deployment.isEmpty()
+                            || !deployment.orElseThrow().incarnation().equals(mapping.catalogIncarnation())
+                            || deployment.orElseThrow().revision() != mapping.catalogRevision()) return;
+                } else if (selection.objectScope().isPresent()
+                        || mapping.indexFilePath().contains("://") && !mapping.indexFilePath().startsWith("file://")) {
+                    return;
+                }
+                files.put(path, mapping);
+            });
+            if (!files.isEmpty()) selected.put(id, Map.copyOf(files));
+        });
+        return Map.copyOf(selected);
     }
 
     private boolean shouldParallelize(NativeIndexEvaluator evaluator) {
@@ -589,7 +621,8 @@ public final class IndexSplitFilter implements AutoCloseable {
         }
         return new IndexEvalHint(hint.indexId(), hint.indexType(),
                 hint.predicate(), mapping.indexFilePath(), mapping.generation(),
-                mapping.indexSizeBytes(), mapping.checksum());
+                mapping.indexSizeBytes(), mapping.checksum(), mapping.originalRevision(),
+                mapping.catalogIncarnation(), mapping.catalogRevision());
     }
 
     static boolean hasNativeBTreeContract(IndexHint hint) {

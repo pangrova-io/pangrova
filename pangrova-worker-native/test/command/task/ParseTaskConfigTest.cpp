@@ -21,7 +21,10 @@
 #include "engine/split/CopyFileCache.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/ExactSourceIdentityFixture.h"
+#include "engine/resource/ScopedObjectVersionReader.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/split/ExactSourceIdentity.h"
+#include "indexing/index/IndexHintFilter.h"
 #include "command/task/WorkerLocalCopyInput.h"
 #include "lance/LanceDatasetTestFixture.h"
 
@@ -945,6 +948,83 @@ TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBin
   settings->set_region("test-region");
   input->mutable_file_detail()->mutable_iceberg()->set_spec_id(2);
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
+}
+
+TEST(ParseTaskConfigTest, RetainedScalarIndexBindsIndependentScopeAndOriginalTaskReadGrant) {
+  auto request = validRequest();
+  addRetainedIcebergInput(request);
+  auto* input = request.mutable_splits(0);
+  auto* hint = input->mutable_file_detail()->add_index_eval_hints();
+  const std::string id = "159c876a-84c8-4049-b506-82f38ded608a";
+  // Retained g1 bytes may still be selected by the published g2 mapping.
+  const auto key = "indexes/v3/lake/db/records/" + id +
+      "/g1/0b6e6808-2b24-49db-9080-07b1b5458990/44f5ae6a42d64681a5132d17cead8ecc.idx";
+  hint->set_index_id(id);
+  hint->set_generation(2);
+  hint->set_index_type("HASH");
+  hint->set_data_file_path(input->opaque_location());
+  hint->set_index_root_uri("s3://bucket/indexes");
+  hint->set_index_file_path("s3://bucket/" + key);
+  hint->set_index_size_bytes(128);
+  hint->set_index_sha256(std::string(32, 'i'));
+  hint->mutable_predicate()->set_column("id");
+  hint->mutable_predicate()->mutable_equal_to()->mutable_value()->set_int64_value(17);
+  auto* revision = hint->mutable_original_revision();
+  revision->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
+  revision->set_scope_sha256(resource::test::fixture::unhex(
+      "00bb54c2b744eb44eb75b565cf53168a2f060172ccc6c7e91c83f42113a3d336"));
+  revision->set_object_key(key);
+  revision->set_size_bytes(128);
+  revision->set_version_id("index-original+1/=");
+
+  const auto admission = std::string(32, 'a');
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  request.mutable_resource_grant()->set_object_store_read_bytes(resource::test::fixture::kSize + 128);
+  EXPECT_THROW(taskConfigFromRequest(request), std::invalid_argument);
+  const auto parsed = taskConfigFromRequest(request, admission);
+  ASSERT_EQ(parsed.splits.size(), 1U);
+  const auto& scan = parsed.splits.front();
+  ASSERT_TRUE(scan.exact_source);
+  ASSERT_TRUE(scan.index_hints);
+  ASSERT_EQ(scan.index_hints->size(), 1U);
+  EXPECT_EQ(scan.index_hints->front().original_revision().version_id(), revision->version_id());
+  EXPECT_EQ(scan.exact_source->split.exact_source_revision().version_id(), "old+version/=");
+
+  // None of these refusals may open transport or charge another byte.
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(128, request.security().tenant_id());
+  auto context = *scan.exact_source;
+  bool evaluated = false;
+  auto keep = [&] {
+    return index::IndexHintFilter::shouldKeepTypedSplit(scan.index_hints.get(), scan.file_path, &evaluated,
+        {&context, budget, 1024});
+  };
+  { auto earlier = budget->begin(1); }
+  EXPECT_TRUE(keep());
+  EXPECT_FALSE(evaluated);
+  EXPECT_EQ(budget->requestedBytes(), 1U);
+  budget = std::make_shared<resource::TaskObjectReadBudget>(128, request.security().tenant_id());
+  budget->requestCancel();
+  EXPECT_THROW(keep(), resource::ScopedRangeReadError);
+  EXPECT_EQ(budget->requestedBytes(), 0U);
+  EXPECT_EQ(budget->activeReads(), 0U);
+  budget = std::make_shared<resource::TaskObjectReadBudget>(128, request.security().tenant_id());
+  context.deadline_epoch_ms = 1;
+  EXPECT_THROW(keep(), resource::ScopedRangeReadError);
+  EXPECT_EQ(budget->requestedBytes(), 0U);
+  EXPECT_EQ(budget->activeReads(), 0U);
+
+  const auto original = *revision;
+  revision->set_scope_sha256(std::string(32, 'x'));
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  *revision = original;
+  revision->set_provider(proto::ExactObjectRevisionRef::PROVIDER_OSS);
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  *revision = original;
+  hint->set_generation(0);
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  hint->set_generation(2);
+  request.mutable_worker_local_storage_bindings(0)->set_tenant_id("other");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
 }
 
 TEST(ParseTaskConfigTest, RetainedIcebergEqualityEvidenceDoesNotAdmitTheOrdinaryReader) {

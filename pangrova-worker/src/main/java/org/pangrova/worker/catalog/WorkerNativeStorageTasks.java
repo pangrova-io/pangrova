@@ -231,6 +231,9 @@ public final class WorkerNativeStorageTasks {
             CatalogControlLease lease, PhysicalProjection projection) {
         for (var split : request.getSplitsList()) {
             if (split.getCatalog().equals(catalog)) {
+                if (split.getFileDetail().getIndexEvalHintsCount() != 0) {
+                    WorkerStorageRevisionScope.requireScalarHints(request.getTaskKind(), split, lease.storageBinding());
+                }
                 if (PaimonAcceptedSnapshotReadContract.isCandidate(split)) {
                     requirePaimonMetadataLocation(request, split, lease);
                     continue;

@@ -338,6 +338,8 @@ public final class IcebergRetainedFileScan {
         @Override public long estimatedScanRows() { return source.estimatedScanRows(); }
         @Override public long estimatedScanBytes() { return source.estimatedScanBytes(); }
         @Override public List<String> dataFilePaths() { return source.dataFilePaths(); }
-        @Override public List<String> indexPruningFilePaths() { return List.of(); }
+        @Override public List<String> indexPruningFilePaths() {
+            return ExactSourceReadContract.indexPruningFilePaths(toDataSplit);
+        }
     }
 }

@@ -360,6 +360,13 @@ public final class ExactSourceReadContract {
         return revision;
     }
 
+    /** Only managed, independently visible whole-file reads can supply an exact scalar pruning key. */
+    public static List<String> indexPruningFilePaths(DataSplit split) {
+        if (!ExactScalarIndexHints.eligible(split)) return List.of();
+        require(split);
+        return List.of(split.getOpaqueLocation());
+    }
+
     /** Returns the admitted shape and version identity, without claiming the catalog retains that object. */
     public static ExactObjectRevision require(DataSplit split) {
         if (split.hasExternalPaimonRead()) {
@@ -372,8 +379,9 @@ public final class ExactSourceReadContract {
             throw new IllegalArgumentException("Source split lacks its exact immutable object revision");
         }
         var receipt = ObjectRevisionCodec.decode(split.getExactSourceRevision());
-        requireShape(split, receipt);
-        if (!split.getSplitId().startsWith(ID_PREFIX) || !Sha256Digests.equalSha256(identity(split, receipt),
+        var original = ExactScalarIndexHints.original(split);
+        requireShape(original, receipt);
+        if (!split.getSplitId().startsWith(ID_PREFIX) || !Sha256Digests.equalSha256(identity(original, receipt),
                 split.getSplitId().substring(ID_PREFIX.length()))) {
             throw new IllegalArgumentException("Exact source-file split identity differs from its original version");
         }
@@ -461,7 +469,8 @@ public final class ExactSourceReadContract {
         public ExactObjectRevision requireReceipt(DataSplit split) {
             var revision = require(split);
             var domain = PhysicalLocatorDomain.forFormat(format);
-            if (revision.provider() != provider || !scopeSha256.equals(revision.scopeSha256())
+            if (split.getFileDetail().getIndexEvalHintsCount() != 0
+                    || revision.provider() != provider || !scopeSha256.equals(revision.scopeSha256())
                     || !publicationScope(split).filter(
                             new PublicationScope(domain.format(), tableRoot)::equals).isPresent()) {
                 throw new IllegalArgumentException("Physical split differs from its qualified publication");
@@ -545,7 +554,9 @@ public final class ExactSourceReadContract {
                 || publicationRoot(split).isPresent() || split.hasExactSourceRevision()
                 || split.getSplitId().startsWith(ID_PREFIX)
                 || PaimonMergeExactSourceFileContract.hasMemberRevisions(split)
-                || PaimonMowExactSourceFileContract.hasSidecarRevision(split);
+                || PaimonMowExactSourceFileContract.hasSidecarRevision(split)
+                || split.getFileDetail().getIndexEvalHintsList().stream()
+                        .anyMatch(hint -> hint.hasOriginalRevision() || !hint.getIndexRootUri().isEmpty());
     }
 
     /** Exact selected partition metadata remains distinct from an ordinary unqualified Lance scan. */

@@ -553,7 +553,13 @@ public class NativeLibraryLoader {
 public enum ConnectorServiceContracts implements ConnectorServiceDiscovery { INSTANCE }
 """)
         source_for(role_type, "public enum ConnectorRole { COORDINATOR, WORKER }")
-        source_for(factory_type, "public interface ConnectorFactory { String getName(); }")
+        storage_contract = "org.pangrova.connector.api.metadata.ConnectorStorageContract"
+        source_for(storage_contract, "public record ConnectorStorageContract(String provider) {}")
+        source_for(factory_type, """import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+public interface ConnectorFactory {
+    String getName();
+    default ConnectorStorageContract storageContract() { return new ConnectorStorageContract(getName()); }
+}""")
         source_for(inventory_type, """import java.nio.file.Path;
 import java.util.Optional;
 import java.util.ServiceLoader;
@@ -646,8 +652,31 @@ public class ObjectStoreProviders {
                        f"public {storage_type} storageType() {{ return {storage_type}.{provider.upper()}; }} "
                        "public void close() { } }")
             filesystem_classes[provider] = (blob_class, object_class)
+        # The default archive fixture does not launch the private-role probe. Compile it
+        # against the same inventory contract so signature changes fail before packaging.
+        source_for("org.pangrova.config.YamlConfigLoader", """public class YamlConfigLoader {
+    public static java.nio.file.Path load(java.nio.file.Path path) { return path; }
+}""")
+        source_for("org.pangrova.config.PangrovaConfiguration", """public class PangrovaConfiguration {
+    public static java.nio.file.Path fromYamlWithEnvOverride(java.nio.file.Path path) { return path; }
+}""")
+        source_for("org.pangrova.config.constants.ConnectorOptions", """public class ConnectorOptions {
+    public static java.util.Optional<java.nio.file.Path> pluginDirectory(java.nio.file.Path path) {
+        return java.util.Optional.of(path);
+    }
+}""")
+        probe = java_sources / "ReleaseRoleConfigurationProbe.java"
+        probe.write_text(release.ROLE_CONFIGURATION_PROBE)
+        sources.append(probe)
         javac = str(Path(os.environ["JAVA_HOME"]) / "bin/javac") if os.environ.get("JAVA_HOME") else "javac"
         subprocess.run([javac, "-d", classes, *sources], check=True, timeout=60)
+        services = classes / "META-INF" / "services"
+        services.mkdir(parents=True)
+        (services / factory_type).write_text("\n".join(factory_classes.values()) + "\n")
+        java = str(Path(os.environ["JAVA_HOME"]) / "bin/java") if os.environ.get("JAVA_HOME") else "java"
+        plugins = self.root.resolve() / "lib" / "standalone" / "plugins"
+        subprocess.run([java, "-cp", classes, probe.stem, "standalone", plugins, *factory_classes],
+                       env=dict(os.environ, PANGROVA_HOME=str(self.root)), check=True, timeout=60)
         native_dir = self.root / "native"
         native_dir.mkdir()
         raw = native_dir / release.native_name(classifier)
@@ -671,7 +700,7 @@ public class ObjectStoreProviders {
         bundle = bundle_dir / f"pangrova-native-bundle-{VERSION}-{classifier}.jar"
         jar(bundle, "fixture.native", entries=[(native_member(classifier), raw)])
         common = self.root / "common-dependency.jar"
-        jar(common, "fixture.common", [role_type, factory_type, inventory_type, contract_type,
+        jar(common, "fixture.common", [role_type, factory_type, storage_contract, inventory_type, contract_type,
                                        contracts_type, storage_type, policy, classloader_factory])
         filesystem_api = self.root / f"pangrova-filesystem-api-{VERSION}.jar"
         jar(filesystem_api, "fixture.filesystem.api", [blob_factory, object_provider, object_providers])

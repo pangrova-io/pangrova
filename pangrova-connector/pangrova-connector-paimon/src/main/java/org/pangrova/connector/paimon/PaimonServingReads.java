@@ -800,6 +800,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     private record Split(DataSplit toDataSplit) implements CanonicalConnectorSplit {
+        @Override public List<String> indexPruningFilePaths() {
+            return org.pangrova.protocol.source.ExactSourceReadContract.indexPruningFilePaths(toDataSplit);
+        }
+
         @Override public long estimatedScanBytes() {
             if (org.pangrova.protocol.source.ExactSourceReadContract.isPaimonMow(toDataSplit)) {
                 var scan = toDataSplit.getFileDetail().getPhysicalFileScan();

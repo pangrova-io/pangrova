@@ -3847,6 +3847,7 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-execution-api
+        - pangrova-indexing-api
         - pangrova-types
     exportedPackages:
       - org.pangrova.protocol

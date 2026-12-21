@@ -262,6 +262,40 @@ TEST(IndexHintFilterTest, CompleteJavaDictionariesExcludeOnlyAbsentKeys) {
   }
 }
 
+TEST(IndexHintFilterTest, MissingOriginalOwnerNeverFallsBackToCurrentKeyOrLocalFile) {
+  facebook::velox::filesystems::registerLocalFileSystem();
+  const auto path = std::filesystem::temp_directory_path() /
+      ("pangrova-unowned-index-" + std::to_string(::getpid()) + ".idx");
+  const auto artifact = emptyBloomArtifact();
+  { std::ofstream out(path, std::ios::binary); out.write(artifact.data(), artifact.size()); }
+  std::vector<protocol::v2::IndexEvalHintDetail> hints(1);
+  auto& hint = hints.front();
+  hint.set_index_type("BLOOM_FILTER");
+  bindPublishedArtifact(&hint, artifact);
+  hint.set_data_file_path("/data/file.parquet");
+  hint.mutable_predicate()->set_column("id");
+  hint.mutable_predicate()->mutable_equal_to()->mutable_value()->set_int64_value(7);
+  bool evaluated = false;
+  auto keep = [&] { return IndexHintFilter::shouldKeepTypedSplit(&hints, hint.data_file_path(), &evaluated); };
+  hint.set_index_file_path("file://" + path.string());
+  EXPECT_FALSE(keep());
+  EXPECT_TRUE(evaluated);
+  hint.mutable_original_revision()->set_version_id("original");
+  EXPECT_TRUE(keep());
+  EXPECT_FALSE(evaluated);
+  hint.clear_original_revision();
+  hint.set_index_root_uri("s3://bucket/indexes");
+  EXPECT_TRUE(keep());
+  EXPECT_FALSE(evaluated);
+  hint.clear_index_root_uri();
+  for (const auto* key : {"s3://bucket/key", "oss://bucket/key", "cos://bucket/key", "file://other/key"}) {
+    hint.set_index_file_path(key);
+    EXPECT_TRUE(keep());
+    EXPECT_FALSE(evaluated);
+  }
+  std::filesystem::remove(path);
+}
+
 TEST(IndexHintFilterTest, CanonicalTypedBloomHintPrunesOnlyValidatedNegative) {
   facebook::velox::filesystems::registerLocalFileSystem();
   auto path = std::filesystem::temp_directory_path() /
