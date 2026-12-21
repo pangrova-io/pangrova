@@ -10,7 +10,9 @@ import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataR
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 
 import java.io.IOException;
+import java.io.InvalidObjectException;
 import java.io.NotSerializableException;
+import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serial;
 import java.util.List;
@@ -31,6 +33,16 @@ final class PaimonExternalManifestIO implements FileIO {
 
     @Serial private void writeObject(ObjectOutputStream out) throws IOException {
         throw new NotSerializableException("External Paimon metadata is confined to its original query");
+    }
+
+    @Serial
+    private void readObject(ObjectInputStream ignored) throws InvalidObjectException {
+        throw new InvalidObjectException("External Paimon metadata requires its original query authority");
+    }
+
+    @Serial
+    private void readObjectNoData() throws InvalidObjectException {
+        throw new InvalidObjectException("External Paimon metadata requires its original query authority");
     }
 
     private MetadataReceipt receipt(Path path) throws IOException {

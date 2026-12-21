@@ -911,6 +911,18 @@ class RuntimeScopeTest(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertIn(f'  {job}:\n    name: {name}\n', platform_workflow)
 
+    def test_macos_ccache_uses_verified_upstream_archive_before_enabling_launcher(self):
+        action = (ROOT / '.github/actions/setup-macos-native-cache/action.yml').read_text()
+        cache = action.split('    - name: Provision macOS Native link prerequisites', 1)[0]
+        self.assertNotIn('brew ', cache)
+        self.assertIn('https://github.com/ccache/ccache/releases/download/v$version/', cache)
+        self.assertRegex(cache, r'(?m)^        sha256=[0-9a-f]{64}$')
+        stages = ['curl --fail', 'shasum -a 256 --check --status',
+                  'tar -xOzf', 'lipo -verify_arch x86_64 arm64', '>> "$GITHUB_PATH"',
+                  '"CMAKE_CXX_COMPILER_LAUNCHER=$tool_dir/ccache"']
+        self.assertEqual([cache.index(stage) for stage in stages],
+                         sorted(cache.index(stage) for stage in stages))
+
     def test_macos_same_runner_stages_preserve_native_test_and_report_gates(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         platform_workflow = (ROOT / '.github/workflows/native-platform.yml').read_text()
