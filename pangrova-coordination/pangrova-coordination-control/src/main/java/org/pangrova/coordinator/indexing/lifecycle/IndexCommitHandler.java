@@ -451,7 +451,7 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
         try {
             List<org.pangrova.connector.api.index.statistics.DataFileStatistics> statistics =
                     accessors.resolveFileStatistics(
-                            files.catalog, files.schema, files.table, files.addedFiles);
+                            files.catalog, files.schema, files.table, files.snapshotId, files.addedFiles);
             if (statistics.isEmpty()) {
                 LOG.debug("action=no_file_statistics catalog={} schema={} table={} files={}",
                         files.catalog, files.schema, files.table, files.addedFiles.size());

@@ -193,6 +193,38 @@ class IndexCommitHandlerStatisticsTest {
     }
 
     @Test
+    void unrelatedFileRejectsTheEntireStatisticsBatch() {
+        var env = createEnv(statsFor("a.parquet", "outside.parquet"));
+        var files = merged(CommitEventType.APPEND, List.of("a.parquet"), List.of());
+
+        env.handler.collectFileStatistics(env.store, files);
+
+        assertThat(env.store.insertedStats).isEmpty();
+    }
+
+    @Test
+    void duplicateFileCannotOverwriteAnObservation() {
+        var env = createEnv(statsFor("a.parquet", "a.parquet"));
+        var files = merged(CommitEventType.APPEND, List.of("a.parquet"), List.of());
+
+        env.handler.collectFileStatistics(env.store, files);
+
+        assertThat(env.store.insertedStats).isEmpty();
+    }
+
+    @Test
+    void newerSnapshotCannotReplaceStatisticsWhileReplayingAnOlderCommit() {
+        var stats = statsFor("a.parquet");
+        stats.add(new DataFileStatistics("b.parquet", "snap-2", 3, 100, List.of()));
+        var env = createEnv(stats);
+        var files = merged(CommitEventType.APPEND, List.of("a.parquet", "b.parquet"), List.of());
+
+        env.handler.collectFileStatistics(env.store, files);
+
+        assertThat(env.store.insertedStats).isEmpty();
+    }
+
+    @Test
     void emptyConnectorStatsDoesNotInsert() {
         var env = createEnv(List.of());
         var files = merged(CommitEventType.APPEND, List.of("f1.parquet"), List.of());

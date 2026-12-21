@@ -863,6 +863,14 @@ provenance and are not used for query-time skipping. Their component evaluation
 contracts remain available for separate qualification; snapshot plus column
 name alone cannot establish that bounds belong to the selected stable field
 identity across schema evolution.
+
+During commit processing the Coordinator accepts optional file statistics
+only for the event's snapshot and requested paths. A duplicate, an unrelated
+path or a different snapshot invalidates the entire statistics response before
+persistence. A connector may omit files with no measurements. The Coordinator
+keeps them unknown and takes build inputs from the selected file inventory.
+A failure to authorize maintenance keeps the commit pending.
+
 The Native Worker validates the hint's data-file identity, reads the mapped
 artifact through its configured filesystem, and verifies its exact byte length and
 SHA-256 against the published mapping. It checks the envelope version and CRC
