@@ -22,21 +22,54 @@ public final class ActualNativeCatalogue {
 
     private ActualNativeCatalogue() {}
 
-    /** Verifies the original bytes from this platform's exporter using the prepared fixture classpath. */
+    static final int CATALOGUE_CONTENT_MISMATCH = 42;
+
+    /** The CI flag classifies a narrow mismatch; every nonidentical export still fails the job. */
     public static void main(String[] args) throws IOException {
+        if (args.length == 2 && "--ci-classify".equals(args[0])) {
+            var diagnostic = mismatch(Path.of(args[1]), true);
+            if (diagnostic != null) {
+                System.err.println(diagnostic);
+                System.exit(CATALOGUE_CONTENT_MISMATCH);
+            }
+            return;
+        }
         if (args.length != 1) {
             throw new IllegalArgumentException("Expected one Native catalogue file");
         }
+        mismatch(Path.of(args[0]), false);
+    }
+
+    /** Returns a diagnostic only for a well-formed catalogue change on the original protocol envelope. */
+    static String mismatch(Path nativeExport, boolean classify) throws IOException {
         // Only the historical reference can be rebound. Preserve every byte of the live export.
-        byte[] expected = inventory().toByteArray();
-        try (InputStream input = Files.newInputStream(Path.of(args[0]))) {
-            byte[] actual = input.readNBytes(expected.length + 1);
-            int mismatch = Arrays.mismatch(expected, actual);
-            if (mismatch >= 0) {
-                throw new IllegalStateException("Native catalogue differs at byte offset " + mismatch
-                        + " (expected " + expected.length + " bytes, read " + actual.length + ")");
+        var expected = inventory();
+        byte[] expectedBytes = expected.toByteArray();
+        try (InputStream input = Files.newInputStream(nativeExport)) {
+            byte[] live = input.readNBytes(classify ? MAX_ARTIFACT_BYTES + 1 : expectedBytes.length + 1);
+            int offset = Arrays.mismatch(expectedBytes, live);
+            if (offset < 0) {
+                return null;
             }
+            String message = "Native catalogue differs at byte offset " + offset
+                    + " (expected " + expectedBytes.length + " bytes, read " + live.length + ")";
+            if (classify && live.length > 0 && live.length <= MAX_ARTIFACT_BYTES) {
+                var actual = CapabilityInventory.parseFrom(live);
+                if (sameEnvelope(expected, actual) && !expected.getFunctionCatalog().equals(actual.getFunctionCatalog())
+                        && Arrays.equals(actual.toByteArray(), live)) {
+                    return message;
+                }
+            }
+            throw new IllegalStateException(message);
         }
+    }
+
+    private static boolean sameEnvelope(CapabilityInventory expected, CapabilityInventory actual) {
+        return actual.hasProtocol() && actual.hasFunctionCatalog()
+                && expected.getFunctionCatalog().getSchemaVersion() == actual.getFunctionCatalog().getSchemaVersion()
+                && actual.getFunctionCatalog().getRegisteredFunctionsCount() > 0
+                && expected.toBuilder().clearFunctionCatalog().clearFunctions().build().equals(
+                        actual.toBuilder().clearFunctionCatalog().clearFunctions().build());
     }
 
     /** Returns all original bytes; unavailable artifacts fail rather than inventing an empty catalogue. */

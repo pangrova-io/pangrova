@@ -12,7 +12,7 @@
         "velox/expression/SimpleFunctionRegistry.h",
         "velox/expression/SimpleFunctionRegistry.cpp"
       ],
-      "sha256": "a18f85eb7ff21fdc292d9d155d70254df0cfee879a0465282500cd15255f4887",
+      "sha256": "726b308ee7a7c12329ba9cad13b5cb8627c27ba0a81d04b06ae9db540d2678bd",
       "tests": [
         "CanonicalFunctionProvenanceTest.py",
         "*FunctionRegistry*",

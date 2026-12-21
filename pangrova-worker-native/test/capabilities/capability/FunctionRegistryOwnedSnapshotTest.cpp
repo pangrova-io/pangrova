@@ -1,10 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <folly/ScopeGuard.h>
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -90,10 +93,11 @@ core::PlanNodePtr scalarProject(const std::string& name) {
 }
 
 std::vector<int64_t> execute(const core::PlanNodePtr& plan,
-    std::shared_ptr<const Snapshot> owner, int ordinal = 0) {
+    std::shared_ptr<const Snapshot> owner, int ordinal = 0, bool requireOwner = true) {
   static std::atomic<uint64_t> sequence{0};
   auto config = core::QueryConfig(
-      std::unordered_map<std::string, std::string>{{"require_function_registry_snapshot", "true"}},
+      std::unordered_map<std::string, std::string>{
+          {"require_function_registry_snapshot", requireOwner ? "true" : "false"}},
       std::move(owner));
   auto query = core::QueryCtx::create(pangrova::jni::globalExecutor().get(), std::move(config));
   auto task = exec::Task::create("owned-registry-task-" + std::to_string(sequence.fetch_add(1)),
@@ -109,6 +113,143 @@ std::vector<int64_t> execute(const core::PlanNodePtr& plan,
   VELOX_CHECK(!task->error(), "{}", task->errorMessage());
   EXPECT_EQ(task->state(), exec::TaskState::kFinished);
   return output;
+}
+
+template <typename T>
+struct GenericLeftMarker {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  void call(out_type<int64_t>& out, const arg_type<Generic<T1>>&, const arg_type<int64_t>&) {
+    out = 31;
+  }
+};
+
+template <typename T>
+struct GenericRightMarker {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  void call(out_type<int64_t>& out, const arg_type<int64_t>&, const arg_type<Generic<T1>>&) {
+    out = 47;
+  }
+};
+
+core::PlanNodePtr scalarLiteralProject(
+    const std::string& name, const TypePtr& first, const TypePtr& second) {
+  const auto constant = [](const TypePtr& type) -> core::TypedExprPtr {
+    return std::make_shared<core::ConstantTypedExpr>(type,
+        type->isBigint() ? variant(int64_t{8}) : variant(std::string("text")));
+  };
+  auto call = std::make_shared<core::CallTypedExpr>(BIGINT(),
+      std::vector<core::TypedExprPtr>{constant(first), constant(second)}, name);
+  return std::make_shared<core::ProjectNode>("project", std::vector<std::string>{"result"},
+      std::vector<core::TypedExprPtr>{call}, values());
+}
+
+TEST(FunctionRegistryOwnedSnapshotTest, EqualPriorityDistinctSimpleOverloadsHaveOneStableLiveAndOwnedWinner) {
+  pangrova::test::detail::ensureRuntimeInitialized();
+  const std::string forward = "owned_snapshot_simple_equal_priority_forward";
+  const std::string reverse = "owned_snapshot_simple_equal_priority_reverse";
+  const auto cleanup = folly::makeGuard([&] {
+    exec::mutableSimpleFunctions().removeFunction(forward);
+    exec::mutableSimpleFunctions().removeFunction(reverse);
+  });
+  const auto registerLeft = [](const std::string& name) {
+    return facebook::velox::registerFunction<GenericLeftMarker, int64_t, Generic<T1>, int64_t>({name});
+  };
+  const auto registerRight = [](const std::string& name) {
+    return facebook::velox::registerFunction<GenericRightMarker, int64_t, int64_t, Generic<T1>>({name});
+  };
+  ASSERT_TRUE(registerLeft(forward));
+  ASSERT_TRUE(registerRight(forward));
+  ASSERT_TRUE(registerRight(reverse));
+  ASSERT_TRUE(registerLeft(reverse));
+
+  const std::vector<TypePtr> tie{BIGINT(), BIGINT()};
+  const auto entries = exec::simpleFunctions().entriesSnapshot();
+  const auto snapshot = Snapshot::capture();
+  for (const auto& name : {forward, reverse}) {
+    SCOPED_TRACE(name);
+    const auto& registered = entries.at(name);
+    ASSERT_EQ(registered.size(), 2);
+    const auto& first = registered[0]->getMetadata();
+    const auto& second = registered[1]->getMetadata();
+    EXPECT_FALSE(*first.signature() == *second.signature());
+    EXPECT_EQ(first.priority(), second.priority());
+    for (const auto& entry : registered) {
+      const auto& metadata = entry->getMetadata();
+      const auto signature = metadata.signature();
+      exec::SignatureBinder binder(*signature, tie);
+      ASSERT_TRUE(binder.tryBind());
+      ASSERT_NE(binder.tryResolveReturnType(), nullptr);
+      EXPECT_TRUE(binder.tryResolveReturnType()->equivalent(*BIGINT()));
+      ASSERT_EQ(metadata.argPhysicalTypes().size(), tie.size());
+      for (size_t i = 0; i < tie.size(); ++i) {
+        EXPECT_TRUE(exec::simpleFunctionPhysicalTypeMatches(tie[i], metadata.argPhysicalTypes()[i]));
+      }
+    }
+
+    // The stable structural comparator puts the generic first argument before
+    // bigint. The old unordered bucket traversal could choose either marker.
+    EXPECT_TRUE(first.signature()->argumentTypeAt(0).baseName().starts_with("__user_T"));
+    EXPECT_EQ(second.signature()->argumentTypeAt(0).baseName(), "bigint");
+    std::vector<TypePtr> coercions;
+    const auto live = exec::simpleFunctions().resolveFunction(name, tie, false, coercions);
+    const auto owned = snapshot->bindScalar(name, tie);
+    ASSERT_TRUE(live);
+    ASSERT_TRUE(owned);
+    EXPECT_TRUE(live->type()->equivalent(*BIGINT()));
+    EXPECT_TRUE(owned->resultType->equivalent(*BIGINT()));
+    EXPECT_EQ(live->toDebugString(), first.toDebugString());
+    EXPECT_EQ(owned->implementation.simple, registered[0]);
+
+    auto exactCandidates = [&](const std::vector<TypePtr>& arguments) {
+      std::vector<std::shared_ptr<const exec::FunctionEntry>> matches;
+      for (const auto& entry : registered) {
+        const auto& metadata = entry->getMetadata();
+        const auto signature = metadata.signature();
+        exec::SignatureBinder binder(*signature, arguments);
+        if (!binder.tryBind()) {
+          continue; // Never use tryBindWithCoercions in the control evidence.
+        }
+        bool physicalMatches = true;
+        for (size_t i = 0; i < arguments.size(); ++i) {
+          physicalMatches &= exec::simpleFunctionPhysicalTypeMatches(
+              arguments[i], metadata.argPhysicalTypes()[i]);
+        }
+        if (physicalMatches) {
+          matches.push_back(entry);
+        }
+      }
+      return matches;
+    };
+    for (const auto& [a, b, marker, count, winner] :
+         std::vector<std::tuple<TypePtr, TypePtr, int64_t, size_t, size_t>>{
+             {BIGINT(), BIGINT(), 31, 2, 0}, {VARCHAR(), BIGINT(), 31, 1, 0},
+             {BIGINT(), VARCHAR(), 47, 1, 1}}) {
+      const std::vector<TypePtr> arguments{a, b};
+      const auto candidates = exactCandidates(arguments);
+      ASSERT_EQ(count, candidates.size());
+      EXPECT_EQ(registered[winner], candidates.front());
+      std::vector<TypePtr> noCoercions;
+      const auto exactLive = exec::simpleFunctions().resolveFunction(name, arguments, false, noCoercions);
+      const auto exactOwned = snapshot->bindScalar(name, arguments);
+      ASSERT_TRUE(exactLive);
+      ASSERT_TRUE(exactOwned);
+      EXPECT_TRUE(noCoercions.empty());
+      EXPECT_EQ(exactLive->toDebugString(), registered[winner]->getMetadata().toDebugString());
+      EXPECT_EQ(exactOwned->implementation.simple, registered[winner]);
+
+      auto plan = scalarLiteralProject(name, a, b);
+      EXPECT_EQ(execute(plan, nullptr, 0, false), (std::vector<int64_t>(3, marker)));
+      EXPECT_EQ(execute(plan, snapshot), (std::vector<int64_t>(3, marker)));
+    }
+    const std::vector<TypePtr> unbound{VARCHAR(), VARCHAR()};
+    EXPECT_TRUE(exactCandidates(unbound).empty());
+    std::vector<TypePtr> noCoercions;
+    EXPECT_FALSE(exec::simpleFunctions().resolveFunction(name, unbound, false, noCoercions));
+    EXPECT_TRUE(noCoercions.empty());
+    EXPECT_FALSE(snapshot->bindScalar(name, unbound));
+  }
 }
 
 TEST(FunctionRegistryOwnedSnapshotTest, ASecondResolverCannotReplaceAdmittedPolicy) {
@@ -481,7 +622,8 @@ TEST(FunctionRegistryOwnedSnapshotTest, ColumnStatsExecutionRetainsRetiredAggreg
   const auto input = std::dynamic_pointer_cast<const core::ValuesNode>(values());
   ASSERT_NE(input, nullptr);
   core::QueryConfig config(
-      std::unordered_map<std::string, std::string>{{"require_function_registry_snapshot", "true"}}, admitted);
+      std::unordered_map<std::string, std::string>{
+          {"require_function_registry_snapshot", requireOwner ? "true" : "false"}}, admitted);
   const auto query = core::QueryCtx::create(pangrova::jni::globalExecutor().get(), std::move(config));
   const auto pool = query->pool()->addLeafChild("owned-column-stats");
   ASSERT_TRUE(pool->trackUsage());

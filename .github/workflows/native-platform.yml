@@ -300,14 +300,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Compare the unmodified Native catalogue with the checkout contract
-        id: native-catalogue-compare
-        shell: bash
-        run: |
-          java -cp "$(cat "$RUNNER_TEMP/native-java-fixture/classpath.txt")" \
-            org.pangrova.testing.testkit.function.ActualNativeCatalogue \
-            "$RUNNER_TEMP/native-catalogue/actual-native-catalogue.bin"
-
       - name: Report native link inputs
         if: failure() && steps.native-cmake-build.outcome == 'failure'
         shell: bash
@@ -320,10 +312,40 @@ jobs:
           fi
 
       - name: Enforce native layout and JNI boundary
+        id: native-layout
         run: ./.pangrova/scripts/check-native-boundaries.sh
 
       - name: Verify JNI symbol symmetry
+        id: native-jni
         run: ./.pangrova/scripts/jni-symbol-symmetry.sh
+
+      - name: Compare the unmodified Native catalogue with the checkout contract
+        id: native-catalogue-compare
+        shell: bash
+        run: |
+          if java -cp "$(cat "$RUNNER_TEMP/native-java-fixture/classpath.txt")" \
+              org.pangrova.testing.testkit.function.ActualNativeCatalogue \
+              --ci-classify "$RUNNER_TEMP/native-catalogue/actual-native-catalogue.bin"; then
+            exit 0
+          else
+            status=$?
+          fi
+          if [[ "$status" == 42 ]]; then
+            echo 'catalogue-content-mismatch=true' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      - name: Diagnose a Native catalogue content mismatch
+        if: >-
+          failure() && !cancelled() && github.event_name == 'pull_request' &&
+          steps.native-cmake-build.outcome == 'success' && steps.native-catalogue-capture.outcome == 'success' &&
+          steps.native-layout.outcome == 'success' && steps.native-jni.outcome == 'success' &&
+          steps.native-catalogue-compare.outcome == 'failure' &&
+          steps.native-catalogue-compare.outputs.catalogue-content-mismatch == 'true'
+        timeout-minutes: 3
+        run: |
+          ctest --test-dir pangrova-worker-native/build --no-tests=error --output-on-failure --timeout 30 \
+            -R '^FunctionRegistryOwnedSnapshotTest[.](OverwritingLiveSimpleEntryKeepsTheAdmittedValueAndFactoryOwner|EqualPriorityDistinctSimpleOverloadsHaveOneStableLiveAndOwnedWinner)$'
 
       - name: Prepare Docker for macOS Native tests
         if: runner.os == 'macOS'

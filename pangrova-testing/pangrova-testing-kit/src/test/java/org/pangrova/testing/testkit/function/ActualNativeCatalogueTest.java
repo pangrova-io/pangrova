@@ -38,6 +38,30 @@ class ActualNativeCatalogueTest {
     }
 
     @Test
+    void classifiesOnlyCanonicalCatalogueChangesWithoutMakingThemAcceptable(@TempDir Path directory)
+            throws Exception {
+        var expected = ActualNativeCatalogue.inventory();
+        var file = directory.resolve("actual.bin");
+        assertThatThrownBy(() -> ActualNativeCatalogue.mismatch(file, true)).isInstanceOf(IOException.class);
+        Files.write(file, expected.toByteArray());
+        assertThat(ActualNativeCatalogue.mismatch(file, true)).isNull();
+        var modified = expected.toBuilder().setFunctionCatalog(expected.getFunctionCatalog().toBuilder()
+                .setImplementationBuildId("mismatching-catalogue")).build();
+        Files.write(file, modified.toByteArray());
+        assertThat(ActualNativeCatalogue.mismatch(file, true)).contains("byte offset");
+        assertThatThrownBy(() -> ActualNativeCatalogue.main(new String[]{file.toString()}))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("byte offset");
+        Files.write(file, modified.toBuilder().clearProtocol().build().toByteArray());
+        assertThatThrownBy(() -> ActualNativeCatalogue.mismatch(file, true)).isInstanceOf(IllegalStateException.class);
+        Files.write(file, modified.toBuilder().clearFunctionCatalog().build().toByteArray());
+        assertThatThrownBy(() -> ActualNativeCatalogue.mismatch(file, true)).isInstanceOf(IllegalStateException.class);
+        Files.write(file, new byte[]{(byte) 0xff});
+        assertThatThrownBy(() -> ActualNativeCatalogue.mismatch(file, true)).isInstanceOf(IOException.class);
+        Files.write(file, new byte[4 * 1024 * 1024 + 1]);
+        assertThatThrownBy(() -> ActualNativeCatalogue.mismatch(file, true)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void readsOriginalExporterBytesAndNeverSharesAMutableResult() {
         byte[] baseline = ActualNativeCatalogue.bytes();
         assertThat(baseline).isNotEmpty();

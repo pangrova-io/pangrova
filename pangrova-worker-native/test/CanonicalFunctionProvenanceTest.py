@@ -102,7 +102,7 @@ class CanonicalFunctionProvenanceTest(unittest.TestCase):
     def test_reviewed_checkpoints_upgrade_to_the_same_source(self):
         with self.source_checkout() as source:
             script = (ROOT / "bin/apply-velox-patches.sh").read_text(encoding="utf-8")
-            for name in ("base", "patched", "prior", "previous", "before_s3_stats"):
+            for name in ("base", "patched", "prior", "previous", "before_s3_stats", "before_registry_ordering"):
                 with self.subTest(checkpoint=name):
                     if name in ("prior", "previous"):
                         marker = f"PANGROVA_{name.upper()}_UPGRADE"
@@ -112,6 +112,12 @@ class CanonicalFunctionProvenanceTest(unittest.TestCase):
                                        input=upgrade.group(1) + "\n", capture_output=True,
                                        text=True, check=True, timeout=60)
                     if name not in ("base", "patched"):
+                        marker = "PANGROVA_REGISTRY_ORDERING_UPGRADE"
+                        upgrade = re.search(rf"cat <<'{marker}'\n(.*?)\n{marker}", script, re.DOTALL)
+                        self.assertIsNotNone(upgrade)
+                        subprocess.run(["git", "-C", str(source), "apply", "--unidiff-zero", "--reverse", "-"],
+                                       input=upgrade.group(1) + "\n", capture_output=True, text=True, check=True, timeout=60)
+                    if name not in ("base", "patched", "before_registry_ordering"):
                         subprocess.run(
                             ["git", "-C", str(source), "apply", "--unidiff-zero", "--reverse",
                              "--include=velox/connectors/hive/storage_adapters/s3fs/*", str(self.patch)],

@@ -229,8 +229,8 @@ prior_blobs=(\
   0c0b965801a5fae1ce528ab9034f5dd7f024e04d
   f3d75b24e9dfc7bf6b0b5ae519122881cd8a959c)
 patched_blobs=(\
-  08c31f1bd17085dd98c8a986ff046a660b6893db
-  650df1062c638a358291060fc634c2ace82af533
+  dcc6536dfe816128ea1614d46a348b6d4ae39730
+  753b3709026e39fe6f3173d61d73e965091b7510
   f8d7e9600c182955a9b13fff2845348072c4d28b
   26ca432896b1aa049be643062d49cb65994964b2
   5a691d8f48f88c20e1ce35b4b483eef2d2a9b385
@@ -362,8 +362,15 @@ has_blobs() {
           expected="${base_blobs[$index]}"
         fi
         ;;
+      before_registry_ordering) expected="${patched_blobs[$index]}" ;;
       *) die "Unknown reviewed SDK source state: $state" ;;
     esac
+    if [[ "$state" == previous || "$state" == before_s3_stats || "$state" == before_registry_ordering ]]; then
+      case "${source_files[$index]}" in
+        velox/expression/SimpleFunctionRegistry.h) expected=08c31f1bd17085dd98c8a986ff046a660b6893db ;;
+        velox/expression/SimpleFunctionRegistry.cpp) expected=650df1062c638a358291060fc634c2ace82af533 ;;
+      esac
+    fi
     matches_blob "${source_files[$index]}" "$expected" || return 1
   done
 }
@@ -534,6 +541,104 @@ index 919d2c7..5a691d8 100644
 PANGROVA_PREVIOUS_UPGRADE
 }
 
+registry_ordering_upgrade_patch() {
+  # Accept only a complete previously reviewed checkpoint before this delta.
+  cat <<'PANGROVA_REGISTRY_ORDERING_UPGRADE'
+--- a/velox/expression/SimpleFunctionRegistry.h
++++ b/velox/expression/SimpleFunctionRegistry.h
+@@ -19,0 +20 @@
++#include <map>
+@@ -63,3 +64,8 @@
+-using SignatureMap = std::unordered_map<
+-    FunctionSignature,
+-    std::vector<std::shared_ptr<const FunctionEntry>>>;
++struct SimpleFunctionSignatureLess {
++  bool operator()(const FunctionSignature& left, const FunctionSignature& right) const;
++};
++
++// Both runtime selection and registry snapshots traverse the same cross-platform
++// logical buckets. A bucket retains its existing physical implementation order.
++using SignatureMap = std::map<FunctionSignature,
++    std::vector<std::shared_ptr<const FunctionEntry>>, SimpleFunctionSignatureLess>;
+@@ -132 +138 @@
+-  /// Actual entries in original registry traversal order. Owns both metadata
++  /// Actual entries in live resolver traversal order. Owns both metadata
+--- a/velox/expression/SimpleFunctionRegistry.cpp
++++ b/velox/expression/SimpleFunctionRegistry.cpp
+@@ -17,0 +18,3 @@
++#include <algorithm>
++#include <compare>
++#include <tuple>
+@@ -33,0 +37,61 @@
++}
++
++namespace {
++
++std::strong_ordering compareTypeSignature(
++    const TypeSignature& left, const TypeSignature& right);
++
++std::strong_ordering compareTypeSignatures(
++    const std::vector<TypeSignature>& left,
++    const std::vector<TypeSignature>& right) {
++  return std::lexicographical_compare_three_way(
++      left.begin(), left.end(), right.begin(), right.end(), compareTypeSignature);
++}
++
++std::strong_ordering compareTypeSignature(
++    const TypeSignature& left, const TypeSignature& right) {
++  const auto first = std::forward_as_tuple(std::string_view(left.baseName()),
++                                left.rowFieldName(),
++                                left.variableArity()) <=>
++      std::forward_as_tuple(std::string_view(right.baseName()),
++                 right.rowFieldName(),
++                 right.variableArity());
++  return first != 0 ? first
++                    : compareTypeSignatures(left.parameters(), right.parameters());
++}
++
++using VariableKey = std::tuple<std::string_view, std::string_view,
++    std::string_view, unsigned, bool, bool, bool>;
++
++std::vector<VariableKey> variableKeys(const FunctionSignature& signature) {
++  std::vector<VariableKey> keys;
++  keys.reserve(signature.variables().size());
++  for (const auto& [name, variable] : signature.variables()) {
++    const auto typed = variable.isTypeParameter();
++    const auto kind = typed ? 0u : variable.isIntegerParameter() ? 1u : 2u;
++    keys.emplace_back(name, variable.name(), variable.constraint(), kind,
++        typed && variable.knownTypesOnly(), typed && variable.orderableTypesOnly(),
++        typed && variable.comparableTypesOnly());
++  }
++  std::sort(keys.begin(), keys.end());
++  return keys;
++}
++
++} // namespace
++
++bool SimpleFunctionSignatureLess::operator()(
++    const FunctionSignature& left, const FunctionSignature& right) const {
++  if (auto order = compareTypeSignatures(left.argumentTypes(), right.argumentTypes());
++      order != 0) {
++    return order < 0;
++  }
++  if (auto order = compareTypeSignature(left.returnType(), right.returnType());
++      order != 0) {
++    return order < 0;
++  }
++  if (left.variableArity() != right.variableArity()) {
++    return left.variableArity() < right.variableArity();
++  }
++  // The comparator's equivalence must be exactly Velox signature equality.
++  // In particular the constant-argument bits are not part of that identity.
++  return variableKeys(left) < variableKeys(right);
+PANGROVA_REGISTRY_ORDERING_UPGRADE
+}
+
+apply_registry_ordering() {
+  registry_ordering_upgrade_patch | git -C "$source_dir" apply --unidiff-zero --check
+  registry_ordering_upgrade_patch | git -C "$source_dir" apply --unidiff-zero
+}
+
 apply_s3_changes() {
   git -C "$source_dir" apply --unidiff-zero --check --include="$s3_sources/*" "$patch_file"
   git -C "$source_dir" apply --unidiff-zero --include="$s3_sources/*" "$patch_file"
@@ -548,12 +653,17 @@ case "$action" in
       prior_upgrade_patch | git -C "$source_dir" apply --unidiff-zero --check
       prior_upgrade_patch | git -C "$source_dir" apply --unidiff-zero
       apply_s3_changes
+      apply_registry_ordering
     elif has_blobs previous; then
       previous_upgrade_patch | git -C "$source_dir" apply --unidiff-zero --check
       previous_upgrade_patch | git -C "$source_dir" apply --unidiff-zero
       apply_s3_changes
+      apply_registry_ordering
     elif has_blobs before_s3_stats; then
       apply_s3_changes
+      apply_registry_ordering
+    elif has_blobs before_registry_ordering; then
+      apply_registry_ordering
     elif ! has_blobs patched; then
       die "Unsupported partial SDK patch or unreviewed drift; use the exact pinned base or reviewed source checkpoint"
     fi

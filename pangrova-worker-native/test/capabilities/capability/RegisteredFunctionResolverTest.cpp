@@ -8,6 +8,7 @@
 #include "TestMemoryHelper.h"
 #include "capabilities/capability/RegisteredFunctionResolver.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
+#include "velox/expression/SimpleFunctionRegistry.h"
 #include "velox/type/Type.h"
 #include "velox/type/Variant.h"
 
@@ -17,6 +18,41 @@ using namespace facebook::velox;
 
 core::TypedExprPtr field(const TypePtr& type) {
   return std::make_shared<core::FieldAccessTypedExpr>(type, "input");
+}
+
+TEST(RegisteredFunctionResolverTest, OwnedScalarBucketsFollowTheStableLiveRegistry) {
+  pangrova::test::detail::ensureRuntimeInitialized();
+  const auto owned = exec::FunctionRegistrySnapshot::capture();
+  const auto live = exec::simpleFunctions().entriesSnapshot();
+  const auto& liveAbs = live.at("abs");
+  const auto& ownedAbs = owned->scalars().at("abs");
+  std::vector<std::shared_ptr<const exec::FunctionEntry>> orderedAbs;
+  for (const auto& entry : ownedAbs) {
+    if (entry.simple) {
+      orderedAbs.push_back(entry.simple);
+    }
+  }
+  ASSERT_GT(liveAbs.size(), 1);
+  EXPECT_EQ(liveAbs, orderedAbs);
+  const exec::SimpleFunctionSignatureLess compare;
+  for (size_t i = 1; i < liveAbs.size(); ++i) {
+    EXPECT_FALSE(compare(*liveAbs[i]->getMetadata().signature(),
+                         *liveAbs[i - 1]->getMetadata().signature()));
+  }
+
+  const std::vector<TypePtr> cases{TINYINT(), BIGINT(), DOUBLE(), DECIMAL(12, 3)};
+  for (const auto& type : cases) {
+    SCOPED_TRACE(type->toString());
+    std::vector<TypePtr> coercions;
+    const auto liveExact = exec::simpleFunctions().resolveFunction("abs", {type}, false, coercions);
+    const auto ownedExact = owned->bindScalar("abs", {type});
+    ASSERT_TRUE(liveExact);
+    ASSERT_TRUE(ownedExact);
+    ASSERT_TRUE(ownedExact->implementation.simple);
+    EXPECT_TRUE(ownedExact->resultType->equivalent(*liveExact->type()));
+    EXPECT_EQ(liveExact->toDebugString(),
+              ownedExact->implementation.simple->getMetadata().toDebugString());
+  }
 }
 
 TEST(RegisteredFunctionResolverTest, EqualityBindsExactPhysicalKeyTypes) {
