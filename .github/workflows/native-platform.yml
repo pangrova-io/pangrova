@@ -63,6 +63,12 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Attribute macOS S3 fixture trust before Native build
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        # Evidence only. The real SDK and archive tests remain authoritative.
+        continue-on-error: true
+        run: python3 pangrova-worker-native/test-tools/oss-range-qualification/darwin_s3_trust_probe.py
+
       - name: Prepare the Lance Java fixture
         uses: ./.github/actions/prepare-native-java-fixture
 

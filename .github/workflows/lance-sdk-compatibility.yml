@@ -65,6 +65,11 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
           echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
+      - name: Measure pinned release static-link evidence on a minimal real archive
+        # Keep the existing production archive and ABI validation running independently.
+        continue-on-error: true
+        working-directory: pangrova-worker-native/lance-ffi
+        run: bash ../bin/probe-rust-static-link.sh
       - name: Build, seal and verify the production archive
         run: |
           set -euo pipefail
