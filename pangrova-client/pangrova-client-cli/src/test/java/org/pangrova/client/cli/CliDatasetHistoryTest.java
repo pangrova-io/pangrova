@@ -1,6 +1,7 @@
 package org.pangrova.client.cli;
 
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import org.pangrova.client.http.DatasetClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
@@ -17,6 +18,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CliDatasetHistoryTest {
     @TempDir Path directory;
+
+    @Test
+    void rangeReceiptOwnsAnImmutableBatchSnapshot() {
+        var first = new DatasetClient.HistoryBatchCandidate(null, null, 1, 2, null);
+        var second = new DatasetClient.HistoryBatchCandidate(null, null, 3, 4, null);
+        var original = new ArrayList<>(List.of(first));
+        var receipt = new DatasetHistoryCommand.RangeReceipt(original, 19, "sha");
+        original.set(0, second);
+        assertThat(receipt.batches()).containsExactly(first);
+        assertThatThrownBy(() -> receipt.batches().add(second)).isInstanceOf(UnsupportedOperationException.class);
+        assertThat(receipt.bytes()).isEqualTo(19);
+        assertThat(receipt.sha256()).isEqualTo("sha");
+    }
 
     @Test
     void progressAcceptsOnlyTheStreamSelector() {

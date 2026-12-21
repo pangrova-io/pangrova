@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -43,7 +44,11 @@ sealed interface DatasetHistoryCommand {
         }
     }
 
-    record RangeReceipt(java.util.List<DatasetClient.HistoryBatchCandidate> batches, long bytes, String sha256) {}
+    record RangeReceipt(List<DatasetClient.HistoryBatchCandidate> batches, long bytes, String sha256) {
+        public RangeReceipt {
+            batches = List.copyOf(batches);
+        }
+    }
 
     record Materialize(DatasetVersionId id, Range range, Map<String, JsonNode> definition, Path output)
             implements DatasetHistoryCommand {
