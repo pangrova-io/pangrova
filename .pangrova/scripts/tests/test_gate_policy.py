@@ -1005,7 +1005,7 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('https://github.com/ccache/ccache/releases/download/v$version/', cache)
         self.assertRegex(cache, r'(?m)^        sha256=[0-9a-f]{64}$')
         stages = ['curl --fail', 'shasum -a 256 --check --status',
-                  'tar -xOzf', 'lipo -verify_arch x86_64 arm64', '>> "$GITHUB_PATH"',
+                  'tar -xOzf', 'lipo "$tool_dir/ccache" -verify_arch x86_64 arm64', '>> "$GITHUB_PATH"',
                   '"CMAKE_CXX_COMPILER_LAUNCHER=$tool_dir/ccache"']
         self.assertEqual([cache.index(stage) for stage in stages],
                          sorted(cache.index(stage) for stage in stages))

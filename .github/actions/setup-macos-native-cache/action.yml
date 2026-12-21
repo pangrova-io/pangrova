@@ -26,7 +26,7 @@ runs:
         fi
         tar -xOzf "$archive" -- "$member" > "$tool_dir/ccache"
         chmod 0755 "$tool_dir/ccache"
-        xcrun lipo -verify_arch x86_64 arm64 "$tool_dir/ccache"
+        xcrun lipo "$tool_dir/ccache" -verify_arch x86_64 arm64
         release="$("$tool_dir/ccache" --version)"
         [[ "${release%%$'\n'*}" == "ccache version $version" ]]
         printf '%s\n' "$release"

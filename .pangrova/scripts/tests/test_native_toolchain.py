@@ -206,8 +206,9 @@ test -f "$archive" && test "$CACHE_FAILURE" != checksum
 """)
         self.executable(self.bin / "xcrun", """
 printf '%s\n' "$*" >> "$TRACE"
-test "$1 $2 $3 $4" = 'lipo -verify_arch x86_64 arm64' &&
-    test -x "$5" && test "$CACHE_FAILURE" != arch
+# Apple lipo consumes all arguments after -verify_arch as architecture names.
+test "$#" -eq 5 && test "$1" = lipo && test -x "$2" &&
+    test "$3 $4 $5" = '-verify_arch x86_64 arm64' && test "$CACHE_FAILURE" != arch
 """)
         paths = {kind: self.root / f"github-{kind}" for kind in ("env", "path")}
         result = subprocess.run(
@@ -226,9 +227,9 @@ test "$1 $2 $3 $4" = 'lipo -verify_arch x86_64 arm64' &&
         trace = (self.root / "trace").read_text()
         self.assertIn("https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz", trace)
         self.assertIn("digest de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72", trace)
-        self.assertIn("lipo -verify_arch x86_64 arm64", trace)
         self.assertNotIn("unexpected", trace)
         tool_dir = Path(paths["path"].read_text().strip())
+        self.assertIn(f"lipo {tool_dir / 'ccache'} -verify_arch x86_64 arm64", trace)
         self.assertTrue(os.access(tool_dir / "ccache", os.X_OK))
         self.assertFalse((tool_dir / "ccache.tar.gz").exists())
         environment = paths["env"].read_text()

@@ -51,8 +51,8 @@ public final class StageImportClient {
         var receipt = transport.exchange(RETIRE_DISPLACED, path(importId) + "/retire-displaced",
                 java.util.Map.of("manifestSha256", manifestSha256, "sourceSha256", sourceSha256),
                 transport.requestTimeout(), StageImportRetirement.class);
-        if (!receipt.importId().equals(importId) || !receipt.manifestSha256().equals(manifestSha256)
-                || !receipt.sourceSha256().equals(sourceSha256)) {
+        if (!receipt.importId().equals(importId) || !Sha256Digests.equalSha256(receipt.manifestSha256(), manifestSha256)
+                || !Sha256Digests.equalSha256(receipt.sourceSha256(), sourceSha256)) {
             throw invalidReceipt();
         }
         return receipt;
