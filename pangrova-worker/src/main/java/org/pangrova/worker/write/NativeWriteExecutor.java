@@ -81,6 +81,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
     private final BufferAllocator sharedAllocator = new RootAllocator(64L * 1024 * 1024);
 
     private final NativeWriteAdmission admission = new NativeWriteAdmission();
+    private final WriteMetrics metrics;
     private boolean allocatorClosed;
     private boolean catalogClosed;
 
@@ -90,7 +91,13 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
      * @param catalogLookup resolves task identifiers to their bound connector resources
      */
     public NativeWriteExecutor(CatalogResourceResolver catalogLookup) {
+        this(catalogLookup, WriteMetrics.disabled());
+    }
+
+    /** Install the Worker-owned instruments on every JNI write callback. */
+    public NativeWriteExecutor(CatalogResourceResolver catalogLookup, WriteMetrics metrics) {
         this.catalogLookup = checkNotNull(catalogLookup, "catalogLookup");
+        this.metrics = checkNotNull(metrics, "metrics");
     }
 
     @Override
@@ -259,7 +266,8 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         ws.beginAppend();
         try {
             try {
-                appendDecodedBatch(writeHandle, data, rowCount, columnCount, ws);
+                metrics.append(writeHandle, rowCount, data == null ? 0 : data.remaining(),
+                        () -> appendDecodedBatch(writeHandle, data, rowCount, columnCount, ws));
             } catch (RuntimeException | Error failure) {
                 ws.stop();
                 throw failure;
@@ -357,7 +365,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
 
     private void failWrite(long handle, NativeWriteSession session, Throwable failure) {
         try {
-            session.abort();
+            session.abort(metrics);
             activeSessions.remove(handle, session);
         } catch (RuntimeException | Error cleanup) {
             if (cleanup != failure) {
@@ -377,7 +385,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         admission.enterExisting(ws.taskId());
         try {
             try {
-                return finishSession(writeHandle, ws);
+                return metrics.commit(writeHandle, () -> finishSession(writeHandle, ws));
             } catch (RuntimeException | Error failure) {
                 failWrite(writeHandle, ws, failure);
                 throw failure;
@@ -432,7 +440,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             return;
         }
 
-        ws.abort();
+        ws.abort(metrics);
         activeSessions.remove(writeHandle, ws);
         LOG.info("event=write_aborted handle={} catalog={}", writeHandle, ws.catalogName());
     }
@@ -472,7 +480,9 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
 
     private void retainCommitMetadata(String taskId, byte[] metadata) {
         byte[] previous = pendingCommitMetadata.putIfAbsent(taskId, metadata.clone());
-        if (previous != null && !Arrays.equals(previous, metadata)) {
+        if (previous == null) {
+            metrics.retainedReceipt(metadata.length);
+        } else if (!Arrays.equals(previous, metadata)) {
             throw new IllegalStateException(
                     "Conflicting write commit metadata for taskId=" + taskId);
         }
@@ -528,7 +538,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
                 continue;
             }
             try {
-                ws.abort();
+                ws.abort(metrics);
                 activeSessions.remove(entry.getKey(), ws);
             } catch (RuntimeException | Error cleanup) {
                 if (failure == null) {

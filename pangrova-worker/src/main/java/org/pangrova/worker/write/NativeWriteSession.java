@@ -29,10 +29,7 @@ final class NativeWriteSession {
     private boolean operationRunning = true;
     private byte[] metadata;
 
-    NativeWriteSession(
-            String taskId, List<String> columnNames, String catalogName, boolean physicalColumns) {
-        this(taskId, columnNames, catalogName, physicalColumns, false);
-    }
+    private boolean failureObserved;
 
     NativeWriteSession(String taskId, List<String> columnNames, String catalogName, boolean physicalColumns,
             boolean mutationActions) {
@@ -151,8 +148,11 @@ final class NativeWriteSession {
     }
 
     /** Failure keeps this owner and its precise completed cleanup steps for retry. */
-    void abort() {
+    void abort(WriteMetrics metrics) {
         beginAbort();
+        // Only the operation owner may make this transition, including on a cleanup retry.
+        boolean firstAbort = !failureObserved;
+        failureObserved = true;
         try {
             Throwable failure = null;
             try {
@@ -182,6 +182,9 @@ final class NativeWriteSession {
             }
         } finally {
             endOperation();
+            if (firstAbort) {
+                metrics.failedSession();
+            }
         }
     }
 

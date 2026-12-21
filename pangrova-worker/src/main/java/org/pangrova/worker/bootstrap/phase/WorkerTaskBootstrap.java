@@ -207,7 +207,8 @@ public final class WorkerTaskBootstrap {
                             refs.originalOssMutationQualification()));
         });
         configureTaskManager(config, refs, tm, ownership);
-        registerNativeWriter(refs);
+        registerNativeWriter(refs, new org.pangrova.worker.write.WriteMetrics(
+                observability.metricsProvider(), observability.tracingProvider()));
         LOG.info("event=task_manager_initialized transport=native");
     }
 
@@ -496,7 +497,7 @@ public final class WorkerTaskBootstrap {
      * to call back into Java for connector page sink operations. Native-capable startup fails
      * closed if no catalog resolver was injected.
      */
-    static void registerNativeWriter(WorkerComponentRefs refs) {
+    static void registerNativeWriter(WorkerComponentRefs refs, org.pangrova.worker.write.WriteMetrics metrics) {
         if (!refs.nativeAvailable()) {
             LOG.info("event=phase_skipped phase=native_writer reason=native_unavailable");
             return;
@@ -507,7 +508,7 @@ public final class WorkerTaskBootstrap {
                     "NativeWriter",
                     new IllegalStateException("Worker catalog runtime is not configured"));
         }
-        var writer = new org.pangrova.worker.write.NativeWriteExecutor(catalogResolver);
+        var writer = new org.pangrova.worker.write.NativeWriteExecutor(catalogResolver, metrics);
         org.pangrova.worker.jni.NativeRuntime.nativeRegisterWriter(writer);
         refs.setNativeWriteExecutor(writer);
         if (refs.taskManager() != null) {

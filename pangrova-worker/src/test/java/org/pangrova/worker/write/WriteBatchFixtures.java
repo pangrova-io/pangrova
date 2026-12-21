@@ -180,13 +180,17 @@ public final class WriteBatchFixtures {
     }
 
     static NativeWriteExecutor executor(ConnectorPageSink sink, String... tableColumns) {
+        return executor(WriteMetrics.disabled(), sink, tableColumns);
+    }
+
+    static NativeWriteExecutor executor(WriteMetrics metrics, ConnectorPageSink sink, String... tableColumns) {
         if (tableColumns.length == 0) {
             throw new IllegalArgumentException("tableColumns must describe the target table");
         }
         return new NativeWriteExecutor(new TestCatalogResourceResolver((taskId) ->
                 new CatalogResourceResolver.CatalogResources(
                     (transaction, session, output) -> sink,
-                    new WriteSession(), TestOutputHandles.outputHandle(), List.of(tableColumns))));
+                    new WriteSession(), TestOutputHandles.outputHandle(), List.of(tableColumns))), metrics);
     }
 
     static class RowSink implements ConnectorPageSink {

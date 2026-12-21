@@ -211,6 +211,32 @@ while `tasks.completed` and `tasks.failed` count only their own outcome. None of
 instruments carries dimensional attributes, because a task record exposes no tenant
 accessor. None of them is evidence of remote drain or physical worker exit.
 
+### Worker write observations
+
+The Worker registers these instruments with its configured telemetry providers.
+Metric names below share the `pangrova.worker.write.` prefix. They have no
+catalog, tenant, task or query labels.
+
+| Suffix | Instrument | Recording boundary |
+|---|---|---|
+| `batch.duration` | Histogram, seconds | Each admitted connector batch attempt, including decode and projection |
+| `rows`, `bytes` | Counters | Input rows and IPC buffer window bytes after a successful append |
+| `commit.duration` | Histogram, seconds | A connector finish attempt through local receipt retention |
+| `sessions.failed` | Counter | First abort per session, including cancellation and failed cleanup |
+| `receipts`, `receipt.bytes` | Counters | New nonempty pending receipts and their payload sizes |
+
+The `pangrova.worker.write.batch` and `pangrova.worker.write.commit` spans
+cover the same calls as the histograms. Failures set the span status to
+`ERROR`. A rejected batch contributes no rows or bytes. Later cancellation
+does not reverse accepted input. A cleanup retry does not count the same
+session twice.
+
+A native writer can hand off opaque commit metadata directly. This contributes
+to the receipt counters without synthesizing a connector batch or finish.
+Replaying the same pending receipt adds nothing. A conflicting receipt fails.
+These observations cannot establish catalog publication, physical file counts
+or optimistic commit retries.
+
 ## 4. Distributed Tracing
 
 ### 4.1 Query Tracing
