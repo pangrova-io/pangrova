@@ -78,8 +78,24 @@ build_target() {
   if [[ "${target}" == *-apple-darwin ]]; then
     export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
   fi
-  local build_log input_capture source_root
+  local build_log input_capture source_root lib_path
+  local -a cargo_command seal_options=()
   source_root="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+  lib_path="target/${target}/release/liblance_c_ffi.a"
+  cargo_command=(cargo build --color never --locked --offline --release --target "$target")
+  if [[ "$RECORD_LINK_FLAGS" == true ]]; then
+    [[ "$target" == x86_64-unknown-linux-gnu ]] || die "Recording link flags requires the official Linux x86-64 qualifier"
+    if [[ -e "$lib_path" || -e "$lib_path.provenance.json" ]]; then
+      # A validated warm archive is the same result. Never overwrite it to
+      # elicit a missing compiler note or accept a stale link receipt.
+      python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" read-link-flags \
+        --root "$source_root" --archive "$lib_path" --header include/lance_c_ffi.h --target "$target" >/dev/null
+      echo "  OK: reusing verified ${lib_path} and its recorded release link flags"
+      return
+    fi
+    cargo_command=(cargo rustc --color never --locked --offline --release --target "$target"
+                   --lib -- --print native-static-libs)
+  fi
   input_capture="$(mktemp "${TMPDIR:-/tmp}/pangrova-lance-inputs.XXXXXX")"
   python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" capture \
     --root "$source_root" --capture "$input_capture"
@@ -91,19 +107,20 @@ build_target() {
     die "Cargo did not resolve the verified official Lance SDK for $target"
   fi
   build_log="$(mktemp "${TMPDIR:-/tmp}/pangrova-lance-build.XXXXXX")"
-  if ! cargo build --color never --locked --offline --release --target "$target" 2>&1 | tee "$build_log"; then
+  if ! "${cargo_command[@]}" 2>&1 | tee "$build_log"; then
     die "Lance compilation failed; diagnostics retained at ${build_log}"
   fi
   if grep -Eq '^warning(\[|:)' "$build_log"; then
     die "Lance compilation emitted warnings; diagnostics retained at ${build_log}"
   fi
-  rm -- "$build_log"
-  local lib_path="target/${target}/release/liblance_c_ffi.a"
+  if [[ "$RECORD_LINK_FLAGS" == true ]]; then
+    seal_options=(--link-log "$build_log")
+  fi
   if [ -f "${lib_path}" ]; then
     python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" seal \
       --root "$source_root" --capture "$input_capture" \
-      --archive "$lib_path" --header include/lance_c_ffi.h --target "$target"
-    rm -- "$input_capture"
+      --archive "$lib_path" --header include/lance_c_ffi.h --target "$target" "${seal_options[@]}"
+    rm -- "$input_capture" "$build_log"
     local size
     size=$(du -h "${lib_path}" | cut -f1)
     echo "  OK: ${lib_path} (${size})"
@@ -115,9 +132,14 @@ build_target() {
 
 TARGET=""
 BUILD_ALL=false
+RECORD_LINK_FLAGS=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --record-native-link-flags)
+      RECORD_LINK_FLAGS=true
+      shift
+      ;;
     --all)
       BUILD_ALL=true
       shift
@@ -136,6 +158,10 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$BUILD_ALL" == true && "$RECORD_LINK_FLAGS" == true ]]; then
+  die "The Linux x86-64 qualification receipt is a single-target operation"
+fi
 
 if [ "${BUILD_ALL}" = true ]; then
   for t in "${ALL_TARGETS[@]}"; do

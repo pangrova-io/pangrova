@@ -26,7 +26,7 @@ if phase == "fetch":
     sys.exit(int(os.environ["FETCH_STATUS"]))
 if phase == "metadata":
     print("{}")
-elif phase == "build":
+elif phase in ("build", "rustc"):
     if "--offline" not in args:
         print(os.environ["TRANSFER_WARNING"], file=sys.stderr)
     diagnostic = os.environ["BUILD_DIAGNOSTIC"]
@@ -79,7 +79,7 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
 
-    def build(self, *, fetch_status=0, build_status=0, diagnostic=""):
+    def build(self, *, fetch_status=0, build_status=0, diagnostic="", record_link=False):
         env = os.environ.copy()
         env.update({
             "CI": "false",
@@ -93,7 +93,8 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
             "BUILD_DIAGNOSTIC": diagnostic,
         })
         return subprocess.run(
-            ["bash", "--noprofile", "--norc", str(self.script), "--target", TARGET],
+            ["bash", "--noprofile", "--norc", str(self.script), "--target", TARGET]
+            + (["--record-native-link-flags"] if record_link else []),
             env=env, cwd=self.root, capture_output=True, text=True, timeout=15,
         )
 
@@ -102,6 +103,17 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
 
     def assert_not_sealed(self):
         self.assertNotIn("seal", self.provenance_calls.read_text().splitlines())
+
+    def test_link_receipt_mode_uses_one_release_invocation_and_warm_skips_cargo(self):
+        self.assertEqual(self.build(record_link=True).returncode, 0)
+        fetch, metadata, rustc = self.cargo_commands()
+        self.assertEqual(["fetch", "metadata", "rustc"], [value[0] for value in (fetch, metadata, rustc)])
+        self.assertIn("--release", rustc)
+        self.assertIn("--offline", rustc)
+        self.assertEqual(["--", "--print", "native-static-libs"], rustc[-3:])
+        self.assertEqual(self.build(record_link=True).returncode, 0)
+        self.assertEqual([fetch, metadata, rustc], self.cargo_commands())
+        self.assertEqual("read-link-flags", self.provenance_calls.read_text().splitlines()[-1])
 
     def test_recovered_download_warning_is_outside_strict_compilation(self):
         result = self.build()

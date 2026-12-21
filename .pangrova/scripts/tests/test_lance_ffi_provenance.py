@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -95,6 +97,32 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         self.archive.write_text("different archive at the same path")
         with self.assertRaisesRegex(ValueError, "provenance differs"):
             self.verify()
+
+    def test_production_link_note_is_bound_to_exact_archive(self):
+        self.use_symbols(["lance_ffi_abi_version", "lance_ffi_last_error"])
+        host = "x86_64-unknown-linux-gnu"
+        build_log = self.archive.with_name("cargo.log")
+        flags = "-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc"
+        self.write(build_log, f"note: native-static-libs: {flags}\n")
+        PROVENANCE.seal(self.root, self.archive, self.header, host, self.capture, build_log)
+        with redirect_stdout(StringIO()) as result:
+            PROVENANCE.verify(self.root, self.archive, self.header, host, show_link_flags=True)
+        self.assertEqual(flags, result.getvalue().strip())
+        self.archive.write_text("different archive")
+        with self.assertRaisesRegex(ValueError, "provenance differs"):
+            PROVENANCE.verify(self.root, self.archive, self.header, host, show_link_flags=True)
+
+    def test_link_note_rejects_missing_duplicate_and_cross_platform_evidence(self):
+        build_log = self.archive.with_name("cargo.log")
+        note = "note: native-static-libs: -lgcc_s -lutil\n"
+        for malformed, platform in (("", "x86_64-unknown-linux-gnu"),
+                (note + note, "x86_64-unknown-linux-gnu"),
+                ("note: native-static-libs: -Wl,unexpected\n", "x86_64-unknown-linux-gnu"),
+                (note, "aarch64-apple-darwin")):
+            with self.subTest(malformed=malformed, platform=platform):
+                self.write(build_log, malformed)
+                with self.assertRaises(ValueError):
+                    PROVENANCE.read_compiler_link_note(build_log, platform)
 
     def test_shared_native_filesystem_is_part_of_the_compiled_inputs(self):
         captured = PROVENANCE.inputs(self.root)

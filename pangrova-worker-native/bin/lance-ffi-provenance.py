@@ -94,7 +94,24 @@ def official_abi_surface(header, archive, crate, *, require_compiler):
     return {"declared": sorted(declared), "defined": sorted(defined)}
 
 
-def seal(root, archive, header, target, captured):
+def validated_link_flags(flags, target):
+    if target != "x86_64-unknown-linux-gnu" or not isinstance(flags, list) or not flags \
+            or len(flags) > 64 or not all(isinstance(x, str)
+                                         and re.fullmatch(r"-l[A-Za-z0-9_+.\-]{1,64}", x) for x in flags):
+        raise ValueError("Malformed or unsupported production Native link flags")
+    return flags
+
+
+def read_compiler_link_note(log, target):
+    lines = [line.removeprefix("note: native-static-libs: ").split()
+             for line in log.read_text().splitlines()
+             if line.startswith("note: native-static-libs: ")]
+    if len(lines) != 1:
+        raise ValueError("Expected one pinned release compiler Native static-link note")
+    return validated_link_flags(lines[0], target)
+
+
+def seal(root, archive, header, target, captured, link_log=None):
     before = json.loads(captured.read_text())
     if before != inputs(root):
         raise ValueError("Lance inputs changed during compilation; rebuild before linking")
@@ -108,21 +125,30 @@ def seal(root, archive, header, target, captured):
     receipt = {"version": 1, "target": target, "inputs": before,
                "archive_sha256": digest(archive), "header_sha256": digest(header),
                "filesystem_header_sha256": digest(header.with_name("pangrova_fs_ffi.h"))}
+    if link_log is not None:
+        receipt["native_link_flags"] = read_compiler_link_note(link_log, target)
     path = Path(str(archive) + ".provenance.json")
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
     temporary.replace(path)
 
 
-def verify(root, archive, header, target):
+def verify(root, archive, header, target, *, show_link_flags=False):
     path = Path(str(archive) + ".provenance.json")
     receipt = json.loads(path.read_text())
     expected = {"version": 1, "target": target, "inputs": inputs(root),
                 "archive_sha256": digest(archive), "header_sha256": digest(header),
                "filesystem_header_sha256": digest(header.with_name("pangrova_fs_ffi.h"))}
+    if "native_link_flags" in receipt:
+        expected["native_link_flags"] = validated_link_flags(receipt["native_link_flags"], target)
     if receipt != expected:
         raise ValueError("Lance archive/header/source provenance differs; rebuild with build-lance-ffi.sh")
     official_abi_surface(header, archive, root / "pangrova-worker-native/lance-ffi", require_compiler=False)
+    if show_link_flags:
+        if "native_link_flags" not in expected:
+            raise ValueError("Sealed release archive has no native-link receipt")
+        print(" ".join(expected["native_link_flags"]))
+
 
 
 def verify_official_resolution(root, metadata):
@@ -224,9 +250,10 @@ def verify_official_resolution(root, metadata):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["capture", "seal", "verify", "verify-official-resolution"])
+    parser.add_argument("mode", choices=["capture", "seal", "verify", "read-link-flags", "verify-official-resolution"])
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--capture", type=Path)
+    parser.add_argument("--link-log", type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--header", type=Path)
     parser.add_argument("--target")
@@ -235,9 +262,10 @@ def main():
         if args.mode == "capture":
             args.capture.write_text(json.dumps(inputs(args.root), sort_keys=True))
         elif args.mode == "seal":
-            seal(args.root, args.archive, args.header, args.target, args.capture)
-        elif args.mode == "verify":
-            verify(args.root, args.archive, args.header, args.target)
+            seal(args.root, args.archive, args.header, args.target, args.capture, args.link_log)
+        elif args.mode in ("verify", "read-link-flags"):
+            verify(args.root, args.archive, args.header, args.target,
+                   show_link_flags=args.mode == "read-link-flags")
         else:
             verify_official_resolution(args.root, json.load(sys.stdin))
     except (OSError, ValueError) as failure:

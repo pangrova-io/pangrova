@@ -65,20 +65,17 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
           echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
-      - name: Measure pinned release static-link evidence on a minimal real archive
-        # Keep the existing production archive and ABI validation running independently.
-        continue-on-error: true
-        working-directory: pangrova-worker-native/lance-ffi
-        run: bash ../bin/probe-rust-static-link.sh
       - name: Build, seal and verify the production archive
         run: |
           set -euo pipefail
           host="$(rustc -vV | sed -n 's/^host: //p')"
           test -n "$host"
-          bash pangrova-worker-native/bin/build-lance-ffi.sh --target "$host"
+          bash pangrova-worker-native/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
           archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
           test -f "$archive"
           test -f "$archive.provenance.json"
+          # Prove the normal warm path against the same sealed archive, without running Cargo again.
+          bash pangrova-worker-native/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
       - name: Read real historical Datasets through the canonical ABI
         shell: bash
         run: |
@@ -95,10 +92,10 @@ jobs:
           "$legacy" "$fixture/physical_fixtures.py" legacy "$PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT"
           host="$(rustc -vV | sed -n 's/^host: //p')"
           archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
-          CARGO_TERM_COLOR=never cargo rustc --locked --jobs 1 --target "$host" \
-            --manifest-path "$crate" --lib --crate-type staticlib \
-            -- --print native-static-libs 2>&1 | tee "$work/native-static-libs.log"
-          link_flags="$(sed -n 's/^note: native-static-libs: //p' "$work/native-static-libs.log" | tail -n 1)"
+          link_flags="$(python3 pangrova-worker-native/bin/lance-ffi-provenance.py read-link-flags \
+            --root "$GITHUB_WORKSPACE" --archive "$archive" \
+            --header pangrova-worker-native/lance-ffi/include/lance_c_ffi.h --target "$host")"
+          printf '%s\n' "$link_flags" > "$work/native-static-libs.log"
           test -n "$link_flags"
           read -r -a native_libs <<< "$link_flags"
           arrow_include="$("$legacy" -c 'import pyarrow; print(pyarrow.get_include())')"
@@ -252,7 +249,9 @@ jobs:
           fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
           archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
           test -f "$archive"
-          link_flags="$(sed -n 's/^note: native-static-libs: //p' "$work/native-static-libs.log" | tail -n 1)"
+          link_flags="$(python3 pangrova-worker-native/bin/lance-ffi-provenance.py read-link-flags \
+            --root "$GITHUB_WORKSPACE" --archive "$archive" \
+            --header pangrova-worker-native/lance-ffi/include/lance_c_ffi.h --target "$host")"
           test -n "$link_flags"
           read -r -a native_libs <<< "$link_flags"
           "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I pangrova-worker-native/lance-ffi/include \
@@ -290,6 +289,14 @@ jobs:
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/schema-evolution-abi.log"
           "$work/modern-schema-evolution-abi-probe" "$PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT" \
             | tee "$work/schema-evolution-cpp.log"
+      - name: Keep fixture logs after failed SDK qualification
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lance-sdk-failure-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lance-ordinary-dataset/*.log
+          if-no-files-found: warn
+          retention-days: 7
       - name: Retain the sealed production provenance receipt
         uses: actions/upload-artifact@v7
         with:
@@ -329,6 +336,8 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/official_v20_initial_candidate_reopens_original_two_file_transaction_cohort.log
             ${{ runner.temp }}/lance-ordinary-dataset/official_skewed_variable_native_ordinals_preserve_values_and_history.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary_completed_command_joins_runtime_before_returning.log
+            ${{ runner.temp }}/lance-ordinary-dataset/dataset_destroy_releases_joined_local_owner_without_remote_drain_proof.log
+            ${{ runner.temp }}/lance-ordinary-dataset/native-static-libs.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values.log
             ${{ runner.temp }}/lance-ordinary-dataset/schema-evolution-abi.log
             ${{ runner.temp }}/lance-ordinary-dataset/schema-evolution-cpp.log
