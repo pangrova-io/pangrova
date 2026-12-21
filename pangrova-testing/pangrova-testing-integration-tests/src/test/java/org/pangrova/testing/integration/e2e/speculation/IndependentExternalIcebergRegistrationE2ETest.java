@@ -134,6 +134,14 @@ class IndependentExternalIcebergRegistrationE2ETest extends ContainerTestBase {
             assertThat(request.query()).isEqualTo("versionId=" + member.revision().versionId());
         }));
 
+        // A signed registration permits neither live Worker to read the mixed-delete snapshot.
+        processes.startSecondWorker();
+        assertThat(processes.pid("local-worker-2")).isNotEqualTo(processes.pid("local-worker-1"));
+        wire.clearRequests();
+        String sql = "SELECT id, label FROM " + CATALOG + ".db.events";
+        assertThat(processes.executeSql(sql, ResultProtocol.GRPC_TLS).exitCode()).isNotZero();
+        assertThat(wire.requests()).isEmpty();
+
         var plan = ExternalIcebergRegistrationEvidence.plan(artifacts, descriptor, original, measured, seed,
                 staging, directory);
         processes.restartForExternalIcebergRead(plan, ca.root());
@@ -142,7 +150,6 @@ class IndependentExternalIcebergRegistrationE2ETest extends ContainerTestBase {
         assertThat(reopened).isEqualTo(original);
 
         wire.clearRequests();
-        String sql = "SELECT id, label FROM " + CATALOG + ".db.events";
         var read = processes.query(sql, ResultProtocol.GRPC_TLS);
         assertThat(IndependentLocalProcesses.outputRows(read.output())).containsExactly(List.of("1", "row-1"));
         try (var connection = processes.openJdbc(); var statement = connection.createStatement();

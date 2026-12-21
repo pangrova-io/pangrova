@@ -258,6 +258,9 @@ class IndependentExternalPaimonRegistrationE2ETest extends ContainerTestBase {
         wire.clearRequests();
         String create = "CREATE TABLE " + TABLE + " (id BIGINT)";
         reject(processes, create);
+        // Neither live Worker can use the registration grant as an exact data-read grant.
+        processes.startSecondWorker();
+        assertThat(processes.pid("local-worker-2")).isNotEqualTo(processes.pid("local-worker-1"));
         reject(processes, "SELECT id FROM " + TABLE);
         assertThat(wire.requests()).isEmpty();
         exerciseRead(processes, wire, location, accessor, seed, ca, registered);
