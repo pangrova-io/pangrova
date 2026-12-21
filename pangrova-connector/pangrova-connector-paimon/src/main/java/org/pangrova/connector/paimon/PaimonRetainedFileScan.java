@@ -7,6 +7,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -159,6 +160,31 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     synchronized org.apache.paimon.types.RowType rowType() {
         requireActiveOwner();
         return prepared.table().rowType();
+    }
+
+    /** A detached single-file split, admitted only after the complete SDK plan and closure agree. */
+    record ScalarFile(SnapshotDataFile file, DataSplit split, PaimonRetainedObjects.Member original) {}
+
+    synchronized List<ScalarFile> scalarFiles(Runnable checkpoint) throws IOException {
+        requireActiveOwner();
+        var inventory = input.io().retainedInventory();
+        var result = new ArrayList<ScalarFile>();
+        for (var split : prepared.ordered()) {
+            checkpoint.run();
+            var file = requireFile(split);
+            var raw = file.raw();
+            var original = inventory.findMember(raw.path()).orElseThrow();
+            var selected = singleFile(file.sdk(), file.metadata());
+            if (!original.revision().equals(file.revision())
+                    || !selected.convertToRawFiles().orElseThrow().equals(List.of(raw))
+                    || !"parquet".equalsIgnoreCase(file.metadata().fileFormat())) {
+                throw new IOException("Scalar Paimon source differs from the accepted Parquet revision");
+            }
+            result.add(new ScalarFile(new SnapshotDataFile(raw.path(), raw.rowCount(), raw.fileSize(), "parquet"),
+                    selected, original));
+        }
+        requireActiveOwner();
+        return List.copyOf(result);
     }
 
     /** Whole files in canonical URI order for deterministic file checkpointing, not SQL row order. */

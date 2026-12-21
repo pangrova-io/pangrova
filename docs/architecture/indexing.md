@@ -17,8 +17,9 @@ payload bytes.
 
 - Scalar `.idx` objects live under `indexing.base-path` using
   `v3/{catalog}/{schema}/{table}/{indexId}/g{generation}/{attemptId}/{hash}.idx`.
-  The Coordinator JVM builds them; the Native Worker reads the exact mapped path
-  and validates size, SHA-256, envelope and CRC.
+  The Coordinator JVM builds them. A successful build records artifact coverage
+  for a generation. Establishing that a query used an artifact also requires a
+  scan plan and a Worker that can open that exact artifact.
 - HNSW, IVF-PQ, DiskANN and BM25 segments are written by Native Workers to the
   generation's staging URI under `indexing.base-path`. `NativeIndexArtifactLayout`
   derives the persisted attempt path, job ID and idempotency key from one immutable
@@ -32,6 +33,19 @@ payload bytes.
   warm entries are revalidated against the published binding before use.
 - Native build scratch is task-local. Index payloads never become JVM heap
   objects, and the Worker cache is never a metadata authority.
+
+For a versioned S3 or OSS scalar root, place `indexing.base-path` below the
+catalog warehouse. The Coordinator resolves the catalog credentials for the
+current tenant. It stages one bounded file on local disk to compute its length
+and SHA-256 before reserving the object in PostgreSQL. The object store must
+return a version ID for the reserved target. The Coordinator records the
+version and reads it back to verify the bytes before publishing the mapping.
+Provide temporary disk space for the largest concurrent builds.
+
+Reads and reclamation through this accessor require the original catalog
+incarnation and revision, storage scope, key and object version. An interrupted
+upload with no recorded version cannot be recovered by opening or deleting
+the latest object at that key. Preserve the reservation for investigation.
 
 The base path must be durable and shared by every process that reads or writes
 scalar artifacts. The Coordinator uses one validated root for scalar and Native

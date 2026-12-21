@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import javax.sql.DataSource;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -168,6 +169,10 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
             }
             return JdbcPaimonAcceptedRequests.historyPage(c, boundary, after, limit);
         });
+    }
+
+    @Override public Optional<SnapshotPinProvider> scalarIndexPins(String tenant) {
+        return Optional.of(new JdbcPaimonScalarPins(selection, deployment, tenant));
     }
 
     @Override public List<SchemaTableName> tables(String tenant) {

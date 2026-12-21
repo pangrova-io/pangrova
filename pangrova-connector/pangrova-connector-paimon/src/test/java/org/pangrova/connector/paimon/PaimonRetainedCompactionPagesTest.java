@@ -106,6 +106,8 @@ class PaimonRetainedCompactionPagesTest {
             var published = new PaimonRetainedPublication(root, UUID.randomUUID(), 2,
                     second.proposal().fingerprint(), second.proposal().requestDigest(), second.proposal().membershipDigest(),
                     second.receipts().size());
+            PaimonDynamicStatisticsAssertions.verifyScalar(schema, fixture, profile, new PaimonAcceptedRequest(
+                    firstPublished, first.proposal(), PaimonAcceptedRequestKind.APPEND), first.receipts());
             verifyStatistics(location, fixture, firstPublished, first, 512);
             verifyStatistics(location, fixture, published, second, 1024);
             var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
@@ -120,8 +122,9 @@ class PaimonRetainedCompactionPagesTest {
                     new SourceCatalogDeclaration(deploy, "paimon", Map.of("metastore", "pangrova"),
                             Set.of(root.tenant())));
             verifyServingStatistics(new PaimonAcceptedRequest(firstPublished, first.proposal(),
-                    PaimonAcceptedRequestKind.APPEND), admission.source(), admission.seed(),
-                    admission.declaration());
+                    PaimonAcceptedRequestKind.APPEND), admission.source(),
+                    PaimonDynamicStatisticsAssertions.selection(schema, published, profile), fixture,
+                    Map.of(firstPublished, first.receipts(), published, second.receipts()));
             var recorded = new PaimonCompactionAuthority.Recorded(admission, Instant.now());
             var authority = new PaimonStagedFileIOTest.OriginalCompactionOwner(recorded, second.receipts());
             var groupBudget = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
@@ -171,19 +174,17 @@ class PaimonRetainedCompactionPagesTest {
         }
     }
 
+    private static TableStatistics physicalStats(List<CatalogObjectMembership.Receipt> members, long rows) {
+        var files = members.stream().filter(row -> row.uri().endsWith(".parquet")).toList();
+        return new TableStatistics(rows, files.stream().mapToLong(CatalogObjectMembership.Receipt::bytes).sum(),
+                files.size(), Map.of());
+    }
+
     private static void verifyServingStatistics(PaimonAcceptedRequest first, PaimonAcceptedRequest current,
-            PaimonInitialSchema seed, SourceCatalogDeclaration declaration) {
-        // The local SDK fixture synthesizes its temporary path; serving sees the enrolled remote path.
-        var local = org.apache.paimon.schema.TableSchema.fromJson(seed.json());
-        var options = new HashMap<>(local.options());
-        options.put("path", first.accepted().root().scope().tableRoot());
-        String serialized = org.apache.paimon.utils.JsonSerdeUtil.toJson(local.copy(options));
-        var servingSeed = new PaimonInitialSchema(seed.fingerprint(), seed.objectUri(),
-                serialized, Sha256Digests.sha256Hex(serialized));
-        var warehouse = new HashMap<>(declaration.properties());
-        warehouse.put("warehouse", "s3://bucket/root");
-        var snapshotCatalog = new SourceCatalogDeclaration(declaration.deployment(), declaration.provider(),
-                warehouse, declaration.allowedTenants());
+            PaimonServingCatalog.Selected selected, PaimonSharedObjectFileIOTest.Owner fixture,
+            Map<PaimonRetainedPublication, List<CatalogObjectMembership.Receipt>> inventory) {
+        var servingSeed = selected.seed();
+        var snapshotCatalog = selected.declaration();
         verifyNativeSnapshotDescriptor(first, snapshotCatalog);
         verifyNativeSnapshotDescriptor(current, snapshotCatalog);
         var permits = new AtomicInteger();
@@ -227,6 +228,13 @@ class PaimonRetainedCompactionPagesTest {
                         pins.put((PaimonRetainedPublication) args[0], (SnapshotPinOwner) args[1]);
                         yield null;
                     }
+                    case "members" -> {
+                        assertThat(permits.get()).isPositive();
+                        assertThat(args[1]).isEqualTo(pins.get(args[0])).isNotNull();
+                        var members = inventory.get(args[0]);
+                        int start = Math.toIntExact((Long) args[2]);
+                        yield members.subList(start, Math.min(members.size(), start + (Integer) args[3]));
+                    }
                     case "acceptedRequest", "validate" -> {
                         assertThat(permits.get()).isPositive();
                         assertThat(args[1]).isEqualTo(pins.get(args[0])).isNotNull();
@@ -244,14 +252,19 @@ class PaimonRetainedCompactionPagesTest {
             @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.of(authority); }
             @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
         };
-        var reads = new PaimonServingReads("lake", Map.of(), host, Optional.empty(), ignored -> {
-            throw new AssertionError("Snapshot summary cannot open an object store");
+        var opened = new AtomicInteger();
+        var reads = new PaimonServingReads("lake", snapshotCatalog.properties(), host, Optional.empty(), route -> {
+            assertThat(permits.get()).isPositive();
+            opened.incrementAndGet();
+            return new PaimonSharedObjectFileIOTest.Owner(route.type(), fixture.store);
         });
         reads.beginQuery(authority);
         var table = reads.getTableHandle(session, new SchemaTableName("db", "events"));
-        assertThat(reads.getTableStatistics(session, table)).isEqualTo(new TableStatistics(1024, -1));
+        assertThat(reads.getTableStatistics(session, table))
+                .isEqualTo(physicalStats(inventory.get(current.accepted()), 1024));
         assertThat(reads.getTableStatistics(session, table.withTimeTravelSnapshot("1")))
-                .isEqualTo(new TableStatistics(512, -1));
+                .isEqualTo(physicalStats(inventory.get(first.accepted()), 512));
+        assertThat(opened.get()).isEqualTo(2);
         assertThat(pins).containsOnlyKeys(first.accepted(), current.accepted());
         verifyHistorySplits(host, authority, pins, first, current, servingSeed, snapshotCatalog);
         var base = new SchemaTableName("db", "events");
@@ -317,6 +330,8 @@ class PaimonRetainedCompactionPagesTest {
                 DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard()))
                 .isInstanceOf(ConnectorException.class).hasMessageContaining("not qualified");
 
+        // Historical descriptors and the snapshot summary consume no additional storage authority.
+        assertThat(opened.get()).isEqualTo(2);
         wrongReceipt.set(true);
         assertThatThrownBy(() -> reads.getTableStatistics(session, table.withTimeTravelSnapshot("1")))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("selected publication");
@@ -418,6 +433,17 @@ class PaimonRetainedCompactionPagesTest {
             assertThat(selected.statistics()).isEqualTo(new TableStatistics(rows, bytes, files.size(), Map.of()));
             assertThat(scan.readSelection()).isSameAs(selected);
             scan.visitNativeCandidates(declaration, () -> {}, expected::addAll);
+            var scalar = scan.scalarFiles(() -> {});
+            assertThat(PaimonRetainedScalarIndex.delta(scalar, scalar).added()).isEmpty();
+            var item = scalar.get(0);
+            var original = item.original();
+            var rev = original.revision();
+            var changed = new org.pangrova.common.file.ExactObjectRevision(rev.provider(), rev.scopeSha256(),
+                    rev.objectKey(), "different-version", rev.sizeBytes());
+            var replacement = new PaimonRetainedObjects.Member(original.namespace(), changed, original.sha256());
+            var rebound = new PaimonRetainedFileScan.ScalarFile(item.file(), item.split(), replacement);
+            assertThatThrownBy(() -> PaimonRetainedScalarIndex.delta(scalar, List.of(rebound)))
+                    .hasMessageContaining("another immutable data revision");
         }
         var original = publication.sdkMembers(
                 start -> receipts.subList(start, Math.min(start + 5, receipts.size())), () -> {});

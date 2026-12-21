@@ -638,7 +638,21 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
             SourceCatalogDeclaration declaration, Consumer<PaimonRetainedPublication> requireOwner,
             Runnable checkpoint, Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
-        try (var scan = retainedScan(accepted, members, resolvedCatalog, requireOwner, checkpoint)) {
+        return inspectAppend(accepted, members, resolvedCatalog, declaration, ObjectStoreProviders::openExplicit,
+                requireOwner, checkpoint, visitor);
+    }
+
+    private static ConnectorReadSelection inspectAppend(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
+            SourceCatalogDeclaration declaration,
+            java.util.function.Function<StorageProfile, ObjectStoreAccessorProvider> providers,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
+        checkpoint.run();
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
+                accepted.accepted().root().scope().tableRoot());
+        try (var scan = PaimonRetainedFileScan.openOrdered(accepted, members, location,
+                () -> providers.apply(location.profile()), requireOwner, checkpoint)) {
             checkpoint.run();
             var selection = scan.readSelection();
             scan.visitNativeCandidates(declaration, checkpoint, visitor);
@@ -678,7 +692,8 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         boolean mow = PaimonRetainedMowScan.supports(schema);
         boolean dynamic = qualifiedDynamicHash(schema);
         if (!mow && !dynamic && !PaimonFixedPrimaryKeyCompaction.supports(schema)) {
-            return inspect(accepted, members, resolvedCatalog, declaration, requireOwner, checkpoint, visitor);
+            return inspectAppend(accepted, members, resolvedCatalog, declaration, providers, requireOwner,
+                    checkpoint, visitor);
         }
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
                 accepted.accepted().root().scope().tableRoot());
@@ -706,17 +721,6 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     private boolean qualifiedDynamicHash(TableSchema schema) {
         return compactionCohort == PaimonRetainedCompactionCohort.DYNAMIC_HASH
                 && PaimonManifestClosure.supportsDynamicHash(schema);
-    }
-
-    private PaimonRetainedFileScan retainedScan(PaimonAcceptedRequest accepted,
-            Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
-            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint) throws Exception {
-        checkpoint.run();
-        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
-                accepted.accepted().root().scope().tableRoot());
-        return PaimonRetainedFileScan.openOrdered(accepted, members, location,
-                () -> ObjectStoreProviders.openExplicit(location.profile()), requireOwner,
-                checkpoint);
     }
 
     /** Same official typed SDK request as the REST callback, direct to its local owning transaction. */

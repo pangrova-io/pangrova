@@ -8,6 +8,8 @@ import org.apache.paimon.table.FileStoreTable;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -91,6 +93,12 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     }
 
     private static void withVersionedCatalog(Path reports, CatalogScenario scenario) throws Exception {
+        withVersionedCatalog(reports, false, scenario);
+    }
+
+    private static final String INDEX_ROOT = "s3://fixture-bucket/warehouse/indexes";
+
+    private static void withVersionedCatalog(Path reports, boolean scalar, CatalogScenario scenario) throws Exception {
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
@@ -99,6 +107,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                             AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
                 processes.allowCatalog("lake", "db");
                 processes.enableOrdinaryWriteReceipts();
+                if (scalar) processes.configureScalarArtifacts(INDEX_ROOT);
                 processes.startCoordinatorAndFirstWorker();
                 IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
                 processes.enrollPaimonCompaction("lake", unqualifiedCreate(processes, reports, "lake"));
@@ -707,6 +716,72 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         result.sort(java.util.Comparator.comparingLong(LookupRow::id));
         return new LookupOracle(List.copyOf(result), List.copyOf(data), List.copyOf(indexes), deleted,
                 metadata, changes);
+    }
+
+    @Test
+    void appendFilesPublishOriginalS3BtreeWithSdkCoverage(@org.junit.jupiter.api.io.TempDir Path reports)
+            throws Exception {
+        withVersionedCatalog(reports, true, (processes, objects) -> {
+            var db = processes.metadataDataSource();
+            var declaration = new PostgresCatalogDeploymentRepository(db)
+                    .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
+            var serving = new JdbcPaimonServingCatalog(db, declaration.deployment());
+            var config = declaration.properties();
+            var root = ObjectLocation.forRoot("scalar-index", StorageType.S3, INDEX_ROOT,
+                    config.get("native.storage.s3.endpoint"), config.get("native.storage.s3.region"), Map.of(),
+                    Map.of("path-style-access", config.get("native.storage.s3.path-style-access")));
+            processes.command("CREATE TABLE " + TABLE + " (id BIGINT, payload BIGINT)"
+                    + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')", FLIGHT);
+            PaimonRetainedPublication initial;
+            PaimonRetainedPublication selected;
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                appendBatch(sql, 0);
+                initial = head(serving);
+                appendBatch(sql, 1);
+                selected = head(serving);
+                assertThat(selected.snapshot()).isEqualTo(initial.snapshot() + 1);
+                verifyAppendRows(sql, db, selected, 32);
+            }
+            var copy = provenMirror(db, serving, objects, reports, selected);
+            Map<String, List<Long>> keys;
+            try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(copy.options()))) {
+                var table = (FileStoreTable) catalog.getTable(Identifier.create("default", "docs"));
+                keys = PaimonScalarIndexAssertions.sdkKeys(table, selected.snapshot());
+                assertThat(keys).hasSize(4);
+            }
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                sql.execute("CREATE INDEX idx_append_id ON " + TABLE + " (id) USING BTREE FORCE");
+            }
+            var publication = PaimonScalarIndexAssertions.awaitPublication(db, selected, root, keys);
+            long pid = processes.coordinatorPid();
+            processes.restartStageCoordinatorKeepingWorkers(() -> {});
+            assertThat(processes.coordinatorPid()).isNotEqualTo(pid);
+            assertThat(PaimonScalarIndexAssertions.awaitPublication(db, selected, root, keys)).isEqualTo(publication);
+            assertThat(head(serving)).isEqualTo(selected);
+            for (var entry : publication.files().entrySet()) {
+                var artifact = entry.getValue();
+                var revision = artifact.revision();
+                var object = objects.getObjectAsBytes(r -> r.bucket(root.profile().bucket()).key(revision.objectKey())
+                        .versionId(revision.versionId()).range("bytes=0-" + (revision.sizeBytes() - 1)));
+                assertThat(object.response().versionId()).isEqualTo(revision.versionId());
+                PaimonScalarIndexAssertions.verifyBtree(artifact, object.asByteArray(), keys.get(entry.getKey()));
+            }
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                try (var rows = sql.executeQuery("SELECT payload FROM " + TABLE + " WHERE id=9 ORDER BY payload")) {
+                    for (long value : List.of(9L, 25L)) {
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getLong(1)).isEqualTo(value);
+                    }
+                    assertThat(rows.next()).isFalse();
+                }
+                verifyAppendRows(sql, db, initial, 16);
+                sql.execute("DROP INDEX idx_append_id ON " + TABLE);
+                verifyAppendRows(sql, db, selected, 32);
+            }
+            PaimonScalarIndexAssertions.verifyReleased(db, publication);
+            assertThat(head(serving)).isEqualTo(selected);
+            assertThat(processes.reports().forwardingFailures()).isEmpty();
+        });
     }
 
     @Test

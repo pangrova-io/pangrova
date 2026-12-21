@@ -646,6 +646,23 @@ SHA-256 matched the Worker fragment, and the published Paimon snapshot named
 that file. After a journal confirmation failure, a new Coordinator confirmed
 the original fingerprint and the same row remained readable.
 
+### Building a scalar index on a managed append table
+
+For a managed append table without a primary key, use a versioned S3 or OSS
+warehouse and place `indexing.base-path` in a dedicated prefix under that
+warehouse. For example, on a table with a BIGINT column named `id`, run
+
+```sql
+CREATE INDEX idx_append_id ON lake.db.docs (id) USING BTREE FORCE;
+```
+
+The build pins the accepted main-branch snapshot and reads its original files.
+Files in different buckets can have the same name. The full path and object
+version identify each input. Keep the index versions and source snapshot
+available while the generation is retained. Dropping the index permits
+asynchronous release of its hold. This build path does not cover primary-key
+merges or guarantee that a given query will use the index.
+
 ### Qualifying catalog-managed snapshot writes on S3 and OSS
 
 For a versioned OSS warehouse, use the Pangrova metastore and qualify

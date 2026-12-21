@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @E2ETest
 @Tag("native-runtime-owner")
@@ -163,9 +164,30 @@ class IndependentExternalIcebergRegistrationE2ETest extends ContainerTestBase {
                 assertThat(request.query()).isEqualTo("versionId=" + revision.versionId());
             });
         }
+        wire.clearRequests();
+        var released = processes.command("UNREGISTER TABLE " + CATALOG + ".db.events", ResultProtocol.GRPC_TLS);
+        assertThat(released.queryId()).isNotBlank();
+        assertThat(registry.loadExternal(key)).isEmpty();
+        assertThat(registry.externalTableMetadata().selectReadClosure(key, seed.snapshotId())).isEmpty();
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement()) {
+            assertThatThrownBy(() -> statement.execute(sql)).isInstanceOf(java.sql.SQLException.class);
+        }
+        assertThat(wire.requests()).isEmpty();
+        var accessor = provider.accessor(location.profile());
+        for (var entry : seed.receipts().entrySet()) {
+            var revision = entry.getValue();
+            var expected = Files.readAllBytes(staging.local(entry.getKey()));
+            assertThat(revision.sizeBytes()).isEqualTo(expected.length);
+            try (var input = accessor.openRevisionRange(location, revision, 0, revision.sizeBytes())) {
+                assertThat(input.readNBytes(expected.length + 1)).containsExactly(expected);
+            }
+            assertThat(wire.requests()).anyMatch(request -> request.method().equals("GET")
+                    && request.path().endsWith("/" + revision.objectKey())
+                    && ("versionId=" + revision.versionId()).equals(request.query()));
+        }
         org.slf4j.LoggerFactory.getLogger(getClass()).info(
-                "External Iceberg REGISTER={} SELECT={} snapshot={} registration={} split={}",
-                receipt.queryId(), read.queryId(), seed.snapshotId(), original.registrationSha256(),
+                "External Iceberg REGISTER={} SELECT={} UNREGISTER={} snapshot={} registration={} split={}",
+                receipt.queryId(), read.queryId(), released.queryId(), seed.snapshotId(), original.registrationSha256(),
                 LocalRuntimeArtifacts.hash(plan.planningReport()));
     }
 

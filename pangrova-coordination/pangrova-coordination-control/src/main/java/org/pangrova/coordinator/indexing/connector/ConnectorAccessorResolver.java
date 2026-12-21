@@ -41,12 +41,19 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
 
     private final CatalogRegistry catalogRegistry;
     private final ConnectorSession session;
+    private final Optional<ScalarObjectStorage> objects;
 
     public ConnectorAccessorResolver(CatalogRegistry catalogRegistry) {
-        this(catalogRegistry, null);
+        this(catalogRegistry, Optional.empty());
     }
 
-    private ConnectorAccessorResolver(CatalogRegistry catalogRegistry, ConnectorSession session) {
+    public ConnectorAccessorResolver(CatalogRegistry catalogRegistry, Optional<ScalarObjectStorage> objects) {
+        this(catalogRegistry, objects, null);
+    }
+
+    private ConnectorAccessorResolver(CatalogRegistry catalogRegistry, Optional<ScalarObjectStorage> objects,
+            ConnectorSession session) {
+        this.objects = java.util.Objects.requireNonNull(objects);
         this.catalogRegistry = catalogRegistry;
         this.session = session;
     }
@@ -66,7 +73,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Index connector access requires an authenticated tenant and resolved catalog/schema");
         }
-        return new ConnectorAccessorResolver(catalogRegistry, new ScopedSession(
+        return new ConnectorAccessorResolver(catalogRegistry, objects, new ScopedSession(
                 authenticatedSession.getUser(), authenticatedSession.getCatalog(), authenticatedSession.getSchema(),
                 Map.copyOf(authenticatedSession.getProperties()), authenticatedSession.getQueryAuthority()));
     }
@@ -80,6 +87,14 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
      */
     public FileSystemAccessor resolve(String catalogName) {
         ConnectorMetadata metadata = getMetadata(catalogName);
+        if (objects.isPresent()) {
+            var tenant = session.getProperties().get("tenant_id");
+            var descriptor = catalogRegistry.requireVisibleDescriptor(catalogName, tenant);
+            if (!descriptor.equals(catalogRegistry.getCatalog(catalogName).getDescriptor())) {
+                throw new IllegalStateException("Index storage deployment changed");
+            }
+            return objects.orElseThrow().resolve(descriptor, tenant, session.getSchema().orElseThrow());
+        }
         Optional<ConnectorIndexCapabilities> support = metadata.getScopedIndexSupport(session);
         if (support.isPresent()) {
             return support.get().getFileSystemAccessor()

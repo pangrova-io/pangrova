@@ -2,6 +2,7 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 
 import org.pangrova.persistence.jdbc.api.security.policy.CurrentTableAuthorization;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
+import org.pangrova.common.file.ExactObjectRevision;
 
 import org.pangrova.persistence.indexing.api.metadata.PublishedIndexCandidate;
 import org.pangrova.persistence.indexing.api.metadata.CommitEventRequest;
@@ -57,6 +58,7 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     private final JdbcIndexBuildRecoveryScanStore buildRecoveryScanStore;
     private final JdbcIndexFileMappingStore fileMappingStore;
     private final JdbcScalarArtifactIntentStore scalarArtifactStore;
+    private final JdbcScalarObjectRevisions scalarObjects;
     private final JdbcMappedArtifactRetirementStore mappedArtifactStore;
     private final JdbcIndexStatisticsStore statisticsStore;
     private final JdbcIndexGcStore gcStore;
@@ -75,6 +77,7 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
         this.buildRecoveryScanStore = new JdbcIndexBuildRecoveryScanStore(dataSource);
         this.fileMappingStore = new JdbcIndexFileMappingStore(dataSource);
         this.scalarArtifactStore = new JdbcScalarArtifactIntentStore(dataSource);
+        this.scalarObjects = new JdbcScalarObjectRevisions(dataSource);
         this.mappedArtifactStore = new JdbcMappedArtifactRetirementStore(dataSource);
         this.statisticsStore = new JdbcIndexStatisticsStore(dataSource);
         this.gcStore = new JdbcIndexGcStore(dataSource);
@@ -116,6 +119,21 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     public void markScalarSnapshotPinReleased(SnapshotPinOwner owner, String snapshot,
             PhysicalSourceOwner physicalOwner, Instant now) {
         scalarSnapshotPinStore.markReleased(owner, snapshot, physicalOwner, now);
+    }
+
+    @Override
+    public void claimScalarObject(ObjectScope scope, String path, ExactObjectRevision.Target target, String sha256) {
+        scalarObjects.claim(scope, path, target, sha256);
+    }
+
+    @Override
+    public void recordScalarObject(ObjectScope scope, String path, ObjectReceipt receipt) {
+        scalarObjects.record(scope, path, receipt);
+    }
+
+    @Override
+    public ObjectReceipt requireScalarObject(ObjectScope scope, String path, boolean reclaim) {
+        return scalarObjects.require(scope, path, reclaim);
     }
 
     @Override

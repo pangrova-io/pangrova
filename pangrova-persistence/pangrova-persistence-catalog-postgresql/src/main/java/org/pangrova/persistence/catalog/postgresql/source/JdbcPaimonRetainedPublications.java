@@ -62,7 +62,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         return transaction(c -> {
             requireCurrent(c, reference.deployment(), reference.tenant());
             var accepted = requirePublication(c, reference);
-            requireOwner(c, accepted, owner, false);
+            requireOwner(c, accepted, ownerId(owner), false);
             return accepted;
         });
     }
@@ -76,6 +76,10 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
     }
 
     static void pin(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner) throws SQLException {
+        pin(c, expected, ownerId(owner));
+    }
+
+    static void pin(Connection c, PaimonRetainedPublication expected, String owner) throws SQLException {
         requireCurrent(c, expected.root());
         requireExpected(c, expected);
         reserveOwner(c, expected, owner, false);
@@ -85,17 +89,21 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
     /** Terminally revoke an uncertain owner, even after DROP/recreate. No physical deletion is granted. */
     public void revoke(PaimonRetainedPublication expected, SnapshotPinOwner owner) {
         transaction(c -> {
-            requireExpected(c, expected);
-            reserveOwner(c, expected, owner, true);
-            if (!requireOwner(c, expected, owner, true)) {
-                try (var update = c.prepareStatement("UPDATE paimon_retained_publication_owners "
-                        + "SET revoked_at=clock_timestamp() WHERE tenant_id=? AND owner_id=? AND revoked_at IS NULL")) {
-                    bindOwner(update, expected, owner);
-                    if (update.executeUpdate() != 1) throw new IllegalStateException("Paimon owner changed");
-                }
-            }
+            revoke(c, expected, ownerId(owner));
             return null;
         });
+    }
+
+    static void revoke(Connection c, PaimonRetainedPublication expected, String owner) throws SQLException {
+        requireExpected(c, expected);
+        reserveOwner(c, expected, owner, true);
+        if (!requireOwner(c, expected, owner, true)) {
+            try (var update = c.prepareStatement("UPDATE paimon_retained_publication_owners "
+                    + "SET revoked_at=clock_timestamp() WHERE tenant_id=? AND owner_id=? AND revoked_at IS NULL")) {
+                bindOwner(update, expected, owner);
+                if (update.executeUpdate() != 1) throw new IllegalStateException("Paimon owner changed");
+            }
+        }
     }
 
     /** A retained owner is an admission check, not proof that a Native task drained. */
@@ -311,6 +319,10 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
 
     private static void requireReadable(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner)
             throws SQLException {
+        requireReadable(c, expected, ownerId(owner));
+    }
+
+    static void requireReadable(Connection c, PaimonRetainedPublication expected, String owner) throws SQLException {
         requireCurrent(c, expected.root());
         requireExpected(c, expected);
         requireOwner(c, expected, owner, false);
@@ -343,7 +355,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         }
     }
 
-    private static void reserveOwner(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner,
+    private static void reserveOwner(Connection c, PaimonRetainedPublication expected, String owner,
             boolean revoke) throws SQLException {
         try (var insert = c.prepareStatement("INSERT INTO paimon_retained_publication_owners "
                 + "(tenant_id,owner_id,fingerprint,revoked_at) "
@@ -356,7 +368,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         }
     }
 
-    private static boolean requireOwner(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner,
+    private static boolean requireOwner(Connection c, PaimonRetainedPublication expected, String owner,
             boolean allowRevoked) throws SQLException {
         try (var query = c.prepareStatement("SELECT fingerprint,revoked_at FROM paimon_retained_publication_owners "
                 + "WHERE tenant_id=? AND owner_id=? FOR UPDATE")) {
@@ -374,13 +386,17 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         }
     }
 
-    private static void bindOwner(java.sql.PreparedStatement statement, PaimonRetainedPublication expected,
-            SnapshotPinOwner owner) throws SQLException {
+    private static String ownerId(SnapshotPinOwner owner) {
         String id = owner.id();
         if (!SnapshotPinOwner.fromId(id).equals(owner)
                 || id.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_OWNER_BYTES) {
             throw new IllegalArgumentException("Noncanonical or oversized Paimon retention owner");
         }
+        return id;
+    }
+
+    private static void bindOwner(java.sql.PreparedStatement statement, PaimonRetainedPublication expected,
+            String id) throws SQLException {
         statement.setString(1, expected.root().tenant());
         statement.setString(2, id);
     }

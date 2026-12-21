@@ -37,6 +37,19 @@ public interface FileSystemAccessor extends AutoCloseable {
      */
     OutputStream openOutputStream(String path) throws IOException;
 
+    /** Serializes a prepared artifact to the supplied sink. The accessor owns the sink. */
+    @FunctionalInterface
+    interface ArtifactWriter {
+        void writeTo(OutputStream sink) throws IOException;
+    }
+
+    /** Publish only after successful serialization. Versioned providers must retain the exact receipt. */
+    default void writeArtifact(String path, long size, ArtifactWriter writer) throws IOException {
+        try (var stream = openOutputStream(path)) {
+            writer.writeTo(stream);
+        }
+    }
+
     /**
      * Deletes the specified file.
      *
@@ -44,6 +57,14 @@ public interface FileSystemAccessor extends AutoCloseable {
      * @throws IOException if deletion fails
      */
     void deleteFile(String path) throws IOException;
+
+    /** Reclaim under the current owner. Exact providers must prove absence of the authorized version. */
+    default void reclaimArtifact(String path, Runnable requireCurrent) throws IOException {
+        if (exists(path)) {
+            requireCurrent.run();
+            deleteFile(path);
+        }
+    }
 
     /**
      * Checks whether the specified file exists.

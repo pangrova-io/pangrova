@@ -228,6 +228,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         var selected = new JdbcPaimonServingCatalog(db, root.deployment()).select(key, java.util.OptionalLong.empty())
                 .orElseThrow();
         assertThat(selected.publication()).isEqualTo(source);
+        PaimonScalarPinAssertions.verifyHistoricalOwner(db, source);
         var schema = org.apache.paimon.schema.TableSchema.fromJson(selected.seed().json());
         var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
         assertThat(options.bucket()).isEqualTo(2);

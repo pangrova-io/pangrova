@@ -9,7 +9,6 @@ import org.slf4j.LoggerFactory;
 import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.security.DigestOutputStream;
 import java.util.HexFormat;
 import java.util.Optional;
@@ -54,9 +53,11 @@ public final class IndexStorageManager {
     public WrittenIndex writeIndex(FileSystemAccessor fsAccessor, String indexFilePath, PreparedArtifact artifact)
             throws IOException {
         var digest = Sha256Digests.sha256();
-        try (OutputStream out = new DigestOutputStream(fsAccessor.openOutputStream(indexFilePath), digest)) {
-            artifact.writeTo(out);
+        if (artifact.sizeBytes() <= 0 || artifact.sizeBytes() > maxIndexFileBytes) {
+            throw new IOException("Prepared index exceeds the configured read limit");
         }
+        fsAccessor.writeArtifact(indexFilePath, artifact.sizeBytes(),
+                stream -> artifact.writeTo(new DigestOutputStream(stream, digest)));
         return new WrittenIndex(artifact.sizeBytes(), HexFormat.of().formatHex(digest.digest()));
     }
 

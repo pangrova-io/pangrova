@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -8,13 +9,35 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 /** Catalog-scoped port for query reads of exclusively enrolled Paimon main-branch publications. */
 public interface PaimonServingCatalog {
     interface Provider {
         PaimonServingCatalog paimonServingCatalog();
+    }
+
+    /** Managed scalar construction attempts retain the original publication independently of SDK tags. */
+    default Optional<SnapshotPinProvider> scalarIndexPins(String tenant) {
+        return Optional.empty();
+    }
+
+    /** Stable evidence shared by exact read selection and the durable construction ledger. */
+    static PhysicalSourceOwner physicalOwner(PaimonRetainedPublication.Root root) {
+        var digest = Sha256Digests.sha256();
+        Sha256Digests.updateUtf8Frame(digest, "paimon-accepted-physical-owner-v1");
+        Sha256Digests.updateUtf8Frame(digest, root.deployment().catalog());
+        Sha256Digests.updateUtf8Frame(digest, root.deployment().incarnation());
+        Sha256Digests.updateUtf8Frame(digest, Long.toString(root.deployment().revision()));
+        Sha256Digests.updateUtf8Frame(digest, root.tenant());
+        Sha256Digests.updateUtf8Frame(digest, root.tableUuid().toString());
+        Sha256Digests.updateUtf8Frame(digest, root.branch());
+        Sha256Digests.updateUtf8Frame(digest, root.scope().namespaceId());
+        Sha256Digests.updateUtf8Frame(digest, root.scope().tableRoot());
+        return new PhysicalSourceOwner(HexFormat.of().formatHex(digest.digest()));
     }
 
     record Selected(PaimonRetainedPublication publication, PaimonInitialSchema seed,

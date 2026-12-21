@@ -900,7 +900,8 @@ public final class CoordinatorBootstrap {
                     IndexingBootstrap.publicationRouter(artifactStores.indexPublications(metadataDataSource),
                             artifactStores.generatedPublications(metadataDataSource),
                             artifactStores.tabularPublications(metadataDataSource)),
-                    maintenanceLeaderElection, config.indexingConfig(), config.artifactPublicationSettings());
+                    maintenanceLeaderElection, config.indexingConfig(), config.artifactPublicationSettings(),
+                    secretResolver);
             LOG.info("event=phase_started phase=indexing");
         } catch (Exception e) {
             LOG.warn("event=phase_failed phase=indexing error={}", e.getMessage(), e);

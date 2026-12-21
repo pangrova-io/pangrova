@@ -57,6 +57,15 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
 
     @Test
     void signedCreateAndAppendsRetainOriginalOssGenerations(@TempDir Path root) throws Exception {
+        run(root, false);
+    }
+
+    @Test
+    void signedHashPublicationRetainsExactOssFiles(@TempDir Path root) throws Exception {
+        run(root, true);
+    }
+
+    private static void run(Path root, boolean scalar) throws Exception {
         try (var ca = new TestTlsAuthority(root);
                 var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("managed-iceberg", "localhost", false)), bytes -> {
@@ -72,10 +81,11 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             processes.configureOrdinaryOssCompactionTls(ca.root(), trust);
             processes.allowCatalog("lake", "db");
             processes.enableOrdinaryWriteReceipts();
+            if (scalar) processes.configureScalarArtifacts(WAREHOUSE + "/indexes");
             try {
                 processes.startCoordinatorAndFirstWorker();
-                declareCatalog(processes, wire.endpoint());
-                exercise(processes, wire, stores, root);
+                declareCatalog(processes, wire.endpoint(), scalar);
+                exercise(processes, wire, stores, root, scalar);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Managed OSS Iceberg diagnostics at "
                         + processes.retainDiagnostics()));
@@ -85,7 +95,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
     }
 
     private static void exercise(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
-            OssObjectStoreAccessorProvider stores, Path root) throws Exception {
+            OssObjectStoreAccessorProvider stores, Path root, boolean scalar) throws Exception {
         var db = processes.metadataDataSource();
         var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake")
                 .orElseThrow().sourceDeclaration();
@@ -108,12 +118,13 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         assertThat(empty.parent().initial()).isTrue();
         verifyOriginal(db, wire, stores, empty, true);
         Prepared first;
+        List<String> initialFiles;
         Prepared latest;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             sql.execute("INSERT INTO lake.db.docs VALUES (11),(22)");
             first = reads.parent(deployment, KEY, OptionalLong.empty());
             assertThat(first.parent().identity().sequence()).isOne();
-            verifyOriginal(db, wire, stores, first, true, 11L, 22L);
+            initialFiles = verifyOriginal(db, wire, stores, first, true, 11L, 22L);
             sql.execute("INSERT INTO lake.db.docs VALUES (33),(44)");
             latest = reads.parent(deployment, KEY, OptionalLong.empty());
         }
@@ -122,7 +133,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         assertThat(latest.controlTableId()).isEqualTo(first.controlTableId()).isEqualTo(empty.controlTableId());
         assertThat(latest.parent().identity().tableUuid()).isEqualTo(first.parent().identity().tableUuid())
                 .isEqualTo(empty.parent().identity().tableUuid());
-        verifyOriginal(db, wire, stores, latest, true, 11L, 22L, 33L, 44L);
+        var latestFiles = verifyOriginal(db, wire, stores, latest, true, 11L, 22L, 33L, 44L);
         var puts = wire.requests().stream().filter(request -> "PUT".equals(request.method())).toList();
         assertThat(puts).isNotEmpty().allSatisfy(request -> {
             assertThat(request.path()).startsWith("/fixture-bucket/managed-iceberg/");
@@ -152,7 +163,20 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             assertThat(request.method()).isEqualTo("GET");
             assertThat(request.query()).isEqualTo("versionId=" + original.revision().versionId());
         });
-        compactOriginalFiles(processes, wire, stores, latest);
+        if (scalar) {
+            assertThat(initialFiles).hasSize(1);
+            assertThat(latestFiles).hasSize(2).doesNotHaveDuplicates().containsAll(initialFiles);
+            String added = latestFiles.stream().filter(file -> !initialFiles.contains(file)).findFirst().orElseThrow();
+            var expected = Map.of(initialFiles.get(0), List.of(11L, 22L), added, List.of(33L, 44L));
+            IcebergOssScalarAssertions.verify(processes, wire, stores, latest, members(db, latest),
+                    WAREHOUSE + "/indexes", expected);
+            assertThat(reads.parent(deployment, KEY, OptionalLong.empty())).isEqualTo(latest);
+            assertThat(verifyOriginal(db, wire, stores, latest, true, 11L, 22L, 33L, 44L))
+                    .containsExactlyInAnyOrderElementsOf(latestFiles);
+            assertThat(verifyOriginal(db, wire, stores, past, false, 11L, 22L)).isEqualTo(initialFiles);
+        } else {
+            compactOriginalFiles(processes, wire, stores, latest);
+        }
     }
 
     private static void compactOriginalFiles(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
@@ -294,7 +318,8 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void declareCatalog(IndependentLocalProcesses processes, String endpoint) throws Exception {
+    private static void declareCatalog(IndependentLocalProcesses processes, String endpoint, boolean scalar)
+            throws Exception {
         String database;
         String schema;
         try (var c = processes.metadataDataSource().getConnection()) {
@@ -307,6 +332,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                 + "'jdbc.currentSchema'='" + schema + "','warehouse'='" + WAREHOUSE + "',"
                 + "'native.storage.oss.endpoint'='" + endpoint + "','native.storage.oss.region'='cn-hangzhou',"
                 + "'native.storage.oss.path-style-access'='true','native.storage.oss.tls-enabled'='true',"
+                + (scalar ? "'native.storage.oss.sse-type'='AES256'," : "")
                 + "'native.storage.oss.access-key'='fixture','native.storage.oss.secret-key'='fixture')",
                 ResultProtocol.GRPC_TLS);
     }

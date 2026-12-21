@@ -98,8 +98,13 @@ final class PaimonSharedObjectFileIO implements FileIO {
     /** A separate, read-only view of an authenticated immutable membership; owns a dedicated provider. */
     static PaimonSharedObjectFileIO retained(String warehouse, ObjectLocation location,
             ObjectStoreAccessorProvider owner, PaimonRetainedObjects selected) {
+        return retained(warehouse, location, owner, selected, () -> {});
+    }
+
+    static PaimonSharedObjectFileIO retained(String warehouse, ObjectLocation location,
+            ObjectStoreAccessorProvider owner, PaimonRetainedObjects selected, Runnable checkpoint) {
         return new PaimonSharedObjectFileIO(warehouse, location, owner, null, 0,
-                Objects.requireNonNull(selected), null, null, PaimonFileIoMode.RETAINED);
+                Objects.requireNonNull(selected), null, null, PaimonFileIoMode.RETAINED, ignored -> {}, checkpoint);
     }
 
     /** A read-only accepted generation, including its catalog-owned snapshot, without any filesystem pointer. */

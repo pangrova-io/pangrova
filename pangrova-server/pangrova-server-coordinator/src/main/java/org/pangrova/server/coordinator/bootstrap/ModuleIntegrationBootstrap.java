@@ -524,7 +524,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         startIndexing(metadataStore, buildClaims, catalog, metricsProvider, accessControl,
                 baseIndexPath, lease, artifactBuildStore,
                 artifactPublicationStore, leaderElection, null,
-                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings());
+                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings(), null);
     }
 
     void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
@@ -541,7 +541,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         startIndexing(metadataStore, buildClaims, catalog, metricsProvider, accessControl,
                 baseIndexPath, lease, artifactBuildStore, artifactPublicationStore,
                 leaderElection, indexingConfig,
-                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings());
+                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings(), null);
     }
 
     void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
@@ -555,13 +555,14 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                        GenerationPublicationStore artifactPublicationStore,
                        org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection leaderElection,
                        org.pangrova.indexing.config.IndexingConfig indexingConfig,
-                       PollSettings publicationSettings) {
+                       PollSettings publicationSettings,
+                       org.pangrova.security.api.secret.SecretResolver secrets) {
         IndexingBootstrap candidate = null;
         try {
             candidate = new IndexingBootstrap(
                     baseIndexPath, lease, artifactBuildStore,
                     artifactPublicationStore, leaderElection, indexingConfig, publicationSettings);
-            candidate.start(metadataStore, buildClaims, catalog, metricsProvider, accessControl);
+            candidate.start(metadataStore, buildClaims, catalog, metricsProvider, accessControl, secrets);
             indexingBootstrap = candidate;
             LOG.info("Phase: indexing — initialized");
         } catch (RuntimeException | Error failure) {

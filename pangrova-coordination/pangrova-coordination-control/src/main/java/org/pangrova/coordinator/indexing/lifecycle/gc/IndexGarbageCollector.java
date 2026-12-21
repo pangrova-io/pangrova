@@ -466,10 +466,7 @@ public final class IndexGarbageCollector implements AutoCloseable {
     private boolean deleteIndexFile(String indexFilePath, IndexDescriptor descriptor, Runnable requireCurrent) {
         try {
             FileSystemAccessor fsAccessor = deps.fileAccessor().apply(descriptor);
-            if (fsAccessor.exists(indexFilePath)) {
-                requireCurrent.run();
-                fsAccessor.deleteFile(indexFilePath);
-            }
+            fsAccessor.reclaimArtifact(indexFilePath, requireCurrent);
             return true;
         } catch (CancellationException lostLease) {
             throw lostLease;

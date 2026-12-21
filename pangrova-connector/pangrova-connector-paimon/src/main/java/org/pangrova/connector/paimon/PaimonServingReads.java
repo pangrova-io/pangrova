@@ -28,6 +28,7 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
@@ -134,6 +135,27 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         this.host = host;
         this.compaction = compaction;
         this.compactionProviders = compactionProviders;
+    }
+
+    @Override public Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
+        var tenant = tenant(session);
+        return host.scalarIndexPins(tenant).map(pins -> new PaimonRetainedScalarIndex(
+                this, host, session, tenant, config, compactionProviders, pins));
+    }
+
+    // Scalar retention never supplies a Dataset or generated-value authority.
+    @Override public Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider>
+            getRetainedSnapshotPinProvider(ConnectorSession session) {
+        return Optional.empty();
+    }
+
+    Selected scalarSource(ConnectorSession session, ConnectorReadSelection binding) {
+        if (!(binding.handle() instanceof Handle handle) || binding.state() != ReadSnapshotState.SNAPSHOT
+                || binding.schemaIdentity().isEmpty() || binding.physicalOwner().isEmpty()) {
+            throw new IllegalArgumentException("Scalar indexing requires an accepted Paimon snapshot");
+        }
+        validateReadBinding(session, binding);
+        return handle.observed();
     }
 
     @Override public Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {

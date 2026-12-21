@@ -271,7 +271,12 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                CatalogRegistry catalogRegistry,
                MetricsProvider metricsProvider,
                AccessControl accessControl) {
+        start(indexMetadata, buildClaims, catalogRegistry, metricsProvider, accessControl, null);
+    }
 
+    void start(IndexMetadataStore indexMetadata, IndexBuildClaimRepository buildClaims,
+            CatalogRegistry catalogRegistry, MetricsProvider metricsProvider, AccessControl accessControl,
+            org.pangrova.security.api.secret.SecretResolver secrets) {
         if (indexMetadata == null) {
             throw new IllegalStateException(
                     "IndexingBootstrap requires metadataStore but received null");
@@ -285,7 +290,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         this.metadataStore = indexMetadata;
         IndexingConfig config = indexingConfig;
         IndexSerializer serializer = initializeEngine(config, metricsProvider);
-        var buildServices = initializeBuildServices(config, catalogRegistry, serializer, buildClaims);
+        var buildServices = initializeBuildServices(config, catalogRegistry, serializer, buildClaims, secrets);
         startLifecycle(config, buildServices);
         initializeSchemaEvolutionRecovery(buildServices);
         startRecovery(buildServices);
@@ -330,8 +335,10 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
 
     private org.pangrova.coordinator.indexing.ddl.IndexBuildServices initializeBuildServices(
             IndexingConfig config, CatalogRegistry catalogRegistry, IndexSerializer serializer,
-            IndexBuildClaimRepository buildClaims) {
-        accessorResolver = new ConnectorAccessorResolver(catalogRegistry);
+            IndexBuildClaimRepository buildClaims, org.pangrova.security.api.secret.SecretResolver secrets) {
+        var objects = org.pangrova.coordinator.indexing.connector.ScalarObjectStorage
+                .forRoot(config.baseIndexPath(), metadataStore, secrets);
+        accessorResolver = new ConnectorAccessorResolver(catalogRegistry, objects);
         var generationChecker = new MetadataBackedGenerationChecker(metadataStore);
         scalarSnapshotPins = new org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider(
                 metadataStore, artifactBuildStore, accessorResolver);

@@ -5,9 +5,11 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -198,6 +200,54 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
         return new PaimonServingCatalog.Selected(publication, seed, declaration);
     }
 
+    static void verifyScalar(FileStoreTable table, PaimonSharedObjectFileIOTest.Owner fixture, StorageProfile profile,
+            PaimonAcceptedRequest request, List<CatalogObjectMembership.Receipt> members) throws Exception {
+        var selected = selection(table, request.accepted(), profile);
+        var root = request.accepted().root();
+        var name = new SchemaTableName(root.schema(), root.table());
+        var session = new PaimonDynamicStatisticsAssertions();
+        session.queryIssued = false;
+        session.ossRead = false;
+        var pin = new AtomicReference<SnapshotPinOwner>();
+        var host = session.catalog(selected, name, pin, request, members);
+        var reads = new PaimonServingReads("lake", selected.declaration().properties(), host, Optional.empty(),
+                route -> new PaimonSharedObjectFileIOTest.Owner(route.type(), fixture.store));
+        var binding = reads.bindRead(session, reads.getTableHandle(session, name));
+        var index = reads.getScopedIndexSupport(session).orElseThrow();
+        assertThat(reads.getRetainedSnapshotPinProvider(session)).isEmpty();
+        assertThat(index.getSnapshotAwareMetadata("another", name.table())).isEmpty();
+        var snapshots = index.getSnapshotAwareMetadata(name.schema(), name.table()).orElseThrow();
+        try (var operation = session.enterOperation()) {
+            var files = index.selectedScalarFiles(binding).orElseThrow();
+            assertThat(files).hasSize(16);
+            assertThat(files.stream().mapToLong(SnapshotDataFile::rowCount).sum()).isEqualTo(512);
+            assertThat(snapshots.currentSnapshotFiles().orElseThrow().files()).isEqualTo(files);
+            assertThat(pin.get()).isNull();
+            var file = files.get(0);
+            var changed = new SnapshotDataFile(file.path(), file.rowCount() + 1, file.sizeBytes(), file.format());
+            assertThatThrownBy(() -> index.getColumnValueReader(binding, List.of(changed)))
+                    .hasMessageContaining("differs from accepted Paimon inventory");
+            try (var reader = index.getColumnValueReader(binding, List.of(file)).orElseThrow()) {
+                assertThatThrownBy(() -> reader.readColumns(files.get(1).path(), List.of("id")))
+                        .hasMessageContaining("Unselected Paimon index file");
+                session.revoked = true;
+                assertThatThrownBy(() -> reader.readColumns(file.path(), List.of("id")))
+                        .hasMessageContaining("expired pin");
+                assertThat(pin.get()).isNull();
+                session.revoked = false;
+                try (var cursor = reader.readColumns(file.path(), List.of("id"))) {
+                    assertThat(pin.get()).isNotNull();
+                    var keys = new java.util.HashSet<Long>();
+                    while (cursor.hasNext()) assertThat(keys.add((Long) cursor.next().get(0))).isTrue();
+                    assertThat(keys).hasSize(Math.toIntExact(file.rowCount()));
+                    assertThat(cursor.isDrained()).isTrue();
+                    assertThat(pin.get()).isNull();
+                }
+            }
+        }
+        session.requireDrained();
+    }
+
     private PaimonServingCatalog catalog(PaimonServingCatalog.Selected selected, SchemaTableName name,
             AtomicReference<SnapshotPinOwner> pin, PaimonAcceptedRequest request,
             List<CatalogObjectMembership.Receipt> members) {
@@ -209,6 +259,13 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
                         assertThat(version.isEmpty() || version.orElseThrow() == selected.publication().snapshot())
                                 .isTrue();
                         return Optional.of(selected);
+                    }
+                    if (method.getName().equals("scalarIndexPins")) {
+                        assertThat(args[0]).isEqualTo(selected.publication().root().tenant());
+                        return Optional.of(Proxy.newProxyInstance(SnapshotPinProvider.class.getClassLoader(),
+                                new Class<?>[]{SnapshotPinProvider.class}, (pins, call, params) -> {
+                                    throw new AssertionError("Borrowed reader modified durable pin: " + call);
+                                }));
                     }
                     if (method.getName().equals("supportsOssLogicalRead")) return ossRead;
                     if (method.getName().equals("supportsLookupMorRead")) return lookupRead && selected.equals(args[0]);

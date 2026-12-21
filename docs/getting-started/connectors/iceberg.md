@@ -186,6 +186,13 @@ set by Pangrova. Discovery, reuse, release and snapshot expiration reject a
 branch in place of that tag, a missing retention setting or a shortened
 lifetime. This mechanism applies to ordinary SDK tables only.
 
+For managed Iceberg on versioned OSS, set `indexing.base-path` to a dedicated
+prefix under the warehouse, for example `oss://my-bucket/warehouse/indexes`.
+A scalar HASH build reads the selected data files and records the original
+object versions of its index files. Keep these versions available across
+Coordinator restarts. A successful build alone does not establish that a
+particular query used the index.
+
 ### Catalog Types
 
 | Type | Description | Required Properties |
