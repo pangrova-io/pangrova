@@ -28,7 +28,10 @@ runs:
         chmod 0755 "$tool_dir/ccache"
         xcrun lipo "$tool_dir/ccache" -verify_arch x86_64 arm64
         release="$("$tool_dir/ccache" --version)"
-        [[ "${release%%$'\n'*}" == "ccache version $version" ]]
+        if [[ "${release%%$'\n'*}" != "ccache version $version" ]]; then
+          echo "ERROR: verified ccache executable reports an unexpected version" >&2
+          exit 1
+        fi
         printf '%s\n' "$release"
         printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
         {
