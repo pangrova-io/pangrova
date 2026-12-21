@@ -55,6 +55,25 @@ class TrustedRunnerTest(unittest.TestCase):
         cache = workflow('native-production-cache')
         self.assertIn('    concurrency:', cache.split('  warm:\n', 1)[1])
 
+    def test_production_cache_watches_builder_script_inputs_on_main_only(self):
+        cache = workflow('native-production-cache')
+        triggers = cache.split('\npermissions:', 1)[0]
+        self.assertIn('    branches: [main]', triggers)
+        self.assertNotIn('pull_request', triggers)
+        self.assertNotIn("'deploy/docker/**'", triggers)
+        self.assertNotIn("'pangrova-worker-native/**'", triggers)
+        root = WORKFLOWS.parents[1]
+        bake = (root / 'deploy/docker/docker-bake.hcl').read_text(encoding='utf-8')
+        target = bake.split('target "native-production-dependencies" {', 1)[1].split('}', 1)[0]
+        self.assertIn('target = "builder"', target)
+        dockerfile = (root / 'deploy/docker/Dockerfile.native-build').read_text(encoding='utf-8')
+        builder = dockerfile.split(' AS builder\n', 1)[1].split('\nFROM ', 1)[0]
+        for path in ('deploy/docker/prepare-static-system-sources.sh',
+                     'pangrova-worker-native/bin/materialize-velox-patch.py'):
+            with self.subTest(path=path):
+                self.assertIn(f'COPY {path} ', builder)
+                self.assertIn(f"      - '{path}'", triggers)
+
     def test_dedicated_fleet_preflight_rejects_invalid_requests_before_queueing(self):
         source = workflow('nightly-tpc-benchmark')
         before, campaign = source.split('\n  benchmark:\n', 1)

@@ -98,7 +98,8 @@ jobs:
           name: tested-python-sdk
           path: ${{ runner.temp }}/tested-wheel/*.whl
           if-no-files-found: error
-          retention-days: 1
+          # Match the production image rerun window; the same-run wheel is small.
+          retention-days: 3
 
   iceberg-sdk:
     name: Verify official Apache Iceberg SDK
@@ -311,6 +312,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Download the same-run verified Python client
+        id: download-tested-wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: tested-python-sdk
+          path: ${{ runner.temp }}/tested-wheel
+          digest-mismatch: error
+
+      - name: Explain a failed verified wheel download
+        if: failure() && steps.download-tested-wheel.outcome == 'failure'
+        run: |
+          echo "::error::Cannot use the tested wheel from this workflow run. Check the download error above. If the artifact expired, rerun its producer on the same revision before retrying production regression."
+
       - uses: ./.github/actions/restore-java-native-test-runtime
 
       - name: Set up function-contract Python
@@ -440,13 +454,6 @@ jobs:
             --native-library "$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
             --provenance "$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
             --output "$RUNNER_TEMP/reactor-image-features.json"
-
-      - name: Download the same-run verified Python client
-        uses: actions/download-artifact@v8
-        with:
-          name: tested-python-sdk
-          path: ${{ runner.temp }}/tested-wheel
-          digest-mismatch: error
 
       - name: Install the tested wheel once for the isolated SQL and Flight probes
         run: |

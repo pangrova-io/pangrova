@@ -64,6 +64,21 @@ class ArtifactTest(unittest.TestCase):
                                             env=dict(os.environ, RUNNER_TEMP=root))
                     self.assertEqual(result.returncode == 0, count == 1, result.stderr)
 
+    def test_production_regression_checks_the_same_run_wheel_before_expensive_work(self):
+        job = CI.split("\n  production-regression:\n", 1)[1]
+        download, remainder = job.split("- name: Download the same-run verified Python client", 1)
+        self.assertNotIn("restore-java-native-test-runtime", download)
+        self.assertNotIn("Set up JDK", download)
+        self.assertNotIn("Download the same-run production image", download)
+        wheel = remainder.split("\n      - name:", 1)[0]
+        self.assertIn("digest-mismatch: error", wheel)
+        self.assertNotIn("run-id:", wheel)
+        self.assertNotIn("continue-on-error:", wheel)
+        self.assertIn("if: failure() && steps.download-tested-wheel.outcome == 'failure'", remainder)
+        self.assertIn('rerun its producer on the same revision', remainder)
+        producer = CI.split("name: tested-python-sdk\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("retention-days: 3", producer)
+
     def test_downloads_and_packaged_checks_are_mandatory(self):
         for download in CI.split("uses: actions/download-artifact@v8")[1:]:
             self.assertIn("digest-mismatch: error", download.split("\n      - ", 1)[0])
