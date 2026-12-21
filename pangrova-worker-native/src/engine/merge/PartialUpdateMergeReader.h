@@ -31,26 +31,24 @@ class PartialUpdateMergeReader final : public MergeReader {
   void initialize(
       std::vector<std::unique_ptr<RowReaderWrapper>> readers) override;
   facebook::velox::RowVectorPtr next(
-      uint64_t size, facebook::velox::memory::MemoryPool* pool) override;
+      uint64_t size, facebook::velox::memory::MemoryPool* pool,
+      const MergeCheckpoint& checkpoint = [] {}) override;
   bool hasNext() const override;
   MergeStats getStats() const override;
   void close() override;
 
  private:
   void advanceReader(int reader_index,
-                     facebook::velox::memory::MemoryPool* pool);
+                     facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint);
   void pushCurrentRow(int reader_index);
   bool keysEqual(const HeapEntry& a, const HeapEntry& b) const;
   int64_t extractSequenceNumber(const HeapEntry& entry) const;
-  facebook::velox::RowVectorPtr copyRow(
-      const HeapEntry& entry,
+  facebook::velox::RowVectorPtr copySelectedRow(
+      const std::vector<const HeapEntry*>& origins,
       facebook::velox::memory::MemoryPool* pool) const;
-  void mergeNonNullFields(
-      const facebook::velox::RowVectorPtr& target,
-      const HeapEntry& source) const;
   facebook::velox::RowVectorPtr assembleOutput(
       std::vector<facebook::velox::RowVectorPtr>& rows,
-      facebook::velox::memory::MemoryPool* pool) const;
+      facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint) const;
   bool isKeyOrSequenceColumn(facebook::velox::column_index_t col) const;
 
   std::vector<facebook::velox::column_index_t> key_indices_;

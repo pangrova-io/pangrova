@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import javax.sql.DataSource;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.streaming.EventWorkerCapacity;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
@@ -23,10 +24,16 @@ final class StreamingBootstrap {
     private final JdbcStreamOffsetStore offsetStore;
     private final CdcSourceRegistry sources;
     private final CdcRecordConverterRegistry converters;
-    private JournaledCdcRuntime journaledRuntime;
+    private final CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget;
+    private volatile JournaledCdcRuntime journaledRuntime;
     private boolean leaderActive;
 
     StreamingBootstrap(DataSource dataSource) {
+        this(dataSource, CoordinatorBootstrapConfig.RealtimeEventIoBudget.disabled());
+    }
+
+    StreamingBootstrap(DataSource dataSource, CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget) {
+        this.eventIoBudget = java.util.Objects.requireNonNull(eventIoBudget);
         var loader = StreamingBootstrap.class.getClassLoader();
         stateStore = new JdbcStreamStateStore(dataSource);
         offsetStore = new JdbcStreamOffsetStore(dataSource);
@@ -52,6 +59,7 @@ final class StreamingBootstrap {
         runtime.setActive(leaderActive);
     }
 
+    CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget() { return eventIoBudget; }
     StreamStateStore stateStore() { return stateStore; }
     JdbcStreamOffsetStore offsetStore() { return offsetStore; }
     CdcSourceRegistry sourceRegistry() { return sources; }
@@ -67,6 +75,11 @@ final class StreamingBootstrap {
         }
         QualifiedTableName ref = QualifiedTableName.resolve(List.of(state.targetTable().split("\\.")));
         return new StreamConnectorSession(ref.catalog(), ref.schema(), state.tenantId(), state.creatorIdentity());
+    }
+
+    EventWorkerCapacity eventWorkerCapacity(String tenantId) {
+        var runtime = journaledRuntime;
+        return runtime == null ? EventWorkerCapacity.UNOBSERVED : runtime.eventWorkerCapacity(tenantId);
     }
 
     StreamDdlExecutor getDdlExecutor() {

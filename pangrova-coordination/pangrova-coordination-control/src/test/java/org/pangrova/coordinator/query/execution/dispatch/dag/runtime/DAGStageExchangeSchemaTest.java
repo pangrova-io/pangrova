@@ -17,7 +17,7 @@ import org.pangrova.planner.api.fragment.SerializedPlanFragment;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.cost.distribution.PangrovaDistribution;
 import org.pangrova.planner.cost.distribution.PangrovaExchange;
-import org.pangrova.planner.analysis.PlannedQuery;
+import org.pangrova.planner.analysis.PlanResult;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -119,13 +119,17 @@ class DAGStageExchangeSchemaTest {
         var node = compiled.plan();
         var exchange = new PangrovaExchange(node.getCluster(), node.getTraitSet(), node,
                 PangrovaDistribution.SINGLETON, 1);
-        var dag = StageDAG.fromFragmentedPlan(PlannedQuery.forTesting(exchange).fragment(1));
+        var dag = StageDAG.fromFragmentedPlan(
+                new PlanResult(exchange, List.of()).toPlannedQuery().fragment(1));
         assertThat(dag.stageEdges()).hasSize(1);
         var edge = dag.stageEdges().get(0);
         var producer = dag.findStageNode(edge.upstreamStageId());
         var consumer = dag.findStageNode(edge.downstreamStageId());
         var session = new QuerySession("live-wire-query", Map.of(),
-                new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var state = DAGExecutionState.create(new StageExecutionContext.Live(session), dag,
                 compiler, null, null, ignored -> { });
         var context = QueryExecutionScope.readOnly(session);

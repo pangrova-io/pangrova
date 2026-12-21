@@ -7,6 +7,7 @@ import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.exception.PangrovaClientException;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
@@ -179,8 +180,12 @@ class QueryDiagnosticsClientTest {
                 .coordinatorPort(server.getAddress().getPort()).requestTimeout(Duration.ofMillis(600)).build()) {
             assertThatThrownBy(() -> rest.queryDiagnostics().history(ID))
                     .isInstanceOf(PangrovaConnectionException.class)
-                    .satisfies(error -> assertThat(((PangrovaConnectionException) error).errorCode())
-                            .isEqualTo("QUERY_DIAGNOSTICS_REQUEST_TIMEOUT"));
+                    .satisfies(error -> {
+                        var failure = (PangrovaConnectionException) error;
+                        assertThat(failure.errorCode()).isEqualTo(ClientFailureCode.REQUEST_TIMEOUT.code());
+                        assertThat(failure.failureCode()).contains(ClientFailureCode.REQUEST_TIMEOUT);
+                        assertThat(failure.getMessage()).contains("Query diagnostics request");
+                    });
             assertThat(received.await(1, TimeUnit.SECONDS)).isTrue();
             assertThat(calls).hasValue(1);
         } finally {

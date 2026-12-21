@@ -112,7 +112,10 @@ class QueryAdmissionCircuitBreakerTest {
         // Verify submission rejects before dispatch when the health circuit is open.
         assertThatThrownBy(() -> queryManager.submitQuery(
                 "rejected-" + UUID.randomUUID(), "SELECT 1",
-                new QuerySession("q1", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())))
+                new QuerySession("q1", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())))
                 .isInstanceOf(QueryRejectedException.class)
                 .hasMessageContaining("system overloaded")
                 .hasMessageContaining("admission circuit breaker open");
@@ -162,7 +165,10 @@ class QueryAdmissionCircuitBreakerTest {
         for (int sample = 0; sample < 12; sample++) {
             String id = "quota-" + sample;
             var session = new QuerySession(id, Map.of(), null, null, java.util.Optional.empty(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             assertThatThrownBy(() -> quotaManager.submitQuery(id, "SELECT 1", session))
                     .isInstanceOf(org.pangrova.security.exception.TenantQuotaExceededException.class);
         }

@@ -9,6 +9,7 @@ import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
 import org.pangrova.coordinator.query.execution.dispatch.task.ShowIndexesTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.stream.ShowStreamsTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.stream.DescribeStreamTask;
+import org.pangrova.coordinator.streaming.EventWorkerCapacity;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -58,7 +59,7 @@ class MetadataStoreShowResultSchemaIntegrationTest extends ContainerTestBase {
         try (var builder = new IndexBuildCoordinator(new IndexBuildContext(
                 new IndexingConfig("show-index-shape", false, null, null), null, null, null), null);
              var ddl = new IndexDdlExecutor(new IndexDdlContext(store, new IndexBuildServices(builder, null),
-                     registry, new ConnectorAccessorResolver(registry)), null, null);
+                     registry, new ConnectorAccessorResolver(registry)), null);
              var results = new MetadataShowResultSchemaTest.ResultHarness()) {
             var task = new ShowIndexesTask(ddl);
             var stmt = new ShowIndexesStatement(Identifier.of("test_cat", "default", "orders"));
@@ -104,13 +105,17 @@ class MetadataStoreShowResultSchemaIntegrationTest extends ContainerTestBase {
             var executor = new StreamDdlExecutor(new StreamDdlContext(states,
                     new CdcRecordConverterRegistry(List.of()), new CdcSourceRegistry(List.of())));
             var show = new ShowStreamsTask(executor);
-            var describe = new DescribeStreamTask(executor);
+            var capacity = new java.util.concurrent.atomic.AtomicReference<EventWorkerCapacity>();
+            var describe = new DescribeStreamTask(executor, tenant -> {
+                assertThat(tenant).isEqualTo("tenant-a");
+                return java.util.Objects.requireNonNull(capacity.get());
+            });
             var showStatement = new ShowStreamsStatement();
             var describeStatement = new DescribeStreamStatement(Identifier.of("orders-stream"));
             List<String> columns = List.of("stream_name", "tenant_id", "state", "target_table", "source_format",
                     "created_at");
             List<String> descriptionColumns = List.of("stream_name", "tenant_id", "state", "target_table",
-                    "source_format", "created_at", "source_provider", "updated_at");
+                    "source_format", "created_at", "source_provider", "updated_at", "target_kind", "event_worker_capacity");
             assertThat(results.execute(showStatement, show, columns)).isEmpty();
             assertThat(results.execute(describeStatement, describe, descriptionColumns)).isEmpty();
 
@@ -125,7 +130,7 @@ class MetadataStoreShowResultSchemaIntegrationTest extends ContainerTestBase {
                     Instant.EPOCH.toString()));
             assertThat(results.execute(describeStatement, describe, descriptionColumns)).containsExactly(List.of(
                     "orders-stream", "tenant-a", "SUSPENDED", "test_cat.default.orders", "debezium-json",
-                    Instant.EPOCH.toString(), "kafka", Instant.EPOCH.toString()));
+                    Instant.EPOCH.toString(), "kafka", Instant.EPOCH.toString(), "BUSINESS_ROWS", "NOT_APPLICABLE"));
             assertThat(states.loadState("orders-stream").orElseThrow().sourceProperties()).isEqualTo(
                     state.sourceProperties());
             assertThat(states.loadState("orders-stream").orElseThrow().streamProperties()).isEqualTo(
@@ -135,7 +140,26 @@ class MetadataStoreShowResultSchemaIntegrationTest extends ContainerTestBase {
             states.saveState(failed);
             assertThat(results.execute(describeStatement, describe, descriptionColumns)).containsExactly(List.of(
                     "orders-stream", "tenant-a", "FAILED", "test_cat.default.orders", "debezium-json",
-                    Instant.EPOCH.toString(), "kafka", failed.updatedAt().toString()));
+                    Instant.EPOCH.toString(), "kafka", failed.updatedAt().toString(), "BUSINESS_ROWS", "NOT_APPLICABLE"));
+            var events = state.toBuilder().streamName("events").checkpointId("stream:events")
+                    .streamProperties(Map.of(StreamState.TARGET_KIND_PROPERTY, "EVENT_TABLE")).build();
+            var eventStatement = new DescribeStreamStatement(Identifier.of("events"));
+            assertThat(states.createState(events)).isTrue();
+            assertThat(results.execute(eventStatement, describe, descriptionColumns).get(0))
+                    .endsWith("EVENT_TABLE", "INACTIVE");
+            states.saveState(events.withLifecycleState(StreamLifecycleState.RUNNING));
+            for (var sample : List.of(EventWorkerCapacity.BACKPRESSURED, EventWorkerCapacity.AVAILABLE,
+                    EventWorkerCapacity.UNOBSERVED, EventWorkerCapacity.DISABLED)) {
+                capacity.set(sample);
+                assertThat(results.execute(eventStatement, describe, descriptionColumns).get(0))
+                        .endsWith("EVENT_TABLE", sample.name());
+            }
+            capacity.set(null);
+            assertThat(states.createState(events.toBuilder().streamName("hidden")
+                    .checkpointId("stream:hidden").tenantId("tenant-b")
+                    .lifecycleState(StreamLifecycleState.RUNNING).build())).isTrue();
+            assertThat(results.execute(new DescribeStreamStatement(Identifier.of("hidden")),
+                    describe, descriptionColumns)).isEmpty();
         }
     }
 }

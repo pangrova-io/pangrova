@@ -16,7 +16,9 @@ import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.Map;
 import java.util.Objects;
-import java.util.HashMap;
+import java.util.List;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -49,20 +51,24 @@ public class CronScheduler implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(CronScheduler.class);
     private static final long SHUTDOWN_TIMEOUT_MS = 5000;
 
-    private final GovernanceStatementHandler handler;
+    private final java.util.function.BiFunction<DataQualityRule, Long,
+            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> scheduledHandler;
+    private final boolean discovered;
     private final BooleanSupplier leaderCheck;
     private final GovernanceAuditTrail auditTrail;
     private final ScheduledExecutorService executor;
     private final CronParser cronParser;
-    private final Map<Long, ScheduledRule> scheduledRules = new HashMap<>();
+    private final NavigableMap<Long, ScheduledRule> scheduledRules = new TreeMap<>();
     private boolean closed;
 
     private static final class ScheduledRule {
         final DataQualityRule rule;
+        final long term;
         ScheduledFuture<?> future;
 
-        ScheduledRule(DataQualityRule rule) {
+        ScheduledRule(DataQualityRule rule, long term) {
             this.rule = rule;
+            this.term = term;
         }
     }
 
@@ -96,7 +102,29 @@ public class CronScheduler implements AutoCloseable {
      */
     public CronScheduler(GovernanceStatementHandler handler, BooleanSupplier leaderCheck,
                          GovernanceAuditTrail auditTrail) {
-        this.handler = Objects.requireNonNull(handler, "handler must not be null");
+        this(ordinaryHandler(handler), leaderCheck, auditTrail, false);
+    }
+
+    /** Uses the Coordinator-owned scheduled handler without changing ordinary/manual rule execution. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CronScheduler forScheduledHandler(java.util.function.BiFunction<DataQualityRule, Long,
+            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> scheduledHandler,
+            BooleanSupplier leaderCheck, GovernanceAuditTrail auditTrail) {
+        return new CronScheduler(scheduledHandler, leaderCheck, auditTrail, true);
+    }
+
+    private static java.util.function.BiFunction<DataQualityRule, Long,
+            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> ordinaryHandler(
+            GovernanceStatementHandler handler) {
+        Objects.requireNonNull(handler, "handler must not be null");
+        return (rule, term) -> handler.handleScheduledRule(rule);
+    }
+
+    CronScheduler(java.util.function.BiFunction<DataQualityRule, Long,
+            java.util.Optional<org.pangrova.governance.api.quality.QualityCheckResult>> scheduledHandler,
+            BooleanSupplier leaderCheck, GovernanceAuditTrail auditTrail, boolean discovered) {
+        this.discovered = discovered;
+        this.scheduledHandler = Objects.requireNonNull(scheduledHandler, "scheduledHandler");
         this.leaderCheck = Objects.requireNonNull(leaderCheck, "leaderCheck must not be null");
         this.auditTrail = auditTrail;
         var scheduledExecutor = (java.util.concurrent.ScheduledThreadPoolExecutor)
@@ -114,15 +142,54 @@ public class CronScheduler implements AutoCloseable {
      * @param rule the quality rule to schedule
      */
     public synchronized void scheduleRule(DataQualityRule rule) {
+        if (!discovered) schedule(rule, 0L);
+    }
+
+    /** Whether the existing maintenance tick, not per-node CREATE/startup, owns scheduling. */
+    public boolean usesDiscovery() {
+        return discovered;
+    }
+
+    synchronized void reconcileDiscoveredRule(DataQualityRule rule, long term) {
+        if (!discovered || term <= 0) throw new IllegalArgumentException("Missing quality discovery epoch");
+        schedule(rule, term);
+    }
+
+    synchronized long timerHorizon() {
+        return scheduledRules.isEmpty() ? 0L : scheduledRules.lastKey();
+    }
+
+    synchronized List<Long> timerKeys(long after, long through, int limit) {
+        var result = new java.util.ArrayList<Long>();
+        for (long id : scheduledRules.subMap(after, false, through, true).navigableKeySet()) {
+            result.add(id);
+            if (result.size() == limit) break;
+        }
+        return List.copyOf(result);
+    }
+
+    private void schedule(DataQualityRule rule, long term) {
         if (closed) throw new IllegalStateException("Quality scheduler is closed");
         if (!rule.enabled() || rule.schedule() == null || rule.schedule().isBlank()) {
             cancelRule(rule.ruleId());
             return;
         }
-        long delay = computeNextDelayMs(rule.schedule());
-        var entry = new ScheduledRule(rule);
+        var previous = scheduledRules.get(rule.ruleId());
+        if (discovered && previous != null && previous.term == term
+                && GovernanceStatementHandler.sameScheduledBinding(previous.rule, rule)) {
+            return;
+        }
+        long delay;
+        try {
+            delay = computeNextDelayMs(rule.schedule());
+        } catch (IllegalArgumentException invalidSchedule) {
+            if (!discovered) throw invalidSchedule;
+            LOG.warn("event=quality_schedule_invalid ruleId={}", rule.ruleId(), invalidSchedule);
+            return;
+        }
+        var entry = new ScheduledRule(rule, term);
         arm(entry, delay);
-        var previous = scheduledRules.put(rule.ruleId(), entry);
+        scheduledRules.put(rule.ruleId(), entry);
         if (previous != null) previous.future.cancel(false);
         LOG.info("action=schedule_rule, ruleName={}, cronExpression={}, initialDelayMs={}",
                 rule.ruleName(), rule.schedule(), delay);
@@ -154,26 +221,32 @@ public class CronScheduler implements AutoCloseable {
         synchronized (this) {
             if (scheduledRules.get(id) != entry) return;
         }
+        boolean rearm = true;
         try {
-            executeCheck(entry.rule);
+            rearm = executeCheck(entry.rule, entry.term);
         } finally {
             synchronized (this) {
                 if (scheduledRules.get(id) == entry) {
-                    arm(entry, computeNextDelayMs(entry.rule.schedule()));
+                    if (rearm) {
+                        arm(entry, computeNextDelayMs(entry.rule.schedule()));
+                    } else {
+                        scheduledRules.remove(id);
+                    }
                 }
             }
         }
     }
 
-    private void executeCheck(DataQualityRule rule) {
+    private boolean executeCheck(DataQualityRule rule, long term) {
         try {
             if (!leaderCheck.getAsBoolean()) {
                 LOG.debug("event=scheduled_check_skip reason=not_leader ruleName={}", rule.ruleName());
-                return;
+                return !discovered;
             }
-            var result = handler.handleRunRule(rule.ruleId());
+            var result = scheduledHandler.apply(rule, term);
             if (result.isEmpty()) {
-                recordExecution(rule, "SKIPPED", "Rule no longer exists or is disabled");
+                recordExecution(rule, "SKIPPED", "Rule is disabled, missing, or its timer binding changed");
+                return !discovered;
             } else if (result.orElseThrow().passed()) {
                 recordExecution(rule, "SUCCESS", null);
             } else {
@@ -184,6 +257,7 @@ public class CronScheduler implements AutoCloseable {
                 rule.ruleName(), e.getMessage());
             recordExecution(rule, "FAILED", e.getMessage());
         }
+        return true;
     }
 
     private void recordExecution(DataQualityRule rule, String outcome, String errorMessage) {
@@ -218,7 +292,7 @@ public class CronScheduler implements AutoCloseable {
      * for the scheduled executor timer.
      */
     void runCheck(DataQualityRule rule) {
-        executeCheck(rule);
+        executeCheck(rule, 0L);
     }
 
     /**
@@ -230,6 +304,10 @@ public class CronScheduler implements AutoCloseable {
      * @return a positive delay to the next requested occurrence
      * @throws IllegalArgumentException if the schedule is invalid or has no next occurrence
      */
+    public void validateSchedule(String expression) {
+        computeNextDelayMs(expression);
+    }
+
     long computeNextDelayMs(String cronExpression) {
         Cron cron = cronParser.parse(cronExpression.trim());
         cron.validate();

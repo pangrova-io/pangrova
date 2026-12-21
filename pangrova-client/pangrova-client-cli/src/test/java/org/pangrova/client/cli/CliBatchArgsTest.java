@@ -23,13 +23,29 @@ class CliBatchArgsTest {
     @TempDir Path directory;
 
     @Test
+    void repeatedSessionPropertiesAreBoundOnlyToSqlAndRejectAmbiguousMeaning() {
+        var args = PangrovaCli.parseArgs(new String[] {"--session-property", "timezone=UTC",
+                "--session-property", "locale=zh-CN", "--catalog", "lake"});
+        assertThat(args.sessionProperties).isEqualTo(
+                java.util.Map.of("catalog", "lake", "timezone", "UTC", "locale", "zh-CN"));
+        for (String[] invalid : new String[][] {
+                {"--session-property", "key"}, {"--session-property", " =value"},
+                {"--session-property", "key= "}, {"--session-property", "x=1", "--session-property", "x=2"},
+                {"--session-property", "schema=x", "--schema", "y"},
+                {"--catalog", "lake", "--session-property", "catalog=lake"},
+                {"--catalog-action", "list", "--session-property", "key=value"}}) {
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(invalid)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void retainsBatchPathsAndSchema() {
         var args = PangrovaCli.parseArgs(new String[]{"--file", "q01.sql", "--schema", "tpch",
                 "--output", "result.txt", "--execution-receipt", "receipt.json"});
         assertThat(args.execution).isInstanceOf(PangrovaCli.BatchRun.class);
         var files = ((PangrovaCli.BatchRun) args.execution).files();
         assertThat(files.file()).isEqualTo(Path.of("q01.sql"));
-        assertThat(args.schema).isEqualTo("tpch");
+        assertThat(args.sessionProperties).containsOnlyKeys("schema").containsEntry("schema", "tpch");
         assertThat(files.output()).isEqualTo(Path.of("result.txt"));
         assertThat(files.receipt()).isEqualTo(Path.of("receipt.json"));
     }
@@ -97,13 +113,15 @@ class CliBatchArgsTest {
             String[] arguments = {"--host", "127.0.0.1", "--port", Integer.toString(server.getAddress().getPort()),
                     "--file", file.toString(), "--output", output.toString(), "--execution-receipt", receipt.toString(),
                     "--sql-session-id", id.toString(), "--sql-session-revision", "7", "--idempotency-key", "cli-exact",
-                    "--schema", "explicit"};
+                    "--schema", "explicit", "--session-property", "timezone=UTC",
+                    "--session-property", "source.filter=id=1"};
             PangrovaCli.run(arguments, new BufferedReader(new StringReader("")), System.out);
             assertThat(submissions).hasValue(1);
             assertThat(receivedKey).hasValue("cli-exact");
             assertThat(captured.get().sqlSession()).isEqualTo(
                     new org.pangrova.common.client.query.SqlSessionSelection(id, 7));
-            assertThat(captured.get().sessionProperties()).containsExactlyEntriesOf(java.util.Map.of("schema", "explicit"));
+            assertThat(captured.get().sessionProperties()).isEqualTo(java.util.Map.of(
+                    "schema", "explicit", "timezone", "UTC", "source.filter", "id=1"));
             var accepted = JsonMapperFactory.create().readTree(receipt.toFile());
             assertThat(accepted.path("queryId").asText()).isEqualTo("cli-selected");
             assertThat(accepted.path("sqlSessionId").asText()).isEqualTo(id.toString());

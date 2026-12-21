@@ -1,5 +1,7 @@
 #include "engine/resource/WorkerStorageAuthority.h"
 
+#include "engine/resource/ExactObjectRoute.h"
+
 #include <filesystem>
 #include <stdexcept>
 #include <utility>
@@ -22,6 +24,11 @@ std::pair<std::string, std::filesystem::path> storageLocation(const std::string&
   } else if (uri.starts_with("s3://")) {
     const auto slash = uri.find('/', 5);
     if (uri.size() == 5 || slash == 5) throw std::invalid_argument("S3 bucket is missing");
+    kind = slash == std::string::npos ? uri : uri.substr(0, slash);
+    raw = slash == std::string::npos ? "/" : uri.substr(slash);
+  } else if (uri.starts_with("oss://")) {
+    const auto slash = uri.find('/', 6);
+    if (uri.size() == 6 || slash == 6) throw std::invalid_argument("OSS bucket is missing");
     kind = slash == std::string::npos ? uri : uri.substr(0, slash);
     raw = slash == std::string::npos ? "/" : uri.substr(slash);
   }
@@ -54,9 +61,22 @@ std::pair<std::string, std::filesystem::path> storageLocation(const std::string&
 
 void requireSupportedNativeProvider(const protocol::v2::ObjectStoreExecutionBinding& binding) {
   // A credential for one provider must never be silently ignored or routed to another.
-  if (binding.has_oss() || binding.warehouse_uri().starts_with("oss://")) {
-    throw std::invalid_argument("Native OSS storage is not supported");
+  const auto& warehouse = binding.warehouse_uri();
+  if (binding.has_s3() && !warehouse.starts_with("s3://")) {
+    throw std::invalid_argument("S3 storage settings require an S3 warehouse");
   }
+  if (!binding.has_oss() && !warehouse.starts_with("oss://")) return;
+#ifdef PANGROVA_LINK_OSS_READER
+  const auto& oss = binding.oss();
+  if (!binding.has_oss() || binding.has_s3() || !oss.tls_enabled() ||
+      !boundedExactObjectField(oss.region(), 4096) || !boundedExactObjectField(oss.endpoint(), 4096) ||
+      !oss.endpoint().starts_with("https://")) {
+    throw std::invalid_argument("OSS storage requires exclusive provider settings and a TLS origin");
+  }
+  requireExactObjectLocation(protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS, warehouse, true);
+#else
+  throw std::invalid_argument("Native OSS storage is not supported");
+#endif
 }
 
 }  // namespace
@@ -114,14 +134,18 @@ std::string resolveArtifactStorage(
       catalog.catalog_name().empty() || catalog.connector_provider().empty() ||
       catalog.catalog_incarnation_id().empty() || catalog.catalog_revision() == 0 ||
       catalog.configuration_fingerprint().algorithm() != protocol::v2::Checksum::ALGORITHM_SHA256 ||
-      catalog.configuration_fingerprint().digest().size() != 32 ||
-      authority.require_s3_version() != root.starts_with("s3://") ||
-      !(root.starts_with("/") || root.starts_with("file:/") || root.starts_with("s3://"))) {
+      catalog.configuration_fingerprint().digest().size() != 32) {
     throw std::invalid_argument("Invalid artifact storage authority");
   }
+  const auto provider = qualifiedArtifactProvider(authority);
   const auto& storage = requireWorkerLocalStorage(bindings, authority.catalog(), tenant, root);
   if (!allow_root || uri != root) validateStorageLocation(root, uri);
   validateStorageLocation(storage, uri);
+  // The ordered writer checks its real attempt child before any provider
+  // write if staging is exactly the root. Reads always have an object child.
+  if (provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS && uri != root) {
+    requireQualifiedOssArtifactRoute(authority, uri, storage, tenant);
+  }
   return storage.SerializeAsString();
 }
 

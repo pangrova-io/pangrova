@@ -110,20 +110,41 @@ int64_t BlockReservationAccount::release(int64_t bytes) {
 }
 
 void BlockReservationAccount::releaseExternal(int64_t bytes) {
-  if (transfer_(-bytes) != bytes) {
-    // The outcome is uncertain. Never make retired credit usable again.
-    throw std::runtime_error("External block release did not confirm its retired credit");
+  try {
+    if (transfer_(-bytes) != bytes) {
+      throw std::runtime_error("External block release did not confirm its retired credit");
+    }
+  } catch (...) {
+    // Never retry a possibly applied transfer or allow a later close to
+    // certify a clean drain after losing confirmation from the JVM.
+    std::lock_guard lock(state_mutex_);
+    release_uncertain_ = true;
+    throw;
   }
 }
 
 int64_t BlockReservationAccount::close() {
+  return retire(false);
+}
+
+int64_t BlockReservationAccount::closeAfterDrain() {
+  return retire(true);
+}
+
+int64_t BlockReservationAccount::retire(bool require_drained) {
   int64_t remaining;
   {
     std::lock_guard lock(state_mutex_);
-    if (closed_) return 0;
+    if (require_drained && release_uncertain_) {
+      throw std::logic_error("Native reservation has an unconfirmed external release");
+    }
+    if (require_drained && used_bytes_ != 0) {
+      throw std::logic_error("Native reservation still has live allocations");
+    }
     if (transfers_in_flight_ != 0) {
       throw std::logic_error("Cannot close a block reservation with outstanding transfers");
     }
+    if (closed_) return 0;
     remaining = reserved_bytes_;
     if (remaining > 0) beginTransferLocked();
     used_bytes_ = 0;

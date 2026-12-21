@@ -27,12 +27,7 @@ class GenerationWorkerMemorySelectionTest {
         var format = BuiltInCapabilityCatalog.hnswArtifactFormat();
         var inventory = TestWorkerInfoBuilder.canonicalInventory();
         // A 2 GiB Worker reserves 128 MiB for its system pool before advertising.
-        WorkerInfo worker = new WorkerInfo(
-                "worker", "localhost", 8080, 9090, 9191,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0,
-                2 * GIB - 128 * 1024 * 1024, Instant.now(), 1.0,
-                null, 2, null, List.of(), null, inventory,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker"));
+        WorkerInfo worker = new WorkerInfo("worker", "localhost", 8080, 9090, 9191, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, 2 * GIB - 128 * 1024 * 1024, Instant.now(), 1.0, null, 2, null, List.of(), null, inventory, 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker"));
         OperatorBinding binding = OperatorBinding.newBuilder()
                 .setPlanNodeId("hnsw-build")
                 .setCapability(capability)

@@ -21,6 +21,7 @@ import org.pangrova.metadata.api.schema.SchemaChange;
 import org.pangrova.metadata.schema.SchemaEvolutionValidator;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.connector.api.plugin.Connector;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -255,6 +256,20 @@ class CatalogMetadataAlterTableTest {
         @Override
         public List<String> listSchemaNames(ConnectorSession session) {
             return List.of("public");
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            // This double models tables only: it has no schema registry that a creation could be observed in.
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
 
         @Override

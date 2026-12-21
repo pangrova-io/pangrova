@@ -25,7 +25,8 @@ public final class QualityRuleStores {
                 var statement = connection.createStatement()) {
             statement.executeQuery("""
                     SELECT r.execution_principal, r.execution_tenant, r.table_id,
-                           i.rule_id, i.table_id, c.result_id, c.table_id
+                           i.rule_id, i.table_id, c.result_id, c.table_id, c.rule_definition,
+                           c.rule_sha256, c.source_snapshots, c.includes_append
                     FROM quality_rules r, quality_rule_identity i, quality_check_results c
                     WHERE FALSE
                     """).close();

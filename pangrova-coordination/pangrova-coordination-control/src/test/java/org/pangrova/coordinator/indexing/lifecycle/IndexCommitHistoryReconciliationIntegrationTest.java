@@ -25,7 +25,7 @@ import org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
-import org.pangrova.indexing.api.data.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -128,7 +128,7 @@ class IndexCommitHistoryReconciliationIntegrationTest {
             var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null,
                     new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, true, 2), null));
             var providers = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
                     new IndexStorageManager(), serializer, claims, new MetadataBackedGenerationChecker(indexes),
                     new DeferredSnapshotPinProvider(indexes, null, resolver), null), null)) {
@@ -138,15 +138,17 @@ class IndexCommitHistoryReconciliationIntegrationTest {
                 assertThat(new IndexGenerationRefresher(context, null).refresh(initial, new IndexRefreshInput(base,
                         List.of(info(updated), info(c)), List.of(updated.location()), true))).isFalse();
                 try (var ddl = new org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor(
-                        new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver),
-                        null, null)) {
+                        new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver), null)) {
                     ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(INDEX,
                             org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")),
                             new org.pangrova.query.api.session.QuerySession("scalar-history-rebuild", Map.of(),
                                     new org.pangrova.security.api.identity.UserIdentity(
                                             "builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, java.util.Optional.empty(),
                                     new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory()
-                                            .capture()));
+                                            .capture(),
+                                    new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
                 }
                 verify(indexes, serializer, base, 1, List.of(updated, c), 18, 31);
                 try (var handler = new IndexCommitHandler(context, null,
@@ -287,7 +289,7 @@ class IndexCommitHistoryReconciliationIntegrationTest {
             var resolver = new ConnectorAccessorResolver(registry);
             var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null, null);
             var providers = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
                     new IndexStorageManager(), serializer, claims, new MetadataBackedGenerationChecker(indexes),
                     new DeferredSnapshotPinProvider(indexes, null, resolver), null), null)) {
@@ -318,12 +320,15 @@ class IndexCommitHistoryReconciliationIntegrationTest {
             CatalogRegistry registry, ConnectorAccessorResolver resolver) {
         var actor = new QuerySession("independent-index-builds", Map.of(),
                 new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         for (String name : List.of("deferred_first", "ready_second")) {
             // Finish each genuine initial build and its snapshot-pin callback
             // before starting the next. Contention belongs to the later
             // deliberate online reservation, not fixture initialization.
-            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeCreateIndex(new CreateIndexStatement(name, Identifier.of("cat", "db", "items"),
                         List.of("id"), "BTREE", false, Map.of(), true), actor);
             }

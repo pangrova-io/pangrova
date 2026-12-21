@@ -129,7 +129,9 @@ public final class JdbcSemanticViewStore implements SemanticViewStore {
         if (limit <= 0) {
             throw new IllegalArgumentException("limit must be positive");
         }
-        String sql = "SELECT v.*,a.active_version,a.publication_epoch "
+        // Listing status never needs to detoast or transfer a full immutable definition.
+        String sql = "SELECT v.tenant_id,v.catalog_name,v.schema_name,v.view_name,v.version,"
+                + "v.owner_principal,v.validation_state,v.created_at,a.active_version,a.publication_epoch "
                 + "FROM semantic_view_versions v LEFT JOIN semantic_view_active_versions a "
                 + "ON a.tenant_id=v.tenant_id AND a.catalog_name=v.catalog_name "
                 + "AND a.schema_name=v.schema_name AND a.view_name=v.view_name "
@@ -146,7 +148,12 @@ public final class JdbcSemanticViewStore implements SemanticViewStore {
                 while (result.next()) {
                     Long activeVersion = (Long) result.getObject("active_version");
                     statuses.add(new SemanticViewVersionStatus(
-                            mapVersion(result),
+                            new SemanticViewId(result.getString("tenant_id"),
+                                    result.getString("catalog_name"), result.getString("schema_name"),
+                                    result.getString("view_name")),
+                            result.getLong("version"), result.getString("owner_principal"),
+                            SemanticViewValidationState.valueOf(result.getString("validation_state")),
+                            getInstant(result, "created_at"),
                             activeVersion == null
                                     ? OptionalLong.empty()
                                     : OptionalLong.of(activeVersion),

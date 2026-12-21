@@ -13,7 +13,7 @@ use arrow_ipc::{
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance_core::{utils::deletion::DeletionVector, Error, Result};
-use lance_table::format::{DeletionFileType, Fragment, Manifest};
+use lance_table::format::{DeletionFile, DeletionFileType, Fragment, Manifest};
 use roaring::RoaringBitmap;
 use std::{collections::HashSet, io::Cursor};
 
@@ -60,29 +60,15 @@ pub(crate) async fn read_exact_deletion_with_receipt(
     let Some(deletion) = fragment.deletion_file.as_ref() else {
         return Ok((DeletionVector::NoDeletions, None));
     };
-    if physical_rows == 0 || physical_rows > u64::from(u32::MAX) || deletion.read_version > manifest.version {
-        return Err(invalid(
-            "Deletion file has invalid accepted row count or read version",
-        ));
-    }
-    let expected = deletion
-        .num_deleted_rows
-        .filter(|count| *count > 0 && *count <= MAX_DECODED_OFFSETS && *count as u64 <= physical_rows)
-        .ok_or_else(|| invalid("Missing or invalid accepted deletion count"))?;
     objects.require_manifest(manifest)?;
-    deletion.validate_location()?;
-    if let Some(bytes) = &deletion.inline {
+    if deletion.inline.is_some() {
         // The verified manifest itself owns these bytes. A separate object
         // does not exist, even when a shallow clone carries a source base.
-        if deletion.file_type != DeletionFileType::Bitmap
-            || bytes.is_empty() || bytes.len() as u64 > MAX_ENCODED_DELETION_BYTES
-        {
-            return Err(invalid("Inline deletion requires a bounded SDK bitmap"));
-        }
-        metadata.charge(bytes.len() as u64)?;
-        let vector = decode_bitmap(bytes, expected, physical_rows)?;
+        let vector = read_manifest_inline_deletion(deletion, physical_rows, manifest.version, metadata)?;
         return Ok((vector, None));
     }
+    let expected = expected_deletion_count(deletion, physical_rows, manifest.version)?;
+    deletion.validate_location()?;
     let path = objects.deletion_path(manifest, fragment.id, deletion)?;
     let exact = objects.require(deletion.base_id, &path)?;
     let size = exact.size();
@@ -118,6 +104,123 @@ pub(crate) async fn read_exact_deletion_with_receipt(
         ));
     }
     Ok((vector, Some(exact.clone())))
+}
+
+fn expected_deletion_count(
+    deletion: &DeletionFile,
+    physical_rows: u64,
+    manifest_version: u64,
+) -> Result<usize> {
+    if physical_rows == 0 || physical_rows > u64::from(u32::MAX) || deletion.read_version > manifest_version {
+        return Err(invalid("Deletion file has invalid accepted row count or read version"));
+    }
+    deletion.num_deleted_rows
+        .filter(|count| *count > 0 && *count <= MAX_DECODED_OFFSETS && *count as u64 <= physical_rows)
+        .ok_or_else(|| invalid("Missing or invalid accepted deletion count"))
+}
+
+/// Decode only bytes already authenticated by the caller's verified exact
+/// manifest. This does not admit a storage object or an external deletion
+/// carrier. The publication owner and the selected read path share this
+/// decoder and the same aggregate metadata budget.
+pub(crate) fn read_manifest_inline_deletion(
+    deletion: &DeletionFile,
+    physical_rows: u64,
+    manifest_version: u64,
+    metadata: &MetadataReadBudget,
+) -> Result<DeletionVector> {
+    let expected = expected_deletion_count(deletion, physical_rows, manifest_version)?;
+    deletion.validate_location()?;
+    let bytes = deletion.inline.as_ref()
+        .ok_or_else(|| invalid("Inline deletion cannot access an external carrier"))?;
+    if deletion.file_type != DeletionFileType::Bitmap
+        || bytes.is_empty() || bytes.len() as u64 > MAX_ENCODED_DELETION_BYTES
+    {
+        return Err(invalid("Inline deletion requires a bounded SDK bitmap"));
+    }
+    metadata.charge(bytes.len() as u64)?;
+    decode_bitmap(bytes, expected, physical_rows)
+}
+
+/// Add only approved live offsets to a partial fragment. An external vector
+/// would need another retained object and is outside this mutation contract.
+#[cfg(any(feature = "official-candidate", all(feature = "ordinary-row-delete", feature = "qualification")))]
+pub(crate) async fn extend_inline_deletion(
+    local: &lance_io::object_store::ObjectStore, fragment_id: u64, version: u64,
+    before: &DeletionVector, offsets: &[u32], max_inline_bytes: usize, budget: &mut u64,
+) -> Result<DeletionFile> {
+    use lance_table::io::deletion::write_deletion_file;
+    let root = object_store::path::Path::from("inline");
+    let count = before.len().checked_add(offsets.len())
+        .ok_or_else(|| invalid("Row delete count overflow"))?;
+    let mut bitmap = RoaringBitmap::from(before);
+    bitmap.extend(offsets.iter().copied());
+    let size = bitmap.serialized_size();
+    if bitmap.len() != count as u64 || size > max_inline_bytes || size as u64 > *budget {
+        return Err(invalid("Row deletion requires an external deletion-vector allocation"));
+    }
+    *budget -= size as u64;
+    let after = write_deletion_file(
+        &root, fragment_id, version, &DeletionVector::Bitmap(bitmap.clone()), local, size,
+    ).await?.ok_or_else(|| invalid("SDK did not return the inline deletion vector"))?;
+    after.validate_location()?;
+    if !after.is_inline()
+        || after.num_deleted_rows != Some(count)
+        || after.inline.as_ref().map(|bytes| bytes.len()) != Some(size)
+    {
+        return Err(invalid("SDK deletion receipt differs from the original selection"));
+    }
+    // Read the actual SDK inline carrier, not merely its reported
+    // length/cardinality. This is ordinary selected-row semantics.
+    let encoded = after.inline.as_ref()
+        .ok_or_else(|| invalid("SDK inline deletion carrier is missing"))?;
+    let mut cursor = std::io::Cursor::new(encoded.as_ref());
+    let decoded = RoaringBitmap::deserialize_from(&mut cursor)
+        .map_err(|_| invalid("SDK inline deletion bitmap could not be read"))?;
+    if cursor.position() != encoded.len() as u64 || decoded != bitmap {
+        return Err(invalid("SDK inline deletion carrier differs from selected stable rows"));
+    }
+    Ok(after)
+}
+
+/// Every partition page must choose the same evidence mode. Never report
+/// some partitions as visible and others as physical for the same snapshot.
+/// Manifest-only enumeration can prove inline, but not external carriers.
+pub(crate) fn manifest_has_inline_visibility(manifest: &Manifest) -> bool {
+    use lance_table::feature_flags::{FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS};
+    let mask = FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS;
+    let mut expected = 0;
+    for fragment in manifest.fragments.iter() {
+        if !fragment.overlays.is_empty() {
+            return false;
+        }
+        if let Some(deletion) = &fragment.deletion_file {
+            if !deletion.is_inline() {
+                return false;
+            }
+            expected = mask;
+        }
+    }
+    manifest.reader_feature_flags & mask == expected
+        && manifest.writer_feature_flags & mask == expected
+}
+
+/// Independently decode the original manifest-owned inline deletion vector
+/// for one page entry. The complete snapshot must have selected this mode
+/// before any entry is emitted; no data object is opened or inferred.
+pub(crate) fn manifest_partition_visible_rows(
+    fragment: &Fragment,
+    manifest_version: u64,
+    metadata: &MetadataReadBudget,
+) -> Result<u64> {
+    let physical = fragment.physical_rows
+        .ok_or_else(|| invalid("Accepted partition lacks physical rows"))? as u64;
+    let deleted = match &fragment.deletion_file {
+        None => 0,
+        Some(deletion) => read_manifest_inline_deletion(deletion, physical, manifest_version, metadata)?.len() as u64,
+    };
+    physical.checked_sub(deleted)
+        .ok_or_else(|| invalid("Visible partition rows exceed their physical bounds"))
 }
 
 /// The upstream writer emits one non-null UInt32 Arrow IPC batch, optionally

@@ -21,5 +21,9 @@ final class ShuffleEvidenceRegistry {
 
     public ShuffleLifecycleEvidence find(String executionId) { return executions.get(executionId); }
     public void remove(String executionId) { executions.remove(executionId); }
+    public void remove(String executionId, ShuffleLifecycleEvidence expected) {
+        executions.computeIfPresent(executionId, (id, current) -> current == expected ? null : current);
+    }
+
     public void clear() { executions.clear(); }
 }

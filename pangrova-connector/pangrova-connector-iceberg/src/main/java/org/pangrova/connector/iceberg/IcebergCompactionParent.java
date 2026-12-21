@@ -6,6 +6,7 @@ import org.apache.iceberg.TableMetadata;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 
@@ -22,6 +23,21 @@ final class IcebergCompactionParent {
     private IcebergCompactionParent() {}
 
     record Verified(TableMetadata metadata, TableIdentity identity) {}
+
+    /** Same exact accepted SDK metadata header, without materializing or scanning the retained member set. */
+    static TableMetadata readHeader(IcebergCompactionAdmission.Reference original, TableIdentity expected,
+            IcebergOriginalFileIO io) {
+        var parent = original.parent();
+        var metadata = IcebergPublicationMetadata.read(io, parent.metadataUri());
+        if (metadata.formatVersion() != 2 || !IcebergTableIdentity.of(metadata).equals(expected)
+                || !metadata.metadataFileLocation().equals(parent.metadataUri())
+                || metadata.currentSnapshot() == null || metadata.currentSnapshot().snapshotId() != parent.snapshot()
+                || metadata.currentSnapshot().sequenceNumber() != parent.sequence()
+                || !IcebergTableIdentity.currentVersion(metadata).token().equals(original.run().versionBefore())) {
+            throw new IllegalStateException("Iceberg SDK metadata differs from its original accepted parent");
+        }
+        return metadata;
+    }
 
     static Verified verifyReadOnly(IcebergCompactionAdmission admission, IcebergRetainedFileIO io,
             Consumer<ContentFile<?>> content) throws IOException {

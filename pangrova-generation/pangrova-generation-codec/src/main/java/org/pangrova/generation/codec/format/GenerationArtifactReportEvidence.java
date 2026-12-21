@@ -7,8 +7,11 @@ import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import org.pangrova.protocol.storage.NativeIndexOutputStorageContract;
 import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.ArtifactWorkReport;
+import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
@@ -30,7 +33,8 @@ public final class GenerationArtifactReportEvidence {
 
     /** Verified metadata, not a storage receipt or an authorization to reclaim objects. */
     public record VerifiedReport(int stageId, int partitionId, int attemptId, String tabularOutputSchemaSha256,
-                                 long spillBytes, long objectStoreWriteBytes, List<GenerationOutput> outputs) {
+                                 java.util.Optional<TabularWireSchema> wireSchema, long spillBytes,
+                                 long objectStoreWriteBytes, List<GenerationOutput> outputs) {
         public VerifiedReport {
             outputs = List.copyOf(outputs);
         }
@@ -53,6 +57,80 @@ public final class GenerationArtifactReportEvidence {
 
     /** Checks original bytes, report digest and immutable execution/source identity. */
     public static VerifiedReport verify(byte[] bytes, String reportSha256, Identity expected) {
+        return verify(bytes, reportSha256, expected, GenerationArtifactReportEvidence::output);
+    }
+
+    /**
+     * Replay versioned index receipts using the immutable original stage output and the
+     * original report owner, never the current object version or a replacement attempt.
+     */
+    public static VerifiedReport verifyNativeIndexReport(byte[] bytes, String reportSha256,
+            Identity expected, ArtifactWriteBinding frozenOutput) {
+        if (!frozenOutput.getGeneration().equals(expected.generation())
+                || !frozenOutput.getSourceId().equals(expected.sourceId())
+                || !frozenOutput.getSourceSnapshot().equals(expected.sourceSnapshot())) {
+            throw invalid("Native index original output differs from its durable source");
+        }
+        VerifiedReport report = verify(bytes, reportSha256, expected, object -> output(object,
+                java.util.Optional.of(NativeIndexOutputStorageContract.requireReceiptForPage(
+                        frozenOutput, expected.pageId(), expected.fence(), object))));
+        if (report.outputs().isEmpty()) {
+            throw invalid("Native index report has no original immutable output");
+        }
+        return report;
+    }
+
+    public static boolean requiresVersionedIndexOutput(String artifactType) {
+        return org.pangrova.generation.api.constants.GenerationOutputTypeIds.TEXT_INDEX.equals(artifactType)
+                || org.pangrova.generation.api.constants.GenerationOutputTypeIds.VECTOR_INDEX.equals(artifactType);
+    }
+
+    /** Persisted page acceptance and final publication use the same authority and projection. */
+    public static VerifiedReport verifyStoredIndexOutput(byte[] bytes, String reportSha256, Identity expected,
+            String artifactId, String artifactType, byte[] originalStageBindings) {
+        if (!requiresVersionedIndexOutput(artifactType)) {
+            throw invalid("Stored output is not an exact Native index build");
+        }
+        try {
+            var targets = org.pangrova.protocol.v2.OperatorBindingSet.parseFrom(originalStageBindings)
+                    .getBindingsList().stream().filter(org.pangrova.protocol.v2.OperatorBinding::hasOutputArtifact)
+                    .map(org.pangrova.protocol.v2.OperatorBinding::getOutputArtifact).toList();
+            if (targets.size() != 1) {
+                throw invalid("Stored Native index stage requires one original output");
+            }
+            var output = targets.get(0);
+            if (!artifactId.equals(output.getArtifactId()) || !artifactType.equals(output.getArtifactType())) {
+                throw invalid("Stored Native index stage differs from its original job");
+            }
+            return verifyNativeIndexReport(bytes, reportSha256, expected, output);
+        } catch (InvalidProtocolBufferException badBinding) {
+            throw invalid("Stored Native index stage binding is malformed");
+        }
+    }
+
+    /** Replay an ordered report under its frozen storage authority without exposing a wire type to persistence. */
+    @org.pangrova.common.api.annotation.Internal
+    public static VerifiedReport verifyOrderedReport(byte[] bytes, String reportSha256, Identity expected,
+            byte[] storedAuthority) {
+        try {
+            return verifyOrderedReportWithAuthority(bytes, reportSha256, expected,
+                    ArtifactStorageAuthority.parseFrom(storedAuthority));
+        } catch (InvalidProtocolBufferException invalidAuthority) {
+            throw new IllegalArgumentException("Invalid frozen artifact storage authority", invalidAuthority);
+        }
+    }
+
+    /** Shared codec-owned projection for the originally admitted ordered output. */
+    static VerifiedReport verifyOrderedReportWithAuthority(byte[] bytes, String reportSha256, Identity expected,
+            ArtifactStorageAuthority authority) {
+        return ArtifactStorageAuthorityContract.isOssCandidate(authority)
+                ? verify(bytes, reportSha256, expected, object -> output(object,
+                        ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(authority, object)))
+                : verify(bytes, reportSha256, expected);
+    }
+
+    private static VerifiedReport verify(byte[] bytes, String reportSha256, Identity expected,
+            java.util.function.Function<ArtifactObject, GenerationOutput> projection) {
         if (bytes == null || bytes.length == 0 || bytes.length > MAX_REPORT_BYTES) {
             throw invalid("Artifact report exceeds its durable metadata budget");
         }
@@ -71,8 +149,9 @@ public final class GenerationArtifactReportEvidence {
         var attempt = report.getAttempt();
         return new VerifiedReport(attempt.getStageId(), attempt.getPartitionId(), attempt.getAttemptId(),
                 HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()),
-                work.getUsage().getSpillBytes(), work.getUsage().getObjectStoreWriteBytes(),
-                work.getOutputsList().stream().map(GenerationArtifactReportEvidence::output).toList());
+                TabularWireSchema.from(work), work.getUsage().getSpillBytes(),
+                work.getUsage().getObjectStoreWriteBytes(),
+                work.getOutputsList().stream().map(projection).toList());
     }
 
     /** Shared canonical work digest used both at receipt validation and durable replay. */
@@ -89,6 +168,11 @@ public final class GenerationArtifactReportEvidence {
 
     /** Restore exactly the original report projection, including any typed provider receipt it carries. */
     public static GenerationOutput output(ArtifactObject object) {
+        return output(object, ArtifactStorageAuthorityContract.decodeTypedRevision(object));
+    }
+
+    static GenerationOutput output(ArtifactObject object,
+            java.util.Optional<org.pangrova.common.file.ExactObjectRevision> exactRevision) {
         if (object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || object.getChecksum().getDigest().size() != 32) {
             throw invalid("Artifact object checksum must be SHA-256");
@@ -103,7 +187,7 @@ public final class GenerationArtifactReportEvidence {
                 object.getSourceObjectId(), object.getOrdinal(), scope, object.getSizeBytes(), object.getRowCount(),
                 HexFormat.of().formatHex(object.getChecksum().getDigest().toByteArray()),
                 object.getEncryptionKeyRef(), object.getS3VersionId(),
-                ArtifactStorageAuthorityContract.decodeTypedRevision(object));
+                exactRevision);
     }
 
     private static void requireExactReportIdentity(TaskReport report, Identity expected) {

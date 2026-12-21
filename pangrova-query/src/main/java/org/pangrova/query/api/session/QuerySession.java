@@ -1,5 +1,7 @@
 package org.pangrova.query.api.session;
 
+import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
@@ -27,7 +29,7 @@ public record QuerySession(
         String tenantId,
         Optional<ConnectorQueryAuthority> queryAuthority,
         ExecutionTraceContext traceContext,
-        Map<String, Long> sourceSnapshots,
+        SourceSelection sourceSelection,
         Map<String, SnapshotRange> sourceIncrementalRanges,
         boolean internalMaterializationExecution,
         OptionalLong publicationRevision,
@@ -39,11 +41,19 @@ public record QuerySession(
     public QuerySession {
         checkNotNull(queryId, "queryId must not be null");
         sessionProperties = sessionProperties == null ? Map.of() : Map.copyOf(sessionProperties);
-        sourceSnapshots = sourceSnapshots == null ? Map.of() : Map.copyOf(sourceSnapshots);
+        sourceSelection = checkNotNull(sourceSelection, "sourceSelection");
+        var sourceSnapshots = sourceSelection.snapshots();
+        if (!sourceSelection.emptySources().isEmpty() && (!internalMaterializationExecution
+                || queryAuthority.isEmpty() || !sourceSelection.discoveries().isEmpty())) {
+            throw new IllegalArgumentException("Empty source selectors require an admitted materialization");
+        }
+        if (!sourceSelection.discoveries().isEmpty() && queryAuthority.isEmpty()) {
+            throw new IllegalArgumentException("Observed source references require an admitted query");
+        }
         sourceIncrementalRanges = sourceIncrementalRanges == null
                 ? Map.of() : Map.copyOf(sourceIncrementalRanges);
         for (String table : sourceIncrementalRanges.keySet()) {
-            if (sourceSnapshots.containsKey(table)) {
+            if (sourceSnapshots.containsKey(table) || sourceSelection.emptySources().containsKey(table)) {
                 throw new IllegalArgumentException(
                         "A source cannot bind both an exact snapshot and an incremental range: " + table);
             }
@@ -86,6 +96,26 @@ public record QuerySession(
         }
         admission.orElseThrow().requireContext(queryId, tenantId,
                 userIdentity == null ? null : userIdentity.principal(), properties);
+    }
+
+    /** Server-owned snapshot IDs, named reference observations and exact empty-state identities. */
+    public record SourceSelection(Map<String, Long> snapshots,
+            Map<QualifiedTableName, ConnectorReadDiscovery> discoveries, Map<String, String> emptySources) {
+        public SourceSelection {
+            snapshots = Map.copyOf(snapshots);
+            discoveries = Map.copyOf(discoveries);
+            emptySources = Map.copyOf(emptySources);
+            for (var entry : emptySources.entrySet()) {
+                if (entry.getKey().isBlank() || entry.getValue().isBlank() || snapshots.containsKey(entry.getKey())) {
+                    throw new IllegalArgumentException("Invalid or conflicting empty source selector");
+                }
+            }
+        }
+    }
+
+    /** Exact versions used by planning, split enumeration and dispatch. */
+    public Map<String, Long> sourceSnapshots() {
+        return sourceSelection.snapshots();
     }
 
     /** Connector evidence for one source selected by an immutable ordinary query, never a row cursor. */
@@ -168,35 +198,14 @@ public record QuerySession(
         }
     }
 
-    /** Compatibility constructor for callers without a durable client SQL session. */
-    public QuerySession(String queryId, Map<String, String> sessionProperties, UserIdentity userIdentity,
-            String tenantId, Optional<ConnectorQueryAuthority> queryAuthority, ExecutionTraceContext traceContext,
-            Map<String, Long> sourceSnapshots, Map<String, SnapshotRange> sourceIncrementalRanges,
-            boolean internalMaterializationExecution, OptionalLong publicationRevision,
-            Optional<SnapshotReadFence> snapshotReadFence, Optional<StageImportWritePermit> stageImportWrite) {
-        this(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext, sourceSnapshots,
-                sourceIncrementalRanges, internalMaterializationExecution, publicationRevision, snapshotReadFence,
-                stageImportWrite, Optional.empty());
-    }
-
     /** Installs the owner-resolved frozen SQL configuration before execution authority is issued. */
     public QuerySession withSqlSessionAdmission(SqlSessionAdmission admitted) {
         if (sqlSessionAdmission.isPresent() || queryAuthority.isPresent()) {
             throw new IllegalStateException("SQL session can be admitted only once before query execution");
         }
         return new QuerySession(queryId, admitted.effectiveProperties(), userIdentity, tenantId, queryAuthority,
-                traceContext, sourceSnapshots, sourceIncrementalRanges, internalMaterializationExecution,
+                traceContext, sourceSelection, sourceIncrementalRanges, internalMaterializationExecution,
                 publicationRevision, snapshotReadFence, stageImportWrite, Optional.of(admitted));
-    }
-
-    /** Compatibility constructor for callers without the optional immutable read fence. */
-    public QuerySession(String queryId, Map<String, String> sessionProperties, UserIdentity userIdentity,
-            String tenantId, Optional<ConnectorQueryAuthority> queryAuthority, ExecutionTraceContext traceContext,
-            Map<String, Long> sourceSnapshots, Map<String, SnapshotRange> sourceIncrementalRanges,
-            boolean internalMaterializationExecution, OptionalLong publicationRevision) {
-        this(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext, sourceSnapshots,
-                sourceIncrementalRanges, internalMaterializationExecution, publicationRevision,
-                Optional.empty(), Optional.empty());
     }
 
     /** Binds the admitted server-authored read to the actual ordinary compilation and split authority. */
@@ -205,24 +214,16 @@ public record QuerySession(
             throw new IllegalStateException("Snapshot read fence cannot be replaced");
         }
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
-                queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges,
+                queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, Optional.of(fence), stageImportWrite,
                 sqlSessionAdmission);
-    }
-
-    /** Creates a context without trusted source selectors. */
-    public QuerySession(String queryId, Map<String, String> sessionProperties,
-            UserIdentity userIdentity, String tenantId, Optional<ConnectorQueryAuthority> queryAuthority,
-            ExecutionTraceContext traceContext) {
-        this(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext,
-                Map.of(), Map.of(), false, OptionalLong.empty());
     }
 
     /** Replaces trace context without weakening trusted execution state. */
     public QuerySession withTraceContext(ExecutionTraceContext context) {
         return new QuerySession(
                 queryId, sessionProperties, userIdentity, tenantId, queryAuthority, context,
-                sourceSnapshots, sourceIncrementalRanges, internalMaterializationExecution,
+                sourceSelection, sourceIncrementalRanges, internalMaterializationExecution,
                 publicationRevision, snapshotReadFence, stageImportWrite,
                 sqlSessionAdmission);
     }
@@ -238,19 +239,20 @@ public record QuerySession(
      */
     public QuerySession withSessionProperties(Map<String, String> properties) {
         return new QuerySession(queryId, properties, userIdentity, tenantId,
-                queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges,
+                queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
                 sqlSessionAdmission);
     }
 
     /** Replaces the resolved tenant, dropping any revision for a different tenant. */
     public QuerySession withTenantId(String resolvedTenantId) {
-        if ((snapshotReadFence.isPresent() || stageImportWrite.isPresent() || sqlSessionAdmission.isPresent())
+        if ((!sourceSelection.discoveries().isEmpty() || snapshotReadFence.isPresent()
+                || stageImportWrite.isPresent() || sqlSessionAdmission.isPresent())
                 && !Objects.equals(tenantId, resolvedTenantId)) {
             throw new IllegalStateException("Trusted query cannot change its admitted tenant");
         }
         return new QuerySession(queryId, sessionProperties, userIdentity, resolvedTenantId,
-                queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges,
+                queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, Objects.equals(tenantId, resolvedTenantId)
                         ? publicationRevision : OptionalLong.empty(), snapshotReadFence, stageImportWrite,
                 sqlSessionAdmission);
@@ -259,7 +261,7 @@ public record QuerySession(
     /** Binds the tenant publication revision returned by execution admission. */
     public QuerySession withPublicationRevision(OptionalLong revision) {
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
-                queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges,
+                queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, revision, snapshotReadFence, stageImportWrite, sqlSessionAdmission);
     }
 
@@ -269,7 +271,7 @@ public record QuerySession(
             throw new IllegalStateException("Session already belongs to another query lifetime");
         }
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
-                Optional.of(authority), traceContext, sourceSnapshots, sourceIncrementalRanges,
+                Optional.of(authority), traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
                 sqlSessionAdmission);
     }
@@ -282,7 +284,7 @@ public record QuerySession(
             throw new IllegalStateException("An admitted session cannot change its query identity");
         }
         return new QuerySession(newQueryId, sessionProperties, userIdentity, tenantId, queryAuthority,
-                traceContext, sourceSnapshots, sourceIncrementalRanges,
+                traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
                 sqlSessionAdmission);
     }
@@ -298,8 +300,16 @@ public record QuerySession(
      * @return copy carrying the trusted selectors
      */
     public QuerySession withSourceSnapshots(Map<String, Long> snapshots) {
+        return withSourceSelection(new SourceSelection(snapshots, Map.of(), Map.of()));
+    }
+
+    /** Retains query-local discovery handles for named SQL read sources. */
+    public QuerySession withSourceSelection(SourceSelection selection) {
+        if (!sourceSelection.emptySources().isEmpty() && !selection.equals(sourceSelection)) {
+            throw new IllegalStateException("Cannot replace an admitted empty source selection");
+        }
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
-                queryAuthority, traceContext, snapshots, sourceIncrementalRanges,
+                queryAuthority, traceContext, selection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
                 sqlSessionAdmission);
     }
@@ -317,20 +327,21 @@ public record QuerySession(
      */
     public QuerySession withSourceIncrementalRanges(Map<String, SnapshotRange> ranges) {
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
-                queryAuthority, traceContext, sourceSnapshots, ranges,
+                queryAuthority, traceContext, sourceSelection, ranges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
                 sqlSessionAdmission);
     }
 
     /** Binds the durable definer identity under which kernel-authored execution runs. */
     public QuerySession withUserIdentity(UserIdentity identity) {
-        if ((snapshotReadFence.isPresent() || stageImportWrite.isPresent() || sqlSessionAdmission.isPresent())
+        if ((!sourceSelection.discoveries().isEmpty() || snapshotReadFence.isPresent()
+                || stageImportWrite.isPresent() || sqlSessionAdmission.isPresent())
                 && !Objects.equals(userIdentity, identity)) {
             throw new IllegalStateException("Trusted query cannot change its admitted actor");
         }
         return new QuerySession(queryId, sessionProperties,
                 checkNotNull(identity, "identity must not be null"), tenantId, queryAuthority,
-                traceContext, sourceSnapshots, sourceIncrementalRanges,
+                traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
                 sqlSessionAdmission);
     }
@@ -348,7 +359,7 @@ public record QuerySession(
      */
     public QuerySession withInternalMaterializationExecution() {
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
-                queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges, true,
+                queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges, true,
                 publicationRevision, snapshotReadFence, stageImportWrite,
                 sqlSessionAdmission);
     }
@@ -359,7 +370,7 @@ public record QuerySession(
             throw new IllegalStateException("Stage permit must bind a fresh internal child before admission");
         }
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext,
-                sourceSnapshots, sourceIncrementalRanges, internalMaterializationExecution, publicationRevision,
+                sourceSelection, sourceIncrementalRanges, internalMaterializationExecution, publicationRevision,
                 snapshotReadFence, Optional.of(permit), sqlSessionAdmission);
     }
 }

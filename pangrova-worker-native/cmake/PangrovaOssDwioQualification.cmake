@@ -10,8 +10,13 @@ foreach(_pangrova_object_target IN LISTS PANGROVA_OBJECT_TARGETS)
 endforeach()
 target_link_libraries(pangrova_oss_dwio_probe PRIVATE pangrova_native_deps)
 if(VELOX_FOUND AND VELOX_MONO_LIB)
-  target_link_options(pangrova_oss_dwio_probe PRIVATE
-    "-Wl,--whole-archive" "${VELOX_MONO_LIB}" "-Wl,--no-whole-archive")
+  if(APPLE)
+    target_link_options(pangrova_oss_dwio_probe PRIVATE "-Wl,-force_load,${VELOX_MONO_LIB}")
+    target_link_libraries(pangrova_oss_dwio_probe PRIVATE "-lc++abi")
+  else()
+    target_link_options(pangrova_oss_dwio_probe PRIVATE
+      "-Wl,--whole-archive" "${VELOX_MONO_LIB}" "-Wl,--no-whole-archive")
+  endif()
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options(pangrova_oss_dwio_probe PRIVATE

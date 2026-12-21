@@ -6,8 +6,8 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
-import org.pangrova.filesystem.s3.object.S3SdkClients;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 
 import java.util.HashMap;
@@ -38,7 +38,7 @@ class S3ExactManagedLocationTest {
         assertThat(control.baseKey()).isEqualTo(PREFIX);
         assertThat(control.profile().credentials()).isEmpty();
         assertThat(control.profile().endpoint()).isEmpty();
-        assertThat(S3SdkClients.isStandardAwsRoute(control.profile())).isTrue();
+        assertThat(S3ClientRoutes.isStandardAwsRoute(control.profile())).isTrue();
         var expected = new ObjectLocation(new StorageProfile(BlobStorageFactory.EXACT_MANAGED_SCOPE,
                 StorageType.S3, "managed-files", PREFIX, "", REGION, Map.of(),
                 Map.of("path-style-access", "false", "sse-type", "AES256",

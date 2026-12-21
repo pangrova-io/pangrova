@@ -27,8 +27,9 @@ public final class DescribeTableTask implements MetadataTask<DescribeTableStatem
     public StatementResult execute(DescribeTableStatement statement, StatementExecutionContext context) {
         List<TypedRow> rows = executor.executeDescribeTable(statement, context.session());
         if (!statement.extended()) return StatementResult.fromRows(rows, null, StatementCategory.SHOW);
-        return new StatementResult(rows, List.of("column_name", "data_type", "file_storage"), null,
+        return new StatementResult(rows, List.of("column_name", "data_type", "file_storage", "write_default"), null,
                 StatementCategory.SHOW, Map.of("column_name", PangrovaType.VARCHAR,
-                        "data_type", PangrovaType.VARCHAR, "file_storage", PangrovaType.VARCHAR));
+                        "data_type", PangrovaType.VARCHAR, "file_storage", PangrovaType.VARCHAR,
+                        "write_default", PangrovaType.VARCHAR));
     }
 }

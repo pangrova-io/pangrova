@@ -1,13 +1,11 @@
 package org.pangrova.worker.execution;
 
-import org.pangrova.worker.exception.NativeTaskCreationFailure;
-
 import com.google.protobuf.Any;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.ExecutorCreationRecoveryRequest;
 import org.pangrova.protocol.v2.ExecutorCreationRecoveryResult;
 import org.pangrova.protocol.v2.ExecutorCreationState;
@@ -20,7 +18,10 @@ import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
+import org.pangrova.worker.exception.JniCallException;
+import org.pangrova.worker.exception.NativeTaskCreationFailure;
 import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.memory.AllocationListener;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -29,6 +30,55 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Tag("native-required")
 @ResourceLock(ActualNativeTaskFixture.RUNTIME_LOCK)
 class NativeCreationTransactionIntegrationTest {
+    @Test
+    void liveJavaGrantBlocksManagerReplacementUntilItsOriginalOwnerReleasesIt() throws Exception {
+        try (var fixture = new ActualNativeTaskFixture()) {
+            var owner = NativeRuntime.activeAllocationListener();
+            assertThat(owner.reserve(4096)).isEqualTo(4096);
+            fixture.stopTransports();
+            try {
+                assertThatThrownBy(NativeRuntime::shutdownNativeRuntime)
+                        .isInstanceOf(JniCallException.class).hasMessageContaining("still holds 4096 bytes");
+                assertThat(NativeRuntime.isInitialized()).isFalse();
+                assertThat(owner.reserve(1)).isZero();
+                assertThatThrownBy(() -> NativeRuntime.initNativeRuntime(new byte[0], owner))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("DRAIN_FAILED");
+                assertThatThrownBy(NativeRuntime::finalizeNativeProcess).isInstanceOf(IllegalStateException.class);
+            } finally {
+                owner.unreserve(4096);
+            }
+            NativeRuntime.shutdownNativeRuntime();
+        }
+        try (var restarted = new ActualNativeTaskFixture()) {
+            assertThat(NativeRuntime.isInitialized()).isTrue();
+        }
+    }
+
+    @Test
+    void repeatedNativeStartupReplacesTheAllocationOwnerOnlyAfterDrain() {
+        AllocationListener previous = null;
+        for (int cycle = 0; cycle < 3; cycle++) {
+            try (var fixture = new ActualNativeTaskFixture()) {
+                assertThat(NativeRuntime.isInitialized()).isTrue();
+                var current = NativeRuntime.activeAllocationListener();
+                assertThat(current).isNotNull().isNotSameAs(previous);
+                assertThatThrownBy(() -> NativeRuntime.initNativeRuntime(new byte[0], current))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("Drain Native runtime");
+                assertThat(NativeRuntime.activeAllocationListener()).isSameAs(current);
+                previous = current;
+                assertThatThrownBy(NativeRuntime::finalizeNativeProcess)
+                        .isInstanceOf(JniCallException.class).hasMessageContaining("must shut down");
+            }
+            assertThat(NativeRuntime.isInitialized()).isFalse();
+            assertThatThrownBy(NativeRuntime::activeAllocationListener).isInstanceOf(IllegalStateException.class);
+            NativeRuntime.shutdownNativeRuntime();
+            AllocationListener retired = previous;
+            assertThatThrownBy(() -> NativeRuntime.initNativeRuntime(new byte[] {(byte) 0x80}, retired))
+                    .isInstanceOf(JniCallException.class).hasMessageContaining("Invalid canonical v2 RuntimeInitConfig");
+            assertThat(NativeRuntime.isInitialized()).isFalse();
+        }
+    }
+
     @Test
     void actualNativeConfigRejectionRollsBackBeforeWorkerCanClaimNoOwner() throws Exception {
         try (var fixture = new ActualNativeTaskFixture()) {

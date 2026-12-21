@@ -72,6 +72,7 @@ import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
 import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.LegacyMd5Plugin;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -140,7 +141,15 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     @Test
     void survivesRestartFencesRetriesDetectsCorruptionAndCleansOrphans() throws Exception {
         Harness first = openHarness();
-        var registration = first.engine.register(registration());
+        var request = registration();
+        byte[] staleDigest = request.getProtocol().getDescriptorSetSha256().toByteArray();
+        staleDigest[0] ^= 1;
+        var stale = request.toBuilder().setProtocol(request.getProtocol().toBuilder()
+                .setDescriptorSetSha256(ByteString.copyFrom(staleDigest))).build();
+        assertThatThrownBy(() -> first.engine.register(stale))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Shuffle registration protocol differs from the service deployment");
+        var registration = first.engine.register(request);
         String shuffleId = registration.getShuffleId();
         var emptyCommit = first.engine.commit(CommitProducerAttemptRequest.newBuilder()
                 .setShuffleId(shuffleId).setProducerAttempt(attempt(0, 5))
@@ -487,6 +496,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                     .singleElement().satisfies(version -> assertThat(version.versionId()).isEqualTo(held));
 
             client.putObjectLegalHold(request -> request.bucket(bucket).key(prefix + "held").versionId(held)
+                    .overrideConfiguration(config -> config.addPlugin(LegacyMd5Plugin.create()))
                     .legalHold(hold -> hold.status(ObjectLockLegalHoldStatus.OFF)));
             var recovered = new ShuffleCleanupCoordinator(store, storage,
                     Clock.offset(Clock.systemUTC(), Duration.ofHours(1)));

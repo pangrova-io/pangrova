@@ -89,6 +89,11 @@ class JniLocalFrameGuard {
 // Package: org.pangrova.worker.jni
 extern "C" {
 
+JNIEXPORT jobjectArray JNICALL
+Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate0(
+    JNIEnv*, jclass, jbyteArray, jbyteArray, jobjectArray, jobjectArray, jobjectArray,
+    jlongArray, jlong, jlong);
+
 JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeInitInternal(
     JNIEnv* env, jclass clazz, jbyteArray configProto, jobject allocationListener);
@@ -119,6 +124,14 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithTrace0(
 JNIEXPORT jlong JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithTraceContext0(
     JNIEnv* env, jclass clazz, jbyteArray taskRequestProto, jstring traceId, jstring spanId);
+
+JNIEXPORT jlong JNICALL
+Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithMultipartControl0(
+    JNIEnv* env, jclass clazz, jbyteArray taskRequestProto, jstring traceId, jstring spanId, jobject callbacks);
+
+JNIEXPORT jlong JNICALL
+Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithOrdinaryFileControl0(
+    JNIEnv* env, jclass clazz, jbyteArray taskRequestProto, jstring traceId, jstring spanId, jobject callbacks);
 
 JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeStartTask0(

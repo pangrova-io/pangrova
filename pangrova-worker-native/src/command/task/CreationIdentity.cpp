@@ -71,9 +71,14 @@ protocol::v2::ExecutorCreationRecoveryRequest creationIdentity(protocol::v2::Tas
   const bool hadCopy = request.has_worker_local_copy_input();
   if (hadCopy) copy.Swap(request.mutable_worker_local_copy_input());
   request.clear_worker_local_copy_input();
+  protocol::v2::WorkerLocalRetainedFile retained;
+  const bool hadRetained = request.has_worker_local_retained_file();
+  if (hadRetained) retained.Swap(request.mutable_worker_local_retained_file());
+  request.clear_worker_local_retained_file();
   auto restore = folly::makeGuard([&] {
     bindings.Swap(request.mutable_worker_local_storage_bindings());
     if (hadCopy) copy.Swap(request.mutable_worker_local_copy_input());
+    if (hadRetained) retained.Swap(request.mutable_worker_local_retained_file());
   });
   RequestDigestStream stream;
   {

@@ -290,6 +290,7 @@ public record IcebergSplit(
                 .setDataSequenceNumber(df.dataSequenceNumber());
 
         builder.addAllEqualityFields(df.equalityFields());
+        builder.addAllEqualityFieldIds(df.equalityFieldIds());
 
         if (!df.dvFilePath().isEmpty()) {
             builder.setDeletionVectorLocation(df.dvFilePath());

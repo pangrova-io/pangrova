@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "indexing/index/FileIndexFilter.h"
@@ -219,7 +220,8 @@ TEST(SplitBlockBloomFilterTest, NativeReadsJavaWrittenSbbf_InsertedValuesFound) 
   std::vector<std::string> insertedValues = {
       "alpha", "beta", "gamma", "delta", "customer_001", "order_100"};
 
-  std::string sbbfBytes = buildSbbfBytes(4, insertedValues);
+  const std::string envelope = "head" + buildSbbfBytes(4, insertedValues) + "tail";
+  const auto sbbfBytes = std::string_view(envelope).substr(4, envelope.size() - 8);
 
   // All inserted values must be found (no false negatives).
   for (const auto& value : insertedValues) {

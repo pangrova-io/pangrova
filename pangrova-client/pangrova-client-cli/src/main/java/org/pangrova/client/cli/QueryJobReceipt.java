@@ -21,29 +21,38 @@ import java.util.UUID;
 /** Private persisted submission evidence. Never render receipt content or its signed route/result tickets. */
 final class QueryJobReceipt {
     static final int MAX_BYTES = 1024 * 1024;
+    private static final int MAX_ROUTE_LENGTH = 4096;
     private static final int RECEIPT_VERSION = 1;
     private static final String UNKNOWN = "SUBMISSION_UNCONFIRMED";
     private static final String ACCEPTED = "ACCEPTED";
+    private static final String SQL_DIGEST = "sql_sha256";
+    private static final String MERGE_DIGEST = "history_merge_sha256";
 
     private QueryJobReceipt() {}
 
     static String intent(String key, String sqlSha256) throws IOException {
-        return encode(UNKNOWN, key, sqlSha256, null, Consumption.notStarted());
+        return encode(UNKNOWN, key, SQL_DIGEST, sqlSha256, null, Consumption.notStarted());
     }
 
     static String accepted(String key, String sqlSha256, SubmitQueryResponse response) throws IOException {
         requireOwner(response);
-        return encode(ACCEPTED, key, sqlSha256, response, Consumption.notStarted());
+        return encode(ACCEPTED, key, SQL_DIGEST, sqlSha256, response, Consumption.notStarted());
     }
 
-    private static String encode(String phase, String key, String sqlSha256, SubmitQueryResponse response,
-            Consumption consumption) throws IOException {
-        requireIntent(key, sqlSha256);
+    static String merge(String key, String digest, SubmitQueryResponse response) throws IOException {
+        if (response != null) requireMergeOwner(response);
+        return encode(response == null ? UNKNOWN : ACCEPTED, key, MERGE_DIGEST, digest,
+                response, Consumption.notStarted());
+    }
+
+    private static String encode(String phase, String key, String digestName, String digest,
+            SubmitQueryResponse response, Consumption consumption) throws IOException {
+        requireIntent(key, digest);
         var fields = new LinkedHashMap<String, Object>();
         fields.put("receipt_version", RECEIPT_VERSION);
         fields.put("phase", phase);
         fields.put("idempotency_key", key);
-        fields.put("sql_sha256", sqlSha256);
+        fields.put(digestName, digest);
         fields.put("submission", response);
         fields.put("result_consumption", consumption.wire());
         String json;
@@ -65,8 +74,9 @@ final class QueryJobReceipt {
             var mapper = JsonMapperFactory.create().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
             JsonNode root = readRoot(mapper, json);
             String key = root.path("idempotency_key").textValue();
-            String sqlSha256 = root.path("sql_sha256").textValue();
-            requireIntent(key, sqlSha256);
+            boolean merge = root.has(MERGE_DIGEST);
+            String digest = root.path(merge ? MERGE_DIGEST : SQL_DIGEST).textValue();
+            requireIntent(key, digest);
             var result = Consumption.read(root.get("result_consumption"));
             if (UNKNOWN.equals(root.path("phase").textValue()) && root.get("submission").isNull()) {
                 if (result.state() != QueryJobResultState.NOT_STARTED) throw invalid();
@@ -75,7 +85,11 @@ final class QueryJobReceipt {
             }
             if (!ACCEPTED.equals(root.path("phase").textValue())) throw invalid();
             SubmitQueryResponse response = readSubmission(mapper, root.get("submission"));
-            return new Evidence(key, sqlSha256, response, result);
+            if (merge) {
+                requireMergeOwner(response);
+                if (result.state() != QueryJobResultState.NOT_STARTED) throw invalid();
+            }
+            return new Evidence(key, digest, response, result, merge);
         } catch (IOException | IllegalArgumentException malformed) {
             throw invalid();
         }
@@ -103,24 +117,26 @@ final class QueryJobReceipt {
         return response;
     }
 
-    record Evidence(String key, String sqlSha256, SubmitQueryResponse submission, Consumption consumption) {
+    record Evidence(String key, String digest, SubmitQueryResponse submission, Consumption consumption,
+            boolean historyMerge) {
         Evidence claim(Path output, Path draft) {
             requireUnclaimed();
-            return new Evidence(key, sqlSha256, submission, Consumption.claim(output, draft));
+            return new Evidence(key, digest, submission, Consumption.claim(output, draft), false);
         }
 
         Evidence noResult() {
             requireUnclaimed();
-            return new Evidence(key, sqlSha256, submission, Consumption.noResult());
+            return new Evidence(key, digest, submission, Consumption.noResult(), false);
         }
 
         Evidence complete(long rows, long bytes, String sha256) {
             if (consumption.state() != QueryJobResultState.CLAIM_UNCONFIRMED) throw invalid();
-            return new Evidence(key, sqlSha256, submission, Consumption.complete(
-                    consumption.outputPath(), rows, bytes, sha256));
+            return new Evidence(key, digest, submission, Consumption.complete(
+                    consumption.outputPath(), rows, bytes, sha256), false);
         }
 
         void requireUnclaimed() {
+            if (historyMerge) throw new IllegalStateException("History merge has no result. Use status or await");
             if (consumption.state() != QueryJobResultState.NOT_STARTED) {
                 throw new IllegalStateException(
                         "Query result already claimed or completed; never replay automatically");
@@ -129,7 +145,8 @@ final class QueryJobReceipt {
 
         String encode() throws IOException {
             requireOwner(submission);
-            return QueryJobReceipt.encode(ACCEPTED, key, sqlSha256, submission, consumption);
+            return historyMerge ? merge(key, digest, submission)
+                    : QueryJobReceipt.encode(ACCEPTED, key, SQL_DIGEST, digest, submission, consumption);
         }
     }
 
@@ -224,6 +241,17 @@ final class QueryJobReceipt {
     private static void requireIntent(String key, String sqlSha256) {
         SqlSessionIdempotencyKeys.requireValid(key);
         if (!Sha256Digests.isSha256Hex(sqlSha256)) throw invalid();
+    }
+
+    private static void requireMergeOwner(SubmitQueryResponse response) {
+        requireOwner(response);
+        String ticket = response.ownerEndpoint().routeTicket();
+        if (ticket == null || ticket.isEmpty() || ticket.length() > MAX_ROUTE_LENGTH
+                || !ticket.chars().allMatch(c -> c >= '!' && c <= '~')
+                || !"QUEUED".equals(response.state()) || !response.columnNames().isEmpty()
+                || response.resultDisposition() != org.pangrova.common.enums.ResultDisposition.PENDING) {
+            throw invalid();
+        }
     }
 
     private static void requireOwner(SubmitQueryResponse response) {

@@ -161,6 +161,7 @@ TEST_F(VeloxPlanConverterTest, DistinctReadEmitNarrowsTheAssignedScanAndKeepsBas
   expectLogicalOutputField(converter, output, 1, "id");
   auto handle = std::dynamic_pointer_cast<const PangrovaTableHandle>(scan->tableHandle());
   ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->name(), "catalog.schema.orders");
   EXPECT_EQ(handle->scanSchema()->names(),
       (std::vector<std::string>{"order_id", "customer_id", "status"}));
 }
@@ -392,6 +393,50 @@ TEST_F(VeloxPlanConverterTest, GovernedAiExpressionConsumesExactBinding) {
   EXPECT_NO_THROW(nullable_output_converter.convert(
       {bytes.begin(), bytes.end()}, {},
       {{nullable_model_output.plan_node_id(), nullable_model_output}}));
+
+  // CASE derives its result type from the first THEN. That conversion must
+  // consume the binding exactly once even with further WHEN branches.
+  const auto invocation_expr = project->expressions(0);
+  auto* conditional = project->mutable_expressions(0)->mutable_if_then();
+  auto* first = conditional->add_ifs();
+  first->mutable_if_()->mutable_literal()->set_boolean(true);
+  *first->mutable_then() = invocation_expr;
+  auto* second = conditional->add_ifs();
+  second->mutable_if_()->mutable_literal()->set_boolean(false);
+  second->mutable_then()->mutable_literal()->set_string("other");
+  conditional->mutable_else_()->mutable_literal()->set_string("kept");
+  ASSERT_TRUE(pangrova::test::canonicalTestPlan(plan).SerializeToString(&bytes));
+  VeloxPlanConverter case_converter(converter_registry);
+  auto case_result = case_converter.convert(
+      {bytes.begin(), bytes.end()}, {}, {{binding.plan_node_id(), binding}});
+  ASSERT_NE(case_result, nullptr);
+  ASSERT_EQ(case_result->sources().size(), 1);
+  auto case_project = std::dynamic_pointer_cast<const facebook::velox::core::ProjectNode>(
+      case_result->sources().front());
+  ASSERT_NE(case_project, nullptr);
+  ASSERT_EQ(case_project->projections().size(), 2);
+  auto outer = std::dynamic_pointer_cast<const facebook::velox::core::CallTypedExpr>(
+      case_project->projections()[1]);
+  ASSERT_NE(outer, nullptr);
+  ASSERT_EQ(outer->name(), "if");
+  ASSERT_EQ(outer->inputs().size(), 3);
+  auto selected = std::dynamic_pointer_cast<const facebook::velox::core::CallTypedExpr>(
+      outer->inputs()[1]);
+  ASSERT_NE(selected, nullptr);
+  EXPECT_EQ(selected->name(), "ai_complete");
+
+  // A second physical occurrence is still a duplicate, even in a dead arm.
+  *second->mutable_then() = invocation_expr;
+  ASSERT_TRUE(pangrova::test::canonicalTestPlan(plan).SerializeToString(&bytes));
+  VeloxPlanConverter duplicate_converter(converter_registry);
+  try {
+    duplicate_converter.convert(
+        {bytes.begin(), bytes.end()}, {}, {{binding.plan_node_id(), binding}});
+    FAIL() << "Two governed calls shared a single binding";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string(error.what()).find(
+        "OperatorBinding is referenced more than once: ai-invoke-1"), std::string::npos);
+  }
 }
 
 TEST_F(VeloxPlanConverterTest, GovernedAiEmbedCarriesExactVectorDimension) {

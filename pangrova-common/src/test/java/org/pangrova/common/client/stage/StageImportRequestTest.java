@@ -34,6 +34,23 @@ class StageImportRequestTest {
     }
 
     @Test
+    void exactReplayCannotSubstituteAnotherVersionAtTheSamePathAndLength() throws Exception {
+        var json = JsonMapperFactory.create();
+        var oldSelection = StageSourceSelection.expectedExact(
+                List.of(new StageSourceSelection.Source("a.jpg", "original-version", 5L)));
+        var newSelection = StageSourceSelection.expectedExact(
+                List.of(new StageSourceSelection.Source("a.jpg", "successor-version", 5L)));
+        var request = new StageImportRequest(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), oldSelection);
+        var successor = new StageImportRequest(request.importId(), request.stageId(), request.destinationTableId(),
+                newSelection);
+        var reopened = json.readValue(json.writeValueAsBytes(request), StageImportRequest.class);
+        var reopenedSuccessor = json.readValue(json.writeValueAsBytes(successor), StageImportRequest.class);
+        assertThat(reopened).isEqualTo(request);
+        assertThat(reopenedSuccessor).isEqualTo(successor);
+        assertThat(reopened.selection()).isNotEqualTo(reopenedSuccessor.selection());
+    }
+
+    @Test
     void rejectsNonCanonicalRequestsBeforeSubmission() {
         var json = JsonMapperFactory.create();
         var request = new StageImportRequest(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),

@@ -18,6 +18,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class QualityRuleEvaluationTest {
 
+    private static final QualityExecutionIdentity OWNER =
+            new QualityExecutionIdentity("quality-test-user", "quality-test-tenant");
+    private static final GovernanceStatementHandler.RuleScope SCOPE = new GovernanceStatementHandler.RuleScope(
+            "catalog", "schema", "orders", java.util.UUID.randomUUID(), OWNER);
+
     private InMemoryQualityRuleStore ruleStore;
     private DataQualityAlerter alerter;
 
@@ -34,11 +39,11 @@ class QualityRuleEvaluationTest {
 
         QualityRuleExecutor executor = r -> new QualityCheckResult(
                 0, r.ruleId(), r.ruleName(), r.tableName(),
-                r.severity(), Instant.now(), true, 50, 0, 5, null, null);
+                r.severity(), Instant.now(), true, 50, 0, 5, null, r.tableId());
 
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        List<QualityCheckResult> results = service.handleRunCheck("catalog", "schema", "orders");
+        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE, executor);
 
         assertThat(results).hasSize(2);
         assertThat(results).allMatch(QualityCheckResult::passed);
@@ -52,11 +57,11 @@ class QualityRuleEvaluationTest {
         QualityRuleExecutor executor = r -> new QualityCheckResult(
                 0, r.ruleId(), r.ruleName(), r.tableName(),
                 r.severity(), Instant.now(), false, 1000, 42, 15,
-                "42 rows have non-positive amount", null);
+                "42 rows have non-positive amount", r.tableId());
 
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        List<QualityCheckResult> results = service.handleRunCheck("catalog", "schema", "orders");
+        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE, executor);
 
         assertThat(results).hasSize(1);
         QualityCheckResult result = results.get(0);
@@ -72,11 +77,11 @@ class QualityRuleEvaluationTest {
 
         QualityRuleExecutor executor = r -> new QualityCheckResult(
                 0, r.ruleId(), r.ruleName(), r.tableName(),
-                r.severity(), Instant.now(), true, 200, 0, 3, null, null);
+                r.severity(), Instant.now(), true, 200, 0, 3, null, r.tableId());
 
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        QualityCheckResult result = service.handleRunRule(42).orElseThrow();
+        QualityCheckResult result = service.handleRunRule(ruleStore.getRule(42).orElseThrow(), executor).orElseThrow();
 
         assertThat(result.ruleName()).isEqualTo("specific_rule");
         assertThat(result.passed()).isTrue();
@@ -88,7 +93,7 @@ class QualityRuleEvaluationTest {
         QualityRuleExecutor executor = r -> { throw new AssertionError("should not be called"); };
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        assertThat(service.handleRunRule(999)).isEmpty();
+        assertThat(service.handleRunRule(rule(999, "absent", "col > 0"), executor)).isEmpty();
     }
 
     @Test
@@ -98,15 +103,15 @@ class QualityRuleEvaluationTest {
                 2, "disabled_rule", "catalog", "schema", "orders",
                 "col IS NOT NULL", Severity.WARNING, "msg", false, null,
                 Instant.now(), Instant.now(),
-                new QualityExecutionIdentity("quality-test-user", "quality-test-tenant"), null));
+                OWNER, SCOPE.tableId()));
 
         QualityRuleExecutor executor = r -> new QualityCheckResult(
                 0, r.ruleId(), r.ruleName(), r.tableName(),
-                r.severity(), Instant.now(), true, 10, 0, 1, null, null);
+                r.severity(), Instant.now(), true, 10, 0, 1, null, r.tableId());
 
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        List<QualityCheckResult> results = service.handleRunCheck("catalog", "schema", "orders");
+        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE, executor);
 
         assertThat(results).hasSize(1);
         assertThat(results.get(0).ruleName()).isEqualTo("enabled_rule");
@@ -117,7 +122,7 @@ class QualityRuleEvaluationTest {
         QualityRuleExecutor executor = r -> { throw new AssertionError("should not be called"); };
         var service = new GovernanceStatementHandler(ruleStore, executor, alerter);
 
-        List<QualityCheckResult> results = service.handleRunCheck("catalog", "schema", "empty_table");
+        List<QualityCheckResult> results = service.handleRunCheck(() -> SCOPE, executor);
 
         assertThat(results).isEmpty();
     }
@@ -126,6 +131,6 @@ class QualityRuleEvaluationTest {
         return new DataQualityRule(id, name, "catalog", "schema", "orders",
                 expression, Severity.WARNING, "msg", true, null,
                 Instant.now(), Instant.now(),
-                new QualityExecutionIdentity("quality-test-user", "quality-test-tenant"), null);
+                OWNER, SCOPE.tableId());
     }
 }

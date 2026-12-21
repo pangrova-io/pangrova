@@ -100,10 +100,7 @@ class WorkerRecoveryRoutingTest {
     }
 
     private static WorkerInfo worker(int port, WorkerExecutionIdentity identity) {
-        return new WorkerInfo("replacement-worker", "localhost", port, 0, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, 1024L,
-                Instant.now(), 0.0, null, 2, null, List.of(), null,
-                TestWorkerInfoBuilder.canonicalInventory(), identity);
+        return new WorkerInfo("replacement-worker", "localhost", port, 0, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, 1024L, Instant.now(), 0.0, null, 2, null, List.of(), null, TestWorkerInfoBuilder.canonicalInventory(), 0, identity);
     }
 
     private static SubmitTaskRequest request(WorkerExecutionIdentity identity) {

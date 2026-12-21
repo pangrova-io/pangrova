@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.compaction.WorkerCompactionSource;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -153,6 +154,19 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Exact generated-value provenance of an already admitted selection. Existing
+     * format-proven schema/owner evidence is reusable without another source
+     * lookup; a qualified format may observe additional physical metadata
+     * separately from its original declaration.
+     */
+    default Optional<org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence> generatedValueReadEvidence(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        return selected.schemaIdentity().flatMap(schema -> selected.physicalOwner().map(owner ->
+                new org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence(schema, owner)
+                        .requireSelection(selected)));
+    }
+
+    /**
      * Validates the selected source before enumerating splits, including an empty view.
      * The default has no snapshot evidence to validate; native readability remains
      * the connector's split-manager capability, not an inference from statistics.
@@ -181,6 +195,24 @@ public interface ConnectorMetadata
      * @return the table statistics, never null
      */
     TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table);
+
+    /**
+     * Whether this metadata supports automatic physical retirement of materialization generations.
+     * Read retention or support for ordinary user DROP does not qualify.
+     */
+    default boolean supportsAutomaticMaterializationRetirement() {
+        return false;
+    }
+
+    /**
+     * Rechecks the exact allocation in the format owner immediately before physical retirement.
+     * An absent snapshot requires a pristine allocation with no previous metadata or data history.
+     */
+    default void retireMaterializationOutput(ConnectorSession session, ConnectorTableHandle table,
+            TableIdentity allocation, java.util.OptionalLong snapshot) {
+        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                "Connector cannot retire an exact materialization output");
+    }
 
     // --- Write operations inherited from ConnectorWriteMetadata ---
     // createTable, beginInsert, beginDelete, supportsTargetedDelete,
@@ -415,41 +447,40 @@ public interface ConnectorMetadata
      * Returns the consolidated index support interface for this connector.
      *
      * <p>Connectors that support Pangrova's independent indexing layer override
-     * this to return their {@link org.pangrova.connector.api.index.ConnectorIndexCapabilities}
+     * this to return their {@link org.pangrova.connector.api.metadata.ConnectorIndexCapabilities}
      * implementation, which bundles all index-related capabilities.</p>
      *
      * @return the index support, or empty if not supported
      */
-    default java.util.Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
+    default java.util.Optional<org.pangrova.connector.api.metadata.ConnectorIndexCapabilities> getIndexSupport() {
         return java.util.Optional.empty();
     }
 
-    /** Non-index snapshot retention is bound to the current connector session. */
-    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
-            ConnectorSession session) {
-        return getIndexSupport().flatMap(support -> support.getSnapshotPinProvider());
+    /** Scope independent index operations to the authenticated catalog session. */
+    default java.util.Optional<ConnectorIndexCapabilities> getScopedIndexSupport(ConnectorSession session) {
+        return getIndexSupport();
     }
 
-    /**
-     * Trusted metadata-only Dataset qualification may require a different retained owner authority.
-     * This SPI does not admit a public read, publication, dispatch or physical reclamation.
-     * Ordinary connectors preserve their existing incarnation-fenced retention behavior.
-     */
-    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
-            getRetainedSnapshotQualificationPinProvider(ConnectorSession session) {
+    /** Non-index snapshot retention is bound to the current connector session. */
+    default java.util.Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+            ConnectorSession session) {
+        return getScopedIndexSupport(session).flatMap(ConnectorIndexCapabilities::getSnapshotPinProvider);
+    }
+
+    /** Independent generated-value retention; the existing Dataset/index provider contract is unchanged. */
+    default java.util.Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider>
+            getGeneratedValueSnapshotPinProvider(ConnectorSession session) {
         return getRetainedSnapshotPinProvider(session);
     }
 
     /**
-     * Returns the clustering capability for this connector.
-     *
-     * <p>Connectors that support data recluster (Iceberg RewriteDataFiles,
-     * Paimon CompactAction) override this to return their implementation.</p>
-     *
-     * @return the clustering capability, or empty if not supported
+     * The Dataset lifecycle uses this authority to retain the physical source selected for its enrolled hold.
+     * Dataset publication, source access and read admission are checked independently.
+     * Ordinary connectors preserve their existing incarnation-fenced retention behavior.
      */
-    default java.util.Optional<org.pangrova.connector.api.clustering.ClusteringCapability> getClusteringCapability() {
-        return java.util.Optional.empty();
+    default java.util.Optional<org.pangrova.connector.api.metadata.SnapshotPinProvider>
+            getDatasetSourceHoldPinProvider(ConnectorSession session) {
+        return getRetainedSnapshotPinProvider(session);
     }
 
     /** Binds governed clustering maintenance to the exact selected table. */
@@ -457,6 +488,79 @@ public interface ConnectorMetadata
             ConnectorSession session, ConnectorTableHandle table) {
         return java.util.Optional.empty();
     }
+
+    /**
+     * True if this table has no connector-local compaction path and must execute through the
+     * qualified independent Worker host. This is a routing requirement, not a claim of deployed
+     * Worker support or permission to admit a maintenance run.
+     */
+    default boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
+    /** A separate original-SDK INSERT route requires explicit host deployment qualification. */
+    /** The original SDK MERGE consumes the protected planner's distinct ordered-action batch. */
+    default boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) { return false; }
+
+    /** Complete selection and publication under the protected SQL write authority. */
+    default StableRowDelete.Completion deleteStableRows(ConnectorSession session, ConnectorTableHandle table,
+            StableRowDelete predicate, org.pangrova.connector.api.commit.WriteAuthorizationReceipt authority) {
+        throw new UnsupportedOperationException("Connector has no original stable-row DELETE");
+    }
+
+    /** An exact original SDK DELETE keeps the same publication owner as its matched-row plan. */
+    default boolean supportsOriginalSdkDelete(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
+    default boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
+    /** Only an explicitly qualified original SDK role can allocate a complete replacement. */
+    default boolean supportsOriginalSdkOverwrite(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
+    /**
+     * True if this selected table is a candidate for the independent Worker route.
+     * The exact deployment must still qualify the table, resources and original publication owner.
+     * A candidate that does not require the Worker keeps its existing guarded connector path
+     * when no deployment is qualified.
+     */
+    default boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return requiresQualifiedWorkerCompaction(session, table);
+    }
+
+    /** Selects the original maintenance input without granting an ordinary snapshot read. */
+    default Optional<WorkerCompactionSource> selectWorkerCompactionSource(
+            ConnectorSession session, ConnectorTableHandle table) {
+        if (!supportsQualifiedWorkerCompaction(session, table)) {
+            return Optional.empty();
+        }
+        var version = observeVersion(session, table);
+        return compactionTargetIdentity(session, table).flatMap(identity -> version.map(token ->
+                new WorkerCompactionSource(identity, token, !requiresQualifiedWorkerCompaction(session, table))));
+    }
+
+    /** Resolves the registered maintenance table without granting an ordinary read or mutation. */
+    default ConnectorTableHandle getCompactionTableHandle(ConnectorSession session, SchemaTableName table,
+            String registeredFormat, String registeredTableId, String registeredLocation) {
+        return getTableHandle(session, table);
+    }
+
+    /** Resolves the current target for a maintenance fence, with no reuse across checkpoints. */
+    default Optional<TableIdentity> currentCompactionIdentity(ConnectorSession session, SchemaTableName table,
+            String registeredFormat, String registeredTableId, String registeredLocation) {
+        var handle = getCompactionTableHandle(session, table, registeredFormat, registeredTableId, registeredLocation);
+        return handle == null ? Optional.empty() : compactionTargetIdentity(session, handle);
+    }
+
+    /** Physical identity for an already selected compaction-only handle. */
+    default Optional<TableIdentity> compactionTargetIdentity(ConnectorSession session, ConnectorTableHandle table) {
+        return getTableIdentity(session, table);
+    }
+
 
     /**
      * Returns snapshot-aware metadata for snapshot-diff based incremental indexing
@@ -542,6 +646,18 @@ public interface ConnectorMetadata
             java.util.Map<String, String> arguments) {
         throw new UnsupportedOperationException(
                 "Procedure '" + procedureName + "' is not supported by this connector");
+    }
+
+    /** Retain the original execution deadline and lease check through connector retention planning. */
+    default java.util.List<org.pangrova.types.value.TypedRow> executeRetention(
+            ConnectorSession session, String procedureName, java.util.Map<String, String> arguments,
+            ConnectorMaintenanceRun run, Runnable requireAuthority) {
+        if (!"expire_snapshots".equals(procedureName) && !"remove_orphan_files".equals(procedureName)) {
+            throw new IllegalArgumentException("Expected an admitted retention procedure");
+        }
+        java.util.Objects.requireNonNull(run);
+        requireAuthority.run();
+        return executeProcedure(session, procedureName, arguments);
     }
 
     /** Runs compaction using the admitted maintenance run when supported by the catalog. */

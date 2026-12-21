@@ -7,6 +7,7 @@ import java.util.Objects;
 import java.util.Optional;
 import javax.sql.DataSource;
 import org.pangrova.metadata.api.cache.MetadataCache;
+import org.pangrova.metadata.api.cache.CatalogInvalidationListener;
 import org.pangrova.persistence.catalog.postgresql.invalidation.PostgresInvalidationPoller;
 
 import org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry;
@@ -33,10 +34,11 @@ final class CoordinatorInvalidationProgress implements InvalidationProgressRegis
 
     static PostgresInvalidationPoller createPoller(
             DataSource source, MetadataCache cache,
-            CoordinatorRegistry registry, CoordinatorDeploymentRole role, String coordinatorId) {
+            CoordinatorRegistry registry, CoordinatorDeploymentRole role, String coordinatorId,
+            CatalogInvalidationListener catalogListener) {
         var progress = new CoordinatorInvalidationProgress(registry, DEFAULT_LIVENESS_WINDOW);
         return new PostgresInvalidationPoller(source, cache, progress,
-                role.isQuery() ? Optional.of(coordinatorId) : Optional.empty());
+                role.isQuery() ? Optional.of(coordinatorId) : Optional.empty(), catalogListener);
     }
 
     @Override

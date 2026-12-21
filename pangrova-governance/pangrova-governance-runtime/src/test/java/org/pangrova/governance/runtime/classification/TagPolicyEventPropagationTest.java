@@ -48,7 +48,7 @@ class TagPolicyEventPropagationTest {
         CronScheduler scheduler = new CronScheduler(handler);
 
         wiring = new GovernanceContext(new GovernanceDeps(
-                emitter, handler, securityPolicy, scheduler, ruleStore, new org.pangrova.governance.runtime.classification.ColumnTagService(
+                emitter, handler, securityPolicy, scheduler, new org.pangrova.governance.runtime.classification.ColumnTagService(
                         table -> tagTableIdentities.computeIfAbsent(table, ignored -> java.util.UUID.randomUUID()))));
         wiring.initialize();
     }

@@ -14,17 +14,15 @@ import java.util.Set;
 /** Detached query audit and telemetry observation with an immutable, lossless diagnostic document. */
 public final class QueryProfileSnapshot {
     private static final Set<String> FIELDS = Set.of("queryId", "sql", "success", "attempts",
-            "timing", "memory", "telemetryAvailable", "executionGraph");
-    private static final Set<String> TIMING_FIELDS = Set.of("totalWallMs", "totalCpuMs", "inputRows", "outputRows");
-    private static final Set<String> MEMORY_FIELDS = Set.of("peakMemoryBytes", "spilledBytes", "inputBytes",
-            "outputBytes", "shuffleReadBytes", "shuffleWriteBytes");
+            "totals", "telemetryAvailable", "executionGraph");
+    private static final Set<String> TOTALS_FIELDS = Set.of(
+            "wallTimeMs", "nativeCpuTimeMs", "nativeSpilledBytes", "outputRows");
 
     private final String queryId;
     private final QueryProfileSource source;
     private final boolean success;
     private final boolean telemetryAvailable;
-    private final Timing timing;
-    private final Memory memory;
+    private final Totals totals;
     private final List<Map<String, Object>> taskAttempts;
     private final Map<String, Object> document;
 
@@ -40,8 +38,7 @@ public final class QueryProfileSnapshot {
         this.source = Objects.requireNonNull(source);
         this.success = node.get("success").booleanValue();
         this.telemetryAvailable = node.get("telemetryAvailable").booleanValue();
-        this.timing = parseTiming(node.get("timing"));
-        this.memory = parseMemory(node.get("memory"));
+        this.totals = parseTotals(node.get("totals"));
         var attempts = new ArrayList<Map<String, Object>>();
         for (JsonNode attempt : node.get("attempts")) {
             if (!attempt.isObject()) throw invalid();
@@ -69,11 +66,11 @@ public final class QueryProfileSnapshot {
     /** Whether the server retained any measured task-attempt telemetry. */
     public boolean telemetryAvailable() { return telemetryAvailable; }
 
-    /** Exact audit timing and row counters. */
-    public Timing timing() { return timing; }
-
-    /** Exact audit memory and I/O counters. */
-    public Memory memory() { return memory; }
+    /**
+     * Query totals the Coordinator proved. A null counter means the server never measured that quantity for
+     * this query, and the Native counters cover only the attempt telemetry the server retained.
+     */
+    public Totals totals() { return totals; }
 
     /** The recorded attempts and their complete immutable diagnostics, in server order. */
     public List<Map<String, Object>> taskAttempts() { return taskAttempts; }
@@ -85,24 +82,16 @@ public final class QueryProfileSnapshot {
      */
     public Map<String, Object> document() { return document; }
 
-    /** Query audit timing; these values do not assert physical drain or wall time across parallel operators. */
-    public record Timing(long totalWallMs, long totalCpuMs, long inputRows, long outputRows) {}
+    /**
+     * Proven query totals. Wall time is always measured; a null Native counter means the server retained no
+     * telemetry for it, which is distinct from a measured zero.
+     */
+    public record Totals(long wallTimeMs, Long nativeCpuTimeMs, Long nativeSpilledBytes, Long outputRows) {}
 
-    /** Query audit memory and I/O counters in bytes. */
-    public record Memory(long peakMemoryBytes, long spilledBytes, long inputBytes, long outputBytes,
-            long shuffleReadBytes, long shuffleWriteBytes) {}
-
-    private static Timing parseTiming(JsonNode node) {
-        requireFields(node, TIMING_FIELDS);
-        return new Timing(exactLong(node.get("totalWallMs")), exactLong(node.get("totalCpuMs")),
-                exactLong(node.get("inputRows")), exactLong(node.get("outputRows")));
-    }
-
-    private static Memory parseMemory(JsonNode node) {
-        requireFields(node, MEMORY_FIELDS);
-        return new Memory(exactLong(node.get("peakMemoryBytes")), exactLong(node.get("spilledBytes")),
-                exactLong(node.get("inputBytes")), exactLong(node.get("outputBytes")),
-                exactLong(node.get("shuffleReadBytes")), exactLong(node.get("shuffleWriteBytes")));
+    private static Totals parseTotals(JsonNode node) {
+        requireFields(node, TOTALS_FIELDS);
+        return new Totals(exactLong(node.get("wallTimeMs")), nullableLong(node.get("nativeCpuTimeMs")),
+                nullableLong(node.get("nativeSpilledBytes")), nullableLong(node.get("outputRows")));
     }
 
     private static boolean optionalText(JsonNode node) {
@@ -116,6 +105,11 @@ public final class QueryProfileSnapshot {
     private static long exactLong(JsonNode node) {
         if (!node.isIntegralNumber() || !node.canConvertToLong()) throw invalid();
         return node.longValue();
+    }
+
+    private static Long nullableLong(JsonNode node) {
+        if (node.isNull()) return null;
+        return Long.valueOf(exactLong(node));
     }
 
     private static void requireFields(JsonNode node, Set<String> expected) {

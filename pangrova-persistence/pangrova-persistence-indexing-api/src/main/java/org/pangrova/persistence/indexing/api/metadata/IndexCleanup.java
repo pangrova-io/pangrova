@@ -2,8 +2,10 @@ package org.pangrova.persistence.indexing.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.indexing.api.enums.IndexState;
+import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -13,9 +15,19 @@ public interface IndexCleanup {
     /** Permanently deletes a dropped descriptor only after mappings and pending retirements have drained. */
     void purgeIndex(String indexId);
 
-    /** Atomically retires all observed files under the exact dropped descriptor fence. */
-    default boolean retireDroppedIndexMappings(String indexId, Instant expectedUpdatedAt, int expectedGeneration) {
+    /** Retires one bounded page under the exact dropped descriptor fence. */
+    default DroppedMappingRetirement retireDroppedIndexMappingPage(String indexId, Instant expectedUpdatedAt,
+            int expectedGeneration, int limit) {
         throw new UnsupportedOperationException("Durable dropped index mapping retirement is required");
+    }
+
+    record DroppedMappingRetirement(MappingRetirementState state, int retiredCount) {
+        public DroppedMappingRetirement {
+            java.util.Objects.requireNonNull(state, "state");
+            if (retiredCount < 0 || (state == MappingRetirementState.FENCE_CHANGED && retiredCount != 0)) {
+                throw new IllegalArgumentException("Invalid dropped mapping retirement");
+            }
+        }
     }
 
     /** Removes a single file mapping. */
@@ -56,6 +68,86 @@ public interface IndexCleanup {
         throw new UnsupportedOperationException("Durable mapped artifact retirement is required");
     }
 
+    /** Native generation evidence must be resolved before releasing source pins or purging metadata. */
+    default boolean hasPendingNativeGenerationRetirement(String indexId) {
+        return true; // A store without a Native retirement authority cannot admit purge.
+    }
+
+    /** Bounded discovery within the installed tenant; the original owner must claim and recheck before I/O. */
+    default List<NativeRetiredPublication> pollNativeRetiredPublications(String tenantId, Instant cutoff, int limit) {
+        return List.of();
+    }
+
+    record NativeRetiredPublication(String tenantId, String indexId, int generation, String pinOwner,
+            String jobId, String sourceId, String snapshot, String manifestSha256) {
+        public NativeRetiredPublication {
+            if (java.util.stream.Stream.of(tenantId, indexId, pinOwner, jobId, sourceId, snapshot)
+                    .anyMatch(value -> value == null || value.isBlank())
+                    || generation < 0 || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(manifestSha256)) {
+                throw new IllegalArgumentException("Incomplete retired Native index publication");
+            }
+        }
+    }
+
+    /** Reserve one bounded retry window on the existing source pin, without releasing it. */
+    default boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication, Runnable requireCurrent) {
+        return false;
+    }
+
+    /** Empty Optional means the original retirement is not currently eligible. */
+    default Optional<List<NativeRetiredOutput>> readPendingNativeOutputs(NativeRetiredPublication publication,
+            int limit, Runnable requireCurrent) {
+        return Optional.empty();
+    }
+
+    /** Record a complete current page; no provider access takes place in the database transaction. */
+    default boolean recordNativeOutputAbsence(NativeRetiredPublication publication, int limit,
+            List<NativeOutputAbsence> observations, Instant now, Runnable requireCurrent) {
+        return false;
+    }
+
+    /** Seal only the original finished job; snapshot release remains a distinct operation. */
+    default boolean sealNativeRetirement(NativeRetiredPublication publication, Instant now, Runnable requireCurrent) {
+        return false;
+    }
+
+    record NativeOutputCursor(String pageId, String objectId) {
+        private static final int MAX_COORDINATE_LENGTH = 255;
+
+        public NativeOutputCursor {
+            if (java.util.stream.Stream.of(pageId, objectId)
+                    .anyMatch(value -> value == null || value.isBlank() || value.length() > MAX_COORDINATE_LENGTH)) {
+                throw new IllegalArgumentException("Invalid Native index output cursor");
+            }
+        }
+    }
+
+    record NativeRetiredOutput(NativeOutputCursor cursor, String opaqueUri, String checksumSha256,
+            org.pangrova.common.file.ExactObjectRevision revision) {
+        public NativeRetiredOutput {
+            java.util.Objects.requireNonNull(cursor);
+            java.util.Objects.requireNonNull(opaqueUri);
+            java.util.Objects.requireNonNull(revision);
+            if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(checksumSha256)) {
+                throw new IllegalArgumentException("Original Native index output checksum is missing");
+            }
+        }
+    }
+
+    record NativeOutputAbsence(NativeRetiredPublication publication, NativeRetiredOutput output,
+            org.pangrova.common.file.ExactObjectReclaimEvidence evidence) {
+        public NativeOutputAbsence {
+            java.util.Objects.requireNonNull(publication);
+            java.util.Objects.requireNonNull(output);
+            java.util.Objects.requireNonNull(evidence);
+            if (!output.revision().equals(evidence.revision())
+                    || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                            output.checksumSha256(), evidence.checksumSha256())) {
+                throw new IllegalArgumentException("Retirement observation differs from the original Native output");
+            }
+        }
+    }
+
     default boolean hasPendingMappedArtifactRetirements(String indexId) {
         return false;
     }
@@ -63,18 +155,29 @@ public interface IndexCleanup {
     /** Marks mappings as orphaned for GC cleanup. */
     void markOrphanedByDataFiles(String indexId, List<String> dataFilePaths);
 
-    /** Returns mappings where lastVerifiedAt is older than the threshold. */
-    List<IndexFileMapping> listStaleFileMappings(long olderThanMillis);
-
     /**
-     * Returns mappings where lastVerifiedAt is older than the threshold
-     * and createdAt is before the given cutoff. This prevents GC from
-     * deleting recently-created mappings that may still be in-flight.
+     * Loads one bounded primary-key window, returning the stale candidates
+     * and the last visited ID even when all visited rows are ineligible.
      */
-    default List<IndexFileMapping> listStaleFileMappings(long olderThanMillis, Instant createdBefore) {
-        return listStaleFileMappings(olderThanMillis).stream()
-                .filter(mapping -> mapping.createdAt().isBefore(createdBefore))
-                .toList();
+    default StaleMappingPage loadStaleMappingPage(long olderThanMillis, Instant createdBefore, int limit) {
+        throw new UnsupportedOperationException("Durable stale mapping scans are unavailable");
+    }
+
+    /** Advances the durable scan only after handling the page; false indicates earlier advancement. */
+    default boolean completeStaleMappingPage(StaleMappingPage page) {
+        throw new UnsupportedOperationException("Durable stale mapping scans are unavailable");
+    }
+
+    record StaleMappingPage(long revision, long upperMappingId, long lastVisitedId,
+            int visitedCount, List<IndexFileMapping> candidates, boolean exhausted) {
+        public StaleMappingPage {
+            candidates = List.copyOf(candidates);
+            if (revision < 0 || upperMappingId < 0 || lastVisitedId < 0 || lastVisitedId > upperMappingId
+                    || visitedCount < 0 || candidates.size() > visitedCount
+                    || (!exhausted && (visitedCount == 0 || lastVisitedId == 0))) {
+                throw new IllegalArgumentException("Invalid stale mapping scan page");
+            }
+        }
     }
 
     /** Updates lastVerifiedAt for GC scan confirmation. */

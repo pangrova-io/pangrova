@@ -95,7 +95,10 @@ class RemoteShuffleTaskAllocationTest {
         return new QuerySession(
                 "query-1", Map.of(),
                 new UserIdentity("user-1", Set.of(), Map.of(), java.time.Instant.EPOCH),
-                "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static StageNode stage() {

@@ -17,6 +17,7 @@ import numpy as np
 import pyarrow as pa
 
 from fixture_snapshot import snapshot_entry
+from scalar_index_fixtures import generate_scalar_inventory
 
 
 def data(start: int, count: int) -> pa.Table:
@@ -100,6 +101,7 @@ def generate(root: Path) -> None:
     assert count == rows - len(removed)
     big["visible_count"], big["visible_sha256"] = count, digest.hexdigest()
     (root / "large-visible-offsets.json").write_text(json.dumps(big) + "\n")
+    generate_scalar_inventory(root)
     snapshots = [entry, legacy]
     (root / "partition-fixtures.json").write_text(json.dumps(snapshots, indent=2) + "\n")
     print(json.dumps({"sdk": version("pylance"), "partitions": [

@@ -161,59 +161,6 @@ public class StatisticsCollector {
         store.put(tableName, stats);
     }
 
-    /**
-     * Records runtime cardinality feedback from adaptive query execution.
-     *
-     * <p>When the actual row count observed after a shuffle stage differs significantly
-     * from the estimated row count, this method adjusts the stored statistics to
-     * improve future cost estimates. The adjustment uses exponential smoothing:
-     * {@code newRowCount = alpha * actual + (1 - alpha) * estimated}, where alpha
-     * is derived from the divergence ratio.</p>
-     *
-     * <p>Only updates existing statistics — does not create entries for unknown tables.
-     * Thread-safe: relies on ConcurrentHashMap's compute-if-present atomicity.</p>
-     *
-     * @param tableName     fully qualified table name
-     * @param estimatedRows the planner's original row count estimate
-     * @param actualRows    the actual row count observed at runtime
-     */
-    public void recordRuntimeFeedback(QualifiedTableName tableName, long estimatedRows, long actualRows) {
-        if (estimatedRows <= 0 || actualRows <= 0) {
-            return;
-        }
-        double ratio = (double) actualRows / estimatedRows;
-        if (ratio >= 0.5 && ratio <= 2.0) {
-            return;
-        }
-        double alpha = Math.min(0.7, Math.abs(ratio - 1.0) / (Math.abs(ratio - 1.0) + 1.0));
-        long adjustedRows = (long) (alpha * actualRows + (1.0 - alpha) * estimatedRows);
-
-        store.computeIfPresent(tableName, (key, existing) -> {
-            Map<String, org.pangrova.planner.api.statistics.ColumnStatistics> adjusted = new HashMap<>();
-            for (var entry : existing.columns().entrySet()) {
-                org.pangrova.planner.api.statistics.ColumnStatistics old = entry.getValue();
-                // Confidence reflects accuracy of the adjusted value:
-                // mild divergence (2-5x) → slight boost (we corrected it)
-                // severe divergence (>5x) → decrease (data is volatile)
-                double newConfidence;
-                double absRatio = Math.max(ratio, 1.0 / ratio);
-                if (absRatio <= 5.0) {
-                    newConfidence = Math.min(1.0, old.confidenceScore() + 0.05);
-                } else {
-                    newConfidence = Math.max(0.3, old.confidenceScore() - 0.1);
-                }
-                adjusted.put(entry.getKey(), new org.pangrova.planner.api.statistics.ColumnStatistics(
-                        adjustedRows, old.nullCount(), old.min(), old.max(),
-                        old.ndv(), old.avgSize(), old.histogram(), newConfidence));
-            }
-            LOG.info("event=runtime_feedback_applied table={} estimated={} actual={} adjusted={} alpha={}",
-                    tableName, estimatedRows, actualRows, adjustedRows,
-                    String.format("%.2f", alpha));
-            return new PlannerTableStatistics(
-                    tableName, adjusted, Instant.now());
-        });
-    }
-
     /** Invalidates all cached statistics. */
     public void invalidateAll() {
         store.clear();

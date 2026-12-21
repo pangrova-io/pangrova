@@ -5,6 +5,9 @@ import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.plan.hep.HepRelVertex;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Calc;
+import org.apache.calcite.rel.core.Correlate;
+import org.apache.calcite.rel.rules.ProjectCorrelateTransposeRule;
+import org.pangrova.planner.extension.GenerateSeriesRelDetail;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.logical.LogicalJoin;
@@ -344,9 +347,24 @@ public final class HepRuleRegistry {
         }
     }
 
+    // The Calcite transpose allocates a new correlation id but its shuttle
+    // leaves the table-function invocation bound to the old id. Preserve
+    // the left row layout until the unary operator binds its field ordinals.
+    private static boolean canTransposeCorrelation(Correlate correlate) {
+        RelNode right = correlate.getRight();
+        while (right instanceof HepRelVertex vertex) {
+            right = vertex.getCurrentRel();
+        }
+        return GenerateSeriesRelDetail.invocation(right).isEmpty();
+    }
+
     static List<RelOptRule> correlateRules() {
         return List.of(
-                CoreRules.PROJECT_CORRELATE_TRANSPOSE,
+                CoreRules.PROJECT_CORRELATE_TRANSPOSE.config
+                        .withOperandSupplier(top -> top.operand(Project.class)
+                                .oneInput(input -> input.operand(Correlate.class)
+                                        .predicate(HepRuleRegistry::canTransposeCorrelation).anyInputs()))
+                        .as(ProjectCorrelateTransposeRule.Config.class).toRule(),
                 CoreRules.FILTER_CORRELATE,
                 // FILTER_CORRELATE can expose ordinary predicates after the main filter rules.
                 CoreRules.FILTER_INTO_JOIN.config.withDescription("FilterIntoLateCartesianJoin")

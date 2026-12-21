@@ -17,7 +17,9 @@ before changing an owner, API, or execution boundary.
 | Work | Environment |
 |---|---|
 | Documentation | Node.js 22, pnpm 10 and Git |
-| Java | JDK 17, Maven 3.9+, Python 3.10+; JDK 21 for Checkstyle |
+| Java | JDK 17, Maven 3.9+; JDK 21 for Checkstyle |
+| Repository verification scripts | Python 3.11+ |
+| Python client and standalone function-contract generation | Python 3.10+ |
 | Native | Supported Linux/macOS, C++20 compiler, CMake, Ninja, Rust/Cargo |
 | Integration/E2E | Real dependency services, Docker for containers, matching Native and fixture artifacts |
 
@@ -60,11 +62,29 @@ Both Maven and Native function-contract generators require Python 3.10+. Ensure
 `-Dpangrova.function-contract.python=/absolute/path/to/python3` for Maven,
 `PANGROVA_FUNCTION_CONTRACT_PYTHON` for Native bootstrap, or
 `Python3_EXECUTABLE` for CMake when necessary. The Lance FFI archive is verified
-against its pinned source, protocol, header and dependency provenance.
+against its pinned source, protocol, header and dependency provenance. Verification
+reads the symbol table of the entire archive. The pinned Rust toolchain installs
+`llvm-tools-preview` to inspect its own bitcode with the matching `llvm-nm`. A host verifying a prebuilt archive can supply a compatible
+`llvm-nm` or `nm` on its executable path. An unreadable member fails verification.
 Rebuild it when inputs change, rather than reusing an incompatible archive.
 Build the `pangrova_lance_fixture_tool` target for the Lance SDK tests;
 set `-Dpangrova.lance.fixture.tool` if using a separate build directory.
+On macOS, CMake checks that standalone Clang can link the C++ memory resource
+used by the Worker artifact cache. If the system library lacks that symbol, the
+build verifies and links the libc++ installed with the selected compiler.
+
 For process startup follow the [configured standalone quickstart](../getting-started/quickstart.md).
+
+The Velox source changes live in `pangrova-worker-native/patches/velox-runtime.json`
+and its ordered patch files. The manifest pins the upstream commit and records
+ownership, prerequisites, tests and removal conditions. QueryConfig declarations
+serve both exchange and function binding. Edit each source in its owning patch.
+Update the part digest and the manifest and combined SHA-256 values in
+`dependency-versions.txt` together. The regular, ASan and Docker builds assemble
+the same bytes in the build directory. To check the series before building, run
+`python3 pangrova-worker-native/bin/materialize-velox-patch.py /tmp/velox-review.patch`.
+When patch bytes or generator inputs change, rebuild the archive and verify
+its linked identity with `CanonicalFunctionProvenanceTest.py`.
 
 ### 1.3 Matching AddressSanitizer Dependencies
 

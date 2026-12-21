@@ -12,8 +12,332 @@ commit identity. If that operation throws, the connector does not restart it
 based on words such as "conflict" in the exception message: a lost publication
 response may still represent a committed snapshot. Recovery must reconcile the
 durable commit fingerprint before replay; an exception alone does not prove
-that staged files are safe to delete.
+that staged files are safe to delete. If an ordinary write loses the PostgreSQL
+commit reply for an object receipt, the host checks the original staging
+slot with current permissions. Only the original immutable version can
+confirm the receipt. An unresolved write cannot start a second upload.
+During compaction, if PostgreSQL commits
+an object's acknowledgement but its response is lost, the coordinator checks
+the durable staging slot for that exact object version before continuing.
 
+For fixed-bucket merge-on-write compaction, Paimon 2.1.1 can replace a
+bucket’s deletion-vector index with a single `ADD` entry. This includes an
+index with no remaining deletion ranges. Pangrova verifies the complete
+bucket, the new index and the resulting rows before accepting the replacement.
+The previous snapshot keeps its original index for historical reads.
+
+A newly accepted Paimon table exposes its schema and zero rows before its first data snapshot. Physical source ownership becomes available when a snapshot is published.
+
+## Fixed-bucket append with separate compaction
+
+In a versioned S3 catalog with `metastore=pangrova`, enroll the signed
+Paimon write role and the ordinary Paimon compaction workers. Specify a
+positive bucket count, an explicit bucket key and `write-only=true` for
+an unpartitioned Parquet table without a primary key.
+
+```sql
+CREATE TABLE lake.db.events (id BIGINT, payload BIGINT)
+WITH (
+    'file.format' = 'parquet',
+    'bucket' = '2',
+    'bucket-key' = 'id',
+    'write-only' = 'true'
+);
+INSERT INTO lake.db.events VALUES (1, 10), (2, 20);
+INSERT INTO lake.db.events VALUES (1, 30), (2, 40);
+COMPACT lake.db.events;
+SELECT id, payload FROM lake.db.events ORDER BY id, payload;
+```
+
+Both inserts are visible immediately and repeated keys retain all rows.
+One writer per statement restores each bucket’s row sequence from the
+accepted parent. COMPACT can assign multiple groups from the same bucket
+to workers. Each group contains consecutive files within the original
+input, memory and metadata limits. A single remaining file stays in place.
+The published snapshot preserves every row and the sequence interval of
+each group. Historical queries keep the original files. A single file
+larger than an individual group budget requires a larger grant.
+
+## Statistics for fixed primary keys
+
+For an ordinary fixed-bucket deduplication table, `ANALYZE TABLE` reports
+the accepted data file bytes. A bucket has a known row count when its
+files form a single sorted run and metadata confirms there are no delete
+records. Multiple level-zero files or mixed levels can contain overlapping
+keys. If any bucket needs a merge or its metadata cannot prove a count,
+the table's `row_count` is `-1`. After `COMPACT`, run `ANALYZE` again
+to collect statistics for the new version.
+
+## Schema changes and full compaction changelogs
+
+For an ordinary SDK catalog, a fixed primary-key table configured with
+`changelog-producer=full-compaction` can retain changes across an added
+nullable column. Older rows have a null value in that column. A full
+compaction produces the original and replacement rows for changed keys.
+The SDK schema history preserves the field IDs for both versions.
+
+For an ordinary filesystem catalog, create the table through SQL so the
+maintenance service records its identity. Workers must have access to the
+same warehouse. While writers are idle, add the nullable column through SQL.
+
+```sql
+ALTER TABLE spec_catalog.default.evolved ADD COLUMN score BIGINT;
+```
+
+After a full compaction, you can rename a non-key column. The SDK keeps the
+field ID, so values from older files remain attached to the renamed field.
+
+```sql
+ALTER TABLE spec_catalog.default.evolved RENAME COLUMN score TO rating;
+```
+
+After appending with the new schema, compare `$files.schema_id` and
+`$partitions.record_count` for the chosen snapshot. These views describe
+physical records. A merge can reduce the number of visible primary keys.
+`ANALYZE TABLE` counts data bytes without adding changelog files.
+A historical query selects the field names from the requested snapshot.
+
+The connector applies the change through the official Paimon SDK. The existing
+snapshot keeps its original schema. After new writes, run `ANALYZE TABLE`
+and `COMPACT` on the original table. The Coordinator holds the maintenance lease while
+the connector runs the SDK full compaction. The result identifies the
+maintenance run and committed SDK snapshot. Workers read the current and
+historical rows. Use `FOR VERSION AS OF` with the earlier snapshot ID to
+read the original column set and inspect `table_name$schemas` for both
+schema IDs. This procedure does not grant access to a managed S3 deployment.
+
+The connector's append-only check treats a primary-key INSERT as a
+possible replacement. A positive result for a nonempty primary-key range
+requires a fixed-bucket deduplicate table with an INPUT changelog. Each
+snapshot must be an append with the same schema, and changelog rows must
+be inserts matching the physical row increase. The SDK must also prove
+that the target key ranges are disjoint with no deletes. Missing or
+delayed changelogs leave the range unproven. SQL `CHANGES` and incremental
+materialization still require tables without a primary key.
+
+`ANALYZE TABLE` reads the selected snapshot's bounded SDK batch plan.
+If any split needs a merge and the SDK cannot determine its logical
+row count, `row_count` is `-1`. The file bytes are still reported.
+The snapshot summary can count several physical versions of one key.
+
+These ordinary SDK operations do not authorize changelog writes through
+the separate receipt-backed S3 service.
+
+### Adding a field to a managed S3 primary-key table
+
+An enrolled S3 table with a fixed primary key and ordinary deduplication can
+add one nullable `BIGINT` field before or after publishing data. Use a fully
+qualified table name under the signed write role with `ALTER` permission.
+
+```sql
+CREATE TABLE lake.db.docs (id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED)
+WITH ('file.format'='parquet','bucket'='1');
+ALTER TABLE lake.db.docs ADD COLUMN score BIGINT;
+INSERT INTO lake.db.docs VALUES (1,10,11),(2,20,21);
+INSERT INTO lake.db.docs VALUES (1,30,31),(3,40,41);
+COMPACT lake.db.docs;
+ANALYZE TABLE lake.db.docs;
+INSERT INTO lake.db.docs VALUES (2,50,51),(4,60,61);
+ANALYZE TABLE lake.db.docs;
+COMPACT lake.db.docs;
+SELECT id,payload,score FROM lake.db.docs ORDER BY id;
+```
+
+The first compaction yields three keys. The next insert updates key 2
+and adds key 4. Before the second compaction the two files contain five
+physical records. The merge yields four logical rows. `ANALYZE TABLE` can
+report an unknown row count while overlapping keys need a merge.
+
+For a table that already has data, run the following sequence on a separate
+fixed-key table with the same two original columns.
+
+```sql
+INSERT INTO lake.db.events VALUES (1,10),(2,20);
+ALTER TABLE lake.db.events ADD COLUMN score BIGINT;
+SELECT id,score FROM lake.db.events ORDER BY id;
+INSERT INTO lake.db.events VALUES (1,30,31),(3,40,41);
+COMPACT lake.db.events;
+SELECT id,payload,score FROM lake.db.events ORDER BY id;
+```
+
+The catalog records the new SDK declaration without changing the original
+data snapshot. Current reads return null for the new field on older rows.
+An explicit historical snapshot keeps its original column set. The first
+nonempty insert seals the new declaration and the exact old schema objects
+together. Until that insert, run no compaction, delete or merge. After
+compaction, key 2 still has a null score. Both inputs and the rewritten
+output are checked with the SDK under the original object versions.
+
+A pending write, a sealed preparation or an admitted compaction on the same
+parent blocks the change. Defaults, generated expressions, deletion vectors,
+changelog producers and a second addition are excluded. Adding a field does
+not grant read access.
+
+Every managed append and compaction records the schema ID, fingerprint and
+exact schema object in that publication's sealed membership. Historical
+reads and dataset admission check the original schema bytes and object
+version for each selected snapshot. A newer S3 version at the same key
+cannot supply a missing schema. With separate grants for `$files` and
+`$partitions`, compare the pre-compaction snapshot using `FOR VERSION AS OF`
+with the current snapshot to inspect the physical file and record counts.
+
+## Inserting into a managed LOOKUP table
+
+In a versioned S3 catalog with `metastore=pangrova`, use the signed
+Paimon write role and the usual table creation and insert permissions.
+Declare the fixed primary key and all four options shown below to separate
+the level-zero writer from background compaction.
+
+```sql
+CREATE TABLE lake.db.docs (
+    id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED
+) WITH (
+    'file.format' = 'parquet', 'bucket' = '1',
+    'write-only' = 'true', 'changelog-producer' = 'lookup',
+    'deletion-vectors.enabled' = 'true',
+    'deletion-vectors.merge-on-read' = 'true'
+);
+INSERT INTO lake.db.docs VALUES (1, 10), (2, 20);
+INSERT INTO lake.db.docs VALUES (1, 30), (3, 40);
+```
+
+Each INSERT uses one admitted SDK writer. Before appending to an existing
+snapshot it checks the original data, deletion vectors and changelog files
+against the accepted inventory. An authorized reader sees payload 30 for
+key 1 after the second commit, even before compaction. The two INSERTs
+produce level-zero data. They do not create a changelog or deletion vector.
+The writer refuses an append that would leave more than 256 data and
+distinct deletion-vector files in any bucket. Plan maintenance before
+reaching that limit.
+
+The write role grants no ordinary reads or maintenance. Use the separate
+[LOOKUP read qualification](#reading-an-accepted-lookup-snapshot-on-s3)
+for SELECT. This write path excludes OSS, partitioned tables, historical
+targets, DELETE and MERGE.
+
+### Compacting an enrolled LOOKUP table on S3
+
+After the first writes, enroll the exact main-branch publication root in
+`lookupSources`. Include the catalog in both `preparedRecoveryCatalogs`
+and `metadataPreparationRecoveryCatalogs`. The admitted Workers need the
+`paimon-lookup-mor` stage role. The inventory must match their current
+registered identities. A replacement Worker requires a fresh enrollment.
+
+Run `COMPACT lake.db.docs` after at least two files accumulate in a bucket.
+The complete bucket must fit the original Worker grant. Compaction emits
+separate changelog files. When one new level-zero file updates a larger
+settled run above level one, the SDK may keep the original base file,
+promote the new run and mask replaced rows in a separate deletion index.
+This incremental path requires the initial schema and no prior row mask.
+It verifies the visible rows and the new index against the original
+bucket before publication. Older snapshots retain their original object
+versions. Changelog files never count as live data.
+
+The SDK can request overwrite mode when opening a deletion vector. The
+Worker accepts this request only for an authorized deletion index of the
+original compaction attempt. The LOOKUP group must match the parent
+snapshot and publication revision. The object key must still be new.
+
+## Metadata for an authorized LOOKUP table
+
+For an independently enrolled fixed-bucket LOOKUP table with merge-on-read
+deletion vectors, `ANALYZE TABLE` checks the selected publication's data,
+index and changelog membership. Reported bytes include live data files only.
+After compaction, a bucket can span several positive levels. If every file
+reports zero row tombstones, the engine subtracts the exact deletion-vector
+counts from the physical row totals. For example, 132 physical records and
+one masked row give `row_count = 131`. An unresolved merge, a row tombstone
+or a missing deletion count yields an unknown row count (`-1`).
+The metadata check requires table SELECT permission, an active
+query pin and the original storage namespace. OSS also requires the logical
+read role. The maintenance role grants no SQL row reads, changelog reads
+or writes.
+
+### Reading an accepted LOOKUP snapshot on S3
+
+For a managed S3 publication, provision the [LOOKUP read cohort](../../configuration/coordinator.md)
+on the Coordinator and the selected Worker. The caller needs table
+`SELECT` permission and access to the original storage namespace. For
+example, to compare the current rows with retained snapshot 7, run
+
+```sql
+SELECT id, payload FROM lake.db.docs ORDER BY id;
+SELECT id, payload FROM lake.db.docs FOR VERSION AS OF 7 ORDER BY id;
+```
+
+The table must use unpartitioned fixed buckets, Parquet, primary-key
+deduplication, a LOOKUP changelog and merge-on-read deletion vectors.
+The reader requires one schema ID and no custom sequence field. The
+Coordinator pins the selected publication and checks its complete data,
+index and changelog inventory. The Worker opens original S3 versions and
+applies each file's deletion vector before merging keys across levels.
+Changelog records never enter the row result.
+
+Each bucket must fit in one read group with at most 256 objects, counting
+data files and distinct referenced deletion-vector files. A missing
+original version, expired pin or unqualified Worker stops the query.
+This read cohort cannot authorize changelog queries, maintenance, writes
+or OSS row reads.
+
+## Statistics for an authorized dynamic hash table
+
+`ANALYZE TABLE` can inspect a separately enrolled dynamic-bucket primary-key
+publication. The catalog must authorize its exact table root, field schema,
+storage namespace and Worker cohort. OSS also requires the logical read role.
+The supported declaration is an unpartitioned deduplicating table with
+`bucket=-1`, a positive `dynamic-bucket.max-buckets` and Parquet files.
+Deletion vectors, sequence fields and changelog production are excluded.
+
+The query holds the selected publication while checking the complete original
+hash index and file inventory. File bytes cover data files. A bucket with
+multiple level-zero files, overlapping levels or unproven delete counts makes
+the table row count unknown (`-1`). After a complete compaction, run
+`ANALYZE TABLE` again. When every bucket contains one run without retracts,
+the row count is the sum across those runs. This inspection grants no
+permission to create a dynamic table or ingest new rows.
+
+## Write-only fixed primary keys
+
+In a versioned S3 catalog with `metastore=pangrova`, register the signed
+Paimon write role and the catalog's independent
+[merge-on-write compaction role](../../configuration/coordinator.md).
+The following declaration explicitly separates ingestion from visibility.
+
+```sql
+CREATE TABLE lake.db.docs (
+    id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED
+) WITH (
+    'file.format' = 'parquet',
+    'bucket' = '1',
+    'write-only' = 'true',
+    'deletion-vectors.enabled' = 'true',
+    'deletion-vectors.merge-on-read' = 'false'
+);
+INSERT INTO lake.db.docs VALUES (1, 10), (2, 20);
+COMPACT lake.db.docs;
+SELECT id, payload FROM lake.db.docs ORDER BY id;
+```
+
+Each INSERT uses one admitted writer. The commit records the incoming rows
+in level-zero files. An ordinary scan skips those files until COMPACT
+publishes the merged bucket. Before the first successful COMPACT the table
+reads as empty. An overlapping key keeps its previous visible value until
+the next successful COMPACT. Historical reads skip rows that were still
+pending in the selected snapshot, even after a later COMPACT publishes
+them. A failed rewrite leaves the previous visible rows in place.
+
+Run `ANALYZE TABLE lake.db.docs;` to collect statistics for the current
+accepted snapshot of this write-only layout. The row count excludes pending
+level-zero files and subtracts deleted rows from visible files. The byte
+count covers the full visible data files, including space occupied by
+deleted rows. Before the first successful compaction both counts are zero.
+
+Use all three write-only and deletion-vector settings together on an
+unpartitioned fixed-bucket primary-key table. These settings do not
+authorize DELETE, MERGE or writes against a historical snapshot. The
+maintenance role must cover the same catalog, tenant and Worker identities.
+The entire bucket must fit the configured compaction limits. Run COMPACT
+before accumulated pending files exceed those limits.
 
 ## Paimon Connector
 
@@ -45,10 +369,10 @@ WITH (
 );
 ```
 
-For read-only SQL over a versioned S3 warehouse enrolled in Pangrova’s
+For reads of ordinary append-only tables in a versioned S3 warehouse enrolled in Pangrova’s
 authoritative Paimon catalog, use `metastore=pangrova`, the literal
 `s3://` warehouse, and the deployment’s `native.storage.s3.*` settings.
-Each table appears after its first accepted main-branch append. An ordinary
+The first accepted main-branch append publishes the first physical snapshot. An ordinary
 `SELECT` reads the selected committed snapshot. `FOR VERSION AS OF` reads the
 original accepted snapshot for that physical table. Both routes require
 ordinary append-only Parquet files and the catalog’s original object version
@@ -60,8 +384,10 @@ Paimon 2.1.1 SDK scan after replacing every current metadata and data object.
 Both the historical snapshot and the current snapshot reopen their original
 file versions. If a selected file version has been deleted, the query fails
 even when a newer object exists at the same key. Native partitioned reads
-require non-null text partition keys. Primary keys, deletion vectors and file sidecars are outside
-this read path.
+require non-null text partition keys. This append-only path excludes file sidecars.
+For fixed primary keys with deletion vectors, choose
+[merge on read](#inserting-into-a-managed-lookup-table) or
+[merge on write](#write-only-fixed-primary-keys).
 
 A Training Dataset using the `SNAPSHOT` strategy can reference one accepted
 snapshot from this serving catalog. Set the fully qualified table and snapshot
@@ -114,12 +440,81 @@ new opens. The Coordinator's query operation stays active until previously
 admitted backend calls and streams close. Paimon planning uses the existing
 SDK scan and its worker pool.
 
+Retained manifest planning and Worker compaction use exact object versions.
+They charge their respective byte allowance once per requested range of up
+to 8 MiB. A cancelled range keeps its full charge, including cancellation
+between admission and the provider request. Seeking outside the current
+position closes the old response and charges the next range on demand.
+
+The reader checks cancellation before and after each synchronous read. An
+in-flight provider call can still take time to return. On cancellation the
+reader discards progress for that read and closes the response. Callers
+must discard any partial buffer and close the stream. A failed response
+close leaves its provider lease outstanding until release is confirmed.
+
 The public Native metadata routes include `$files`, `$partitions`, `$branches`, `$snapshots`,
 `$tags`, `$schemas`, and `$options`; `$branches` requires the official local
 filesystem branch manager and local file URIs. The `$snapshots` schema follows Paimon 2.1.1. Its nullable `operation` and
 `writer_version` columns come from the selected snapshot JSON. Older snapshots
 that omit either field return NULL for that column. See the
 [metadata query support matrix](../../sql-reference/versioning.md#metadata-queries).
+
+In an ordinary filesystem catalog, pin a snapshot with
+`CREATE TAG pinned_release ON lake.sales.orders`. After further writes,
+`SELECT * FROM lake.sales.orders VERSION AS OF TAG 'pinned_release'` reads
+the tagged snapshot. Use `CREATE BRANCH historical ON lake.sales.orders FROM TAG pinned_release`
+to copy the tagged snapshot and schema to a separate SDK branch. SQL branch
+scans are unsupported. `SHOW BRANCHES ON lake.sales.orders` lists named branch
+directories with `branch_name` and `create_time`. It has no synthetic main
+row or snapshot ID. `SHOW TAGS ON lake.sales.orders` returns `tag_name` and
+`snapshot_id` among its metadata columns. These names also apply to catalog
+listings in the HTTP, JDBC, CLI and Python clients.
+
+`DROP BRANCH historical ON lake.sales.orders` and the `delete_branch`
+procedure check that the SDK no longer finds the branch directory before
+reporting success. A failed check leaves the result unconfirmed. Inspect
+the branch and its contents before issuing another deletion. Removing the
+branch leaves the main table's original tag in place. To remove that tag
+separately, use `DROP TAG pinned_release ON lake.sales.orders`.
+
+For authority-managed publications, a snapshot document is virtual: it comes
+from the catalog's original accepted SDK request, not a mutable
+`snapshot/snapshot-N` object. The internal Native receipt reader validates the
+selected snapshot and schema, publication fingerprint, and checksum under the
+original task's catalog scope. It never opens object storage for this document.
+The Worker admits the original S3 table root, not the virtual receipt locator;
+it does not lend this route to an OSS or different catalog deployment.
+SQL authorization checks the base table UUID, storage root and schema fingerprint
+from the selected publication. A same-name replacement cannot supply this identity.
+The catalog reads historical receipt identities in bounded pages at or below
+one already selected publication. A newer head does not extend that window,
+and missing receipts fail instead of returning partial history. The internal
+read unit is not a public retained-history enumeration.
+
+For an authority-managed S3 publication, `SHOW FILES`, `SHOW PARTITIONS`,
+`table_name$files` and `table_name$partitions` each use the signed scope of
+the requested metadata relation. A grant for `$snapshots` alone does not
+authorize either relation. Use `FOR VERSION AS OF` on the SQL relation to
+read an earlier retained publication of that same table. A replacement table
+or another catalog deployment needs its own authorization.
+
+The Coordinator holds the selected publication through query drain. It checks
+the original SDK request, schema and complete manifest membership. Each live
+primary file from the SDK manifest replay must match exactly one verified file
+by path, physical identity, schema, bucket count, size and row count. Missing,
+repeated or substituted files fail planning. The Coordinator sends the original
+snapshot metadata and file selections under a 4 MiB aggregate descriptor limit. A qualified Worker reads the exact S3 manifest version
+through the task's existing tenant, catalog, deadline and object-read budget.
+A newer object with the same key cannot replace it. The metadata path reads
+neither data-file bodies nor a filesystem snapshot hint. Missing publication
+members, incompatible schemas and expired grants fail the query.
+
+For a retained LOOKUP merge-on-read table, the file and partition views count
+physical rows in live data files. Changelog files and unmatched manifest
+deletions contribute no data rows. The partition view reports deletion-vector
+cardinality separately as `deleted_record_count`. An updated key can therefore
+have one live SQL row and two physical records, one of which is masked. Each
+metadata relation needs its own grant even when ordinary row reads are authorized.
 
 For filesystem catalogs, `SHOW PARTITIONS FROM table_name` and
 `SELECT * FROM table_name$partitions` return the twelve Paimon 2.1.1
@@ -130,10 +525,24 @@ Distinct partitions can have the same display label, for example when one key
 is NULL and another is the literal default name. Both partitions appear in the result.
 The filesystem catalog provides no creator, updater, creation timestamp or
 partition options. Its partitions have `done = false`. Historical reads
-also use the filesystem snapshot view. A snapshot with a deletion-vector index,
-a partition spanning different bucket counts, or an unsupported partition key
-encoding fails during planning. Current external-catalog partition properties
-require a separate catalog read path.
+also use the filesystem snapshot view. A partition spanning different bucket
+counts or an unsupported partition key encoding fails during planning. Current
+external-catalog partition properties require a separate catalog read path.
+
+For deletion-vector tables the engine pins the original main-branch snapshot
+and its index manifest under the same query and catalog. It checks each vector
+against an active data file in the same partition and bucket. The Native reader
+sums the SDK range cardinalities by binary partition. A missing cardinality
+makes that partition’s `deleted_record_count` NULL. A partition with no ranges
+returns zero. The count excludes row-level DELETE markers. Index files add
+nothing to the physical data file, byte and record totals.
+
+The index read requires a live query grant, the original snapshot schema and
+the stage metadata budget. Each pinned metadata object is limited to 64 MiB.
+The index plan accepts up to 32,768 active file identities (16 MiB), 32,768
+index entries and 32,768 vector ranges. Missing, changed or unrelated index
+manifests and ambiguous or out-of-bounds ranges fail the query. This path
+does not open deletion bitmaps or expose the catalog's virtual snapshots.
 
 The `$snapshots`, `$tags`, `$schemas`, and `$options` selectors
 retain exact raw document identities before dispatch. History selection bounds
@@ -174,8 +583,16 @@ object-store credentials or path rewrites are used.
 
 Per-file deletion metadata contains the shared object's exact offset, length,
 cardinality and physical-row domain. Native validates the SDK bitmap container,
-CRC and row bounds. Deduplicate merge reads persisted sequence/kind fields before
-projecting user columns, so a delete winner cannot resurrect an older row.
+CRC and row bounds. For an ordinary deletion vector without a retained version
+receipt, the Worker opens the authorized object once and reads the header and
+payload through the same handle. The task's deadline, cancellation and read
+grant apply to every window of up to 8 MiB. A failed identity check stops the
+scan. Retained vectors require their original exact version throughout.
+When the SDK selects a merge group, the Worker filters each member’s
+deletion vector at its original file positions before merging primary keys.
+A Parquet member must cover every physical row declared by its footer.
+Predicates on values run after the merge, so an older row cannot replace a
+newer value that failed a predicate.
 Historical metadata resolves the schema ID from the pinned Paimon snapshot.
 Ordinary bound split planning passes the verified snapshot to a query-local
 SDK scan view. Historical scans take their schema ID from that object.
@@ -230,6 +647,20 @@ that file. After a journal confirmation failure, a new Coordinator confirmed
 the original fingerprint and the same row remained readable.
 
 ### Qualifying catalog-managed snapshot writes on S3 and OSS
+
+For a versioned OSS warehouse, use the Pangrova metastore and qualify
+`PAIMON_ORIGINAL_SDK_WRITE` for the catalog before creating a managed table.
+On a single-bucket Parquet table with a primary key, an `INSERT` can replace
+an existing key and add another key in the same snapshot. Keep the original
+OSS object versions for retained snapshots. Reopening an earlier snapshot
+requires its accepted commit request and the exact versions of its members.
+The write grant does not authorize ordinary Worker scans.
+
+For this single-bucket primary-key table, enroll the compaction Workers
+and run `COMPACT lake.db.docs`. Compaction reads the exact OSS versions
+accepted for its input snapshot, including when a newer upload occupies
+the same key. Check `files_compacted` and `files_produced` in the result.
+Keep the input versions available until the earlier snapshots retire.
 
 The official Paimon 2.1.1 `CommitTableRequest` carries a table ID, nullable
 `baseSnapshotUuid`, snapshot and partition statistics. The connector now binds
@@ -293,15 +724,24 @@ The private append path covers two different SDK read paths:
   writer advances the head first, this append must be replanned as a new
   execution. An ambiguous response to an already prepared commit instead
   replays the exact retained request; it does not replan the write.
+  After Coordinator takeover the current execution owner can resume a
+  nonempty write only from the original sealed SDK request and membership.
+  Recovery rechecks the current grants, deployment, table and commit
+  fingerprint. It can confirm an accepted publication or publish against
+  the original parent without staging objects or reissuing worker tasks.
+  A missing seal leaves the nonempty write pending. An elected empty append
+  can finish from its verified zero-row receipts without a new snapshot.
 - The SDK opens a path when it asks for a specific snapshot ID. The historical
   filesystem view exposes only that accepted ID, projecting the snapshot JSON
   embedded in the original catalog request. It never writes a snapshot file.
   It checks the complete bounded inventory against the catalog's member count
   and digest, including each object's exact provider scope, key and version.
   Other snapshot IDs, filesystem hints, tags and other branches cannot supply a
-  substitute. Manifest and data reads continue through exact-version filesystem
-  SPI ranges, not mutable keys. This is a **single-generation** view, not a
-  general history or listing API.
+  substitute. Each reader must independently declare support for exact-version
+  reads, even when the writer already verified its own storage provider.
+  A reader without that capability fails before requesting object metadata
+  or charging a range. The SDK reads manifests and data from the accepted
+  versions. This view covers a single generation.
 
 The append inventory walker currently qualifies ordinary append-only snapshots
 on the main branch. Keyed, delete, changelog, index and schema-transition
@@ -385,6 +825,38 @@ branch/tag/consumer/audit state, external-catalog semantics, real cloud
 qualification, and public column/option visibility policies remain distinct
 acceptance work.
 
+### Retained scan statistics
+
+Schema discovery alone leaves statistics unknown for a published snapshot.
+On a managed S3 append table with fixed buckets, an explicit bucket key,
+Parquet and `write-only=true`, `ANALYZE TABLE` reopens the accepted SDK
+manifest lists and data file metadata at their original versions. It checks
+the complete file inventory and per-bucket sequence ranges. The result
+reports rows and primary data bytes. The statistics catalog records one work
+unit for each primary data file, even when the SDK groups files into splits.
+For example, compacting four pairs of adjacent files across two buckets
+reduces eight files to four while preserving the row count. A subsequent
+append to both buckets produces six files. Each collection is bound to the
+selected publication, including after a new version replaces a manifest key.
+
+Other retained append tables can use the original accepted snapshot's row
+estimate without opening object storage.
+The statistics reader and the retained SDK snapshot loader both verify the
+original commit kind, parent, and member digest before consuming the summary.
+Byte size, work units, and column statistics are not inferred from that summary;
+primary-key tables do not use its physical record count as a logical estimate.
+After the reader holds the original publication and verifies its complete
+SDK plan, scan statistics count primary data bytes and independent work units.
+Append and qualified primary-key scans validate the catalog's canonical
+receipt pages without sorting a second copy. The SDK still opens the complete
+selected inventory within its original limits.
+Append scans count rows and files. Merge-on-read scans count complete buckets
+and leave logical rows unknown until the merge. Merge-on-write scans count
+visible files and subtract the selected deletion vectors from physical rows.
+If any vector lacks a cardinality, the logical row count stays unknown.
+Index and sidecar bytes remain separate from primary data size and still
+consume the applicable read budgets.
+
 ### Stable retained whole-file checkpoints (internal)
 
 The private retained append reader can also enumerate stable whole-file splits.
@@ -403,6 +875,62 @@ The `<table>$files` relation selects the active files of a single Paimon
 snapshot. A read validates one snapshot object and verifies each selected
 manifest's location under this table, length, and SHA-256 digest. A manifest
 from another snapshot is not interchangeable even when its bytes match.
+For `$files` and `$partitions`, an explicit `FOR VERSION AS OF` uses the
+selected snapshot's original read schema. For example, after a column rename,
+historical file statistics retain the earlier field name. A current read
+uses the new name even when the DDL did not create a new data snapshot.
 Evidence hashing streams the original wire transcript rather than copying
 all manifest contexts into a second aggregate buffer. Planning still retains
 active file identifiers; this is not a constant-memory planning guarantee.
+
+### Registering an external Paimon snapshot on OSS
+
+A catalog with a separate `external_read_root` and explicit OSS credentials
+can register a fixed main-branch snapshot under the signed
+`PAIMON_OSS_EXTERNAL_METADATA` role. Use the snapshot object path and the
+same numeric version in both places.
+
+```sql
+REGISTER TABLE lake.db.events
+LOCATION 'oss://paimon-external/external/events/snapshot/snapshot-1' VERSION 1;
+UNREGISTER TABLE lake.db.events;
+```
+
+The Coordinator uses the Paimon SDK to identify the snapshot UUID and its
+schema. Budget for two reads of both metadata objects, including independent
+verification of their original OSS versions. A replay requires both original
+versions even if a newer object has identical bytes. Keep those versions
+available at the provider for the lifetime of the registration.
+
+Registration alone grants no SQL row access and copies no table data.
+To enable an ordinary `SELECT`, independently qualify `PAIMON_V161_OSS_READ`
+on both the Coordinator and the original Worker. This role supports an
+unpartitioned, append-only Parquet snapshot with schema ID 0 and no primary
+key, deletion vectors, dependent files or schema evolution. Keep the metadata
+role installed so the Coordinator can verify the original isolated SDK.
+The signed read inventory binds the tenant, deployment, registration ID and
+payload digest to the exact snapshot, schema, manifests and DATA versions.
+It also names the original Worker incarnation and Native inventory. The
+inventory allows at most 256 objects and 8 MiB of metadata. The signed
+report must fit within 1 MiB.
+
+Use the Dataset release manifest and the Worker's phased startup flag
+`--dataset-await-signed-release=PAIMON_V161_OSS_READ`. Sign the report for
+the newly published Worker identity before starting queries. A replacement
+Worker needs its own fresh qualification. Once the registration and reader
+are both active, a user with the required table and column permissions can
+run `SELECT id FROM lake.db.events`. The Coordinator applies query policies
+and checks the SDK manifest against the signed inventory. The Worker proves
+the exact original task over mTLS before opening the authorized OSS versions.
+A missing original version fails the read even when a newer object exists at
+the same key. Keep the original versions for the full query lifetime.
+
+Unregistering releases the catalog name and prevents new reads through the
+old registration. It leaves the provider's snapshots, schemas, manifests and
+data files intact. The read qualification grants no writes, maintenance,
+retention or garbage collection rights.
+
+A registered name remains reserved against managed CREATE and rename targets
+until unregister. Registering over an existing physical table is rejected.
+The catalog serializes conflicting registration commits across Coordinators.
+Direct changes made outside Pangrova by another SDK require separate coordination.

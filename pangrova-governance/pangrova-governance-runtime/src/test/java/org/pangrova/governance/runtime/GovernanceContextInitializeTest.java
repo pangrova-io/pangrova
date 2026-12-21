@@ -67,6 +67,9 @@ class GovernanceContextInitializeTest {
         module.initialize(false);
         assertThat(names).isEmpty();
         assertThat(store.getAllEnabledRules()).hasSize(1);
+
+        assertThat(module.schedulePersistedRules()).isEqualTo(1);
+        assertThat(names).containsExactly("query_owned");
     }
 
     @Test
@@ -100,7 +103,7 @@ class GovernanceContextInitializeTest {
         TagBasedSecurityPolicy policy = new TagBasedSecurityPolicy(
                 new NoOpColumnMaskStore(), new NoOpAuditConfigStore());
         return new GovernanceContext(new GovernanceDeps(
-                emitter, handler, policy, scheduler, ruleStore, new org.pangrova.governance.runtime.classification.ColumnTagService(
+                emitter, handler, policy, scheduler, new org.pangrova.governance.runtime.classification.ColumnTagService(
                         table -> tagTableIdentities.computeIfAbsent(table, ignored -> java.util.UUID.randomUUID()))));
     }
 
@@ -114,7 +117,7 @@ class GovernanceContextInitializeTest {
         TagBasedSecurityPolicy policy = new TagBasedSecurityPolicy(
                 new NoOpColumnMaskStore(), new NoOpAuditConfigStore());
         return new GovernanceContext(new GovernanceDeps(
-                emitter, handler, policy, scheduler, new InMemoryQualityRuleStore(), new org.pangrova.governance.runtime.classification.ColumnTagService(
+                emitter, handler, policy, scheduler, new org.pangrova.governance.runtime.classification.ColumnTagService(
                         table -> tagTableIdentities.computeIfAbsent(table, ignored -> java.util.UUID.randomUUID()))));
     }
 

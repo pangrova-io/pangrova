@@ -18,12 +18,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IndexingApiIsolationTest {
     @Test
     void actualClasspathAndAllApiTypesLoadWithoutSecurityRuntimeJdbcOrCloudProviders() throws Exception {
+        // Jackson is allowed as a transitive dependency via pangrova-common.
         var forbidden = List.of("org.pangrova.indexing.descriptor.IndexDescriptorTransitions",
                 "org.pangrova.indexing.strategies.bloom.provider.BloomFilterStrategyProvider",
                 "org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore",
                 "org.apache.calcite.rel.RelNode", "org.roaringbitmap.RoaringBitmap",
                 "com.github.benmanes.caffeine.cache.Caffeine", "org.pangrova.observability.noop.NoOpMetricsProvider",
-                "com.fasterxml.jackson.databind.ObjectMapper", "org.postgresql.Driver",
+                "org.postgresql.Driver",
                 "com.zaxxer.hikari.HikariDataSource", "org.pangrova.persistence.security.api.policy.RoleStore",
                 "org.pangrova.file.access.FileSpaceAccessService",
                 "org.pangrova.protocol.execution.AiTaskLifecycle",

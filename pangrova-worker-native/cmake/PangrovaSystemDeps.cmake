@@ -5,6 +5,35 @@
 # Handles both macOS (Homebrew) and Linux (system packages) transparently.
 # ==============================================================================
 
+# Standalone LLVM may use newer libc++ headers than the macOS SDK runtime.
+# Check the symbol used by the artifact cache before linking the full Worker.
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(_pmr_probe "#include <memory_resource>
+int main() { auto* volatile p = std::pmr::get_default_resource(); return p == nullptr; }")
+  unset(PANGROVA_DEFAULT_PMR_LINKS CACHE)
+  check_cxx_source_compiles("${_pmr_probe}" PANGROVA_DEFAULT_PMR_LINKS)
+  if(NOT PANGROVA_DEFAULT_PMR_LINKS)
+    get_filename_component(_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_compiler_root "${_compiler_bin}" DIRECTORY)
+    set(_runtime "${_compiler_root}/lib/c++")
+    if(NOT EXISTS "${_runtime}/libc++.dylib")
+      message(FATAL_ERROR "The selected Clang cannot link std::pmr with its macOS C++ runtime")
+    endif()
+    set(CMAKE_REQUIRED_LINK_OPTIONS "-L${_runtime}" "-Wl,-rpath,${_runtime}")
+    unset(PANGROVA_COMPILER_PMR_LINKS CACHE)
+    check_cxx_source_compiles("${_pmr_probe}" PANGROVA_COMPILER_PMR_LINKS)
+    if(NOT PANGROVA_COMPILER_PMR_LINKS)
+      message(FATAL_ERROR "The selected Clang and its bundled libc++ cannot link std::pmr")
+    endif()
+    target_link_options(velox_imported INTERFACE "${CMAKE_REQUIRED_LINK_OPTIONS}")
+    message(STATUS "Using the selected Clang's libc++ for Velox consumers: ${_runtime}")
+  endif()
+  cmake_pop_check_state()
+endif()
+
 # --- Helper: find Homebrew package (macOS only, no-op on Linux) ---
 function(pangrova_find_brew_package PKG_NAME)
   if(NOT APPLE)

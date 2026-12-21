@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -36,6 +38,16 @@ class NativeToolchainTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
+
+    def without_ripgrep(self):
+        # Model a runner with no rg even when the developer machine has it.
+        shell_env = self.root / "without-ripgrep.sh"
+        shell_env.write_text("""command() {
+    if [[ "$*" == "-v rg" ]]; then return 1; fi
+    builtin command "$@"
+}
+""")
+        self.env["BASH_ENV"] = str(shell_env)
 
     def run_action(self, name, action_path=ACTION):
         github_env = self.root / "github-env"
@@ -72,7 +84,7 @@ class NativeToolchainTest(unittest.TestCase):
         environment, _, trace = self.run_action("Install build tools (Linux)")
         self.assertIn("gcc-13 g++-13", trace)
         self.assertIn("libgflags-dev", trace)
-        self.assertIn("ripgrep", trace)
+        self.assertNotIn("ripgrep", trace)
         self.assertEqual(environment, "CC=gcc-13\nCXX=g++-13\n")
 
     def test_linux_action_checks_and_runs_a_static_gflags_consumer(self):
@@ -108,7 +120,7 @@ exit 1
 
     def macos_tooling(self, llvm_formula="llvm@17", bison_installed=True, flex_installed=True):
         for name in ("cmake", "ninja", "autoconf", "automake", "glibtoolize",
-                     "pkg-config", "flex", "rg"):
+                     "pkg-config", "flex"):
             self.executable(self.bin / name, "exit 0")
         self.executable(self.bin / "bison", 'echo "bison (GNU Bison) 2.3"')
         bison = self.root / "bison/bin/bison"
@@ -156,6 +168,7 @@ fi
         return sdk_root, prefix
 
     def test_macos_action_exports_the_selected_llvm_prefix(self):
+        self.without_ripgrep()
         sdk_root, prefix = self.macos_tooling()
         environment, path, trace = self.run_action("Install build tools (macOS)")
         self.assertIn("auto-update=1 install-upgrade=1", trace)
@@ -168,35 +181,71 @@ fi
         self.assertIn(f"{self.root / 'bison/bin'}\n", path)
         self.assertNotIn("install bison\n", trace)
         self.assertNotIn("install flex\n", trace)
+        self.assertNotIn("ripgrep", trace)
 
-    def test_macos_compiler_cache_is_installed_and_exported(self):
-        self.executable(self.bin / "brew", """
-printf '%s\\n' "$*" >> "$TRACE"
-if [ "$*" = "install ccache" ]; then
-    printf '#!/bin/sh\\nprintf "ccache 4\\\\n"\\n' > "$HOME/bin/ccache"
-    chmod +x "$HOME/bin/ccache"
-fi
+    def macos_cache_fixture(self, failure=""):
+        archive = self.root / "release.tar.gz"
+        release = self.root / "release/ccache"
+        self.executable(release, 'printf "ccache version %s\n" "$CCACHE_FIXTURE_VERSION"')
+        with tarfile.open(archive, "w:gz") as fixture:
+            fixture.add(release, arcname="ccache-4.14.4-darwin/ccache")
+        self.executable(self.bin / "brew", 'echo "unexpected brew call" >> "$TRACE"; exit 1')
+        self.executable(self.bin / "curl", """
+printf 'download %s\n' "$*" >> "$TRACE"
+test "$CACHE_FAILURE" != download || exit 22
+while [ "$#" -gt 0 ] && [ "$1" != '--output' ]; do shift; done
+test "$#" -eq 2 || exit 1
+cp "$CCACHE_FIXTURE_ARCHIVE" "$2"
 """)
-        environment, _, trace = self.run_action("Provision compiler cache (macOS)", MACOS_CACHE_ACTION)
-        self.assertIn("install ccache", trace)
+        self.executable(self.bin / "shasum", """
+printf 'check %s\n' "$*" >> "$TRACE"
+test "$*" = '-a 256 --check --status' || exit 1
+read -r digest archive
+printf 'digest %s\n' "$digest" >> "$TRACE"
+test -f "$archive" && test "$CACHE_FAILURE" != checksum
+""")
+        self.executable(self.bin / "xcrun", """
+printf '%s\n' "$*" >> "$TRACE"
+# Apple lipo consumes all arguments after -verify_arch as architecture names.
+test "$#" -eq 5 && test "$1" = lipo && test -x "$2" &&
+    test "$3 $4 $5" = '-verify_arch x86_64 arm64' && test "$CACHE_FAILURE" != arch
+""")
+        paths = {kind: self.root / f"github-{kind}" for kind in ("env", "path")}
+        result = subprocess.run(
+            ["bash", "-e", "-c", action_script("Provision compiler cache (macOS)", MACOS_CACHE_ACTION)],
+            env=dict(self.env, RUNNER_TEMP=str(self.root), TRACE=str(self.root / "trace"), CACHE_FAILURE=failure,
+                     CCACHE_FIXTURE_ARCHIVE=str(archive),
+                     CCACHE_FIXTURE_VERSION="4.14.3" if failure == "version" else "4.14.4",
+                     GITHUB_ENV=str(paths["env"]), GITHUB_PATH=str(paths["path"])),
+            text=True, capture_output=True)
+        return result, paths
+
+    def test_macos_compiler_cache_installs_only_the_verified_release(self):
+        self.executable(self.bin / "ccache", 'echo "unexpected PATH ccache" >> "$TRACE"; exit 1')
+        result, paths = self.macos_cache_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        trace = (self.root / "trace").read_text()
+        self.assertIn("https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz", trace)
+        self.assertIn("digest de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72", trace)
+        self.assertNotIn("unexpected", trace)
+        tool_dir = Path(paths["path"].read_text().strip())
+        self.assertIn(f"lipo {tool_dir / 'ccache'} -verify_arch x86_64 arm64", trace)
+        self.assertTrue(os.access(tool_dir / "ccache", os.X_OK))
+        self.assertFalse((tool_dir / "ccache.tar.gz").exists())
+        environment = paths["env"].read_text()
         self.assertIn(f"CCACHE_DIR={self.root}/.cache/ccache", environment)
         self.assertIn("CCACHE_COMPILERCHECK=content", environment)
-        self.assertIn("CMAKE_CXX_COMPILER_LAUNCHER=ccache", environment)
-        self.assertIn("CMAKE_C_COMPILER_LAUNCHER=ccache", environment)
-
-    def test_macos_compiler_cache_reuses_working_binary(self):
-        self.executable(self.bin / "ccache", 'printf "%s\\n" "$*" >> "$TRACE"')
-        self.executable(self.bin / "brew", 'exit 1')
-        environment, _, trace = self.run_action("Provision compiler cache (macOS)", MACOS_CACHE_ACTION)
-        self.assertIn("--version", trace)
         self.assertIn("CCACHE_MAXSIZE=3G", environment)
+        self.assertIn(f"CMAKE_CXX_COMPILER_LAUNCHER={tool_dir}/ccache", environment)
+        self.assertIn(f"CMAKE_C_COMPILER_LAUNCHER={tool_dir}/ccache", environment)
 
-    def test_macos_compiler_cache_install_failure_is_not_ignored(self):
-        self.executable(self.bin / "brew", "exit 1")
-        env = dict(self.env, GITHUB_ENV=str(self.root / "github-env"))
-        result = subprocess.run(["bash", "-e", "-c", action_script("Provision compiler cache (macOS)", MACOS_CACHE_ACTION)],
-                                env=env, text=True, capture_output=True)
-        self.assertNotEqual(result.returncode, 0)
+    def test_macos_compiler_cache_failure_never_exports_a_launcher(self):
+        for failure in ("download", "checksum", "arch", "version"):
+            with self.subTest(failure=failure):
+                result, paths = self.macos_cache_fixture(failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(paths["env"].exists())
+                self.assertFalse(paths["path"].exists())
 
     def test_macos_action_installs_bison_when_only_the_system_version_exists(self):
         self.macos_tooling(bison_installed=False)
@@ -226,7 +275,7 @@ case "$1" in
   -m) echo {arch} ;;
 esac
 """)
-        for name in ("cmake", "ninja", "git", "cargo", "rustc", "rg", "autoconf",
+        for name in ("cmake", "ninja", "git", "cargo", "rustc", "autoconf",
                      "automake", "pkg-config", "glibtoolize", "xcode-select", "brew"):
             self.executable(self.bin / name, "exit 0")
         openssl = self.root / "OpenSSL 3"
@@ -281,6 +330,7 @@ printf '%s\\n' "$@" >> "$TRACE"
                               text=True, capture_output=True)
 
     def test_macos_intel_bootstrap_reaches_dependency_configure(self):
+        self.without_ripgrep()
         result = self.bootstrap(full=True, build_deps=True, arch="x86_64")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         trace = (self.root / "cmake-trace").read_text()
@@ -390,6 +440,8 @@ install_fbthrift() {
         env = dict(self.env, VELOX_DIR=str(sdk), WORK_DIR=str(self.root),
                    VELOX_REF="fixture", GRPC_VERSION="fixture", PROTOBUF_VERSION="fixture",
                    ABSEIL_VERSION="fixture", OS="Linux", NPROC="1", CC="cc", CXX="c++",
+                   # The isolated PATH may only expose an older system Python.
+                   PANGROVA_FUNCTION_CONTRACT_PYTHON=sys.executable,
                    PANGROVA_PRODUCTION_BUILD="OFF", CMAKE_LAUNCHER_FLAGS="",
                    PANGROVA_CMAKE_BIN=str(self.bin / "cmake"), DEPS_PREFIX=str(self.root / "deps"),
                    PANGROVA_BOOTSTRAP_SCRIPT_DIR=str(BOOTSTRAP.parent))
@@ -406,6 +458,8 @@ install_fbthrift() {
                 self.assertIn("prepared duckdb=false", observed)
                 self.assertEqual("compiled" in observed, phase == "velox")
                 self.assertEqual("-DVELOX_ENABLE_DUCKDB=OFF" in observed, phase == "velox")
+                if phase == "velox":
+                    self.assertIn(f"-DPython3_EXECUTABLE={sys.executable}", observed.splitlines())
 
     def test_prepared_macos_velox_requires_prerequisites_and_does_not_rebuild_them(self):
         sdk = self.root / "velox"
@@ -601,21 +655,31 @@ esac
         boost.mkdir(parents=True)
         self.executable(boost / 'bootstrap.sh', 'printf "%s\\n" "$@" > "$BOOTSTRAP_TRACE"')
         self.executable(boost / 'b2', 'printf "%s\\n" "$@" > "$TRACE"; exit "$BUILD_EXIT"')
+        prepare = self.root / 'prepare-boost-source.sh'
+        self.executable(prepare, 'printf "%s\\n" "$@" > "$PREPARE_TRACE"; exit "$PREPARE_EXIT"')
         env = dict(self.env, BOOST_VERSION='boost-1.84.0', DEPENDENCY_DIR=str(boost.parent),
+                   PANGROVA_BOOST_PREPARE_SCRIPT=str(prepare), PREPARE_TRACE=str(self.root / 'prepare-trace'),
                    INSTALL_PREFIX=str(self.root / 'install prefix'), NPROC='2', SUDO='',
                    TRACE=str(self.root / 'b2-trace'), BOOTSTRAP_TRACE=str(self.root / 'bootstrap-trace'))
         for exit_code in (0, 37):
             with self.subTest(exit_code=exit_code):
                 result = subprocess.run(
-                    ['/bin/bash', '-c', 'set -euo pipefail\nwget_and_untar() { :; }\n' +
-                     installer + '\ninstall_boost\n'], env=dict(env, BUILD_EXIT=str(exit_code)),
+                    ['/bin/bash', '-c', 'set -euo pipefail\n' +
+                     installer + '\ninstall_boost\n'], env=dict(env, BUILD_EXIT=str(exit_code), PREPARE_EXIT='0'),
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
+                self.assertEqual((self.root / 'prepare-trace').read_text().splitlines(),
+                                 ['boost-1.84.0', str(boost.parent)])
                 self.assertEqual((self.root / 'bootstrap-trace').read_text().splitlines(),
                                  [f'--prefix={self.root / "install prefix"}'])
                 self.assertEqual((self.root / 'b2-trace').read_text().splitlines(),
                                  ['-j2', '-d0', 'install', 'threading=multi', '--without-python',
                                   '--without-log'])
+        (self.root / 'bootstrap-trace').unlink()
+        result = subprocess.run(['/bin/bash', '-c', 'set -euo pipefail\n' + installer + '\ninstall_boost\n'],
+                                env=dict(env, BUILD_EXIT='0', PREPARE_EXIT='7'), capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'bootstrap-trace').exists())
 
     def test_macos_bootstrap_patches_folly_sources_before_configure(self):
         source = BOOTSTRAP.read_text()

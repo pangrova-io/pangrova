@@ -37,8 +37,10 @@ class NativeWriterRegistrationTest {
 
     private WorkerComponentRefs initializedRefs() {
         WorkerComponentRefs refs = new WorkerComponentRefs();
-        NativeRuntimeBootstrap.initialize(org.pangrova.testing.nativefixture.TestShuffleServiceConfig.config(
-                org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.withDefaults("writer-registration")), refs);
+        var config = org.pangrova.testing.nativefixture.TestShuffleServiceConfig.config(
+                org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.withDefaults("writer-registration"));
+        WorkerResourceBootstrap.startResources(config, refs);
+        NativeRuntimeBootstrap.initialize(config, refs);
         nativeRefs = refs;
         return refs;
     }

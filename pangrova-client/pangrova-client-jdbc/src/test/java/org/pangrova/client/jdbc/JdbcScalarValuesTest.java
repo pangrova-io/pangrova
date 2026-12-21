@@ -50,14 +50,26 @@ class JdbcScalarValuesTest {
             byte[] detached;
             try (var rows = new PangrovaResultSet(fetcher.open(endpoint,
                     System.currentTimeMillis() + 15_000), null, completion)) {
+                assertThat(rows.isBeforeFirst()).isTrue();
+                assertThat(rows.isBeforeFirst()).isTrue();
+                assertThat(rows.getRow()).isZero();
                 assertThatThrownBy(() -> rows.getInt(1)).isInstanceOf(SQLException.class);
                 assertThat(rows.next()).isTrue();
+                assertThat(rows.isFirst()).isTrue();
+                assertThat(rows.isBeforeFirst()).isFalse();
                 detached = firstRow(rows);
                 assertThat(rows.next()).isTrue();
+                assertThat(rows.isLast()).isFalse();
+                assertThat(rows.isLast()).isFalse();
+                assertThat(rows.getRow()).isEqualTo(2);
                 assertNullRow(rows);
                 assertThat(rows.next()).isTrue();
                 secondBatchFirstRow(rows);
                 assertThat(rows.next()).isTrue();
+                assertThat(rows.isLast()).isTrue();
+                assertThat(rows.isAfterLast()).isFalse();
+                assertThat(rows.isLast()).isTrue();
+                assertThat(completion.finished).hasValue(1);
                 expectRange(() -> rows.getFloat("double_value"));
                 assertThat(rows.getDouble("double_value")).isEqualTo(Double.MAX_VALUE);
                 assertThat(rows.getBoolean("text_value")).isFalse();

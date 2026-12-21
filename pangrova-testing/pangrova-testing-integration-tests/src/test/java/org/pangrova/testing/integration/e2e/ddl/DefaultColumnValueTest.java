@@ -18,9 +18,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * E2E tests for default column values on Iceberg v3 tables.
  *
  * <p>Covers requirement A2: ADD COLUMN DEFAULT reads old files with default,
- * new inserts use default, and type mismatch produces error.
+ * new inserts use default, and type mismatch produces error.</p>
  *
- * <p>Requirements: A2
+ * <p>Requirements: A2</p>
  */
 @DisplayName("Default Column Values - Iceberg v3")
 class DefaultColumnValueTest extends SqlE2ETestBase {
@@ -104,33 +104,72 @@ class DefaultColumnValueTest extends SqlE2ETestBase {
     // --- Task 1.4.8: New INSERT without specifying column uses default ---
 
     @Nested
-    @DisplayName("1.4.8 - New inserts without column return null (write-time default not yet implemented)")
+    @DisplayName("1.4.8 - New inserts use defaults only for omitted columns")
     class NewInsertUsesDefault {
 
         @Test
-        @DisplayName("New row without specifying default column gets null (write-time default not yet implemented)")
+        @DisplayName("VALUES and SELECT use typed defaults while explicit NULL and values remain unchanged")
         void newRowUsesDefault() {
             sqlRunner.executeDdl("CREATE TABLE " + fqn()
                     + " (id BIGINT, name VARCHAR)"
                     + " TBLPROPERTIES ('format-version' = '3')");
-            sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, name) VALUES (1, 'alpha')");
-
             sqlRunner.executeDdl("ALTER TABLE " + fqn()
                     + " ADD COLUMN priority BIGINT DEFAULT 10");
+            sqlRunner.executeDdl("ALTER TABLE " + fqn()
+                    + " ADD COLUMN status VARCHAR DEFAULT ''");
 
-            // Insert new row without specifying priority column
+            sqlRunner.execute("INSERT INTO " + fqn() + " (id, name) VALUES (1, 'alpha')");
+            sqlRunner.execute("INSERT INTO " + fqn() + " (id, name) SELECT 2, 'beta'");
             sqlRunner.execute("INSERT INTO " + fqn()
-                    + " (id, name) VALUES (2, 'beta')");
+                    + " (id, name, priority, status) VALUES (3, 'gamma', NULL, NULL), (4, 'delta', 20, 'custom')");
+            sqlRunner.execute("INSERT INTO " + fqn()
+                    + " (id, name, priority, status) VALUES (5, 'epsilon', DEFAULT, DEFAULT)");
 
             List<TypedRow> rows = sqlRunner.execute(
-                    "SELECT id, name, priority FROM " + fqn()
-                            + " ORDER BY id");
+                    "SELECT id, name, priority, status FROM " + fqn() + " ORDER BY id");
 
-            assertThat(rows).hasSize(2);
-            // Neither read-time nor write-time default injection is implemented yet.
-            assertThat(rows.get(0).getRaw("priority")).isNull();
+            assertThat(rows).hasSize(5);
+            assertThat(rows.get(0).getRaw("priority")).isEqualTo(10L);
+            assertThat(rows.get(0).getRaw("status")).isEqualTo("");
+            assertThat(rows.get(1).getRaw("priority")).isEqualTo(10L);
+            assertThat(rows.get(1).getRaw("status")).isEqualTo("");
+            assertThat(rows.get(2).getRaw("priority")).isNull();
+            assertThat(rows.get(2).getRaw("status")).isNull();
+            assertThat(rows.get(3).getRaw("priority")).isEqualTo(20L);
+            assertThat(rows.get(3).getRaw("status")).isEqualTo("custom");
+            assertThat(rows.get(4).getRaw("priority")).isEqualTo(10L);
+            assertThat(rows.get(4).getRaw("status")).isEqualTo("");
+        }
+    }
+
+    @Nested
+    @DisplayName("CREATE TABLE retains the original typed default declaration")
+    class CreateColumnDefaults {
+        @Test
+        @DisplayName("Fresh table DEFAULT works without an ALTER and preserves explicit NULL")
+        void createUsesDefaultsForInitialAndLaterWrites() {
+            sqlRunner.executeDdl("CREATE TABLE " + fqn()
+                    + " (id BIGINT, priority BIGINT DEFAULT 42, status VARCHAR DEFAULT '', "
+                    + "amount DECIMAL(16,4) DEFAULT 12.3400)");
+
+            sqlRunner.execute("INSERT INTO " + fqn() + " (id) VALUES (1)");
+            sqlRunner.execute("INSERT INTO " + fqn()
+                    + " VALUES (2, NULL, NULL, NULL), (3, 7, 'custom', 88.1250)");
+            sqlRunner.execute("INSERT INTO " + fqn() + " VALUES (4, DEFAULT, DEFAULT, DEFAULT)");
+
+            var rows = sqlRunner.execute("SELECT id, priority, status, amount FROM " + fqn() + " ORDER BY id");
+            assertThat(rows).hasSize(4);
+            for (int index : List.of(0, 3)) {
+                assertThat(rows.get(index).getRaw("priority")).isEqualTo(42L);
+                assertThat(rows.get(index).getRaw("status")).isEqualTo("");
+                assertThat(rows.get(index).getRaw("amount")).isEqualTo(new java.math.BigDecimal("12.3400"));
+            }
             assertThat(rows.get(1).getRaw("priority")).isNull();
+            assertThat(rows.get(1).getRaw("status")).isNull();
+            assertThat(rows.get(1).getRaw("amount")).isNull();
+            assertThat(rows.get(2).getRaw("priority")).isEqualTo(7L);
+            assertThat(rows.get(2).getRaw("status")).isEqualTo("custom");
+            assertThat(rows.get(2).getRaw("amount")).isEqualTo(new java.math.BigDecimal("88.1250"));
         }
     }
 

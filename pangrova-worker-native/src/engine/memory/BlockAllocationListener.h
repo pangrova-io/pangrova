@@ -56,6 +56,9 @@ class BlockAllocationListener {
   // diff == 0: no-op, returns 0.
   int64_t allocationChanged(int64_t diff);
 
+  // Called after Worker and Native tasks have drained, before detaching the arbitrator.
+  void closeAfterDrain();
+
   // Committed usable reservation (excluding externally retired in-flight credit).
   int64_t reservedBytes() const {
     return reservation_.snapshot().reserved_bytes;

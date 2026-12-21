@@ -1,0 +1,100 @@
+diff --git a/velox/exec/AggregateInfo.cpp b/velox/exec/AggregateInfo.cpp
+index 044a510..7020e35 100644
+--- a/velox/exec/AggregateInfo.cpp
++++ b/velox/exec/AggregateInfo.cpp
+@@ -21,0 +22 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
+@@ -37,0 +39,23 @@ std::vector<core::LambdaTypedExprPtr> extractLambdaInputs(
++
++void applyAggregateMetadata(
++    AggregateInfo& info,
++    const core::AggregationNode::Aggregate& aggregate,
++    const RowTypePtr& inputType,
++    const core::QueryConfig& config) {
++  const auto& registry = config.functionRegistrySnapshot();
++  const auto& name = aggregate.call->name();
++  const auto owned = registry ? registry->aggregate(name) : nullptr;
++  VELOX_USER_CHECK(!registry || owned,
++      "Aggregate not present in owned registry snapshot: {}", name);
++  const auto& metadata = owned ? owned->metadata : getAggregateFunctionMetadata(name);
++  info.distinct = !metadata.ignoreDuplicates && aggregate.distinct;
++  if (metadata.orderSensitive) {
++    const auto numSortingKeys = aggregate.sortingKeys.size();
++    VELOX_CHECK_EQ(numSortingKeys, aggregate.sortingOrders.size());
++    info.sortingOrders = aggregate.sortingOrders;
++    info.sortingKeys.reserve(numSortingKeys);
++    for (const auto& key : aggregate.sortingKeys) {
++      info.sortingKeys.push_back(exprToChannel(key.get(), inputType));
++    }
++  }
++}
+@@ -86,2 +110,2 @@ std::vector<AggregateInfo> toAggregateInfo(
+-    info.intermediateType =
+-        resolveIntermediateType(name, aggregate.rawInputTypes);
++    info.intermediateType = resolveIntermediateType(
++        name, aggregate.rawInputTypes, operatorCtx.driverCtx()->queryConfig());
+@@ -122,17 +146,2 @@ std::vector<AggregateInfo> toAggregateInfo(
+-    // 1. Ignore duplicates property
+-    //    if aggregate function is not sensitive to duplicates.
+-    // 2. Ignore sorting properties
+-    //    if aggregate function is not sensitive to the order of inputs.
+-    auto* entry = getAggregateFunctionEntry(name);
+-    const auto& metadata = entry->metadata;
+-    info.distinct = !metadata.ignoreDuplicates && aggregate.distinct;
+-    if (metadata.orderSensitive) {
+-      // Sorting keys and orders.
+-      const auto numSortingKeys = aggregate.sortingKeys.size();
+-      VELOX_CHECK_EQ(numSortingKeys, aggregate.sortingOrders.size());
+-      info.sortingOrders = aggregate.sortingOrders;
+-      info.sortingKeys.reserve(numSortingKeys);
+-      for (const auto& key : aggregate.sortingKeys) {
+-        info.sortingKeys.push_back(exprToChannel(key.get(), inputType));
+-      }
+-    }
++    applyAggregateMetadata(info, aggregate, inputType,
++        operatorCtx.driverCtx()->queryConfig());
+diff --git a/velox/exec/ColumnStatsCollector.cpp b/velox/exec/ColumnStatsCollector.cpp
+index 1ec8567..6e8bc19 100644
+--- a/velox/exec/ColumnStatsCollector.cpp
++++ b/velox/exec/ColumnStatsCollector.cpp
+@@ -103 +103 @@ std::vector<AggregateInfo> ColumnStatsCollector::createAggregates(
+-        aggregate.call->name(), aggregate.rawInputTypes);
++        aggregate.call->name(), aggregate.rawInputTypes, *queryConfig_);
+diff --git a/velox/exec/AggregateFunctionRegistry.cpp b/velox/exec/AggregateFunctionRegistry.cpp
+index 1122218..a73329d 100644
+--- a/velox/exec/AggregateFunctionRegistry.cpp
++++ b/velox/exec/AggregateFunctionRegistry.cpp
+@@ -18,0 +19,2 @@
++#include "velox/core/QueryConfig.h"
++#include "velox/expression/FunctionRegistrySnapshot.h"
+@@ -96,0 +99,14 @@ TypePtr resolveIntermediateType(
++TypePtr resolveIntermediateType(
++    const std::string& name,
++    const std::vector<TypePtr>& argTypes,
++    const core::QueryConfig& config) {
++  if (const auto& registry = config.functionRegistrySnapshot()) {
++    const auto bound = registry->bindAggregate(name, argTypes);
++    VELOX_USER_CHECK(bound.has_value(),
++        "Aggregate signature not present in owned registry snapshot: {}",
++        toString(name, argTypes));
++    return bound->intermediateType;
++  }
++  return resolveIntermediateType(name, argTypes);
++}
++
+diff --git a/velox/exec/AggregateFunctionRegistry.h b/velox/exec/AggregateFunctionRegistry.h
+index 4adea53..2415036 100644
+--- a/velox/exec/AggregateFunctionRegistry.h
++++ b/velox/exec/AggregateFunctionRegistry.h
+@@ -22,0 +23,4 @@
++namespace facebook::velox::core {
++class QueryConfig;
++}
++
+@@ -58,0 +63,6 @@ TypePtr resolveIntermediateType(
++/// Resolves from the query-owned registration when one is supplied or required.
++TypePtr resolveIntermediateType(
++    const std::string& name,
++    const std::vector<TypePtr>& argTypes,
++    const core::QueryConfig& config);
++

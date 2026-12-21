@@ -16,6 +16,7 @@ import java.util.function.Consumer;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.execution.task.StageDispatchRecord;
 import org.pangrova.execution.stage.QueryExecutionScope;
@@ -88,7 +89,8 @@ public final class DAGLifecycleController {
     public synchronized void registerDagIfAbsent(String queryId, StageDAG dag) {
         queryDags.compute(queryId, (id, existing) -> {
             if (existing == null) {
-                terminalSignals.put(id, new CompletableFuture<>());
+                terminalSignals.compute(id, (ignored, prior) ->
+                        prior == null || prior.isDone() ? new CompletableFuture<>() : prior);
                 return new RegisteredDAG(dag, new TaskTerminalRegistry(id));
             }
             if (existing.dag() != dag) throw new IllegalStateException("Query already owns a different DAG: " + id);
@@ -117,6 +119,15 @@ public final class DAGLifecycleController {
         if (!owns(state.queryId(), state.dag())) {
             cancelExecution(state);
         }
+    }
+
+    /** Retires the exact published compute pass without declaring the original SQL terminal. */
+    public synchronized boolean retireRecoveredCompute(DAGExecutionState state) {
+        String queryId = state.queryId();
+        if (!owns(queryId, state.dag()) || !liveExecutions.remove(queryId, state)) return false;
+        retireDag(queryId);
+        queryContexts.remove(queryId);
+        return true;
     }
 
     /** Returns the active live DAG for an exact Worker status observation. */
@@ -286,8 +297,10 @@ public final class DAGLifecycleController {
             AtomicBoolean cancelled,
             List<StageDispatchRecord> dispatched) {
         cancelled.set(true);
-        canceller.cancelAllTasks(queryId, dispatched);
-        finishQuery(queryId, dag, false);
+        // Retiring volatile control is not a Native exit receipt. Always detach it so a fenced
+        // successor can reopen the original durable state even if a Worker cancel request failed.
+        ResourceCloser.closeAll(null, () -> canceller.cancelAllTasks(queryId, dispatched),
+                () -> finishQuery(queryId, dag, false));
     }
 
     /** Clears a failed query and notifies lifecycle handlers. */

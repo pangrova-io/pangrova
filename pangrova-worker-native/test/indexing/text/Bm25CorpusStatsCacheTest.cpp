@@ -19,14 +19,14 @@ namespace {
 class Bm25CorpusStatsCacheTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    if (artifact::ParsedArtifactCache::instance().enabled()) {
-      artifact::ParsedArtifactCache::instance().shutdown();
+    if (resource::ParsedArtifactCache::instance().enabled()) {
+      resource::ParsedArtifactCache::instance().shutdown();
     }
   }
 
   void TearDown() override {
-    if (artifact::ParsedArtifactCache::instance().enabled()) {
-      artifact::ParsedArtifactCache::instance().shutdown();
+    if (resource::ParsedArtifactCache::instance().enabled()) {
+      resource::ParsedArtifactCache::instance().shutdown();
     }
   }
 };
@@ -40,7 +40,7 @@ TEST_F(Bm25CorpusStatsCacheTest, ExactSizingRespectsAdmissionAndRetiredLease) {
   std::filesystem::copy_file(first, second);
   const uint64_t resident = Bm25CorpusStats::residentBytesFromDisk(first);
   auto& cache = Bm25CorpusStatsCache::instance();
-  auto& parsed = artifact::ParsedArtifactCache::instance();
+  auto& parsed = resource::ParsedArtifactCache::instance();
   parsed.configure(resident - 1);
   EXPECT_EQ(cache.getOrLoad(first), nullptr);
   EXPECT_EQ(parsed.usedBytes(), 0);

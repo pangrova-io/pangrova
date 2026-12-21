@@ -12,6 +12,15 @@ on:
     branches: [main]
     paths:
       - 'pangrova-worker-native/dependency-versions.txt'
+      - 'pangrova-worker-native/patches/**'
+      - 'pangrova-worker-native/bin/**'
+      - 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json'
+      - 'pangrova-protocol/tools/function-contracts/**'
+      - '.github/actions/setup-native-build/**'
+      - '.github/actions/setup-macos-native-cache/**'
+      - '.github/actions/prepare-macos-native-sdk/**'
+      - '.github/workflows/native-deps-baseline.yml'
+      - '.github/workflows/native-platform.yml'
 
 permissions:
   contents: read
@@ -22,10 +31,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  trusted-ref:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require the trusted main branch for shared dependency publishing
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main || "$DEFAULT_BRANCH" != main ]]; then
+            echo "::error::Run this workflow on the main default branch."
+            exit 1
+          fi
+
   warm:
+    needs: trusted-ref
     name: Warm baseline (${{ matrix.platform.name }})
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 360
+    env:
+      CCACHE_COMPILERCHECK: content
     permissions:
       contents: read
       packages: write
@@ -37,6 +63,8 @@ jobs:
           - { name: linux-aarch_64, runner: ubuntu-24.04-arm, os: linux }
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up function-contract Python
         uses: actions/setup-python@v7
@@ -72,10 +100,13 @@ jobs:
           path: ~/.cache/ccache
           key: pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-${{ github.sha }}
           restore-keys: |
-            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-
+            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-
+            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
 
       - name: Install and verify the native toolchain
         uses: ./.github/actions/setup-native-build
+        with:
+          recover-noble-gflags: ${{ matrix.platform.name == 'linux-x86_64' }}
 
       - name: Build dependency prefix and Velox build layer
         run: bash ./pangrova-worker-native/bin/setup-native-build-env.sh
@@ -101,6 +132,7 @@ jobs:
           printf '### Published `%s`\n' "$image" >> "$GITHUB_STEP_SUMMARY"
 
   warm-macos:
+    needs: trusted-ref
     name: Warm baseline (${{ matrix.platform.name }})
     strategy:
       fail-fast: false

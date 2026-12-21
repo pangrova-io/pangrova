@@ -53,6 +53,27 @@ class QueryOperatorStatsRegistryTest {
     }
 
     @Test
+    void onlyMeasuredCallbackCostsReachTheExactAttempt() {
+        var registry = new QueryOperatorStatsRegistry();
+        var id = attempt(0, 0, 0, "udf");
+        var cost = org.pangrova.protocol.v2.JvmFunctionStats.newBuilder()
+                .setKind(org.pangrova.protocol.v2.JvmFunctionStats.Kind.GOVERNED)
+                .setRows(7).setBatches(2).setTransportNanos(59).setCopiedBytes(24);
+        var measured = stats(1).toBuilder().addOperatorStats(OperatorStats.newBuilder()
+                .setOperatorType("Project").setPlanNodeId("ai").addJvmFunctions(cost)).build();
+        registry.record(id, report(id, 1, "FINISHED", measured), null);
+        var ops = registry.attemptStats("query").get(0).operators();
+        assertThat(ops.get(0).jvmFunctions()).isEmpty();
+        assertThat(ops.get(1).jvmFunctions()).singleElement().satisfies(value -> {
+            assertThat(value.kind()).isEqualTo("GOVERNED");
+            assertThat(value.rows()).isEqualTo(7);
+            assertThat(value.transportNanos()).isEqualTo(59);
+            assertThat(value.copiedBytes()).isEqualTo(24);
+            assertThat(value.allocatedBytes()).isNull();
+        });
+    }
+
+    @Test
     void absentAndEmptyReportsProvideNoTelemetry() {
         var registry = new QueryOperatorStatsRegistry();
         var attempt = attempt(0, 0, 0, "empty");
@@ -76,6 +97,7 @@ class QueryOperatorStatsRegistryTest {
         assertThat(registry.attemptStats("query")).singleElement().satisfies(sample -> {
             assertThat(sample.reportSequence()).isEqualTo(2L);
             assertThat(sample.operators()).isEmpty();
+            assertThat(sample.nativeArtifactCache()).isNull();
             assertThat(sample.nativeObjectReads().metadataCalls()).isOne();
             assertThat(sample.nativeObjectReads().failedCalls()).isOne();
         });
@@ -134,6 +156,33 @@ class QueryOperatorStatsRegistryTest {
                 assertThat(metric.waitForSplitNanos()).isEqualTo(7_000_000L);
                 assertThat(metric.waitForConnectorNanos()).isEqualTo(2_000_000L);
             });
+        });
+    }
+
+    @Test
+    void cacheActivitySurvivesEmptyOperatorsAndStaleSupplementalReports() {
+        var registry = new QueryOperatorStatsRegistry();
+        var issued = attempt(1, 2, 0, "reader");
+        var sample = NativeTaskStats.newBuilder().setCacheHitCount(2).setCacheMissCount(1)
+                .setCacheHitBytes(128).setCacheMissBytes(64).setCacheEvictionCount(3)
+                .setCacheAdmissionRejectionCount(4).build();
+        var canonical = org.pangrova.protocol.v2.TaskReport.newBuilder().setAttempt(issued)
+                .setNativeTaskStats(sample).build();
+        registry.record(issued, report(issued, 2, "FINISHED", null), canonical);
+        registry.record(issued, report(issued, 1, "RUNNING", stats(9)), null);
+        assertThat(registry.attemptStats("query")).singleElement().satisfies(profile -> {
+            assertThat(profile.operators()).isEmpty();
+            assertThat(profile.reportSequence()).isEqualTo(2);
+            assertThat(profile.elapsedTimeMs()).isNull();
+            assertThat(profile.cpuTimeMs()).isNull();
+            assertThat(profile.backpressureWaitMs()).isNull();
+            var cache = profile.nativeArtifactCache();
+            assertThat(cache.hitCount()).isEqualTo(2);
+            assertThat(cache.missCount()).isOne();
+            assertThat(cache.hitBytes()).isEqualTo(128);
+            assertThat(cache.missBytes()).isEqualTo(64);
+            assertThat(cache.evictions()).isEqualTo(3);
+            assertThat(cache.admissionRejections()).isEqualTo(4);
         });
     }
 

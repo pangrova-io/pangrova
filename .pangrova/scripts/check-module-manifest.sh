@@ -24,35 +24,5 @@ if [[ ! -f "${GENERATOR}" || ! -f "${MANIFEST}" ]]; then
     exit 2
 fi
 
-"${GENERATOR}" --check
-
-# Capture discovery first: process substitution would hide its exit status and
-# could report success after a Python traceback or an unreadable source tree.
-artifacts="$(python3 - "${GENERATOR}" <<'PYTHON'
-import importlib.util
-import sys
-
-spec = importlib.util.spec_from_file_location("module_baseline", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-for artifact, facts in module.pom_artifacts().items():
-    if facts["packaging"] != "pom" or facts["leaf"]:
-        print(artifact)
-PYTHON
-)"
-
-missing=0
-while IFS= read -r artifact; do
-    [[ -z "${artifact}" ]] && continue
-    if ! grep -qE "^  ${artifact}:" "${MANIFEST}"; then
-        echo "VIOLATION: artifact '${artifact}' has no modules.yaml entry" >&2
-        missing=$((missing + 1))
-    fi
-done <<< "${artifacts}"
-
-if [[ ${missing} -gt 0 ]]; then
-    echo "FAIL: ${missing} artifact(s) missing from .pangrova/modules.yaml." >&2
-    exit 1
-fi
-
-echo "OK: module manifest and baseline are current."
+# The generator checks ownership against the same leaf set it uses for facts.
+exec python3 "${GENERATOR}" --check

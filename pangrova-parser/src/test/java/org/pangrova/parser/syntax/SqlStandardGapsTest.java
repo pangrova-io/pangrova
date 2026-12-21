@@ -1,7 +1,8 @@
 package org.pangrova.parser.syntax;
 
 import org.pangrova.parser.api.enums.SqlJoinType;
-import org.pangrova.parser.api.enums.TableSamplingMethod;
+import org.pangrova.parser.api.ast.table.enums.TableSamplingMethod;
+import org.pangrova.parser.api.ast.query.enums.CteSearchOrder;
 import org.pangrova.parser.api.enums.ExpressionType;
 import org.pangrova.parser.api.ast.*;
 import org.pangrova.parser.api.ast.expression.ParameterMarker;
@@ -29,6 +30,28 @@ class SqlStandardGapsTest {
         assertThat(cte.recursive()).isTrue();
         assertThat(cte.ctes()).hasSize(1);
         assertThat(cte.ctes().get(0).name()).isEqualTo("cte");
+    }
+
+    @Test
+    void parseCteDepthFirstSearchOrder() {
+        var query = (CteQuery) parser.parse(
+                "WITH RECURSIVE roots(id) AS (SELECT 1 UNION ALL SELECT 2) "
+                        + "SEARCH DEPTH FIRST BY id SET visit_order SELECT * FROM roots");
+        var search = query.ctes().get(0).searchClause().orElseThrow();
+        assertThat(search.order()).isEqualTo(CteSearchOrder.DEPTH_FIRST);
+        assertThat(search.orderBy()).hasSize(1);
+        assertThat(search.sequenceColumn()).isEqualTo("visit_order");
+    }
+
+    @Test
+    void parseCteBreadthFirstSearchOrder() {
+        var query = (CteQuery) parser.parse(
+                "WITH RECURSIVE roots(id) AS (SELECT 1 UNION ALL SELECT 2) "
+                        + "SEARCH BREADTH FIRST BY id SET visit_order SELECT * FROM roots");
+        var search = query.ctes().get(0).searchClause().orElseThrow();
+        assertThat(search.order()).isEqualTo(CteSearchOrder.BREADTH_FIRST);
+        assertThat(search.orderBy()).hasSize(1);
+        assertThat(search.sequenceColumn()).isEqualTo("visit_order");
     }
 
     @Test

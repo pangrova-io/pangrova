@@ -93,7 +93,7 @@ public final class PostgresMetadataSyncRepository implements MetadataSyncReposit
             connection.setAutoCommit(false);
             try {
                 lockDeployment(connection, scope);
-                var pending = SyncIntentJournal.pending(connection, scope.catalogName());
+                var pending = SyncCompletionRows.readPending(connection, scope.catalogName());
                 if (pending.isPresent()) {
                     var completion = pending.orElseThrow();
                     pendingId = completion.runId();
@@ -130,7 +130,7 @@ public final class PostgresMetadataSyncRepository implements MetadataSyncReposit
             SyncIntentJournal.requirePending(connection, completion.runId());
             return;
         }
-        var pending = SyncIntentJournal.pending(connection, completion.scope().catalogName());
+        var pending = SyncCompletionRows.readPending(connection, completion.scope().catalogName());
         if (pending.isPresent()) {
             throw new MetadataSyncPendingException(pending.orElseThrow().runId(),
                     new IllegalStateException("Recover the existing catalog completion before submitting another run"));

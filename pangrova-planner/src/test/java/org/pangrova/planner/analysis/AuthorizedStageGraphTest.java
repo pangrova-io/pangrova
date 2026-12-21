@@ -1,5 +1,7 @@
 package org.pangrova.planner.analysis;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.pangrova.planner.api.enums.AiInvocationOperation;
 import org.pangrova.planner.enums.StageTerminalPurpose;
 import org.pangrova.planner.enums.ShuffleType;
@@ -149,7 +151,7 @@ class AuthorizedStageGraphTest {
     private static SerializedStage stage(int id, int parallelism, String role, String source,
             SerializedPlanFragment plan) throws Exception {
         List<SplitSourceDescriptor> sources = source == null ? List.of() : List.of(
-                new SplitSourceDescriptor("lake", "raw", source, Constraint.EMPTY, List.of("id"), java.util.Optional.empty()));
+                new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", source)), Constraint.EMPTY, List.of("id"), java.util.Optional.empty()));
         var schema = SubstraitRelationLayout.rootSchema(Plan.parseFrom(plan.planBytes()).getRelations(0).getRoot());
         return new SerializedStage(id, parallelism, role, plan, sources,
                 SubstraitRelationLayout.topLevelNames(schema), List.of(), List.of(), -1, -1);

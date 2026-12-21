@@ -1,6 +1,6 @@
 package org.pangrova.worker.task;
 
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.worker.execution.TaskExecutor;
 import org.pangrova.worker.exception.NativeTaskCreationFailure;
 

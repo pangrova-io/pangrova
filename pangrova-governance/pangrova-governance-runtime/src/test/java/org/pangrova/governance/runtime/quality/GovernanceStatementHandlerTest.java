@@ -22,6 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class GovernanceStatementHandlerTest {
 
+    private static final QualityExecutionIdentity OWNER =
+            new QualityExecutionIdentity("quality-test-user", "quality-test-tenant");
+    private static final GovernanceStatementHandler.RuleScope SCOPE = new GovernanceStatementHandler.RuleScope(
+            "catalog", "schema", "table", java.util.UUID.randomUUID(), OWNER);
+
     private InMemoryQualityRuleStore ruleStore;
     private GovernanceStatementHandler handler;
 
@@ -39,22 +44,15 @@ class GovernanceStatementHandlerTest {
         DataQualityRule rule = rule(1, "null_check", "col IS NOT NULL");
         ruleStore.saveRule(rule);
 
-        List<QualityCheckResult> results = handler.handleRunCheck(
-                "catalog", "schema", "table");
-
-        assertEquals(1, results.size());
-        QualityCheckResult result = results.get(0);
-        assertEquals("null_check", result.ruleName());
-        assertFalse(result.passed());
-        assertTrue(result.errorMessage().contains("was not evaluated"));
-        assertEquals(0, result.totalRows());
-        assertEquals(0, result.failedRows());
-        assertEquals(List.of(result), ruleStore.getRecentResults());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleRunCheck(
+                () -> SCOPE, new TestQualityRuleExecutor()))
+                .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
+                .hasMessageContaining("was not evaluated");
+        assertTrue(ruleStore.getRecentResults().isEmpty());
     }
 
     @Test
-    void handleRunCheckReportsFailureForBlankExpression() {
-        // Rule with blank checkExpression should fail validation
+    void handleRunCheckReportsMeasuredFailure() {
         FailingRuleExecutor failingExecutor = new FailingRuleExecutor();
         GovernanceStatementHandler failHandler = new GovernanceStatementHandler(
                 ruleStore, failingExecutor,
@@ -63,8 +61,7 @@ class GovernanceStatementHandlerTest {
         DataQualityRule rule = rule(2, "bad_rule", "col > 0");
         ruleStore.saveRule(rule);
 
-        List<QualityCheckResult> results = failHandler.handleRunCheck(
-                "catalog", "schema", "table");
+        List<QualityCheckResult> results = failHandler.handleRunCheck(() -> SCOPE, failingExecutor);
 
         assertEquals(1, results.size());
         assertFalse(results.get(0).passed());
@@ -78,12 +75,13 @@ class GovernanceStatementHandlerTest {
                 2, "disabled_rule", "catalog", "schema", "table",
                 "col > 0", Severity.WARNING, "msg", false, null,
                 Instant.now(), Instant.now(),
-                new QualityExecutionIdentity("quality-test-user", "quality-test-tenant"), null);
+                OWNER, SCOPE.tableId());
         ruleStore.saveRule(enabled);
         ruleStore.saveRule(disabled);
+        handler = new GovernanceStatementHandler(ruleStore, new FailingRuleExecutor(),
+                new DataQualityAlerter(new AlertChannelRegistry()));
 
-        List<QualityCheckResult> results = handler.handleRunCheck(
-                "catalog", "schema", "table");
+        List<QualityCheckResult> results = handler.handleRunCheck(() -> SCOPE, new FailingRuleExecutor());
 
         assertEquals(1, results.size());
         assertEquals("enabled_rule", results.get(0).ruleName());
@@ -91,19 +89,16 @@ class GovernanceStatementHandlerTest {
 
     @Test
     void handleRunCheckHandlesExecutorException() {
+        QualityRuleExecutor crashing = rule -> { throw new RuntimeException("executor crash"); };
         GovernanceStatementHandler exHandler = new GovernanceStatementHandler(
-                ruleStore,
-                rule -> { throw new RuntimeException("executor crash"); },
+                ruleStore, crashing,
                 new DataQualityAlerter(new AlertChannelRegistry()));
 
         ruleStore.saveRule(rule(1, "crash_rule", "col > 0"));
 
-        List<QualityCheckResult> results = exHandler.handleRunCheck(
-                "catalog", "schema", "table");
-
-        assertEquals(1, results.size());
-        assertFalse(results.get(0).passed());
-        assertEquals("executor crash", results.get(0).errorMessage());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> exHandler.handleRunCheck(() -> SCOPE, crashing))
+                .isInstanceOf(RuntimeException.class).hasMessage("executor crash");
+        assertTrue(ruleStore.getRecentResults().isEmpty());
     }
 
     @Test
@@ -120,17 +115,72 @@ class GovernanceStatementHandlerTest {
         ruleStore.saveRule(rule(1, "rule_a", "col > 0"));
         ruleStore.saveRule(rule(2, "rule_b", "col IS NOT NULL"));
 
-        List<DataQualityRule> rules = handler.handleShowRules(
-                "catalog", "schema", "table");
+        List<DataQualityRule> rules = handler.handleShowRules(SCOPE);
 
         assertEquals(2, rules.size());
+    }
+
+    @Test
+    void showAndRunRejectARecreatedTableAtTheAuthorizedName() {
+        ruleStore.saveRule(rule(1, "stale", "col > 0"));
+        var replacement = new GovernanceStatementHandler.RuleScope(
+                "catalog", "schema", "table", java.util.UUID.randomUUID(), OWNER);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleShowRules(replacement))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleRunCheck(
+                () -> replacement, new TestQualityRuleExecutor()))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        assertTrue(ruleStore.getRecentResults().isEmpty());
+    }
+
+    @Test
+    void runReauthorizesBeforeEveryRuleAndStopsWhenTheTableChanges() {
+        ruleStore.saveRule(rule(1, "first", "col > 0"));
+        ruleStore.saveRule(rule(2, "second", "col < 100"));
+        var replacement = new GovernanceStatementHandler.RuleScope(
+                "catalog", "schema", "table", java.util.UUID.randomUUID(), OWNER);
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        var service = new GovernanceStatementHandler(ruleStore, new FailingRuleExecutor(),
+                new DataQualityAlerter(new AlertChannelRegistry()));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.handleRunCheck(
+                () -> checks.incrementAndGet() <= 2 ? SCOPE : replacement, new FailingRuleExecutor()))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        assertEquals(3, checks.get());
+        assertEquals(1, ruleStore.getRecentResults().size());
+    }
+
+    @Test
+    void runRejectsDefinitionChangesBetweenListingAndDispatch() {
+        ruleStore.saveRule(rule(1, "positive", "col > 0"));
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> handler.handleRunCheck(() -> {
+            if (checks.incrementAndGet() == 2) {
+                ruleStore.saveRule(rule(1, "positive", "col > 100"));
+            }
+            return SCOPE;
+        }, new TestQualityRuleExecutor())).isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        assertTrue(ruleStore.getRecentResults().isEmpty());
+    }
+
+    @Test
+    void showAndRunRequireBothPrincipalAndTenant() {
+        ruleStore.saveRule(rule(1, "private_rule", "col > 0"));
+        for (var identity : List.of(new QualityExecutionIdentity("someone", OWNER.tenantId()),
+                new QualityExecutionIdentity(OWNER.principal(), "another-tenant"))) {
+            var other = new GovernanceStatementHandler.RuleScope(
+                    "catalog", "schema", "table", SCOPE.tableId(), identity);
+            assertTrue(handler.handleShowRules(other).isEmpty());
+            assertTrue(handler.handleRunCheck(() -> other, new TestQualityRuleExecutor()).isEmpty());
+        }
+        assertTrue(ruleStore.getRecentResults().isEmpty());
     }
 
     private static DataQualityRule rule(long id, String name, String expression) {
         return new DataQualityRule(id, name, "catalog", "schema", "table",
                 expression, Severity.WARNING, "msg", true, null,
                 Instant.now(), Instant.now(),
-                new QualityExecutionIdentity("quality-test-user", "quality-test-tenant"), null);
+                OWNER, SCOPE.tableId());
     }
 
     /** Executor that always returns a failed result. */
@@ -140,7 +190,7 @@ class GovernanceStatementHandlerTest {
             return new QualityCheckResult(
                     0, rule.ruleId(), rule.ruleName(), rule.tableName(),
                     rule.severity(), Instant.now(), false, 100, 50, 10,
-                    "simulated failure", null);
+                    "simulated failure", rule.tableId());
         }
     }
 }

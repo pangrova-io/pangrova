@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.file.api.access.FileUrlClient;
 import org.pangrova.file.worker.WorkerFileClient;
@@ -32,6 +33,7 @@ class WorkerFileClientTest {
     private volatile boolean fail;
     private volatile String presignResponse = "{\"url\":\"https://storage.example/a.jpg?sig=x\","
             + "\"expiresAtEpochMillis\":1234}";
+    private volatile String listReply = listingJson();
     private volatile Map<String, Object> received;
     private volatile String receivedAuth;
     private volatile String receivedMethod;
@@ -41,16 +43,18 @@ class WorkerFileClientTest {
     @BeforeEach
     void setUp() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/v1/file-space/list", exchange -> {
+        com.sun.net.httpserver.HttpHandler list = exchange -> {
             receivedAuth = exchange.getRequestHeaders().getFirst("X-Internal-Auth");
             received = mapper.readValue(exchange.getRequestBody().readAllBytes(), Map.class);
             int status = fail ? 503 : 200;
-            byte[] body = (fail ? "{}" : listingJson()).getBytes(StandardCharsets.UTF_8);
+            byte[] body = (fail ? "{}" : listReply).getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(status, body.length);
             exchange.getResponseBody().write(body);
             exchange.close();
-        });
+        };
+        server.createContext("/v1/file-space/list", list);
+        server.createContext("/v1/file-space/lookup", list);
         server.createContext("/v1/file-space/object", exchange -> {
             receivedQuery = exchange.getRequestURI().getRawQuery();
             receivedMethod = exchange.getRequestMethod();
@@ -80,6 +84,22 @@ class WorkerFileClientTest {
     }
 
     @Test
+    void exactSelectionRejectsChildrenCursorsAndUnprovenAbsence() {
+        var grant = new FileAccessGrant(grant().workerUrl(), "descriptor", "signature", "head", "images/a.jpg", 0);
+        var client = client();
+        assertThat(client.list(grant, null).files()).singleElement().satisfies(file ->
+                assertThat(file.providerVersion()).isEqualTo("v1"));
+        assertThat(received.get("pageSize")).isEqualTo(1);
+        assertThatThrownBy(() -> client.list(grant, "next")).isInstanceOf(IllegalArgumentException.class);
+        listReply = listingJson().replace("a.jpg", "a.jpg/child");
+        assertThatThrownBy(() -> client.list(grant, null)).isInstanceOf(PangrovaException.class);
+        listReply = "{\"files\":[],\"nextPageToken\":\"continue\"}";
+        assertThatThrownBy(() -> client.list(grant, null)).isInstanceOf(PangrovaException.class);
+        fail = true;
+        assertThatThrownBy(() -> client.list(grant, null)).isInstanceOf(PangrovaException.class);
+    }
+
+    @Test
     void postsTheSignedGrantAndParsesTheListing() {
         FileListing listing = client().list(grant(), "page-2", 250);
 
@@ -96,21 +116,57 @@ class WorkerFileClientTest {
     }
 
     @Test
+    void invalidWorkerPagesCannotAuthorizeDirectoryPublicationOrStageRemoval() {
+        var client = client();
+        for (String reply : java.util.List.of(
+                listingJson().replace("images/a.jpg", "images-backup/a.jpg"),
+                listingJson().replace("images/a.jpg", "images/../a.jpg"),
+                listingJson().replace("\"nextPageToken\":null", "\"nextPageToken\":\"prior\""),
+                listingJson().replace(",\"nextPageToken\":null", ""),
+                listingJson().replace("\"nextPageToken\":null", "\"nextPageToken\":false"),
+                listingJson().replace("\"files\":", "\"files\":[],\"files\":"),
+                listingJson().replace("\"size\":10", "\"size\":\"10\""),
+                listingJson() + "{}")) {
+            listReply = reply;
+            assertThatThrownBy(() -> client.list(grant(), "prior", 1))
+                    .as("Rejected page %s", reply)
+                    .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                            assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE));
+        }
+    }
+
+    @Test
+    void rejectsDuplicateKeysAndRowsAboveTheRequestedLimit() throws Exception {
+        var file = mapper.readTree(listingJson()).path("files").get(0).toString();
+        listReply = "{\"files\":[" + file + "," + file + "],\"nextPageToken\":null}";
+        assertThatThrownBy(() -> client().list(grant(), null, 2)).isInstanceOf(PangrovaException.class);
+        listReply = "{\"files\":[" + file + "," + file.replace("a.jpg", "b.jpg") + "],\"nextPageToken\":null}";
+        assertThatThrownBy(() -> client().list(grant(), null, 1)).isInstanceOf(PangrovaException.class);
+    }
+
+    @Test
     void deletesWithTheVersionPreconditionInTheBody() {
-        client().delete(grant(), "v1");
+        client().delete(grant(), new FileDeleteCondition("v1", null));
 
         assertThat(receivedMethod).isEqualTo("DELETE");
         assertThat(receivedQuery).isEqualTo("descriptor=descriptor-value&signature=signature-value");
         assertThat(receivedContentType).isEqualTo("application/json");
         assertThat(receivedAuth).isEqualTo(SECRET);
-        assertThat(received).containsEntry("expectedVersion", "v1").hasSize(1);
+        assertThat(received).containsEntry("expectedVersion", "v1").containsEntry("listedEtag", null).hasSize(2);
+    }
+
+    @Test
+    void forwardsListingValidatorsWithoutCastingThemToVersions() {
+        client().delete(grant(), new FileDeleteCondition(null, "multipart-3"));
+        assertThat(received).containsEntry("expectedVersion", null)
+                .containsEntry("listedEtag", "multipart-3").hasSize(2);
     }
 
     @Test
     void deleteFailureSurfacesAsStorageUnavailable() {
         fail = true;
 
-        assertThatThrownBy(() -> client().delete(grant(), null))
+        assertThatThrownBy(() -> client().delete(grant(), new FileDeleteCondition(null, "etag")))
                 .isInstanceOfSatisfying(PangrovaException.class, failure ->
                         assertThat(failure.getErrorCode())
                                 .isEqualTo(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE));

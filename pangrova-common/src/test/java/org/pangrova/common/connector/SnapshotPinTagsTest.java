@@ -41,6 +41,19 @@ class SnapshotPinTagsTest {
     }
 
     @Test
+    void reservedReferencesCoverUnknownAndCaseAliasedOwnersWithoutClaimingIdentity() {
+        for (String name : List.of("pangrova_index_unknown", "PANGROVA_INDEX_unknown",
+                "pangrova_materialization_a_42", "PANGROVA_MATERIALIZATION_a_42")) {
+            assertThat(SnapshotPinTags.decodeAny(name)).isNull();
+            assertThatIllegalArgumentException().isThrownBy(() -> SnapshotPinTags.requireOrdinaryReference(name));
+        }
+        SnapshotPinTags.requireOrdinaryReference("user_release");
+        SnapshotPinTags.requireMaterializationTarget("pangrova_materialization_a_42", 42L);
+        assertThatThrownBy(() -> SnapshotPinTags.requireMaterializationTarget("pangrova_materialization_a_42", 2L))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void rejectsAnAbsentIndexBeforeNamingAnySnapshot() {
         for (String id : new String[] {null, "", "  "}) {
             assertThatIllegalArgumentException().isThrownBy(() -> SnapshotPinTags.forSnapshot(id, 1, "attempt", "snapshot"))

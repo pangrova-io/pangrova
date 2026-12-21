@@ -34,6 +34,7 @@ import org.pangrova.file.access.FileGrantAudit;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.file.api.space.FileSpaceDefinition;
 import org.pangrova.file.api.enums.FileSpaceType;
@@ -177,11 +178,11 @@ class FileSpaceControlPlaneContractE2ETest {
         FileAccessGrant delete =
                 grant("volumes", "images/a.bin", "delete");
         assertThatThrownBy(() -> worker.delete(delete.descriptor(), delete.signature(),
-                new FileSpaceFileResource.DeleteRequest("stale-version")))
+                new FileDeleteCondition("stale-version", null)))
                 .isInstanceOf(PangrovaException.class);
         assertThat(audit.query(AuditEventQuery.byType(AuditEventType.FILE_DELETED))).isEmpty();
         Response removed = worker.delete(delete.descriptor(), delete.signature(),
-                new FileSpaceFileResource.DeleteRequest(head.providerVersion()));
+                new FileDeleteCondition(head.providerVersion(), null));
         assertThat(removed.getStatus()).isEqualTo(204);
 
         FileAccessGrant relist = grant("volumes", "images", "list");

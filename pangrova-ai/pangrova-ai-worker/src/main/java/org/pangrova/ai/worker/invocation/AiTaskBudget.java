@@ -24,6 +24,7 @@ final class AiTaskBudget {
     final Semaphore concurrency;
     private final AiExecutionContext context;
     private final AiResourceLedger resources;
+    final java.util.Optional<GeneratedEmbeddingCache.Scope> generatedScope;
     private final Map<String, OperatorBudget> operators = new HashMap<>();
     private final Map<ModelKey, ModelTaskBudget> models = new HashMap<>();
     private final Map<String, OperatorBinding> admittedBindings;
@@ -43,6 +44,7 @@ final class AiTaskBudget {
 
     AiTaskBudget(AiExecutionContext context, java.util.List<OperatorBinding> admittedBindings) {
         this.context = context;
+        this.generatedScope = GeneratedEmbeddingCache.scope(context, admittedBindings);
         this.deadlineEpochMs = context.deadlineEpochMs();
         this.concurrency = new Semaphore(context.maxProviderConcurrency(), true);
         this.resources =
@@ -121,12 +123,15 @@ final class AiTaskBudget {
         debit(budgets, new AiResourceAmounts(0, 1, requestBytes, 0, 0));
         providerAttempts++;
         providerRequestBytes = Math.addExact(providerRequestBytes, requestBytes);
-        if (first) {
-            providerItems = Math.addExact(providerItems, reservation.items());
-            mediaBytes = Math.addExact(mediaBytes, reservation.mediaBytes());
-            reservedItems -= reservation.items();
-            reservedMediaBytes -= reservation.mediaBytes();
-        }
+        if (first) chargeLogicalItems(reservation);
+    }
+
+    synchronized void chargeLogicalItems(AiInvocationReservation reservation) {
+        requireActive();
+        providerItems = Math.addExact(providerItems, reservation.items());
+        mediaBytes = Math.addExact(mediaBytes, reservation.mediaBytes());
+        reservedItems -= reservation.items();
+        reservedMediaBytes -= reservation.mediaBytes();
     }
 
     synchronized void observeResponseBytes(long bytes) {
@@ -154,10 +159,10 @@ final class AiTaskBudget {
     }
 
     synchronized void finishLogical(
-            BudgetReservation budgets, AiInvocationReservation reservation, boolean sent) {
+            BudgetReservation budgets, AiInvocationReservation reservation, boolean consumed) {
         AiResourceAmounts charge =
                 new AiResourceAmounts(reservation.items(), 0, 0, 0, reservation.mediaBytes());
-        if (!sent) {
+        if (!consumed) {
             reservedItems -= charge.items();
             reservedMediaBytes -= charge.mediaBytes();
             resources.refund(charge);

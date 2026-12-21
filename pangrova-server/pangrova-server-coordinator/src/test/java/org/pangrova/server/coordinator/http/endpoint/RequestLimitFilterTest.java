@@ -6,7 +6,9 @@ import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
+import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.security.authentication.AuthenticationManager;
+import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse;
 import org.pangrova.server.coordinator.http.request.RequestLimitConfig;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
@@ -256,6 +258,40 @@ class RequestLimitFilterTest {
     }
 
     @Test
+    void catalogRouteRejectionsUseTheIcebergErrorBodyAndOtherRoutesStayFlat() throws IOException {
+        StubRequestContext catalog = new StubRequestContext("/v1/namespaces");
+        catalog.setContentLength(MAX_SIZE + 1);
+        catalog.setProperty(RequestPeerAddressFilter.PEER_PROPERTY, "10.0.0.41");
+        filter.filter(catalog);
+        assertThat(catalog.getAbortedStatus()).isEqualTo(413);
+        var error = ((CatalogRestResponse.ErrorResponse) catalog.getAbortedResponse().getEntity()).error();
+        assertThat(error.code()).isEqualTo(413);
+        assertThat(error.type()).isEqualTo("RESTException");
+
+        StubRequestContext other = new StubRequestContext("/v1/query/submit");
+        other.setContentLength(MAX_SIZE + 1);
+        other.setProperty(RequestPeerAddressFilter.PEER_PROPERTY, "10.0.0.42");
+        filter.filter(other);
+        assertThat(other.getAbortedStatus()).isEqualTo(413);
+        assertThat(other.getAbortedResponse().getEntity()).isInstanceOf(ErrorDetail.class);
+    }
+
+    @Test
+    void catalogRateLimitRejectionUsesTheIcebergErrorBody() throws IOException {
+        String ip = "10.0.0.43";
+        StubRequestContext last = null;
+        for (int attempt = 0; attempt <= MAX_REQUESTS; attempt++) {
+            last = new StubRequestContext("/v1/namespaces/test_catalog/tables");
+            last.setProperty(RequestPeerAddressFilter.PEER_PROPERTY, ip);
+            filter.filter(last);
+        }
+        assertThat(last.getAbortedStatus()).isEqualTo(429);
+        var error = ((CatalogRestResponse.ErrorResponse) last.getAbortedResponse().getEntity()).error();
+        assertThat(error.code()).isEqualTo(429);
+        assertThat(error.type()).isEqualTo("RESTException");
+    }
+
+    @Test
     void getRequestCountReturnsZeroForUnknownIp() {
         assertThat(filter.getRequestCount("never-seen")).isEqualTo(0);
     }
@@ -319,6 +355,10 @@ class RequestLimitFilterTest {
 
         int getAbortedStatus() {
             return abortResponse != null ? abortResponse.getStatus() : -1;
+        }
+
+        Response getAbortedResponse() {
+            return abortResponse;
         }
 
         @Override

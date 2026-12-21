@@ -59,6 +59,16 @@ class AggregationPushdownTest {
         public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName) {
             return List.of();
         }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            throw new org.pangrova.connector.api.exception.SchemaNotFoundException(schemaName);
+        }
     }
 
     @Test

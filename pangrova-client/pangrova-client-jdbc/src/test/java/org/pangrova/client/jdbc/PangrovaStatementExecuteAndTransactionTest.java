@@ -91,7 +91,7 @@ class PangrovaStatementExecuteAndTransactionTest {
                 waitTarget.set(exchange.getRequestURI().getQuery());
                 sendJson(exchange, 200, """
                         {"query_id":"q-exec-cte","state":"FINISHED","result_disposition":"NONE",
-                         "version":2,"drained":true,"stats":{"rows_returned":4}}
+                         "version":2,"drained":true,"stats":{"rows_returned":0,"affected_rows":4}}
                         """);
             });
             AtomicInteger cancellations = registerCancelEndpoint(queryId, false);
@@ -258,6 +258,55 @@ class PangrovaStatementExecuteAndTransactionTest {
                 assertThat(next.getMessage()).isEqualTo(first.getMessage());
                 assertThatObject(next.getNextWarning()).isNull();
                 stmt.clearWarnings();
+                assertThatObject(stmt.getWarnings()).isNull();
+            }
+        }
+
+        /**
+         * A copy-on-write rewrite publishes survivors and rebuilt rows, so its published row count is not an
+         * affected count. The driver still has to answer with an int, and it says so in a warning rather than
+         * letting a caller read zero as "nothing changed".
+         */
+        @Test
+        @DisplayName("a rewrite publishes rows without an affected count")
+        void executeUpdateReportsRewriteRowsWithoutAnAffectedCount() throws Exception {
+            registerFinishedQueryEndpoint(new AtomicReference<>(), "q-upd-rewrite");
+            registerStatusWithCommit("q-upd-rewrite", 64L, null);
+            server.start();
+
+            try (PangrovaConnection conn = createConnection();
+                 Statement stmt = conn.createStatement()) {
+                assertThat(stmt.executeUpdate("DELETE FROM t WHERE id < 10")).isZero();
+                SQLWarning warning = stmt.getWarnings();
+                assertThatObject(warning).isNotNull();
+                assertThat(warning.getMessage()).contains("did not report an affected-row count");
+            }
+        }
+
+        @Test
+        @DisplayName("an affected count is read from the commit, never from delivered rows")
+        void executeUpdateReadsTheAffectedCountInsteadOfDeliveredRows() throws Exception {
+            registerFinishedQueryEndpoint(new AtomicReference<>(), "q-upd-affected");
+            registerStatusWithCommit("q-upd-affected", 64L, 4L);
+            server.start();
+
+            try (PangrovaConnection conn = createConnection();
+                 Statement stmt = conn.createStatement()) {
+                assertThat(stmt.executeUpdate("UPDATE t SET x = 1 WHERE id < 10")).isEqualTo(4);
+                assertThatObject(stmt.getWarnings()).isNull();
+            }
+        }
+
+        @Test
+        @DisplayName("a proven empty insert reports zero without a warning")
+        void executeUpdateReportsAProvenEmptyInsert() throws Exception {
+            registerFinishedQueryEndpoint(new AtomicReference<>(), "q-upd-empty");
+            registerStatusWithCommit("q-upd-empty", 0L, 0L);
+            server.start();
+
+            try (PangrovaConnection conn = createConnection();
+                 Statement stmt = conn.createStatement()) {
+                assertThat(stmt.executeUpdate("INSERT INTO t SELECT * FROM s WHERE 1 = 0")).isZero();
                 assertThatObject(stmt.getWarnings()).isNull();
             }
         }
@@ -564,11 +613,13 @@ class PangrovaStatementExecuteAndTransactionTest {
         }
 
         @Test
-        @DisplayName("commit() is a no-op in auto-commit mode")
-        void commitIsNoop() throws Exception {
+        @DisplayName("commit() throws SQLFeatureNotSupportedException in auto-commit mode")
+        void commitThrows() throws Exception {
             server.start();
             try (PangrovaConnection conn = createConnection()) {
-                conn.commit(); // should not throw
+                assertThatThrownBy(conn::commit)
+                        .isInstanceOf(SQLFeatureNotSupportedException.class)
+                        .hasMessageContaining("does not support explicit transactions");
             }
         }
 
@@ -662,6 +713,11 @@ class PangrovaStatementExecuteAndTransactionTest {
      * Registers a status endpoint that returns FINISHED with stats showing the given row count.
      */
     private void registerStatusWithStats(String queryId, int rowCount) {
+        registerStatusWithCommit(queryId, rowCount, (long) rowCount);
+    }
+
+    /** Publishes the commit's own evidence: rows the published files carry, and maybe an affected count. */
+    private void registerStatusWithCommit(String queryId, long rowsWritten, Long affectedRows) {
         server.createContext("/v1/query/" + queryId + "/state", exchange -> {
             String response = """
                     {
@@ -673,10 +729,12 @@ class PangrovaStatementExecuteAndTransactionTest {
                       "stats": {
                         "elapsed_time_ms": 100,
                         "queued_time_ms": 10,
-                        "rows_returned": %d
+                        "rows_returned": 0,
+                        "rows_written": %d,
+                        "affected_rows": %s
                       }
                     }
-                    """.formatted(queryId, rowCount);
+                    """.formatted(queryId, rowsWritten, affectedRows == null ? "null" : affectedRows.toString());
             sendJson(exchange, 200, response);
         });
     }

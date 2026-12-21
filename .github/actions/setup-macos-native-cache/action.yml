@@ -6,17 +6,36 @@ runs:
     - name: Provision compiler cache (macOS)
       shell: bash
       run: |
-        export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1
-        # ccache is part of the CI budget, not an optional developer tool.
-        # Prefer the installed executable; install only this small tool if absent.
-        if ! command -v ccache >/dev/null 2>&1; then
-          brew install ccache
+        set -euo pipefail
+        # Homebrew's Intel source install can rebuild the runner's toolchain.
+        # Use the upstream universal binary on both macOS architectures instead.
+        version=4.14.4
+        sha256=de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+        tool_dir="$(mktemp -d "$RUNNER_TEMP/pangrova-ccache.XXXXXX")"
+        archive="$tool_dir/ccache.tar.gz"
+        trap 'rm -f "$archive"' EXIT
+        curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+          "https://github.com/ccache/ccache/releases/download/v$version/ccache-$version-darwin.tar.gz" \
+          --output "$archive"
+        printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 --check --status
+        # Extract only the executable; do not install other archive paths.
+        member="$(tar -tzf "$archive" | awk -F/ '$NF == "ccache" { print }')"
+        if [[ -z "$member" || "$member" == *$'\n'* ]]; then
+          echo "ERROR: expected one ccache executable in the verified release archive" >&2
+          exit 1
         fi
-        ccache --version
+        tar -xOzf "$archive" -- "$member" > "$tool_dir/ccache"
+        chmod 0755 "$tool_dir/ccache"
+        xcrun lipo "$tool_dir/ccache" -verify_arch x86_64 arm64
+        release="$("$tool_dir/ccache" --version)"
+        [[ "${release%%$'\n'*}" == "ccache version $version" ]]
+        printf '%s\n' "$release"
+        printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
         {
           printf '%s\n' "CCACHE_DIR=$HOME/.cache/ccache" \
             CCACHE_COMPRESS=1 CCACHE_MAXSIZE=3G CCACHE_COMPILERCHECK=content \
-            CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
+            "CMAKE_C_COMPILER_LAUNCHER=$tool_dir/ccache" \
+            "CMAKE_CXX_COMPILER_LAUNCHER=$tool_dir/ccache"
         } >> "$GITHUB_ENV"
 
     - name: Provision macOS Native link prerequisites

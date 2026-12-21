@@ -16,7 +16,6 @@ import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerReg
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
-import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
@@ -73,7 +72,7 @@ class WorkerWithdrawalIdentityIntegrationTest extends ContainerTestBase {
     }
 
     private static WorkerRegistrationRequest registration(String incarnation) throws Exception {
-        String inventory = CapabilityInventoryCodec.encode(CapabilityInventory.parseFrom(ActualNativeCatalogue.bytes()));
+        String inventory = CapabilityInventoryCodec.encode(ActualNativeCatalogue.inventory());
         // This registration/withdrawal test never dispatches to the advertised Worker endpoint.
         // Use a numeric documentation address; the actual Coordinator HTTP connection is loopback.
         return new WorkerRegistrationRequest("same-worker", "192.0.2.10", 8080, 9090, 9191, 2,

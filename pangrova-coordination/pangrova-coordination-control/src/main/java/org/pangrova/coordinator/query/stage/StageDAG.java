@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.ToIntFunction;
 import org.pangrova.planner.analysis.AuthorizedStageGraph;
+import org.pangrova.query.stage.StageStateMachine;
 import org.pangrova.planner.analysis.FragmentedPlan;
 import org.pangrova.planner.analysis.PlanStage;
 import org.pangrova.planner.analysis.StageTransfer;
@@ -113,6 +114,17 @@ public record StageDAG(
                 fragmentedPlan.runtimeFilters());
     }
 
+    /** Represents only the already-authorized, previously unissued result; no predecessor can be scheduled. */
+    public static StageDAG singleRecoveredResult(String queryId, AuthorizedStageGraph.SerializedStage result) {
+        if (!"OUTPUT".equals(result.taskType()) || result.parallelism() != 1 || !result.sources().isEmpty()) {
+            throw new IllegalArgumentException("Recovered query requires one source-free original result endpoint");
+        }
+        var node = new StageNode(result.stageId(), result, result.parallelism(), result.taskType(), List.of());
+        var machine = new StageStateMachine(Integer.toString(result.stageId()), queryId);
+        var stage = new Stage(node, machine, org.pangrova.query.api.stage.StageRetryPolicy.NO_RETRY);
+        return create(List.of(stage), List.of(node), Map.of(), List.of());
+    }
+
     /** Restores the same execution topology from immutable authorized stage bytes, without Calcite or SQL. */
     public static StageDAG fromAuthorizedStageGraph(AuthorizedStageGraph graph) {
         checkNotNull(graph, "graph must not be null");
@@ -154,9 +166,16 @@ public record StageDAG(
      * @return a new StageDAG with populated stageEntities
      */
     public StageDAG withStages(String queryId) {
+        return withStages(queryId, org.pangrova.query.api.stage.StageRetryPolicy.DEFAULT);
+    }
+
+    /** The recovered suffix cannot use ordinary retry to replace an already issued cohort. */
+    public StageDAG withStages(String queryId, org.pangrova.query.api.stage.StageRetryPolicy retryPolicy) {
         checkNotNull(queryId, "queryId must not be null");
+        // Admission and generation updates across this DAG share one in-memory lifecycle boundary.
+        var lifecycle = new Object();
         List<Stage> entities = stages.stream()
-                .map(node -> Stage.create(node, queryId))
+                .map(node -> Stage.create(node, queryId, lifecycle, retryPolicy))
                 .toList();
         return new StageDAG(entities, stages, edges, stageEdges, buildEntityIndex(entities),
                 stageNodeIndex, downstreamIndex, runtimeFilters, incomingStageEdges, outgoingStageEdges);
@@ -273,10 +292,7 @@ public record StageDAG(
 
     /** Revalidates producer state at admission after an earlier ready-stage snapshot. */
     public boolean admitInputs(int stageId) {
-        for (int producerId : upstreamDeps(stageId)) {
-            if (!stageEntityIndex.get(producerId).admitDownstream()) return false;
-        }
-        return true;
+        return Stage.admitDownstream(upstreamDeps(stageId).stream().map(stageEntityIndex::get).toList());
     }
 
     /**

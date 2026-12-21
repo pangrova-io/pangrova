@@ -1,6 +1,6 @@
 package org.pangrova.worker.copy;
 
-import org.pangrova.file.api.enums.StageTransferKind;
+import org.pangrova.file.api.importing.enums.StageTransferKind;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.filesystem.api.object.ObjectLocation;

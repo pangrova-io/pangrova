@@ -16,6 +16,7 @@ import org.pangrova.parser.api.ast.statement.DescribeCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DescribeTableStatement;
 import org.pangrova.parser.api.ast.statement.DropCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExternalTableStatement;
 import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
 import org.pangrova.parser.api.ast.statement.ShowCatalogsStatement;
 import org.pangrova.parser.api.ast.statement.ShowTablesStatement;
@@ -109,11 +110,37 @@ final class ExtensionStatementSqlNodeConverter {
         map.put(AlterCatalogStatement.class,
                 s -> ext(PangrovaOperatorTable.ALTER_CATALOG, str(((AlterCatalogStatement) s).name())));
         map.put(CallStatement.class, s -> convertCall((CallStatement) s));
+        map.put(org.pangrova.parser.api.ast.statement.DataQualityStatement.Create.class, s -> {
+            var rule = (org.pangrova.parser.api.ast.statement.DataQualityStatement.Create) s;
+            return ext(PangrovaOperatorTable.CREATE_DATA_QUALITY_RULE, str(rule.ruleName()), id(rule.tableName()),
+                    converter.convertExpression(rule.predicate()), str(rule.severity()),
+                    rule.message().isPresent() ? str(rule.message().orElseThrow()) : SqlLiteral.createNull(POS),
+                    rule.schedule().isPresent() ? str(rule.schedule().orElseThrow()) : SqlLiteral.createNull(POS));
+        });
+        map.put(org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop.class, s -> {
+            var rule = (org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop) s;
+            return ext(PangrovaOperatorTable.DROP_DATA_QUALITY_RULE, str(rule.ruleName()), id(rule.tableName()));
+        });
+        map.put(org.pangrova.parser.api.ast.statement.DataQualityStatement.Show.class, s ->
+                ext(PangrovaOperatorTable.SHOW_DATA_QUALITY_RULES,
+                        id(((org.pangrova.parser.api.ast.statement.DataQualityStatement.Show) s).tableName())));
+        map.put(org.pangrova.parser.api.ast.statement.DataQualityStatement.Run.class, s ->
+                ext(PangrovaOperatorTable.RUN_DATA_QUALITY_CHECK,
+                        id(((org.pangrova.parser.api.ast.statement.DataQualityStatement.Run) s).tableName())));
     }
 
     private void addDdlHandlers(Map<Class<? extends Statement>, Function<Statement, SqlNode>> map) {
         map.put(CreateTableStatement.class, s -> ext(PangrovaOperatorTable.CREATE_TABLE));
         map.put(DropTableStatement.class, s -> ext(PangrovaOperatorTable.DROP_TABLE));
+        map.put(ExternalTableStatement.Register.class, s -> {
+            var registration = (ExternalTableStatement.Register) s;
+            return ext(PangrovaOperatorTable.REGISTER_TABLE, id(registration.tableName()),
+                    str(registration.location()),
+                    SqlLiteral.createExactNumeric(Long.toString(registration.version()), POS));
+        });
+        map.put(ExternalTableStatement.Unregister.class,
+                s -> ext(PangrovaOperatorTable.UNREGISTER_TABLE,
+                        id(((ExternalTableStatement.Unregister) s).tableName())));
         map.put(AlterTableStatement.class,
                 s -> ext(PangrovaOperatorTable.ALTER_TABLE, id(((AlterTableStatement) s).tableName())));
         map.put(CreateSchemaStatement.class, s -> ext(
@@ -189,11 +216,7 @@ final class ExtensionStatementSqlNodeConverter {
         SqlIdentifier target = (SqlIdentifier) id(m.targetTable());
         SqlIdentifier targetAlias = m.targetAlias()
                 .map(a -> new SqlIdentifier(a, POS)).orElse(null);
-        // Source: SqlIdentifier optionally wrapped with AS for alias
-        SqlNode sourceId = id(m.sourceTable().name());
-        SqlNode source = m.sourceTable().alias()
-                .map(a -> (SqlNode) SqlStdOperatorTable.AS.createCall(POS, sourceId, new SqlIdentifier(a, POS)))
-                .orElse(sourceId);
+        SqlNode source = converter.convertTableRef(m.sourceTable());
         SqlNode onCond = convertExpression(m.onCondition());
         SqlUpdate upd = null;
         SqlInsert ins = null;

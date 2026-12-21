@@ -7,8 +7,10 @@ import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.testing.nativefixture.TestShuffleServiceConfig;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
-import org.pangrova.worker.bootstrap.phase.NativeRuntimeBootstrap;
 import org.pangrova.worker.bootstrap.phase.NativeFunctionBootstrap;
+import org.pangrova.worker.bootstrap.phase.NativeRuntimeBootstrap;
+import org.pangrova.worker.bootstrap.phase.WorkerResourceBootstrap;
+import org.pangrova.worker.bootstrap.phase.WorkerTelemetryInitializer;
 import org.pangrova.worker.function.NativeFunctionConfig;
 import org.pangrova.worker.jni.NativeRuntime;
 
@@ -29,12 +31,16 @@ class NativeAiFailureProjectionRegistrationTest {
 
     @Test
     void packagedNativeRegistersTheCurrentCallbackGeneration() {
+        assertThat(NativeRuntime.isInitialized()).isFalse();
+        var worker = TestShuffleServiceConfig.config(
+                WorkerBootstrapConfig.withDefaults("ai-failure-projection-registration"));
         var refs = new WorkerComponentRefs();
-        NativeRuntimeBootstrap.initialize(
-                TestShuffleServiceConfig.config(
-                        WorkerBootstrapConfig.withDefaults("ai-failure-projection-registration")),
-                refs);
+        var telemetry = new WorkerTelemetryInitializer();
         try {
+            telemetry.initialize(worker);
+            WorkerResourceBootstrap.startResources(worker, refs);
+            NativeRuntimeBootstrap.initialize(worker, refs);
+            WorkerResourceBootstrap.startShuffleServiceLease(worker, refs);
             var config = new NativeFunctionConfig(true, Map.of("ai-inference", Map.ofEntries(
                     Map.entry("models.chat.provider", "openai-compatible"),
                     Map.entry("models.chat.provider-model", "chat-deployment-v1"),
@@ -52,12 +58,17 @@ class NativeAiFailureProjectionRegistrationTest {
             NativeFunctionBootstrap.initialize(refs, config);
             assertThat(refs.nativeFunctionCallbacks().scalarCount()).isEqualTo(14);
             assertThat(NativeRuntime.isInitialized()).isTrue();
+            assertThat(NativeRuntime.activeAllocationListener()).isSameAs(refs.nativeAllocationListener());
+            assertThat(refs.nodeMemoryPool().getUsedBytes()).isGreaterThanOrEqualTo(
+                    refs.shuffleServiceMemoryLease().bytes());
         } finally {
             try {
                 NativeFunctionBootstrap.close(refs);
             } finally {
-                NativeRuntime.shutdownNativeRuntime();
+                WorkerResourceBootstrap.releaseResources(refs, telemetry);
             }
         }
+        assertThat(NativeRuntime.isInitialized()).isFalse();
+        assertThat(refs.nodeMemoryPool().getUsedBytes()).isZero();
     }
 }

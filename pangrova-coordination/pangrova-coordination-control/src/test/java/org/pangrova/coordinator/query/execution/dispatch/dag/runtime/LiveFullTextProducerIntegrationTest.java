@@ -108,7 +108,10 @@ class LiveFullTextProducerIntegrationTest {
                     "temp-dir", directory.resolve("spill").toString()), Optional::empty);
             var actor = new QuerySession("sdk-selected-reader", Map.of(),
                     new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", Optional.empty(),
-                    new OtelExecutionTraceContextFactory().capture());
+                    new OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var session = SessionContextConverter.toConnectorSession(actor, "catalog", "schema");
             var table = new SchemaTableName("schema", "docs");
             try {
@@ -368,7 +371,10 @@ class LiveFullTextProducerIntegrationTest {
                 !stage.stagePlan().requireLiveFragment().splitSources().isEmpty()).findFirst().orElseThrow();
         var session = new QuerySession("text-producer-query", Map.of(),
                 new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var state = DAGExecutionState.create(new StageExecutionContext.Live(session), dag, compiler,
                 null, null, ignored -> { });
         return new Fixture(state, producer, session, hybrid);

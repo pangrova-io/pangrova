@@ -106,6 +106,19 @@ providers and the Native capability catalog remain responsible for their own
 capabilities. Existing index type names, stable IDs, persisted paths, artifact
 formats, and publication authority are unchanged.
 
+An optional private connector SPI keeps format-owned index publication out of
+both Pangrova index families. The Lance connector implements that boundary for
+typed IVF_FLAT L2 and UTF-8 BM25 requests against an exact accepted snapshot.
+The connector's original publication owner still requires independently
+qualified build and observation workers. The trusted embedded Coordinator uses
+the existing query journal and requires unfiltered SELECT on the original
+column and ALTER on the original table before invoking the plugin. The
+private ranked-plan compiler can add a score to a single, untransformed
+projection of that exact snapshot. The private execution path uses one live
+output stage and enumerates the original whole-source splits before binding a
+qualified Worker. The existing read owner must supply the retained snapshot
+pin; the stage does not register a public SQL capability.
+
 The Coordinator is a control plane. It resolves metadata, chooses a canonical
 Native capability, pins a source snapshot, creates durable work pages and
 dispatches ordinary canonical v2 tasks. It never builds, loads or searches an
@@ -177,10 +190,22 @@ names are rejected before dispatch.
 
 ## Durable build flow
 
+The indexing service subscribes to connector commits through the catalog
+registry. The registry installs the same durable sink on existing serving
+handles and on each new or reloaded connector before exposing it to queries.
+Generated writes require the current handle to have acknowledged that sink.
+Dropping a catalog revokes its admission immediately. Reusing the name or
+changing the provider requires a fresh registration. A connector without
+commit notifications can still serve ordinary reads.
+
+<!-- behaviour: index.build-claim-ownership -->
+
 1. Index DDL stores an `IndexDescriptor` in `BUILDING` state.
 2. `DurableIndexBuildService` validates the indexed column and resolves the
    declared algorithm to a canonical build `CapabilityRef` and
-   `ArtifactFormatRef`.
+   `ArtifactFormatRef`. The Coordinator must have a versioned output role
+   for the writing tenant. It binds the staging root and transfer limits
+   to the original build attempt.
 3. The service records a durable snapshot-pin intent, pins the immutable table
    snapshot through the authorized connector, validates the pin, enumerates source
    splits and persists source-map, reduction and finalization pages in
@@ -258,8 +283,10 @@ Scalar index snapshots are construction holds, separate from query-owned snapsho
 references. V126 persists an exact attempt-owned pin intent before the connector
 operation. A successful synchronous scalar build must exhaust each source cursor
 and seal the engine's wrapper against further row reads, then records durable drain evidence
-before releasing its build claim; an acquisition failure before reading can
-also record drain. The leader releases a drained hold only after the exact
+before releasing its build claim. An acquisition failure before reading can
+also record drain. A failed cursor close prevents the entire attempt from
+recording drain, even if the cursor reports itself drained or a later file
+closes successfully. The leader releases a drained hold only after the exact
 generation is durably published or terminal and the attempt no longer owns a
 claim. Release attempts are fenced and retried with a durable retry timestamp.
 An expired claim is not proof the reader has stopped; exceptional or legacy
@@ -331,6 +358,14 @@ tag without that exact ledger owner is not proof of drain and is retained.
 A bound INTENDED job is not eligible for automatic acquisition or query
 retention; current recovery replays only unbound, admitted reservations.
 
+Paimon checks the actual tag and its retention duration. The SDK's grouped
+snapshot view omits this duration. A finite lifetime cannot qualify an index
+pin, even when another permanent tag retains the same snapshot. Index
+acquisition, discovery and release check the individual owner tag. A
+case-ambiguous name or a tag still visible after SDK deletion leaves the
+owner unresolved. Ordinary Iceberg and Paimon reference mutations cannot
+replace or detach tags in the reserved owner namespaces.
+
 Scalar construction pins also persist the exact selected physical owner before
 the connector operation. The drain and terminal-generation fences still apply.
 Iceberg acquisition and release compare the original owner against one actual
@@ -361,6 +396,13 @@ recommendations require independent qualification.
 Incremental index maintenance observes lineage before opening the snapshot file inventories. For a forward commit, the Connector uses one bound table observation, reads each immutable inventory once and derives the file delta from the same target inventory used for coverage validation. Replayed or superseded snapshots require only the lineage decision.
 
 `IndexGenerationCoverageReader` is the shared coverage authority for periodic consistency checks and commit-driven refresh. Scalar indexes read exact `index_file_mappings` for the active generation. VECTOR and INVERTED indexes instead read the active generation's atomically published `artifact_build_jobs` record and validate its pages, source allocations, output roles, counters and canonical manifest digest before returning source-object paths. Zero-row source partitions remain part of that coverage; scalar mapping counts are never used for Native indexes. Missing, unpublished, corrupt or incomplete Native evidence fails closed and cannot be interpreted as exact coverage.
+
+For a published Native generation, each output must belong to the staging
+directory for its original page and fencing token. Coverage checks the
+provider, object key, byte count, version and common storage scope against
+the persisted receipts and compares the manifest digest with the accepted
+publication. The check reads PostgreSQL only. A later read still needs its
+own storage authorization and the exact published object versions.
 
 A READY scalar publication at the current snapshot is checked using the exact
 selected source identity, indexed declaration and verified inventory, not a
@@ -553,7 +595,24 @@ lifecycle. A compatible READY forward refresh may reuse immutable scalar file
 mappings only with the retained source identity, same physical/schema owner and field-ID
 namespace, connector-proved pairwise scalar values, and a complete forward file
 delta matching both inventories and published base coverage. Iceberg uses its
-immutable physical file values. Paimon permits append-only reuse only with both
+immutable physical file values.
+
+For Iceberg tables with original publication receipts, automatic scalar
+refresh can reuse the previous generation's file mappings across successive
+appends. Enable `indexing.consistency.auto-rebuild-enabled` to run
+the periodic refresh. The previous index must be READY and fully cover its
+original snapshot. Both SDK snapshots must share the same physical table,
+field namespace and schema, have no delete manifests, and prove the same
+number of data files as their exact selected inventories. Every original
+Parquet file must retain its row count, size, storage revision and checksum.
+The service builds new artifacts only for added files and publishes the
+complete successor generation. A changed object version at the same path,
+a missing parent, a schema change or a non-append operation disqualifies
+reuse. Each parent link must account for a positive number of added files.
+The check reads the selected metadata and follows at most one link per
+added file. A full replacement still requires independent source authorization.
+
+Paimon permits append-only reuse only with both
 exact selected raw snapshots, the same physical owner, schema ID, declaration
 and options, no merged/deletion-vector read, and equal complete retained SDK
 file metadata. Selected-source field IDs alone are not reuse evidence.
@@ -626,6 +685,30 @@ scope mismatches retain their durable receipt for explicit reconciliation.
 Quiesce old scalar writers before applying V129; path-fenced writes require
 READ COMMITTED isolation so absence is checked against fresh metadata.
 
+### Native text and vector artifact retirement
+
+The Coordinator needs a separately signed retirement role for the tenant
+and storage root that produced the index. Supply all three deployment
+arguments together, `--native-index-retirement-trust-key`,
+`--native-index-retirement-release` and `--native-index-retirement-settings`.
+The signed configuration binds the storage route and the retirement
+credential reference. Keep this credential separate from the Worker read
+credential. On versioned S3, scope it to read and delete specific versions
+under the original artifact prefix.
+
+`DROP INDEX` retires the active Native manifest in the same transaction as
+the descriptor. Existing readers keep their original pins. After the
+grace period, the collector matches the retired generation to
+the original published job and snapshot pin. An outstanding reader blocks
+reclamation. Each pass examines at most eight publications and four
+outputs per publication. It records absence for the exact version of each
+object, preserving newer versions at the same key. A subsequent pass can
+seal the job only after confirming the published object count, total bytes
+and all version receipts. Intermediate work files such as BM25 statistics
+shards are outside the published manifest totals. They still require their
+own exact deletion receipts. A successful SQL drop alone cannot establish
+physical removal.
+
 ### Scalar failure and recovery
 
 Initial and online scalar build failures use one reason-preserving generation
@@ -634,6 +717,14 @@ an online failure marks only the matching staging row `FAILED` and leaves the
 active manifest readable. A DROP, publication, or replacement that wins the race
 causes the late failure to lose its fence, with no unconditional state-update
 fallback.
+
+Scalar DDL registers every submitted build completion with its executor, and
+closing that executor drains the registered completions within the existing
+shutdown timeout. Closing an executor therefore cannot abandon an admitted
+build with its descriptor still `BUILDING`. A failure while processing a
+completed build is recorded through the same reason-preserving failure fence as
+a build failure, so a publication error never leaves a descriptor `BUILDING`
+without a recorded reason.
 
 Startup and periodic recovery inspect initial `BUILDING` descriptors, failed
 initial-generation rows left by a committed failure fence, and `READY`/`STALE`
@@ -734,7 +825,7 @@ identity across schema evolution.
 The Native Worker validates the hint's data-file identity, reads the mapped
 artifact through its configured filesystem, and verifies its exact byte length and
 SHA-256 against the published mapping. It checks the envelope version and CRC
-on those same bytes, then evaluates Bloom membership or the sorted B-tree pages
+on those same bytes, then evaluates membership or the sorted B-tree pages
 before enqueuing the split for scan. Only a proven negative result skips a split;
 missing, corrupt, incompatible or unsupported indexes retain it. Equality and
 `IN` on canonical string, integer and boolean keys participate in the Native
@@ -742,8 +833,15 @@ Bloom path. Single-column B-tree equality, `IN`, and range predicates support
 exact String, Integer, Long, Float and Double values. Java UTF-16 and
 signed-zero ordering validates the serialized pages; predicate comparisons use
 Velox SQL ordering (UTF-8 byte order, equal signed zeros, NaN above other values).
-Bitmap has a JVM strategy and a typed key-to-Roaring payload. Worker scalar
-file pruning recognizes Bloom and single-column B-tree artifacts. BSI has no
+For NGRAM_BLOOM_FILTER the planner admits ordinary positive `LIKE` without
+an escape clause. The Worker can use an ASCII literal and optional outer
+percent signs. It validates the gram width and Bloom block geometry first.
+HASH checks occupied slots and published cardinality using canonical
+fingerprints. BITMAP checks the complete typed dictionary for string and
+integral values and leaves Roaring row positions to the artifact reader.
+Both support equality and up to 1024 values in an `IN` list. Partial
+dictionaries, unsupported key types and ambiguous patterns keep the file.
+BSI has no
 registered scalar strategy. Paimon deletion vectors use their connector-owned
 row-deletion path.
 Calcite's [string literal wrapper](https://calcite.apache.org/javadocAggregate/org/apache/calcite/util/NlsString.html)

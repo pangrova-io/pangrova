@@ -28,11 +28,6 @@ public record SplitIndexEvalResult(
         Map<String, IndexEvalResult> fileResults,
         Map<String, List<IndexEvalHint>> evalHints) {
 
-    /** Backward-compatible constructor without eval hints. */
-    public SplitIndexEvalResult(Map<String, IndexEvalResult> fileResults) {
-        this(fileResults, Map.of());
-    }
-
     public SplitIndexEvalResult {
         fileResults = fileResults != null ? Map.copyOf(fileResults) : Map.of();
         evalHints = evalHints != null ? Map.copyOf(evalHints) : Map.of();

@@ -2,13 +2,17 @@
 // Memory governance delegated to Java via Listener chain.
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 
+#include <folly/ScopeGuard.h>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 
 #include "engine/memory/PangrovaArbitrator.h"
 #include "engine/memory/BlockAllocationListener.h"
 #include "engine/memory/MemoryPressure.h"
+#include "velox/common/memory/SharedArbitrator.h"
+#include "velox/common/memory/MemoryManagerLifecycle.h"
 
 // AsyncDataCache for memory pressure signaling and cache stats.
 #include "engine/compat/NativeFeatureDetection.h"
@@ -17,19 +21,16 @@ namespace pangrova::velox {
 
 namespace {
 
-// Velox MemoryManager singleton initialization — isolated for version compat.
-//
-// Velox only exposes testingSetInstance() to set the process-wide singleton.
-// Despite the "testing" prefix, this is the correct production path — Velox
-// does not provide a separate production setter.
-//
-// UPGRADE GUIDE: When bumping Velox version in cmake/FindVelox.cmake:
-//   1. Search Velox changelog for "testingSetInstance" or "MemoryManager::initialize"
-//   2. If renamed/replaced, update ONLY this function
-//   3. Run: ctest --test-dir build -R PangrovaArbitratorTest
-void initVeloxMemoryManagerSingleton(
-    const facebook::velox::memory::MemoryManager::Options& options) {
-  facebook::velox::memory::MemoryManager::testingSetInstance(options);
+using Manager = facebook::velox::memory::MemoryManager;
+
+// Worker lifecycle seals all borrowers before changing allocator or listener.
+Manager* installManager(const Manager::Options& options, const Manager* owner = nullptr) {
+#if PANGROVA_HAS_VELOX_ASYNC_CACHE
+  if (facebook::velox::cache::AsyncDataCache::getInstance()) {
+    throw std::logic_error("Cannot replace a Velox allocator with an attached cache");
+  }
+#endif
+  return &facebook::velox::memory::MemoryManagerLifecycle::installAfterDrain(options, owner);
 }
 
 }  // namespace
@@ -57,24 +58,73 @@ VeloxMemoryGovernor::VeloxMemoryGovernor(
 
   if (listener_) {
     // Production path: PangrovaArbitrator delegates to Java via Listener chain.
-    pangrova::memory::PangrovaArbitrator::registerFactory(listener_);
     options.arbitratorKind = pangrova::memory::PangrovaArbitrator::kKind;
+    pangrova::memory::PangrovaArbitrator::registerFactory(listener_);
+    owns_factory_ = true;
+  } else {
+    // The embedded runtime has no Java grant listener. Select the Velox arbitrator
+    // explicitly so bounded query pools can reclaim and spill under pressure.
+    static std::once_flag register_shared;
+    std::call_once(register_shared, facebook::velox::memory::SharedArbitrator::registerFactory);
+    options.arbitratorKind = "SHARED";
   }
-  // else: test-only path — uses Velox default SharedArbitrator (no JNI).
 
-  // Isolated Velox MemoryManager initialization.
-  // See initVeloxMemoryManagerSingleton() for upgrade guide.
-  initVeloxMemoryManagerSingleton(options);
-  velox_mgr_ = facebook::velox::memory::MemoryManager::getInstance();
+  try {
+    velox_mgr_ = installManager(options);
+  } catch (...) {
+    if (owns_factory_) {
+      facebook::velox::memory::MemoryArbitrator::unregisterFactory(options.arbitratorKind);
+    }
+    throw;
+  }
 }
 
 VeloxMemoryGovernor::~VeloxMemoryGovernor() = default;
+
+void VeloxMemoryGovernor::sealTaskPools() {
+  std::lock_guard lock(task_pools_mutex_);
+  accepting_pools_ = false;
+}
+
+void VeloxMemoryGovernor::shutdown() {
+  sealTaskPools();
+  {
+    std::lock_guard lock(task_pools_mutex_);
+    if (pending_pools_ != 0) throw std::logic_error("Velox task pool creation in progress");
+  }
+  if (velox_mgr_) {
+    if (Manager::getInstance() != velox_mgr_) {
+      throw std::logic_error("Velox memory manager ownership changed");
+    }
+    facebook::velox::memory::MemoryManagerLifecycle::requireQuiescent(*velox_mgr_);
+    if (listener_) listener_->closeAfterDrain();
+    // Deleting the arbitrator clears its reverse delegate before either the
+    // factory or the JNI owner can disappear.
+    installManager({}, velox_mgr_);
+    velox_mgr_ = nullptr;
+  }
+  if (owns_factory_) {
+    facebook::velox::memory::MemoryArbitrator::unregisterFactory(
+        pangrova::memory::PangrovaArbitrator::kKind);
+    owns_factory_ = false;
+  }
+}
 
 std::shared_ptr<facebook::velox::memory::MemoryPool>
 VeloxMemoryGovernor::createTaskPool(
     const std::string& query_id,
     const std::string& task_id,
     int64_t max_bytes) {
+  {
+    std::lock_guard lock(task_pools_mutex_);
+    if (!accepting_pools_) throw std::logic_error("Velox task pool admission is closed");
+    ++pending_pools_;
+  }
+  // Root construction can arbitrate and re-enter the governor through JNI.
+  auto admission = folly::makeGuard([this] {
+    std::lock_guard lock(task_pools_mutex_);
+    --pending_pools_;
+  });
   auto pool_name = query_id + "." + task_id;
   // Without a root reclaimer Velox refuses to build task/node/exchange
   // reclaimers, so reclaimableBytes() stays nullopt and arbitration-driven
@@ -83,15 +133,14 @@ VeloxMemoryGovernor::createTaskPool(
       pool_name,
       max_bytes,
       facebook::velox::memory::MemoryReclaimer::create());
-  {
-    std::lock_guard lock(task_pools_mutex_);
-    pruneExpiredTaskPoolsLocked();
-    if (task_pools_.size() >=
-        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-      throw std::overflow_error("Active task pool count exceeds snapshot capacity");
-    }
-    task_pools_.emplace_back(pool);
+  std::lock_guard lock(task_pools_mutex_);
+  if (!accepting_pools_) throw std::logic_error("Velox task pool admission closed during creation");
+  pruneExpiredTaskPoolsLocked();
+  if (task_pools_.size() >=
+      static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::overflow_error("Active task pool count exceeds snapshot capacity");
   }
+  task_pools_.emplace_back(pool);
   return pool;
 }
 
@@ -172,14 +221,14 @@ void VeloxMemoryGovernor::signalMemoryPressure(
   }
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
   if (usage_percent >= pangrova::memory::kPressureThresholdHigh) {
-    // Shrink 25% of the backing store capacity to relieve memory pressure.
-    // SSD-backed: shrink SSD cache by 25%.
-    // RAM-only: shrink RAM cache by 25% of its max capacity.
-    // Note: shrink(0) is a no-op for RAM-only caches in Velox, so we must
-    // pass a meaningful byte count to actually free memory.
-    int64_t shrink_bytes = cache->ssdCache()
-        ? cache->ssdCache()->maxBytes() / 4
-        : static_cast<int64_t>(cache->allocator()->capacity()) / 4;
+    // Velox AsyncDataCache::shrink evicts RAM and unmaps allocator pages,
+    // even when it has an SSD backing store. Keep the original 25% memory
+    // pressure policy, using the actual shared RAM allocator capacity.
+    const auto capacity = cache->allocator()->capacity();
+    const auto shrink_bytes = capacity / 4;
+    if (shrink_bytes <= 0) {
+      return;
+    }
     cache->shrink(shrink_bytes);
     std::cerr << "level=INFO event=memory_pressure_cache_shrink"
               << " usage_percent=" << usage_percent

@@ -12,6 +12,24 @@ sidebar_label: "Caching (Target)"
 
 ## 1. Cache Architecture Overview
 
+Workers can opt into the Velox page SSD tier by setting both a dedicated
+absolute directory and a positive capacity in `worker.native.cache`.
+The Worker takes an exclusive directory lock through cache shutdown. Each
+`pages-<shard>` file and its checkpoint stay inside that directory. Reads
+verify the checksums written with the pages. The Worker rejects an allocation
+that Velox would round above the requested capacity. The separate artifact
+cache uses its own directory and lock, even when the SSD page tier is off.
+
+For eligible exact S3 Parquet reads the Worker binds each saved record to
+the tenant, original source identity, offset and requested length. A fresh
+task retains its byte reservation and confirms the original S3 version and
+size before promoting a saved page. It checks both the Velox checksum and
+the binding digest before sharing the RAM entry. On orderly shutdown the
+Worker drains reads, submits eligible pages to the still-running executor
+and checkpoints the shard index before releasing its directory lock.
+See [Worker cache settings](../configuration/worker.md) for storage limits
+and directory permissions.
+
 ![Cache architecture: metadata L1 and generation-checked L2 caches, Native async cache, proposed RAM/SSD manager, and remote object storage](../../website/static/img/diagrams/caching-layers.svg)
 
 **Design goals:** reduce remote I/O, keep cache state derived and rebuildable, and separate implemented caches from the proposed unified multi-tier manager.
@@ -521,9 +539,9 @@ Query-B (snapshot 102) → CacheKey{file1, 0, 64MB, 102, "def"} → Cache Entry 
 
 **Integration with MaintenanceScheduler** ([streaming.md §2.10](./streaming.md)):
 
-`MaintenanceScheduler.expireSnapshotsAsync()` is the trigger source for snapshot expiry. After MaintenanceScheduler completes snapshot expiration, it must notify the Cache layer to clean up the corresponding cache entries. Interaction flow (design target — `CacheEvictionNotifier` and the Worker-side `POST /v1/cache/expire-snapshots` endpoint are not yet implemented; until they land, snapshot-bound entries are reclaimed by the eviction policy):
+The controlled maintenance policy uses `TableMaintenance.expireSnapshots()` for snapshot expiry. After MaintenanceScheduler completes snapshot expiration, it must notify the Cache layer to clean up the corresponding cache entries. Interaction flow (design target — `CacheEvictionNotifier` and the Worker-side `POST /v1/cache/expire-snapshots` endpoint are not yet implemented; until they land, snapshot-bound entries are reclaimed by the eviction policy):
 
-![MaintenanceScheduler.expireSnapshotsAsync(tableName)](../../website/static/img/diagrams/generated/caching-11-28f515a1bf.svg)
+![Snapshot maintenance and cache expiry (design target)](../../website/static/img/diagrams/generated/caching-11-28f515a1bf.svg)
 
 `CacheEvictionNotifier` is the planned bridge interface between MaintenanceScheduler and CacheManager:
 
@@ -779,6 +797,9 @@ This section defines the metrics and tracing integration points for the cache la
 
 ### 14.1 Metrics
 
+The following names describe the target multi-tier manager, not a claim that
+the current Native runtime exports every tier counter.
+
 | Metric | Source Component | Description |
 |--------|-----------------|-------------|
 | `pangrova.cache.hit_count` | CacheMetrics | Cache hits (by cache tier: RAM/SSD/Remote) |
@@ -788,6 +809,40 @@ This section defines the metrics and tracing integration points for the cache la
 | `pangrova.cache.size_bytes` | CacheMetrics | Current cache size in bytes |
 | `pangrova.cache.load_latency` | CacheMetrics | Cache load latency |
 | `pangrova.cache.prefetch.hit_rate` | PrefetchManager | Prefetch effectiveness |
+
+**Current Native measurements.** The Worker currently reads Velox data-cache
+statistics, separately from the immutable artifact and parsed-index caches:
+
+- `CacheMetrics.ram_used_bytes` and `MemorySnapshot.cache_used_bytes` report
+  the payload bytes of resident, initialized RAM entries
+  (`tinySize + largeSize`). They omit allocator padding, in-flight allocation,
+  task memory, and other process allocations. They are not RSS, the physical
+  memory allocation total, or a cache budget.
+- `CacheMetrics.ssd_used_bytes` reports Velox's current occupied region bytes
+  minus tracked erased bytes (`bytesCached`). It is neither cumulative write
+  traffic nor the physical size of the cache backing files.
+- `pangrova.native.cache_hit_ratio` is the observed RAM reuse count divided by
+  reuse plus new-entry counts. A miss-only sample yields a real zero; no
+  observed entries means no ratio sample. First use of prefetched entries does
+  not increment the Velox reuse counter. The ratio is not a prefetch success
+  rate or a total of RAM, SSD and remote-tier hits.
+- The existing raw `ssd_misses`, `demotions`, `promotions` and
+  `prefetch_hit_rate` fields do not yet have exact tier-miss, tier-transition
+  or prefetch-outcome instrumentation. They must not be used as evidence of
+  those outcomes or for acceptance/automatic resource decisions.
+- The current RAM setting is distinct from the actual shared Velox allocator
+  capacity; it is not an independent hard RAM-cache cap. Memory-pressure
+  shrink targets RAM even when SSD is enabled. Velox rounds SSD capacity to
+  its region and shard quantum; the configured and effective capacities may
+  differ. Measure cache occupancy, allocator use, process RSS, and backing-file
+  I/O separately.
+
+These distinctions follow the pinned Velox
+[cache statistics](https://github.com/facebookincubator/velox/blob/v2026.04.17.00/velox/common/caching/AsyncDataCache.h#L463-L525)
+and [SSD occupancy](https://github.com/facebookincubator/velox/blob/v2026.04.17.00/velox/common/caching/SsdFile.cpp#L507-L521),
+as well as the official [SSD capacity rounding](https://github.com/facebookincubator/velox/blob/v2026.04.17.00/velox/common/caching/SsdCache.h#L86-L107)
+contract. Exact cross-tier metrics and full cold/hot, restart and versioned
+scan acceptance remain part of the target design.
 
 ### 14.2 Tracing Spans
 

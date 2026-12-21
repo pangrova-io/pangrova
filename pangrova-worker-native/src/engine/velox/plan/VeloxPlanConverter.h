@@ -15,6 +15,7 @@
 // Placement: velox/ — Velox integration adapters.
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -70,6 +71,8 @@ class TableFunctionDetail;
 }  // namespace pangrova::protocol::v2
 
 namespace pangrova::capability { class FunctionCatalogPublication; }
+namespace pangrova::resource { class OwnerMemoryResource; }
+namespace pangrova::lance { struct RetainedBlobResultContext; }
 
 namespace pangrova::velox {
 
@@ -86,7 +89,9 @@ class VeloxPlanConverter {
   explicit VeloxPlanConverter(
       std::shared_ptr<const facebook::velox::exec::FunctionRegistrySnapshot> function_registry,
       std::shared_ptr<const capability::FunctionCatalogPublication> function_catalog = nullptr,
-      std::shared_ptr<RetrievalCandidateGrant> candidate_grant = nullptr);
+      std::shared_ptr<RetrievalCandidateGrant> candidate_grant = nullptr,
+      std::function<resource::OwnerMemoryResource&()> preparation_scratch_owner = {},
+      std::shared_ptr<const lance::RetainedBlobResultContext> retained_blob_context = nullptr);
   // Convert raw Substrait Plan protobuf bytes into a Velox PlanNode.
   // splits: connector split metadata for table scan operators.
   std::shared_ptr<const facebook::velox::core::PlanNode> convert(
@@ -173,6 +178,9 @@ class VeloxPlanConverter {
   const std::shared_ptr<const facebook::velox::exec::FunctionRegistrySnapshot> function_registry_;
   const std::shared_ptr<const capability::FunctionCatalogPublication> function_catalog_;
   const std::shared_ptr<RetrievalCandidateGrant> candidate_grant_;
+  // Synchronous conversion only. The resulting plan and TaskContext
+  // must not retain the temporary preparation resource or its factory.
+  const std::function<resource::OwnerMemoryResource&()> preparation_scratch_owner_;
   // Monotonically increasing node id counter for unique PlanNode ids.
   int next_node_id_ = 0;
   int32_t shuffle_partition_count_ = 0;
@@ -207,6 +215,7 @@ class VeloxPlanConverter {
       retrieval_split_overrides_;
   std::unordered_map<std::string, std::vector<split::SplitConfig>>
       scan_node_split_overrides_;
+  std::unordered_set<std::string> selected_source_names_;
   std::vector<SingleMatchJoinRequirement> single_match_join_requirements_;
 
   std::unordered_map<std::string, pangrova::protocol::v2::OperatorBinding>
@@ -214,6 +223,7 @@ class VeloxPlanConverter {
   std::unordered_set<std::string> consumed_operator_bindings_;
   std::shared_ptr<ArtifactBuildTaskContext> artifact_build_context_;
   std::shared_ptr<const TrainingReadTaskContext> training_read_context_;
+  const std::shared_ptr<const lance::RetainedBlobResultContext> retained_blob_context_;
 
   // Sorting keys associated with RowNumberNodes created from window functions
   // that had ORDER BY clauses. RowNumberNode itself doesn't store sorting keys,
@@ -271,6 +281,7 @@ class VeloxPlanConverter {
       const substrait::Expression::MaskExpression::MapSelect& selection,
       facebook::velox::core::TypedExprPtr value, bool maintain);
 
+  std::optional<std::string> selectedNamedSource(const substrait::ReadRel& read) const;
   std::shared_ptr<const facebook::velox::core::PlanNode> convertReadRel(
       const substrait::ReadRel& read_rel,
       const std::vector<split::SplitConfig>& splits);
@@ -371,7 +382,8 @@ class VeloxPlanConverter {
   // ExtensionLeafRel for source functions; ExtensionSingleRel for lateral input.
   std::shared_ptr<const facebook::velox::core::PlanNode>
   convertTableFunctionDetail(
-      const pangrova::protocol::v2::TableFunctionDetail& detail);
+      const pangrova::protocol::v2::TableFunctionDetail& detail,
+      std::shared_ptr<const facebook::velox::core::PlanNode> input = nullptr);
 
   std::shared_ptr<const facebook::velox::core::PlanNode>
   convertExtensionMultiRel(

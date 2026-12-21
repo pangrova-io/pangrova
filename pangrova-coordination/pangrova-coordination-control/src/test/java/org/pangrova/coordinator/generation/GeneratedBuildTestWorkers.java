@@ -59,8 +59,10 @@ final class GeneratedBuildTestWorkers {
                         .addCapabilityContracts(ModelCapabilityContract.newBuilder()
                                 .setCapability(ai)
                                 .setOutputType(VectorLogicalType.create(768))
+                                // An exact serving deployment digest, distinct from the model signature.
                                 .setBindingContractSha256(ByteString.copyFrom(
-                                        new byte[32])))
+                                        new byte[] {2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})))
                         .setLimits(CapabilityLimits.newBuilder()
                                 .setMaxBatchItems(32)
                                 .setMaxInputBytes(1024 * 1024)
@@ -70,12 +72,7 @@ final class GeneratedBuildTestWorkers {
                                 .setMaxProviderAttemptsPerTask(10_000)
                                 .setMaxRequestBytes(1_048_576)
                                 .setMaxResponseBytes(2_097_152)));
-        return new WorkerInfo(
-                "worker-1", "127.0.0.1", 8080, 8081, 8082,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0, 0,
-                Long.MAX_VALUE, Instant.now(), 1, "default", 2,
-                "rack-a", List.of(), null, inventory.build(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker-1"));
+        return new WorkerInfo("worker-1", "127.0.0.1", 8080, 8081, 8082, HealthState.ACTIVE, MemoryPressure.NONE, 0, 0, Long.MAX_VALUE, Instant.now(), 1, "default", 2, "rack-a", List.of(), null, inventory.build(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("worker-1"));
     }
 
     static final class InventoryWorkerSelector implements WorkerSelector {

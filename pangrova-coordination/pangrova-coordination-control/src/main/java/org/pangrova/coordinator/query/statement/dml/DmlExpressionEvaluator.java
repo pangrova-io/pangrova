@@ -1,19 +1,17 @@
 package org.pangrova.coordinator.query.statement.dml;
 
 import org.pangrova.parser.api.enums.BinaryExpressionOperator;
-
-import java.util.Locale;
-import java.util.function.BiFunction;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
-import org.pangrova.parser.api.ast.LiteralValue;
+import org.pangrova.parser.api.value.LiteralColumnValues;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.parser.api.ast.expression.CastExpression;
 import org.pangrova.parser.api.ast.expression.InExpression;
 import org.pangrova.parser.api.ast.expression.IsNullExpression;
 import org.pangrova.parser.api.ast.expression.NotExpression;
 import org.pangrova.parser.api.ast.expression.NotInExpression;
+import org.pangrova.parser.api.ast.expression.TruthTestExpression;
 import org.pangrova.parser.api.ast.expression.UnaryMinusExpression;
 import org.pangrova.parser.api.ast.expression.ArrayConstructor;
 import org.pangrova.parser.api.ast.expression.FunctionCall;
@@ -22,33 +20,22 @@ import org.pangrova.parser.api.ast.expression.StructConstructor;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
 
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeFormatterBuilder;
-import java.time.temporal.ChronoField;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.function.BiFunction;
 
 /**
  * Evaluates AST expressions against TypedRow and converts literals to ColumnValue.
  */
 public final class DmlExpressionEvaluator {
 
-    /** Timestamp formatter that accepts both 'T' and space separators. */
-    static final DateTimeFormatter TIMESTAMP_FORMATTER = new DateTimeFormatterBuilder()
-            .appendPattern("yyyy-MM-dd")
-            .optionalStart().appendLiteral('T').optionalEnd()
-            .optionalStart().appendLiteral(' ').optionalEnd()
-            .appendPattern("HH:mm:ss")
-            .optionalStart().appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).optionalEnd()
-            .toFormatter();
-
     private DmlExpressionEvaluator() {}
 
     // ── Boolean evaluation ──
 
+    /** Only TRUE qualifies a row. Preserve UNKNOWN inside nested predicates until this boundary. */
     public static boolean evaluateBooleanExpr(Expression expr, TypedRow row) {
         ColumnValue val = evaluateExpr(expr, row);
         return val instanceof ColumnValue.BooleanValue bv && bv.value();
@@ -62,14 +49,15 @@ public final class DmlExpressionEvaluator {
             Identifier.class, (e, r) -> resolveIdentifier((Identifier) e, r),
             BinaryExpression.class, (e, r) -> evaluateBinary((BinaryExpression) e, r),
             IsNullExpression.class, (e, r) -> evaluateIsNull((IsNullExpression) e, r),
+            TruthTestExpression.class, (e, r) -> evaluateTruthTest((TruthTestExpression) e, r),
             NotExpression.class, (e, r) ->
-                    new ColumnValue.BooleanValue(!evaluateBooleanExpr(((NotExpression) e).expression(), r)),
+                    negateTruth(evaluateExpr(((NotExpression) e).expression(), r)),
             CastExpression.class, (e, r) -> evaluateExpr(((CastExpression) e).operand(), r),
             UnaryMinusExpression.class, (e, r) ->
                     negateColumnValue(evaluateExpr(((UnaryMinusExpression) e).operand(), r)),
-            InExpression.class, (e, r) -> evaluateIn((InExpression) e, r, false),
-            NotInExpression.class, (e, r) -> evaluateIn(
-                    new InExpression(((NotInExpression) e).value(), ((NotInExpression) e).list()), r, true)
+            InExpression.class, (e, r) -> evaluateIn(((InExpression) e).value(), ((InExpression) e).list(), r),
+            NotInExpression.class, (e, r) -> negateTruth(evaluateIn(
+                    ((NotInExpression) e).value(), ((NotInExpression) e).list(), r))
     );
 
     /** Evaluates an expression against a typed row. */
@@ -86,23 +74,32 @@ public final class DmlExpressionEvaluator {
         return new ColumnValue.BooleanValue(isNull.negated() != isNullVal);
     }
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static ColumnValue evaluateIn(InExpression in, TypedRow row, boolean negated) {
-        ColumnValue target = evaluateExpr(in.value(), row);
-        if (target instanceof ColumnValue.NullValue) {
-            return new ColumnValue.BooleanValue(false);
+    private static ColumnValue evaluateTruthTest(TruthTestExpression test, TypedRow row) {
+        var value = truthValue(test.operand(), row);
+        boolean matched = switch (test.value()) {
+            case TRUE -> value instanceof ColumnValue.BooleanValue result && result.value();
+            case FALSE -> value instanceof ColumnValue.BooleanValue result && !result.value();
+            case UNKNOWN -> value instanceof ColumnValue.NullValue;
+        };
+        return new ColumnValue.BooleanValue(matched != test.negated());
+    }
+
+    private static ColumnValue negateTruth(ColumnValue value) {
+        if (value instanceof ColumnValue.NullValue) return value;
+        if (value instanceof ColumnValue.BooleanValue result) return new ColumnValue.BooleanValue(!result.value());
+        throw new IllegalArgumentException("NOT requires a Boolean operand");
+    }
+
+    private static ColumnValue evaluateIn(Expression value, List<Expression> list, TypedRow row) {
+        ColumnValue target = evaluateExpr(value, row);
+        if (target instanceof ColumnValue.NullValue) return target;
+        boolean unknown = false;
+        for (Expression element : list) {
+            var match = evaluateComparison(BinaryExpressionOperator.EQUAL, target, evaluateExpr(element, row));
+            if (match instanceof ColumnValue.BooleanValue result && result.value()) return result;
+            if (match instanceof ColumnValue.NullValue) unknown = true;
         }
-        Comparable targetCmp = toComparable(target);
-        for (Expression elem : in.list()) {
-            ColumnValue elemVal = evaluateExpr(elem, row);
-            if (elemVal instanceof ColumnValue.NullValue) {
-                continue;
-            }
-            if (targetCmp.compareTo(toComparable(elemVal)) == 0) {
-                return new ColumnValue.BooleanValue(!negated);
-            }
-        }
-        return new ColumnValue.BooleanValue(negated);
+        return unknown ? new ColumnValue.NullValue() : new ColumnValue.BooleanValue(false);
     }
 
     private static ColumnValue resolveIdentifier(Identifier id, TypedRow row) {
@@ -113,19 +110,24 @@ public final class DmlExpressionEvaluator {
     }
 
     private static ColumnValue evaluateBinary(BinaryExpression bin, TypedRow row) {
-        if (bin.operator() == BinaryExpressionOperator.AND) {
-            return new ColumnValue.BooleanValue(
-                    evaluateBooleanExpr(bin.left(), row)
-                            && evaluateBooleanExpr(bin.right(), row));
-        }
-        if (bin.operator() == BinaryExpressionOperator.OR) {
-            return new ColumnValue.BooleanValue(
-                    evaluateBooleanExpr(bin.left(), row)
-                            || evaluateBooleanExpr(bin.right(), row));
+        if (bin.operator() == BinaryExpressionOperator.AND || bin.operator() == BinaryExpressionOperator.OR) {
+            // FALSE decides AND, TRUE decides OR. Otherwise either UNKNOWN propagates.
+            boolean decisive = bin.operator() == BinaryExpressionOperator.OR;
+            var left = truthValue(bin.left(), row);
+            if (left instanceof ColumnValue.BooleanValue value && value.value() == decisive) return left;
+            var right = truthValue(bin.right(), row);
+            if (right instanceof ColumnValue.BooleanValue value && value.value() == decisive) return right;
+            return left instanceof ColumnValue.NullValue ? left : right;
         }
         ColumnValue left = evaluateExpr(bin.left(), row);
         ColumnValue right = evaluateExpr(bin.right(), row);
         return evaluateComparison(bin.operator(), left, right);
+    }
+
+    private static ColumnValue truthValue(Expression expression, TypedRow row) {
+        var value = evaluateExpr(expression, row);
+        if (value instanceof ColumnValue.BooleanValue || value instanceof ColumnValue.NullValue) return value;
+        throw new IllegalArgumentException("Logical operators require Boolean operands");
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -133,7 +135,7 @@ public final class DmlExpressionEvaluator {
             BinaryExpressionOperator op, ColumnValue left, ColumnValue right) {
         if (left instanceof ColumnValue.NullValue
                 || right instanceof ColumnValue.NullValue) {
-            return new ColumnValue.BooleanValue(false);
+            return new ColumnValue.NullValue();
         }
         Comparable l = toComparable(left);
         Comparable r = toComparable(right);
@@ -162,7 +164,7 @@ public final class DmlExpressionEvaluator {
     private static Object widenNumeric(Object raw) {
         if (raw instanceof Integer i) return i.longValue();
         if (raw instanceof Float f) return f.doubleValue();
-        if (raw instanceof java.math.BigDecimal bd) return bd.doubleValue();
+        // Preserve BigDecimal.compareTo, including adjacent values beyond exact binary64 precision.
         return raw;
     }
 
@@ -319,27 +321,8 @@ public final class DmlExpressionEvaluator {
         return new ColumnValue.MapValue(entries);
     }
 
-    private static final Map<Class<? extends LiteralValue>, java.util.function.Function<LiteralValue, ColumnValue>>
-            LITERAL_DISPATCH = Map.of(
-            LiteralValue.DateValue.class,
-                    v -> new ColumnValue.DateValue(LocalDate.parse(((LiteralValue.DateValue) v).value())),
-            LiteralValue.TimestampValue.class, v -> new ColumnValue.TimestampValue(
-                    LocalDateTime.parse(((LiteralValue.TimestampValue) v).value(), TIMESTAMP_FORMATTER)),
-            LiteralValue.IntegerValue.class, v -> new ColumnValue.LongValue(((LiteralValue.IntegerValue) v).value()),
-            LiteralValue.DecimalValue.class, v -> new ColumnValue.DecimalValue(
-                    ((LiteralValue.DecimalValue) v).value()),
-            LiteralValue.StringValue.class, v -> new ColumnValue.StringValue(((LiteralValue.StringValue) v).value()),
-            LiteralValue.UuidValue.class, v -> new ColumnValue.UuidValue(((LiteralValue.UuidValue) v).value()),
-            LiteralValue.BooleanValue.class, v -> new ColumnValue.BooleanValue(((LiteralValue.BooleanValue) v).value()),
-            LiteralValue.NullValue.class, v -> new ColumnValue.NullValue(),
-            LiteralValue.BinaryHexValue.class, v -> new ColumnValue.BytesValue(
-                    ((LiteralValue.BinaryHexValue) v).bytes())
-    );
-
     static ColumnValue convertToColumnValue(Literal lit) {
-        var handler = LITERAL_DISPATCH.get(lit.value().getClass());
-        if (handler != null) return handler.apply(lit.value());
-        throw new IllegalArgumentException("Unknown literal type: " + lit.value().getClass());
+        return LiteralColumnValues.convert(lit);
     }
 
     /** Converts a Literal to raw Object for framework boundaries (Calcite interop). */

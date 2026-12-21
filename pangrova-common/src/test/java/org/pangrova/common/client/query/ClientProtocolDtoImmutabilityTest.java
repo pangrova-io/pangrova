@@ -64,7 +64,6 @@ class ClientProtocolDtoImmutabilityTest {
         assertThat(SubmitQueryResponse.class.isRecord()).isTrue();
         assertThat(QueryStatusResponse.class.isRecord()).isTrue();
         assertThat(QueryStats.class.isRecord()).isTrue();
-        assertThat(QueryParameter.class.isRecord()).isTrue();
         assertThat(ResultEndpoint.class.isRecord()).isTrue();
     }
 }

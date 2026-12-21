@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.client.http.enums.StageImportHttpOperation;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 
@@ -38,7 +39,7 @@ final class StageImportTransport {
 
     <T> T exchange(StageImportHttpOperation operation, String path, Object body, Duration timeout, Class<T>
             responseType) {
-        if ((operation == StageImportHttpOperation.SUBMIT) != (body != null)) {
+        if ("POST".equals(operation.method()) != (body != null)) {
             throw new IllegalArgumentException("Stage import request body differs from operation");
         }
         var selection = routing.current();
@@ -66,6 +67,7 @@ final class StageImportTransport {
 
     private static PangrovaProtocolException invalidResponse(int status) {
         return new PangrovaProtocolException(
-                "INVALID_STAGE_IMPORT_RESPONSE", "Stage import response does not match the public contract", status);
+                ClientFailureCode.INVALID_STAGE_IMPORT_RESPONSE.code(),
+                "Stage import response does not match the public contract", status);
     }
 }

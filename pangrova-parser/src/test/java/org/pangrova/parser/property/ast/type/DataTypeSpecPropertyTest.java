@@ -72,7 +72,7 @@ class DataTypeSpecPropertyTest {
 
     private Arbitrary<DataTypeSpec> primitiveTypes() {
         return Arbitraries.of(BaseType.values())
-                .map(DataTypeSpec.PrimitiveType::new);
+                .map(DataTypeSpec.PrimitiveType::of);
     }
 
     private Arbitrary<DataTypeSpec> decimalTypes() {

@@ -3,6 +3,7 @@
 // Validates: Requirements R6.6, R13.4
 
 #include "engine/velox/connector/SchemaEvolution.h"
+#include "engine/velox/connector/PartitionColumnInjector.h"
 
 #include <algorithm>
 #include <functional>
@@ -44,6 +45,8 @@ facebook::velox::TypePtr resolveType(const std::string& type_name) {
     {"tinyint",   [] { return facebook::velox::TINYINT(); }},
     {"date",      [] { return facebook::velox::DATE(); }},
     {"timestamp", [] { return facebook::velox::TIMESTAMP(); }},
+    {"time(3)",   [] { return facebook::velox::TIME(); }},
+    {"time(6)",   [] { return facebook::velox::TIME_MICRO_UTC(); }},
     {"varbinary", [] { return facebook::velox::VARBINARY(); }},
   };
 
@@ -91,6 +94,16 @@ void widenValues(
   }
 }
 
+// TIME32(ms) and the canonical TIME(6) use distinct declared units.
+// Both represent the same timezone-free wall-clock value in this physical
+// transport; no timezone conversion or numeric approximation is required.
+int64_t exactTimeMillisToMicros(int64_t millis) {
+  if (millis < 0 || millis >= 86'400'000) {
+    throw std::invalid_argument("Physical TIME millis outside its declared day");
+  }
+  return millis * 1'000;
+}
+
 // Cast a single column vector from source type to target type.
 // Uses a dispatch map keyed by (source, target) TypeKind pair for O(1) lookup.
 facebook::velox::VectorPtr castColumn(
@@ -99,6 +112,17 @@ facebook::velox::VectorPtr castColumn(
     facebook::velox::memory::MemoryPool* pool) {
   auto size = source->size();
   auto result = facebook::velox::BaseVector::create(target_type, size, pool);
+
+  if (source->type()->equivalent(*facebook::velox::TIME()) &&
+      target_type->equivalent(*facebook::velox::TIME_MICRO_UTC())) {
+    facebook::velox::DecodedVector decoded(*source);
+    auto output = result->asFlatVector<int64_t>();
+    for (facebook::velox::vector_size_t row = 0; row < size; ++row) {
+      if (decoded.isNullAt(row)) result->setNull(row, true);
+      else output->set(row, exactTimeMillisToMicros(decoded.valueAt<int64_t>(row)));
+    }
+    return result;
+  }
 
   if (source->type()->isDecimal() && target_type->isDecimal()) {
     const auto [source_precision, source_scale] = facebook::velox::getDecimalPrecisionScale(*source->type());
@@ -251,7 +275,8 @@ facebook::velox::RowVectorPtr applyColumnMapping(
     const facebook::velox::RowVectorPtr& input,
     const std::vector<split::ColumnMappingConfig>& column_mappings,
     const facebook::velox::RowTypePtr& output_type,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const std::unordered_map<std::string, std::string>& partition_values) {
   if (column_mappings.empty() &&
       input->type()->equivalent(*output_type)) {
     return input;
@@ -312,6 +337,16 @@ facebook::velox::RowVectorPtr applyColumnMapping(
     auto direct_it = input_name_to_index.find(lower_target);
     if (direct_it != input_name_to_index.end()) {
       output_children.push_back(input->childAt(direct_it->second));
+      continue;
+    }
+
+    // The original scan's partition metadata can supply a missing physical
+    // column only after the field-ID mapping and direct physical name have
+    // been considered. Earlier projection would discard renamed source data.
+    if (auto partition = partition_values.find(target_name);
+        partition != partition_values.end()) {
+      output_children.push_back(partitionColumnConstant(
+          partition->second, target_col_type, num_rows, pool));
       continue;
     }
 

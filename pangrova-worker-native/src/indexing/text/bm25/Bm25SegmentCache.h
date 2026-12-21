@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -14,7 +15,8 @@ namespace pangrova::text::bm25 {
 class Bm25SegmentCache final {
  public:
   static Bm25SegmentCache& instance();
-  std::shared_ptr<Bm25Segment> getOrLoad(const std::string& path);
+  std::shared_ptr<Bm25Segment> getOrLoad(const std::string& path,
+      const std::function<void()>& checkpoint = {});
   void evict(const std::string& path);
 
  private:

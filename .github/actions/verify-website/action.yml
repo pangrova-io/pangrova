@@ -1,0 +1,25 @@
+name: Build and validate the website
+description: Check publication, images, links and TypeScript against the locked dependency tree
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v6
+      with:
+        version: 10
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 22
+        cache: pnpm
+        cache-dependency-path: website/pnpm-lock.yaml
+    - name: Install dependencies
+      shell: bash
+      working-directory: website
+      run: pnpm install --frozen-lockfile
+    - name: Build website
+      shell: bash
+      working-directory: website
+      run: pnpm build
+    - name: Typecheck website
+      shell: bash
+      working-directory: website
+      run: pnpm run typecheck

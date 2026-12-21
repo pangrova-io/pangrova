@@ -1,10 +1,12 @@
 """Exercise the actual pinned Velox archive patch with real HTTPS and tar."""
 
 import gzip
+import hashlib
 import http.server
 import io
 import os
 from pathlib import Path
+import shutil
 import ssl
 import subprocess
 import tarfile
@@ -15,6 +17,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 PATCH = ROOT / 'pangrova-worker-native/patches/velox-verified-dependency-archives.patch'
+BOOST_SOURCE = ROOT / 'pangrova-worker-native/bin/prepare-boost-source.sh'
+BOOST_PATCH = ROOT / 'pangrova-worker-native/patches/velox-linux-boost-release-source.patch'
 RELEASE = 'https://github.com/protocolbuffers/protobuf/releases/download/v21.8/protobuf-all-21.8.tar.gz'
 
 
@@ -57,7 +61,7 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         key = self.directory / 'key.pem'
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
                         '-days', '1', '-subj', '/CN=github.com', '-addext',
-                        'subjectAltName=DNS:github.com,DNS:codeload.github.com',
+                        'subjectAltName=DNS:github.com,DNS:codeload.github.com,DNS:localhost',
                         '-keyout', str(key), '-out', str(cert)],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         test = self
@@ -84,6 +88,8 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
         port = server.server_port
+        self.boost_url = f'https://localhost:{port}/release/1.84.0/source/boost_1_84_0.tar.gz'
+        self.cert = cert
         self.curl_options = (f'--noproxy * --cacert {cert} '
                              f'--connect-to github.com:443:127.0.0.1:{port} '
                              f'--connect-to codeload.github.com:443:127.0.0.1:{port}')
@@ -119,6 +125,8 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.assertIn(copy, docker)
         self.assertLess(docker.index(copy), docker.index('PANGROVA_NATIVE_BUILD_PHASE=velox'))
 
+    @unittest.skipIf(shutil.which('sha256sum') is None,
+                     'the verified-archive patch is applied only in the Linux bootstrap branch, which requires GNU sha256sum')
     def test_fresh_release_redirect_and_archive_validation(self):
         self.responses = [(403, b'expired'), (200, b'x' * 431), (200, source_archive())]
         execution = self.execute()
@@ -132,6 +140,8 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.assertEqual(self.execute().returncode, 0)
         self.assertEqual(len(self.requests), 3)
 
+    @unittest.skipIf(shutil.which('sha256sum') is None,
+                     'the verified-archive patch is applied only in the Linux bootstrap branch, which requires GNU sha256sum')
     def test_invalid_cache_is_repaired_and_failed_refresh_preserves_complete_tree(self):
         destination = self.deps / 'protobuf'
         destination.mkdir()
@@ -151,6 +161,87 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.assertEqual(list(self.deps.glob('.protobuf.*')), [])
         self.assertEqual(len(self.requests), 3)
 
+    @staticmethod
+    def boost_archive():
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode='w:gz') as archive:
+            for name, payload, mode in [('bootstrap.sh', b'#!/bin/sh\n', 0o755),
+                                        ('boost/version.hpp', b'#define BOOST_VERSION 108400\n', 0o644)]:
+                member = tarfile.TarInfo('boost_1_84_0/' + name)
+                member.size = len(payload)
+                member.mode = mode
+                archive.addfile(member, io.BytesIO(payload))
+        return output.getvalue()
+
+    def stage_boost(self, digest):
+        # Exercise the normal curl, SHA256, extraction, cache, and publication
+        # code. Only the test invocation substitutes a local TLS release/digest.
+        return subprocess.run(
+            ['bash', '-c', 'source "$1"; stage_boost_source "$2" "$3" "$4" "$5"', 'test',
+             str(BOOST_SOURCE), str(self.deps), self.boost_url, digest, str(self.directory / 'cache')],
+            env={**os.environ, 'CURL_CA_BUNDLE': str(self.cert), 'NO_PROXY': 'localhost', 'SUDO': ''},
+            capture_output=True, text=True)
+
+    def test_linux_boost_cache_reauthenticates_and_reextracts_the_pinned_bytes(self):
+        archive = self.boost_archive()
+        digest = hashlib.sha256(archive).hexdigest()
+        self.responses = [(200, archive)]
+        result = self.stage_boost(digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header = self.deps / 'boost/boost/version.hpp'
+        header.write_text('modified working tree')
+        self.assertEqual(self.stage_boost(digest).returncode, 0)
+        self.assertEqual(header.read_text(), '#define BOOST_VERSION 108400\n')
+        self.assertEqual(len(self.requests), 1)
+        cache = self.directory / 'cache' / f'boost-release-{digest}.tar.gz'
+        cache.write_bytes(source_archive())  # decodable, but not this release
+        self.responses = [(200, archive)]
+        self.assertEqual(self.stage_boost(digest).returncode, 0)
+        self.assertEqual(cache.read_bytes(), archive)
+        self.assertEqual(len(self.requests), 2)
+
+    @unittest.skipIf(shutil.which('sha256sum') is None,
+                     'the verified-archive patch is applied only in the Linux bootstrap branch, which requires GNU sha256sum')
+    def test_linux_boost_rejects_forbidden_and_mismatched_releases_without_publication(self):
+        archive = self.boost_archive()
+        digest = hashlib.sha256(archive).hexdigest()
+        previous = self.deps / 'boost/last-complete'
+        previous.parent.mkdir()
+        previous.write_text('preserve existing source')
+        for response in [(403, b'forbidden'), (200, source_archive())]:
+            with self.subTest(status=response[0]):
+                self.requests.clear()
+                self.responses = [response]
+                self.assertNotEqual(self.stage_boost(digest).returncode, 0)
+                self.assertEqual(self.requests, [('/release/1.84.0/source/boost_1_84_0.tar.gz', None)])
+                self.assertEqual(previous.read_text(), 'preserve existing source')
+                self.assertFalse((self.directory / 'cache' / f'boost-release-{digest}.tar.gz').exists())
+                self.assertEqual(list(self.deps.glob('.boost-release.*')), [])
+
+    def test_boost_pinned_source_is_wired_for_every_platform(self):
+        script = (ROOT / 'pangrova-worker-native/bin/setup-native-build-env.sh').read_text()
+        docker = (ROOT / 'deploy/docker/Dockerfile.native-build').read_text()
+        start = script.index('local boost_source_patch=')
+        self.assertLess(start, script.index('if [[ "$PANGROVA_PRODUCTION_BUILD" == "ON" ]]', start))
+        self.assertIn(BOOST_PATCH.name, script[start:])
+        mac = script[script.index('    install_boost() {'):script.index('    install_folly() {')]
+        self.assertIn('bash "$PANGROVA_BOOST_PREPARE_SCRIPT" "$BOOST_VERSION" "$DEPENDENCY_DIR"', mac)
+        self.assertNotIn('boostorg/boost/releases/download/', script)
+        self.assertIn('export VELOX_ARCHIVE_CACHE=', script[:start])
+        self.assertIn('bash "${PANGROVA_BOOST_PREPARE_SCRIPT:?}" "${BOOST_VERSION}" '
+                      '"${DEPENDENCY_DIR}" || return 1', BOOST_PATCH.read_text())
+        for file in [BOOST_SOURCE, BOOST_PATCH, ROOT / 'pangrova-worker-native/dependency-versions.txt']:
+            name = str(file.relative_to(ROOT))
+            copy = f'COPY {name} /workspace/{name}'
+            self.assertLess(docker.index(copy), docker.index('PANGROVA_NATIVE_BUILD_PHASE=velox'))
+        unknown = subprocess.run(['bash', str(BOOST_SOURCE), 'boost-9.99.0', str(self.deps)],
+                                 capture_output=True, text=True)
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn('Unpinned Boost version', unknown.stderr)
+        self.assertEqual(self.requests, [])
+
+    @unittest.skipIf(shutil.which('sha256sum') is None,
+                     'the verified-archive patch is applied only in the Linux bootstrap branch, which requires GNU sha256sum')
     def test_tag_archive_keeps_existing_codeload_route(self):
         self.responses = [(200, source_archive())]
         execution = self.execute('https://github.com/example/repo/archive/refs/tags/v1.tar.gz')

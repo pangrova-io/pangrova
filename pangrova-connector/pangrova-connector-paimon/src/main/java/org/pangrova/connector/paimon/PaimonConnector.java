@@ -6,6 +6,7 @@ import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
@@ -36,11 +37,16 @@ public class PaimonConnector implements Connector {
     private volatile boolean catalogClosed;
 
     PaimonConnector(String catalogName, Catalog catalog, String tempDir) {
+        this(catalogName, catalog, tempDir, Optional.empty());
+    }
+
+    PaimonConnector(String catalogName, Catalog catalog, String tempDir,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
         this.catalogName = catalogName;
         this.catalog = catalog;
         this.splitRegistry = new PaimonSplitRegistry();
-        this.metadata = new PaimonMetadata(catalog, catalogName, splitRegistry, tempDir);
-        this.splitManager = new PaimonSplitManager(catalog, splitRegistry);
+        this.metadata = new PaimonMetadata(catalog, catalogName, splitRegistry, tempDir, externalRegistration);
+        this.splitManager = new PaimonSplitManager(catalogName, catalog, splitRegistry);
         this.pageSourceProvider = new PaimonPageSourceProvider(splitRegistry);
         this.pageSinkProvider = new PaimonPageSinkProvider(catalog, tempDir);
         this.materializationSourceProvider = new PaimonMaterializationSourceProvider(catalogName, catalog);

@@ -15,14 +15,14 @@ import org.pangrova.indexing.api.data.IndexData;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.index.predicate.IndexPredicate;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
-import org.pangrova.indexing.storage.LocalFileSystemAccessor;
+import org.pangrova.testing.testkit.LocalFileSystemAccessor;
 import org.pangrova.indexing.strategies.bloom.provider.BloomFilterStrategyProvider;
 import org.pangrova.indexing.strategies.bloom.serializer.BloomFilterSerializer;
 import org.pangrova.indexing.strategy.IndexEngineRegistry;
 import org.pangrova.indexing.config.IndexingConfig;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.storage.IndexStorageManager;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
@@ -96,7 +96,7 @@ class IndexBuildSnapshotPinTest {
         provider.fail = true;
         var context = new IndexBuildContext(new IndexingConfig("test-index", false, null, null),
                 new IndexEngineRegistry(List.of()), new IndexStorageManager(),
-                new IndexSerializer(null), null, null, provider, null);
+                new IndexSerializer(null, true), null, null, provider, null);
         try (var builder = new IndexBuildCoordinator(context, null)) {
             var file = new DataFileInfo("/data/source.parquet", 1, 100, "parquet");
             assertThatThrownBy(() -> builder.submitBuildTask(
@@ -111,7 +111,7 @@ class IndexBuildSnapshotPinTest {
         var provider = new RecordingPinProvider();
         var context = new IndexBuildContext(new IndexingConfig("test-index", false, null, null),
                 new IndexEngineRegistry(List.of()), new IndexStorageManager(),
-                new IndexSerializer(null), null, null, provider, null);
+                new IndexSerializer(null, true), null, null, provider, null);
         try (var builder = new IndexBuildCoordinator(context, null)) {
             var file = new DataFileInfo("/data/source.parquet", 1, 100, "parquet");
             var result = builder.submitBuildTask(descriptor("42"), List.of(file), null, null).join();
@@ -152,7 +152,7 @@ class IndexBuildSnapshotPinTest {
         COMPLETE, PARTIAL_STRATEGY, SHORT_SOURCE, EXTRA_SOURCE, STRATEGY_FAILURE,
         CLOSE_FAILURE, HAS_NEXT_FAILURE, NEXT_FAILURE, OPEN_FAILURE, UNPROVEN_CLOSE,
         CANCEL_AFTER_OPEN, CANCEL_IN_NEXT, UNKNOWN_THEN_SUCCESS, POSITIVE_FAILURE_THEN_SUCCESS,
-        SWALLOWED_READ_FAILURE, WITNESS_FAILURE
+        SWALLOWED_READ_FAILURE, WITNESS_FAILURE, FAILED_CLOSE_THEN_SUCCESS, STRATEGY_AND_CLOSE_FAILURE
     }
 
     @ParameterizedTest
@@ -166,10 +166,11 @@ class IndexBuildSnapshotPinTest {
         var context = new IndexBuildContext(new IndexingConfig(storage.toString(), true, null, null),
                 new IndexEngineRegistry(List.of(strategy)), new IndexStorageManager(),
                 new IndexSerializer(TypeSerializerRegistry.builder()
-                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build()),
+                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build(), true),
                 null, null, provider, null);
         var reader = scenarioReader(scenario, active, closed);
         boolean multiple = scenario == DrainScenario.UNKNOWN_THEN_SUCCESS
+                || scenario == DrainScenario.FAILED_CLOSE_THEN_SUCCESS
                 || scenario == DrainScenario.POSITIVE_FAILURE_THEN_SUCCESS;
         List<DataFileInfo> files = multiple
                 ? List.of(new DataFileInfo("first", 2, 10, "test"), new DataFileInfo("second", 2, 10, "test"))
@@ -218,6 +219,7 @@ class IndexBuildSnapshotPinTest {
                     return delegate.build(List.<List<Comparable<?>>>of().iterator(), props);
                 }
                 if (scenario == DrainScenario.STRATEGY_FAILURE
+                        || scenario == DrainScenario.STRATEGY_AND_CLOSE_FAILURE
                         || (scenario == DrainScenario.POSITIVE_FAILURE_THEN_SUCCESS && call == 1)) {
                     rows.next();
                     throw new IllegalStateException("ordinary strategy failure after a valid row");
@@ -303,6 +305,10 @@ class IndexBuildSnapshotPinTest {
             closes.incrementAndGet();
             if (scenario == DrainScenario.CLOSE_FAILURE) throw new IOException("cursor close failed");
             drained = scenario != DrainScenario.UNPROVEN_CLOSE;
+            if (scenario == DrainScenario.STRATEGY_AND_CLOSE_FAILURE
+                    || (scenario == DrainScenario.FAILED_CLOSE_THEN_SUCCESS && "first".equals(path))) {
+                throw new IOException("cursor close failed after reporting drain");
+            }
         }
     }
 
@@ -326,7 +332,7 @@ class IndexBuildSnapshotPinTest {
         var context = new IndexBuildContext(new IndexingConfig(storage.toString(), true, null, null),
                 new IndexEngineRegistry(List.of(strategy)), new IndexStorageManager(),
                 new IndexSerializer(TypeSerializerRegistry.builder()
-                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build()),
+                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build(), true),
                 null, null, new DurableRecordingPinProvider(), null);
         var reader = new ColumnValueReader() {
             @Override public RowCursor readColumns(String path, List<String> columns) {

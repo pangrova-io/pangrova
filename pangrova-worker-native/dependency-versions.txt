@@ -5,5 +5,10 @@
 # PANGROVA_DEPENDENCY_BUILD whenever dependency build flags or install options
 # change, so cached prefixes are never reused across an incompatible build.
 VELOX_REF=v2026.04.17.00
+VELOX_RUNTIME_PATCH_SHA256=5ce410b3427778eb60a3c608a873ed618a589d5fce3c7acbe72bfbd27b9e3c6c
+VELOX_RUNTIME_MANIFEST_SHA256=7f29380c31bbf0b31d7de4bdab307aae6df936732c9c9b6a4db1eeb2dfd8519e
 XXHASH_VERSION=0.8.2
+# https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.gz.json
+BOOST_UNIX_RELEASE_VERSION=1.84.0
+BOOST_UNIX_RELEASE_SHA256=a5800f405508f5df8114558ca9855d2640a2de8f0445f051fa1c7c3383045724
 PANGROVA_DEPENDENCY_BUILD=13

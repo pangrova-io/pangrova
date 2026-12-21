@@ -1,12 +1,13 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
-import org.pangrova.common.client.metadata.DatasetVersionStatus;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -58,28 +59,32 @@ final class DatasetReadWire {
         try {
             DatasetMetadataWire.requireFields(node, RANGE_FIELDS);
             DatasetMetadataWire.requireRangeEcho(node.get("range"), request);
-            return opened(node, "expiresAtEpochMs", request.versionStatus());
+            return opened(node, "expiresAtEpochMs", request.versionStatus().retentionUntilEpochMs());
         } catch (IllegalArgumentException | ArithmeticException failure) {
             throw invalid("Dataset range admission differs from the requested immutable page");
         }
     }
 
     static Opened snapshot(JsonNode node, DatasetVersionStatus status) {
+        return snapshot(node, status.manifestSha256(), status.retentionUntilEpochMs());
+    }
+
+    static Opened snapshot(JsonNode node, String manifestSha256, long retentionUntilEpochMs) {
         try {
             DatasetMetadataWire.requireFields(node, SNAPSHOT_FIELDS);
-            if (!Sha256Digests.equalSha256(status.manifestSha256(),
+            if (!Sha256Digests.equalSha256(manifestSha256,
                     DatasetMetadataWire.text(node.get("manifestSha256")))) {
                 throw DatasetMetadataWire.malformed();
             }
-            return opened(node, "admissionDeadlineEpochMs", status);
+            return opened(node, "admissionDeadlineEpochMs", retentionUntilEpochMs);
         } catch (IllegalArgumentException | ArithmeticException failure) {
             throw invalid("Dataset snapshot admission differs from the requested published manifest");
         }
     }
 
-    private static Opened opened(JsonNode node, String expiryField, DatasetVersionStatus status) {
+    private static Opened opened(JsonNode node, String expiryField, long retentionUntilEpochMs) {
         long expiry = DatasetMetadataWire.exactLong(node.get(expiryField));
-        if (expiry <= 0 || expiry > status.retentionUntilEpochMs()) {
+        if (expiry <= 0 || expiry > retentionUntilEpochMs) {
             throw DatasetMetadataWire.malformed();
         }
         var endpoint = node.get("resultEndpoint");
@@ -108,7 +113,8 @@ final class DatasetReadWire {
     }
 
     static PangrovaProtocolException invalid(String message) {
-        return new PangrovaProtocolException("INVALID_DATASET_READ_RESPONSE", message, HttpStatusCodes.OK);
+        return new PangrovaProtocolException(ClientFailureCode.INVALID_DATASET_READ_RESPONSE.code(),
+                message, HttpStatusCodes.OK);
     }
 
     static PangrovaClientException expired() {

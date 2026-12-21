@@ -3,8 +3,8 @@ package org.pangrova.coordinator.query.task.report;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.write.NativeWriteBinder;
-import org.pangrova.protocol.write.PhysicalFileWriteReceipts;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
+import org.pangrova.protocol.catalog.PhysicalFileWriteReceipts;
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
@@ -90,7 +90,7 @@ class PhysicalWriteTaskReportValidatorTest {
 
     private static TaskStatusReport report(SubmitTaskRequest request, byte[] fragment) {
         var attempt = request.taskRequest().getAttempt();
-        var write = fragment == null ? null : new WriteResultDescriptor(List.of(), 0, 0, fragment, java.util.List.of());
+        var write = fragment == null ? null : new WriteResultDescriptor(fragment, java.util.List.of());
         return new TaskStatusReport(attempt.getTaskId(), attempt.getQueryOrJobId(), 0, 0, "WRITE", "worker",
                 "FINISHED", null, null, write, 1, 1, null, null, TaskAttemptDescriptor.from(attempt), null);
     }

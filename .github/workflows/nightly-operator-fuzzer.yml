@@ -4,31 +4,61 @@ on:
   workflow_dispatch:
     inputs:
       iterations:
-        description: 'Number of plans to generate and test'
-        required: false
+        description: Number of iterations per generator
+        type: string
         default: '10000'
       mode:
-        description: 'Fuzzer mode (operator|expression|plan|all)'
-        required: false
-        default: 'operator'
+        description: Fuzzer mode
+        type: choice
+        options: [operator, expression, plan, all]
+        default: operator
       seed:
-        description: 'Random seed (0 for time-based)'
-        required: false
+        description: Random seed (0 for time-based)
+        type: string
         default: '0'
 
-env:
-  FUZZER_ITERATIONS: ${{ github.event.inputs.iterations || '10000' }}
-  FUZZER_MODE: ${{ github.event.inputs.mode || 'operator' }}
-  FUZZER_SEED: ${{ github.event.inputs.seed || '0' }}
+permissions:
+  contents: read
 
 jobs:
   operator-fuzzer:
     # Executes DuckDB only; this is not Pangrova engine differential testing.
-    name: Reference generator (${{ github.event.inputs.iterations || '10000' }} plans)
+    name: Reference generator
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      - name: Validate and record the replay parameters
+        env:
+          ITERATIONS: ${{ inputs.iterations }}
+          MODE: ${{ inputs.mode }}
+          SEED: ${{ inputs.seed }}
+        run: |
+          python3 - <<'PY'
+          import os, re, time
+
+          # FuzzerRunner uses int counters and parses the seed with atoll.
+          generators = {'operator': 2, 'expression': 1, 'plan': 1, 'all': 6}
+          mode = os.environ['MODE']
+          if mode not in generators:
+              raise SystemExit('Unknown generator mode')
+          def number(key, maximum):
+              raw = os.environ[key]
+              if not re.fullmatch('[0-9]{1,19}', raw) or int(raw) > maximum:
+                  raise SystemExit(f'Invalid {key}')
+              return int(raw)
+          iterations = number('ITERATIONS', (2**31 - 1) // generators[mode])
+          if not iterations:
+              raise SystemExit('Iterations must be positive')
+          seed = number('SEED', 2**63 - 1) or int(time.time())
+          print(f'Replay parameters: mode={mode} iterations={iterations} seed={seed}')
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print(f'FUZZER_MODE={mode}', f'FUZZER_ITERATIONS={iterations}', f'FUZZER_SEED={seed}',
+                    f'EXPECTED_TESTS={iterations * generators[mode]}', sep='\n', file=env)
+          PY
+
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install build tools
         run: |
@@ -39,49 +69,35 @@ jobs:
         run: |
           cd pangrova-testing/pangrova-testing-fuzzer/src/main/cpp
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build
-
-      - name: Determine seed
-        id: seed
-        run: |
-          if [ "${{ env.FUZZER_SEED }}" = "0" ]; then
-            echo "value=$(date +%s)" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=${{ env.FUZZER_SEED }}" >> "$GITHUB_OUTPUT"
-          fi
+          cmake --build build --target pangrova_fuzzer_runner
 
       - name: Run operator fuzzer
+        id: run
         run: |
           pangrova-testing/pangrova-testing-fuzzer/src/main/cpp/build/pangrova_fuzzer_runner \
-            --mode ${{ env.FUZZER_MODE }} \
-            --iterations ${{ env.FUZZER_ITERATIONS }} \
-            --seed ${{ steps.seed.outputs.value }} \
-            --batch-size 100 \
-            --output fuzzer-results.json
+            --mode "$FUZZER_MODE" --iterations "$FUZZER_ITERATIONS" --seed "$FUZZER_SEED" \
+            --batch-size 100 --output fuzzer-results.json
 
       - name: Upload fuzzer results
-        if: always()
+        if: always() && steps.run.outcome != 'skipped'
         uses: actions/upload-artifact@v7
         with:
-          name: operator-fuzzer-results-${{ github.run_number }}
+          name: operator-fuzzer-results-${{ github.run_id }}-${{ github.run_attempt }}
           path: fuzzer-results.json
+          if-no-files-found: error
           retention-days: 90
 
-      - name: Upload crash report on failure
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: operator-fuzzer-crash-${{ github.run_number }}
-          path: fuzzer-results.json
-          retention-days: 30
-
-      - name: Post summary
-        if: always()
+      - name: Verify and summarize the generated tests
+        if: always() && steps.run.outcome != 'skipped'
         run: |
-          if [ -f fuzzer-results.json ]; then
-            echo "## Operator Fuzzer Results" >> "$GITHUB_STEP_SUMMARY"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo '```json' >> "$GITHUB_STEP_SUMMARY"
-            cat fuzzer-results.json >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          from pathlib import Path
+
+          result = json.loads(Path('fuzzer-results.json').read_text())
+          print('## Reference generator results', '```json', json.dumps(result, indent=2), '```', sep='\n')
+          count = int(os.environ['EXPECTED_TESTS'])
+          if (result['mode'] != os.environ['FUZZER_MODE'] or result['seed'] != int(os.environ['FUZZER_SEED'])
+                  or result['totalTests'] != count or result['totalPassed'] != count or result['totalFailed'] != 0):
+              raise SystemExit('Failed or incomplete reference generator run')
+          PY

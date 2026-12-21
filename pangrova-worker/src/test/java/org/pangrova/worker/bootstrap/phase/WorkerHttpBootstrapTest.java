@@ -1,5 +1,10 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.common.enums.StagePublicationMode;
+import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
+import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
+import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.config.file.FileStorageConfig;
 
 import java.io.IOException;
@@ -60,6 +65,81 @@ class WorkerHttpBootstrapTest {
             assertThat(storage.rootUri()).startsWith("s3://managed-staging/");
             assertThat(storage.backendIdentitySha256()).matches("[a-f0-9]{64}");
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"oss", "s3"})
+    void exactPreparationRegistersOnlyTheOriginalInstalledDestination(
+            String provider, @TempDir Path staging) throws Exception {
+        var properties = new java.util.HashMap<String, String>();
+        properties.put("file.storage-backend", provider);
+        properties.put("file.storage-staging-root", staging.toString());
+        properties.put("file.stage-import.max-bytes", "1048576");
+        properties.put("file.stage-import.allowed-mime-types", "image/png");
+        String prefix = "file.storage." + provider + ".";
+        properties.put(prefix + "bucket", "managed-files");
+        properties.put(prefix + "prefix", "managed/files");
+        properties.put(prefix + "sse", "AES256");
+        if ("s3".equals(provider)) {
+            properties.put(prefix + "region", "us-east-1");
+            properties.put(prefix + "expected-bucket-owner", "123456789012");
+        } else {
+            properties.put(prefix + "region", "cn-hangzhou");
+            properties.put(prefix + "endpoint", "https://files.example.test");
+            properties.put(prefix + "path-style-access", "true");
+        }
+        var files = new FileStorageConfig(properties);
+        var destination = BlobStorageFactory.requireExactManagedLocation(files.providerProperties(),
+                ServiceLoader.load(BlobStorageFactory.class));
+        var defaults = WorkerBootstrapConfig.withDefaults("file-worker");
+        var tls = new WorkerBootstrapConfig.TransportSecurityConfig(
+                true, "/cert.pem", "/key.pem", "/ca.pem", "file-worker", 8443);
+        var configured = new WorkerBootstrapConfig(defaults.workerId(), 0, 0, "https://coordinator.example.test",
+                defaults.heartbeatIntervalMs(), false, null, defaults.resourceConfig(),
+                defaults.resultRetentionSeconds(), false, defaults.registrationRetryConfig(), "localhost", "fixture",
+                defaults.shuffleMode(), defaults.cacheConfig(), "localhost", "localhost",
+                NativeFunctionConfig.DISABLED, tls, defaults.admissionStateDirectory(), files);
+        var refs = new WorkerComponentRefs();
+        assertThat(refs.exactStagePreparation()).isEmpty();
+        var inventory = ActualNativeCatalogue.inventory();
+        refs.setNativeCapabilityInventory(CapabilityInventoryCodec.encode(inventory));
+        refs.installExactStagePreparation(new ExactStagePreparationQualification(destination.revisionScopeSha256(),
+                Sha256Digests.sha256Hex("fixture"), Sha256Digests.sha256Hex(inventory.toByteArray())));
+        var leases = WorkerHttpBootstrap.copyStageLeases(configured, refs);
+        try (leases) {
+            var capability = leases.stagePreparationCapability().orElseThrow();
+            assertThat(capability.matches(StagePublicationMode.EXACT_VERSIONED,
+                    destination.revisionScopeSha256())).isTrue();
+            assertThat(capability.maxSourceBytes()).isEqualTo(1048576);
+            assertThat(capability.allowedMimeTypes()).containsExactly("image/png");
+            assertThat(leases.supportsNativeInputs()).isFalse();
+        }
+        assertThat(leases.stagePreparationCapability()).isEmpty();
+    }
+
+    @Test
+    void dedicatedLanceControlListenerDoesNotAuthorizeCopyOrSelectFileStorage() {
+        var defaults = WorkerBootstrapConfig.withDefaults("maintenance-worker");
+        var tls = new WorkerBootstrapConfig.TransportSecurityConfig(
+                true, "/cert.pem", "/key.pem", "/ca.pem", "maintenance-worker", 8443);
+        var configured = new WorkerBootstrapConfig(defaults.workerId(), 0, 0, "http://127.0.0.1:1",
+                defaults.heartbeatIntervalMs(), false, null, defaults.resourceConfig(),
+                defaults.resultRetentionSeconds(), false, defaults.registrationRetryConfig(), "localhost", "fixture",
+                defaults.shuffleMode(), defaults.cacheConfig(), "localhost", "localhost",
+                NativeFunctionConfig.DISABLED, tls, defaults.admissionStateDirectory(),
+                FileStorageConfig.from(org.pangrova.config.PangrovaConfiguration.fromYaml(
+                        Map.of("worker.file.storage-backend", "", "worker.file.storage-staging-root", ""))));
+        var refs = new WorkerComponentRefs();
+        assertThatThrownBy(() -> WorkerHttpBootstrap.copyStageLeases(configured, refs))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("requires a staging root");
+        var role = new org.pangrova.protocol.catalog.LanceFinalizationQualification(
+                org.pangrova.protocol.catalog.enums.LanceFinalizationRole.OBSERVER,
+                "a".repeat(64), "b".repeat(64), org.pangrova.common.enums.StorageType.S3, false);
+        refs.installLanceFinalization(new org.pangrova.worker.bootstrap.ownership.WorkerLanceFinalizationDeployment(
+                role, (certificate, command) -> { throw new AssertionError("Unexpected execution"); },
+                1, java.util.Optional.empty()));
+        assertThat(WorkerHttpBootstrap.copyStageLeases(configured, refs)).isNull();
+        assertThat(WorkerHttpBootstrap.copyTaskTls(tls)).isNotNull();
     }
 
     @Test
@@ -123,7 +203,10 @@ class WorkerHttpBootstrapTest {
         var cleanup = new IOException("close copy staging");
         var closed = new ArrayList<String>();
         WorkerHttpBootstrap.closeAfterFailure(failure, null,
-                () -> { closed.add("copy"); throw cleanup; }, () -> closed.add("dataset"));
+                () -> {
+                    closed.add("copy");
+                    throw cleanup;
+                }, () -> closed.add("dataset"));
         assertThat(closed).containsExactly("copy", "dataset");
         assertThat(failure.getSuppressed()).containsExactly(cleanup);
     }

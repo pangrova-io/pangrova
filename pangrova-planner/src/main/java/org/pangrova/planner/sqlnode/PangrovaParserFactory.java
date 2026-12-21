@@ -27,7 +27,13 @@ public final class PangrovaParserFactory implements SqlParserImplFactory {
     private final AstToSqlNodeConverter converter;
 
     public PangrovaParserFactory() {
-        this(new AntlrSqlParser());
+        this(AntlrSqlParser.withDiscoveredExtensions());
+    }
+
+    /** Uses ServiceLoader-discovered statement extensions with the supplied metadata observer. */
+    public PangrovaParserFactory(
+            java.util.function.Consumer<org.pangrova.parser.api.ast.SystemTableReference> metadataRelation) {
+        this(AntlrSqlParser.withDiscoveredExtensions(), metadataRelation);
     }
 
     /** Uses an explicitly selected parser without exposing implementation state to the adapter. */

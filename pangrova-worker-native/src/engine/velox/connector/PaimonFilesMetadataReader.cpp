@@ -39,14 +39,21 @@ const std::string& text(const folly::dynamic& object, const char* name) {
   return value.getString();
 }
 
-void validateSnapshot(const protocol::v2::PinnedMetadataObject& object, uint64_t id,
-    const MetadataReadContext& reads) {
+void validateSnapshot(const protocol::v2::PaimonFilesReadContext& context, uint64_t id,
+    const MetadataReadContext& reads, const std::optional<PaimonFilesMetadataReader::Accepted>& accepted) {
+  const auto& object = context.snapshot();
   if (object.uri().empty() || object.length() == 0 || object.length() > kMaxMetadataBytes
       || object.sha256().size() != 32) throw std::runtime_error("Invalid pinned Paimon snapshot");
-  auto file = reads.open(object.uri());
-  if (file->size() != object.length()) throw std::runtime_error("Pinned Paimon snapshot size changed");
-  std::string bytes(object.length(), '\0');
-  file->pread(0, bytes.size(), bytes.data());
+  reads.checkpoint();
+  std::string local;
+  if (!accepted) {
+    auto file = reads.open(object.uri());
+    if (file->size() != object.length()) throw std::runtime_error("Pinned Paimon snapshot size changed");
+    local.resize(object.length());
+    file->pread(0, local.size(), local.data());
+  }
+  const auto& bytes = accepted ? accepted->snapshot.snapshot_json() : local;
+  if (bytes.size() != object.length()) throw std::runtime_error("Paimon snapshot receipt length changed");
   std::array<unsigned char, 32> digest{};
   unsigned int size = 0;
   if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &size, EVP_sha256(), nullptr) != 1
@@ -56,6 +63,30 @@ void validateSnapshot(const protocol::v2::PinnedMetadataObject& object, uint64_t
   if (number(snapshot, "id") < 0
       || static_cast<uint64_t>(number(snapshot, "id")) != id)
     throw std::runtime_error("Paimon files snapshot identity differs");
+  if (accepted && (number(snapshot, "schemaId") < 0 ||
+      static_cast<uint64_t>(number(snapshot, "schemaId")) != context.read_schema_id() ||
+      text(snapshot, "commitUser") != accepted->snapshot.publication_fingerprint())) {
+    throw std::runtime_error("Paimon metadata receipt differs from its original schema or publication");
+  }
+  if (context.has_partition_index()) {
+    const auto& index = context.partition_index();
+    const auto& name = text(snapshot, "indexManifest");
+    const auto schema = number(snapshot, "schemaId");
+    const auto suffix = "/snapshot/snapshot-" + std::to_string(id);
+    constexpr std::string_view prefix = "index-manifest-";
+    if (!accepted && (!object.uri().ends_with(suffix) || object.uri().size() <= suffix.size())) {
+      throw std::runtime_error("Paimon partition index requires its original snapshot path");
+    }
+    const auto root = accepted ? accepted->snapshot.table_root()
+                               : object.uri().substr(0, object.uri().size() - suffix.size());
+    if (schema < 0 || static_cast<uint64_t>(schema) != index.snapshot_schema_id() ||
+        !name.starts_with(prefix) || name.size() == prefix.size() ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
+            std::string::npos ||
+        index.manifest().uri() != root + "/manifest/" + name) {
+      throw std::runtime_error("Paimon partition index differs from the original snapshot");
+    }
+  }
 }
 
 std::u16string javaKey(const std::string& utf8) {
@@ -93,6 +124,7 @@ void putString(const VectorPtr& vector, int row, const std::string& value) {
 const std::unordered_map<std::string, TypeKind>& columns() {
   static const std::unordered_map<std::string, TypeKind> kinds{
       {"partition_identity", TypeKind::VARBINARY}, {"partition_label", TypeKind::VARCHAR},
+      {"data_file_count", TypeKind::BIGINT}, {"dv_cardinality", TypeKind::BIGINT},
       {"total_buckets", TypeKind::INTEGER}, {"partition", TypeKind::VARCHAR}, {"bucket", TypeKind::INTEGER}, {"file_path", TypeKind::VARCHAR},
       {"file_format", TypeKind::VARCHAR}, {"schema_id", TypeKind::BIGINT}, {"level", TypeKind::INTEGER},
       {"record_count", TypeKind::BIGINT}, {"file_size_in_bytes", TypeKind::BIGINT}, {"min_key", TypeKind::VARCHAR},
@@ -143,6 +175,19 @@ PaimonFilesMetadataReader::Schema PaimonFilesMetadataReader::schema(const std::s
   };
   result.partitions = positions("partitionKeys", false);
   result.keys = positions("primaryKeys", true);
+  // Historical field order need not follow IDs after an SDK column move.
+  // Retain only one compact ordinal per already validated, unique field ID.
+  result.sorted_by_id.resize(result.fields.size());
+  std::iota(result.sorted_by_id.begin(), result.sorted_by_id.end(), 0);
+  std::sort(result.sorted_by_id.begin(), result.sorted_by_id.end(), [&](int left, int right) {
+    return result.fields[left].id < result.fields[right].id;
+  });
+  // Dense SDK statistics carry source field names, not target names or
+  // source ordinals. Build the compact exact-name index once per schema.
+  result.sorted_by_name = result.sorted_by_id;
+  std::sort(result.sorted_by_name.begin(), result.sorted_by_name.end(), [&](int left, int right) {
+    return result.fields[left].name < result.fields[right].name;
+  });
   result.sorted.resize(result.fields.size());
   std::iota(result.sorted.begin(), result.sorted.end(), 0);
   std::sort(result.sorted.begin(), result.sorted.end(), [&](int left, int right) {
@@ -151,16 +196,33 @@ PaimonFilesMetadataReader::Schema PaimonFilesMetadataReader::schema(const std::s
   return result;
 }
 
+int PaimonFilesMetadataReader::Schema::fieldOrdinal(int64_t id) const {
+  const auto found = std::lower_bound(sorted_by_id.begin(), sorted_by_id.end(), id,
+      [&](int ordinal, int64_t expected) { return fields[ordinal].id < expected; });
+  return found != sorted_by_id.end() && fields[*found].id == id ? *found : -1;
+}
+
+int PaimonFilesMetadataReader::Schema::fieldOrdinal(std::string_view name) const {
+  const auto found = std::lower_bound(sorted_by_name.begin(), sorted_by_name.end(), name,
+      [&](int ordinal, std::string_view expected) { return fields[ordinal].name < expected; });
+  return found != sorted_by_name.end() && fields[*found].name == name ? *found : -1;
+}
+
 PaimonFilesMetadataReader::PaimonFilesMetadataReader(const protocol::v2::PinnedMetadataObject& manifest,
     uint64_t snapshotId, const std::string& serialized,
-    RowTypePtr outputType, memory::MemoryPool* pool, const MetadataReadContext& reads)
+    RowTypePtr outputType, memory::MemoryPool* pool, const MetadataReadContext& reads,
+    std::optional<Accepted> accepted)
     : output_type_(std::move(outputType)), pool_(pool) {
   protocol::v2::PaimonFilesReadContext context;
   if (manifest.uri().empty() || manifest.length() == 0 || manifest.sha256().size() != 32
       || snapshotId == 0 || serialized.size() > kMaxMetadataBytes || !context.ParseFromString(serialized)
-      || context.files().empty() || context.schemas().empty())
+      || context.files().empty() != context.has_partition_index() || context.schemas().empty())
     throw std::runtime_error("Invalid Paimon files read context");
-  validateSnapshot(context.snapshot(), snapshotId, reads);
+  if (accepted && (!accepted->manifest || &reads.requireMemoryPool() != pool_ ||
+      accepted->manifest->size() != manifest.length() || !accepted->snapshot.has_manifest_revision())) {
+    throw std::runtime_error("Accepted Paimon metadata requires its original version and task owner");
+  }
+  validateSnapshot(context, snapshotId, reads, accepted);
   read_schema_id_ = context.read_schema_id();
   for (const auto& source : context.schemas()) {
     if (source.schema_json().size() > kMaxMetadataBytes ||
@@ -174,16 +236,35 @@ PaimonFilesMetadataReader::PaimonFilesMetadataReader(const protocol::v2::PinnedM
       throw std::runtime_error("Invalid duplicate Paimon file selection");
   }
   remaining_ = selected_.size();
+  partition_index_ = context.has_partition_index();
+  if (partition_index_) {
+    const auto& index = context.partition_index();
+    const auto& pinned = index.manifest();
+    if (manifest.length() > kMaxMetadataBytes || pinned.uri() != manifest.uri() ||
+        pinned.sha256() != manifest.sha256() || pinned.length() != manifest.length() ||
+        !schemas_.contains(index.snapshot_schema_id()) || !schemas_.at(read_schema_id_).partition_default_name ||
+        index.entry_count() > 32768 || index.range_count() > 32768) {
+      throw std::runtime_error("Paimon partition index proof differs from the original metadata split");
+    }
+    remaining_ = index.entry_count();
+    remaining_ranges_ = index.range_count();
+  }
   validateOutput();
-  input_ = std::make_unique<AvroContainerReader>(reads.open(manifest.uri()), manifest.length(),
+  auto file = accepted ? std::move(accepted->manifest) : reads.open(manifest.uri());
+  input_ = std::make_unique<AvroContainerReader>(std::move(file), manifest.length(),
       manifest.sha256(), reads.cancellationToken());
 }
 
 void PaimonFilesMetadataReader::validateOutput() const {
   for (uint32_t index = 0; index < output_type_->size(); ++index) {
     const auto& name = output_type_->nameOf(index);
-    if ((name == "partition_label" || name == "partition_identity" || name == "total_buckets")
-        && !schemas_.at(read_schema_id_).partition_default_name) {
+    const bool internal = name == "partition_label" || name == "partition_identity" ||
+        name == "total_buckets" || name == "data_file_count" || name == "dv_cardinality";
+    if (partition_index_ && !internal && name != "record_count" && name != "file_size_in_bytes" &&
+        name != "creation_time") {
+      throw std::runtime_error("Paimon partition index cannot project ordinary file columns");
+    }
+    if (internal && !schemas_.at(read_schema_id_).partition_default_name) {
       throw std::runtime_error("Paimon partition metadata projection requires its naming declaration");
     }
     auto it = columns().find(name);
@@ -297,6 +378,21 @@ std::array<std::string, 3> PaimonFilesMetadataReader::stats(const folly::dynamic
   const auto& dense = optional(data, "_VALUE_STATS_COLS");
   if ((!counts.isNull() && !counts.isArray()) || (!dense.isNull() && !dense.isArray()))
     throw std::runtime_error("Invalid Paimon statistics collection");
+  std::vector<int> denseOrdinals;
+  if (!dense.isNull()) {
+    // Construct at most one ordinal per source field. Keep the original
+    // first matching dense entry semantics and omit names absent from the
+    // selected original schema. No statistics buffers or output order change.
+    denseOrdinals.assign(source.fields.size(), -1);
+    int ordinal = 0;
+    for (const auto& value : dense) {
+      if (value.isString()) {
+        const auto field = source.fieldOrdinal(value.getString());
+        if (field >= 0 && denseOrdinals[field] < 0) denseOrdinals[field] = ordinal;
+      }
+      ++ordinal;
+    }
+  }
   bool mapping = source.fields.size() != read.fields.size();
   if (!mapping) for (size_t index = 0; index < read.fields.size(); ++index)
     mapping = mapping || read.fields[index].id != source.fields[index].id;
@@ -307,15 +403,11 @@ std::array<std::string, 3> PaimonFilesMetadataReader::stats(const folly::dynamic
   for (int readIndex : read.sorted) {
     if (static_cast<size_t>(readIndex) >= length) continue;
     const auto& field = read.fields[readIndex];
-    auto origin = std::find_if(source.fields.begin(), source.fields.end(),
-        [&](const auto& old) { return old.id == field.id; });
-    int index = origin == source.fields.end() ? -1 : std::distance(source.fields.begin(), origin);
-    if (index >= 0 && !dense.isNull()) {
-      auto position = std::find(dense.begin(), dense.end(), folly::dynamic(origin->name));
-      index = position == dense.end() ? -1 : std::distance(dense.begin(), position);
-    }
+    int index = source.fieldOrdinal(field.id);
+    const auto* origin = index < 0 ? nullptr : &source.fields[index];
+    if (index >= 0 && !dense.isNull()) index = denseOrdinals[index];
     std::optional<std::string> nulls, minimum, maximum;
-    if (origin == source.fields.end()) nulls = std::to_string(number(data, "_ROW_COUNT"));
+    if (!origin) nulls = std::to_string(number(data, "_ROW_COUNT"));
     else if (index >= 0) {
       minimum = low.text(index, origin->type, field.type);
       maximum = high.text(index, origin->type, field.type);
@@ -360,6 +452,8 @@ void PaimonFilesMetadataReader::emit(const folly::dynamic& entry, const std::str
         vector->asFlatVector<int32_t>()->set(row, value.asInt());
       } else vector->asFlatVector<int64_t>()->set(row, value.asInt());
     } else if (name == "bucket") vector->asFlatVector<int32_t>()->set(row, number(entry, "_BUCKET"));
+    else if (name == "data_file_count") vector->asFlatVector<int64_t>()->set(row, 1);
+    else if (name == "dv_cardinality") vector->asFlatVector<int64_t>()->set(row, 0);
     else if (name == "partition_identity") putString(vector, row, text(entry, "_PARTITION"));
     else if (name == "partition_label") putString(vector, row, partition(entry, true));
     else if (name == "total_buckets") {
@@ -408,6 +502,68 @@ void PaimonFilesMetadataReader::emit(const folly::dynamic& entry, const std::str
   }
 }
 
+// The official index schema uses f0/f1/f2 for file name, offset and length.
+// A missing cardinality makes the partition total unknown, including across buckets.
+bool PaimonFilesMetadataReader::selectDeletionRanges(folly::dynamic& entry) {
+  if (remaining_ == 0 || number(entry, "_VERSION") != 1) {
+    throw std::runtime_error("Unexpected Paimon partition index entry or format");
+  }
+  --remaining_;
+  if (text(entry, "_INDEX_TYPE") != "DELETION_VECTORS") return false;
+  const auto size = number(entry, "_FILE_SIZE");
+  if (number(entry, "_KIND") != 0 || size <= 0 || !optional(entry, "_EXTERNAL_PATH").isNull() ||
+      !optional(entry, "_GLOBAL_INDEX").isNull()) {
+    throw std::runtime_error("Invalid Paimon partition deletion index");
+  }
+  const auto& ranges = optional(entry, "_DELETIONS_VECTORS_RANGES");
+  if (ranges.isNull()) return false;
+  if (!ranges.isArray() || ranges.size() > remaining_ranges_) {
+    throw std::runtime_error("Invalid Paimon deletion-vector inventory");
+  }
+  if (ranges.size() == 0) return false;
+  remaining_ranges_ -= ranges.size();
+  bool known = true;
+  int64_t deleted = 0;
+  for (const auto& range : ranges) {
+    const auto offset = number(range, "f1");
+    const auto length = number(range, "f2");
+    if (text(range, "f0").empty() || offset < 0 || length < 4 || length > size - offset) {
+      throw std::runtime_error("Invalid Paimon deletion-vector range");
+    }
+    const auto& cardinality = optional(range, "_CARDINALITY");
+    if (cardinality.isNull()) {
+      known = false;
+    } else {
+      if (!cardinality.isInt() || cardinality.asInt() < 0 ||
+          cardinality.asInt() > std::numeric_limits<int64_t>::max() - deleted) {
+        throw std::runtime_error("Invalid Paimon deletion-vector cardinality");
+      }
+      deleted += cardinality.asInt();
+    }
+  }
+  const auto partitionBytes = text(entry, "_PARTITION");
+  entry = folly::dynamic::object("_PARTITION", partitionBytes);
+  if (known) entry["deleted"] = deleted;
+  return true;
+}
+
+void PaimonFilesMetadataReader::emitDeletionRanges(const folly::dynamic& entry,
+    const RowVectorPtr& output, int row) const {
+  for (uint32_t column = 0; column < output_type_->size(); ++column) {
+    const auto& name = output_type_->nameOf(column);
+    auto vector = output->childAt(column);
+    if (name == "partition_identity") putString(vector, row, text(entry, "_PARTITION"));
+    else if (name == "partition_label") putString(vector, row, partition(entry, true));
+    else if (name == "data_file_count") vector->asFlatVector<int64_t>()->set(row, 0);
+    else if (name == "dv_cardinality" && entry.get_ptr("deleted")) {
+      vector->asFlatVector<int64_t>()->set(row, number(entry, "deleted"));
+    } else {
+      // This metadata row contributes neither a live file nor a creation time.
+      vector->setNull(row, true);
+    }
+  }
+}
+
 RowVectorPtr PaimonFilesMetadataReader::next(uint64_t maxRows) {
   if (maxRows == 0) throw std::invalid_argument("Paimon metadata batch size must be positive");
   std::vector<std::pair<folly::dynamic, std::string>> rows;
@@ -415,8 +571,17 @@ RowVectorPtr PaimonFilesMetadataReader::next(uint64_t maxRows) {
   while (rows.size() < std::min(maxRows, kMaxBatchRows) && bytes < 8 * 1024 * 1024) {
     auto record = input_->nextRecord();
     if (!record) {
-      if (remaining_ != 0) throw std::runtime_error("Selected Paimon file is absent from its pinned manifest");
+      if (remaining_ != 0 || remaining_ranges_ != 0) {
+        throw std::runtime_error("Selected Paimon file or index range is absent from its pinned manifest");
+      }
       break;
+    }
+    if (partition_index_) {
+      if (selectDeletionRanges(*record)) {
+        bytes += input_->lastRecordSize();
+        rows.emplace_back(std::move(*record), std::string{});
+      }
+      continue;
     }
     if (number(*record, "_VERSION") != 2) throw std::runtime_error("Unsupported Paimon manifest entry version");
     const auto kind = number(*record, "_KIND");
@@ -441,7 +606,10 @@ RowVectorPtr PaimonFilesMetadataReader::next(uint64_t maxRows) {
   }
   if (rows.empty()) return nullptr;
   auto result = std::dynamic_pointer_cast<RowVector>(BaseVector::create(output_type_, rows.size(), pool_));
-  for (size_t index = 0; index < rows.size(); ++index) emit(rows[index].first, rows[index].second, result, index);
+  for (size_t index = 0; index < rows.size(); ++index) {
+    if (partition_index_) emitDeletionRanges(rows[index].first, result, index);
+    else emit(rows[index].first, rows[index].second, result, index);
+  }
   return result;
 }
 }  // namespace pangrova::velox

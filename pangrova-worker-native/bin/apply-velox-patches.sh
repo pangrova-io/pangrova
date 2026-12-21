@@ -3,7 +3,10 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-patch_file="$script_dir/../patches/velox-function-metadata-snapshot.patch"
+patch_dir="$(mktemp -d "${TMPDIR:-/tmp}/pangrova-velox-patch.XXXXXXXX")"
+trap 'rm -f "$patch_dir/runtime.patch"; rmdir "$patch_dir"' EXIT
+patch_file="$patch_dir/runtime.patch"
+"${PANGROVA_FUNCTION_PYTHON:-python3}" "$script_dir/materialize-velox-patch.py" "$patch_file"
 pinned_commit=3da0390118fa4b0addbfbdeb03f438ec1b1237a6
 proof_version=pangrova-function-provenance-v2
 contract_tools="$script_dir/../../pangrova-protocol/tools/function-contracts"
@@ -78,7 +81,9 @@ source_files=(\
   velox/functions/prestosql/types/UuidRegistration.cpp
   "$s3_sources/S3ReadFile.cpp"
   "$s3_sources/S3Config.h"
-  "$s3_sources/S3FileSystem.cpp")
+  "$s3_sources/S3FileSystem.cpp"
+  velox/common/memory/MemoryManagerLifecycle.h
+  velox/common/memory/Memory.cpp)
 base_blobs=(\
   77a3acb529dda19faf155e3e277956b5ce52faa7
   2fa36c309dec1fd30ff18f5ec9df54bc1bc9b82d
@@ -148,7 +153,9 @@ base_blobs=(\
   39797eeef29429ab0976a8b35299822b497283f2
   f19587114ebcb234542f308401cb60581d4aacda
   cd094a59832294e5f96a8cc2c4642d01f7b1fd59
-  d96fd7707dc2383ade8941d990d21daa314fe9a4)
+  d96fd7707dc2383ade8941d990d21daa314fe9a4
+  ABSENT
+  7c1f9d8dc577576dc9f8731f6edf76400829e084)
 prior_blobs=(\
   08c31f1bd17085dd98c8a986ff046a660b6893db
   650df1062c638a358291060fc634c2ace82af533
@@ -169,16 +176,16 @@ prior_blobs=(\
   272fde3930aabee45f50ca5c74c133dc9e93e4e5
   ff1f8c7b28e234ff5e1d504916c7952f46305f0a
   17b58aeec67e501662396e1803471a262b74fae6
-  da125d202ff3ff4cbc975fdf4079b76c14db8176
+  1beac39936d5c0cc6e0015635cb77202b293222a
   ab59a62db58f437c4f540e4f3c5217f4259c3480
   a6e95694650c79e7b958a976d16d5bb5eb6ec24a
   c4c1ee246cfe80d2623c921cc5db2e31ec594c5b
   04b2d3c87f9dfeb3fe665bef1e45fe74f766bf82
-  4c8e176bc60b57d53a73240caebe5045e5cd5aac
+  a70edf476d9d9e8acea5de30ef5d040d3e73b20f
   41b70e6439f91a902327b5d0ea73928e4b38b30b
-  9e18aaffe2654d1b7fcb9eff2114c6e15d343739
+  fe0dc974cbcf4b047a29cfae1ce2a29480ecad2f
   559a593f1cc977e4ef8d5ea71235f16863fc0a7c
-  c9d2bccf9e650e4fda328160d02f84263644e849
+  2ff089bd70c7ae6f7eda7190b797f254c6ee9c31
   2250fe6d85ab5309895afe58d60c8e9b73542346
   92a3c8d96710c49fbe1810b5f4cd5df17d2a3c0e
   d86a5434a749972c146567708cf66dd5231811c8
@@ -202,7 +209,7 @@ prior_blobs=(\
   7350defbf51d7a9f82caa3061230c823a7f52f59
   a1f6c07696510b4b7d303a39fe29a26ed0a979ff
   7d380506175f1622ccb293e9d0a759e0cfc43f23
-  584687f931f432ecfce3a080b70d7cb1b6f184e1
+  3afa5fabc310e11ba77ee3effbdaaa7baf3522bd
   27ca5c805461591bb7d0618c471b213c0ffefe71
   7ab49db75e49f73ca4d2b7ba39f1f2180684cfe3
   bd763da3678e28d0a0ed4970fdd20ee7e412c827
@@ -218,7 +225,9 @@ prior_blobs=(\
   820e77cbcc4abe8236ec0ba7e028a45880eece23
   f19587114ebcb234542f308401cb60581d4aacda
   cd094a59832294e5f96a8cc2c4642d01f7b1fd59
-  d96fd7707dc2383ade8941d990d21daa314fe9a4)
+  d96fd7707dc2383ade8941d990d21daa314fe9a4
+  0c0b965801a5fae1ce528ab9034f5dd7f024e04d
+  f3d75b24e9dfc7bf6b0b5ae519122881cd8a959c)
 patched_blobs=(\
   08c31f1bd17085dd98c8a986ff046a660b6893db
   650df1062c638a358291060fc634c2ace82af533
@@ -239,16 +248,16 @@ patched_blobs=(\
   272fde3930aabee45f50ca5c74c133dc9e93e4e5
   ff1f8c7b28e234ff5e1d504916c7952f46305f0a
   17b58aeec67e501662396e1803471a262b74fae6
-  da125d202ff3ff4cbc975fdf4079b76c14db8176
+  1beac39936d5c0cc6e0015635cb77202b293222a
   ab59a62db58f437c4f540e4f3c5217f4259c3480
   a6e95694650c79e7b958a976d16d5bb5eb6ec24a
   c4c1ee246cfe80d2623c921cc5db2e31ec594c5b
   04b2d3c87f9dfeb3fe665bef1e45fe74f766bf82
-  4c8e176bc60b57d53a73240caebe5045e5cd5aac
+  a70edf476d9d9e8acea5de30ef5d040d3e73b20f
   41b70e6439f91a902327b5d0ea73928e4b38b30b
-  9e18aaffe2654d1b7fcb9eff2114c6e15d343739
+  fe0dc974cbcf4b047a29cfae1ce2a29480ecad2f
   559a593f1cc977e4ef8d5ea71235f16863fc0a7c
-  c9d2bccf9e650e4fda328160d02f84263644e849
+  2ff089bd70c7ae6f7eda7190b797f254c6ee9c31
   2250fe6d85ab5309895afe58d60c8e9b73542346
   92a3c8d96710c49fbe1810b5f4cd5df17d2a3c0e
   d86a5434a749972c146567708cf66dd5231811c8
@@ -272,7 +281,7 @@ patched_blobs=(\
   7350defbf51d7a9f82caa3061230c823a7f52f59
   a1f6c07696510b4b7d303a39fe29a26ed0a979ff
   7d380506175f1622ccb293e9d0a759e0cfc43f23
-  584687f931f432ecfce3a080b70d7cb1b6f184e1
+  3afa5fabc310e11ba77ee3effbdaaa7baf3522bd
   27ca5c805461591bb7d0618c471b213c0ffefe71
   7ab49db75e49f73ca4d2b7ba39f1f2180684cfe3
   bd763da3678e28d0a0ed4970fdd20ee7e412c827
@@ -288,7 +297,9 @@ patched_blobs=(\
   820e77cbcc4abe8236ec0ba7e028a45880eece23
   5be035f90260a4b2f4b99dc0a2b50cf363094db1
   1016ab8f435d110dd1d9f5afceed20307fac84ad
-  2be39f7c4c558c7486ae38a72fbffb665c293485)
+  2be39f7c4c558c7486ae38a72fbffb665c293485
+  0c0b965801a5fae1ce528ab9034f5dd7f024e04d
+  f3d75b24e9dfc7bf6b0b5ae519122881cd8a959c)
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 digest() { openssl dgst -sha256 "$1" | awk '{print $NF}'; }
@@ -315,6 +326,14 @@ done
 
 matches_blob() {
   local file="$1" expected="$2"
+  [[ ! -L "$source_dir/$file" ]] || return 1
+  if [[ "$expected" != ABSENT ]]; then
+    if [[ "$file" == scripts/setup-macos.sh ]]; then
+      [[ -x "$source_dir/$file" ]] || return 1
+    else
+      [[ ! -x "$source_dir/$file" ]] || return 1
+    fi
+  fi
   if [[ "$expected" == ABSENT ]]; then
     [[ ! -e "$source_dir/$file" ]]
   else
@@ -515,6 +534,11 @@ index 919d2c7..5a691d8 100644
 PANGROVA_PREVIOUS_UPGRADE
 }
 
+apply_s3_changes() {
+  git -C "$source_dir" apply --unidiff-zero --check --include="$s3_sources/*" "$patch_file"
+  git -C "$source_dir" apply --unidiff-zero --include="$s3_sources/*" "$patch_file"
+}
+
 case "$action" in
   apply)
     if has_blobs base; then
@@ -523,13 +547,13 @@ case "$action" in
     elif has_blobs prior; then
       prior_upgrade_patch | git -C "$source_dir" apply --unidiff-zero --check
       prior_upgrade_patch | git -C "$source_dir" apply --unidiff-zero
-      git -C "$source_dir" apply --unidiff-zero --include="$s3_sources/*" "$patch_file"
+      apply_s3_changes
     elif has_blobs previous; then
       previous_upgrade_patch | git -C "$source_dir" apply --unidiff-zero --check
       previous_upgrade_patch | git -C "$source_dir" apply --unidiff-zero
-      git -C "$source_dir" apply --unidiff-zero --include="$s3_sources/*" "$patch_file"
+      apply_s3_changes
     elif has_blobs before_s3_stats; then
-      git -C "$source_dir" apply --unidiff-zero --include="$s3_sources/*" "$patch_file"
+      apply_s3_changes
     elif ! has_blobs patched; then
       die "Unsupported partial SDK patch or unreviewed drift; use the exact pinned base or reviewed source checkpoint"
     fi

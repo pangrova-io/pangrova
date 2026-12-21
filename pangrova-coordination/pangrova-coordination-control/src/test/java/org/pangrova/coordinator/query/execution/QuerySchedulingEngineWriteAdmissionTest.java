@@ -380,7 +380,10 @@ class QuerySchedulingEngineWriteAdmissionTest extends ContainerTestBase {
             fixture.engine.ensureWriteContextRegistered(session("identity-change"), context);
             var original = fixture.tracker.peekWriteState("identity-change");
             var changed = new QuerySession("identity-change", Map.of(),
-                    new UserIdentity(principal, Set.of(), Map.of(), Instant.EPOCH), tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    new UserIdentity(principal, Set.of(), Map.of(), Instant.EPOCH), tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
             assertThatThrownBy(() -> fixture.engine.ensureWriteContextRegistered(changed, context))
                     .isInstanceOf(AccessDeniedException.class)
@@ -439,7 +442,10 @@ class QuerySchedulingEngineWriteAdmissionTest extends ContainerTestBase {
         engine.setWriteCommitTracker(new NativeWriteCommitTracker());
 
         assertThatThrownBy(() -> engine.ensureWriteContextRegistered(
-                new QuerySession("query-no-tenant", java.util.Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()),
+                new QuerySession("query-no-tenant", java.util.Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()),
                 context(new QualifiedTableName("catalog", "schema", "table"))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("resolved tenant");
@@ -532,7 +538,10 @@ class QuerySchedulingEngineWriteAdmissionTest extends ContainerTestBase {
 
     private static QuerySession session(String queryId) {
         return new QuerySession(queryId, Map.of(),
-                new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static void assertNoAllocation(SchedulingWriteFixture fixture, String queryId) {

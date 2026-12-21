@@ -5,13 +5,14 @@ import org.pangrova.parser.api.enums.FileStorageMode;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.build.antlr.PangrovaSqlBaseVisitor;
 import org.pangrova.parser.build.antlr.PangrovaSqlParser;
+import org.pangrova.parser.lexical.PartitionTransformColumnTokens;
 import org.pangrova.parser.api.ast.CreateCatalogStatement;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
 import org.pangrova.parser.api.ast.ShowSchemasStatement;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.AlterCatalogStatement;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;
@@ -43,6 +44,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * Handles DDL and DML parse-tree visitor methods, delegated from AstBuilder.
@@ -81,17 +83,17 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public CreateCatalogStatement visitCreateCatalog(PangrovaSqlParser.CreateCatalogContext ctx) {
-        String name = extractIdentifierText(ctx.name);
+        String name = parent.extractIdentifierText(ctx.name);
         Optional<String> connectorType = ctx.connectorType != null
-                ? Optional.of(extractIdentifierText(ctx.connectorType))
+                ? Optional.of(parent.extractCreateCatalogToken(ctx.connectorType))
                 : Optional.empty();
-        Map<String, Literal> props = visitPropertyMap(ctx.propertyList());
+        Map<String, Literal> props = visitPropertyMap(ctx.propertyList(), parent::extractCreateCatalogToken);
         return new CreateCatalogStatement(name, connectorType, props);
     }
 
     @Override
     public DropCatalogStatement visitDropCatalog(PangrovaSqlParser.DropCatalogContext ctx) {
-        return new DropCatalogStatement(extractIdentifierText(ctx.identifier()));
+        return new DropCatalogStatement(parent.extractIdentifierText(ctx.identifier()));
     }
 
     @Override
@@ -101,13 +103,13 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public DescribeCatalogStatement visitDescribeCatalog(PangrovaSqlParser.DescribeCatalogContext ctx) {
-        return new DescribeCatalogStatement(extractIdentifierText(ctx.identifier()));
+        return new DescribeCatalogStatement(parent.extractIdentifierText(ctx.identifier()));
     }
 
     @Override
     public AlterCatalogStatement visitAlterCatalog(PangrovaSqlParser.AlterCatalogContext ctx) {
-        String name = extractIdentifierText(ctx.identifier());
-        Map<String, Literal> props = visitPropertyMap(ctx.propertyList());
+        String name = parent.extractIdentifierText(ctx.identifier());
+        Map<String, Literal> props = visitPropertyMap(ctx.propertyList(), parent::extractIdentifierText);
         return new AlterCatalogStatement(name, props);
     }
 
@@ -131,7 +133,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
                 columns.add(buildColumnDef(cd));
             } else if (elem instanceof PangrovaSqlParser.PrimaryKeyDefContext pk) {
                 primaryKeys = pk.columnNameList().identifier().stream()
-                        .map(AstDdlDmlBuilder::extractIdentifierText).toList();
+                        .map(parent::extractIdentifierText).toList();
             }
         }
 
@@ -142,7 +144,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         if (ctx.sortColumnList() != null) {
             sortCols = ctx.sortColumnList().sortColumn().stream()
                     .map(sc -> {
-                        String colName = extractIdentifierText(sc.identifier());
+                        String colName = parent.extractIdentifierText(sc.identifier());
                         boolean asc = sc.DESC() == null;
                         return new AlterTableStatement.SortColumn(colName, asc);
                     })
@@ -175,7 +177,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public ShowSchemasStatement visitShowSchemas(PangrovaSqlParser.ShowSchemasContext ctx) {
         String catalogName = ctx.identifier() != null
-                ? extractIdentifierText(ctx.identifier())
+                ? parent.extractIdentifierText(ctx.identifier())
                 : "default";
         return new ShowSchemasStatement(catalogName);
     }
@@ -184,7 +186,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     public ShowTablesStatement visitShowTables(PangrovaSqlParser.ShowTablesContext ctx) {
         if (ctx.qualifiedName() != null) {
             List<String> parts = ctx.qualifiedName().identifier().stream()
-                    .map(AstDdlDmlBuilder::extractIdentifierText).toList();
+                    .map(parent::extractIdentifierText).toList();
             return new ShowTablesStatement(parts);
         }
         return new ShowTablesStatement(List.of("default"));
@@ -197,7 +199,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
             return new ShowTableControlsStatement(List.of());
         }
         List<String> parts = ctx.qualifiedName().identifier().stream()
-                .map(AstDdlDmlBuilder::extractIdentifierText).toList();
+                .map(parent::extractIdentifierText).toList();
         return new ShowTableControlsStatement(parts);
     }
 
@@ -221,8 +223,8 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
             PangrovaSqlParser.AlterTableAddColumnContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
         PangrovaSqlParser.ColumnDefinitionContext cd = ctx.columnDefinition();
-        String colName = extractIdentifierText(cd.identifier());
-        DataTypeSpec colType = buildDataTypeSpec(cd.columnType());
+        String colName = parent.extractIdentifierText(cd.identifier());
+        DataTypeSpec colType = visitColumnType(cd.columnType());
         Optional<Literal> defaultValue = cd.defaultVal != null
                 ? Optional.of((Literal) parent.visit(cd.defaultVal))
                 : Optional.empty();
@@ -236,7 +238,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     public AlterTableStatement visitAlterTableDropColumn(
             PangrovaSqlParser.AlterTableDropColumnContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        String colName = extractIdentifierText(ctx.identifier());
+        String colName = parent.extractIdentifierText(ctx.identifier());
         return new AlterTableStatement.DropColumn(tableName, colName);
     }
 
@@ -244,8 +246,8 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     public AlterTableStatement visitAlterTableRenameColumn(
             PangrovaSqlParser.AlterTableRenameColumnContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        String oldName = extractIdentifierText(ctx.old);
-        String newName = extractIdentifierText(ctx.new_);
+        String oldName = parent.extractIdentifierText(ctx.old);
+        String newName = parent.extractIdentifierText(ctx.new_);
         return new AlterTableStatement.RenameColumn(tableName, oldName, newName);
     }
 
@@ -253,8 +255,8 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     public AlterTableStatement visitAlterTableChangeType(
             PangrovaSqlParser.AlterTableChangeTypeContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        String colName = extractIdentifierText(ctx.identifier());
-        DataTypeSpec newType = buildDataTypeSpec(ctx.columnType());
+        String colName = parent.extractIdentifierText(ctx.identifier());
+        DataTypeSpec newType = visitColumnType(ctx.columnType());
         return new AlterTableStatement.ChangeColumnType(tableName, colName, newType);
     }
 
@@ -276,7 +278,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         List<AlterTableStatement.SortColumn> sortCols =
                 ctx.sortColumnList().sortColumn().stream()
                         .map(sc -> {
-                            String colName = extractIdentifierText(sc.identifier());
+                            String colName = parent.extractIdentifierText(sc.identifier());
                             boolean asc = sc.DESC() == null;
                             return new AlterTableStatement.SortColumn(colName, asc);
                         })
@@ -317,7 +319,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     public ShowViewsStatement visitShowViews(PangrovaSqlParser.ShowViewsContext ctx) {
         if (ctx.qualifiedName() != null) {
             List<String> parts = ctx.qualifiedName().identifier().stream()
-                    .map(AstDdlDmlBuilder::extractIdentifierText).toList();
+                    .map(parent::extractIdentifierText).toList();
             return new ShowViewsStatement(parts);
         }
         return new ShowViewsStatement(List.of("default"));
@@ -326,55 +328,81 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public ShowMetadataStatement visitShowSnapshots(PangrovaSqlParser.ShowSnapshotsContext ctx) {
         List<String> parts = ctx.qualifiedName().identifier().stream()
-                .map(AstDdlDmlBuilder::extractIdentifierText).toList();
+                .map(parent::extractIdentifierText).toList();
         return new ShowMetadataStatement.ShowSnapshots(parts);
     }
 
     @Override
     public ShowMetadataStatement visitShowFiles(PangrovaSqlParser.ShowFilesContext ctx) {
         List<String> parts = ctx.qualifiedName().identifier().stream()
-                .map(AstDdlDmlBuilder::extractIdentifierText).toList();
+                .map(parent::extractIdentifierText).toList();
         return new ShowMetadataStatement.ShowFiles(parts);
     }
 
     @Override
     public ShowMetadataStatement visitShowManifests(PangrovaSqlParser.ShowManifestsContext ctx) {
         List<String> parts = ctx.qualifiedName().identifier().stream()
-                .map(AstDdlDmlBuilder::extractIdentifierText).toList();
+                .map(parent::extractIdentifierText).toList();
         return new ShowMetadataStatement.ShowManifests(parts);
     }
 
     @Override
     public ShowMetadataStatement visitShowPartitions(PangrovaSqlParser.ShowPartitionsContext ctx) {
         List<String> parts = ctx.qualifiedName().identifier().stream()
-                .map(AstDdlDmlBuilder::extractIdentifierText).toList();
+                .map(parent::extractIdentifierText).toList();
         return new ShowMetadataStatement.ShowPartitions(parts);
     }
 
     private AlterTableStatement.PartitionTransform visitPartitionTransformNode(
             PangrovaSqlParser.PartitionTransformContext ctx) {
         if (ctx instanceof PangrovaSqlParser.FunctionTransformContext ft) {
-            String funcName = extractIdentifierText(ft.identifier());
-            List<String> args = ft.expressionList().expression().stream()
-                    .map(e -> e.getText())
-                    .toList();
-            return AlterTableStatement.PartitionTransform.function(funcName, args);
+            String funcName = parent.extractIdentifierText(ft.identifier());
+            return AlterTableStatement.PartitionTransform.function(
+                    funcName, partitionTransformArguments(funcName, ft.expressionList().expression()));
         }
         if (ctx instanceof PangrovaSqlParser.IdentityTransformContext it) {
-            String colName = extractIdentifierText(it.identifier());
+            String colName = parent.extractIdentifierText(it.identifier());
             return AlterTableStatement.PartitionTransform.identity(colName);
         }
         throw new IllegalArgumentException("Unknown partition transform: " + ctx.getText());
     }
 
+    private List<String> partitionTransformArguments(
+            String functionName, List<PangrovaSqlParser.ExpressionContext> expressions) {
+        List<String> arguments = expressions.stream().map(e -> e.getText()).toList();
+        int columns = PartitionTransformColumnTokens.columnTokenCount(functionName, arguments);
+        if (columns == 0) {
+            return arguments;
+        }
+        List<PangrovaSqlParser.IdentifierContext> identifiers = new java.util.ArrayList<>(columns);
+        for (int i = 0; i < columns; i++) {
+            if (!(expressions.get(i) instanceof PangrovaSqlParser.PrimaryExprContext primary)
+                    || !(primary.primaryExpression() instanceof PangrovaSqlParser.IdentifierExprContext field)
+                    || field.qualifiedName().identifier().size() != 1) {
+                return arguments;
+            }
+            identifiers.add(field.qualifiedName().identifier(0));
+        }
+        List<String> normalized = new java.util.ArrayList<>(arguments);
+        for (int i = 0; i < columns; i++) {
+            var identifier = identifiers.get(i);
+            String column = parent.extractIdentifierText(identifier);
+            // Keep the exact quoted token printable in the same dialect.
+            if (identifier.QUOTED_IDENTIFIER() == null && identifier.BACKTICK_IDENTIFIER() == null) {
+                normalized.set(i, column);
+            }
+        }
+        return List.copyOf(normalized);
+    }
+
     private CreateTableStatement.ColumnDefinition buildColumnDef(
             PangrovaSqlParser.ColumnDefContext ctx) {
         PangrovaSqlParser.ColumnDefinitionContext cd = ctx.columnDefinition();
-        String name = extractIdentifierText(cd.identifier());
-        DataTypeSpec type = buildDataTypeSpec(cd.columnType());
+        String name = parent.extractIdentifierText(cd.identifier());
+        DataTypeSpec type = visitColumnType(cd.columnType());
         boolean nullable = cd.NULL() == null; // NOT NULL present means nullable=false
-        Optional<String> defaultValue = cd.defaultVal != null
-                ? Optional.of(cd.defaultVal.getText())
+        Optional<Literal> defaultValue = cd.defaultVal != null
+                ? Optional.of((Literal) parent.visit(cd.defaultVal))
                 : Optional.empty();
         Optional<AutoEmbeddingColumnSpec> embeddingSpec = buildAutoEmbeddingSpec(
                 cd.autoEmbeddingClause());
@@ -385,19 +413,20 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
      * Constructs a DataTypeSpec directly from grammar context tokens,
      * avoiding getText() concatenation which loses whitespace in nested types.
      */
-    DataTypeSpec buildDataTypeSpec(PangrovaSqlParser.ColumnTypeContext ctx) {
+    @Override
+    public DataTypeSpec visitColumnType(PangrovaSqlParser.ColumnTypeContext ctx) {
         if (ctx.ARRAY() != null) {
-            return new DataTypeSpec.ArrayType(buildDataTypeSpec(ctx.elementType));
+            return new DataTypeSpec.ArrayType(visitColumnType(ctx.elementType));
         }
         if (ctx.MAP() != null) {
             return new DataTypeSpec.MapType(
-                    buildDataTypeSpec(ctx.keyType), buildDataTypeSpec(ctx.valueType));
+                    visitColumnType(ctx.keyType), visitColumnType(ctx.valueType));
         }
         if (ctx.STRUCT() != null) {
             List<FieldSpec> fields = ctx.structField().stream()
                     .map(sf -> new FieldSpec(
-                            extractIdentifierText(sf.fieldName),
-                            buildDataTypeSpec(sf.fieldType)))
+                            parent.extractIdentifierText(sf.fieldName),
+                            visitColumnType(sf.fieldType)))
                     .toList();
             return new DataTypeSpec.StructType(fields);
         }
@@ -412,10 +441,10 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         if (ctx.DECIMAL() != null || ctx.NUMERIC() != null) {
             return buildDecimalType(ctx);
         }
-        return new DataTypeSpec.PrimitiveType(resolvePrimitiveBaseType(ctx));
+        return buildPrimitiveType(ctx);
     }
 
-    private DataTypeSpec.VectorType buildVectorType(PangrovaSqlParser.ColumnTypeContext ctx) {
+    private static DataTypeSpec.VectorType buildVectorType(PangrovaSqlParser.ColumnTypeContext ctx) {
         int dimension;
         try {
             dimension = Integer.parseInt(ctx.vectorDim.getText());
@@ -432,7 +461,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         return new DataTypeSpec.VectorType(dimension, DistanceMetric.COSINE, element);
     }
 
-    private DataTypeSpec.DecimalType buildDecimalType(PangrovaSqlParser.ColumnTypeContext ctx) {
+    private static DataTypeSpec.DecimalType buildDecimalType(PangrovaSqlParser.ColumnTypeContext ctx) {
         int precision;
         if (ctx.precision != null) {
             try {
@@ -461,29 +490,74 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         } else {
             scale = 0;
         }
-        return new DataTypeSpec.DecimalType(precision, scale);
+        try {
+            return new DataTypeSpec.DecimalType(precision, scale);
+        } catch (IllegalArgumentException invalid) {
+            var token = ctx.getStart();
+            var loc = new SourceLocation(token.getLine(), token.getCharPositionInLine(),
+                    token.getTokenIndex(), token.getTokenIndex());
+            throw new ParseException(
+                    org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                    "Invalid " + token.getText().toUpperCase(java.util.Locale.ROOT)
+                            + " declaration: " + invalid.getMessage(), loc, invalid);
+        }
     }
 
-    private BaseType resolvePrimitiveBaseType(PangrovaSqlParser.ColumnTypeContext ctx) {
-        if (ctx.VARCHAR() != null) return BaseType.VARCHAR;
-        if (ctx.VARBINARY() != null) return BaseType.VARBINARY;
-        if (ctx.BIGINT() != null) return BaseType.BIGINT;
-        if (ctx.INT() != null || ctx.INTEGER() != null) return BaseType.INTEGER;
-        if (ctx.DOUBLE() != null) return BaseType.DOUBLE;
-        if (ctx.FLOAT() != null) return BaseType.FLOAT;
-        if (ctx.BOOLEAN() != null) return BaseType.BOOLEAN;
-        if (ctx.DATE() != null) return BaseType.DATE;
-        if (ctx.UUID() != null) return BaseType.UUID;
-        if (ctx.TIMESTAMP() != null) return BaseType.TIMESTAMP;
-        if (ctx.TIMESTAMP_NS() != null) return BaseType.TIMESTAMP_NS;
-        if (ctx.STRING_TYPE() != null) return BaseType.STRING;
-        if (ctx.TINYINT() != null) return BaseType.TINYINT;
-        if (ctx.SMALLINT() != null) return BaseType.SMALLINT;
-        if (ctx.VARIANT() != null) return BaseType.VARIANT;
-        if (ctx.GEOMETRY() != null) return BaseType.GEOMETRY;
-        if (ctx.GEOGRAPHY() != null) return BaseType.GEOGRAPHY;
-        if (ctx.BLOB() != null) return BaseType.BLOB;
-        throw new IllegalArgumentException("Unrecognized column type: " + ctx.getText());
+    private static final Map<Integer, BaseType> PRIMITIVE_BASE_TYPES = Map.ofEntries(
+            Map.entry(PangrovaSqlParser.VARCHAR, BaseType.VARCHAR),
+            Map.entry(PangrovaSqlParser.CHAR, BaseType.CHAR),
+            Map.entry(PangrovaSqlParser.REAL, BaseType.REAL),
+            Map.entry(PangrovaSqlParser.VARBINARY, BaseType.VARBINARY),
+            Map.entry(PangrovaSqlParser.BIGINT, BaseType.BIGINT),
+            Map.entry(PangrovaSqlParser.INT, BaseType.INTEGER),
+            Map.entry(PangrovaSqlParser.INTEGER, BaseType.INTEGER),
+            Map.entry(PangrovaSqlParser.DOUBLE, BaseType.DOUBLE),
+            Map.entry(PangrovaSqlParser.FLOAT, BaseType.FLOAT),
+            Map.entry(PangrovaSqlParser.BOOLEAN, BaseType.BOOLEAN),
+            Map.entry(PangrovaSqlParser.DATE, BaseType.DATE),
+            Map.entry(PangrovaSqlParser.TIME, BaseType.TIME),
+            Map.entry(PangrovaSqlParser.UUID, BaseType.UUID),
+            Map.entry(PangrovaSqlParser.TIMESTAMP, BaseType.TIMESTAMP),
+            Map.entry(PangrovaSqlParser.TIMESTAMP_NS, BaseType.TIMESTAMP_NS),
+            Map.entry(PangrovaSqlParser.STRING_TYPE, BaseType.STRING),
+            Map.entry(PangrovaSqlParser.TINYINT, BaseType.TINYINT),
+            Map.entry(PangrovaSqlParser.SMALLINT, BaseType.SMALLINT),
+            Map.entry(PangrovaSqlParser.VARIANT, BaseType.VARIANT),
+            Map.entry(PangrovaSqlParser.GEOMETRY, BaseType.GEOMETRY),
+            Map.entry(PangrovaSqlParser.GEOGRAPHY, BaseType.GEOGRAPHY),
+            Map.entry(PangrovaSqlParser.BLOB, BaseType.BLOB)
+    );
+
+    /**
+     * A declared length is part of the type: VARCHAR(8) is not the same contract as VARCHAR. Text that cannot
+     * be a length is rejected against the number rather than surfacing as a numeric-parsing failure in planning.
+     */
+    private static DataTypeSpec.PrimitiveType buildPrimitiveType(PangrovaSqlParser.ColumnTypeContext ctx) {
+        BaseType base = resolvePrimitiveBaseType(ctx);
+        if (ctx.length == null) {
+            return DataTypeSpec.PrimitiveType.of(base);
+        }
+        try {
+            return DataTypeSpec.PrimitiveType.of(base, Integer.parseInt(ctx.length.getText()));
+        } catch (IllegalArgumentException invalid) {
+            var loc = new SourceLocation(ctx.length.getLine(), ctx.length.getCharPositionInLine(),
+                    ctx.length.getTokenIndex(), ctx.length.getTokenIndex());
+            throw new ParseException(
+                    org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                    "Invalid " + base + " length: '" + ctx.length.getText() + "'", loc, invalid);
+        }
+    }
+
+    private static BaseType resolvePrimitiveBaseType(PangrovaSqlParser.ColumnTypeContext ctx) {
+        BaseType base = PRIMITIVE_BASE_TYPES.get(ctx.getStart().getType());
+        if (base == null) {
+            var token = ctx.getStart();
+            throw new ParseException(
+                    org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                    "Unrecognized column type: " + token.getText(),
+                    token.getLine(), token.getCharPositionInLine());
+        }
+        return base;
     }
 
     private Optional<AutoEmbeddingColumnSpec> buildAutoEmbeddingSpec(
@@ -493,7 +567,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         }
         String modelName = stripQuotes(ctx.modelName.getText());
         List<String> sourceColumns = ctx.sourceColumn.stream()
-                .map(AstDdlDmlBuilder::extractIdentifierText)
+                .map(parent::extractIdentifierText)
                 .toList();
         EmbeddingMode mode = EmbeddingMode.SYNC;
         if (ctx.embeddingMode != null && ctx.embeddingMode.getType() == PangrovaSqlParser.ASYNC) {
@@ -515,7 +589,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         if (ctx == null) {
             return List.of();
         }
-        return ctx.identifier().stream().map(AstDdlDmlBuilder::extractIdentifierText).toList();
+        return ctx.identifier().stream().map(parent::extractIdentifierText).toList();
     }
 
     Optional<String> extractComment(org.antlr.v4.runtime.tree.TerminalNode node) {
@@ -526,10 +600,11 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         return Optional.of(raw.substring(1, raw.length() - 1).replace("''", "'"));
     }
 
-    private Map<String, Literal> visitPropertyMap(PangrovaSqlParser.PropertyListContext ctx) {
+    private Map<String, Literal> visitPropertyMap(PangrovaSqlParser.PropertyListContext ctx,
+            Function<PangrovaSqlParser.IdentifierContext, String> identifierText) {
         Map<String, Literal> props = new LinkedHashMap<>();
         for (PangrovaSqlParser.PropertyContext prop : ctx.property()) {
-            String key = extractPropertyKey(prop);
+            String key = extractPropertyKey(prop, identifierText);
             Literal value = (Literal) parent.visit(prop.literal());
             props.put(key, value);
         }
@@ -540,7 +615,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     Map<String, String> propertyTextMap(PangrovaSqlParser.PropertyListContext ctx) {
         Map<String, String> props = new LinkedHashMap<>();
         for (PangrovaSqlParser.PropertyContext prop : ctx.property()) {
-            String key = extractPropertyKey(prop);
+            String key = extractPropertyKey(prop, parent::extractIdentifierText);
             Literal value = (Literal) parent.visit(prop.literal());
             props.put(key, literalText(value));
         }
@@ -564,22 +639,12 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         return value.toString();
     }
 
-    private String extractPropertyKey(PangrovaSqlParser.PropertyContext prop) {
+    private static String extractPropertyKey(PangrovaSqlParser.PropertyContext prop,
+            Function<PangrovaSqlParser.IdentifierContext, String> identifierText) {
         if (prop.key != null) {
-            return extractIdentifierText(prop.key);
+            return identifierText.apply(prop.key);
         }
         return stripQuotes(prop.stringKey.getText());
-    }
-
-    static String extractIdentifierText(PangrovaSqlParser.IdentifierContext ctx) {
-        if (ctx.QUOTED_IDENTIFIER() != null) {
-            String raw = ctx.QUOTED_IDENTIFIER().getText();
-            return raw.substring(1, raw.length() - 1).replace("\"\"", "\"");
-        }
-        if (ctx.DOLLAR_IDENTIFIER() != null) {
-            return ctx.DOLLAR_IDENTIFIER().getText();
-        }
-        return ctx.getText();
     }
 
     static String stripQuotes(String s) {

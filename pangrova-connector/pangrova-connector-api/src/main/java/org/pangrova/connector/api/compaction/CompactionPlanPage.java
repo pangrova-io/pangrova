@@ -13,6 +13,7 @@ import java.util.UUID;
 /**
  * Bounded page of immutable compaction work. The caller must durably record the page and admitted
  * attempts before dispatching, and settle the page's exact receipts before advancing the cursor.
+ * An empty terminal page is valid only at the initial cursor; a continuation always names work.
  * This value contains no data rows and does not authorize source deletion or publication.
  */
 @Experimental
@@ -27,6 +28,9 @@ public record CompactionPlanPage(Cursor cursor, List<CompactionPlan.Group> group
             throw new IllegalArgumentException("Compaction page exceeds group limit");
         }
         groups = List.copyOf(groups);
+        if (groups.isEmpty() && cursor.ordinal() != 0) {
+            throw new IllegalArgumentException("Compaction continuation cannot end with an empty page");
+        }
         long end = Math.addExact(cursor.ordinal(), groups.size());
         long metadata = cursor.metadataBytes();
         var inventories = new HashSet<String>();

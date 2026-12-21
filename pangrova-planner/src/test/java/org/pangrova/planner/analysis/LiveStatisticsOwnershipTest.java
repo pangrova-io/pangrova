@@ -3,12 +3,6 @@ package org.pangrova.planner.analysis;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.planner.adaptivequery.AdaptiveQueryConfig;
-import org.pangrova.planner.adaptivequery.AdaptiveQueryExecutor;
-import org.pangrova.planner.api.enums.JoinStrategy;
-import org.pangrova.planner.adaptivequery.PartitionCoalescer;
-import org.pangrova.planner.adaptivequery.ShuffleStageStats;
-import org.pangrova.planner.adaptivequery.StageReplanCoordinator;
 import org.pangrova.planner.cost.StatisticsBasedCostEstimator;
 import org.pangrova.planner.statistics.CardinalityFeedbackStore;
 import org.pangrova.planner.api.statistics.ColumnStatistics;
@@ -32,29 +26,6 @@ class LiveStatisticsOwnershipTest {
         assertThat(estimator.estimateRowCount(new QualifiedTableName("test", "db", "documents"))).isEqualTo(200);
         feedback.record(new QualifiedTableName("test", "db", "documents").canonicalKey(), 200, 1000);
         assertThat(estimator.estimateRowCount(new QualifiedTableName("test", "db", "documents"))).isEqualTo(1000);
-    }
-
-    @Test
-    void stageCompletionPublishesToTheSuppliedStatisticsAndFeedbackStores() {
-        var statistics = statistics(100);
-        var feedback = new CardinalityFeedbackStore();
-        var coordinator = new StageReplanCoordinator(new PartitionCoalescer(),
-                new AdaptiveQueryExecutor(statistics), statistics, feedback, AdaptiveQueryConfig.ENABLED, null);
-        coordinator.onShuffleStageCompleted(new ShuffleStageStats("stage", 1000, 1000, 100, 100),
-                JoinStrategy.HASH_JOIN, new QualifiedTableName("test", "db", "documents"));
-        assertThat(feedback.correctionFactor(new QualifiedTableName("test", "db", "documents").canonicalKey())).hasValue(10);
-        assertThat(statistics.getStatistics(new QualifiedTableName("test", "db", "documents")).orElseThrow()
-                .columns().get("id").rowCount()).isGreaterThan(100);
-    }
-
-    @Test
-    void adaptiveExecutorPublishesToTheSuppliedStatisticsStore() {
-        var statistics = statistics(100);
-        var executor = new AdaptiveQueryExecutor(statistics);
-        executor.processStageCompletion(new ShuffleStageStats("stage", 1000, 1000, 100, 100),
-                JoinStrategy.HASH_JOIN, 1024, new QualifiedTableName("test", "db", "documents"));
-        assertThat(statistics.getStatistics(new QualifiedTableName("test", "db", "documents")).orElseThrow()
-                .columns().get("id").rowCount()).isGreaterThan(100);
     }
 
     private static StatisticsCollector statistics(long rows) {

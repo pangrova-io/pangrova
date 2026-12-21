@@ -136,6 +136,7 @@ final class PostgresShuffleRecords {
                 SELECT a.state, a.partition_count, a.plan_epoch, a.expected_producer_count,
                        a.producer_set_checksum, p.committed_last_sequence,
                        p.total_bytes, p.total_rows, p.output_checksum, p.manifest_root,
+                       EXISTS (SELECT 1 FROM shuffle_cleanup_intent i WHERE i.query_id=a.query_id) AS retiring,
                        CASE WHEN ? THEN p.read_ranges ELSE ''::bytea END AS read_ranges
                 FROM shuffle_allocation a
                 LEFT JOIN shuffle_finalized_partition p ON p.shuffle_id = a.shuffle_id AND p.partition_id = ?
@@ -149,6 +150,9 @@ final class PostgresShuffleRecords {
             try (ResultSet row = statement.executeQuery()) {
                 if (!row.next()) {
                     throw new ShuffleServiceException(FailureKind.NOT_FOUND, "shuffle does not exist");
+                }
+                if (row.getBoolean("retiring")) {
+                    throw new SecurityException("shuffle admission is terminally fenced");
                 }
                 if (partitionId < 0 || partitionId >= row.getInt("partition_count")) {
                     throw new IllegalArgumentException("shuffle read partition is outside the allocation");

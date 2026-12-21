@@ -1,6 +1,7 @@
 package org.pangrova.persistence.query.postgresql.coordination;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 
 import java.sql.Connection;
@@ -10,11 +11,8 @@ import java.sql.SQLException;
 
 /** Exact execution retirement in the transaction owned by its caller. */
 public final class JdbcExecutionRetirement {
-    private static final int ACQUISITION_LOCK_NAMESPACE = 0x5047414E;
-
-    private static final String ADMISSION_LOCK =
-            "SELECT pg_advisory_xact_lock(?, hashtext('execution_anchor'::regclass::oid::text || ':' || ?))";
-    private static final String RELEASE_LOCK = "WITH admission AS MATERIALIZED (" + ADMISSION_LOCK + ") "
+    private static final String RELEASE_LOCK =
+            "WITH admission AS MATERIALIZED (" + JdbcExecutionIdentityLock.SQL + ") "
             + "SELECT 1 FROM admission CROSS JOIN execution_anchor a WHERE a.execution_id = ? "
             + "AND a.owner_id = ? AND a.owner_incarnation = ? AND a.fencing_token = ? FOR UPDATE OF a";
 
@@ -34,10 +32,29 @@ public final class JdbcExecutionRetirement {
                             (NOT owner.local_drain OR j.execution_fencing_token<>owner.fencing_token)),
                         FALSE) AS recover_write,
                     (EXISTS (
+                        SELECT 1 FROM execution_anchor child WHERE child.quality_parent_id=owner.execution_id
+                    ) OR EXISTS (
                         SELECT 1 FROM managed_source_task_read_roots pending
                         WHERE pending.execution_id=owner.execution_id AND
                             (pending.drained_at IS NULL OR pending.owner_fencing_token>owner.fencing_token)
-                    ) OR (m.enrolled AND NOT m.ready)) AS recover_read,
+                    ) OR (m.enrolled AND NOT m.ready) OR EXISTS (
+                        SELECT 1 FROM stage_import_manifests manifest
+                        JOIN stage_import_write_bindings stage ON stage.import_id=manifest.import_id
+                        JOIN task_state_journal issued ON issued.query_id=manifest.execution_id
+                        WHERE manifest.execution_id=owner.execution_id AND stage.publication_mode='EXACT_VERSIONED'
+                            AND issued.state='SCHEDULED'
+                            AND issued.task_id='stage-frozen-read-' || CAST(issued.event_id AS text)
+                            AND issued.admission_seal IS NOT NULL
+                            AND NOT EXISTS (
+                                SELECT 1 FROM task_state_journal joined
+                                WHERE joined.query_id=issued.query_id AND joined.task_id=issued.task_id
+                                    AND joined.worker_id=issued.worker_id
+                                    AND joined.coordinator_id=issued.coordinator_id
+                                    AND joined.owner_incarnation=issued.owner_incarnation
+                                    AND joined.owner_fencing_token=issued.owner_fencing_token
+                                    AND joined.state='FINISHED' AND joined.frozen_stage_read_bytes IS NOT NULL
+                            )
+                    )) AS recover_read,
                     CASE WHEN owner.local_drain AND j.staging_drain_token=0
                         THEN j.commit_fingerprint END AS staging_fingerprint,
                     m.admitted,m.terminal_event,m.retirement_kind,m.task_count,m.coordinator_token,
@@ -71,6 +88,23 @@ public final class JdbcExecutionRetirement {
                     r.admitted,r.terminal_event,r.retirement_kind,r.task_count,r.coordinator_token,
                     r.remote_generation,r.remote_converged
             ),
+            ordinary_source_hold_drain AS (
+                UPDATE materialization.attempts a
+                SET ordinary_source_hold_drain_receipt = convert_to(jsonb_build_object(
+                    'version', 1, 'attempt', a.attempt_id::text, 'execution', r.execution_id,
+                    'owner', r.owner_id, 'ownerIncarnation', r.owner_incarnation,
+                    'fencingToken', r.fencing_token, 'retiredAt', retired.retired_at)::text, 'UTF8')
+                FROM removed r
+                JOIN retirement retired ON retired.execution_id = r.execution_id
+                    AND retired.owner_id = r.owner_id AND retired.owner_incarnation = r.owner_incarnation
+                    AND retired.fencing_token = r.fencing_token
+                WHERE a.execution_anchor = r.execution_id AND a.refresh_kind = 'FULL'
+                  AND a.base_generation_id IS NULL AND a.ordinary_source_hold_drain_receipt IS NULL
+                  AND EXISTS (SELECT 1 FROM materialization.source_pins p
+                      WHERE p.attempt_id = a.attempt_id AND p.endpoint_role = 'TARGET'
+                        AND p.evidence_contract = 1 AND p.state = 'ACQUIRED'
+                        AND p.acquired_hold IS NOT NULL)
+            ),
             retained_execution_drain AS (
                 INSERT INTO materialization.retained_execution_drain_receipts
                     (attempt_id,terminal_event_id,retirement_owner,retirement_incarnation,retirement_fencing_token,
@@ -92,6 +126,14 @@ public final class JdbcExecutionRetirement {
                     WHERE pending.execution_id=r.execution_id AND
                         (pending.drained_at IS NULL OR pending.owner_fencing_token>r.fencing_token)
                   )
+            ),
+            retained_stage_file_pins AS (
+                -- Release only when removing the current owner after all physical read roots drained.
+                -- A terminal query, expired lease or lost result is not a Worker exit receipt.
+                UPDATE managed_source_retained_snapshot_pins pin SET released_at=retired.retired_at
+                FROM removed r JOIN retirement retired ON retired.execution_id=r.execution_id
+                WHERE pin.owner_namespace='stage-file-read:' || r.execution_id
+                  AND pin.owner_generation=0 AND pin.owner_attempt=pin.fingerprint AND pin.released_at IS NULL
             ),
             staging_handoff AS (
                 UPDATE write_commit_journal w SET staging_drain_token = r.fencing_token,
@@ -156,17 +198,12 @@ public final class JdbcExecutionRetirement {
         // Row locks cannot serialize an absent identifier. Hold this transaction-scoped lock
         // before allocating a token so another owner cannot acquire and release the same ID
         // while this transaction is paused between sequence allocation and INSERT.
-        try (var statement = connection.prepareStatement(ADMISSION_LOCK)) {
-            statement.setInt(1, ACQUISITION_LOCK_NAMESPACE);
-            statement.setString(2, executionId);
-            statement.execute();
-        }
+        JdbcExecutionIdentityLock.lock(connection, executionId);
     }
 
     static boolean lockRetirement(Connection connection, ExecutionAnchor anchor) throws SQLException {
         try (var statement = connection.prepareStatement(RELEASE_LOCK)) {
-            statement.setInt(1, ACQUISITION_LOCK_NAMESPACE);
-            statement.setString(2, anchor.executionId());
+            JdbcExecutionIdentityLock.bind(statement, anchor.executionId());
             bindOwner(statement, 3, anchor);
             try (var rows = statement.executeQuery()) {
                 return rows.next();

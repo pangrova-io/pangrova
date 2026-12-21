@@ -5,7 +5,11 @@ description: "Roaring bitmap index for low-cardinality columns"
 
 # BITMAP Index
 
-The JVM bitmap artifact tracks distinct values. Bitmap intersection is an artifact-level operation; the current Native scalar hint path does not consume BITMAP hints.
+A Worker can exclude a whole file when its complete bitmap dictionary
+contains none of the string or integer keys in an equality or `IN` predicate.
+The scan still evaluates the predicate on surviving rows. A partial
+dictionary, including one that exceeded `bitmap.max_cardinality`, keeps
+the file even when a key is absent.
 
 ## When to Use
 

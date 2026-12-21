@@ -1,7 +1,7 @@
 package org.pangrova.testing.integration.e2e.io;
 
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.testing.testkit.ResultValidator;
+import org.pangrova.testing.testkit.result.ResultValidator;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.pangrova.testing.integration.e2e.fixture.SqlTestRowWriter;

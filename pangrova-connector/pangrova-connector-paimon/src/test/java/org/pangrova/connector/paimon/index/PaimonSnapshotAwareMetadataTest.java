@@ -13,7 +13,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Unit tests for {@link PaimonSnapshotAwareMetadata} verifying Caffeine cache
- * migration: bounded size ({@code maximumSize(10_000)}), expireAfterAccess (5 min),
+ * contract: bounded retained metadata and count ceiling (10,000), expireAfterAccess (5 min),
  * and cache invalidation behavior.
  *
  * <p>Core diff computation logic depends on Paimon's {@code FileStoreTable} and
@@ -25,6 +25,7 @@ class PaimonSnapshotAwareMetadataTest {
     @Test
     void cacheConfigConstants() {
         assertThat(PaimonSnapshotAwareMetadata.MAXIMUM_SIZE).isEqualTo(10_000);
+        assertThat(PaimonSnapshotAwareMetadata.MAXIMUM_WEIGHT).isEqualTo(64L * 1024 * 1024);
         assertThat(PaimonSnapshotAwareMetadata.EXPIRE_AFTER_ACCESS_MINUTES).isEqualTo(5);
     }
 

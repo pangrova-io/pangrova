@@ -23,6 +23,8 @@ class PrivilegeDdlParserTest {
             "GRANT READ_VOLUME ON VOLUME lake.sales.files TO analyst",
             "GRANT READ_STAGE ON STAGE lake.sales.raw TO analyst",
             "GRANT MANAGE_STORAGE_PROFILE ON STORAGE PROFILE local TO analyst",
+            "GRANT USAGE_MODEL ON MODEL \"catalog.embed\" TO ROLE analyst, reader WITH GRANT OPTION",
+            "REVOKE MANAGE_MODEL ON MODEL ranker FROM analyst CASCADE",
             "REVOKE SELECT ON TABLE lake.sales.orders FROM analyst",
             "REVOKE GRANT OPTION FOR SELECT ON TABLE lake.sales.orders FROM ROLE analyst CASCADE",
             "REVOKE ALL PRIVILEGES ON CATALOG lake FROM analyst, reader RESTRICT",

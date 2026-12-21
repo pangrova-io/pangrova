@@ -185,6 +185,8 @@ public final class RerankPlanBinder {
                 .setModel(ModelBinding.newBuilder()
                         .setModel(modelRef)
                         .setOutputType(binding.modelOutputType())
+                        .setBindingContractSha256(ByteString.copyFrom(
+                                binding.modelBindingContract()))
                         .setRequestLimits(org.pangrova.protocol.resource.ModelResourceEnvelopes
                                 .requestLimits(binding.modelLimits())))
                 .setResources(org.pangrova.protocol.resource.ModelResourceEnvelopes.resources(

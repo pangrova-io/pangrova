@@ -1,0 +1,376 @@
+{
+  "format": 1,
+  "commit": "3da0390118fa4b0addbfbdeb03f438ec1b1237a6",
+  "parts": [
+    {
+      "id": "scalar-ownership",
+      "group": "E",
+      "purpose": "Own simple function metadata and match physical argument types.",
+      "owner": "Native functions",
+      "requires": [],
+      "paths": [
+        "velox/expression/SimpleFunctionRegistry.h",
+        "velox/expression/SimpleFunctionRegistry.cpp"
+      ],
+      "sha256": "a18f85eb7ff21fdc292d9d155d70254df0cfee879a0465282500cd15255f4887",
+      "tests": [
+        "CanonicalFunctionProvenanceTest.py",
+        "*FunctionRegistry*",
+        "*Aggregate*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Owned entries and physical matching are available upstream."
+    },
+    {
+      "id": "vector-lifetime",
+      "group": "B",
+      "purpose": "Retain vector pools and export nested Arrow values and timestamps.",
+      "owner": "Native vector bridge",
+      "requires": [],
+      "paths": [
+        "velox/vector/BaseVector.h",
+        "velox/vector/BaseVector.cpp",
+        "velox/vector/arrow/Bridge.cpp"
+      ],
+      "sha256": "c5e332678aa079aec48223a733ed51180314c3ab551d0a2c3f8479f4222df573",
+      "tests": [
+        "*Arrow*",
+        "*Uuid*",
+        "CanonicalVectorPoolOwnershipTest.*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "The bridge passes escaping child, null, slice and precision tests without local changes."
+    },
+    {
+      "id": "aggregate-destruction",
+      "group": "E",
+      "purpose": "Skip absent aggregate group destructors.",
+      "owner": "Native functions",
+      "requires": [],
+      "paths": [
+        "velox/exec/RowContainer.cpp"
+      ],
+      "sha256": "e216975baba680ea905cfa509bf07660d358e83ff4e65c0e7e0773f7c18968e7",
+      "tests": [
+        "CanonicalFunctionProvenanceTest.py",
+        "*FunctionRegistry*",
+        "*Aggregate*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Upstream safely handles a missing destroy callback."
+    },
+    {
+      "id": "null-aware-mark",
+      "group": "C",
+      "purpose": "Preserve three-valued MARK independently of ordinary SEMI joins.",
+      "owner": "Native planner",
+      "requires": [],
+      "paths": [
+        "velox/core/PlanNode.h",
+        "velox/core/PlanNode.cpp",
+        "velox/exec/NestedLoopJoinProbe.h",
+        "velox/exec/NestedLoopJoinProbe.cpp"
+      ],
+      "sha256": "dc190f08479ce1ff07734a2b40e9a46233e78408efba48042cf65a52034c10a1",
+      "tests": [
+        "*Mark*",
+        "*Semi*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Plan serialization and parallel mixed-null MARK results match."
+    },
+    {
+      "id": "partition-serde",
+      "group": "D",
+      "purpose": "Bind output serialization to the selected exchange node.",
+      "owner": "Native exchange",
+      "requires": [],
+      "paths": [
+        "velox/exec/PartitionedOutput.cpp",
+        "velox/vector/VectorStream.h",
+        "velox/vector/VectorStream.cpp"
+      ],
+      "sha256": "276ca800114c56fcbdfe57f0030a6cc7ae04a6f7610d119cb7e4a31e0b550985",
+      "tests": [
+        "*Exchange*",
+        "*Serde*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Upstream takes the node-specific options factory."
+    },
+    {
+      "id": "expression-ownership",
+      "group": "E",
+      "purpose": "Retain vector and special form registrations.",
+      "owner": "Native functions",
+      "requires": [
+        "scalar-ownership"
+      ],
+      "paths": [
+        "velox/expression/SpecialFormRegistry.h",
+        "velox/expression/SpecialFormRegistry.cpp",
+        "velox/expression/VectorFunction.cpp"
+      ],
+      "sha256": "d942e329d50bd39f01cb4edf6acd2085367cf567f37b183ef3ba6d2a66593a1c",
+      "tests": [
+        "CanonicalFunctionProvenanceTest.py",
+        "*FunctionRegistry*",
+        "*Aggregate*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Upstream provides immutable expression registry entries."
+    },
+    {
+      "id": "query-context",
+      "group": "DE",
+      "purpose": "Declare the shared per-query snapshot and serialization factory owners.",
+      "owner": "Native exchange and functions",
+      "requires": [
+        "partition-serde",
+        "expression-ownership"
+      ],
+      "paths": [
+        "velox/core/QueryConfig.h",
+        "velox/core/QueryConfig.cpp"
+      ],
+      "sha256": "5c882f83b9644e07871d06ee73b0c2f0e7710f9c252a7689f7e01e3fbdbae6e9",
+      "tests": [
+        "*Exchange*",
+        "*FunctionRegistry*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Both per-query owners have equivalent public hooks."
+    },
+    {
+      "id": "snapshot-lookup",
+      "group": "E",
+      "purpose": "Resolve calls, windows and aggregates from one query snapshot.",
+      "owner": "Native functions",
+      "requires": [
+        "query-context"
+      ],
+      "paths": [
+        "velox/expression/ExprCompiler.cpp",
+        "velox/expression/FunctionCallToSpecialForm.cpp",
+        "velox/exec/Aggregate.cpp",
+        "velox/exec/WindowFunction.cpp",
+        "velox/exec/WindowFunction.h",
+        "velox/exec/Window.cpp",
+        "velox/expression/CMakeLists.txt",
+        "velox/exec/CMakeLists.txt",
+        "velox/expression/FunctionRegistrySnapshot.h",
+        "velox/expression/FunctionRegistryMutation.h",
+        "velox/expression/FunctionRegistrySnapshot.cpp",
+        "velox/exec/FunctionRegistrySnapshot.cpp"
+      ],
+      "sha256": "2526ce5b56bb17cd3d0d5277b6c2a85214a3fd6184660de6c9154e90dc1940af",
+      "tests": [
+        "CanonicalFunctionProvenanceTest.py",
+        "*FunctionRegistry*",
+        "*Aggregate*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "All selection and binding differentials pass on public hooks."
+    },
+    {
+      "id": "exchange-coalescing",
+      "group": "D",
+      "purpose": "Coalesce exchanged columnar batches under the selected protocol.",
+      "owner": "Native exchange",
+      "requires": [
+        "query-context"
+      ],
+      "paths": [
+        "velox/exec/Exchange.cpp"
+      ],
+      "sha256": "8066fa37310ab07df51118b415b62568de43ee01723cac0bdffdfe30d1b5e91a",
+      "tests": [
+        "*Exchange*",
+        "*Serde*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Upstream honors row and byte budgets and retains the selected wire protocol."
+    },
+    {
+      "id": "registry-bindings",
+      "group": "E",
+      "purpose": "Keep expression and aggregate bindings on the admitted snapshot.",
+      "owner": "Native functions",
+      "requires": [
+        "snapshot-lookup",
+        "aggregate-destruction"
+      ],
+      "paths": [
+        "velox/functions/FunctionRegistry.cpp",
+        "velox/exec/Aggregate.h",
+        "velox/exec/AggregateCompanionAdapter.cpp",
+        "velox/exec/AggregateCompanionAdapter.h",
+        "velox/exec/AggregateWindow.cpp",
+        "velox/exec/AggregateWindow.h",
+        "velox/exec/FunctionRegistrySnapshotBindings.cpp",
+        "velox/expression/CastExpr.cpp",
+        "velox/expression/CastExpr.h",
+        "velox/expression/CoalesceExpr.cpp",
+        "velox/expression/CoalesceExpr.h",
+        "velox/expression/ConjunctExpr.cpp",
+        "velox/expression/ConjunctExpr.h",
+        "velox/expression/FunctionCallToSpecialForm.h",
+        "velox/expression/RowConstructor.cpp",
+        "velox/expression/RowConstructor.h",
+        "velox/expression/SwitchExpr.cpp",
+        "velox/expression/SwitchExpr.h",
+        "velox/expression/TryExpr.cpp",
+        "velox/expression/TryExpr.h",
+        "velox/expression/VectorFunction.h",
+        "velox/expression/FunctionRegistryIdentity.cpp",
+        "velox/expression/FunctionRegistryIdentity.h"
+      ],
+      "sha256": "16429b05e0bcfad79e35588251b75add7f59346f187b32a6234df855ed188239",
+      "tests": [
+        "CanonicalFunctionProvenanceTest.py",
+        "*FunctionRegistry*",
+        "*Aggregate*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Registry mutation isolation and execution differentials pass without the local bindings."
+    },
+    {
+      "id": "merge-serde",
+      "group": "D",
+      "purpose": "Carry node-specific options through operators and merge exchange.",
+      "owner": "Native exchange",
+      "requires": [
+        "exchange-coalescing"
+      ],
+      "paths": [
+        "velox/exec/OperatorUtils.h",
+        "velox/exec/OperatorUtils.cpp",
+        "velox/exec/Merge.cpp"
+      ],
+      "sha256": "74abf803e23a348707c25df79c135a046ac49aad0eb89a09390a22b0a5cce625",
+      "tests": [
+        "*Exchange*",
+        "*Serde*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Independent merge nodes honor their own options."
+    },
+    {
+      "id": "arrow-constants",
+      "group": "B",
+      "purpose": "Specify nested constant payload preservation.",
+      "owner": "Native vector bridge",
+      "requires": [
+        "vector-lifetime"
+      ],
+      "paths": [
+        "velox/vector/arrow/Bridge.h"
+      ],
+      "sha256": "3e5c1a50b6c76991434ca0f3d867ae43290ba6b899ef8a786eb939c89c7f5faf",
+      "tests": [
+        "*Arrow*",
+        "*Uuid*",
+        "CanonicalVectorPoolOwnershipTest.*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Nested constant exports round trip through the upstream bridge."
+    },
+    {
+      "id": "dependency-bootstrap",
+      "group": "A",
+      "purpose": "Resolve reviewed DuckDB sources and macOS prerequisites.",
+      "owner": "Native build",
+      "requires": [],
+      "paths": [
+        "CMake/resolve_dependency_modules/duckdb.cmake",
+        "scripts/setup-macos.sh"
+      ],
+      "sha256": "0a499ff73621ffff34015e0f51952496ed5da24bd349fec269a5a3741d2c420d",
+      "tests": [
+        "setup-native-build-env.sh",
+        "setup-native-asan-env.sh"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Cold builds and restored dependency caches pass on supported hosts."
+    },
+    {
+      "id": "aggregate-lookup",
+      "group": "E",
+      "purpose": "Use the query registry in aggregate planning and column statistics.",
+      "owner": "Native functions",
+      "requires": [
+        "registry-bindings"
+      ],
+      "paths": [
+        "velox/exec/AggregateInfo.cpp",
+        "velox/exec/ColumnStatsCollector.cpp",
+        "velox/exec/AggregateFunctionRegistry.cpp",
+        "velox/exec/AggregateFunctionRegistry.h"
+      ],
+      "sha256": "f0c821f1bb1a04147e02a1b6f3ee9b813aa5ffe3da2492ab113b9ee7d672e03f",
+      "tests": [
+        "CanonicalFunctionProvenanceTest.py",
+        "*FunctionRegistry*",
+        "*Aggregate*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Aggregate planning uses the same admitted snapshot as execution."
+    },
+    {
+      "id": "uuid-semantics",
+      "group": "B",
+      "purpose": "Compare UUIDs in unsigned order and validate binary length.",
+      "owner": "Native vector bridge",
+      "requires": [],
+      "paths": [
+        "velox/functions/prestosql/types/UuidType.h",
+        "velox/functions/prestosql/types/UuidRegistration.cpp"
+      ],
+      "sha256": "b940f11b6cf7d9c08503909765e164c53d1c755461fe689d063a0205c469bb19",
+      "tests": [
+        "*Arrow*",
+        "*Uuid*",
+        "CanonicalVectorPoolOwnershipTest.*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Upstream comparison and malformed binary handling match the SQL contract."
+    },
+    {
+      "id": "s3-observability",
+      "group": "F",
+      "purpose": "Propagate S3 session credentials and collect read and retry statistics.",
+      "owner": "Native object storage",
+      "requires": [],
+      "paths": [
+        "velox/connectors/hive/storage_adapters/s3fs/S3ReadFile.cpp",
+        "velox/connectors/hive/storage_adapters/s3fs/S3Config.h",
+        "velox/connectors/hive/storage_adapters/s3fs/S3FileSystem.cpp"
+      ],
+      "sha256": "0427771942e1ba5760385425e6515b9e40c8ae9b18aaa8781545c384ff160908",
+      "tests": [
+        "*S3*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "Temporary-session access, denial and redacted request statistics pass upstream."
+    },
+    {
+      "id": "manager-lifecycle",
+      "group": "B",
+      "purpose": "Replace the process allocator only under exclusive drain with no outstanding owners.",
+      "owner": "Native memory",
+      "requires": [],
+      "paths": [
+        "velox/common/memory/MemoryManagerLifecycle.h",
+        "velox/common/memory/Memory.cpp"
+      ],
+      "sha256": "099ffe86112949c076eee3613c4ca6dd1fb13e61ef775b370f4ace28e088b65e",
+      "tests": [
+        "CanonicalFunctionProvenanceTest.py",
+        "*VeloxMemoryGovernor*",
+        "*RuntimeInitializer*"
+      ],
+      "upstream": "Local delta at the pinned commit",
+      "remove_when": "The SDK exposes quiescent replacement of the allocator and arbitration owner."
+    }
+  ]
+}

@@ -1,8 +1,10 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.common.client.stage.StageImportRetirement;
 import org.pangrova.common.client.stage.StageImportSource;
 import org.pangrova.common.client.stage.StageImportSourcePage;
 import org.pangrova.common.client.stage.StageImportStatus;
@@ -15,6 +17,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import static org.pangrova.client.http.enums.StageImportHttpOperation.CANCEL;
+import static org.pangrova.client.http.enums.StageImportHttpOperation.RETIRE_DISPLACED;
 import static org.pangrova.client.http.enums.StageImportHttpOperation.STATUS;
 import static org.pangrova.client.http.enums.StageImportHttpOperation.SOURCES;
 import static org.pangrova.client.http.enums.StageImportHttpOperation.SUBMIT;
@@ -36,6 +39,20 @@ public final class StageImportClient {
         var receipt = requireIdentity(transport.exchange(SUBMIT, PATH, request, transport.requestTimeout(),
                 StageImportStatus.class), request.importId());
         if (receipt.requestedSources() != request.selection().sources().size()) {
+            throw invalidReceipt();
+        }
+        return receipt;
+    }
+
+    /** Request one exact displaced-version collection pass. No automatic retry or physical locator is used. */
+    public StageImportRetirement retireDisplaced(UUID importId, String manifestSha256, String sourceSha256) {
+        Sha256Digests.requireSha256(manifestSha256, "Stage manifest");
+        Sha256Digests.requireSha256(sourceSha256, "Stage source");
+        var receipt = transport.exchange(RETIRE_DISPLACED, path(importId) + "/retire-displaced",
+                java.util.Map.of("manifestSha256", manifestSha256, "sourceSha256", sourceSha256),
+                transport.requestTimeout(), StageImportRetirement.class);
+        if (!receipt.importId().equals(importId) || !Sha256Digests.equalSha256(receipt.manifestSha256(), manifestSha256)
+                || !Sha256Digests.equalSha256(receipt.sourceSha256(), sourceSha256)) {
             throw invalidReceipt();
         }
         return receipt;
@@ -146,7 +163,7 @@ public final class StageImportClient {
     }
 
     static PangrovaProtocolException invalidReceipt() {
-        return new PangrovaProtocolException("INVALID_STAGE_IMPORT_RESPONSE",
+        return new PangrovaProtocolException(ClientFailureCode.INVALID_STAGE_IMPORT_RESPONSE.code(),
                 "Stage import response differs from the requested intent", -1);
     }
 

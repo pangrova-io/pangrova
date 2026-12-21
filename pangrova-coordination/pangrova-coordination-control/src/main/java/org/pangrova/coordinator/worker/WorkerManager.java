@@ -43,6 +43,7 @@ public final class WorkerManager {
 
     private final long suspectThresholdMs;
     private final long deadThresholdMs;
+    private volatile long recoveryStartedMs;
     private final WorkerRegistry registry;
     private final WorkerShuffleDeployment shuffleDeployment;
     private final ConcurrentHashMap<String, WorkerInfo> workers = new ConcurrentHashMap<>();
@@ -260,6 +261,16 @@ public final class WorkerManager {
                 .toList();
     }
 
+    /** A restored registration alone cannot establish a live private callback on the new leader. */
+    public boolean readyForPrivateControl(WorkerInfo candidate) {
+        long heartbeat = candidate.lastHeartbeat().toEpochMilli();
+        long now = System.currentTimeMillis();
+        var current = workers.get(candidate.workerId());
+        return current != null && current.healthState() == HealthState.ACTIVE
+                && current.workerExecutionIdentity().equals(candidate.workerExecutionIdentity())
+                && heartbeat >= recoveryStartedMs && heartbeat <= now && heartbeat > now - suspectThresholdMs;
+    }
+
     public List<WorkerInfo> getAllWorkers() {
         return List.copyOf(workers.values());
     }
@@ -424,6 +435,7 @@ public final class WorkerManager {
      * schedule queries without waiting for heartbeat cycles.
      */
     public void loadFromRegistry() {
+        recoveryStartedMs = System.currentTimeMillis();
         List<WorkerSnapshot> active = registry.getActiveWorkers(Duration.ofMillis(deadThresholdMs));
         for (WorkerSnapshot snapshot : active) {
             workers.compute(snapshot.workerId(), (id, existing) -> {

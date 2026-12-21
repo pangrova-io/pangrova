@@ -102,6 +102,28 @@ class IndexingBootstrapStartOrderingTest {
     }
 
     @Test
+    void garbageCollectionStartsOnlyAfterMaintenanceLeadership() throws Exception {
+        var leader = new MaintenanceLeaderElection(new InMemoryDistributedLease(), "index-gc-start");
+        try (var bootstrap = new IndexingBootstrap(indexDir.toString(), new NoOpLease(), null, null, leader)) {
+            bootstrap.start(new NoOpIndexMetadataStore(), new UnusedBuildClaims(),
+                    new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
+            var collectorField = IndexingBootstrap.class.getDeclaredField("garbageCollector");
+            collectorField.setAccessible(true);
+            var collector = collectorField.get(bootstrap);
+            var taskField = collector.getClass().getDeclaredField("scheduledTask");
+            taskField.setAccessible(true);
+            assertThat(taskField.get(collector)).isNull();
+            assertThat(leader.tryAcquireOrRenew()).isTrue();
+            bootstrap.onLeaderElected();
+            assertThat(taskField.get(collector)).isNotNull();
+            bootstrap.onLeadershipLost();
+            assertThat(taskField.get(collector)).isNull();
+        } finally {
+            leader.release();
+        }
+    }
+
+    @Test
     @DisplayName("ModuleIntegrationBootstrap.getIndexingBootstrap() is non-null after startIndexing()")
     void indexingBootstrapNonNullAfterStart() {
         wiring = new ModuleIntegrationBootstrap();
@@ -278,8 +300,6 @@ class IndexingBootstrapStartOrderingTest {
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) {
             return List.of();
         }
-        @Override public List<IndexDescriptor> findReadyIndexesForColumns(
-                String tenantId, String c, String s, String t, List<String> cols, boolean b) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
         @Override public void purgeIndex(String id) {}
         @Override public void batchRegisterIndexFiles(String owner, List<IndexFileMapping> m) {}
@@ -291,7 +311,6 @@ class IndexingBootstrapStartOrderingTest {
         @Override public void removeIndexFileMapping(String id, String path) {}
 
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
-        @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(
                 String tenantId, String c, String s, String t, String col) { return List.of(); }

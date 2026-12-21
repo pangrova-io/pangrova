@@ -16,10 +16,10 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
-#include "velox/vector/arrow/Bridge.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
 
 namespace pangrova::write::test {
@@ -154,19 +154,47 @@ TEST(WriteBatchStreamTest, FlattensConstantArrayBeforeArrowExport) {
   EXPECT_EQ(row->childAt(0)->encoding(),
             facebook::velox::VectorEncoding::Simple::ARRAY);
 
-  ArrowArray outArray{};
-  ArrowSchema outSchema{};
-  ArrowOptions options;
-  options.flattenDictionary = true;
-  options.flattenConstant = true;
-  facebook::velox::exportToArrow(normalized, outArray, pool.get(), options);
-  facebook::velox::exportToArrow(normalized, outSchema, options);
-  const auto imported = arrow::ImportRecordBatch(&outArray, &outSchema);
+  columnar::ArrowCData output;
+  exportWriteArrowCData(batch, pool.get(), output);
+  const auto imported = arrow::ImportRecordBatch(&output.array, &output.schema);
   ASSERT_TRUE(imported.ok()) << imported.status();
   ASSERT_EQ((*imported)->num_rows(), 2);
   ASSERT_EQ((*imported)->column(0)->type_id(), arrow::Type::LIST);
   EXPECT_TRUE((*imported)->column(0)->GetScalar(0).ValueOrDie()->Equals(
       *(*imported)->column(0)->GetScalar(1).ValueOrDie()));
+}
+
+TEST(WriteBatchStreamTest, CanonicalDmlExportKeepsNullableNestedExpressionValues) {
+  using facebook::velox::StringView;
+  auto pool = pangrova::test::testLeafPool("WriteBatchStreamNullableExpression");
+  facebook::velox::test::VectorMaker maker(pool.get());
+  auto labels = maker.flatVectorNullable<StringView>({
+      StringView("frame-0"), std::nullopt, std::nullopt, StringView("")});
+  // A normal expression fills one former null and leaves another unchanged.
+  labels->set(1, StringView("frame-1"));
+  auto coordinates = maker.arrayVector<double>({{1.0, 2.0}});
+  auto repeated = facebook::velox::BaseVector::wrapInConstant(4, 0, coordinates);
+  auto nested = maker.rowVector({"label", "coordinates"}, {labels, repeated});
+  auto batch = maker.rowVector({"frame"}, {nested});
+
+  columnar::ArrowCData output;
+  exportWriteArrowCData(batch, pool.get(), output);
+  const auto imported = arrow::ImportRecordBatch(&output.array, &output.schema);
+  ASSERT_TRUE(imported.ok()) << imported.status();
+  ASSERT_TRUE((*imported)->ValidateFull().ok());
+  const auto record = std::static_pointer_cast<arrow::StructArray>((*imported)->column(0));
+  const auto actualLabels = std::static_pointer_cast<arrow::StringArray>(record->field(0));
+  EXPECT_EQ(actualLabels->null_count(), 1);
+  EXPECT_EQ(actualLabels->GetString(0), "frame-0");
+  EXPECT_EQ(actualLabels->GetString(1), "frame-1");
+  EXPECT_TRUE(actualLabels->IsNull(2));
+  EXPECT_EQ(actualLabels->GetString(3), "");
+  const auto actualCoordinates = std::static_pointer_cast<arrow::ListArray>(record->field(1));
+  for (int64_t row = 1; row < 4; ++row) {
+    EXPECT_TRUE(actualCoordinates->GetScalar(row).ValueOrDie()->Equals(
+        *actualCoordinates->GetScalar(0).ValueOrDie()));
+  }
+  assertRoundTrip(**imported);
 }
 
 TEST(WriteBatchStreamTest, RoundTripsMapsWithTypedKeysNullValuesAndEmptyEntries) {

@@ -70,6 +70,100 @@ class PaimonExpireSnapshotsTest {
     }
 
     @Test
+    void controlledExpirationRequiresTheOriginalVersionAndLiveLeaseAtSdkEntry() throws Exception {
+        commitData(0);
+        commitData(1);
+        var table = (FileStoreTable) catalog.getTable(tableId);
+        var manager = table.snapshotManager();
+        var run = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(
+                java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), "holder", 1,
+                PaimonReadBinder.version(table, manager.latestSnapshot()).token());
+        var count = manager.snapshotCount();
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        var args = Map.of("arg0", "db.test_expire", "arg1", "1", "arg2", "1");
+        assertThatThrownBy(() -> metadata.executeRetention(null, "expire_snapshots", args, run, () -> {
+            if (checks.incrementAndGet() > 1) throw new IllegalStateException("lease retired");
+        })).hasMessageContaining("lease retired");
+        assertThat(manager.snapshotCount()).isEqualTo(count);
+        commitData(2);
+        assertThatThrownBy(() -> metadata.executeRetention(null, "expire_snapshots", args, run, () -> {}))
+                .hasMessageContaining("admitted table version");
+        assertThat(manager.snapshotCount()).isGreaterThan(count);
+    }
+
+    @Test
+    void ordinaryDdlAndProceduresCannotReplaceOrDropOwnerTags() throws Exception {
+        commitData(0);
+        var table = (FileStoreTable) catalog.getTable(tableId);
+        long snapshot = table.snapshotManager().latestSnapshotId();
+        var handle = metadata.getTableHandle(null,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "test_expire"));
+        for (String tag : List.of(SnapshotPinTags.forSnapshot("index", 1, "build", Long.toString(snapshot)),
+                "pangrova_materialization_" + "a".repeat(32) + "_" + snapshot,
+                "pangrova_index_unknown", "pangrova_publication_v1_" + "b".repeat(64))) {
+            var args = Map.of("arg0", "db.test_expire", "arg1", tag);
+            assertThatThrownBy(() -> metadata.createTag(null, handle, tag))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+            assertThatThrownBy(() -> metadata.executeProcedure(null, "create_tag", args))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+            table.createTag(tag, snapshot, null);
+            assertThatThrownBy(() -> metadata.dropTag(null, handle, tag))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+            assertThatThrownBy(() -> metadata.executeProcedure(null, "delete_tag", args))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+            assertThat(table.tagManager().getOrThrow(tag).id()).isEqualTo(snapshot);
+        }
+        assertThatThrownBy(() -> metadata.dropTag(null, handle, "PANGROVA_INDEX_UNKNOWN"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+        assertThatThrownBy(() -> metadata.dropTag(null, handle, "other/../tag-pangrova_index_unknown"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("path component");
+        assertThat(table.tagManager().tagExists("pangrova_index_unknown")).isTrue();
+        metadata.createTag(null, handle, "release");
+        metadata.dropTag(null, handle, "release");
+        assertThat(table.tagManager().tagExists("release")).isFalse();
+    }
+
+    @Test
+    void temporaryTagCannotAuthorizePermanentPinOrMaintenance() throws Exception {
+        commitData(0);
+        var table = (FileStoreTable) catalog.getTable(tableId);
+        long snapshot = table.snapshotManager().latestSnapshotId();
+        var owner = new SnapshotPinOwner("index-1", 1, "build");
+        String token = Long.toString(snapshot);
+        String tag = SnapshotPinTags.forSnapshot(owner.indexId(), 1, owner.attemptId(), token);
+        table.createTag(tag, snapshot, java.time.Duration.ofDays(1));
+        commitData(1);
+        var pins = new PaimonSnapshotPinProvider(catalog);
+        assertThatThrownBy(() -> pins.pinSnapshot("cat", "db", "test_expire", token, owner))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+        assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "test_expire", token, owner))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+        assertThatThrownBy(() -> pins.getPinnedSnapshots("cat", "db", "test_expire"))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+        assertThatThrownBy(() -> pins.getSnapshotPinsForIndex("cat", "db", "test_expire", owner.indexId()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+        assertThatThrownBy(() -> pins.unpinSnapshot("cat", "db", "test_expire", token, owner))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+        for (String dry : List.of("true", "false")) {
+            var args = Map.of("arg0", "db.test_expire", "retain_max", "1", "dry_run", dry);
+            assertThatThrownBy(() -> metadata.executeProcedure(null, "expire_snapshots", args))
+                    .hasMessageContaining("retention");
+            assertThatThrownBy(() -> metadata.executeProcedure(null, "remove_orphan_files", args))
+                    .hasMessageContaining("retention");
+        }
+        assertThat(table.snapshotManager().snapshotExists(snapshot)).isTrue();
+        assertThat(table.tagManager().getOrThrow(tag).getTagTimeRetained()).isEqualTo(java.time.Duration.ofDays(1));
+    }
+
+    @Test
+    void snapshotExpirationDeclaresCountRange() {
+        var handle = metadata.getTableHandle(null,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "test_expire"));
+        assertThat(metadata.snapshotExpirationArgumentPolicy(null, handle)).contains(
+                org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy.countRange());
+    }
+
+    @Test
     void unknownTagsAreRetainedWithoutConferringOwnerIdentityAfterRestart() throws Exception {
         commitData(0);
         FileStoreTable table = (FileStoreTable) catalog.getTable(tableId);
@@ -133,6 +227,8 @@ class PaimonExpireSnapshotsTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> pins.unpinSnapshot("cat", "db", "test_expire", token, owner))
                 .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> metadata.executeProcedure(null, "expire_snapshots",
+                Map.of("arg0", "db.test_expire", "retain_max", "1"))).hasMessageContaining("differs");
         assertThat(((FileStoreTable) catalog.getTable(tableId)).tagManager().tagExists(current)).isTrue();
     }
 

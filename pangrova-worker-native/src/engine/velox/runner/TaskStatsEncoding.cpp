@@ -6,6 +6,7 @@
 #if __has_include("velox/exec/TaskStats.h")
 #include <string>
 
+#include "engine/observability/JvmFunctionMetrics.h"
 #include "velox/exec/BlockingReason.h"
 #include "velox/exec/TaskStats.h"
 #define PANGROVA_HAS_VELOX_TASK_STATS 1
@@ -24,11 +25,41 @@ const std::string kWaitForConsumer = "blockedWaitForConsumerWallNanos";
 const std::string kWaitForSplit = "blockedWaitForSplitWallNanos";
 const std::string kWaitForConnector = "blockedWaitForConnectorWallNanos";
 
-int64_t waitNanos(
+int64_t runtimeSum(
     const facebook::velox::exec::OperatorStats& stats,
     const std::string& key) {
   const auto metric = stats.runtimeStats.find(key);
   return metric == stats.runtimeStats.end() ? 0 : metric->second.sum;
+}
+
+void appendJvmStats(
+    const facebook::velox::exec::OperatorStats& stats,
+    protocol::v2::OperatorStats& entry) {
+  using Kind = protocol::v2::JvmFunctionStats;
+  constexpr std::array kinds{Kind::SCALAR, Kind::BATCH, Kind::GOVERNED};
+  constexpr auto prefixes = observability::JvmFunctionMetrics::prefixes;
+  static_assert(kinds.size() == prefixes.size());
+  for (size_t i = 0; i < kinds.size(); ++i) {
+    const std::string prefix = prefixes[i];
+    const auto batches = runtimeSum(stats, prefix + "Batches");
+    if (batches <= 0) continue;
+    auto* out = entry.add_jvm_functions();
+    out->set_kind(kinds[i]);
+    out->set_batches(batches);
+    out->set_rows(runtimeSum(stats, prefix + "Rows"));
+    out->set_decode_nanos(runtimeSum(stats, prefix + "DecodeNanos"));
+    out->set_box_nanos(runtimeSum(stats, prefix + "BoxNanos"));
+    out->set_prepare_nanos(runtimeSum(stats, prefix + "PrepareNanos"));
+    out->set_wrap_nanos(runtimeSum(stats, prefix + "WrapNanos"));
+    out->set_invoke_nanos(runtimeSum(stats, prefix + "InvokeNanos"));
+    out->set_normalize_nanos(runtimeSum(stats, prefix + "NormalizeNanos"));
+    out->set_transport_nanos(runtimeSum(stats, prefix + "TransportNanos"));
+    out->set_write_nanos(runtimeSum(stats, prefix + "WriteNanos"));
+    out->set_copied_bytes(runtimeSum(stats, prefix + "CopiedBytes"));
+    if (runtimeSum(stats, prefix + "MeasuredAllocations") == batches) {
+      out->set_allocated_bytes(runtimeSum(stats, prefix + "AllocatedBytes"));
+    }
+  }
 }
 #endif
 
@@ -85,6 +116,7 @@ protocol::v2::NativeTaskStats encodeNativeTaskStats(
       entry->set_peak_memory_bytes(
           opStats.memoryStats.peakUserMemoryReservation);
       entry->set_spill_bytes(opStats.spilledBytes);
+      appendJvmStats(opStats, *entry);
 
       totalRowsRead += opStats.inputPositions;
       totalBytesRead += opStats.inputBytes;
@@ -98,12 +130,12 @@ protocol::v2::NativeTaskStats encodeNativeTaskStats(
               opStats.memoryStats.peakUserMemoryReservation));
       totalSpill += opStats.spilledBytes;
       if (opStats.blockedWallNanos > 0) {
-        const auto consumerWait = waitNanos(opStats, kWaitForConsumer);
+        const auto consumerWait = runtimeSum(opStats, kWaitForConsumer);
         entry->set_blocked_nanos(opStats.blockedWallNanos);
-        entry->set_wait_for_producer_nanos(waitNanos(opStats, kWaitForProducer));
+        entry->set_wait_for_producer_nanos(runtimeSum(opStats, kWaitForProducer));
         entry->set_wait_for_consumer_nanos(consumerWait);
-        entry->set_wait_for_split_nanos(waitNanos(opStats, kWaitForSplit));
-        entry->set_wait_for_connector_nanos(waitNanos(opStats, kWaitForConnector));
+        entry->set_wait_for_split_nanos(runtimeSum(opStats, kWaitForSplit));
+        entry->set_wait_for_connector_nanos(runtimeSum(opStats, kWaitForConnector));
         consumerWaitNanos += consumerWait;
       }
     }

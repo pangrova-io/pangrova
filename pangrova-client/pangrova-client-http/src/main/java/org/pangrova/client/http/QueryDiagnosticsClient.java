@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.client.http.enums.QueryProfileSource;
 import org.pangrova.client.http.enums.HttpExchangePurpose;
@@ -123,7 +124,7 @@ public final class QueryDiagnosticsClient {
     }
 
     private static PangrovaProtocolException invalid(int status, String operation) {
-        return new PangrovaProtocolException("INVALID_QUERY_DIAGNOSTICS_RESPONSE",
+        return new PangrovaProtocolException(ClientFailureCode.INVALID_QUERY_DIAGNOSTICS_RESPONSE.code(),
                 operation + " does not match the requested diagnostic contract", status);
     }
 }

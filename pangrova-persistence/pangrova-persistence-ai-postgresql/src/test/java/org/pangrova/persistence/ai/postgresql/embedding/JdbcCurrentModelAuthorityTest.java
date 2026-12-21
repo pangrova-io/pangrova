@@ -5,12 +5,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
+import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
+import org.pangrova.security.api.policy.GroupRoleMapping;
+import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.security.api.policy.Role;
 import org.pangrova.security.api.policy.UserRoleAssignment;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -21,7 +24,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -35,19 +37,22 @@ class JdbcCurrentModelAuthorityTest extends ContainerTestBase {
     private static final UserIdentity ADMIN = new UserIdentity("model_owner", Set.of(), Map.of(), Instant.EPOCH);
     private DataSource dataSource;
     private JdbcRoleStore roles;
+    private JdbcGrantStore grants;
     private JdbcEmbeddingModelRegistry registry;
-    private final JdbcCurrentModelAuthority authority =
-            new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader());
+    private final JdbcCurrentModelAuthority authority = new JdbcCurrentModelAuthority();
 
     @BeforeEach
     void setUp() throws Exception {
         dataSource = MigratedPostgres.create();
         roles = new JdbcRoleStore(dataSource);
+        grants = new JdbcGrantStore(dataSource);
         roles.createRole(Role.of(ADMIN_ROLE));
         roles.createRole(Role.of(USAGE_ROLE));
         roles.grantRoleToUser(UserRoleAssignment.of(ADMIN.principal(), ADMIN_ROLE));
         roles.grantRoleToUser(UserRoleAssignment.of(PRINCIPAL, USAGE_ROLE));
-        registry = new JdbcEmbeddingModelRegistry(dataSource, ADMIN_ROLE, USAGE_ROLE);
+        grants.addGrant(modelGrant(ADMIN_ROLE, Privilege.MANAGE_MODEL, "*"));
+        grants.addGrant(modelGrant(USAGE_ROLE, Privilege.USAGE_MODEL, "*"));
+        registry = new JdbcEmbeddingModelRegistry(dataSource);
         registry.validateSchema();
         registry.create(model("model-a", new EmbeddingModelDescriptor.DeploymentFence("model-v7", SIGNATURE)), ADMIN);
     }
@@ -92,9 +97,9 @@ class JdbcCurrentModelAuthorityTest extends ContainerTestBase {
     }
 
     @Test
-    void revokedDirectRoleCannotObserveOrReuseAReceipt() throws Exception {
+    void revokingTheModelGrantOrTheRoleThatCarriesItDeniesObservationAndReceiptReuse() throws Exception {
         var observed = observeCommitted();
-        assertThat(roles.revokeRoleFromUser(PRINCIPAL, USAGE_ROLE)).isTrue();
+        revokeUsageGrant();
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             assertThatThrownBy(() -> authority.observe(connection, PRINCIPAL, Set.of("model-a")))
@@ -103,32 +108,58 @@ class JdbcCurrentModelAuthorityTest extends ContainerTestBase {
                     .isInstanceOf(AuthorizationDeniedException.class);
             connection.rollback();
         }
+
+        // Re-granting then withdrawing the membership must deny identically: authority is the
+        // effective grant set, whichever way the caller loses it.
+        grants.addGrant(modelGrant(USAGE_ROLE, Privilege.USAGE_MODEL, "*"));
+        assertThat(roles.revokeRoleFromUser(PRINCIPAL, USAGE_ROLE)).isTrue();
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            assertThatThrownBy(() -> authority.observe(connection, PRINCIPAL, Set.of("model-a")))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            connection.rollback();
+        }
     }
 
     @Test
-    void usesCallerConnectionForRolesAndUncommittedModelStateWithoutEndingTheTransaction() throws Exception {
+    void grantReachedOnlyThroughAnIdPGroupMappingAuthorizesModelUsage() {
+        assertThat(roles.revokeRoleFromUser(PRINCIPAL, USAGE_ROLE)).isTrue();
+        roles.mapGroupToRole(GroupRoleMapping.of("vector-search", USAGE_ROLE));
+
+        // The caller has no direct role at all: only the mapped group reaches the privilege.
+        assertThat(registry.find("model-a", groupBearer()).orElseThrow().name()).isEqualTo("model-a");
+        assertThat(registry.listAll(groupBearer())).extracting(EmbeddingModelDescriptor::name)
+                .containsExactly("model-a");
+    }
+
+    @Test
+    void usageGrantNamingAnotherModelCannotObserveThisModel() throws Exception {
+        revokeUsageGrant();
+        grants.addGrant(modelGrant(USAGE_ROLE, Privilege.USAGE_MODEL, "other-model"));
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
-            var calls = new AtomicInteger();
-            var reader = new JdbcCurrentDirectRoleReader();
-            var observedAuthority = new JdbcCurrentModelAuthority((supplied, principal) -> {
-                assertThat(supplied).isSameAs(connection);
-                assertThat(principal).isEqualTo(PRINCIPAL);
-                calls.incrementAndGet();
-                return reader.requireCurrentRoles(supplied, principal);
-            });
+            assertThatThrownBy(() -> authority.observe(connection, PRINCIPAL, Set.of("model-a")))
+                    .isInstanceOf(AuthorizationDeniedException.class)
+                    .hasMessageContaining("model-a");
+            connection.rollback();
+        }
+    }
+
+    @Test
+    void usesCallerConnectionForUncommittedModelStateWithoutEndingTheTransaction() throws Exception {
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
             try (var statement = connection.createStatement()) {
                 statement.executeUpdate("UPDATE pangrova_embedding_models SET version=7 WHERE model_name='model-a'");
             }
-            var observed = observedAuthority.observe(connection, PRINCIPAL, Set.of("model-a"));
+            var observed = authority.observe(connection, PRINCIPAL, Set.of("model-a"));
             assertThat(observed.get(0).configurationVersion()).isEqualTo(7);
-            observedAuthority.requireCurrent(connection, PRINCIPAL, observed);
+            authority.requireCurrent(connection, PRINCIPAL, observed);
             try (var statement = connection.createStatement()) {
                 statement.executeUpdate("UPDATE pangrova_embedding_models SET version=8 WHERE model_name='model-a'");
             }
-            assertThatThrownBy(() -> observedAuthority.requireCurrent(connection, PRINCIPAL, observed))
+            assertThatThrownBy(() -> authority.requireCurrent(connection, PRINCIPAL, observed))
                     .isInstanceOf(AuthorizationDeniedException.class);
-            assertThat(calls).hasValue(3);
             assertThat(connection.isClosed()).isFalse();
             assertThat(connection.getAutoCommit()).isFalse();
             assertThat(modelVersion(connection)).isEqualTo(8);
@@ -141,16 +172,15 @@ class JdbcCurrentModelAuthorityTest extends ContainerTestBase {
     }
 
     @Test
-    void emptyValidationIsANoopWhileEmptyObservationStillRequiresTransactionAndCurrentRoles() throws Exception {
-        try (var connection = dataSource.getConnection()) {
+    void emptyValidationIsANoopWhileEmptyObservationStillRequiresTheTransactionGate() throws Exception {
+        try (var connection = dataSource.getConnection(); var mutation = dataSource.getConnection()) {
             assertThatCode(() -> authority.requireCurrent(connection, "unassigned", List.of()))
                     .doesNotThrowAnyException();
             assertThatThrownBy(() -> authority.observe(connection, PRINCIPAL, Set.of()))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("explicit transaction");
             connection.setAutoCommit(false);
             assertThat(authority.observe(connection, PRINCIPAL, Set.of())).isEmpty();
-            assertThatThrownBy(() -> authority.observe(connection, "unassigned", Set.of()))
-                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThat(tryMutationGate(mutation)).isFalse();
             connection.rollback();
         }
     }
@@ -175,6 +205,23 @@ class JdbcCurrentModelAuthorityTest extends ContainerTestBase {
             connection.commit();
             return models;
         }
+    }
+
+    /** Emulates {@code REVOKE USAGE_MODEL ON MODEL * FROM model_usage} through the grant store. */
+    private void revokeUsageGrant() {
+        var usage = grants.listGrantsForRoles(Set.of(USAGE_ROLE)).stream()
+                .filter(grant -> grant.privilege() == Privilege.USAGE_MODEL)
+                .toList();
+        assertThat(usage).hasSize(1);
+        assertThat(grants.revokeGrant(usage.get(0).id())).isTrue();
+    }
+
+    private static UserIdentity groupBearer() {
+        return new UserIdentity(PRINCIPAL, Set.of("vector-search"), Map.of(), Instant.EPOCH);
+    }
+
+    private static PrivilegeGrant modelGrant(String role, Privilege privilege, String modelName) {
+        return PrivilegeGrant.of(role, privilege, "MODEL", modelName, null, null, null);
     }
 
     private static int modelVersion(Connection connection) throws Exception {

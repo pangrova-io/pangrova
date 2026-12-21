@@ -18,13 +18,16 @@
 package org.pangrova.coordinator.feature;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -40,6 +43,9 @@ import java.util.Set;
 /** Validates the immutable single-source Feature View control-plane contract. */
 public final class FeatureViewDefinitionValidator {
 
+    private static final ObjectReader DEFINITION = JsonMapperFactory.reader()
+            .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final int MAX_DEFINITION_BYTES = 1_048_576;
     private static final Set<String> DEFINITION_FIELDS = Set.of(
             "entity_keys", "event_time", "source_table", "source_query", "transform_version",
@@ -53,7 +59,7 @@ public final class FeatureViewDefinitionValidator {
             throw invalid("Feature View definition must be non-empty and at most 1 MiB", null);
         }
         try {
-            JsonNode root = CanonicalJsonMapper.readTree(definitionJson);
+            JsonNode root = DEFINITION.readTree(definitionJson);
             requireDefinitionFields(root);
             List<String> entityKeys = stringArray(root, "entity_keys");
             if (entityKeys.isEmpty() || new HashSet<>(entityKeys).size() != entityKeys.size()) {
@@ -64,17 +70,21 @@ public final class FeatureViewDefinitionValidator {
             String sourceQuery = text(root, "source_query");
             String transformVersion = text(root, "transform_version");
             requiredObject(root, "schema");
-            requiredArray(root, "lineage");
-            long freshness = root.path("freshness_target_ms").asLong(0);
-            if (freshness <= 0) {
-                throw invalid("freshness_target_ms must be positive", null);
+            List<String> lineage = stringArray(root, "lineage");
+            if (!lineage.contains(source.toString()) || new HashSet<>(lineage).size() != lineage.size()) {
+                throw invalid("lineage must include source_table and contain unique entries", null);
+            }
+            var freshness = root.path("freshness_target_ms");
+            if (!freshness.isIntegralNumber() || !freshness.canConvertToLong() || freshness.longValue() <= 0) {
+                throw invalid("freshness_target_ms must be a positive 64-bit integer", null);
             }
             JsonNode canonicalRoot = canonicalize(root);
             String canonical = CanonicalJsonMapper.writeValueAsString(canonicalRoot);
             return new ValidatedFeatureViewDefinition(
                     canonical, Sha256Digests.sha256Hex(canonical), entityKeys, eventTime,
                     source, sourceQuery, transformVersion,
-                    canonicalRoot.get("schema").toString(), freshness, canonicalRoot.get("lineage").toString());
+                    canonicalRoot.get("schema").toString(), freshness.longValue(),
+                    canonicalRoot.get("lineage").toString());
         } catch (JsonProcessingException failure) {
             throw invalid("Feature View definition is not valid JSON", failure);
         }
@@ -204,14 +214,6 @@ public final class FeatureViewDefinitionValidator {
         JsonNode value = root.get(field);
         if (value == null || !value.isObject() || value.isEmpty()) {
             throw invalid("Feature View field '" + field + "' must be a non-empty object", null);
-        }
-        return value;
-    }
-
-    private static JsonNode requiredArray(JsonNode root, String field) {
-        JsonNode value = root.get(field);
-        if (value == null || !value.isArray() || value.isEmpty()) {
-            throw invalid("Feature View field '" + field + "' must be a non-empty array", null);
         }
         return value;
     }

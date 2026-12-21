@@ -20,7 +20,7 @@ import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
-import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
@@ -575,11 +575,7 @@ public final class LanceManagedSourceFixture {
     }
 
     private static LanceWriteOperation operation(NativeWriteOperation operation) {
-        return switch (operation) {
-            case CREATE -> LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE;
-            case APPEND -> LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
-            case OVERWRITE -> LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE;
-        };
+        return org.pangrova.protocol.write.LanceWriteOperationCodec.encode(operation);
     }
 
     private static WriteAuthorizationReceipt receipt(LanceTableHandle table) {

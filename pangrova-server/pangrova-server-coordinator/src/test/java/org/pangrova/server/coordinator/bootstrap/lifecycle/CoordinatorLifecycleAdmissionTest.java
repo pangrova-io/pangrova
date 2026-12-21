@@ -126,6 +126,18 @@ class CoordinatorLifecycleAdmissionTest {
     }
 
     @Test
+    void configurationClosesWhenStartupIsClaimedEvenIfStartupFails() {
+        var lifecycle = new CoordinatorLifecycleAdmission();
+        assertThat(lifecycle.canConfigureStartup()).isTrue();
+        lifecycle.beginStart();
+        assertThat(lifecycle.isRunning()).isFalse();
+        assertThat(lifecycle.canConfigureStartup()).isFalse();
+        lifecycle.endStart(false);
+        assertThat(lifecycle.canConfigureStartup()).isFalse();
+        lifecycle.close(() -> { });
+    }
+
+    @Test
     void invalidCallbacksAreRejectedWithoutChangingAdmission() {
         var lifecycle = new CoordinatorLifecycleAdmission();
         assertThatThrownBy(() -> lifecycle.close(null)).isInstanceOf(NullPointerException.class);

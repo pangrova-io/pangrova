@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.retrieval;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import com.google.protobuf.UnknownFieldSet;
 import org.pangrova.indexing.api.enums.HybridSearchMode;
 import org.pangrova.execution.api.enums.RetrievalMergeStrategy;
@@ -97,8 +99,7 @@ class RetrievalIntentCollectorTest {
         var exact = selectedSources().get(0);
         assertThat(collector.collectRetrievalArtifactIntents(
                 Optional.of(node), Optional.empty(), "tenant", List.of(exact, exact))).isEmpty();
-        var unbound = new SplitSourceDescriptor("catalog", "sales", "documents",
-                Constraint.EMPTY, List.of("embedding"), Optional.empty());
+        var unbound = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("catalog", "sales", "documents")), Constraint.EMPTY, List.of("embedding"), Optional.empty());
         assertThat(collector.collectRetrievalArtifactIntents(
                 Optional.of(node), Optional.empty(), "tenant", List.of(unbound))).isEmpty();
     }
@@ -117,8 +118,7 @@ class RetrievalIntentCollectorTest {
                 selected.sourceIdentity(), selected.schemaIdentity(), selected.statisticsVersion(),
                 withOwner ? Optional.of(new org.pangrova.connector.api.metadata.table.PhysicalSourceOwner("a".repeat(64)))
                         : Optional.empty());
-        return List.of(new SplitSourceDescriptor("catalog", "sales", "documents", Constraint.EMPTY,
-                witnessed.declaration().metadata().columns(), Optional.of(witnessed)));
+        return List.of(new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("catalog", "sales", "documents")), Constraint.EMPTY, witnessed.declaration().metadata().columns(), Optional.of(witnessed)));
     }
 
     @Test

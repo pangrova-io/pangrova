@@ -8,6 +8,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
@@ -31,6 +32,30 @@ class PaimonAppendManifestClosureTest {
     @TempDir java.nio.file.Path directory;
     private final PaimonManifestClosure.Budget standard =
             new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
+
+    private static void requireExactReplay(FileStoreTable table,
+            Map<String, PaimonManifestClosure.DataFile> files) throws Exception {
+        var snapshot = table.snapshotManager().latestSnapshot();
+        var manifests = table.manifestListReader().read(snapshot.deltaManifestList());
+        var active = List.copyOf(FileEntry.mergeEntries(PaimonFilesReadBinder.entries(table, manifests)));
+        var groups = PaimonAcceptedManifestSource.groupFiles(table, active, files, true, () -> {});
+        assertThat(groups.values().stream().flatMap(List::stream).toList())
+                .containsExactlyInAnyOrderElementsOf(files.values());
+        assertThatThrownBy(() -> PaimonAcceptedManifestSource.groupFiles(
+                table, active.subList(1, active.size()), files, true, () -> {}))
+                .isInstanceOf(java.io.IOException.class).hasMessageContaining("omitted verified DATA");
+        var duplicate = new java.util.ArrayList<>(active);
+        duplicate.set(0, active.get(1));
+        assertThatThrownBy(() -> PaimonAcceptedManifestSource.groupFiles(table, duplicate, files, false, () -> {}))
+                .isInstanceOf(java.io.IOException.class).hasMessageContaining("verified DATA membership");
+        var changed = new java.util.HashMap<>(files);
+        var file = files.values().iterator().next();
+        changed.put(file.uri(), new PaimonManifestClosure.DataFile(file.uri(), file.bytes(), file.rows() + 1,
+                file.schemaId(), file.partition(), file.bucket(), file.totalBuckets(), file.physicalFingerprint(),
+                file.alignedObjects()));
+        assertThatThrownBy(() -> PaimonAcceptedManifestSource.groupFiles(table, active, changed, false, () -> {}))
+                .isInstanceOf(java.io.IOException.class).hasMessageContaining("verified DATA membership");
+    }
 
     @Test
     void matchesEverySdkPartitionAndRejectsRedistributedRowsWithUnchangedGrandTotals() throws Exception {
@@ -56,6 +81,7 @@ class PaimonAppendManifestClosureTest {
                     table.snapshotManager().latestSnapshot(), io, standard);
             assertThat(inventory.objects()).anyMatch(member -> member.uri().endsWith(".index"));
             assertThat(inventory.dataFiles()).hasSize(3);
+            requireExactReplay(table, inventory.dataFiles());
             var coverage = PaimonCatalogSystemTables.partitionCoverage(table, inventory.dataFiles().values());
             var sdk = new PartitionsTable(table).newReadBuilder();
             try (var input = sdk.newRead().createReader(sdk.newScan().plan()).toCloseableIterator()) {

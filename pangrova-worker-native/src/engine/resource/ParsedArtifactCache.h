@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -16,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
 /** Process-wide weighted LRU for all parsed immutable artifact structures.
  * Evicted entries with outstanding leases remain resident and charged until
@@ -42,7 +43,9 @@ class ParsedArtifactCache final {
   std::shared_ptr<T> getOrLoad(
       const std::string& key,
       const std::function<uint64_t()>& declared_bytes,
-      const std::function<LoadedArtifact<T>(uint64_t)>& loader) {
+      const std::function<LoadedArtifact<T>(uint64_t)>& loader,
+      const std::function<void()>& checkpoint = {}) {
+    if (checkpoint) checkpoint();
     std::shared_ptr<LoadState> load;
     {
       std::unique_lock<std::mutex> lock(mu_);
@@ -62,7 +65,16 @@ class ParsedArtifactCache final {
         if (load->invalidated) {
           return nullptr;
         }
-        load->ready.wait(lock, [&] { return load->complete; });
+        // A follower can outlive its task deadline while an unrelated owner
+        // parses the same graph. Its cancellation must leave that load intact.
+        while (!load->complete) {
+          load->ready.wait_for(lock, std::chrono::milliseconds(50), [&] { return load->complete; });
+          if (checkpoint) {
+            lock.unlock();
+            checkpoint();
+            lock.lock();
+          }
+        }
         return load->type == std::type_index(typeid(T))
             ? std::static_pointer_cast<T>(load->value)
             : nullptr;
@@ -234,4 +246,4 @@ class ParsedArtifactCache final {
   uint64_t reserved_bytes_{0};
 };
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

@@ -109,7 +109,10 @@ class BuildFilterGateTest {
         var gate = onlyGate(dag);
         var session = new QuerySession("probe-query", Map.of(),
                 new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH), "tenant",
-                Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var loads = new AtomicInteger();
         var fetcher = new StageSplitFetcher(null, (fragment, sources, overrides, actor, granularity) -> {
             assertThat(actor).isSameAs(session);

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.handler;
 
+// behaviour: query.stage-retry-ownership
+
 import org.pangrova.query.api.enums.StageState;
 
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
@@ -123,7 +125,10 @@ class StageRetryOwnershipTest {
         var original = event(owner);
         var wrong = new StageLifecycleEvent(owner, original.dag(), "other-query",
                 new StageExecutionContext.Live(
-                        new QuerySession("other-query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())));
+                        new QuerySession("other-query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())));
         assertThatThrownBy(() -> handler.onFailed(wrong)).isInstanceOf(IllegalArgumentException.class);
         assertThat(owner.retryCount()).isZero();
         assertThat(owner.stateMachine().getState()).isEqualTo(StageState.FAILED);
@@ -161,7 +166,10 @@ class StageRetryOwnershipTest {
         String queryId = owner.stateMachine().getQueryId();
         var dag = StageDAG.create(List.of(owner), List.of(owner.plan()), Map.of(), List.of());
         return new StageLifecycleEvent(owner, dag, queryId,
-                new StageExecutionContext.Live(new QuerySession(queryId, Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())));
+                new StageExecutionContext.Live(new QuerySession(queryId, Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())));
     }
 
     private static void fail(Stage owner, QueryFailure error) {

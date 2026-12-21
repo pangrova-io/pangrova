@@ -65,12 +65,18 @@ public class PaimonSplitManager implements ConnectorSplitManager {
 
     private static final Logger LOG = LoggerFactory.getLogger(PaimonSplitManager.class);
 
+    private final String catalogName;
     private final Catalog catalog;
     private final PaimonSplitRegistry splitRegistry;
 
-    public PaimonSplitManager(Catalog catalog, PaimonSplitRegistry splitRegistry) {
+    public PaimonSplitManager(String catalogName, Catalog catalog, PaimonSplitRegistry splitRegistry) {
+        this.catalogName = org.pangrova.common.validation.Preconditions.requireText(catalogName, "catalogName");
         this.catalog = catalog;
         this.splitRegistry = splitRegistry;
+    }
+
+    private String qualifiedName(PaimonTableHandle base, String tableName) {
+        return String.join(".", catalogName, base.schemaName(), tableName);
     }
 
     @Override
@@ -80,6 +86,36 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         budget.check(0);
         if (binding.state() == ReadSnapshotState.EMPTY) {
             throw new IllegalArgumentException("An empty binding has no splits to enumerate");
+        }
+        if (binding.handle() instanceof PaimonFilesTableHandle files && files.partitionEntries()) {
+            for (var manifest : files.manifests()) {
+                if (!manifest.context().hasPartitionIndex()) continue;
+                if (!(metadata instanceof PaimonMetadata owner) || !owner.ownsReadContext(catalog, splitRegistry)) {
+                    throw new IllegalArgumentException("Paimon partition index requires the original catalog owner");
+                }
+                var authority = PaimonSplitRegistry.authority(session);
+                try (var permit = authority.enterOperation()) {
+                    splitRegistry.requireActiveQuery(authority);
+                    budget.check(files.manifests().size());
+                    // One pass to verify the snapshot bytes and one to reopen its SDK identity.
+                    long bytes = Math.multiplyExact(2L, files.snapshot().getLength());
+                    for (var source : files.manifests()) bytes = Math.addExact(bytes, source.length());
+                    if (bytes > Integer.MAX_VALUE) {
+                        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_SPLIT_LIMIT_REACHED,
+                                "Paimon partition metadata exceeds a single stage reservation");
+                    }
+                    int requested = Math.toIntExact(bytes);
+                    int granted = budget.encodedMetadata().reserve(requested);
+                    if (granted != requested) {
+                        budget.encodedMetadata().refund(granted);
+                        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_SPLIT_LIMIT_REACHED,
+                                "Paimon partition index exceeds the remaining stage metadata budget");
+                    }
+                    owner.validateReadBinding(session, binding);
+                    budget.check(files.manifests().size());
+                    return fileManifests(files);
+                }
+            }
         }
         if (!(binding.handle() instanceof PaimonTableHandle handle)
                 || !(metadata instanceof PaimonMetadata paimonMetadata)
@@ -123,14 +159,17 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                 budget.check(branches.directories().size());
                 return ConnectorSplitSource.fixed(branches.directories().stream()
                         .map(directory -> (ConnectorSplit) new PaimonBranchSystemTableSplit(
-                                branches.tableName(), branches.sourceIdentity(), directory))
+                                qualifiedName(branches.baseTable(), branches.tableName()),
+                                branches.sourceIdentity(), directory))
                         .toList());
             }
             if (table instanceof PaimonFilesTableHandle files) {
                 if (!files.bound()) throw new IllegalStateException("Paimon files must be bound before split planning");
                 budget.check(files.manifests().size());
-                return ConnectorSplitSource.fixed(files.manifests().stream().map(source -> (ConnectorSplit)
-                        new PaimonFilesSystemTableSplit(files.tableName(), source)).toList());
+                if (files.manifests().stream().anyMatch(source -> source.context().hasPartitionIndex())) {
+                    throw new IllegalArgumentException("Paimon partition index requires bound split planning");
+                }
+                return fileManifests(files);
             }
             if (table instanceof PaimonSystemTableHandle system) {
                 if (!system.bound()) {
@@ -139,7 +178,8 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                 budget.check(system.objects().size());
                 return ConnectorSplitSource.fixed(system.objects().stream()
                         .map(object -> (ConnectorSplit) new PaimonSystemTableSplit(
-                                system.tableName(), system.sourceIdentity(), system.kind(), object))
+                                qualifiedName(system.baseTable(), system.tableName()),
+                                system.sourceIdentity(), system.kind(), object))
                         .toList());
             }
             var handle = (PaimonTableHandle) table;
@@ -148,6 +188,13 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             return planPhysicalSplits(session, new PhysicalReadSource(handle, handle.tableName()),
                     constraint, authority, null, scanBudget(budget, authority));
         }
+    }
+
+    private ConnectorSplitSource fileManifests(PaimonFilesTableHandle files) {
+        return ConnectorSplitSource.fixed(files.manifests().stream()
+                .map(source -> (ConnectorSplit) new PaimonFilesSystemTableSplit(
+                        qualifiedName(files.baseTable(), files.tableName()), source))
+                .toList());
     }
 
     private record PhysicalReadSource(PaimonTableHandle handle, String sourceId) {}
@@ -211,7 +258,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         LOG.debug("event=incremental_splits_start table={}.{} from_snapshot={} to_snapshot={}",
                 paimonTable.schemaName(), tableName, fromSnapshotId, toSnapshotId);
 
-        List<ConnectorSplit> splits = planIncrementalSplits(selectedTable, source.sourceId(), target, range,
+        List<ConnectorSplit> splits = planIncrementalSplits(selectedTable, source, target, range,
                 constraint, sdkReaderAuthority, planning, verified);
         PaimonReadBinder.validateSelected(selectedTable, paimonTable);
         planning.check(splits.size());
@@ -335,16 +382,19 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             LOG.debug("event=sequence_field_configured table={} sequence_field={}", tableName, sequenceField);
         }
 
-        String readMode = ctx.primaryKeys.isEmpty() ? "APPEND" : "PRIMARY_KEY";
+        var readMode = SplitReadMode.full(ctx.primaryKeys.isEmpty() ? "APPEND" : "PRIMARY_KEY");
         return convertSplits(tableName, ctx, table, readMode, planning.plan(table, paimonFilter, snapshot),
-                sdkReaderAuthority, planning, ctx.needsMerge);
+                sdkReaderAuthority, planning, true);
     }
 
     private List<ConnectorSplit> convertSplits(String tableName, TableSplitContext ctx,
-            FileStoreTable table, String readMode, List<Split> paimonSplits,
-            ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning, boolean merge) {
+            FileStoreTable table, SplitReadMode readMode, List<Split> paimonSplits,
+            ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning, boolean fullSnapshot) {
         long count = 0;
+        boolean requiresAdditionalMergeAdmission = false;
         for (Split split : paimonSplits) {
+            boolean merge = fullSnapshot && requiresSnapshotMerge(ctx, split);
+            requiresAdditionalMergeAdmission |= merge && !ctx.needsMerge;
             if (!merge && split instanceof DataSplit data) {
                 count += data.dataFiles() == null ? 0 : data.dataFiles().size();
             } else {
@@ -352,27 +402,50 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             }
             planning.check(count);
         }
+        if (requiresAdditionalMergeAdmission && "PARTIAL_UPDATE".equals(ctx.mergeEngine)) {
+            PaimonNativeMergeAdmission.validatePartialUpdate(table);
+        }
         var evolution = new SchemaEvolution(table);
         List<ConnectorSplit> result = new ArrayList<>((int) count);
         for (Split split : paimonSplits) {
             planning.check(result.size());
-            if (merge) result.add(buildSplit(tableName, split, ctx, table, evolution, readMode, sdkReaderAuthority));
-            else expandPhysicalSplit(result, tableName, split, ctx, table, evolution, readMode,
-                    sdkReaderAuthority, planning);
+            if (fullSnapshot && requiresSnapshotMerge(ctx, split)) {
+                result.add(buildSplit(tableName, split, ctx, table, evolution, readMode, sdkReaderAuthority, true));
+            } else {
+                expandPhysicalSplit(result, tableName, split, ctx, table, evolution, readMode,
+                        sdkReaderAuthority, planning);
+            }
         }
         planning.check(result.size());
         return List.copyOf(result);
     }
 
+    private static boolean requiresSnapshotMerge(TableSplitContext ctx, Split split) {
+        // A DV-enabled primary-key table can still have a batch split that
+        // requires the SDK merge: merge-on-read exposes uncompacted Level-0
+        // data alongside older DV-filtered files. Preserve that exact cohort,
+        // not independent physical files. Raw-convertible cohorts keep the
+        // original per-file DV path; incremental/changelog is unchanged.
+        return ctx.needsMerge || (!ctx.primaryKeys.isEmpty() && ctx.deletionVectorsEnabled
+                && split instanceof DataSplit data && !data.rawConvertible());
+    }
+
+    private record SplitReadMode(String name, long fromSnapshotId, long toSnapshotId) {
+        static SplitReadMode full(String name) {
+            return new SplitReadMode(name, 0L, 0L);
+        }
+
+        static SplitReadMode incremental(SnapshotRange range) {
+            return new SplitReadMode("INCREMENTAL", range.fromInclusive(), range.toInclusive());
+        }
+    }
+
     /** Plans an SQL append interval or an already verified internal materialization range. */
-    private List<ConnectorSplit> planIncrementalSplits(FileStoreTable table, String tableName,
+    private List<ConnectorSplit> planIncrementalSplits(FileStoreTable table, PhysicalReadSource source,
             Snapshot target, SnapshotRange range, Constraint constraint,
             ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning, boolean verified) {
-        Map<String, String> options = new java.util.HashMap<>(table.options());
-        options.put("path", table.location().toString());
-        options.put("scan.mode", "incremental");
-        options.put("incremental-between", range.fromInclusive() + "," + range.toInclusive());
-        FileStoreTable incrementalView = table.copy(table.schemaManager().schema(target.schemaId()).copy(options));
+        FileStoreTable incrementalView = PaimonSnapshotScanView.openIncremental(
+                table, source.handle(), target, range);
 
         Predicate paimonFilter = PaimonFilterBuilder.build(incrementalView.rowType(), constraint);
         List<Split> splits;
@@ -385,22 +458,24 @@ public class PaimonSplitManager implements ConnectorSplitManager {
 
         String changelogProducer = resolveChangelogProducer(incrementalView);
         TableSplitContext ctx = buildTableContext(incrementalView, changelogProducer);
-        return convertSplits(tableName, ctx, incrementalView, "INCREMENTAL",
+        return convertSplits(source.sourceId(), ctx, incrementalView, SplitReadMode.incremental(range),
                 splits, sdkReaderAuthority, planning, false);
     }
 
     private void expandPhysicalSplit(List<ConnectorSplit> splits, String tableName, Split paimonSplit,
-            TableSplitContext ctx, Table table, SchemaEvolution evolution, String readMode,
+            TableSplitContext ctx, Table table, SchemaEvolution evolution, SplitReadMode readMode,
             ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning) {
         if (!(paimonSplit instanceof DataSplit dataSplit)) {
-            splits.add(buildSplit(tableName, paimonSplit, ctx, table, evolution, readMode, sdkReaderAuthority));
+            splits.add(buildSplit(tableName, paimonSplit, ctx, table, evolution, readMode,
+                    sdkReaderAuthority, ctx.needsMerge));
             return;
         }
         List<DataFileMeta> dataFiles = dataSplit.dataFiles();
         if (dataFiles == null || dataFiles.isEmpty()) return;
         requireDataSplit(dataSplit);
         if (dataFiles.size() == 1) {
-            splits.add(buildSplit(tableName, paimonSplit, ctx, table, evolution, readMode, sdkReaderAuthority));
+            splits.add(buildSplit(tableName, paimonSplit, ctx, table, evolution, readMode,
+                    sdkReaderAuthority, ctx.needsMerge));
             return;
         }
         int bucketId = dataSplit.bucket();
@@ -418,7 +493,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                             dataSplit.filterDataFile(file::equals).orElseThrow());
             String filePath = PaimonDataFileExtractor.buildFilePath(dataSplit, file);
             PaimonPhysicalFile physical = physicalFile(filePath, file);
-            var schemaEvolution = evolution.forSource(file.schemaId());
+            var schemaEvolution = evolution.forSource(file.schemaId(), file.fileFormat());
             PaimonLsmLevel singleLevel = new PaimonLsmLevel(
                     file.level(), List.of(new PaimonLsmFile(physical,
                             file.minSequenceNumber(), file.maxSequenceNumber(),
@@ -427,7 +502,8 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             splits.add(new PaimonSplit(
                     tableName, registryId, file.rowCount(),
                     bucketId, ctx.primaryKeys, ctx.mergeEngine, ctx.changelogProducer,
-                    dataSplit.snapshotId(), 0L, 0L, readMode, List.of(singleLevel),
+                    dataSplit.snapshotId(), readMode.fromSnapshotId(), readMode.toSnapshotId(), readMode.name(),
+                    List.of(singleLevel),
                     false, ctx.deletionVectorsEnabled,
                     ctx.aggregationSpecs, ctx.changelogMode, partitionValues,
                     schemaEvolution.columnMappings(), schemaEvolution.typePromotions(),
@@ -437,8 +513,8 @@ public class PaimonSplitManager implements ConnectorSplitManager {
 
     private ConnectorSplit buildSplit(
             String tableName, Split paimonSplit,
-            TableSplitContext ctx, Table table, SchemaEvolution evolution, String readMode,
-            ConnectorQueryAuthority sdkReaderAuthority) {
+            TableSplitContext ctx, Table table, SchemaEvolution evolution, SplitReadMode readMode,
+            ConnectorQueryAuthority sdkReaderAuthority, boolean needsMerge) {
         DataSplit dataSplit = requireDataSplit(paimonSplit);
         int bucketId = dataSplit.bucket();
         Map<String, String> partitionValues =
@@ -450,7 +526,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         }
 
         DataFileMeta primary = dataSplit.dataFiles().get(0);
-        var schemaEvolution = evolution.forSource(primary.schemaId());
+        var schemaEvolution = evolution.forSource(primary.schemaId(), primary.fileFormat());
         String primaryFilePath = PaimonDataFileExtractor.buildFilePath(dataSplit, primary);
         List<PaimonLsmLevel> lsmLevels =
                 PaimonDataFileExtractor.extractLsmLevels(evolution, dataSplit);
@@ -460,8 +536,8 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         return new PaimonSplit(
                 tableName, registryId, paimonSplit.rowCount(),
                 bucketId, ctx.primaryKeys, ctx.mergeEngine, ctx.changelogProducer,
-                dataSplit.snapshotId(), 0L, 0L, readMode, lsmLevels,
-                ctx.needsMerge, ctx.deletionVectorsEnabled,
+                dataSplit.snapshotId(), readMode.fromSnapshotId(), readMode.toSnapshotId(), readMode.name(), lsmLevels,
+                needsMerge, ctx.deletionVectorsEnabled,
                 ctx.aggregationSpecs, ctx.changelogMode, partitionValues,
                 schemaEvolution.columnMappings(), schemaEvolution.typePromotions(),
                 physicalFile(primaryFilePath, primary), ctx.mergePolicy);

@@ -19,6 +19,25 @@ use tokio::{sync::{Mutex, oneshot}, task::JoinHandle};
 
 pub(crate) const JOINED_RANGE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Complete a synchronous admitted metadata/read command on an operation-
+/// owned runtime. Command-specific SDK/task owners must explicitly close
+/// before successful output, and the runtime itself joins blocking work
+/// before returning. Never detach an in-flight SDK future as completion.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn complete_command<T>(
+    deadline_epoch_ms: u64,
+    operation: impl Future<Output = std::result::Result<T, String>>,
+) -> std::result::Result<T, String> {
+    crate::managed_reference::remaining_commit_time(deadline_epoch_ms)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all().build().map_err(|error| error.to_string())?;
+    let result = runtime.block_on(operation);
+    drop(runtime);
+    crate::managed_reference::remaining_commit_time(deadline_epoch_ms)?;
+    result
+}
+
+
 fn denied(message: &'static str) -> object_store::Error {
     object_store::Error::Generic {
         store: "joined exact object",
@@ -74,6 +93,17 @@ impl Drop for PendingCall<'_> {
 }
 
 impl JoinedReadTask {
+    /// A cursor exporting cached schema/output is still part of this owner.
+    /// A closed or failed task cannot continue merely because no callback is
+    /// required to return the next already-decoded page.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn require_active(&self) -> object_store::Result<()> {
+        if self.terminal.load(Ordering::Acquire) {
+            return Err(denied("Exact read task is terminal"));
+        }
+        Ok(())
+    }
+
     async fn call<T>(
         &self,
         operation: impl Future<Output = object_store::Result<T>> + Send,
@@ -132,7 +162,7 @@ impl PendingJoin<'_> {
 impl JoinedReadTask {
     // Private to this owner. All callers enter through call(), which holds
     // serial admission until the completion or its PendingJoin is retained.
-    async fn blocking_call<T: Send + 'static>(
+    pub(crate) async fn blocking_call<T: Send + 'static>(
         self: &Arc<Self>,
         call: impl FnOnce() -> object_store::Result<T> + Send + 'static,
     ) -> object_store::Result<T> {

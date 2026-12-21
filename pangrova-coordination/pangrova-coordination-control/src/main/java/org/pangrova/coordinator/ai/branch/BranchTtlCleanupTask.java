@@ -2,7 +2,8 @@ package org.pangrova.coordinator.ai.branch;
 
 import org.pangrova.connector.api.enums.SnapshotReferenceType;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
-import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
+import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -20,9 +21,11 @@ import java.util.Locale;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -51,10 +54,14 @@ public final class BranchTtlCleanupTask implements AutoCloseable {
     private static final Pattern DURATION_PATTERN = Pattern.compile(
             "(?:(\\d+)d)?(?:(\\d+)h)?(?:(\\d+)m)?");
 
+    private static final int REGISTRATION_PAGE_SIZE = 128;
+    private static final String OPERATION = "BRANCH TTL";
+
     private final CatalogRegistry catalogRegistry;
     private final int scanIntervalMinutes;
     private final ScheduledExecutorService scheduler;
-    private volatile ScheduledFuture<?> scheduledTask;
+    private ScheduledFuture<?> scheduledTask;
+    private final AtomicLong generation = new AtomicLong();
 
     public BranchTtlCleanupTask(CatalogRegistry catalogRegistry) {
         this(catalogRegistry, DEFAULT_SCAN_INTERVAL_MINUTES);
@@ -69,16 +76,19 @@ public final class BranchTtlCleanupTask implements AutoCloseable {
     /**
      * Starts the periodic cleanup task at the configured interval.
      */
-    public void start() {
+    public synchronized void start() {
+        if (scheduledTask != null) return;
+        long owner = generation.incrementAndGet();
         scheduledTask = scheduler.scheduleAtFixedRate(
-                this::runSafe, scanIntervalMinutes, scanIntervalMinutes, TimeUnit.MINUTES);
+                () -> runSafe(owner), scanIntervalMinutes, scanIntervalMinutes, TimeUnit.MINUTES);
         LOG.info("action=branch_ttl_cleanup_started intervalMinutes={}", scanIntervalMinutes);
     }
 
     /**
      * Stops the periodic cleanup task. Idempotent.
      */
-    public void stop() {
+    public synchronized void stop() {
+        generation.incrementAndGet();
         if (scheduledTask != null) {
             scheduledTask.cancel(false);
             scheduledTask = null;
@@ -86,9 +96,9 @@ public final class BranchTtlCleanupTask implements AutoCloseable {
         LOG.info("action=branch_ttl_cleanup_stopped");
     }
 
-    private void runSafe() {
+    private void runSafe(long owner) {
         try {
-            CleanupResult result = runCleanup();
+            CleanupResult result = runCleanup(owner);
             LOG.info("action=branch_ttl_cleanup_completed tablesScanned={} branchesDropped={}",
                     result.tablesScanned(), result.branchesDropped());
         } catch (Exception e) {
@@ -100,75 +110,64 @@ public final class BranchTtlCleanupTask implements AutoCloseable {
      * Executes one cleanup cycle. Visible for testing.
      */
     CleanupResult runCleanup() {
+        return runCleanup(generation.get());
+    }
+
+    private CleanupResult runCleanup(long owner) {
+        var control = catalogRegistry.tableControl();
+        if (!control.enabled()) return new CleanupResult(0, 0);
         int tablesScanned = 0;
         int branchesDropped = 0;
         Instant now = Instant.now();
-
-        List<String> catalogs = catalogRegistry.listCatalogNames();
-        for (String catalogName : catalogs) {
-            CatalogHandle catalogHandle;
-            try {
-                catalogHandle = catalogRegistry.getCatalog(catalogName);
-            } catch (Exception e) {
-                LOG.debug("action=skip_catalog catalog={} reason={}", catalogName, e.getMessage());
-                continue;
-            }
-
-            ConnectorSession session = new BranchConnectorSession(catalogName);
-            ConnectorMetadata metadata = catalogHandle.getMetadata(session);
-
-            List<SchemaTableName> tables = listAllTables(metadata, session);
-            for (SchemaTableName tableName : tables) {
-                int dropped = processTable(metadata, session, catalogName, tableName, now);
-                if (dropped >= 0) {
-                    tablesScanned++;
-                    branchesDropped += dropped;
+        Optional<UUID> after = Optional.empty();
+        do {
+            var page = control.scanRegistrations(after, REGISTRATION_PAGE_SIZE);
+            for (var record : page) {
+                if (owner != generation.get()) return new CleanupResult(tablesScanned, branchesDropped);
+                // A maintenance grant on LINKED data never grants destructive branch DDL.
+                if (!record.isUsable() || !ControlledTableMaintenance.inAutomaticScope(record)) continue;
+                try {
+                    int dropped = processTable(record, now, owner);
+                    if (dropped >= 0) {
+                        tablesScanned++;
+                        branchesDropped += dropped;
+                    }
+                } catch (RuntimeException failure) {
+                    LOG.warn("action=branch_ttl_table_deferred tableId={} reason={}",
+                            record.tableId(), failure.getClass().getSimpleName());
                 }
             }
-        }
-
+            after = page.size() < REGISTRATION_PAGE_SIZE ? Optional.empty()
+                    : Optional.of(page.get(page.size() - 1).tableId());
+        } while (after.isPresent() && owner == generation.get());
         return new CleanupResult(tablesScanned, branchesDropped);
     }
 
-    private List<SchemaTableName> listAllTables(ConnectorMetadata metadata, ConnectorSession session) {
-        try {
-            return metadata.listTables(session, Optional.empty());
-        } catch (Exception e) {
-            LOG.debug("action=list_tables_failed reason={}", e.getMessage());
-            return List.of();
-        }
-    }
-
-    /**
-     * Processes a single table: checks for branch.ttl property, lists branches,
-     * and drops those exceeding TTL.
-     *
-     * @return number of branches dropped, or -1 if table has no TTL configured
-     */
-    private int processTable(ConnectorMetadata metadata, ConnectorSession session,
-                             String catalogName, SchemaTableName tableName, Instant now) {
-        ConnectorTableHandle tableHandle = resolveTableHandle(metadata, session, catalogName, tableName);
-        if (tableHandle == null) {
+    private int processTable(TableControlRecord record, Instant now, long owner) {
+        String catalogName = record.catalog();
+        var tableName = new SchemaTableName(record.schema(), record.table());
+        var session = new BranchConnectorSession(catalogName, record.schema());
+        var visible = catalogRegistry.requireVisibleDescriptor(catalogName, ControlledTableMaintenance.SYSTEM_TENANT);
+        var current = catalogRegistry.requireCurrentMetadataReadIdentity(
+                catalogName, ControlledTableMaintenance.SYSTEM_TENANT);
+        if (!current.incarnationId().equals(visible.incarnationId()) || current.revision() != visible.revision()) {
             return -1;
         }
-
+        catalogRegistry.tableControl().requireCurrentCatalog(record, OPERATION);
+        var metadata = catalogRegistry.getCatalog(catalogName).getMetadata(session);
+        var tableHandle = metadata.getTableHandle(session, tableName);
+        if (tableHandle == null) return -1;
+        requireAuthority(record, metadata, session, tableHandle);
         Duration ttl = resolveBranchTtl(metadata, session, catalogName, tableName, tableHandle);
-        if (ttl == null) {
-            return -1;
-        }
-
-        return dropExpiredBranches(metadata, session, tableHandle, catalogName, tableName, ttl, now);
+        if (ttl == null) return -1;
+        return dropExpiredBranches(metadata, session, tableHandle, record, tableName, ttl, now, owner);
     }
 
-    private ConnectorTableHandle resolveTableHandle(ConnectorMetadata metadata, ConnectorSession session,
-                                                    String catalogName, SchemaTableName tableName) {
-        try {
-            return metadata.getTableHandle(session, tableName);
-        } catch (Exception e) {
-            LOG.debug("action=skip_table table={}.{} reason={}",
-                    catalogName, tableName, e.getMessage());
-            return null;
-        }
+    private void requireAuthority(TableControlRecord record, ConnectorMetadata metadata, ConnectorSession session,
+                                  ConnectorTableHandle handle) {
+        var identity = metadata.getTableIdentity(session, handle);
+        catalogRegistry.requireVisibleDescriptor(record.catalog(), ControlledTableMaintenance.SYSTEM_TENANT);
+        catalogRegistry.tableControl().requireActiveIdentity(record, identity, OPERATION);
     }
 
     private Duration resolveBranchTtl(ConnectorMetadata metadata, ConnectorSession session,
@@ -199,8 +198,9 @@ public final class BranchTtlCleanupTask implements AutoCloseable {
     }
 
     private int dropExpiredBranches(ConnectorMetadata metadata, ConnectorSession session,
-                                    ConnectorTableHandle tableHandle, String catalogName,
-                                    SchemaTableName tableName, Duration ttl, Instant now) {
+                                    ConnectorTableHandle tableHandle, TableControlRecord record,
+                                    SchemaTableName tableName, Duration ttl, Instant now, long owner) {
+        String catalogName = record.catalog();
         List<SnapshotReference> refs;
         try {
             refs = metadata.listSnapshotReferences(session, tableHandle);
@@ -210,17 +210,19 @@ public final class BranchTtlCleanupTask implements AutoCloseable {
             return 0;
         }
 
+        if (ttl.compareTo(Duration.between(Instant.MIN, now)) >= 0) return 0;
         Instant cutoff = now.minus(ttl);
         int dropped = 0;
         for (SnapshotReference ref : refs) {
             if (!isExpiredBranch(metadata, session, tableName, ref, cutoff)) {
                 continue;
             }
-            ConditionalBranchDropResult result = dropBranch(
-                    metadata, session, tableHandle, catalogName, tableName, ref);
+            if (owner != generation.get()) break;
+            ConditionalBranchDropResult result = dropBranch(metadata, session, dropped == 0 ? tableHandle : null,
+                    record, tableName, ref, ttl, owner);
             if (result == ConditionalBranchDropResult.DROPPED) {
                 dropped++;
-            } else {
+            } else if (result != ConditionalBranchDropResult.RETAINED) {
                 // The table metadata may have changed or the commit outcome may
                 // be unknown. Do not act on further refs from the stale listing.
                 break;
@@ -240,14 +242,31 @@ public final class BranchTtlCleanupTask implements AutoCloseable {
 
     private ConditionalBranchDropResult dropBranch(
             ConnectorMetadata metadata, ConnectorSession session,
-            ConnectorTableHandle tableHandle, String catalogName,
-            SchemaTableName tableName, SnapshotReference ref) {
+            ConnectorTableHandle tableHandle, TableControlRecord record,
+            SchemaTableName tableName, SnapshotReference ref, Duration ttl, long owner) {
+        String catalogName = record.catalog();
         try {
+            // Our preceding commit advanced the metadata pointer. Bind the next CAS only
+            // after rechecking the original retention decision on its new exact base.
+            if (tableHandle == null) {
+                tableHandle = metadata.getTableHandle(session, tableName);
+                if (tableHandle == null || !ttl.equals(
+                        resolveBranchTtl(metadata, session, catalogName, tableName, tableHandle))) {
+                    return ConditionalBranchDropResult.RETRYABLE_CONFLICT;
+                }
+            }
+            requireAuthority(record, metadata, session, tableHandle);
+            if (owner != generation.get()) return ConditionalBranchDropResult.FAILED;
             ConditionalBranchDropResult result = metadata.dropBranchIfSnapshotMatches(
                     session, tableHandle, ref.name(), ref.snapshotId());
             if (result == ConditionalBranchDropResult.DROPPED) {
                 LOG.info("action=branch_ttl_expired catalog={} table={}.{} branch={}",
                         catalogName, tableName.schema(), tableName.table(), ref.name());
+                return result;
+            }
+            if (result == ConditionalBranchDropResult.RETAINED) {
+                LOG.info("action=branch_ttl_retained tableId={} branch={} reason=reference_lifetime",
+                        record.tableId(), ref.name());
                 return result;
             }
             LOG.warn("action=branch_ttl_drop_deferred catalog={} table={}.{} branch={} status={}",
@@ -297,13 +316,17 @@ public final class BranchTtlCleanupTask implements AutoCloseable {
             return null;
         }
 
-        long totalMinutes = parsePart(days, HOURS_PER_DAY * MINUTES_PER_HOUR)
-                + parsePart(hours, MINUTES_PER_HOUR) + parsePart(minutes, 1);
-        return Duration.ofMinutes(totalMinutes);
+        try {
+            long totalMinutes = Math.addExact(parsePart(days, HOURS_PER_DAY * MINUTES_PER_HOUR),
+                    Math.addExact(parsePart(hours, MINUTES_PER_HOUR), parsePart(minutes, 1)));
+            return Duration.ofMinutes(totalMinutes);
+        } catch (ArithmeticException | NumberFormatException invalid) {
+            return null;
+        }
     }
 
     private static long parsePart(String part, long multiplier) {
-        return part != null ? Long.parseLong(part) * multiplier : 0;
+        return part != null ? Math.multiplyExact(Long.parseLong(part), multiplier) : 0;
     }
 
     @Override

@@ -1,4 +1,5 @@
 #include "capabilities/capability/BuiltinFunctionRegistration.h"
+#include "capabilities/capability/FunctionCatalogAssembler.h"
 
 #include "indexing/text/bm25/TextSearchFunctions.h"
 #include "engine/variant/VariantPathExpression.h"
@@ -13,6 +14,7 @@
 namespace pangrova::capability {
 
 void registerBuiltinFunctions() {
+  FunctionCatalogAssembler::installResolutionPolicy();
   facebook::velox::functions::prestosql::registerAllScalarFunctions();
   facebook::velox::aggregate::prestosql::registerAllAggregateFunctions(
       /*prefix=*/"", /*withCompanionFunctions=*/true);

@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.binding;
 
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
+import org.pangrova.coordinator.indexing.read.OfficialRankedReadPlan;
 
 import org.pangrova.planner.api.result.ResultColumnModel;
 
@@ -53,6 +54,14 @@ public final class DAGStagePlanBinder {
         var plan = input.plan();
         var splits = input.fetched().splits();
         var queryContext = input.queryContext();
+        if (plan.stagePlan() instanceof OfficialRankedReadPlan.LiveStage ranked) {
+            if (!input.outputStage() || queryContext == null || queryContext.writeConfig() != null
+                    || !queryContext.retrievalArtifacts().isEmpty() || queryContext.retrievalMerge().isPresent()
+                    || queryContext.rerank().isPresent()) {
+                throw new IllegalStateException("Private ranked read cannot use replacement artifact bindings");
+            }
+            return ranked.bound(input.session(), compiled);
+        }
         BoundExecutionPlan generated;
         if (generatedValueReadResolver == null || splits.isEmpty()) {
             generated = new BoundExecutionPlan(compiled.plan().toByteArray(), List.of());

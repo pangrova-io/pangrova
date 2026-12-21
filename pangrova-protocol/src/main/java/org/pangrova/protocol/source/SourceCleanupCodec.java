@@ -43,7 +43,8 @@ public final class SourceCleanupCodec {
     /** All typed fields are additive; partial typed evidence must not fall back to legacy cleanup. */
     public static boolean isTyped(CleanupSourceObjectsRequest request) {
         return !request.getExactRevisionScopeSha256().isEmpty() || request.getExactRevisionsCount() != 0
-                || request.hasExactReceiptSha256();
+                || request.hasExactReceiptSha256()
+                || request.getObjectsList().stream().anyMatch(object -> object.hasExactRevision());
     }
 
     /** Validates the exact durable typed cleanup batch independently of current storage credentials. */
@@ -59,6 +60,7 @@ public final class SourceCleanupCodec {
         var revisions = new ArrayList<org.pangrova.common.file.ExactObjectRevision>();
         for (int i = 0; i < request.getObjectsCount(); i++) {
             var object = request.getObjects(i);
+            SourceWinnerWireShape.requireLegacy(object);
             var exact = request.getExactRevisions(i);
             if (object.getPurpose() != org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR
                     || !object.getUnknownFields().asMap().isEmpty() || !exact.getUnknownFields().asMap().isEmpty()

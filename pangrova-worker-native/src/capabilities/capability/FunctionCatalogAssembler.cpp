@@ -11,11 +11,28 @@
 
 #include <map>
 #include <stdexcept>
+#include <span>
 #include <string_view>
 
 namespace pangrova::capability {
 namespace {
 using namespace protocol::v2;
+struct NativeSpecialTypes {
+  std::string_view kind(const facebook::velox::TypePtr& type) const {
+    VELOX_CHECK_NOT_NULL(type);
+    return type->kindName();
+  }
+  bool equal(const facebook::velox::TypePtr& left, const facebook::velox::TypePtr& right) const {
+    VELOX_CHECK_NOT_NULL(left);
+    VELOX_CHECK_NOT_NULL(right);
+    return *left == *right;
+  }
+  facebook::velox::TypePtr booleanType() const { return facebook::velox::BOOLEAN(); }
+  facebook::velox::TypePtr row(const std::vector<facebook::velox::TypePtr>& children) const {
+    return facebook::velox::ROW(std::vector<std::string>(children.size(), ""), children);
+  }
+};
+
 using Identity = std::pair<FunctionKind, std::string>;
 using Registrations = std::map<Identity, const RegisteredFunctionContract*>;
 constexpr size_t kMaximumEncodedInventoryBytes = 4 * 1024 * 1024;
@@ -142,6 +159,20 @@ void requireCanonicalEnvelope(const CapabilityInventory& inventory) {
   }
 }
 }  // namespace
+
+void FunctionCatalogAssembler::installResolutionPolicy() {
+  using Registry = FunctionCatalogPublication::Registry;
+  using Type = facebook::velox::TypePtr;
+  Registry::installResolutionPolicy({
+      [](std::span<const Registry::ScalarEntry> entries, const Registry::Binder& binder) {
+        return pangrova::contract::generated::selectExecution<Registry::BoundScalar>(entries, binder);
+      },
+      [](std::string_view program, const std::vector<Type>& arguments, const Type& target) {
+        return pangrova::contract::generated::evaluateSpecialType(
+            program, arguments, target, NativeSpecialTypes{});
+      },
+      []() -> std::string_view { return pangrova::contract::generated::executionSelectionSha256; }});
+}
 
 std::shared_ptr<const FunctionCatalogPublication> FunctionCatalogAssembler::assemble(
     std::shared_ptr<const FunctionCatalogPublication::Registry> registry, CapabilityInventory inventory) {

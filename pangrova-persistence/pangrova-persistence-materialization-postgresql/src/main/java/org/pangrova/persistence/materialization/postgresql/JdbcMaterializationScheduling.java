@@ -8,8 +8,12 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.UUID;
 import org.pangrova.materialization.api.domain.IncarnationId;
+import org.pangrova.materialization.api.domain.InternalNamespace;
+import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
@@ -167,6 +171,11 @@ final class JdbcMaterializationScheduling {
             if (object.isEmpty()) {
                 return false;
             }
+            // Order the dependency observation with upstream publication. Claim admission itself
+            // never owns the registry row; publication and settlement both lock object -> epoch -> schedule.
+            if (settlement instanceof ScheduleSettlement.Success) {
+                lockRegistryEpoch(connection, claim.object().tenant());
+            }
             Optional<Schedule> schedule = lockSchedule(connection, claim.object());
             Instant now = databaseNow(connection);
             if (schedule.isEmpty() || !claim.matchesSchedule(object.orElseThrow(), schedule.orElseThrow(), now)) {
@@ -175,10 +184,75 @@ final class JdbcMaterializationScheduling {
             Schedule current = schedule.orElseThrow();
             Instant completedAt = settlement instanceof ScheduleSettlement.Success
                     ? JdbcMaterializationCommandReceipts.requirePublishedSchedule(connection, claim) : now;
-            JdbcMaterializationWrites.updateSchedule(
-                    connection, settlement.apply(current, completedAt), current.version());
+            var next = settlement.apply(current, completedAt);
+            if (settlement instanceof ScheduleSettlement.Success
+                    && hasUnconsumedDependency(connection, object.orElseThrow())) {
+                next = current.recordSuccessWithPendingDependency(completedAt, now);
+            }
+            JdbcMaterializationWrites.updateSchedule(connection, next, current.version());
             return true;
         });
+    }
+
+    /**
+     * Discover a dependency published while the current downstream lease was active.
+     * Such a publication cannot move the leased deadline, and the new downstream head
+     * may have been planned against the previous upstream table. Use the actual
+     * published physical generation membership instead of wall-clock ordering.
+     */
+    private static boolean hasUnconsumedDependency(Connection connection, MaterializationObject object)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT g.physical_catalog, g.physical_schema, g.physical_table
+                FROM materialization.dependencies d
+                JOIN materialization.objects upstream
+                    ON (upstream.tenant_id, upstream.object_name) = (d.tenant_id, d.upstream_object)
+                JOIN materialization.generations g ON g.generation_id=upstream.published_generation_id
+                WHERE d.tenant_id=? AND d.downstream_object=?
+                    AND d.downstream_definition_revision=? AND d.dependency_kind='DIRECT'
+                    AND upstream.state IN ('ACTIVE','SUSPENDED') AND g.state='PUBLISHED'
+                """)) {
+            JdbcMaterializationRows.bindObjectId(statement, 1, object.id());
+            statement.setLong(3, object.definitionRevision());
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    return false;
+                }
+                var consumed = publishedSources(connection, object);
+                do {
+                    var source = new PhysicalTableRef(
+                            result.getString("physical_catalog"), result.getString("physical_schema"),
+                            result.getString("physical_table"));
+                    if (!consumed.contains(source)) {
+                        return true;
+                    }
+                } while (result.next());
+                return false;
+            }
+        }
+    }
+
+    private static Set<PhysicalTableRef> publishedSources(
+            Connection connection, MaterializationObject object) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT source_vector, source_vector_hash FROM materialization.generations
+                WHERE generation_id=? AND tenant_id=? AND object_name=? AND incarnation_id=? AND state='PUBLISHED'
+                """)) {
+            statement.setObject(1, object.publishedGeneration().orElseThrow().value());
+            JdbcMaterializationRows.bindObjectId(statement, 2, object.id());
+            statement.setObject(4, object.incarnation().value());
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw MaterializationJson.corrupt("published dependency source vector unavailable");
+                }
+                return JdbcMaterializationRows.mapSourceVector(result).snapshots().keySet().stream()
+                        .filter(source -> InternalNamespace.isReservedSchema(
+                                source.schema()))
+                        .map(source -> new PhysicalTableRef(
+                                source.catalog(), source.schema(), source.table()))
+                        .collect(Collectors.toUnmodifiableSet());
+            }
+        }
     }
 
     private static Optional<String> receipt(Connection connection, SchedulingControlCommand command)

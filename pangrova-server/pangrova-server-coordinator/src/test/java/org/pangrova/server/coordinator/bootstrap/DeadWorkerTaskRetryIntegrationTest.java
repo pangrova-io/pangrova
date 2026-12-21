@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+// behaviour: query.stage-retry-ownership
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.testinfra.QueryControlPlaneFixture;

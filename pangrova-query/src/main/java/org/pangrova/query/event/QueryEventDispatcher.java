@@ -3,7 +3,6 @@ package org.pangrova.query.event;
 import org.pangrova.query.api.event.QueryCompletedEvent;
 import org.pangrova.query.api.event.QueryCreatedEvent;
 import org.pangrova.query.api.event.QueryStatistics;
-import org.pangrova.query.api.event.SplitCompletedEvent;
 import org.pangrova.query.api.event.QueryEventListener;
 
 import org.pangrova.query.api.enums.QueryState;
@@ -88,20 +87,6 @@ public final class QueryEventDispatcher {
             } catch (RuntimeException e) {
                 LOG.warn("event=query_event_listener_failed phase=completed listener={} queryId={} error={}",
                         listener.getClass().getName(), event.queryId(), e.getMessage(), e);
-            }
-        }
-    }
-
-    /** Fires {@link QueryEventListener#splitCompleted} on every listener, fault-isolated. */
-    public void fireSplitCompleted(SplitCompletedEvent event) {
-        if (parent != null) parent.fireSplitCompleted(event);
-        for (QueryEventListener listener : listeners) {
-            try {
-                listener.splitCompleted(event);
-            } catch (RuntimeException e) {
-                LOG.warn("event=query_event_listener_failed phase=split_completed listener={} "
-                                + "queryId={} splitId={} error={}",
-                        listener.getClass().getName(), event.queryId(), event.splitId(), e.getMessage(), e);
             }
         }
     }

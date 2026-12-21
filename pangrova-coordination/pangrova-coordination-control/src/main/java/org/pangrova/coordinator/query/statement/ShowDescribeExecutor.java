@@ -176,7 +176,7 @@ public final class ShowDescribeExecutor {
         return tableMeta.typedColumns().stream()
                 .map(col -> TypedRow.builder()
                         .putString("column_name", col.name())
-                        .putString("data_type", col.type().name())
+                        .putString("data_type", declaredType(col))
                         .build())
                 .toList();
     }
@@ -208,6 +208,19 @@ public final class ShowDescribeExecutor {
         return read;
     }
 
+    /**
+     * The type as this engine declares the column: the parameterized declaration when the connector supplies
+     * one, so a client reads {@code DECIMAL(10,2)} and {@code ARRAY(VARCHAR)} rather than {@code DECIMAL} and
+     * {@code ARRAY}, and the canonical type name otherwise.
+     *
+     * <p>Publishing only the unparameterized name forced every client to re-derive the declared domain by
+     * guessing, and a client cannot guess a precision that the declaration no longer carries.</p>
+     */
+    private static String declaredType(ConnectorTableMetadata.Column column) {
+        org.pangrova.types.Type declared = column.parameterizedType();
+        return declared == null ? column.type().name() : declared.getDisplayName();
+    }
+
     private static void requireDescribeRelation(ConnectorTableMetadata metadata, SchemaTableName relation) {
         if (!metadata.table().equals(relation)) {
             throw new IllegalStateException("DESCRIBE declaration resolved another relation");
@@ -236,8 +249,9 @@ public final class ShowDescribeExecutor {
         return tableMeta.typedColumns().stream().map(column -> {
             var mode = storage.get(column.name());
             return TypedRow.builder().putString("column_name", column.name())
-                    .putString("data_type", column.type().name())
-                    .putString("file_storage", mode == null ? null : mode.name()).build();
+                    .putString("data_type", declaredType(column))
+                    .putString("file_storage", mode == null ? null : mode.name())
+                    .putString("write_default", ColumnDefaultDisplay.value(column)).build();
         }).toList();
     }
 

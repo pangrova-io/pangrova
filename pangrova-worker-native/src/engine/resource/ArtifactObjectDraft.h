@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <iosfwd>
 #include <span>
 #include <string>
@@ -21,7 +22,13 @@ class ArtifactObjectDraft final {
   // Inspect the already opened spool with caller-owned bounded scratch. Keep
   // that same stream for the actual transfer; never reopen a filename.
   static ArtifactObjectDraft inspect(std::istream& source, std::string_view stagingUri,
-      std::string_view role, std::span<char> scratch);
+      std::string_view role, std::span<char> scratch, const std::function<void()>& checkpoint = {});
+
+  // Keep an SDK-authored immutable name (for example a Lance fragment). The
+  // caller owns the original reservation; this local check grants no I/O.
+  static ArtifactObjectDraft inspectReserved(std::istream& source, std::string exactUri,
+      const FileContentIdentity& expected, std::span<char> scratch,
+      const std::function<void()>& checkpoint);
 
   const std::string& uri() const noexcept { return uri_; }
   const FileContentIdentity& content() const noexcept { return content_; }

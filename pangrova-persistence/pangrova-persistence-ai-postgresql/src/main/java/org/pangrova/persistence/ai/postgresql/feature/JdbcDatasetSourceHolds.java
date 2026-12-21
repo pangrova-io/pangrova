@@ -8,6 +8,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
@@ -75,6 +77,33 @@ final class JdbcDatasetSourceHolds {
                 if (members.isEmpty()) throw new IllegalStateException("Dataset has no enrolled source holds");
                 return List.copyOf(members);
             }
+        }
+    }
+
+    /**
+     * Bind and re-open an ordered result against every enrolled immutable input, not just the
+     * primary lookup key. A retired export keeps its identities after its source pins drain.
+     * Both paths hold the parent lifecycle lock; child transitions acquire that lock first.
+     */
+    static void requireExportInputs(Connection connection, Version version, GenerationDependencySet dependencies,
+            boolean requirePinned) throws SQLException {
+        var definition = version.definition();
+        var inputs = dependencies.tabularInputs().orElseThrow(
+                () -> new IllegalStateException("Training Dataset export has no ordered input commitment"));
+        if (definition.strategy() != TrainingDatasetReadStrategy.MATERIALIZED
+                || !definition.outputSchemaSha256().equals(inputs.outputSchemaSha256())) {
+            throw new IllegalStateException("Training Dataset export schema differs from its definition");
+        }
+        var members = find(connection, definition.key());
+        var enrolled = members.stream().map(SourceHoldStatus::hold).toList();
+        var canonical = DatasetSourceHold.validate(enrolled, definition, inputs.snapshots());
+        if (!enrolled.equals(canonical)) {
+            throw new IllegalStateException("Training Dataset export source ordinals differ from its definition");
+        }
+        DatasetSourceHold.requireAuthority(canonical, definition, version.intent().orElseThrow());
+        if (requirePinned && (version.pinState() != TrainingDatasetPinState.PINNED
+                || members.stream().anyMatch(member -> member.state() != TrainingDatasetPinState.PINNED))) {
+            throw new IllegalStateException("Training Dataset export requires every enrolled source pin");
         }
     }
 

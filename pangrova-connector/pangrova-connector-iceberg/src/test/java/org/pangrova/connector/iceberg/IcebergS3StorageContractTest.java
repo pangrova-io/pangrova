@@ -20,29 +20,31 @@ class IcebergS3StorageContractTest {
 
     @Test
     void acceptsOnlyExactWarehouseChildrenAndDirectoryBoundaries() {
-        assertThat(IcebergS3Storage.requireObject(ROOT, ROOT + "/index/a")).isEqualTo(ROOT + "/index/a");
-        assertThat(IcebergS3Storage.requireDirectory(ROOT, ROOT + "/index")).isEqualTo(ROOT + "/index/");
-        assertThat(IcebergS3Storage.requireDirectory(ROOT, ROOT)).isEqualTo(ROOT + "/");
-        for (String bad : List.of("s3://other/warehouse/a", "s3://bucket/warehouse-sibling/a",
-                ROOT + "/a/../b", ROOT + "/a%2fb", ROOT + "/a?x=b", ROOT + "/a//b", ROOT)) {
-            assertThatThrownBy(() -> IcebergS3Storage.requireObject(ROOT, bad)).isInstanceOf(IllegalArgumentException.class);
+        try (var io = IcebergScopedFileIO.create(CONFIG)) {
+            assertThat(io.newInputFile(ROOT + "/index/a").location()).isEqualTo(ROOT + "/index/a");
+            assertThat(io.listPrefix(ROOT + "/index")).isNotNull();
+            assertThat(io.listPrefix(ROOT)).isNotNull();
+            for (String bad : List.of("s3://other/warehouse/a", "s3://bucket/warehouse-sibling/a",
+                    ROOT + "/a/../b", ROOT + "/a%2fb", ROOT + "/a?x=b", ROOT + "/a//b", ROOT)) {
+                assertThatThrownBy(() -> io.newInputFile(bad)).isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThatThrownBy(() -> io.listPrefix(ROOT + "-sibling"))
+                    .isInstanceOf(IllegalArgumentException.class);
         }
-        assertThatThrownBy(() -> IcebergS3Storage.requireDirectory(ROOT, ROOT + "-sibling"))
-                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
     void requiresExplicitCredentialsAndCannotSelectAmbientSdkOrOtherCatalog() {
-        assertThatCode(() -> IcebergS3Storage.validate(CONFIG)).doesNotThrowAnyException();
+        assertThatCode(() -> IcebergScopedFileIO.validate(CONFIG)).doesNotThrowAnyException();
         var alternate = new HashMap<>(CONFIG);
         alternate.put("io-impl", "org.apache.iceberg.aws.s3.S3FileIO");
-        assertThatThrownBy(() -> IcebergS3Storage.validate(alternate)).hasMessageContaining("only native.storage");
+        assertThatThrownBy(() -> IcebergScopedFileIO.validate(alternate)).hasMessageContaining("only native.storage");
         alternate.remove("io-impl");
         alternate.put("type", "rest");
-        assertThatThrownBy(() -> IcebergS3Storage.validate(alternate)).hasMessageContaining("JDBC");
+        assertThatThrownBy(() -> IcebergScopedFileIO.validate(alternate)).hasMessageContaining("JDBC");
         alternate.put("type", "jdbc");
         alternate.remove("native.storage.s3.secret-key");
-        assertThatThrownBy(() -> IcebergS3Storage.validate(alternate)).hasMessageContaining("secret-key");
+        assertThatThrownBy(() -> IcebergScopedFileIO.validate(alternate)).hasMessageContaining("secret-key");
     }
 
     @Test
@@ -51,6 +53,7 @@ class IcebergS3StorageContractTest {
         var cycle = new java.util.concurrent.atomic.AtomicBoolean();
         var emptyFirst = new java.util.concurrent.atomic.AtomicBoolean();
         var logicalDelete = new java.util.concurrent.atomic.AtomicReference<String>();
+        var bulkDelete = new java.util.concurrent.atomic.AtomicReference<String>();
         var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("localhost", 0), 0);
         server.createContext("/", exchange -> {
             try (exchange) {
@@ -58,6 +61,18 @@ class IcebergS3StorageContractTest {
                 if ("DELETE".equals(exchange.getRequestMethod())) {
                     logicalDelete.set(exchange.getRequestURI().toString());
                     exchange.sendResponseHeaders(204, -1);
+                    return;
+                }
+                if ("POST".equals(exchange.getRequestMethod()) && query != null && query.contains("delete")) {
+                    bulkDelete.set(new String(exchange.getRequestBody().readAllBytes(),
+                            java.nio.charset.StandardCharsets.UTF_8));
+                    byte[] response = ("<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                            + "<Deleted><Key>warehouse/index/a</Key></Deleted>"
+                            + "<Deleted><Key>warehouse/index/b</Key></Deleted></DeleteResult>")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type", "application/xml");
+                    exchange.sendResponseHeaders(200, response.length);
+                    exchange.getResponseBody().write(response);
                     return;
                 }
                 requests.add(exchange.getRequestHeaders().getFirst("Authorization") + " " + query);
@@ -83,7 +98,10 @@ class IcebergS3StorageContractTest {
         var config = new HashMap<>(CONFIG);
         config.put("native.storage.s3.endpoint", "http://localhost:" + server.getAddress().getPort());
         config.put("native.storage.s3.tls-enabled", "false");
-        try (var io = IcebergS3Storage.create(config)) {
+        try (var io = IcebergScopedFileIO.create(config)) {
+            assertThat(io.properties()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "s3.crt.enabled", "false", "s3.analytics-accelerator.enabled", "false"));
+            io.initialize(Map.of());
             assertThatThrownBy(() -> io.deletePrefix(ROOT)).hasMessageContaining("entire catalog warehouse");
             assertThat(requests).isEmpty();
             assertThat(java.util.stream.StreamSupport.stream(
@@ -96,6 +114,10 @@ class IcebergS3StorageContractTest {
             var deleted = java.net.URI.create(logicalDelete.get());
             assertThat(deleted.getPath()).isEqualTo("/bucket/warehouse/index/a");
             assertThat(deleted.getQuery() == null || !deleted.getQuery().contains("versionId")).isTrue();
+            assertThat(requests).hasSize(2);
+            io.deleteFiles(List.of(ROOT + "/index/a", ROOT + "/index/b"));
+            assertThat(bulkDelete.get()).contains("warehouse/index/a", "warehouse/index/b")
+                    .doesNotContain("VersionId");
             assertThat(requests).hasSize(2);
 
             emptyFirst.set(true);

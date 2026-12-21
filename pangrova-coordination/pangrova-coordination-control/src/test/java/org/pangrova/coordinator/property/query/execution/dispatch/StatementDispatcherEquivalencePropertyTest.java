@@ -87,13 +87,14 @@ class StatementDispatcherEquivalencePropertyTest {
         return Arbitraries.of(
                 new StatementWithExpected(
                         new CreateTableStatement(TABLE_ID, List.of(), false,
-                                List.of(), List.of(), Optional.empty(), Map.of()),
+                                List.of(), List.of(), List.of(), false, Optional.empty(), Map.of()),
                         StatementCategory.DDL),
                 new StatementWithExpected(
                         new DropTableStatement(TABLE_ID, false),
                         StatementCategory.DDL),
                 new StatementWithExpected(
-                        new AlterTableStatement.AddColumn(TABLE_ID, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING")),
+                        new AlterTableStatement.AddColumn(TABLE_ID, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING"),
+                                Optional.empty(), Optional.empty()),
                         StatementCategory.DDL),
                 new StatementWithExpected(
                         new AlterTableStatement.DropColumn(TABLE_ID, "col"),
@@ -111,7 +112,7 @@ class StatementDispatcherEquivalencePropertyTest {
                         new InsertStatement(TABLE_ID, Optional.empty(), List.of()),
                         StatementCategory.DML),
                 new StatementWithExpected(
-                        new InsertOverwriteStatement(TABLE_ID, Optional.empty(), List.of()),
+                        new InsertOverwriteStatement(TABLE_ID, Optional.empty(), Optional.empty(), List.of()),
                         StatementCategory.DML));
     }
 

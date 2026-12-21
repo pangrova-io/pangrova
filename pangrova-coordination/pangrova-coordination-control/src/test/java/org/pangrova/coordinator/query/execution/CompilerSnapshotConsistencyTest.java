@@ -113,7 +113,10 @@ class CompilerSnapshotConsistencyTest {
 
         QueryStateMachine sm = new QueryStateMachine();
         QuerySession session = new QuerySession(
-                "snap-2", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "snap-2", Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         // Execute a query — compiler V1 is captured once and used for both
         // compile (compileAndApplyPolicies) and serialize (convertValidateAndSerializeWithRetry)

@@ -6,16 +6,18 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 
-import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.DigestOutputStream;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -212,19 +214,21 @@ public final class StageImportRows {
         var sql = new StringBuilder("INSERT INTO ").append(identifier(target.catalog())).append('.')
                 .append(identifier(target.schema())).append('.').append(identifier(target.table()))
                 .append(" (").append(identifier(target.fileColumn())).append(") VALUES ");
-        try (var bytes = new ByteArrayOutputStream(); var digest = new DataOutputStream(bytes)) {
-            digest.writeInt(1);
-            digest.writeInt(manifest.sources().size());
+        var digest = Sha256Digests.sha256();
+        // Feed the existing framed receipt directly into SHA-256 instead of retaining a second copy of every row.
+        try (var framed = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
+            framed.writeInt(1);
+            framed.writeInt(manifest.sources().size());
             for (var source : manifest.sources()) {
                 var row = bySource.get(source.sha256());
                 if (row == null) throw new IllegalArgumentException("Stage row emission lacks an exact source");
                 String createdAt = CREATED_AT.format(row.createdAt());
-                text(digest, row.sourceSha256());
-                text(digest, row.uri());
-                text(digest, row.mimeType());
-                digest.writeLong(row.sizeBytes());
-                text(digest, row.checksum());
-                text(digest, createdAt);
+                text(framed, row.sourceSha256());
+                text(framed, row.uri());
+                text(framed, row.mimeType());
+                framed.writeLong(row.sizeBytes());
+                text(framed, row.checksum());
+                text(framed, createdAt);
                 if (!rows.isEmpty()) sql.append(',');
                 rows.add(row);
                 sql.append("(STRUCT(").append(literal(row.uri())).append(',')
@@ -233,11 +237,12 @@ public final class StageImportRows {
                         .append(literal(createdAt)).append("))");
             }
             String rendered = sql.toString();
-            if (rendered.getBytes(StandardCharsets.UTF_8).length > MAX_SQL_BYTES) {
+            byte[] sqlUtf8 = rendered.getBytes(StandardCharsets.UTF_8);
+            if (sqlUtf8.length > MAX_SQL_BYTES) {
                 throw new IllegalArgumentException("Stage child SQL exceeds the bounded submission size");
             }
             return new Plan(childExecutionId(manifest.importId()), rendered,
-                    Sha256Digests.sha256Hex(bytes.toByteArray()), Sha256Digests.sha256Hex(rendered), rows);
+                    HexFormat.of().formatHex(digest.digest()), Sha256Digests.sha256Hex(sqlUtf8), rows);
         } catch (IOException impossible) {
             throw new IllegalStateException("Cannot render Stage row manifest", impossible);
         }

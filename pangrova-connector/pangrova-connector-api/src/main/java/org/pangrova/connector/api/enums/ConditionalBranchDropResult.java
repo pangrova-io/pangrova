@@ -6,6 +6,8 @@ import org.pangrova.common.api.annotation.Experimental;
 @Experimental
 public enum ConditionalBranchDropResult {
     DROPPED,
+    /** The checked branch still has an unexpired explicit reference lifetime. No commit was attempted. */
+    RETAINED,
     REF_CHANGED,
     RETRYABLE_CONFLICT,
     COMMIT_STATE_UNKNOWN,

@@ -4,7 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import jakarta.ws.rs.core.Response;
 import org.pangrova.common.client.constants.ApiVersion;
-import org.pangrova.protocol.rest.version.ServerInfo;
+import org.pangrova.common.client.metadata.ServerInfo;
 import org.junit.jupiter.api.Test;
 
 /**

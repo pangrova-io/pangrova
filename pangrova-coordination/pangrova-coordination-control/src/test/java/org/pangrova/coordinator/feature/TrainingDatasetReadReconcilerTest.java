@@ -20,7 +20,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.function.Consumer;
 
@@ -36,10 +37,13 @@ class TrainingDatasetReadReconcilerTest {
     private static final String MANIFEST = "a".repeat(64);
     private static final Key KEY = new Key(new TrainingDatasetId("tenant", "cat", "db", "dataset"), 1L);
 
-    private final ConcurrentMap<String, Pending> pending = new ConcurrentSkipListMap<>();
+    private final ConcurrentNavigableMap<String, Pending> pending = new ConcurrentSkipListMap<>();
+    private TrainingDatasetReadReconciler reconciler =
+            new TrainingDatasetReadReconciler(TrainingDatasetLifecycleStore.MAX_READ_LOOKUPS, Long.MAX_VALUE, () -> 0);
     private final Store store = new Store();
     private final Set<String> retired = new HashSet<>();
     private final List<String> cancelled = new ArrayList<>();
+    private final List<ReadLease> observedClosing = new ArrayList<>();
     private final Map<String, RuntimeException> cancelFailures = new HashMap<>();
 
     /** A local registration is identity-based; two entries may contain the same request. */
@@ -68,12 +72,17 @@ class TrainingDatasetReadReconcilerTest {
     }
 
     private void poll() {
-        TrainingDatasetReadReconciler.poll(pending, entry -> entry.request, store.api(),
-                retired::contains, readId -> {
-                    var failure = cancelFailures.get(readId);
-                    if (failure != null) throw failure;
-                    cancelled.add(readId);
+        reconciler.poll(pending, entry -> entry.request, store.api(),
+                retired::contains, this::cancel, lease -> {
+                    observedClosing.add(lease);
+                    cancel(lease.request().readId());
                 }, CLOCK);
+    }
+
+    private void cancel(String readId) {
+        var failure = cancelFailures.get(readId);
+        if (failure != null) throw failure;
+        cancelled.add(readId);
     }
 
     @Test
@@ -146,6 +155,7 @@ class TrainingDatasetReadReconcilerTest {
         poll();
 
         assertEquals(List.of("b-expired", "c-closing"), cancelled);
+        assertEquals(List.of(store.leases.get("c-closing")), observedClosing);
         assertEquals(List.of("d-unproved", "e-proved"), store.reconciled);
         assertEquals(Set.of("a-active", "b-expired", "c-closing", "d-unproved", "g-replaced"),
                 pending.keySet());
@@ -170,6 +180,121 @@ class TrainingDatasetReadReconcilerTest {
         assertEquals(1, store.recoveryCalls);
     }
 
+    @Test
+    void boundedPagesRotateAcrossLiveReadersWithoutRestartingAtTheFirstKey() {
+        reconciler = new TrainingDatasetReadReconciler(3, Long.MAX_VALUE, () -> 0);
+        for (int i = 0; i < 8; i++) {
+            add("read-" + i, TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60),
+                    TrainingDatasetReadState.ACTIVE);
+        }
+        for (int i = 0; i < 3; i++) poll();
+        assertEquals(List.of("read-0", "read-1", "read-2", "read-3", "read-4", "read-5", "read-6", "read-7"),
+                store.lookups);
+        assertEquals(List.of(3, 3, 2), store.batches);
+        assertEquals(3, store.recoveryCalls);
+        poll();
+        assertEquals(List.of("read-0", "read-1", "read-2"), store.lookups.subList(8, 11));
+    }
+
+    @Test
+    void liveSweepHighKeyIsFrozenDespiteLaterAdmissions() {
+        reconciler = new TrainingDatasetReadReconciler(2, Long.MAX_VALUE, () -> 0);
+        for (String readId : List.of("a", "b", "c")) {
+            add(readId, TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        }
+        poll();
+        add("d", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        poll();
+        assertEquals(List.of("a", "b", "c"), store.lookups);
+        poll();
+        assertEquals(List.of("a", "b", "c", "a", "b"), store.lookups);
+        poll();
+        assertEquals(List.of("a", "b", "c", "a", "b", "c", "d"), store.lookups);
+    }
+
+    @Test
+    void softTimeBudgetAdvancesOnlyActuallyReconciledReads() {
+        var nanos = new AtomicLong();
+        reconciler = new TrainingDatasetReadReconciler(5, 10, nanos::get);
+        for (int i = 0; i < 4; i++) {
+            add("read-" + i, TrainingDatasetReadStrategy.SNAPSHOT, NOW.minusSeconds(1),
+                    TrainingDatasetReadState.CLOSING);
+        }
+        // A full batch observation can take longer than the maintenance interval.
+        // At least one read progresses; each skipped key is revisited next time.
+        store.onBatch = () -> nanos.addAndGet(11);
+        for (int i = 0; i < 4; i++) poll();
+        assertEquals(List.of("read-0", "read-1", "read-2", "read-3"), cancelled);
+        assertEquals(List.of(4, 3, 2, 1), store.batches);
+        assertEquals(4, store.recoveryCalls);
+    }
+
+    @Test
+    void largeReaderCohortUsesBoundedBatchQueriesInsteadOfPerReadLookups() {
+        for (int i = 0; i < 1000; i++) {
+            add(String.format(java.util.Locale.ROOT, "read-%04d", i), TrainingDatasetReadStrategy.SNAPSHOT,
+                    NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        }
+        for (int i = 0; i < 4; i++) poll();
+        assertEquals(List.of(256, 256, 256, 232), store.batches);
+        assertEquals(1000, new HashSet<>(store.lookups).size());
+        assertEquals(0, store.singleLookups);
+        assertEquals(4, store.recoveryCalls);
+    }
+
+    @Test
+    void durableExpiryProgressesAfterLossOfAllLocalRegistrations() {
+        var first = add("first-expired", TrainingDatasetReadStrategy.MATERIALIZED, NOW,
+                TrainingDatasetReadState.ACTIVE);
+        var second = add("second-expired", TrainingDatasetReadStrategy.SNAPSHOT, NOW,
+                TrainingDatasetReadState.PREPARING);
+        pending.clear(); // a fresh coordinator knows neither local owner
+        store.expired = List.of(TrainingDatasetLifecycleStore.ReadIdentity.of(first.request),
+                TrainingDatasetLifecycleStore.ReadIdentity.of(second.request));
+
+        poll();
+
+        assertEquals(List.of("first-expired", "second-expired"), cancelled);
+        assertTrue(pending.isEmpty());
+        assertEquals(1, store.expiryCalls);
+        assertEquals(1, store.recoveryCalls);
+        assertEquals(TrainingDatasetReadState.CLOSING, store.leases.get("first-expired").state());
+        assertEquals(TrainingDatasetReadState.CLOSING, store.leases.get("second-expired").state());
+        poll();
+        assertEquals(List.of("first-expired", "second-expired", "first-expired", "second-expired"), cancelled);
+        // Only independently observed terminal drain removes durable close work.
+        store.leases.put("first-expired", lease(first.request, TrainingDatasetReadState.DRAINED));
+        store.leases.put("second-expired", lease(second.request, TrainingDatasetReadState.DRAINED));
+        poll();
+        assertEquals(4, cancelled.size());
+    }
+
+    @Test
+    void persistedClosingReadsContinueAcrossPagesAndRetryAfterOrdinaryCancellationFailure() {
+        for (int i = 0; i < 40; i++) {
+            add(String.format(java.util.Locale.ROOT, "closing-%02d", i),
+                    TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
+        }
+        pending.clear();
+        cancelFailures.put("closing-00", new IllegalStateException("temporary cancellation transport failure"));
+        assertThrows(IllegalStateException.class, this::poll);
+        assertEquals(31, cancelled.size());
+        assertEquals("closing-01", cancelled.get(0));
+        assertEquals("closing-31", cancelled.get(30));
+        poll();
+        assertEquals(39, cancelled.size());
+        assertEquals("closing-39", cancelled.get(38));
+
+        // A new sweep reopens the original durable intent even without the old local registration.
+        cancelFailures.clear();
+        poll();
+        assertEquals("closing-00", cancelled.get(39));
+        assertEquals(3, store.recoveryCalls);
+        assertTrue(pending.isEmpty());
+        assertEquals(40, store.leases.values().stream()
+                .filter(value -> value.state() == TrainingDatasetReadState.CLOSING).count());
+    }
+
     /**
      * Deterministic in-memory adapter of the real lifecycle SPI. Unexpected
      * operations (including recordDrained) fail: polling owns no drain authority.
@@ -180,17 +305,43 @@ class TrainingDatasetReadReconcilerTest {
         private final Map<String, RuntimeException> reconcileFailures = new HashMap<>();
         private final Set<String> provenRetired = new HashSet<>();
         private final List<String> lookups = new ArrayList<>();
+        private final List<Integer> batches = new ArrayList<>();
+        private int singleLookups;
+        private Runnable onBatch = () -> { };
         private final List<String> reconciled = new ArrayList<>();
         private Consumer<String> beforeLookup = ignored -> { };
         private RuntimeException recoveryFailure;
         private int recoveryCalls;
+        private int expiryCalls;
+        private List<TrainingDatasetLifecycleStore.ReadIdentity> expired = List.of();
 
         TrainingDatasetLifecycleStore api() {
             return (TrainingDatasetLifecycleStore) Proxy.newProxyInstance(
                     TrainingDatasetLifecycleStore.class.getClassLoader(),
                     new Class<?>[]{TrainingDatasetLifecycleStore.class}, (proxy, method, args) ->
                     switch (method.getName()) {
+                        case "findReads" -> {
+                            @SuppressWarnings("unchecked")
+                            var identities = (List<TrainingDatasetLifecycleStore.ReadIdentity>) args[0];
+                            batches.add(identities.size());
+                            onBatch.run();
+                            for (var identity : identities) {
+                                var failure = lookupFailures.get(identity.readId());
+                                if (failure != null) throw failure;
+                            }
+                            var result = new HashMap<TrainingDatasetLifecycleStore.ReadIdentity, ReadLease>();
+                            for (var identity : identities) {
+                                assertEquals("tenant", identity.tenantId());
+                                String readId = identity.readId();
+                                lookups.add(readId);
+                                beforeLookup.accept(readId);
+                                var lease = leases.get(readId);
+                                if (lease != null) result.put(identity, lease);
+                            }
+                            yield Map.copyOf(result);
+                        }
                         case "findRead" -> {
+                            singleLookups++;
                             assertEquals("tenant", args[0]);
                             String readId = (String) args[1];
                             lookups.add(readId);
@@ -207,6 +358,42 @@ class TrainingDatasetReadReconcilerTest {
                             var failure = reconcileFailures.get(request.readId());
                             if (failure != null) throw failure;
                             yield provenRetired.contains(request.readId());
+                        }
+                        case "requestExpiredDataReads" -> {
+                            assertEquals(32, args[0]);
+                            assertEquals(NOW, args[1]);
+                            expiryCalls++;
+                            var closed = expired;
+                            for (var identity : closed) {
+                                var read = leases.get(identity.readId());
+                                leases.put(identity.readId(), lease(read.request(), TrainingDatasetReadState.CLOSING));
+                            }
+                            expired = List.of();
+                            yield closed;
+                        }
+                        case "closingDataReads" -> {
+                            assertEquals(32, args[1]);
+                            @SuppressWarnings("unchecked")
+                            var cursor = (Optional<TrainingDatasetLifecycleStore.ClosingReadCursor>) args[0];
+                            var closing = leases.values().stream().filter(read ->
+                                    read.state() == TrainingDatasetReadState.CLOSING)
+                                    .map(read -> TrainingDatasetLifecycleStore.ReadIdentity.of(read.request()))
+                                    .sorted(java.util.Comparator.comparing(
+                                            TrainingDatasetLifecycleStore.ReadIdentity::readId)).toList();
+                            if (closing.isEmpty()) {
+                                yield new TrainingDatasetLifecycleStore.ClosingReadPage(
+                                        List.of(), Optional.empty());
+                            }
+                            var through = cursor.map(TrainingDatasetLifecycleStore.ClosingReadCursor::through)
+                                    .orElse(closing.get(closing.size() - 1));
+                            var page = closing.stream().filter(read -> read.readId().compareTo(through.readId()) <= 0
+                                    && cursor.map(value -> read.readId().compareTo(value.after().readId()) > 0)
+                                            .orElse(true)).limit(32).toList();
+                            var next = page.size() == 32 && !page.get(page.size() - 1).equals(through)
+                                    ? Optional.of(new TrainingDatasetLifecycleStore.ClosingReadCursor(
+                                            page.get(page.size() - 1), through))
+                                    : Optional.<TrainingDatasetLifecycleStore.ClosingReadCursor>empty();
+                            yield new TrainingDatasetLifecycleStore.ClosingReadPage(page, next);
                         }
                         case "reconcileRetiredSnapshotReads" -> {
                             assertEquals(32, args[0]);

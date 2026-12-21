@@ -74,13 +74,6 @@ class TaskSchedulerPoolSelectionTest {
     }
 
     private static WorkerInfo worker(String id, String resourcePoolId, MemoryPressure pressure) {
-        return new WorkerInfo(
-                id, "host-" + id, 8080, 9090, 0,
-                HealthState.ACTIVE, pressure,
-                0.1, 0, 8L * 1024 * 1024 * 1024,
-                Instant.now(), 1.0, resourcePoolId, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
+        return new WorkerInfo(id, "host-" + id, 8080, 9090, 0, HealthState.ACTIVE, pressure, 0.1, 0, 8L * 1024 * 1024 * 1024, Instant.now(), 1.0, resourcePoolId, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
     }
 }

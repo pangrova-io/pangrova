@@ -28,7 +28,7 @@ index artifact and actual query plan. See the
 | [`R_TREE`](spatial.md) | Spatial | Bounding-box and geospatial predicates |
 | [`VECTOR`](vector.md) | Vector | Approximate nearest neighbor (ANN) search |
 
-The Native scalar hint path consumes eligible BLOOM_FILTER and BTREE whole-file hints. Other scalar families have JVM strategies; build success is not proof of Native indexed execution. Full-text and vector retrieval require separate plan and generation bindings.
+Workers can use BLOOM_FILTER, NGRAM_BLOOM_FILTER, BITMAP, HASH and BTREE hints to exclude whole files. Check the native split counters to verify pruning. Full-text and vector retrieval require separate plan and generation bindings.
 
 ## CREATE INDEX
 
@@ -62,6 +62,20 @@ DROP INDEX IF EXISTS idx_events_user ON prod.analytics.events;
 ```sql
 ALTER INDEX idx_orders_status ON prod.analytics.orders REBUILD;
 ```
+
+The plain form addresses the descriptor registered in Pangrova. To rebuild
+an invalidated, format-owned Lance B-tree, specify both options explicitly.
+
+```sql
+ALTER INDEX by_id ON lake.default.records REBUILD
+WITH ('storage'='format', 'snapshot'='3');
+```
+
+The format form uses the current snapshot that invalidated this exact index
+and rebuilds all eligible rows. A same-named descriptor in the other namespace
+is never selected. The command rejects missing, duplicate or extra options.
+See [Lance B-tree invalidation](../getting-started/connectors/lance.md#rewriting-rows-after-a-b-tree-build)
+for snapshot and authorization requirements.
 
 ## SHOW INDEXES
 
@@ -131,7 +145,10 @@ does not establish object health, query latency or ANN Recall@K.
 
 ## Result and error contracts
 
-- `CREATE INDEX` and `ALTER INDEX ... REBUILD` return one row with `index_id`
+- Format-owned builds and rebuilds return `index_name`, `state`,
+  `source_snapshot` and `published_snapshot` after publication. A successful
+  rebuild reports `PUBLISHED` and advances the table version by one.
+- Descriptor `CREATE INDEX` and `ALTER INDEX ... REBUILD` return one row with `index_id`
   and `state`. The state describes the accepted descriptor transition, not build
   completion.
 - `CREATE INDEX IF NOT EXISTS` returns the existing descriptor's real `index_id`

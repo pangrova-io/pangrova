@@ -3,6 +3,7 @@ package org.pangrova.worker.copy;
 import org.pangrova.worker.exception.CopySourceReadRejectedException;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 
@@ -120,6 +121,7 @@ public final class CopySourceReadClient {
         var responseBytes = new BoundedResponse();
         try {
             HttpRequest request = HttpRequest.newBuilder(uri).timeout(requestTimeout)
+                    .header(ApiVersion.HEADER_NAME, Integer.toString(ApiVersion.CURRENT))
                     .header("Authorization", "Bearer " + internalAuthSecret)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofByteArray(mapper.writeValueAsBytes(body)))

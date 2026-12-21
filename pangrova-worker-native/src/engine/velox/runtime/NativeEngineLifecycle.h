@@ -20,6 +20,8 @@
 
 #include <jni.h>
 
+#include "engine/resource/WorkerCacheDirectory.h"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -41,6 +43,7 @@ class SsdCache;
 
 namespace pangrova::velox {
 class VeloxMemoryGovernor;
+class PangrovaVeloxConnector;
 }  // namespace pangrova::velox
 
 namespace pangrova::udf {
@@ -86,6 +89,17 @@ class NativeEngineLifecycle {
   void initialize(const NativeRuntimeConfig& config,
                   JNIEnv* env, jobject allocationListener, ExecutorDrain drain);
   void initialize(const NativeRuntimeConfig& config, ExecutorDrain drain);
+  // JNI callers retain the current incarnation for the full operation.
+  // Executor and Flight owners have their own drain after this boundary.
+  class RuntimeCall final {
+   public:
+    RuntimeCall();
+    ~RuntimeCall();
+    RuntimeCall(const RuntimeCall&) = delete;
+    RuntimeCall& operator=(const RuntimeCall&) = delete;
+  };
+
+  void beginDrain();
   void shutdown(ExecutorDrain drain);
   void finalizeProcess();
   bool isInitialized() const;
@@ -111,9 +125,14 @@ class NativeEngineLifecycle {
   void registerVeloxFileSystems(const NativeRuntimeConfig& config);
   void registerVeloxConnector(const NativeRuntimeConfig& config);
   void initAsyncDataCache(const NativeRuntimeConfig& config);
+  void fenceCalls();
   void shutdownInternal(FunctionRetirement& retirement, ExecutorDrain drain);
 
   mutable std::mutex mutex_;
+  // Accessors reject new borrowers before the transition owner joins any
+  // executor. Completion callbacks never need the transition lock.
+  mutable std::mutex access_mutex_;
+  size_t active_calls_{0};
   std::atomic<bool> initialized_{false};
   bool process_finalized_{false};
 
@@ -130,9 +149,11 @@ class NativeEngineLifecycle {
   // base, or its timers and other exchange reads cannot make progress.
   std::shared_ptr<folly::CPUThreadPoolExecutor> blocking_io_executor_;
 
-  bool velox_connector_registered_ = false;
-  bool dwio_factories_registered_ = false;
+  std::shared_ptr<pangrova::velox::PangrovaVeloxConnector> connector_;
+  bool draining_{false};
 
+  std::unique_ptr<pangrova::resource::WorkerCacheDirectory> ssd_directory_;
+  std::unique_ptr<folly::CPUThreadPoolExecutor> ssd_executor_;
   facebook::velox::cache::AsyncDataCache* async_data_cache_ = nullptr;
   std::shared_ptr<facebook::velox::cache::AsyncDataCache> async_data_cache_holder_;
   std::unique_ptr<facebook::velox::cache::SsdCache> ssd_cache_;

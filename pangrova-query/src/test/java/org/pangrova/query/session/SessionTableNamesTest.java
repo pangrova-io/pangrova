@@ -41,7 +41,10 @@ class SessionTableNamesTest {
     }
 
     private static QuerySession session(Map<String, String> properties) {
-        return new QuerySession("q", properties, null, null, Optional.empty(), new FixtureTrace());
+        return new QuerySession("q", properties, null, null, Optional.empty(), new FixtureTrace(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     /** The target binding test does not exercise telemetry recording or claim authenticated identity. */

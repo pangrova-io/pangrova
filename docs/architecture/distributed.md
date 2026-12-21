@@ -33,6 +33,11 @@ mean the write committed and requires authoritative confirmation. HA startup fai
 local scheduling; demotion precedes remote release, and close attempts all cleanup stages while
 preserving failures. Singleton maintenance uses its separate lease lifecycle.
 
+When a Coordinator restarts under the same ID, the backend can return its previous
+leader epoch with very little time left. Before announcing leadership or starting
+singleton work, the Coordinator renews that exact epoch for a full lease interval.
+If the lease has expired or changed owners, the candidate stays in standby.
+
 Query persistence has separate PostgreSQL and process-local Memory artifacts under
 `pangrova-persistence-query-*`. HA receives its anchor store explicitly and cannot replace
 that backend when binding the process authority. Task completion also requires an explicit
@@ -56,7 +61,10 @@ this body, using the values from that Worker's original registration:
 }
 ```
 
-Missing identity is rejected. An already absent or replaced incarnation can be
+Missing identity is rejected with HTTP 400 and the flat `error_code` body used by every
+other Coordinator route (`REST_BAD_REQUEST`), so a Worker can distinguish a malformed
+withdrawal from an authentication failure without a special parser. An already absent or
+replaced incarnation can be
 acknowledged as deregistered without removing the replacement. The real Worker
 registration client retains its attempted identity and sends this body after its
 existing task-owner shutdown sequence. The persistence port requires an atomic
@@ -478,46 +486,13 @@ Query owner loss requires reconciliation of the exact durable owner and result s
 
 ### 4.2 Split-Level Retry
 
-![Split-Level Retry Design](../../website/static/img/diagrams/generated/distributed-17-c0d42254ac.svg)
-
-```java
-/**
- * Split-level retry management
- */
-public class SplitRetryManager {
-
-    private final Map<SplitId, SplitState> splitStates = new ConcurrentHashMap<>();
-    private final int maxSplitRetries = 3;
-
-    public void handleSplitFailure(TaskId taskId, SplitId splitId, Throwable error) {
-        SplitState state = splitStates.get(splitId);
-
-        if (!isRetryable(error) || state.getRetryCount() >= maxSplitRetries) {
-            state.setState(SplitStatus.ABANDONED);
-            // Fail entire task only if split is abandoned
-            failTask(taskId, splitId, error);
-            return;
-        }
-
-        // Retry only this split
-        state.incrementRetryCount();
-        state.setState(SplitStatus.RETRY);
-
-        // Schedule to different worker (avoid same failure)
-        WorkerId failedWorker = state.getLastWorker();
-        WorkerId newWorker = selectWorkerExcluding(failedWorker);
-
-        scheduleSplit(taskId, splitId, newWorker);
-    }
-
-    /** Check if all splits are done */
-    public boolean isTaskComplete(TaskId taskId) {
-        return splitStates.values().stream()
-            .filter(s -> s.getTaskId().equals(taskId))
-            .allMatch(s -> s.getStatus() == SplitStatus.DONE);
-    }
-}
-```
+Failed-task retries use `coordinator.worker.max-retry`. The query stage owns the retry
+budget for each original task and its replacements. The launcher looks up the original
+query and an alternative worker before requesting a slot through `TaskRetryAdmission`;
+the DAG records the replacement route before submission and refunds the reservation if
+dispatch fails. A speculative duplicate follows a separate path controlled by
+`coordinator.speculation.enabled`. The former process-local split-retry-manager prototype
+was retired because it had no production caller.
 
 ### 4.3 Shuffle Buffering and Recovery Boundary
 
@@ -716,12 +691,25 @@ The following metrics from [14 §3](./observability.md) are emitted by the distr
 | Metric | Source Component | Description |
 |--------|-----------------|-------------|
 | `pangrova.coordinator.workers.active` | WorkerManager | Active Worker count |
-| `pangrova.coordinator.scheduling.latency` | TaskScheduler | Task scheduling latency |
-| `pangrova.coordinator.tasks.scheduled` | TaskScheduler | Total tasks scheduled |
-| `pangrova.worker.tasks.received` | TaskManager | Tasks received by Worker |
-| `pangrova.worker.tasks.completed` | TaskManager | Tasks completed |
-| `pangrova.worker.tasks.failed` | TaskManager | Tasks failed |
+| `pangrova.coordinator.queries.running` | QueryManager | Accepted queries without published logical terminal effects, by `tenant_id` |
+| `pangrova.coordinator.query.duration` | QueryManager | Accepted submission to logical terminal publication, by `tenant_id` |
 | `pangrova.worker.memory.used` | ResourceMonitor | Current memory usage |
+| `pangrova.worker.tasks.received` | WorkerTaskRegistry | Task records admitted into the task registry |
+| `pangrova.worker.tasks.running` | WorkerTaskRegistry | Task records holding a running observation claim |
+| `pangrova.worker.tasks.completed` | TaskManager | Terminal transitions that reached `FINISHED` |
+| `pangrova.worker.tasks.failed` | TaskManager | Terminal transitions that reached `FAILED` |
+| `pangrova.worker.task.duration` | TaskManager | Task start to terminal instant, in seconds |
+
+The worker task instruments carry no dimensional attributes, because a task record exposes no
+tenant accessor. `tasks.received` moves once per successful registration; a record retained only
+for rollback cleanup contributes nothing. `tasks.running` moves once per task record because the
+record itself holds an exactly-once observation claim, so removal, an insert-conflict rollback, a
+rejected conflicting task record and a repeated release can never leave an unpaired increment or
+decrement. Terminal observations follow the single terminal transition: `task.duration` is recorded
+for every terminal state, including cancellation, while `tasks.completed` and `tasks.failed` count
+only their own outcome. None of these instruments is evidence of remote drain or physical Worker
+exit.
+
 
 ### 7.2 Tracing Spans
 
@@ -803,12 +791,12 @@ class ShuffleOutputDedup:
 
 ### 8.3 Trade-offs
 
-| Aspect | Current | With Speculative Execution |
+| Aspect | Current | With Speculative Execution (planned, not implemented) |
 |--------|---------|---------------------------|
 | Tail latency | Unbounded by slow Workers; 60s+ penalty | Detected in seconds; bounded by healthy Worker speed |
 | Resource overhead | None | Up to 10% extra tasks (configurable cap) |
 | Complexity | Simple | Medium — duplicate management + shuffle dedup |
-| Correctness | N/A | Shuffle dedup ensures exactly-once downstream semantics |
+| Correctness | N/A | Duplicate management and shuffle dedup suppress duplicate records; no end-to-end exactly-once guarantee is claimed, because the downstream sink owns deduplication |
 
 ### 8.4 Migration Path
 
@@ -905,8 +893,9 @@ budget for each original task and its replacements. The launcher looks up the
 original query and an alternative worker before requesting a slot through
 `TaskRetryAdmission`. The DAG records the replacement's route before submission
 and refunds the reservation if dispatch fails. A speculative duplicate follows a
-separate path controlled by `coordinator.speculation.enabled`. The experimental
-`SchedulerControlLoop` and `RetryBudget` contracts have isolated tests only.
+separate path controlled by `coordinator.speculation.enabled`. The former
+scheduler control-loop and retry-budget prototypes were retired because they had
+no production caller; the query stage's `TaskRetryAdmission` path owns retries.
 
 This section introduces a composite Worker Performance Score and a weighted fair CPU scheduler, replacing the current binary health model (alive/dead) with multi-dimensional performance awareness.
 

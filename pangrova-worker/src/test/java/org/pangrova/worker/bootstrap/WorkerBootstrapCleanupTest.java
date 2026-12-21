@@ -1,11 +1,25 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.protocol.rest.task.TaskStatusReport;
+import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLParameters;
 import java.io.IOException;
+import java.net.Authenticator;
+import java.net.CookieHandler;
+import java.net.ProxySelector;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.channels.Pipe;
+import java.time.Duration;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -24,21 +38,63 @@ class WorkerBootstrapCleanupTest {
     @Test void partialStartupRetainsStatusClientUntilItClosesSuccessfully() {
         var refs = new WorkerComponentRefs();
         var config = WorkerBootstrapConfig.withDefaults("partial-status-reporter");
-        var attempts = new AtomicInteger();
-        var reporter = new RemoteTaskStatusReporter("http://localhost:1", TestObservability.TRACING, TestObservability.METRICS, null) {
-            @Override public void close() {
-                if (attempts.incrementAndGet() == 1) throw new IllegalStateException("reporter still draining");
-                super.close();
-            }
-        };
+        var transport = new DelayedStatusTransport();
+        var reporter = new RemoteTaskStatusReporter("http://localhost:1", transport,
+                TestObservability.TRACING, TestObservability.METRICS, null);
+        var attempt = TaskAttemptId.newBuilder().setTaskId("pending-progress").setQueryOrJobId("cleanup")
+                .setPlanEpoch(1).setFencingToken(1).build();
+        reporter.reportProgress(TaskStatusReport.fromAttempt(attempt, "COMPUTE", "partial-status-reporter",
+                "RUNNING", null, null, null, 1, System.currentTimeMillis(), null));
+        assertThat(transport.pending).isNotNull();
         refs.retainStatusReporter(reporter);
         var observability = new WorkerTelemetryInitializer();
         assertThatThrownBy(() -> new WorkerBootstrapCleanup(refs).close(config, observability))
                 .hasMessageContaining("reporter still draining");
-        assertThat(attempts).hasValue(1);
+        assertThat(transport.cancelAttempts).hasValue(1);
+        assertThat(transport.pending).isNotCancelled();
         new WorkerBootstrapCleanup(refs).close(config, observability);
+        assertThat(transport.pending).isCancelled();
         new WorkerBootstrapCleanup(refs).close(config, observability);
-        assertThat(attempts).hasValue(2);
+        assertThat(transport.cancelAttempts).hasValue(2);
+    }
+
+    /** A caller-owned HTTP request that needs a second cleanup attempt before it drains. */
+    private static final class DelayedStatusTransport extends HttpClient {
+        private final AtomicInteger cancelAttempts = new AtomicInteger();
+        private CompletableFuture<?> pending;
+
+        @Override public <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            var response = new CompletableFuture<HttpResponse<T>>() {
+                @Override public boolean cancel(boolean interrupt) {
+                    if (cancelAttempts.incrementAndGet() == 1) {
+                        throw new IllegalStateException("reporter still draining");
+                    }
+                    return super.cancel(interrupt);
+                }
+            };
+            pending = response;
+            return response;
+        }
+
+        @Override public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest request,
+                HttpResponse.BodyHandler<T> handler, HttpResponse.PushPromiseHandler<T> push) {
+            return sendAsync(request, handler);
+        }
+
+        @Override public <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            throw new UnsupportedOperationException("Only async progress is expected");
+        }
+
+        @Override public Optional<CookieHandler> cookieHandler() { return Optional.empty(); }
+        @Override public Optional<Duration> connectTimeout() { return Optional.empty(); }
+        @Override public Redirect followRedirects() { return Redirect.NEVER; }
+        @Override public Optional<ProxySelector> proxy() { return Optional.empty(); }
+        @Override public SSLContext sslContext() { throw new UnsupportedOperationException("No TLS request"); }
+        @Override public SSLParameters sslParameters() { return new SSLParameters(); }
+        @Override public Optional<Authenticator> authenticator() { return Optional.empty(); }
+        @Override public Version version() { return Version.HTTP_1_1; }
+        @Override public Optional<Executor> executor() { return Optional.empty(); }
     }
 
     @Test void failedIndependentOwnersDoNotCloseTheirDependentFunctionResources() throws Exception {
@@ -67,7 +123,10 @@ class WorkerBootstrapCleanupTest {
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("CDC consumer");
                 assertThat(Thread.currentThread().isInterrupted()).isTrue();
                 assertThat(scheduler.isShutdown()).isFalse();
-            } finally { Thread.interrupted(); resume.countDown(); }
+            } finally {
+                Thread.interrupted();
+                resume.countDown();
+            }
             assertThat(dependent.isOpen()).isTrue();
             assertThat(refs.nativeFunctionResources()).containsExactly(dependent);
             assertThat(refs.cdcConsumer()).isSameAs(cdc);
@@ -79,7 +138,10 @@ class WorkerBootstrapCleanupTest {
             assertThat(refs.nativeFunctionResources()).isEmpty();
             assertThat(refs.cdcConsumer()).isNull();
             assertThat(cdcAttempts).hasValue(2);
-        } finally { resume.countDown(); scheduler.shutdownNow(); }
+        } finally {
+            resume.countDown();
+            scheduler.shutdownNow();
+        }
     }
 
     /**
@@ -120,7 +182,11 @@ class WorkerBootstrapCleanupTest {
         entered.countDown();
         try {
             while (resume.getCount() != 0) {
-                try { resume.await(); } catch (InterruptedException failure) { interrupted = true; }
+                try {
+                    resume.await();
+                } catch (InterruptedException failure) {
+                    interrupted = true;
+                }
             }
         } finally {
             exited.countDown();

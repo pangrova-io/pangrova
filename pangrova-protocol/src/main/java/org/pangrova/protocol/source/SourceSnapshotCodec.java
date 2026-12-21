@@ -1,6 +1,7 @@
 package org.pangrova.protocol.source;
 
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.common.crypto.Sha256Digests;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
@@ -49,6 +50,43 @@ public final class SourceSnapshotCodec {
                 reference.getSizeBytes(),
                 reference.getNamingScheme(), reference.getMembershipId(), reference.getAcceptedOriginCatalogRevision(),
                 java.util.HexFormat.of().formatHex(reference.getExactRevisionScopeSha256().toByteArray()));
+    }
+
+    /** Connector-neutral exact publication identity consumed by durable descriptor metadata. */
+    public record PublicationIdentity(long version, String membershipId, String manifestSha256, String schemaSha256) {
+        public PublicationIdentity {
+            if (version <= 0 || !Sha256Digests.isSha256Hex(membershipId)
+                    || !Sha256Digests.isSha256Hex(manifestSha256) || !Sha256Digests.isSha256Hex(schemaSha256)) {
+                throw new IllegalArgumentException("Incomplete accepted publication identity");
+            }
+        }
+    }
+
+    /** An immutable projection of a validated accepted snapshot, without any connector runtime objects. */
+    public sealed interface AcceptedPublication permits AcceptedPublicationProof {
+        String tenant();
+        String tableId();
+        String datasetUri();
+        String exactRevisionScopeSha256();
+        PublicationIdentity identity();
+    }
+
+    private record AcceptedPublicationProof(String tenant, String tableId, String datasetUri,
+            String exactRevisionScopeSha256, PublicationIdentity identity) implements AcceptedPublication {}
+
+    /** Decode the original wire proof before exposing its neutral metadata projection. */
+    public static AcceptedPublication publication(AcceptedSourceSnapshotRef reference,
+            CatalogExecutionBinding catalog) {
+        return publication(decode(reference, catalog));
+    }
+
+    /** Use only the already validated connector snapshot at the boundary. */
+    public static AcceptedPublication publication(AcceptedSourceSnapshot accepted) {
+        var hex = java.util.HexFormat.of();
+        var identity = new PublicationIdentity(accepted.version(), accepted.membershipId(),
+                hex.formatHex(accepted.manifestSha256()), hex.formatHex(accepted.schemaSha256()));
+        return new AcceptedPublicationProof(accepted.tenant(), accepted.tableId(), accepted.datasetUri(),
+                accepted.exactRevisionScopeSha256(), identity);
     }
 
     private static void requireCatalog(CatalogExecutionBinding catalog) {

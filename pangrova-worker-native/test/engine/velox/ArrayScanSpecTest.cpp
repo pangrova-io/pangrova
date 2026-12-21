@@ -48,6 +48,8 @@ struct ArrayScanSpecParam {
 class ArrayScanSpecTest
     : public ::testing::TestWithParam<ArrayScanSpecParam> {
  protected:
+  static void TearDownTestSuite() { pool_.reset(); }
+
   static void SetUpTestSuite() {
     pool_ = pangrova::test::testLeafPool("ArrayScanSpecTest_param");
   }
@@ -249,6 +251,8 @@ INSTANTIATE_TEST_SUITE_P(
 
 class ArrayScanSpecComplexTest : public ::testing::Test {
  protected:
+  static void TearDownTestSuite() { pool_.reset(); }
+
   static void SetUpTestSuite() {
     pool_ = pangrova::test::testLeafPool("ArrayScanSpecComplexTest");
   }

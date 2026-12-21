@@ -150,8 +150,9 @@ class StageExpectedSourceAdmissionPostgresTest {
                     return released;
                 }
             };
+            var store = new JdbcStageImportStore(db, fence, new JdbcStageImportAuthority(authority));
             try (var service = new StageImportJobService(new StageImportJobService.Dependencies(jobs,
-                    new JdbcStageImportStore(db, fence, new JdbcStageImportAuthority(authority)), ownership, authority, (intent, path, actor) -> {
+                    store, ownership, authority, (intent, path, actor) -> {
                         calls.incrementAndGet();
                         var value = observation.get();
                         if (value == null) throw new FileStorageException("fixture temporarily unavailable");
@@ -159,6 +160,9 @@ class StageExpectedSourceAdmissionPostgresTest {
                     }, port(StageImportJobService.Preparation.class, "never", null),
                     port(StageImportJobService.ChildWriter.class, "never", null)),
                     1, StagePublicationMode.GOVERNED_CONTENT, null)) {
+                assertThat(service.usesSource(store, authority)).isTrue();
+                var other = new JdbcStageImportStore(db, fence, new JdbcStageImportAuthority(authority));
+                assertThat(service.usesSource(other, authority)).isFalse();
                 requireExactAdmission(service, jobs, tenants, request, destination.version(),
                         observation, calls, owned);
             }

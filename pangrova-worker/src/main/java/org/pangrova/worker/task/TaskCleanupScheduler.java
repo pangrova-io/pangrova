@@ -1,6 +1,6 @@
 package org.pangrova.worker.task;
 
-import org.pangrova.worker.enums.TaskState;
+import org.pangrova.worker.task.state.TaskStateTransitions;
 
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.slf4j.Logger;
@@ -86,10 +86,7 @@ final class TaskCleanupScheduler {
     private static boolean cleanupTask(TaskInfo info,
                                        WorkerTaskRegistry tasks, Instant cutoff,
                                        java.util.function.Consumer<TaskInfo> resourceRelease) {
-        TaskState state = info.getState();
-        if ((state == TaskState.FINISHED
-                || state == TaskState.FAILED
-                || state == TaskState.CANCELLED)) {
+        if (TaskStateTransitions.isTerminal(info.getState())) {
             if (info.resourcesReleased() || terminalRetentionElapsed(info, cutoff) || resultDeadlineExpired(info)) {
                 // Retain the exact task and its grant if the actual release fails.
                 resourceRelease.accept(info);

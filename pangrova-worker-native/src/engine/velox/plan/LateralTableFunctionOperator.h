@@ -48,6 +48,7 @@ class LateralTableFunctionOperator : public facebook::velox::exec::Operator {
   }
 
   bool isFinished() override;
+  void close() override;
 
   facebook::velox::exec::BlockingReason isBlocked(
       facebook::velox::ContinueFuture* future) override;
@@ -63,11 +64,9 @@ class LateralTableFunctionOperator : public facebook::velox::exec::Operator {
   // Number of columns from the input (left side of lateral join).
   const size_t input_column_count_;
 
-  // Resolved RowGenerator from the registry.
+  void releaseInput();
+  TableFunctionRegistry::Binder bind_;
   TableFunctionRegistry::RowGenerator row_generator_;
-
-  // Current input batch being processed.
-  facebook::velox::RowVectorPtr input_;
 
   // Current row index within the input batch.
   facebook::velox::vector_size_t current_input_row_{0};

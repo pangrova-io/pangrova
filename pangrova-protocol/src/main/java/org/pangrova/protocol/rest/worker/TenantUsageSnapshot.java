@@ -24,8 +24,8 @@ import org.pangrova.common.api.annotation.Experimental;
  * per-node limit on every worker, allowing aggregate oversell.</p>
  *
  * @param tenantId      the tenant identifier (must not be null or blank)
- * @param memoryBytes   memory currently attributed to the tenant on the reporting node (clamped to &ge; 0)
- * @param activeQueries active queries currently attributed to the tenant on the reporting node (clamped to &ge; 0)
+ * @param memoryBytes   memory currently attributed to the tenant on the reporting node (non-negative)
+ * @param activeQueries active queries currently attributed to the tenant on the reporting node (non-negative)
  */
 @Experimental
 public record TenantUsageSnapshot(String tenantId, long memoryBytes, int activeQueries) {
@@ -35,10 +35,10 @@ public record TenantUsageSnapshot(String tenantId, long memoryBytes, int activeQ
             throw new IllegalArgumentException("tenantId required");
         }
         if (memoryBytes < 0) {
-            memoryBytes = 0;
+            throw new IllegalArgumentException("memoryBytes must not be negative");
         }
         if (activeQueries < 0) {
-            activeQueries = 0;
+            throw new IllegalArgumentException("activeQueries must not be negative");
         }
     }
 }

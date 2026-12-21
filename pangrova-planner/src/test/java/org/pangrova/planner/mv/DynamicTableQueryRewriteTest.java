@@ -2,6 +2,7 @@ package org.pangrova.planner.mv;
 
 import org.pangrova.planner.sqlnode.PangrovaParserFactory;
 import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.ast.SetQuery;
 import org.pangrova.parser.syntax.TimeTravelSqlClauses;
 import org.pangrova.planner.rewrite.DynamicTableSqlRewriter;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -83,6 +84,46 @@ class DynamicTableQueryRewriteTest {
             assertThat(join.right().alias()).contains("b");
         });
         assertThat(result.physicalToLogical()).containsEntry(physical, logical);
+    }
+
+    @Test
+    void parsedSetPinsTheQuotedBaseOnceAcrossAllBranches() {
+        var logical = new QualifiedTableName("lake", "analytics", "rollup");
+        var physical = new QualifiedTableName("lake", "__pangrova_materializations", "__pg_mat_first");
+        var reads = new AtomicInteger();
+        var resolver = new DynamicTableRewriter.PublishedTargetResolver() {
+            @Override
+            public Optional<QualifiedTableName> canonicalLogical(List<String> nameParts) {
+                return Optional.of(QualifiedTableName.resolve(nameParts));
+            }
+
+            @Override
+            public Optional<DynamicTableRewriter.PublishedTarget> resolve(List<String> nameParts) {
+                if (!logical.equals(QualifiedTableName.resolve(nameParts))) return Optional.empty();
+                reads.incrementAndGet();
+                return Optional.of(new DynamicTableRewriter.PublishedTarget(logical, physical));
+            }
+        };
+        var rewriter = new DynamicTableSqlRewriter(new PangrovaParserFactory(), new DynamicTableRewriter(resolver));
+        var input = TimeTravelSqlClauses.extract("SELECT * FROM \"lake\".\"analytics\".\"rollup\" "
+                + "UNION ALL SELECT id FROM lake.raw.events UNION ALL SELECT b.id FROM lake.analytics.rollup b "
+                + "ORDER BY id LIMIT 4 OFFSET 1");
+        var before = (SetQuery) input.statement();
+        var result = rewriter.rewriteWithAuthority(input);
+        var after = (SetQuery) result.statement();
+        assertThat(reads).hasValue(1);
+        assertThat(result.physicalToLogical()).containsOnlyKeys(physical).containsEntry(physical, logical);
+        assertThat(after.queries().get(0).from().get(0).alias()).contains("rollup");
+        assertThat(after.queries().get(1)).isEqualTo(before.queries().get(1));
+        assertThat(after.queries().get(2).from().get(0).alias()).contains("b");
+        for (int index : List.of(0, 2)) {
+            assertThat(after.queries().get(index).from().get(0).name().parts())
+                    .containsExactly("lake", "__pangrova_materializations", "__pg_mat_first");
+        }
+        assertThat(after.operators()).isEqualTo(before.operators());
+        assertThat(after.orderBy()).isEqualTo(before.orderBy());
+        assertThat(after.limit()).isEqualTo(before.limit());
+        assertThat(after.offset()).isEqualTo(before.offset());
     }
 
     @Test

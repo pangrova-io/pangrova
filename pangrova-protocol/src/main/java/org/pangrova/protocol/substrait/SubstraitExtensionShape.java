@@ -37,7 +37,9 @@ final class SubstraitExtensionShape {
                         || relation.getExtensionLeaf().getCommon().hasEmit()) {
                     throw new IllegalArgumentException("Training read requires a direct, zero-input extension leaf");
                 }
-                yield TrainingReadContract.validate(envelope.getTrainingRead());
+                // Output shape inspection is not task admission. The Worker
+                // and private Dataset lease independently qualify the route.
+                yield TrainingReadContract.validateQualifiedCandidate(envelope.getTrainingRead());
             }
             case ARTIFACT_BUILD -> SubstraitRelationShapes.concatenate(List.of());
             case ENFORCE_SINGLE_ROW -> enforceSingleRow(

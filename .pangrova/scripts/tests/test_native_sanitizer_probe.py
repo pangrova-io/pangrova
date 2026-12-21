@@ -1,5 +1,6 @@
 """Exercise native sanitizer dependency qualification and probe execution."""
 
+import os
 from pathlib import Path
 import re
 import shlex
@@ -147,7 +148,7 @@ class AsanFollyContractTest(unittest.TestCase):
         source.write_text('extern "C" int read_value(int* value) { return *value; }\n')
         obj = self.root / "folly.o"
         flags = ["-fsanitize=address,undefined"] if instrumented else []
-        subprocess.run(["c++", *flags, "-c", str(source), "-o", str(obj)], check=True,
+        subprocess.run([*shlex.split(os.environ.get("CXX", "c++")), *flags, "-c", str(source), "-o", str(obj)], check=True,
                        capture_output=True, text=True)
         subprocess.run(["ar", "rcs", str(library), str(obj)], check=True,
                        capture_output=True, text=True)

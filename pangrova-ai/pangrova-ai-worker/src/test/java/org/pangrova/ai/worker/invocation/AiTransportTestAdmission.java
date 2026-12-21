@@ -134,6 +134,7 @@ public final class AiTransportTestAdmission implements AutoCloseable {
                 .setExecutionPolicy(ExecutionPolicy.newBuilder().setIdempotencyKey("task:transport"))
                 .setModel(ModelBinding.newBuilder().setModel(VersionedRef.newBuilder().setId("transport-model")
                         .setVersion("v1").setSignatureSha256(ByteString.copyFrom(new byte[32])))
+                        .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32)))
                         .setOutputType(output).setRequestLimits(ModelRequestLimits.newBuilder()
                                 .setMaxInputTokens(constraints.maxInputTokens()).setMaxOutputTokens(constraints.maxOutputTokens())
                                 .setMaxRequestBytes(constraints.maxRequestBytes()).setMaxResponseBytes(constraints.maxResponseBytes())))

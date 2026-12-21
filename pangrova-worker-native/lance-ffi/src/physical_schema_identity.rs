@@ -174,6 +174,8 @@ fn encode_field(builder: &mut FlatBufferBuilder<'_>, field: &Field) -> Table {
     builder.end_table(table)
 }
 
+// The V1 physical schema fence is a frozen published digest and must read dictionary IDs.
+#[allow(deprecated)]
 fn encode_dictionary(
     builder: &mut FlatBufferBuilder<'_>,
     field: &Field,

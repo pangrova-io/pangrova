@@ -16,6 +16,12 @@
 
 namespace pangrova::velox {
 
+// Materialize one already selected partition value using the shared typed
+// representation. Empty non-string values retain the existing NULL spelling.
+facebook::velox::VectorPtr partitionColumnConstant(
+    const std::string& value, const facebook::velox::TypePtr& type,
+    facebook::velox::vector_size_t rows, facebook::velox::memory::MemoryPool* pool);
+
 // Inject partition column values into a RowVector.
 // When partition_values is empty, returns input unchanged (zero overhead).
 facebook::velox::RowVectorPtr injectPartitionColumns(

@@ -47,11 +47,11 @@ class NullComponentSkipLoggingTest {
         var audit = QueryAuditDispatcher.createAuditEmitter(null, records::add);
         var completedAt = java.time.Instant.now();
         audit.emitQueryTerminal(org.pangrova.query.api.enums.QueryState.FINISHED,
-                org.pangrova.query.api.audit.QueryAuditRecord.wallTimeOnly(
-                        "q-finished", "alice", "SELECT 1", "tenant-a", 15, completedAt, true), null);
+                org.pangrova.query.api.audit.QueryAuditRecord.terminal("q-finished", "alice", "SELECT 1",
+                        "tenant-a", 0, null, 15, completedAt, true), null);
         audit.emitQueryTerminal(org.pangrova.query.api.enums.QueryState.FAILED,
-                org.pangrova.query.api.audit.QueryAuditRecord.wallTimeOnly(
-                        "q-failed", "alice", "SELECT 2", "tenant-a", 11, completedAt, false), "denied");
+                org.pangrova.query.api.audit.QueryAuditRecord.terminal("q-failed", "alice", "SELECT 2",
+                        "tenant-a", 0, null, 11, completedAt, false), "denied");
         assertThat(records).extracting(record -> record.queryId(), record -> record.success(),
                         record -> record.tenantId(), record -> record.sql())
                 .containsExactly(org.assertj.core.groups.Tuple.tuple("q-finished", true, "tenant-a", "SELECT 1"),
@@ -60,9 +60,11 @@ class NullComponentSkipLoggingTest {
 
     @Test
     void lineageEmitterNull_emitsDebugLogWithSkipEvent() {
-        QueryAuditDispatcher bridge = new QueryAuditDispatcher(null, null, null);
+        QueryAuditDispatcher bridge = new QueryAuditDispatcher(null, null, null, null);
+        var state = new org.pangrova.query.lifecycle.QueryStateMachine();
 
-        bridge.captureTerminalLineage("q-test-001");
+        assertThat(bridge.terminalFact("q-test-001", state,
+                org.pangrova.query.api.enums.QueryState.FINISHED)).isNull();
 
         assertThat(appender.list).hasSize(1);
         ILoggingEvent event = appender.list.get(0);
@@ -75,11 +77,12 @@ class NullComponentSkipLoggingTest {
 
     @Test
     void lineageEmitterNull_doesNotCallQueryDispatcher() {
-        // queryDispatcher is also null — if lineage skip works correctly,
-        // we never reach queryDispatcher.removeLineageInfo() and no NPE occurs
-        QueryAuditDispatcher bridge = new QueryAuditDispatcher(null, null, null);
+        // queryDispatcher is also null — the disabled lineage path must not reach it
+        QueryAuditDispatcher bridge = new QueryAuditDispatcher(null, null, null, null);
+        var state = new org.pangrova.query.lifecycle.QueryStateMachine();
 
-        bridge.captureTerminalLineage("q-safe");
+        assertThat(bridge.terminalFact("q-safe", state,
+                org.pangrova.query.api.enums.QueryState.FINISHED)).isNull();
 
         assertThat(appender.list).hasSize(1);
         assertThat(appender.list.get(0).getFormattedMessage())

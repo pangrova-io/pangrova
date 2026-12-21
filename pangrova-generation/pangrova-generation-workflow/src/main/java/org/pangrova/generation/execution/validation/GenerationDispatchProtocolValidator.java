@@ -3,18 +3,17 @@ package org.pangrova.generation.execution.validation;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.substrait.proto.Plan;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.generation.codec.execution.GenerationSourceAllocation;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
-import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.RowLocatorContractValidator;
 import org.pangrova.protocol.v2.ArtifactWorkKind;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
 
-import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -27,6 +26,11 @@ public final class GenerationDispatchProtocolValidator {
     /** Validates the actual immutable output identity against its durable job. */
     public static void validateTemplateIdentity(
             GenerationJob job, ArtifactWriteBinding output) {
+        if ((GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType())
+                || GenerationOutputTypeIds.VECTOR_INDEX.equals(job.artifactType()))
+                && job.executionKind() != org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD) {
+            throw new IllegalArgumentException("Native index output requires the original background BUILD task");
+        }
         if (!templateIdentityMatches(job, output)) {
             throw new IllegalArgumentException(
                     "artifact binding template differs from durable job identity");
@@ -142,40 +146,9 @@ public final class GenerationDispatchProtocolValidator {
         }
     }
 
-    /** Requires every exact persisted source allocation to match the executable storage contract. */
+    /** Decodes the same stage allocation checked on durable admission. */
     public static List<DataSplit> parseSplits(
-            GenerationJob job, List<GenerationSplit> stored) {
-        var result = new ArrayList<DataSplit>(stored.size());
-        var splitIds = new HashSet<String>();
-        for (GenerationSplit durable : stored) {
-            try {
-                DataSplit split = DataSplit.parseFrom(durable.canonicalSplitBytes());
-                validateSplitIdentity(job, durable, split);
-                DataSplitProtoCodec.fileDetail(split);
-                if (!splitIds.add(split.getSplitId())) {
-                    throw new IllegalArgumentException("Duplicate durable canonical split identity");
-                }
-                result.add(split);
-            } catch (InvalidProtocolBufferException e) {
-                throw new IllegalArgumentException(
-                        "durable canonical split is malformed", e);
-            }
-        }
-        return List.copyOf(result);
+            GenerationJob job, List<GenerationSplit> stored, List<String> stageSourceKeys) {
+        return GenerationSourceAllocation.of(job).decode(stored, stageSourceKeys, false);
     }
-
-    private static void validateSplitIdentity(
-            GenerationJob job, GenerationSplit durable, DataSplit split) {
-        if (!split.getUnknownFields().asMap().isEmpty()
-                || split.getSplitId().isBlank()
-                || split.getConnectorId().isBlank()
-                || !split.getSourceId().equals(job.sourceId())
-                || !split.getSourceSnapshot().equals(job.sourceSnapshot())
-                || split.getOpaqueLocation().isBlank()
-                || !split.getDataObjectId().equals(durable.dataObjectId())) {
-            throw new IllegalArgumentException(
-                    "durable canonical split identity is incomplete or mismatched");
-        }
-    }
-
 }

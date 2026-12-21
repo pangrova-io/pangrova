@@ -7,6 +7,7 @@ runs:
       with:
         name: java-native-test-runtime-linux-x86_64
         path: ${{ runner.temp }}/java-native-test-download
+        digest-mismatch: error
 
     - name: Restore executable test runtime
       shell: bash

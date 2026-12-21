@@ -1,5 +1,7 @@
 package org.pangrova.planner.metadata.catalog;
 
+import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.table.api.ownership.TableReadAuthority;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
@@ -23,6 +25,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.function.Consumer;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -40,8 +44,27 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     private final Map<QualifiedTableName, ConnectorReadSelection> exactSelections;
     private final Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments;
     private final PlanningRelationDeclarations relations;
+    private final Function<QualifiedTableName, Optional<PinnedPublication>> pinnedPublications;
+
+    /** Existing query-owned generation publication; cannot authorize catalog or table access. */
+    public record PinnedPublication(long snapshotId, Consumer<ConnectorReadSelection> verifyIdentity) {
+        public PinnedPublication {
+            if (snapshotId <= 0) throw new IllegalArgumentException("Published output snapshot must be positive");
+            java.util.Objects.requireNonNull(verifyIdentity);
+        }
+
+        void requireSelection(ConnectorReadSelection read) {
+            if (read.snapshotId().orElse(-1L) != snapshotId) {
+                throw new IllegalStateException("Read differs from the original pinned generation snapshot");
+            }
+            verifyIdentity.accept(read);
+        }
+    }
+
     private final ConcurrentHashMap<PlanningRelationAuthority, CompletableFuture<AdmittedRead>> bindings =
             new ConcurrentHashMap<>();
+
+    private final Optional<ConnectorReadDiscovery.SelectCheck> externalSelectCheck;
 
     /** Creates one binding owner for an authenticated compilation, not a cross-query live cache. */
     public PlanningReadBindingResolver(CatalogReadAccess catalogs, ConnectorSession session) {
@@ -51,7 +74,16 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     /** Creates a compilation owner with access to versioned ANALYZE results. */
     public PlanningReadBindingResolver(CatalogReadAccess catalogs, ConnectorSession session,
             CurrentTableStatistics persistedStatistics) {
+        this(catalogs, session, persistedStatistics, ignored -> Optional.empty());
+    }
+
+    /** Supplies the original query pin's output selector before ordinary connector binding. */
+    public PlanningReadBindingResolver(CatalogReadAccess catalogs, ConnectorSession session,
+            CurrentTableStatistics persistedStatistics,
+            Function<QualifiedTableName, Optional<PinnedPublication>> pinnedPublications) {
+        this.externalSelectCheck = PlanningSnapshotSelectors.selectCheck(session);
         this.catalogs = java.util.Objects.requireNonNull(catalogs, "catalogs");
+        this.pinnedPublications = java.util.Objects.requireNonNull(pinnedPublications, "pinnedPublications");
         this.authenticatedSession = PlanningConnectorSession.bind(session,
                 session.getCatalog().orElse(null), session.getSchema().orElse(null));
         this.relations = new PlanningRelationDeclarations(authenticatedSession);
@@ -147,6 +179,25 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
             if (admitted != null) return discoveredFromBinding(authority, admitted);
         }
         return withSession(authority.base(), session -> {
+            // Registered external tables are absent from the serving connector's ordinary catalog.
+            // Check the protected registration before asking that catalog for exact spelling.
+            if (authority.relation().metadataKind().isEmpty() && externalSelectCheck.isPresent()) {
+                var registration = catalogs.externalRegistrationDeclaration(
+                        authority.base(), session, externalSelectCheck.orElseThrow());
+                if (registration.isPresent()) {
+                    var bound = resolveAdmitted(authority, null, Optional.empty(), registration);
+                    if (!bound.binding().equals(registration)) {
+                        throw new SecurityException("External registration selection changed");
+                    }
+                    return MetadataResolvedTable.fromReadBinding(this, authority, null);
+                }
+                var frozen = catalogs.externalIcebergHint(authority.base(), session, externalSelectCheck.orElseThrow());
+                if (frozen.isPresent()) {
+                    var admitted = resolveAdmitted(authority, null, frozen);
+                    requireFrozenExternalSelection(admitted.binding().orElseThrow(), frozen.orElseThrow());
+                    return MetadataResolvedTable.fromReadBinding(this, authority, null);
+                }
+            }
             var metadata = catalogs.metadataForQuery(table.catalog(), session);
             if (requireExactSpelling) {
                 if (!metadata.supportsExactTableNameLookup()) return null;
@@ -158,7 +209,26 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
                 catalogs.tableControl().findForRead(authority.base(), "SQL metadata discovery");
             }
             var discovery = discoverSource(authority, session, metadata);
-            return discovery == null ? null : MetadataResolvedTable.fromReadBinding(this, authority, discovery);
+            if (discovery == null) return null;
+            var definition = session.getQueryAuthority().filter(ConnectorMetadataScope.class::isInstance)
+                    .map(ConnectorMetadataScope.class::cast).filter(scope -> !scope.isClosed())
+                    .flatMap(scope -> scope.originalInputDefinition().filter(original ->
+                            original.executionId().equals(scope.queryId()) && original.table().equals(table)
+                                    && original.tenant().equals(session.getProperties().get("tenant_id"))));
+            if (definition.isEmpty() || authority.relation().metadataKind().isPresent()) {
+                return MetadataResolvedTable.fromReadBinding(this, authority, discovery);
+            }
+            var control = tableAuthority(table);
+            if (control.enabled()) {
+                control.findForRead(table, "Admitted write definition").ifPresent(owner ->
+                        control.requireReadIdentity(owner, metadata.getTableIdentity(session, discovery.handle()),
+                                "Admitted write definition"));
+            }
+            var target = metadata.getTableReadMetadata(session, discovery.handle()).requireExactDeclaration();
+            if (!target.table().equals(new SchemaTableName(table.schema(), table.table()))) {
+                throw new IllegalStateException("Admitted write declaration belongs to another table");
+            }
+            return MetadataResolvedTable.fromDiscovery(this, authority, discovery, target);
         });
     }
 
@@ -281,17 +351,28 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     }
 
     private AdmittedRead resolveAdmitted(PlanningRelationAuthority authority, ConnectorReadDiscovery discovery) {
+        return resolveAdmitted(authority, discovery, Optional.empty());
+    }
+
+    private AdmittedRead resolveAdmitted(PlanningRelationAuthority authority, ConnectorReadDiscovery discovery,
+            Optional<ExternalIcebergReadSnapshot> frozen) {
+        return resolveAdmitted(authority, discovery, frozen, Optional.empty());
+    }
+
+    private AdmittedRead resolveAdmitted(PlanningRelationAuthority authority, ConnectorReadDiscovery discovery,
+            Optional<ExternalIcebergReadSnapshot> frozen, Optional<ConnectorReadSelection> registration) {
         var key = authority.display();
         if (!allows(authority)) {
             throw new IllegalArgumentException("Source is outside the exact selected vector: " + key);
         }
         var cached = bindings.get(authority);
-        if (cached != null) return await(cached);
+        if (cached != null) return requirePinnedPublication(authority, await(cached));
         var proposed = new CompletableFuture<AdmittedRead>();
         var existing = bindings.putIfAbsent(authority, proposed);
-        if (existing != null) return await(existing);
+        if (existing != null) return requirePinnedPublication(authority, await(existing));
         try {
-            proposed.complete(withSession(authority.base(), session -> loadAdmitted(authority, session, discovery)));
+            proposed.complete(withSession(authority.base(), session ->
+                    loadAdmitted(authority, session, discovery, frozen, registration)));
         } catch (RuntimeException e) {
             proposed.completeExceptionally(
                     new MetadataResolutionException(key.catalog(), key.schema(), key.table(), e));
@@ -299,7 +380,15 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
             proposed.completeExceptionally(e);
             throw e;
         }
-        return await(proposed);
+        return requirePinnedPublication(authority, await(proposed));
+    }
+
+    private AdmittedRead requirePinnedPublication(PlanningRelationAuthority authority, AdmittedRead admitted) {
+        if (authority.relation().metadataKind().isEmpty()) {
+            pinnedPublications.apply(authority.base()).ifPresent(output ->
+                    output.requireSelection(admitted.binding().orElseThrow()));
+        }
+        return admitted;
     }
 
     private static <T> T await(CompletableFuture<T> selected) {
@@ -326,10 +415,57 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         return action.apply(session);
     }
 
+    static void requireFrozenExternalSelection(ConnectorReadSelection binding, ExternalIcebergReadSnapshot original) {
+        if (binding.snapshotId().orElse(0) != original.snapshot()
+                || !ExternalIcebergReadSnapshot.hasRegistration(binding, original.registrationSha256())
+                || binding.physicalOwner().isPresent() || binding.statisticsVersion().isPresent()) {
+            throw new IllegalStateException("External Iceberg declaration differs from the frozen V161 source");
+        }
+    }
+
     private AdmittedRead loadAdmitted(PlanningRelationAuthority authority,
-            ConnectorSession session, ConnectorReadDiscovery discovery) {
+            ConnectorSession session, ConnectorReadDiscovery discovery, Optional<ExternalIcebergReadSnapshot> hint,
+            Optional<ConnectorReadSelection> registrationHint) {
         var key = authority.display();
         var metadataRelation = authority.relation().metadataKind().isPresent();
+        var check = externalSelectCheck;
+        if (!metadataRelation && check.isPresent()) {
+            var acl = check.orElseThrow();
+            var registration = registrationHint.or(() ->
+                    catalogs.externalRegistrationDeclaration(authority.base(), session, acl));
+            if (registration.isPresent()) {
+                var binding = registration.orElseThrow();
+                var override = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
+                if (!exactSelections.isEmpty() || pinnedPublications.apply(key).isPresent()
+                        || PlanningIncrementalSelectors.range(session, key.catalog(), key.schema(), key.table())
+                                .isPresent()
+                        || (override.isPresent() && !override.equals(binding.snapshotId()))
+                        || !org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery
+                                .isExternalRead(binding)
+                        || binding.physicalOwner().isPresent() || binding.snapshotId().isEmpty()) {
+                    throw new IllegalArgumentException("External SELECT differs from its V161 registration");
+                }
+                acl.require(session, authority.base());
+                requireCurrentOwnership(authority.base(), Optional.empty());
+                return new AdmittedRead(registration, Optional.empty(), false);
+            }
+            var frozen = hint.or(() -> catalogs.externalIcebergHint(authority.base(), session, acl));
+            if (frozen.isPresent()) {
+                var original = frozen.orElseThrow();
+                var override = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
+                if (!exactSelections.isEmpty() || pinnedPublications.apply(key).isPresent()
+                        || PlanningIncrementalSelectors.range(session, key.catalog(), key.schema(), key.table())
+                                .isPresent()
+                        || (override.isPresent() && override.getAsLong() != original.snapshot())) {
+                    throw new IllegalArgumentException("External Iceberg SELECT differs from the frozen V161 source");
+                }
+                acl.require(session, authority.base());
+                requireCurrentOwnership(authority.base(), Optional.empty());
+                var binding = catalogs.bindExternalIcebergDeclaration(authority.base(), session, acl, original);
+                requireFrozenExternalSelection(binding, original);
+                return new AdmittedRead(Optional.of(binding), Optional.empty(), false);
+            }
+        }
         var control = tableAuthority(authority.base());
         var controlled = control.enabled() ? control.findForRead(authority.base(), "SQL read binding")
                 : Optional.<TableControlRecord>empty();
@@ -347,13 +483,39 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         var liveHandle = handle;
         var snapshot = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
         var range = PlanningIncrementalSelectors.range(session, key.catalog(), key.schema(), key.table());
+        var output = metadataRelation ? Optional.<PinnedPublication>empty() : pinnedPublications.apply(key);
+        if (output.isPresent()) {
+            long original = output.orElseThrow().snapshotId();
+            if (snapshot.isPresent() && snapshot.getAsLong() != original) {
+                throw new IllegalStateException("Explicit source differs from the originally pinned output");
+            }
+            snapshot = OptionalLong.of(original);
+        }
         if (snapshot.isPresent() && range.isPresent()) {
             throw new IllegalStateException("A source cannot bind both an exact snapshot and an incremental range");
         }
         if (snapshot.isPresent()) handle = handle.withTimeTravelSnapshot(Long.toString(snapshot.getAsLong()));
         if (range.isPresent()) handle = handle.withIncrementalRange(range.orElseThrow());
         ConnectorReadSelection binding;
-        if (controlled.isPresent()) {
+        if (discovered.externalBinder().isPresent()) {
+            if (metadataRelation || range.isPresent() || controlled.isEmpty()) {
+                throw new IllegalStateException("External SQL read lacks its exact original table owner");
+            }
+            var record = controlled.orElseThrow();
+            var original = externalSelectCheck.orElseThrow(() ->
+                    new IllegalStateException("External SQL read requires authenticated SELECT before object access"));
+            var base = authority.base();
+            original.require(session, base);
+            binding = discovered.externalBinder().orElseThrow().bind(session, handle, (caller, table) -> {
+                if (!base.equals(table)) {
+                    throw new SecurityException("External SELECT is confined to its original table");
+                }
+                original.require(caller, base);
+            }, identity -> control.requireReadIdentity(record, identity, "External SQL read binding"));
+            control.requireReadIdentity(record,
+                    binding.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity),
+                    "External SQL read binding");
+        } else if (controlled.isPresent()) {
             var record = controlled.orElseThrow();
             binding = discovered.binder().bind(session, handle,
                     identity -> control.requireReadIdentity(record, identity, "SQL read binding"));

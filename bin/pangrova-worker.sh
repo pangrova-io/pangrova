@@ -80,33 +80,9 @@ CLASSPATH="$(pangrova_runtime_classpath "$ROLE")"
 DEFAULT_JAVA_OPTS="-Xms2g -Xmx16g -XX:+UseG1GC -XX:G1HeapRegionSize=32m -XX:+ExitOnOutOfMemoryError -XX:MaxDirectMemorySize=4g -Djava.net.preferIPv4Stack=true"
 JVM_CONFIG_FILE="$PANGROVA_CONF_DIR/jvm-${ROLE}.config"
 
-if [[ -n "${PANGROVA_JAVA_OPTS:-}" ]]; then
-    JAVA_OPTS="$PANGROVA_JAVA_OPTS"
-elif [[ -f "$JVM_CONFIG_FILE" ]]; then
-    JAVA_OPTS=""
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%%#*}"
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
-        [[ -n "$line" ]] && JAVA_OPTS="${JAVA_OPTS:+$JAVA_OPTS }$line"
-    done < <(sed \
-        -e "s|\${PANGROVA_LOG_DIR:-logs}|${PANGROVA_LOG_DIR}|g" \
-        -e "s|\${PANGROVA_LOG_DIR}|${PANGROVA_LOG_DIR}|g" \
-        "$JVM_CONFIG_FILE")
-else
-    JAVA_OPTS="$DEFAULT_JAVA_OPTS"
-fi
-
-# Arrow's direct-buffer view and Netty's native channel access are required
-# even when a deployment overrides memory sizing through PANGROVA_JAVA_OPTS.
-JAVA_OPTS="${JAVA_OPTS} --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
-
-# logback.xml uses ${PANGROVA_ROLE:-pangrova} and ${PANGROVA_LOG_DIR:-logs} as Logback
-# property substitutions — they are resolved only when passed as Java system properties.
-JAVA_OPTS="${JAVA_OPTS} -DPANGROVA_LOG_DIR=${PANGROVA_LOG_DIR} -DPANGROVA_ROLE=${ROLE}"
-if [[ -f "${PANGROVA_CONF_DIR}/logback.xml" ]]; then
-    JAVA_OPTS="-Dlogback.configurationFile=${PANGROVA_CONF_DIR}/logback.xml ${JAVA_OPTS}"
-fi
+# shellcheck source=pangrova-java-options.sh
+source "$SCRIPT_DIR/pangrova-java-options.sh"
+pangrova_java_options "$DEFAULT_JAVA_OPTS" "$JVM_CONFIG_FILE" true
 
 # --- Parse arguments ---
 CONFIG_FILE="${PANGROVA_CONF_DIR}/worker.yml"
@@ -148,11 +124,11 @@ echo "  JAVA:            $JAVA (version $JAVA_VERSION)"
 echo "  JVM_CONFIG:      ${JVM_CONFIG_FILE}$([ -f "$JVM_CONFIG_FILE" ] && echo ' (loaded)' || echo ' (not found, using defaults)')"
 
 if [[ "$DAEMON" == "true" ]]; then
-    nohup "$JAVA" $JAVA_OPTS -cp "$CLASSPATH" "$MAIN_CLASS" "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}" \
+    nohup "$JAVA" "${JAVA_OPTS[@]}" -cp "$CLASSPATH" "$MAIN_CLASS" "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}" \
         > "$PANGROVA_LOG_DIR/${ROLE}.out" 2>&1 &
     echo $! > "$PID_FILE"
     echo "  PID:             $(cat "$PID_FILE") (daemon)"
     echo "  Log:             $PANGROVA_LOG_DIR/${ROLE}.out"
 else
-    exec "$JAVA" $JAVA_OPTS -cp "$CLASSPATH" "$MAIN_CLASS" "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+    exec "$JAVA" "${JAVA_OPTS[@]}" -cp "$CLASSPATH" "$MAIN_CLASS" "${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"}" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
 fi

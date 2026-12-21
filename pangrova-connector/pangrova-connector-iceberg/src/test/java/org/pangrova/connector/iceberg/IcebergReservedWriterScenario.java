@@ -39,6 +39,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -79,6 +81,7 @@ final class IcebergReservedWriterScenario {
                 assertThat(req.token()).isEqualTo("fixture-token");
             });
             verifyRetained(selected, wire, tls, location, scope);
+            verifyReadCancellation(ledger, selected, wire, tls, location, scope, spool);
             verifyUnknownAcknowledgment(ledger, wire, tls, location, scope, spool);
             verifyAcknowledgedRecovery(ledger, wire, tls, location, scope, spool);
             verifySpoolLimit(ledger, wire, tls, location, scope, spool);
@@ -171,6 +174,56 @@ final class IcebergReservedWriterScenario {
             assertThat(req.query()).isEqualTo("versionId=" + revisions.get(uri).versionId());
             if (req.method().equals("GET")) assertThat(req.bytes()).isBetween(1, 256);
         });
+    }
+
+    private static void verifyReadCancellation(IcebergReceiptLedgerFixture ledger, Selected selected,
+            OssVersionedObjectFixture wire, SSLContext tls, ObjectLocation location,
+            CatalogObjectMembership.Scope scope, Path spool) throws IOException {
+        var receipt = selected.inventory.get(DATA);
+        String relative = DATA.substring(ROOT.length() + 1);
+        var revision = location.exactRevision(relative, receipt.version(), receipt.bytes());
+        var stopped = new AtomicBoolean();
+        var cancelled = new CancellationException("original task stopped");
+        Runnable local = () -> {
+            if (stopped.get()) throw cancelled;
+        };
+        wire.clearRequests();
+        try (var retained = IcebergRetainedFileIO.open(ROOT, location,
+                IcebergRetainedFileIOTest.provider(tls), Map.of(DATA, revision), 16, 1, local)) {
+            var input = retained.newInputFile(DATA);
+            try (var stream = input.newStream()) {
+                assertThat(stream.read()).isEqualTo((int) 'P');
+                stream.seek(2);
+                stopped.set(true);
+                // The SDK has a fully buffered Parquet header. A cache hit must still check its owner.
+                assertThatThrownBy(stream::read).isSameAs(cancelled);
+                assertThatThrownBy(stream::read).hasMessageContaining("closed");
+                assertThatThrownBy(input::newStream).isSameAs(cancelled);
+            }
+        }
+        assertThat(wire.requests()).extracting(request -> request.method()).containsExactly("HEAD", "GET");
+        assertThat(wire.requests()).allSatisfy(request ->
+                assertThat(request.query()).isEqualTo("versionId=" + receipt.version()));
+
+        wire.clearRequests();
+        stopped.set(false);
+        var provider = IcebergRetainedFileIOTest.provider(tls);
+        var member = new CatalogObjectMembership.Required(DATA, receipt.bytes());
+        // Keep the real group meter and lease. Stop the task after the first debit
+        // while the authority callback is returning, before its GET can be issued.
+        try (var stage = IcebergReservedFileIO.open("sdk-read", scope, location, provider,
+                     ledger, spool, LIMITS, Map.of(DATA, receipt));
+                var group = stage.openGroupRead(List.of(member), 16, () -> stopped.set(true))) {
+            var file = new IcebergExactInputFile(DATA, relative, revision, location,
+                    provider.accessor(location.profile()), 16, stage, local);
+            try (var stream = file.newStream()) {
+                assertThatThrownBy(stream::read).isSameAs(cancelled);
+                assertThatThrownBy(stream::read).hasMessageContaining("closed");
+            }
+            assertThatThrownBy(() -> stage.chargeRange(DATA, 1)).isInstanceOf(IOException.class)
+                    .hasMessageContaining("original input budget");
+        }
+        assertThat(wire.requests()).extracting(request -> request.method()).containsExactly("HEAD");
     }
 
     private static void verifyUnknownAcknowledgment(IcebergReceiptLedgerFixture ledger,

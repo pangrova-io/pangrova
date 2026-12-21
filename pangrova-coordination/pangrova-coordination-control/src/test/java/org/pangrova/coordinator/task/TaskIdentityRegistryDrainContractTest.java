@@ -79,7 +79,8 @@ class TaskIdentityRegistryDrainContractTest {
             assertThat(authority.acquireQueryOwnership("query", "owner")).isTrue();
             var grant = authority.requireExecutionAnchor("query");
             var executionOwner = new QueryOwnershipTracker(
-                    tracker, workerManager, null, new TaskCancelRetrier((attempt, worker) -> null, tracker));
+                    tracker, workerManager, null,
+                    new TaskCancelRetrier((attempt, worker) -> null, tracker)::cancelWithRetry);
             executionOwner.setOwnershipTracking(authority, "owner");
             executionOwner.setShuffleCleanup(new ShuffleCleanupIntentStore() {
                 @Override
@@ -391,7 +392,7 @@ class TaskIdentityRegistryDrainContractTest {
 
         registry.compactDrainedTask("task", request, actual);
         assertThat(registry.executionDrainReceipt("task")).contains(
-                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual));
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual));
         assertThatThrownBy(() -> registry.compactDrainedTask("task", request,
                 actual.toBuilder().setAttempt(actual.getAttempt().toBuilder().setTaskId("other")).build()))
                 .isInstanceOf(IllegalArgumentException.class);

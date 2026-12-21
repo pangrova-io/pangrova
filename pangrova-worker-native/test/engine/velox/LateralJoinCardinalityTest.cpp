@@ -23,6 +23,10 @@
 #include <vector>
 
 #include "TestMemoryHelper.h"
+#include "velox/core/QueryCtx.h"
+#include "velox/exec/Task.h"
+#include "velox/expression/FunctionRegistrySnapshot.h"
+#include "velox/vector/DecodedVector.h"
 #include "engine/velox/plan/LateralTableFunctionOperator.h"
 #include "engine/velox/plan/GenerateSeriesOperator.h"
 #include "engine/velox/plan/TableFunctionNode.h"
@@ -171,28 +175,126 @@ TEST(TableFunctionTranslatorRoutingTest, LateralTranslatorRejectsSourceNode) {
   EXPECT_EQ(translator.toOperator(nullptr, 0, source), nullptr);
 }
 
+TEST(LateralJoinContinuationTest, RealTaskRetainsWideNestedRowsAcrossEmptySeriesAndBatchBoundaries) {
+  std::vector<RowVectorPtr> batches;
+  {
+    auto pool = pangrova::test::testLeafPool("lateral-wide");
+    auto labels = BaseVector::create<FlatVector<StringView>>(VARCHAR(), 3, pool.get());
+    auto starts = BaseVector::create<FlatVector<int32_t>>(INTEGER(), 3, pool.get());
+    auto stops = BaseVector::create<FlatVector<int64_t>>(BIGINT(), 3, pool.get());
+    auto nested = BaseVector::create<ArrayVector>(ARRAY(BIGINT()), 3, pool.get());
+    nested->setElements(stops);
+    for (vector_size_t i = 0; i < 3; ++i) {
+      const std::string label(2048, 'A' + i);
+      labels->set(i, StringView(label));
+      starts->set(i, i == 0 ? 1 : i == 1 ? 4 : 8);
+      stops->set(i, i == 0 ? 3 : i == 1 ? 2 : 9);
+      nested->setOffsetAndSize(i, i, 1);
+    }
+    facebook::velox::test::VectorMaker maker(pool.get());
+    auto lazy = maker.lazyFlatVector<int64_t>(3, [](vector_size_t i) { return 100 + i; },
+        [](vector_size_t i) { return i == 2; });
+    auto input = std::make_shared<RowVector>(
+        pool.get(), ROW({"id", "start", "stop", "payload", "extra"},
+            {VARCHAR(), INTEGER(), BIGINT(), ARRAY(BIGINT()), BIGINT()}),
+        nullptr, 3, std::vector<VectorPtr>{labels, starts, stops, nested, lazy});
+    auto source = std::make_shared<core::ValuesNode>("values", std::vector<RowVectorPtr>{input});
+    std::vector<core::TypedExprPtr> args{
+        std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "start"),
+        std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "stop"),
+        std::make_shared<core::ConstantTypedExpr>(INTEGER(), variant(int32_t{1}))};
+    auto plan = std::make_shared<TableFunctionNode>(
+        "series", pangrova::capability::generated::pangrova_table_generate_series.id, std::move(args),
+        ROW({"id", "start", "stop", "payload", "extra", "n"},
+            {VARCHAR(), INTEGER(), BIGINT(), ARRAY(BIGINT()), BIGINT(), BIGINT()}),
+        source);
+    core::QueryConfig config(
+        {{"require_function_registry_snapshot", "true"}, {"preferred_output_batch_rows", "2"},
+         {"max_output_batch_rows", "2"}},
+        exec::FunctionRegistrySnapshot::capture());
+    auto task = exec::Task::create("lateral-wide-task", core::PlanFragment{plan}, 0,
+        core::QueryCtx::create(pangrova::jni::globalExecutor().get(), std::move(config)),
+        exec::Task::ExecutionMode::kSerial);
+    while (auto batch = task->next()) batches.push_back(std::move(batch));
+    ASSERT_FALSE(task->error()) << task->errorMessage();
+    ASSERT_EQ(task->state(), exec::TaskState::kFinished);
+  }
+
+  // Consume every batch only after releasing the plan, task and source.
+  ASSERT_EQ(batches.size(), 3);
+  const int64_t expected[] = {1, 2, 3, 8, 9};
+  size_t index = 0;
+  for (const auto& batch : batches) {
+    ASSERT_EQ(batch->size(), index == 4 ? 1 : 2);
+    DecodedVector labels(*batch->childAt(0));
+    DecodedVector nested(*batch->childAt(3));
+    ASSERT_EQ(batch->childAt(0)->encoding(), VectorEncoding::Simple::DICTIONARY);
+    ASSERT_EQ(batch->childAt(3)->encoding(), VectorEncoding::Simple::DICTIONARY);
+    EXPECT_EQ(batch->childAt(0)->wrapInfo(), batch->childAt(3)->wrapInfo());
+    DecodedVector extra(*batch->childAt(4));
+    DecodedVector numbers(*batch->childAt(5));
+    for (vector_size_t row = 0; row < batch->size(); ++row, ++index) {
+      EXPECT_EQ(numbers.valueAt<int64_t>(row), expected[index]);
+      EXPECT_EQ(extra.isNullAt(row), index >= 3);
+      if (!extra.isNullAt(row)) EXPECT_EQ(extra.valueAt<int64_t>(row), 100);
+      EXPECT_EQ(labels.valueAt<StringView>(row).str(), std::string(2048, index < 3 ? 'A' : 'C'));
+      const auto* array = nested.base()->as<ArrayVector>();
+      ASSERT_NE(array, nullptr);
+      const auto item = nested.index(row);
+      ASSERT_EQ(array->sizeAt(item), 1);
+      DecodedVector elements(*array->elements());
+      EXPECT_EQ(elements.valueAt<int64_t>(array->offsetAt(item)), index < 3 ? 3 : 9);
+    }
+  }
+}
+
+TEST(LateralJoinContinuationTest, FieldArgumentsRespectNullsTypesAndZeroStep) {
+  auto pool = pangrova::test::testLeafPool("lateral-argument-errors");
+  auto input = buildInputData(2, pool.get());
+  input->childAt(0)->setNull(1, true);
+  TableFunctionRegistry registry;
+  registry.registerBuiltins();
+  auto bind = registry.resolve(pangrova::capability::generated::pangrova_table_generate_series.id);
+  ASSERT_TRUE(bind);
+  auto field = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "input_id");
+  auto mismatch = std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "input_id");
+  EXPECT_THROW(bind(input, {field, mismatch}), VeloxUserError);
+  auto generate = bind(input, {field, field, field});
+  std::vector<int64_t> values(2, -1);
+  std::vector<vector_size_t> rows(2, -1);
+  std::optional<int64_t> next;
+  EXPECT_THROW(generate(0, values, rows, next), VeloxUserError);
+  EXPECT_THROW(generate(1, values, rows, next), VeloxUserError);
+  EXPECT_EQ(values, std::vector<int64_t>(2, -1));
+  EXPECT_EQ(rows, std::vector<vector_size_t>(2, -1));
+}
+
 TEST(LateralJoinContinuationTest, SeriesSpanningBatchesPreservesEveryInputRow) {
   auto pool = pangrova::test::testLeafPool("LateralJoinContinuationTest");
   auto input = buildInputData(2, pool.get());
   TableFunctionRegistry registry;
   registry.registerBuiltins();
-  auto generator = registry.resolve(
+  auto bind = registry.resolve(
       pangrova::capability::generated::pangrova_table_generate_series.id);
-  ASSERT_TRUE(generator);
+  ASSERT_TRUE(bind);
 
   std::vector<std::shared_ptr<const core::ITypedExpr>> arguments;
   arguments.push_back(std::make_shared<core::ConstantTypedExpr>(
       BIGINT(), variant(int64_t{1})));
   arguments.push_back(std::make_shared<core::ConstantTypedExpr>(
       BIGINT(), variant(int64_t{7})));
+  auto generator = bind(input, arguments);
   std::vector<int64_t> all_values;
   std::vector<vector_size_t> all_rows;
   for (vector_size_t row = 0; row < input->size(); ++row) {
     std::optional<int64_t> continuation;
     do {
-      std::vector<int64_t> values;
-      std::vector<vector_size_t> rows;
-      generator(input, row, arguments, values, rows, 3, pool.get(), continuation);
+      std::vector<int64_t> values(3);
+      std::vector<vector_size_t> rows(3);
+      const auto count = generator(row, values, rows, continuation);
+      ASSERT_LE(count, values.size());
+      values.resize(count);
+      rows.resize(count);
       EXPECT_LE(values.size(), 3u);
       all_values.insert(all_values.end(), values.begin(), values.end());
       all_rows.insert(all_rows.end(), rows.begin(), rows.end());
@@ -217,22 +319,26 @@ TEST(LateralJoinContinuationTest, DictionaryEncodedInputFieldPreservesValues) {
       std::vector<VectorPtr>{encoded});
   TableFunctionRegistry registry;
   registry.registerBuiltins();
-  auto generator = registry.resolve(
+  auto bind = registry.resolve(
       pangrova::capability::generated::pangrova_table_generate_series.id);
-  ASSERT_TRUE(generator);
+  ASSERT_TRUE(bind);
   std::vector<std::shared_ptr<const core::ITypedExpr>> arguments;
   arguments.push_back(std::make_shared<core::FieldAccessTypedExpr>(
       BIGINT(), "input_id"));
   arguments.push_back(std::make_shared<core::ConstantTypedExpr>(
       BIGINT(), variant(int64_t{2})));
 
+  auto generator = bind(input, arguments);
   std::vector<int64_t> all_values;
   for (vector_size_t row = 0; row < input->size(); ++row) {
     std::optional<int64_t> continuation;
     do {
-      std::vector<int64_t> values;
-      std::vector<vector_size_t> rows;
-      generator(input, row, arguments, values, rows, 2, pool.get(), continuation);
+      std::vector<int64_t> values(2);
+      std::vector<vector_size_t> rows(2);
+      const auto count = generator(row, values, rows, continuation);
+      ASSERT_LE(count, values.size());
+      values.resize(count);
+      rows.resize(count);
       all_values.insert(all_values.end(), values.begin(), values.end());
     } while (continuation);
   }
@@ -246,6 +352,8 @@ TEST(LateralJoinContinuationTest, DictionaryEncodedInputFieldPreservesValues) {
 class LateralJoinCardinalityTest
     : public ::testing::TestWithParam<LateralJoinCardinalityParam> {
  protected:
+  static void TearDownTestSuite() { pool_.reset(); }
+
   static void SetUpTestSuite() {
     pool_ = pangrova::test::testLeafPool("LateralJoinCardinalityTest");
   }

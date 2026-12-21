@@ -310,6 +310,12 @@ public final class PostgresGenerationStageExchangeStore implements GenerationSta
             org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan stage) throws SQLException {
         int count = row.getInt("physical_producer_count");
         if (row.wasNull()) return stage.parallelism();
+        return requireFrozenProducerCount(stage, count);
+    }
+
+    /** Both exchange restore and input-layout replay validate before consuming an adaptive cardinality. */
+    public static int requireFrozenProducerCount(
+            org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan stage, int count) {
         if (count <= 0 || (count >= stage.parallelism() && stage.splittableHashInputs().isEmpty())
                 || count > GenerationExchangeFinalization.maximumAdaptiveTasks(stage.parallelism())) {
             throw new IllegalStateException("Frozen Shuffle producer count differs from its original stage");

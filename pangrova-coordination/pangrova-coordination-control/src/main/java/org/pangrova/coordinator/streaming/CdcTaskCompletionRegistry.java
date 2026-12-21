@@ -9,6 +9,7 @@ import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -75,6 +76,18 @@ public final class CdcTaskCompletionRegistry {
             throw new IllegalStateException("CDC task already has a local waiter: " + taskId);
         }
         return waiter;
+    }
+
+    /** Waits for any retained terminal among the caller's active bounded mailboxes. */
+    Waiter awaitAny(List<Waiter> active, Duration timeout)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        if (active.isEmpty()) {
+            throw new IllegalArgumentException("CDC completion requires at least one active waiter");
+        }
+        CompletableFuture<?>[] terminals = active.stream().map(waiter -> waiter.terminal)
+                .toArray(CompletableFuture<?>[]::new);
+        CompletableFuture.anyOf(terminals).get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        return active.stream().filter(waiter -> waiter.terminal.isDone()).findFirst().orElseThrow();
     }
 
     int activeWaiterCount() {

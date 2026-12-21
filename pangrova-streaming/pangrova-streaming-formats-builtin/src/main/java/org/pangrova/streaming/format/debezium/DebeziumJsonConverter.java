@@ -1,10 +1,12 @@
 package org.pangrova.streaming.format.debezium;
 
+import com.fasterxml.jackson.core.JsonPointer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence;
+import org.pangrova.streaming.api.cdc.CdcSourceImageSchema;
 import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
 import org.pangrova.streaming.api.source.SourceRecord;
 import org.pangrova.streaming.format.json.SourceEventTime;
@@ -15,6 +17,7 @@ import org.pangrova.streaming.api.cdc.CdcRecordConverter;
 import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.format.json.CdcRowParser;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -43,11 +46,26 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
 
     static final String FORMAT_ID = "debezium-json";
 
-    private final ObjectMapper objectMapper = JsonMapperFactory.create();
+    private final ObjectMapper objectMapper = CdcRowParser.newMapper();
 
     @Override
     public String formatId() {
         return FORMAT_ID;
+    }
+
+    @Override
+    public CdcDeclaredSourceEvidence observeDeclaredSourceEvidence(SourceRecord record) {
+        return DebeziumDeclaredSourceEvidence.observe(objectMapper, record);
+    }
+
+    @Override
+    public Optional<CdcDeclaredSourceEvidence.TransportKey> observeDeclaredTransportKey(SourceRecord record) {
+        return DebeziumDeclaredSourceEvidence.transportKey(objectMapper, record.key());
+    }
+
+    @Override
+    public Optional<CdcSourceImageSchema> observeImageSchema(SourceRecord record) {
+        return DebeziumSourceImageSchema.observe(objectMapper, record);
     }
 
     @Override
@@ -60,8 +78,12 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
         }
         try {
             JsonNode root = objectMapper.readTree(record.value());
-            JsonNode body = root.has("payload") ? root.get("payload") : root;
-            return CdcDecodedRecord.data(List.of(buildEnvelope(body)));
+            boolean wrapped = root.has("payload");
+            JsonNode body = wrapped ? root.get("payload") : root;
+            var floating = new DebeziumFloatingValues(objectMapper.getFactory(), record.value());
+            var path = wrapped ? JsonPointer.compile("/payload") : JsonPointer.empty();
+            return CdcDecodedRecord.data(List.of(buildEnvelope(body, wrapped ? root.get("schema") : null,
+                    floating, path)));
         } catch (CdcRecordConversionException e) {
             throw e;
         } catch (Exception e) {
@@ -70,19 +92,19 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
         }
     }
 
-    private CdcEnvelope buildEnvelope(JsonNode body) {
+    private CdcEnvelope buildEnvelope(JsonNode body, JsonNode schema,
+            DebeziumFloatingValues floating, JsonPointer path) throws IOException {
         JsonNode opNode = body.get("op");
         if (opNode == null || opNode.isNull()) {
             throw new CdcRecordConversionException(
                     "Debezium JSON missing required 'op' field", null);
         }
         CdcOperation op = mapOp(opNode.asText());
-        CdcRow before = op == CdcOperation.INSERT
-                ? CdcRowParser.toCdcRow(body.get("before"))
-                : CdcRowParser.requireRow(body.get("before"), "before");
-        CdcRow after = op == CdcOperation.DELETE
-                ? CdcRowParser.toCdcRow(body.get("after"))
-                : CdcRowParser.requireRow(body.get("after"), "after");
+        DebeziumLogicalRows rows = new DebeziumLogicalRows(floating);
+        CdcRow before = rows.decode(body.get("before"), schema, "before", op != CdcOperation.INSERT,
+                path.appendProperty("before"));
+        CdcRow after = rows.decode(body.get("after"), schema, "after", op != CdcOperation.DELETE,
+                path.appendProperty("after"));
 
         // The envelope's own timestamp is connector processing time, not database event time.
         Optional<Instant> eventTime = "r".equals(opNode.asText()) ? Optional.empty()

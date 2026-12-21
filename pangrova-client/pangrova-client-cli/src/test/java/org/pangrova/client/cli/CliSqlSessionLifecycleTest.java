@@ -55,7 +55,7 @@ class CliSqlSessionLifecycleTest {
                 send(exchange, 200, revision(1, Map.of("schema", "accepted")));
             } else if (method.equals("GET") && path.equals(SESSION_PATH + "/" + SESSION)) {
                 if (closed.get()) {
-                    send(exchange, 404, Map.of("error_code", "SQL_SESSION_UNAVAILABLE", "message", "Unavailable"));
+                    send(exchange, 404, Map.of("error_code", "SESSION_UNAVAILABLE", "message", "Unavailable"));
                 } else {
                     send(exchange, 200, revision(2, Map.of("schema", "latest")));
                 }

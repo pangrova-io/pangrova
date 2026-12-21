@@ -11,43 +11,43 @@ class CTEMaterializationRuleTest {
 
     @Test
     void referenceCountOne_alwaysInline() {
-        assertThat(CTEMaterializationRule.shouldMaterialize(50_000, 1)).isFalse();
+        assertThat(CTEMaterializationRule.shouldMaterialize(50_000, 1, -1)).isFalse();
     }
 
     @Test
     void referenceCountZero_inline() {
-        assertThat(CTEMaterializationRule.shouldMaterialize(50_000, 0)).isFalse();
+        assertThat(CTEMaterializationRule.shouldMaterialize(50_000, 0, -1)).isFalse();
     }
 
     @Test
     void referenceTwice_lowCost_inline() {
         // inline = 500 * 2 = 1000, materialize = 500 + 1000(fallback) = 1500 → inline
-        assertThat(CTEMaterializationRule.shouldMaterialize(500, 2)).isFalse();
+        assertThat(CTEMaterializationRule.shouldMaterialize(500, 2, -1)).isFalse();
     }
 
     @Test
     void referenceTwice_highCost_materialize() {
         // inline = 5000 * 2 = 10000, materialize = 5000 + 1000(fallback) = 6000 → materialize
-        assertThat(CTEMaterializationRule.shouldMaterialize(5000, 2)).isTrue();
+        assertThat(CTEMaterializationRule.shouldMaterialize(5000, 2, -1)).isTrue();
     }
 
     @Test
     void referenceFiveTimes_materialize() {
         // inline = 500 * 5 = 2500, materialize = 500 + 1000(fallback) = 1500 → materialize
-        assertThat(CTEMaterializationRule.shouldMaterialize(500, 5)).isTrue();
+        assertThat(CTEMaterializationRule.shouldMaterialize(500, 5, -1)).isTrue();
     }
 
     @Test
     void exactBreakEvenPoint_materialize() {
         // cteCost = 1000, refCount = 2 → materialize = 2000, inline = 2000 → equal cost → materialize
         // (materializing is preferred at break-even: compute once + read is better than compute twice)
-        assertThat(CTEMaterializationRule.shouldMaterialize(1000, 2)).isTrue();
+        assertThat(CTEMaterializationRule.shouldMaterialize(1000, 2, -1)).isTrue();
     }
 
     @Test
     void justAboveBreakEven_materialize() {
         // cteCost = 1001, refCount = 2 → materialize = 2001, inline = 2002 → materialize
-        assertThat(CTEMaterializationRule.shouldMaterialize(1001, 2)).isTrue();
+        assertThat(CTEMaterializationRule.shouldMaterialize(1001, 2, -1)).isTrue();
     }
 
     // --- shouldMaterialize (dynamic, with row estimate) ---

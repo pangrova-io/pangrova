@@ -123,8 +123,16 @@ class PangrovaArbitrator : public facebook::velox::memory::MemoryArbitrator {
   int64_t nonJvmCapBytes() const;
 
  private:
-  void commitCapacity(facebook::velox::memory::MemoryPool* pool,
+  bool commitCapacity(facebook::velox::memory::MemoryPool* pool,
                       int64_t granted, uint64_t requested);
+
+  bool reserveFromSelf(facebook::velox::memory::MemoryPool* pool, uint64_t requested);
+  void returnExternalCredit(int64_t bytes);
+  uint64_t returnCapacity(uint64_t actualBytes);
+  bool ensureLocalCapacity(facebook::velox::memory::MemoryPool* pool, uint64_t requested);
+  uint64_t reclaimAndShrink(facebook::velox::memory::MemoryPool* pool, uint64_t target,
+                            const std::shared_ptr<std::mutex>& permit, bool local);
+  std::shared_ptr<std::mutex> reclaimPermit(facebook::velox::memory::MemoryPool* pool);
 
   // Frees up to targetBytes. Pass 1 shrinks unused capacity; pass 2 (only when
   // allowSpill) drives operator reclaim so used bytes can be spilled. Returns
@@ -139,6 +147,9 @@ class PangrovaArbitrator : public facebook::velox::memory::MemoryArbitrator {
     std::weak_ptr<facebook::velox::memory::MemoryPool> pool;
     int32_t priority;  // Lower value = higher priority (shrunk last).
     uint64_t capacity;  // Capacity at registration time.
+    // Only one active spill/reclaim per existing root. Never held over a
+    // reservation return into the external listener.
+    std::shared_ptr<std::mutex> reclaim_permit = std::make_shared<std::mutex>();
   };
 
   BlockAllocationListener* listener_;  // Non-owning.

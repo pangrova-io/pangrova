@@ -43,6 +43,15 @@ import java.util.Set;
 public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStore, ReadAuthorizationSubjectSource {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcRoleStore.class);
+    private static final String SELECT_ROLES =
+            "SELECT role_name, description, created_by, created_at FROM pangrova_roles";
+    private static final String SELECT_USERS =
+            "SELECT user_id, role_name, granted_by, granted_at FROM pangrova_user_roles";
+    private static final String SELECT_GROUPS =
+            "SELECT group_name, role_name, mapped_by, mapped_at FROM pangrova_group_roles";
+    static final String VERIFY_READ_AUTHORITY = "SELECT roles.*, grants.*, users.*, groups.* FROM ("
+            + SELECT_ROLES + ") roles CROSS JOIN (" + JdbcGrantStore.SELECT_GRANTS + ") grants CROSS JOIN ("
+            + SELECT_USERS + ") users CROSS JOIN (" + SELECT_GROUPS + ") groups WHERE FALSE";
     private static final String EFFECTIVE_ROLES = """
             SELECT registered.role_name FROM pangrova_roles registered
             JOIN (
@@ -100,11 +109,24 @@ public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStor
         super(dataSource);
     }
 
+    /** Validates the catalog projections and database privileges without scanning any authority rows. */
+    public void verifyReadAuthority() {
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement statement = conn.prepareStatement(VERIFY_READ_AUTHORITY);
+             ResultSet rows = statement.executeQuery()) {
+            if (rows.next()) {
+                throw new IllegalStateException("Unexpected row from security read authority check");
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot read authoritative roles, memberships and grants", failure);
+        }
+    }
+
     // ---- role catalog -------------------------------------------------------
 
     @Override
     public List<Role> listRoles() {
-        String sql = "SELECT role_name, description, created_by, created_at FROM pangrova_roles ORDER BY role_name";
+        String sql = SELECT_ROLES + " ORDER BY role_name";
         List<Role> roles = new ArrayList<>();
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql);
@@ -120,7 +142,7 @@ public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStor
 
     @Override
     public Optional<Role> findRole(String roleName) {
-        String sql = "SELECT role_name, description, created_by, created_at FROM pangrova_roles WHERE role_name = ?";
+        String sql = SELECT_ROLES + " WHERE role_name = ?";
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, roleName);
@@ -238,8 +260,7 @@ public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStor
 
     @Override
     public List<UserRoleAssignment> listUserRoles() {
-        String sql = "SELECT user_id, role_name, granted_by, granted_at FROM pangrova_user_roles "
-                + "ORDER BY user_id, role_name";
+        String sql = SELECT_USERS + " ORDER BY user_id, role_name";
         List<UserRoleAssignment> out = new ArrayList<>();
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql);
@@ -315,8 +336,7 @@ public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStor
 
     @Override
     public List<GroupRoleMapping> listGroupRoles() {
-        String sql = "SELECT group_name, role_name, mapped_by, mapped_at FROM pangrova_group_roles "
-                + "ORDER BY group_name, role_name";
+        String sql = SELECT_GROUPS + " ORDER BY group_name, role_name";
         List<GroupRoleMapping> out = new ArrayList<>();
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql);

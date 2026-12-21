@@ -1,13 +1,12 @@
 package org.pangrova.coordinator.maintenance;
 
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
-import org.pangrova.table.api.ownership.TableControlRecord;
+import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
 import org.pangrova.table.ownership.TableControlService;
-import org.pangrova.table.api.enums.TableControlState;
-import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.MaintenanceTableSource;
 
-import java.util.Collection;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.List;
 import java.util.Objects;
 
@@ -31,19 +30,14 @@ public final class ControlledTableSource implements MaintenanceTableSource {
     }
 
     @Override
-    public Collection<String> listManagedTables() {
+    public Page scanAfter(Optional<UUID> after, int limit) {
         if (!control.enabled()) {
-            return List.of();
+            return new Page(List.of(), Optional.empty());
         }
-        return control.listLive().stream()
-                .filter(record -> record.state() == TableControlState.ACTIVE)
-                .filter(this::hasEnabledOperation)
-                .map(TableControlRecord::qualifiedName)
-                .toList();
-    }
-
-    private boolean hasEnabledOperation(TableControlRecord record) {
-        TableMaintenancePolicy policy = policies.policyFor(record);
-        return !policy.enabledOperations().isEmpty();
+        var page = control.scanRegistrations(after, limit);
+        // Advance by the scanned page, even when no registrations belong to the service tenant.
+        var eligible = page.stream().filter(ControlledTableMaintenance::inAutomaticScope).toList();
+        return new Page(policies.candidateNames(eligible), page.size() < limit ? Optional.empty()
+                : Optional.of(page.get(page.size() - 1).tableId()));
     }
 }

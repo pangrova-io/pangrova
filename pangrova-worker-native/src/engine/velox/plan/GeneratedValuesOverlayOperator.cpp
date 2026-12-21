@@ -2,13 +2,17 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include "engine/velox/plan/GeneratedValuesOverlayOperator.h"
+#include "engine/velox/plan/OperatorMemoryResource.h"
 
 #include <algorithm>
+#include <chrono>
+#include <span>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/exec/Task.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/DecodedVector.h"
 
@@ -51,12 +55,23 @@ GeneratedValuesOverlayOperator::GeneratedValuesOverlayOperator(
       config_(node->config()),
       runtime_(node->runtime()) {}
 
+void GeneratedValuesOverlayOperator::checkpoint() const {
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  if (operatorCtx()->task()->getCancellationToken().isCancellationRequested() ||
+      (config_->read_budget && config_->read_budget->stopped()) ||
+      (config_->deadline_epoch_ms > 0 && now >= config_->deadline_epoch_ms)) {
+    throw std::runtime_error("Generated-values overlay cancelled or deadline expired");
+  }
+}
+
 bool GeneratedValuesOverlayOperator::needsInput() const {
   return !noMoreInput_ && output_ == nullptr;
 }
 
 void GeneratedValuesOverlayOperator::addInput(
     facebook::velox::RowVectorPtr input) {
+  checkpoint();
   VELOX_USER_CHECK(!noMoreInput_,
                    "GeneratedValuesOverlay received input after EOS");
   VELOX_USER_CHECK(
@@ -76,6 +91,7 @@ void GeneratedValuesOverlayOperator::addInput(
   std::vector<GeneratedValueClaim> claims;
   claims.reserve(input->size());
   for (facebook::velox::vector_size_t row = 0; row < input->size(); ++row) {
+    checkpoint();
     VELOX_USER_CHECK(
         !source_objects.isNullAt(row) && !row_positions.isNullAt(row),
         "GeneratedValuesOverlay join keys must be non-null");
@@ -123,34 +139,36 @@ void GeneratedValuesOverlayOperator::addInput(
   auto elements = facebook::velox::BaseVector::create(facebook::velox::REAL(),
                                                       rows * dimension, pool());
   auto* flat_elements = elements->asFlatVector<float>();
+  auto* raw_elements = flat_elements->mutableRawValues();
   auto nulls = facebook::velox::AlignedBuffer::allocate<bool>(
       rows, pool(), facebook::velox::bits::kNotNull);
   auto* raw_nulls = nulls->asMutable<uint64_t>();
 
-  for (facebook::velox::vector_size_t row = 0; row < rows; ++row) {
-    const auto source =
-        source_objects.valueAt<facebook::velox::StringView>(row);
-    const std::string source_id(source.data(), source.size());
-    const uint64_t position =
-        static_cast<uint64_t>(row_positions.valueAt<int64_t>(row));
-    const auto& source_values = config_->sources.at(source_id);
-    const uint64_t ordinal = source_values.row_ordinals.at(position);
-    VELOX_USER_CHECK_LT(
-        ordinal, source_values.validity.size(),
-        "GeneratedValuesOverlay validity ordinal is out of bounds");
-    const uint64_t base = ordinal * dimension;
-    VELOX_USER_CHECK_LE(
-        base + dimension, source_values.values.size(),
-        "GeneratedValuesOverlay artifact ordinal is out of bounds");
-    raw_offsets[row] = row * dimension;
-    raw_sizes[row] = source_values.validity[ordinal] == 0 ? 0 : dimension;
-    facebook::velox::bits::setNull(raw_nulls, row,
-                                   source_values.validity[ordinal] == 0);
-    for (uint32_t index = 0; index < dimension; ++index) {
-      flat_elements->set(row * dimension + index,
-                         source_values.values[base + index]);
-    }
-  }
+  OperatorMemoryResource scratchOwner(pool());
+  resource::SelectedVectorBatchRead::read(claims.size(), dimension,
+      std::span<float>(raw_elements, static_cast<size_t>(rows) * dimension),
+      [&](size_t row) {
+        return resource::SelectedVectorReadKey{claims[row].source_object_id, claims[row].ordinal};
+      },
+      [&](size_t row) -> resource::SelectedFloatVectorReader& {
+        const auto& source = config_->sources.at(claims[row].source_object_id);
+        if (opened_source_ != &source) {
+          // The immutable plan keeps the exact local objects pinned. Each
+          // driver still owns at most one selected segment reader.
+          auto selected = config_->open_values(source.values, source.row_count, source.dimension);
+          VELOX_USER_CHECK(selected != nullptr, "GeneratedValuesOverlay reader is missing");
+          reader_ = std::move(selected);
+          opened_source_ = &source;
+        }
+        return *reader_;
+      },
+      [&](size_t outputRow, bool valid) {
+        const auto row = static_cast<facebook::velox::vector_size_t>(outputRow);
+        raw_offsets[row] = row * dimension;
+        raw_sizes[row] = valid ? dimension : 0;
+        facebook::velox::bits::setNull(raw_nulls, row, !valid);
+      }, scratchOwner, [this] { checkpoint(); });
+  checkpoint();
 
   auto generated_values = std::make_shared<facebook::velox::ArrayVector>(
       pool(), outputType_->childAt(outputType_->size() - 1), nulls, rows,

@@ -20,6 +20,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -132,8 +134,11 @@ TEST(ParquetRangeScanTest, RetainedIcebergAndPaimonUseTheSameExactProviderBounda
         };
 
     std::vector<int64_t> actual;
+    std::vector<int64_t> positions;
+    const auto projection = sdk::ROW(
+        {std::string(kPhysicalRowPositionColumnName), "id"}, {sdk::BIGINT(), sdk::BIGINT()});
     {
-      PangrovaVeloxDataSource source(pool.get(), rows->rowType(), rows->rowType(),
+      PangrovaVeloxDataSource source(pool.get(), projection, rows->rowType(),
           "", "", nullptr, kDefaultBatchTargetBytes, 1L * 1024 * 1024, nullptr, nullptr, provider);
       source.setReadBudget(budget);
       split::SplitConfig selected;
@@ -158,13 +163,18 @@ TEST(ParquetRangeScanTest, RetainedIcebergAndPaimonUseTheSameExactProviderBounda
           PangrovaVeloxConnector::kConnectorId, selected));
       sdk::ContinueFuture future = folly::makeSemiFuture();
       for (auto batch = source.next(2, future); batch && *batch; batch = source.next(2, future)) {
-        sdk::DecodedVector decoded(*(*batch)->childAt(0));
+        ASSERT_EQ((*batch)->type()->toString(), projection->toString());
+        sdk::DecodedVector locators(*(*batch)->childAt(0));
+        sdk::DecodedVector decoded(*(*batch)->childAt(1));
         for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
+          ASSERT_FALSE(locators.isNullAt(row));
+          positions.push_back(locators.valueAt<int64_t>(row));
           actual.push_back(decoded.valueAt<int64_t>(row));
         }
       }
     }
     EXPECT_EQ(actual, expected);
+    EXPECT_EQ(positions, (std::vector<int64_t>{0, 1, 2, 3, 4, 5}));
     EXPECT_EQ(opens, 1);
     EXPECT_GT(probe->calls, 0);
     const auto reads = budget->snapshot();
@@ -174,6 +184,171 @@ TEST(ParquetRangeScanTest, RetainedIcebergAndPaimonUseTheSameExactProviderBounda
     EXPECT_EQ(reads.failed_calls, 0);
     EXPECT_EQ(budget->activeReads(), 0);
     budget->stopAndDrain();
+  }
+}
+
+TEST(ParquetRangeScanTest, PartitionedRenamedHistoricalFilesKeepValuesAndPromotion) {
+  char temp[] = "/tmp/pangrova-partition-evolution-XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  auto root = pangrova::test::testRootPool("PartitionedSchemaEvolution");
+  auto pool = root->addLeafChild("scan");
+  sdk::test::VectorMaker maker(pool.get());
+  const auto logical = sdk::ROW({"region", "content", "quantity", "id"},
+      {sdk::VARCHAR(), sdk::VARCHAR(), sdk::BIGINT(), sdk::BIGINT()});
+  // The same selected partition can originate in ordinary Paimon data (its
+  // partition column is physically present) or an Iceberg partition value
+  // supplied by file metadata. Both must retain the historical payload name.
+  for (const bool paimon : {false, true}) {
+    SCOPED_TRACE(paimon ? "Paimon stored partition" : "Iceberg metadata partition");
+    auto id = maker.flatVector<int64_t>({1, 2});
+    auto region = maker.flatVector<sdk::StringView>({sdk::StringView("east"), sdk::StringView("east")});
+    auto payload = maker.flatVector<sdk::StringView>({sdk::StringView("first"), sdk::StringView("second")});
+    auto quantity = maker.flatVector<int32_t>({-7, 42});
+    auto physical = paimon ? maker.rowVector({"id", "region", "payload", "quantity"},
+        {id, region, payload, quantity}) : maker.rowVector({"id", "payload", "quantity"},
+        {id, payload, quantity});
+    const auto path = (directory / (paimon ? "paimon.parquet" : "iceberg.parquet")).string();
+    writeParquet(path, physical, *root, *pool);
+    split::SplitConfig original;
+    original.connector_id = paimon ? "paimon" : "iceberg";
+    original.file_path = path;
+    original.file_format = split::FileFormatType::PARQUET;
+    original.length = static_cast<int64_t>(std::filesystem::file_size(path));
+    if (paimon) {
+      original.paimon.emplace().snapshot_id = 1;
+      original.paimon->partition_values = {{"region", "east"}};
+    } else {
+      original.iceberg.emplace().snapshot_id = 1;
+      original.iceberg->data_file_size_bytes = original.length;
+      original.partition_values = {{"region", "east"}};
+    }
+    original.column_mappings = {{1, 1, "region", "region"},
+        {2, 2, "payload", "content"}, {3, 3, "quantity", "quantity"}, {0, 0, "id", "id"}};
+    original.type_promotions = {{3, "INTEGER", "BIGINT", "quantity"}};
+    PangrovaVeloxDataSource source(pool.get(), logical, logical);
+    auto budget = std::make_shared<resource::TaskObjectReadBudget>(64 * original.length);
+    source.setReadBudget(budget);
+    source.addSplit(std::make_shared<PangrovaConnectorSplit>(
+        PangrovaVeloxConnector::kConnectorId, original));
+    std::vector<std::string> actualRegion, actualContent;
+    std::vector<int64_t> actualQuantity, actualIds;
+    sdk::ContinueFuture future = folly::makeSemiFuture();
+    for (auto batch = source.next(1, future); batch && *batch; batch = source.next(1, future)) {
+      ASSERT_EQ((*batch)->type()->toString(), logical->toString());
+      sdk::DecodedVector regions(*(*batch)->childAt(0)), contents(*(*batch)->childAt(1));
+      sdk::DecodedVector quantities(*(*batch)->childAt(2)), ids(*(*batch)->childAt(3));
+      for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
+        ASSERT_FALSE(regions.isNullAt(row));
+        ASSERT_FALSE(contents.isNullAt(row));
+        ASSERT_FALSE(quantities.isNullAt(row));
+        ASSERT_FALSE(ids.isNullAt(row));
+        actualRegion.push_back(regions.valueAt<sdk::StringView>(row).str());
+        actualContent.push_back(contents.valueAt<sdk::StringView>(row).str());
+        actualQuantity.push_back(quantities.valueAt<int64_t>(row));
+        actualIds.push_back(ids.valueAt<int64_t>(row));
+      }
+    }
+    EXPECT_EQ(actualRegion, (std::vector<std::string>{"east", "east"}));
+    EXPECT_EQ(actualContent, (std::vector<std::string>{"first", "second"}));
+    EXPECT_EQ(actualQuantity, (std::vector<int64_t>{-7, 42}));
+    EXPECT_EQ(actualIds, (std::vector<int64_t>{1, 2}));
+  }
+}
+
+TEST(ParquetRangeScanTest, PaimonMergeFiltersMemberPositionsBeforeSelectingTheLatestValue) {
+  char temp[] = "/tmp/pangrova-paimon-merge-vector-XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  auto root = pangrova::test::testRootPool("PaimonMergeVector");
+  auto pool = root->addLeafChild("scan");
+  sdk::test::VectorMaker maker(pool.get());
+  const auto logical = sdk::ROW({"id", "v"}, {sdk::BIGINT(), sdk::BIGINT()});
+  const auto oldPath = (directory / "level-1.parquet").string();
+  const auto newPath = (directory / "level-0.parquet").string();
+  const std::vector<std::string> names{"id", "v", "_SEQUENCE_NUMBER", "_VALUE_KIND"};
+  writeParquet(oldPath, maker.rowVector(names, {
+      maker.flatVector<int64_t>({1, 2, 3, 4, 5, 6}), maker.flatVector<int64_t>({10, 20, 30, 40, 50, 60}),
+      maker.flatVector<int64_t>({1, 2, 3, 4, 5, 6}), maker.flatVector<int8_t>({0, 0, 0, 0, 0, 0})}), *root, *pool);
+  writeParquet(newPath, maker.rowVector(names, {
+      maker.flatVector<int64_t>({2, 4}), maker.flatVector<int64_t>({22, 44}),
+      maker.flatVector<int64_t>({7, 8}), maker.flatVector<int8_t>({0, 0})}), *root, *pool);
+
+  // Paimon 2.1.1 BitmapDeletionVector serialized for positions 0 and 1.
+  const std::array<uint8_t, 32> retired{
+      0x00, 0x00, 0x00, 0x18, 0x5e, 0x43, 0xf2, 0xd0,
+      0x3a, 0x30, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x01, 0x00, 0x10, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x01, 0x00, 0x50, 0xa7, 0x5c, 0x34};
+  const auto vectorPath = (directory / "index.bin").string();
+  {
+    std::ofstream index(vectorPath, std::ios::binary);
+    index.write(reinterpret_cast<const char*>(retired.data()), retired.size());
+    ASSERT_TRUE(index.good());
+  }
+  auto vector = std::make_shared<protocol::v2::DeletionVectorReference>();
+  vector->set_opaque_location(vectorPath);
+  vector->set_byte_length(24);
+  vector->set_physical_rows(6);
+  vector->set_cardinality(2);
+  protocol::v2::ObjectStoreExecutionBinding storage;
+  storage.set_warehouse_uri(directory.string());
+  storage.set_tenant_id("tenant-a");
+  auto* catalog = storage.mutable_catalog();
+  catalog->set_catalog_name("lake");
+  catalog->set_connector_provider("paimon");
+  catalog->set_catalog_incarnation_id("catalog-incarnation-1");
+  catalog->set_catalog_revision(1);
+  catalog->mutable_configuration_fingerprint()->set_algorithm(protocol::v2::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'c'));
+
+  split::SplitConfig original;
+  original.connector_id = "paimon";
+  original.file_path = newPath;
+  original.length = std::filesystem::file_size(newPath);
+  original.storage_binding = storage.SerializeAsString();
+  original.paimon_vector_deadline_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count() + 60000;
+  auto& group = original.paimon.emplace();
+  group.snapshot_id = 2;
+  group.primary_keys = {"id"};
+  group.needs_merge = true;
+  group.merge_engine = "deduplicate";
+  group.deletion_vectors_enabled = true;
+  group.lsm_levels.resize(2);
+  auto& older = group.lsm_levels[0];
+  older.level = 1;
+  auto& file = older.files.emplace_back();
+  file.file_path = oldPath;
+  file.file_size = std::filesystem::file_size(oldPath);
+  file.deletion_vector = vector;
+  auto& fresh = group.lsm_levels[1].files.emplace_back();
+  fresh.file_path = newPath;
+  fresh.file_size = std::filesystem::file_size(newPath);
+
+  const auto scan = [&] {
+    PangrovaVeloxDataSource source(pool.get(), logical, logical);
+    auto budget = std::make_shared<resource::TaskObjectReadBudget>(16 * 1024 * 1024, "tenant-a");
+    source.setReadBudget(budget);
+    source.addSplit(std::make_shared<PangrovaConnectorSplit>(PangrovaVeloxConnector::kConnectorId, original));
+    sdk::ContinueFuture future = folly::makeSemiFuture();
+    std::vector<int64_t> values;
+    for (auto batch = source.next(1, future); batch && *batch; batch = source.next(1, future)) {
+      sdk::DecodedVector decoded(*(*batch)->childAt(1));
+      for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) values.push_back(decoded.valueAt<int64_t>(row));
+    }
+    EXPECT_GE(budget->completedReturnedBytes(), retired.size() + 8);
+    return values;
+  };
+  EXPECT_EQ(scan(), (std::vector<int64_t>{22, 30, 44, 50, 60}));
+  vector->set_physical_rows(7);
+  try {
+    (void)scan();
+    FAIL() << "Paimon merge accepted a deletion vector for a different physical row count";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_STREQ(error.what(), "Paimon merge vector differs from the Parquet footer row count");
   }
 }
 

@@ -8,14 +8,17 @@ import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.system.FilesTable;
 import org.apache.paimon.table.system.PartitionsTable;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.utils.RowDataToObjectArrayConverter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -26,6 +29,7 @@ import org.pangrova.testing.integration.e2e.PangrovaE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -34,8 +38,10 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -81,6 +87,72 @@ class PaimonFilesMetadataE2ETest extends PangrovaE2ETestBase {
                     .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(current);
             assertThat(executeQuery("SELECT * FROM " + qualified + " FOR VERSION AS OF " + version))
                     .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(first);
+        }
+    }
+
+    @Test
+    void partitionDeletionVectorsMatchTheSdkAcrossIndexedAndEarlierSnapshots() throws Exception {
+        String tableName = "partition_dv_" + UUID.randomUUID().toString().replace("-", "");
+        String qualified = CATALOG + ".default." + tableName;
+        var options = new Options();
+        options.setString("warehouse", paimonWarehouse().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("default", true);
+            var id = Identifier.create("default", tableName);
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("region", DataTypes.STRING()).column("label", DataTypes.STRING())
+                    .primaryKey("region", "id").partitionKeys("region")
+                    .option("bucket", "1").option("bucket-key", "id").option("file.format", "parquet")
+                    .option("deletion-vectors.enabled", "true").option("deletion-vectors.merge-on-read", "true")
+                    .option("changelog-producer", "lookup").option("compaction.min.file-num", "2")
+                    .option("target-file-size", "16 kb").build(), false);
+            var source = (FileStoreTable) catalog.getTable(id);
+            var east = BinaryString.fromString("east");
+            var west = BinaryString.fromString("west");
+            var rows = IntStream.rangeClosed(1, 1001).mapToObj(i -> GenericRow.of(i, i == 1001 ? west : east,
+                    BinaryString.fromString("value-" + i + "-" + UUID.nameUUIDFromBytes(
+                            (i + "x").getBytes(StandardCharsets.UTF_8))))).toArray(GenericRow[]::new);
+            writeForLookup(source, rows);
+            long firstVersion = source.latestSnapshot().orElseThrow().id();
+            var first = sdkRows(new PartitionsTable(source));
+            writeForLookup(source, GenericRow.ofKind(RowKind.UPDATE_AFTER, 1, east, BinaryString.fromString("aa")));
+            writeForLookup(source, GenericRow.ofKind(RowKind.DELETE, 2, east, rows[1].getString(2)),
+                    GenericRow.ofKind(RowKind.UPDATE_AFTER, 3, east, BinaryString.fromString("c")));
+            var indexedSnapshot = source.latestSnapshot().orElseThrow();
+            assertThat(indexedSnapshot.indexManifest()).isNotNull();
+            var indexed = sdkRows(new PartitionsTable(source));
+            assertThat(indexed).hasSize(2);
+            var deleted = indexed.stream().filter(row -> ((Long) row.get("deleted_record_count")) > 0).toList();
+            assertThat(deleted).singleElement().satisfies(row -> assertThat(row.get("partition")).isEqualTo("region=east"));
+            assertThat(indexed).anySatisfy(row -> {
+                assertThat(row.get("partition")).isEqualTo("region=west");
+                assertThat(row.get("deleted_record_count")).isEqualTo(0L);
+            });
+            assertThat(executeQuery("SELECT * FROM " + qualified + "$partitions")).extracting(TypedRow::toRawMap)
+                    .containsExactlyInAnyOrderElementsOf(indexed);
+            assertThat(executeQuery("SHOW PARTITIONS FROM " + qualified)).extracting(TypedRow::toRawMap)
+                    .containsExactlyInAnyOrderElementsOf(indexed);
+            assertThat(executeQuery("SELECT * FROM " + qualified + "$partitions WHERE deleted_record_count > 0"))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(deleted);
+            var files = sdkFiles(source);
+            writeForLookup(source, GenericRow.ofKind(RowKind.UPDATE_AFTER, 4, east, BinaryString.fromString("next")));
+            assertThat(source.latestSnapshot().orElseThrow().id()).isGreaterThan(indexedSnapshot.id());
+            assertThat(executeQuery("SELECT * FROM " + qualified + "$partitions FOR VERSION AS OF " + firstVersion))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(first);
+            assertThat(executeQuery("SELECT * FROM " + qualified + "$partitions FOR VERSION AS OF " + indexedSnapshot.id()))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(indexed);
+            assertThat(executeQuery("SELECT * FROM " + qualified + "$files FOR VERSION AS OF " + indexedSnapshot.id()))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(files);
+        }
+    }
+
+    private void writeForLookup(FileStoreTable source, GenericRow... rows) throws Exception {
+        var builder = source.newBatchWriteBuilder();
+        try (var io = new IOManagerImpl(paimonWarehouse().resolve("lookup-spill").toString());
+                var writer = builder.newWrite(); var commit = builder.newCommit()) {
+            writer.withIOManager(io);
+            for (var row : rows) writer.write(row);
+            commit.commit(writer.prepareCommit());
         }
     }
 
@@ -139,6 +211,7 @@ class PaimonFilesMetadataE2ETest extends PangrovaE2ETestBase {
             var source = (FileStoreTable) catalog.getTable(id);
             write(source, GenericRow.of(1L, BinaryString.fromString("east"), BinaryString.fromString("original")));
             var first = sdkFiles(source);
+            var firstPartitions = sdkRows(new PartitionsTable(source));
             write(source, GenericRow.of(2L, BinaryString.fromString("west"), null));
             assertThat(executeQuery("SELECT * FROM " + qualified + "$files FOR VERSION AS OF 1"))
                     .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(first);
@@ -146,6 +219,10 @@ class PaimonFilesMetadataE2ETest extends PangrovaE2ETestBase {
                     SchemaChange.addColumn("added", DataTypes.BIGINT())), false);
             var evolved = (FileStoreTable) catalog.getTable(id);
             var expected = sdkFiles(evolved);
+            assertThat(executeQuery("SELECT * FROM " + qualified + "$files FOR VERSION AS OF 1"))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(first);
+            assertThat(executeQuery("SELECT * FROM " + qualified + "$partitions FOR VERSION AS OF 1"))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(firstPartitions);
             assertThat(executeQuery("SELECT * FROM " + qualified + "$files"))
                     .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(expected);
             assertThat(executeQuery("SHOW FILES FROM " + qualified))
@@ -216,6 +293,69 @@ class PaimonFilesMetadataE2ETest extends PangrovaE2ETestBase {
             assertThat(executeQuery("SELECT * FROM " + CATALOG + ".default." + tableName + "$files"))
                     .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(expected);
         }
+    }
+
+    @Test
+    void wideDenseStatisticsFollowHistoricalSourceNamesAndFieldIds() throws Exception {
+        String tableName = "dense_stats_" + UUID.randomUUID().toString().replace("-", "");
+        String qualified = CATALOG + ".default." + tableName + "$files";
+        Options options = new Options();
+        options.setString("warehouse", paimonWarehouse().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("default", true);
+            int sensorCount = 512;
+            var schema = Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("metadata.stats-dense-store", "true").option("metadata.stats-mode", "full");
+            for (int sensor = 0; sensor < sensorCount; sensor++) {
+                String name = denseSensorName(sensor);
+                schema.column(name, DataTypes.INT());
+                if (sensor % 2 != 0) schema.option("fields." + name + ".stats-mode", "none");
+            }
+            var id = Identifier.create("default", tableName);
+            catalog.createTable(id, schema.build(), false);
+            var old = (FileStoreTable) catalog.getTable(id);
+            write(old, denseStatsRow(old, 1, 0), denseStatsRow(old, 1, 1));
+            var historical = sdkFiles(old);
+            long version = old.latestSnapshot().orElseThrow().id();
+            catalog.alterTable(id, List.of(SchemaChange.renameColumn(denseSensorName(0), "original_sensor"),
+                    SchemaChange.addColumn(denseSensorName(0), DataTypes.INT()),
+                    SchemaChange.updateColumnPosition(SchemaChange.Move.after("original_sensor",
+                            denseSensorName(10)))), false);
+            var current = (FileStoreTable) catalog.getTable(id);
+            write(current, denseStatsRow(current, 2, 0), denseStatsRow(current, 2, 1));
+
+            var activeFiles = current.newReadBuilder().newScan().plan().splits().stream()
+                    .map(DataSplit.class::cast).flatMap(split -> split.dataFiles().stream()).toList();
+            assertThat(activeFiles).hasSize(2).allSatisfy(file -> {
+                assertThat(file.valueStatsCols()).isNotNull().hasSizeBetween(257, 258);
+                assertThat(file.valueStats().minValues().getFieldCount()).isEqualTo(file.valueStatsCols().size());
+            });
+            var expected = sdkFiles(current);
+            assertThat(expected).hasSize(2);
+            assertThat(expected).anySatisfy(row -> {
+                assertThat(row.get("min_value_stats").toString()).contains("original_sensor=10001",
+                        "sensor_0000=null", "sensor_0001=null");
+                assertThat(row.get("null_value_counts").toString()).contains("sensor_0000=2");
+            });
+            assertThat(executeQuery("SELECT * FROM " + qualified)).extracting(TypedRow::toRawMap)
+                    .containsExactlyInAnyOrderElementsOf(expected);
+            assertThat(executeQuery("SELECT * FROM " + qualified + " FOR VERSION AS OF " + version))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(historical);
+        }
+    }
+
+    private static String denseSensorName(int sensor) {
+        return String.format(Locale.ROOT, "sensor_%04d", sensor);
+    }
+
+    private static GenericRow denseStatsRow(FileStoreTable table, int group, int row) {
+        var value = new GenericRow(table.rowType().getFieldCount());
+        value.setField(0, group * 1000L + row);
+        for (int ordinal = 1; ordinal < value.getFieldCount(); ordinal++) {
+            value.setField(ordinal, group * 10000 + table.schema().fields().get(ordinal).id() + row);
+        }
+        return value;
     }
 
     private static Schema.Builder scalarStatisticsSchema() {

@@ -29,6 +29,42 @@ class CliAuthenticationArgsTest {
     }
 
     @Test
+    void halfBasicCredentialsReportTheMissingOptionInsteadOfFailingOnNull() {
+        for (String[] args : new String[][]{{"--user", "reader"}, {"--password", "secret"}}) {
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(args))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Basic credentials require --user with --password or --password-env");
+        }
+    }
+
+    @Test
+    void passwordEnvironmentSourceKeepsTheSecretOutOfTheArgumentList() {
+        String secret = System.getenv("PATH");
+        assertThat(secret).isNotBlank();
+        var fromEnvironment = PangrovaCli.parseArgs(
+                new String[] {"--user", "reader", "--password-env", "PATH"});
+        assertThat(fromEnvironment.authentication.authorizationHeader())
+                .isEqualTo(ClientAuthentication.basic("reader", secret).authorizationHeader());
+    }
+
+    @Test
+    void passwordSourcesAreMutuallyExclusiveAndRequireAUser() {
+        assertThatThrownBy(() -> PangrovaCli.parseArgs(
+                new String[] {"--user", "reader", "--password", "secret", "--password-env", "PATH"}))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Basic password sources are mutually exclusive");
+        assertThatThrownBy(() -> PangrovaCli.parseArgs(new String[] {"--password-env", "PATH"}))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Basic credentials require --user");
+        for (String name : new String[] {"", "invalid-name", "PANGROVA_CLI_TEST_ABSENT_PASSWORD_7C427804"}) {
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(
+                    new String[] {"--user", "reader", "--password-env", name}))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Basic password environment variable");
+        }
+    }
+
+    @Test
     void environmentTokenSourcesCannotBecomeAnonymousOrRevealValues() {
         for (String name : new String[]{"", "invalid-name", "PANGROVA_CLI_TEST_ABSENT_TOKEN_7C427804"}) {
             assertThatThrownBy(() -> PangrovaCli.parseArgs(new String[]{"--token-env", name}))

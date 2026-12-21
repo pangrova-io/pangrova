@@ -35,6 +35,7 @@ import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
+import org.pangrova.coordinator.indexing.ddl.NativeIndexOutputFixture;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -124,6 +125,7 @@ class NativeIndexMaintenanceSourceIntegrationTest extends ContainerTestBase {
                         actor(), "cat", "db")).resolveSnapshotPinProvider();
                 var owner = new SnapshotPinOwner(INDEX, original.pin().generation(), original.pin().attemptId());
                 Instant cutoff = Instant.now().plusSeconds(1);
+                fixture.reclaimRetiredOutputs(original, cutoff);
                 assertThat(fixture.jobs.claimSnapshotPinCleanup(TENANT, original.pin().pinOwner(),
                         cutoff, cutoff, cutoff.plus(Duration.ofHours(2)))).hasValueSatisfying(pin ->
                                 assertThat(pin.state()).isEqualTo(SnapshotPinState.RELEASING));
@@ -162,6 +164,7 @@ class NativeIndexMaintenanceSourceIntegrationTest extends ContainerTestBase {
                 fixture.checker.checkAll();
                 fixture.assertRetired(original, "native_source_snapshot_changed");
                 Instant cutoff = Instant.now().plusSeconds(1);
+                fixture.reclaimRetiredOutputs(original, cutoff);
                 var claimed = fixture.jobs.claimSnapshotPinCleanup(TENANT, original.pin().pinOwner(),
                         cutoff, cutoff, cutoff.plus(Duration.ofHours(2))).orElseThrow();
                 assertThat(claimed.state()).isEqualTo(SnapshotPinState.RELEASING);
@@ -651,7 +654,7 @@ class NativeIndexMaintenanceSourceIntegrationTest extends ContainerTestBase {
                 NativeIndexCoverageLifecycleIntegrationTest.snapshotMetadata());
         var coordinator = NativeIndexCoverageLifecycleIntegrationTest.buildCoordinator();
         try (var nativeBuilds = new DurableIndexBuildService(
-                builds, indexes, registry, directory.toUri().toString(), session -> null);
+                builds, indexes, registry, NativeIndexOutputFixture.ROOT, session -> null, NativeIndexOutputFixture::admit);
              var checker = new IndexConsistencyChecker(new IndexConsistencyContext(
                      indexes, new IndexBuildServices(coordinator, nativeBuilds), new ConnectorAccessorResolver(registry),
                      new IndexingConfig(directory.toString(), false, null,

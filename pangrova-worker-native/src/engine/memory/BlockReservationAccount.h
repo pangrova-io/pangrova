@@ -34,6 +34,8 @@ class BlockReservationAccount final {
   // Called only after the owning MemoryManager and its operations have drained.
   // Retires the remaining reservation, outside the state lock, exactly once.
   int64_t close();
+  // Unlike destructor cleanup, a generation change requires a settled ledger.
+  int64_t closeAfterDrain();
   Snapshot snapshot() const;
 
  private:
@@ -47,6 +49,7 @@ class BlockReservationAccount final {
     BlockReservationAccount& owner_;
   };
 
+  int64_t retire(bool require_drained);
   int64_t acquire(int64_t bytes);
   int64_t release(int64_t bytes);
   int64_t roundRequest(int64_t shortfall) const;
@@ -64,6 +67,7 @@ class BlockReservationAccount final {
   int64_t reserved_bytes_{0};
   std::size_t transfers_in_flight_{0};
   bool closed_{false};
+  bool release_uncertain_{false};
 };
 
 }  // namespace pangrova::memory

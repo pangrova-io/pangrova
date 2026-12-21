@@ -4,12 +4,14 @@
 
 #include "engine/velox/connector/PartitionColumnInjector.h"
 
+#include <bit>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "arrow/util/decimal.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/ConstantVector.h"
@@ -45,14 +47,48 @@ VectorPtr parseAndCreateConstant(
   }
 }
 
+// The format SDKs supply decimal text, not an integer or floating point
+// approximation. Arrow's exact parser and rescale preserve both the signed
+// unscaled value and the declared physical scale.
+int128_t parseExactDecimal(const std::string& value, int32_t precision, int32_t scale) {
+  arrow::Decimal128 parsed;
+  int32_t source_precision = 0;
+  int32_t source_scale = 0;
+  const auto status = arrow::Decimal128::FromString(
+      value, &parsed, &source_precision, &source_scale);
+  if (!status.ok() || source_precision > 38 || source_scale < 0 || source_scale > 38) {
+    throw std::invalid_argument("PartitionColumnInjector: invalid DECIMAL text");
+  }
+  if (source_scale < scale && parsed != arrow::Decimal128(0)) {
+    const int32_t remaining = precision - (scale - source_scale);
+    if (remaining <= 0 || !parsed.FitsInPrecision(remaining)) {
+      throw std::invalid_argument("PartitionColumnInjector: DECIMAL exceeds declared precision");
+    }
+  }
+  auto scaled = parsed.Rescale(source_scale, scale);
+  if (!scaled.ok() || !scaled->FitsInPrecision(precision)) {
+    throw std::invalid_argument("PartitionColumnInjector: DECIMAL exceeds declared precision or scale");
+  }
+  const __uint128_t bits =
+      (static_cast<__uint128_t>(static_cast<uint64_t>(scaled->high_bits())) << 64)
+      | scaled->low_bits();
+  return std::bit_cast<int128_t>(bits);
+}
+
 // Parse a string partition value into a Velox constant vector of the target
 // type. Supports: BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, REAL, DOUBLE,
-// VARCHAR, DATE, TIMESTAMP.
+// VARCHAR, DATE, TIMESTAMP, DECIMAL.
 VectorPtr parsePartitionValue(
     const std::string& value,
     const TypePtr& target_type,
     vector_size_t num_rows,
     memory::MemoryPool* pool) {
+  if (target_type->isDecimal()) {
+    const auto [precision, scale] = getDecimalPrecisionScale(*target_type);
+    const auto unscaled = parseExactDecimal(value, precision, scale);
+    return BaseVector::createConstant(target_type, target_type->isShortDecimal()
+        ? variant(static_cast<int64_t>(unscaled)) : variant(unscaled), num_rows, pool);
+  }
   switch (target_type->kind()) {
     case TypeKind::BOOLEAN: {
       std::string lower_val = value;
@@ -111,6 +147,15 @@ VectorPtr parsePartitionValue(
 
 }  // namespace
 
+facebook::velox::VectorPtr partitionColumnConstant(
+    const std::string& value, const facebook::velox::TypePtr& type,
+    facebook::velox::vector_size_t rows, facebook::velox::memory::MemoryPool* pool) {
+  if (value.empty() && type->kind() != TypeKind::VARCHAR) {
+    return BaseVector::createNullConstant(type, rows, pool);
+  }
+  return parsePartitionValue(value, type, rows, pool);
+}
+
 facebook::velox::RowVectorPtr injectPartitionColumns(
     const facebook::velox::RowVectorPtr& input,
     const std::unordered_map<std::string, std::string>& partition_values,
@@ -164,17 +209,8 @@ facebook::velox::RowVectorPtr injectPartitionColumns(
     //    synthesize ConstantVector with type conversion.
     auto pv_it = partition_values.find(col_name);
     if (pv_it != partition_values.end()) {
-      // Treat empty string as null for non-VARCHAR types.
-      // Partition values are serialized as strings on the Java side;
-      // an empty string for a numeric/boolean/date column means "no value"
-      // rather than a valid empty string literal.
-      if (pv_it->second.empty() && col_type->kind() != TypeKind::VARCHAR) {
-        output_children.push_back(
-            BaseVector::createNullConstant(col_type, num_rows, pool));
-        continue;
-      }
-      output_children.push_back(
-          parsePartitionValue(pv_it->second, col_type, num_rows, pool));
+      output_children.push_back(partitionColumnConstant(
+          pv_it->second, col_type, num_rows, pool));
       continue;
     }
 

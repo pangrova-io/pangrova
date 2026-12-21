@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use lance_core::{Error, Result};
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use lance_table::format::{
-    DataFile, DeletionFile, Manifest, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
+    DataFile, DeletionFile, IndexFile, IndexMetadata, Manifest, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
 };
 use lance_table::io::deletion::deletion_file_path;
@@ -37,6 +37,15 @@ impl SnapshotAuthority {
             sha256,
         }
     }
+}
+
+/// The exact file carrier selected by the admitted manifest, together with
+/// its original provider base and physical row bound.
+#[derive(Debug, Clone)]
+pub(crate) struct DataFileLocation {
+    pub(crate) base: Option<u32>,
+    pub(crate) path: Path,
+    pub(crate) physical_rows: u64,
 }
 
 #[derive(Clone)]
@@ -103,6 +112,58 @@ impl AcceptedObjects {
             root.clone()
         };
         Ok(Path::from_iter(directory.parts().chain(relative.parts())))
+    }
+
+    /// Resolve only official declared index file metadata under the accepted
+    /// provider base. Lance's index format owns _indices/<segment UUID> and
+    /// the relative file path; callers never supply a replacement object key.
+    /// This method does not prove that all dependencies of the index are
+    /// declared (system/implementation-specific dependencies are separate).
+    pub(crate) fn index_file_path(
+        &self,
+        manifest: &Manifest,
+        index: &IndexMetadata,
+        file: &IndexFile,
+    ) -> Result<Path> {
+        self.require_manifest(manifest)?;
+        // Positive index paths on the primary or an authorized dataset-root
+        // base are qualified here. Do not guess a foreign/non-dataset layout.
+        if let Some(id) = index.base_id {
+            if !manifest
+                .base_paths
+                .get(&id)
+                .is_some_and(|base| base.is_dataset_root)
+            {
+                return Err(Error::invalid_input(
+                    "Index file requires an accepted dataset-root base",
+                ));
+            }
+        }
+        let relative = Path::parse(&file.path)?;
+        if relative.as_ref().is_empty() || relative.as_ref() != file.path {
+            return Err(Error::invalid_input(
+                "Missing canonical declared index file path",
+            ));
+        }
+        let directory = self.root(index.base_id)?.clone()
+            .join("_indices").join(index.uuid.to_string());
+        Ok(Path::from_iter(directory.parts().chain(relative.parts())))
+    }
+
+    pub(crate) fn index_file(
+        &self,
+        manifest: &Manifest,
+        index: &IndexMetadata,
+        file: &IndexFile,
+    ) -> Result<&ExactObject> {
+        let path = self.index_file_path(manifest, index, file)?;
+        let receipt = self.require(index.base_id, &path)?;
+        if file.size_bytes != receipt.size() {
+            return Err(Error::invalid_input(
+                "Declared index file size differs from accepted exact receipt",
+            ));
+        }
+        Ok(receipt)
     }
 
     pub(crate) fn deletion_path(

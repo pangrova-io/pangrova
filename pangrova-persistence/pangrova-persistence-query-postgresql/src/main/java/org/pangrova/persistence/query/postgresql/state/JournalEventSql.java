@@ -11,7 +11,8 @@ import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.journal.QueryTerminalOutcome;
 import org.pangrova.query.api.journal.TaskIssuance;
-import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.persistence.query.postgresql.lineage.QueryLineageFactSql;
@@ -24,6 +25,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Single SQL encoding and exact event reconciliation for the two authoritative journal tables. */
@@ -35,8 +37,10 @@ final class JournalEventSql {
     static final String TASK_COLUMNS =
             "event_id, query_id, task_id, worker_id, state, stage_id, report_sequence, timestamp_ms, coordinator_id, "
                     + "worker_host, worker_http_port, owner_incarnation, owner_fencing_token, admission_seal, "
-                    + "physical_write_allocation, managed_source_reads, canonical_drain_identity";
-    static final int TASK_PARAMETERS = 17;
+                    + "physical_write_allocation, managed_source_reads, canonical_drain_identity, "
+                    + "compaction_stage_output";
+    static final int TASK_PARAMETERS = 18;
+    private static final int CANONICAL_DRAIN_IDENTITY_PARAMETER = 17;
     private static final int MANAGED_SOURCE_READS_PARAMETER = 16;
     private static final int PHYSICAL_WRITE_PARAMETER = 15;
     private static final int ADMISSION_SEAL_PARAMETER = 14;
@@ -45,12 +49,15 @@ final class JournalEventSql {
     private static final int TASK_OWNER_FENCING_TOKEN_PARAMETER = 13;
     private static final String QUERY_INSERT = "INSERT INTO query_state_journal (" + QUERY_COLUMNS
             + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?::jsonb) ON CONFLICT DO NOTHING";
-    private static final String LOCK_ACTIVE_GRANT = """
+    private static final String LOCK_GRANTED_ANCHOR = """
             WITH locked AS MATERIALIZED (
                 SELECT expires_at, recovery_drain_state FROM execution_anchor
                 WHERE execution_id = ? AND owner_id = ? AND owner_incarnation = ? AND fencing_token = ?
                 FOR SHARE
-            ), authorized AS MATERIALIZED (
+            )
+            """;
+    private static final String LOCK_ACTIVE_GRANT = LOCK_GRANTED_ANCHOR + """
+            , authorized AS MATERIALIZED (
                 SELECT 1 FROM locked WHERE expires_at > clock_timestamp() AND recovery_drain_state <> 2
             )
             """;
@@ -58,7 +65,7 @@ final class JournalEventSql {
             SELECT CASE WHEN EXISTS (SELECT 1 FROM inserted) THEN 1
                         WHEN EXISTS (SELECT 1 FROM authorized) THEN 0 ELSE -1 END
             """;
-    private static final String FENCED_QUERY_INSERT = LOCK_ACTIVE_GRANT + """
+    private static final String QUERY_FROM_AUTHORIZED = """
             , inserted AS (
                 INSERT INTO query_state_journal (
             """ + QUERY_COLUMNS + """
@@ -67,16 +74,30 @@ final class JournalEventSql {
                 ON CONFLICT DO NOTHING RETURNING 1
             )
             """ + FENCED_INSERT_OUTCOME;
+    private static final String FENCED_QUERY_INSERT = LOCK_ACTIVE_GRANT + QUERY_FROM_AUTHORIZED;
+    private static final String MAINTENANCE_FENCED_QUERY_INSERT = LOCK_GRANTED_ANCHOR + """
+            , maintenance_locked AS MATERIALIZED (
+                SELECT d.expires_at FROM distributed_lease d CROSS JOIN locked
+                WHERE d.lease_key = 'maintenance-control' AND d.holder_id = ? AND d.epoch = ?
+                FOR SHARE OF d
+            ), authorized AS MATERIALIZED (
+                SELECT 1 FROM maintenance_locked m CROSS JOIN locked a
+                WHERE m.expires_at > clock_timestamp() AND a.expires_at > clock_timestamp()
+                  AND a.recovery_drain_state <> 2
+            )
+            """ + QUERY_FROM_AUTHORIZED;
     private static final int FENCE_PARAMETERS = 4;
+    private static final int MAINTENANCE_HOLDER_PARAMETER = 5;
+    private static final int MAINTENANCE_EPOCH_PARAMETER = 6;
     private static final String TASK_INSERT = "INSERT INTO task_state_journal (" + TASK_COLUMNS
-            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)"
+            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb)"
             + " ON CONFLICT (event_id) DO NOTHING";
     private static final String FENCED_TASK_REPORT_INSERT = LOCK_ACTIVE_GRANT + """
             , inserted AS (
                 INSERT INTO task_state_journal (
             """ + TASK_COLUMNS + """
                 )
-                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb FROM authorized
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb FROM authorized
                 ON CONFLICT (event_id) DO NOTHING RETURNING 1
             )
             """ + FENCED_INSERT_OUTCOME;
@@ -87,6 +108,12 @@ final class JournalEventSql {
             + "AND state = 'QUEUED' ORDER BY id LIMIT 1 FOR UPDATE";
     private static final String SELECT_TASK_EVENT = "SELECT " + TASK_COLUMNS
             + " FROM task_state_journal WHERE event_id = ?";
+    private static final String SELECT_COMMITTED_TASK_ISSUANCE = LOCK_ACTIVE_GRANT
+            + "SELECT " + TASK_COLUMNS
+            + " FROM task_state_journal CROSS JOIN authorized WHERE event_id = ?"
+            + " AND query_id = ? AND task_id = ? AND worker_id = ? AND coordinator_id = ?"
+            + " AND owner_incarnation = ? AND owner_fencing_token = ? AND admission_seal = ?"
+            + " AND state = 'SCHEDULED' AND report_sequence = 0 AND canonical_drain_identity IS NOT NULL";
     private static final String SELECT_RETIRED_TERMINAL_TIMESTAMP = """
             SELECT MAX(q.timestamp_ms) FROM query_state_journal q
             WHERE q.query_id = ? AND q.state IN ('FINISHED', 'FAILED', 'CANCELLED')
@@ -206,9 +233,15 @@ final class JournalEventSql {
                 return statement.executeUpdate();
             }
         }
-        try (var statement = connection.prepareStatement(FENCED_QUERY_INSERT)) {
+        var term = event.maintenance;
+        try (var statement = connection.prepareStatement(term == null
+                ? FENCED_QUERY_INSERT : MAINTENANCE_FENCED_QUERY_INSERT)) {
             bindGrant(statement, grant.executionId(), grant.ownerId(), grant.ownerIncarnation(), grant.fencingToken());
-            bindQuery(statement, event.query, FENCE_PARAMETERS);
+            if (term != null) {
+                statement.setString(MAINTENANCE_HOLDER_PARAMETER, term.holderId());
+                statement.setLong(MAINTENANCE_EPOCH_PARAMETER, term.epoch());
+            }
+            bindQuery(statement, event.query, term == null ? FENCE_PARAMETERS : MAINTENANCE_EPOCH_PARAMETER);
             return fencedOutcome(statement);
         }
     }
@@ -328,6 +361,25 @@ final class JournalEventSql {
         }
     }
 
+    static Optional<TaskStateEvent> findCommittedTaskIssuance(Connection connection, ExecutionAnchor owner,
+            UUID eventId, String taskId, String workerId, byte[] admissionSeal) throws SQLException {
+        try (var select = connection.prepareStatement(SELECT_COMMITTED_TASK_ISSUANCE)) {
+            bindGrant(select, owner.executionId(), owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken());
+            int parameter = FENCE_PARAMETERS;
+            select.setObject(++parameter, eventId);
+            select.setString(++parameter, owner.executionId());
+            select.setString(++parameter, taskId);
+            select.setString(++parameter, workerId);
+            select.setString(++parameter, owner.ownerId());
+            select.setString(++parameter, owner.ownerIncarnation());
+            select.setLong(++parameter, owner.fencingToken());
+            select.setBytes(++parameter, admissionSeal);
+            try (var rows = select.executeQuery()) {
+                return rows.next() ? Optional.of(readTask(rows)) : Optional.empty();
+            }
+        }
+    }
+
     private static void bindQuery(PreparedStatement statement, QueryStateEvent event, int offset) throws SQLException {
         statement.setObject(offset + 1, event.context().eventId());
         statement.setString(offset + 2, event.queryId());
@@ -386,8 +438,11 @@ final class JournalEventSql {
         statement.setString(offset + MANAGED_SOURCE_READS_PARAMETER,
                 issuance == null || issuance.managedSourceReads() == null ? null
                         : CanonicalJsonMapper.writeValueAsStringUnchecked(issuance.managedSourceReads()));
-        statement.setString(offset + TASK_PARAMETERS, issuance == null || issuance.drainIdentity() == null ? null
+        statement.setString(offset + CANONICAL_DRAIN_IDENTITY_PARAMETER,
+                issuance == null || issuance.drainIdentity() == null ? null
                 : CanonicalJsonMapper.writeValueAsStringUnchecked(issuance.drainIdentity()));
+        statement.setString(offset + TASK_PARAMETERS, report == null || report.compactionOutput() == null ? null
+                : CanonicalJsonMapper.writeValueAsStringUnchecked(report.compactionOutput()));
     }
 
     static QueryStateEvent readQuery(ResultSet rows) throws SQLException {
@@ -432,10 +487,21 @@ final class JournalEventSql {
                         readPhysicalWrite(rows), readManagedSourceReads(rows), readDrainIdentity(rows));
         String incarnation = rows.getString("owner_incarnation");
         var report = seal == null && incarnation != null
-                ? new TaskStateEvent.ReportAuthority(incarnation, rows.getLong("owner_fencing_token")) : null;
+                ? new TaskStateEvent.ReportAuthority(incarnation, rows.getLong("owner_fencing_token"),
+                        readCompactionOutput(rows)) : null;
         return new TaskStateEvent(context(rows), rows.getString("query_id"), rows.getString("task_id"),
                 rows.getString("worker_id"), rows.getString("state"), rows.getInt("stage_id"),
                 rows.getLong("report_sequence"), issuance, report);
+    }
+
+    private static TaskStateEvent.CompactionOutput readCompactionOutput(ResultSet rows) throws SQLException {
+        byte[] json = rows.getBytes("compaction_stage_output");
+        if (json == null) return null;
+        try {
+            return CanonicalJsonMapper.readValue(json, TaskStateEvent.CompactionOutput.class);
+        } catch (IOException failure) {
+            throw new SQLException("Invalid journaled compaction stage output", failure);
+        }
     }
 
     private static TaskIssuance.DrainIdentity readDrainIdentity(ResultSet rows) throws SQLException {
