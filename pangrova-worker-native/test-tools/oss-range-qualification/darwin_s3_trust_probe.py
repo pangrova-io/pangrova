@@ -2,6 +2,7 @@
 import argparse
 import http.server
 import pathlib
+import re
 import subprocess
 
 from loopback_tls import server
@@ -21,6 +22,25 @@ def check(label, args, expected):
         print(result.stderr[:600])
     return matched
 
+
+def report_profile(label, path):
+    # The public extensions are enough to compare what the issuer actually emitted.
+    result = subprocess.run(["openssl", "x509", "-in", str(path), "-noout", "-text"],
+                            capture_output=True, text=True, timeout=20, check=True)
+    _, _, info = result.stdout.partition("X509v3 extensions:")
+    names = {
+        "X509v3 Basic Constraints": "2.5.29.19",
+        "X509v3 Key Usage": "2.5.29.15",
+        "X509v3 Extended Key Usage": "2.5.29.37",
+        "X509v3 Subject Key Identifier": "2.5.29.14",
+        "X509v3 Authority Key Identifier": "2.5.29.35",
+        "X509v3 Subject Alternative Name": "2.5.29.17",
+    }
+    flags = []
+    for name, critical in re.findall(r"^ {12}(\S[^\n]*?):\s*(critical)?[ \t]*$",
+                                     info.partition("Signature Algorithm:")[0], re.MULTILINE):
+        flags.append(f"{names.get(name, 'other')}:{'critical' if critical else 'noncritical'}")
+    print(f"{label} extension flags: {' '.join(flags)}", flush=True)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -43,6 +63,9 @@ def main():
                 "/usr/bin/security", "verify-cert", "-c", str(leaf), "-r", anchor,
                 "-p", "ssl", "-n", host, "-N", "-L",
             ], expected))
+        if not all(results):
+            report_profile("root", ca)
+            report_profile("leaf", leaf)
         for label, anchor, expected in (("curl-ca", ca, True), ("curl-wrong-ca", wrong_ca, False)):
             results.append(check(label, [
                 "/usr/bin/curl", "-q", "--noproxy", "*", "--max-time", "10",
