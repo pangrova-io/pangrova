@@ -2,6 +2,8 @@ package org.pangrova.testing.testkit.function;
 
 import org.pangrova.protocol.capability.inventory.CapturedCapabilityInventory;
 import org.pangrova.protocol.v2.CapabilityInventory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -13,6 +15,8 @@ import java.util.Arrays;
 
 /** Reads the sole actual exporter artifact published by the module that owns the inventory contract. */
 public final class ActualNativeCatalogue {
+    private static final Logger LOG = LoggerFactory.getLogger(ActualNativeCatalogue.class);
+
     /**
      * Classpath location of the recorded capture. It is shipped by the {@code native-capture} test jar of
      * {@code pangrova-protocol}, so consumers never reach into another module's source tree.
@@ -29,7 +33,7 @@ public final class ActualNativeCatalogue {
         if (args.length == 2 && "--ci-classify".equals(args[0])) {
             var diagnostic = mismatch(Path.of(args[1]), true);
             if (diagnostic != null) {
-                System.err.println(diagnostic);
+                LOG.error("event=native_catalogue_content_mismatch detail={}", diagnostic);
                 System.exit(CATALOGUE_CONTENT_MISMATCH);
             }
             return;
