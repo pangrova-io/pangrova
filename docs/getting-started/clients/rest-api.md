@@ -40,9 +40,9 @@ profile; they do not prescribe a production transport.
 | `GET` | `/v1/server/info` | Discover current and minimum supported API versions |
 | `POST` | `/v1/query/submit` | Submit a SQL query |
 | `GET` | `/v1/query/{queryId}/state` | Get query execution state |
-| `GET` | `/v1/query-status` | List queries as a bounded page |
-| `GET` | `/v1/query-status/{queryId}` | Detailed status for one query |
-| `GET` | `/v1/query-status/{queryId}/stages` | Stage-level breakdown for one query |
+| `GET` | `/v1/query-status` | List your local queries as a bounded page |
+| `GET` | `/v1/query-status/{queryId}` | Detailed status for your local query |
+| `GET` | `/v1/query-status/{queryId}/stages` | Stage breakdown for your local query |
 | `GET` | `/v1/query/{queryId}/receipt-recovery` | Recover the terminal outcome for a signed, keyed receipt |
 | `POST` | `/v1/query/{queryId}/cancel` | Cancel a running query |
 | `GET` | `/v1/query/profile/{queryId}` | Get query flame graph (SVG) |
@@ -445,9 +445,14 @@ otherwise depends on the current query state and retained execution evidence.
 
 ### Query Listing
 
-`GET /v1/query-status` returns a bounded page of the Coordinator's local query
-membership. The page is ordered newest first, with the query id as tie-break. The
-token is a live offset, not a snapshot: repeated calls on an unchanged registry
+`GET /v1/query-status` returns a bounded page of queries submitted by your
+authenticated principal and held by this Coordinator. The Coordinator checks
+ownership before counting matches and applying the page offset, including when
+two users share a tenant. Without authentication, callers share the `anonymous`
+principal and can see each other's anonymous queries.
+
+The page is ordered newest first, with the query id as tie-break. The
+token is a live offset. Repeated calls on an unchanged registry
 return the same projection, but a query submitted, finished, or filtered out by a
 state change between two pages can shift the offset, so a page may repeat or skip
 an entry. Callers that need a stable traversal must re-list and reconcile instead
@@ -473,6 +478,14 @@ curl "http://localhost:8080/v1/query-status?pageSize=2&pageToken=0&state=RUNNING
       "elapsedMs": 1234,
       "tenantId": "tenant-a",
       "terminal": false
+    },
+    {
+      "queryId": "c9e3cfe0-190a-4a90-924c-07648b8b1ca1",
+      "state": "RUNNING",
+      "createdAt": "2026-12-05T04:25:55.019Z",
+      "elapsedMs": 3234,
+      "tenantId": "tenant-a",
+      "terminal": false
     }
   ],
   "totalCount": 7,
@@ -480,13 +493,13 @@ curl "http://localhost:8080/v1/query-status?pageSize=2&pageToken=0&state=RUNNING
 }
 ```
 
-`totalCount` counts every query that matches the filter, independent of the page.
+`totalCount` counts all your local queries that match the filter across all pages.
 `nextPageToken` is present only while more matches remain after the returned page.
 
 `GET /v1/query-status/{queryId}` returns the same identity with error code, error
 message, and stage count, and `GET /v1/query-status/{queryId}/stages` returns the
-stage breakdown sorted by stage id. Both return HTTP 404 for a query the Coordinator
-does not hold locally.
+stage breakdown sorted by stage id. Both return the same HTTP 404 response for a
+query owned by another principal or absent from this Coordinator.
 
 The Web UI listing `GET /api/queries` uses the same bounded projection, restricted to
 the queries owned by the authenticated principal. It returns a bare JSON array and

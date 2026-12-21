@@ -19,6 +19,7 @@ import org.pangrova.server.coordinator.http.endpoint.CoordinatorHealthResource;
 import org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource;
 import org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource;
 import org.pangrova.server.coordinator.http.endpoint.QueryResource;
+import org.pangrova.server.coordinator.http.endpoint.QueryStatusResource;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerResource;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting;
 import org.pangrova.server.coordinator.http.endpoint.RequestLimitFilter;
@@ -311,6 +312,7 @@ public final class CoordinatorHttpServer {
             var queries = new QueryResource(deps.queryManager(), deps.profilerEndpoint(), deps.queryProfileService(),
                     new OtelExecutionTraceContextFactory(), statusWaits, ownerEndpoint, queryPeers);
             config.register(queries);
+            config.register(new QueryStatusResource(deps.queryManager()));
             config.register(new WebUiResource(
                     deps.queryManager(), deps.workerManager(), deps.queryProfileService(), queries));
             config.register(new WebUiStaticResource());
