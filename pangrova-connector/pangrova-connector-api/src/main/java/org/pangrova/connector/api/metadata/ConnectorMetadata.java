@@ -1,6 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
-import org.pangrova.connector.api.compaction.WorkerCompactionSource;
+import org.pangrova.connector.api.metadata.table.WorkerCompactionSource;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.common.enums.PangrovaErrorCode;

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
+import org.pangrova.coordinator.query.execution.dispatch.shuffle.ExchangeSourceBuilder;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.StageSplitPartitions;
 import org.pangrova.protocol.v2.DataSplit;

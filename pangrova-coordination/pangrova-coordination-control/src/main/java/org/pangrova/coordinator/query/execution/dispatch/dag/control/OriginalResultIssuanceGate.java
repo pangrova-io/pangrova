@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.coordinator.query.execution.dispatch.dag.ExchangeSourceBuilder;
+import org.pangrova.coordinator.query.execution.dispatch.shuffle.ExchangeSourceBuilder;
 import org.pangrova.coordinator.query.stage.StageEdge;
 import org.pangrova.execution.api.deadline.StageTaskDeadline;
 import org.pangrova.execution.api.enums.TaskPurpose;

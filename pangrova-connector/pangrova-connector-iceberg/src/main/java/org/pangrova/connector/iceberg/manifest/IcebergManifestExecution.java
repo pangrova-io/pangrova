@@ -1,9 +1,10 @@
-package org.pangrova.connector.iceberg;
+package org.pangrova.connector.iceberg.manifest;
 
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
 import org.pangrova.common.api.annotation.Internal;
 
 import java.util.List;
@@ -17,9 +18,12 @@ import java.util.concurrent.TimeUnit;
 public final class IcebergManifestExecution {
     private IcebergManifestExecution() {}
 
+    /** Requests synchronous manifest work within the caller's reserved I/O budget. */
+    public interface InlinePlanning extends FileIO {}
+
     /** A scan is lazy. Own the executor until the last page or early close, including delete planning. */
     public static CloseableIterable<FileScanTask> planFiles(TableScan scan) {
-        if (!(scan.table().io() instanceof IcebergOriginalFileIO)) return scan.planFiles();
+        if (!(scan.table().io() instanceof InlinePlanning)) return scan.planFiles();
         var manifests = new InlineExecutor();
         try {
             return CloseableIterable.whenComplete(scan.planWith(manifests).planFiles(), manifests::shutdown);
@@ -29,7 +33,8 @@ public final class IcebergManifestExecution {
         }
     }
 
-    static void commit(SnapshotUpdate<?> update) {
+    /** Share the caller's file reservation across manifest filtering and replacement writes. */
+    public static void commit(SnapshotUpdate<?> update) {
         // Filtering can create replacement manifests too. Both pools share one full-file reservation.
         var manifests = new InlineExecutor();
         try {

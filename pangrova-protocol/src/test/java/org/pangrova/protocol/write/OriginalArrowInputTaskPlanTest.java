@@ -179,7 +179,13 @@ class OriginalArrowInputTaskPlanTest {
                 "content", publication, org.pangrova.common.crypto.Sha256Digests.sha256Hex(uri), sha, 24, "image/png");
         var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
                 "a".repeat(64), "files/original", "immutable", row.bytes());
-        return org.pangrova.protocol.catalog.OriginalRetainedFile.freeze(row, catalog, revision, uri, destination);
+        var request = new org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Publication(key, source, owner,
+                "content", publication, catalog, destination);
+        var other = new org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Publication(key, source, owner,
+                "other", publication, catalog, destination);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> other.freeze(row, revision, uri))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("selected publication");
+        return request.freeze(row, revision, uri);
     }
 
     @Test

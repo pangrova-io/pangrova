@@ -437,7 +437,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
                 var binding = registration.orElseThrow();
                 var override = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
                 if (!exactSelections.isEmpty() || pinnedPublications.apply(key).isPresent()
-                        || PlanningIncrementalSelectors.range(session, key.catalog(), key.schema(), key.table())
+                        || PlanningSnapshotSelectors.range(session, key.catalog(), key.schema(), key.table())
                                 .isPresent()
                         || (override.isPresent() && !override.equals(binding.snapshotId()))
                         || !org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery
@@ -454,7 +454,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
                 var original = frozen.orElseThrow();
                 var override = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
                 if (!exactSelections.isEmpty() || pinnedPublications.apply(key).isPresent()
-                        || PlanningIncrementalSelectors.range(session, key.catalog(), key.schema(), key.table())
+                        || PlanningSnapshotSelectors.range(session, key.catalog(), key.schema(), key.table())
                                 .isPresent()
                         || (override.isPresent() && override.getAsLong() != original.snapshot())) {
                     throw new IllegalArgumentException("External Iceberg SELECT differs from the frozen V161 source");
@@ -482,7 +482,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         var handle = discovered.handle();
         var liveHandle = handle;
         var snapshot = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
-        var range = PlanningIncrementalSelectors.range(session, key.catalog(), key.schema(), key.table());
+        var range = PlanningSnapshotSelectors.range(session, key.catalog(), key.schema(), key.table());
         var output = metadataRelation ? Optional.<PinnedPublication>empty() : pinnedPublications.apply(key);
         if (output.isPresent()) {
             long original = output.orElseThrow().snapshotId();

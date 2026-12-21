@@ -1,6 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
-import org.pangrova.connector.iceberg.IcebergManifestExecution;
+import org.pangrova.connector.iceberg.manifest.IcebergManifestExecution;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;

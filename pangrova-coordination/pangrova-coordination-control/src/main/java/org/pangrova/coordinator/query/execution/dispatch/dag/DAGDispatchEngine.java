@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
+import org.pangrova.coordinator.query.execution.dispatch.shuffle.AdaptiveShuffleInputs;
 import org.pangrova.shuffle.api.coordinator.ExternalShuffleDescriptorEncoder;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGCompletionEvaluator;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;

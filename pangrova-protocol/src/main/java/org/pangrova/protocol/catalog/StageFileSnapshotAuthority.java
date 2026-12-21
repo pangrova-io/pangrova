@@ -41,8 +41,10 @@ public interface StageFileSnapshotAuthority {
 
     /** A logical SQL selection has no storage coordinates. Resolve it only under the original write grant. */
     record Publication(SourceTableKey key, AcceptedSourceSnapshot snapshot, ExecutionAnchor owner,
-            String field, UUID publicationId) {
+            String field, UUID publicationId, CatalogExecutionBinding catalog, String destination) {
         public Publication {
+            Objects.requireNonNull(catalog);
+            Objects.requireNonNull(destination);
             Objects.requireNonNull(owner);
             Objects.requireNonNull(publicationId);
             if (!key.tenant().equals(snapshot.tenant()) || field == null || field.isBlank()
@@ -54,11 +56,19 @@ public interface StageFileSnapshotAuthority {
         public SnapshotPinOwner pin() {
             return new SnapshotPinOwner("stage-file-read:" + owner.executionId(), 0, snapshot.membershipId());
         }
+
+        /** Bind only the row requested under this execution's original catalog and field selection. */
+        public OriginalRetainedFile freeze(Selection row, ExactObjectRevision revision, String locator) {
+            if (!key.equals(row.key()) || !snapshot.equals(row.snapshot()) || !owner.equals(row.owner())
+                    || !field.equals(row.field()) || !publicationId.equals(row.publicationId())) {
+                throw new IllegalArgumentException("Retained FILE row differs from the selected publication");
+            }
+            return OriginalRetainedFile.freeze(row, catalog, revision, locator, destination);
+        }
     }
 
     /** Join the selected Stage publication and its exact row under the same transaction as its positive pin. */
-    OriginalRetainedFile pinRetainedStageFile(Publication publication, CatalogExecutionBinding catalog,
-            String destination);
+    OriginalRetainedFile pinRetainedStageFile(Publication publication);
 
     /** Retains only the selected snapshot for this original execution and resolves its positive FILE root. */
     ExactObjectRevision pinRetainedStageFile(Selection selection);

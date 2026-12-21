@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.query.execution.dispatch.dag;
+package org.pangrova.coordinator.query.execution.dispatch.shuffle;
 
 import org.pangrova.coordinator.query.stage.ShuffleInputLayout;
 import org.pangrova.coordinator.query.stage.ShuffleInputLayout.Consumer;

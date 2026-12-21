@@ -24,7 +24,11 @@ v2 definitions and current JNI exports take precedence over historical snippets.
 its exact issued `ConnectorQueryAuthority`; copying a session never creates,
 replaces or closes that lifetime. Tenant/property enrichment retains source
 snapshots, incremental ranges and the trusted internal-materialization marker.
-Client properties cannot set those trusted fields. SPI session conversion does
+Only the Coordinator can supply these fields. The planner normalizes table
+keys before binding incremental ranges. Conflicting ranges for the same key
+fail planning, including keys that differ only in case. Quoted components
+preserve literal dots, so a dot inside a name cannot change the source table.
+SPI session conversion does
 not authenticate a caller or derive a trusted tenant from a name. The Query API
 exposes the journal session identity as a data record. Admission and recovery
 JSON use the shared canonical mapper through standard Java value types.

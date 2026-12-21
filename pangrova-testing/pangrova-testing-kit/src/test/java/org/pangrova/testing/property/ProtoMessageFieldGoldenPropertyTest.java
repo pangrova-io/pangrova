@@ -131,6 +131,8 @@ class ProtoMessageFieldGoldenPropertyTest {
         DATA_SPLIT_GOLDEN.put(14, "optional string");
         DATA_SPLIT_GOLDEN.put(15, "optional string");
         DATA_SPLIT_GOLDEN.put(16, "optional string");
+        DATA_SPLIT_GOLDEN.put(17, "ExternalIcebergReadRegistration");
+        DATA_SPLIT_GOLDEN.put(18, "ExternalPaimonReadRegistration");
     }
 
     // ── Canonical golden snapshot checks ──
@@ -214,6 +216,16 @@ class ProtoMessageFieldGoldenPropertyTest {
                 .singleElement().satisfies(field -> {
                     assertThat(field.getName()).isEqualTo("lance_exact_table_root");
                     assertThat(field.getProto3Optional()).isTrue();
+                });
+        assertThat(descriptor.getFieldList()).filteredOn(field -> field.getNumber() == 17)
+                .singleElement().satisfies(field -> {
+                    assertThat(field.getName()).isEqualTo("external_iceberg_read");
+                    assertThat(field.getTypeName()).isEqualTo(".pangrova.protocol.v2.ExternalIcebergReadRegistration");
+                });
+        assertThat(descriptor.getFieldList()).filteredOn(field -> field.getNumber() == 18)
+                .singleElement().satisfies(field -> {
+                    assertThat(field.getName()).isEqualTo("external_paimon_read");
+                    assertThat(field.getTypeName()).isEqualTo(".pangrova.protocol.v2.ExternalPaimonReadRegistration");
                 });
     }
 

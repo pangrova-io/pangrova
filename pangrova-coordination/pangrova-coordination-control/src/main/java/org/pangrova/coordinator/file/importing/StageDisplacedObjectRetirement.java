@@ -5,6 +5,7 @@ import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.coordinator.maintenance.PhysicalGcExecutor;
 import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator;
+import org.pangrova.coordinator.maintenance.contract.ScheduledFence;
 import org.pangrova.coordinator.maintenance.contract.ExactGcContext;
 import org.pangrova.coordinator.maintenance.enums.DomainStatus;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
@@ -61,7 +62,7 @@ public final class StageDisplacedObjectRetirement {
                 || !path.equals(destination.requireRevisionPath(provider.storageType(), original.revision()))) {
             throw new IllegalStateException("Stage retirement differs from the original exact destination");
         }
-        var fence = new UnifiedGcCoordinator.ScheduledFence(GcDomain.FILE, owner.fencingToken(), epoch -> {
+        var fence = new ScheduledFence(GcDomain.FILE, owner.fencingToken(), epoch -> {
             deployment.requireCurrent(destination);
             return epoch == owner.fencingToken() && !Thread.currentThread().isInterrupted()
                     && imports.inspectDisplacedVersion(manifest.importId(), digest, candidate, actor, owner)

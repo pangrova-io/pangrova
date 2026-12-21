@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
+import org.pangrova.connector.iceberg.manifest.IcebergManifestExecution;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;

@@ -2,7 +2,7 @@ package org.pangrova.connector.iceberg.write;
 
 import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
-import org.pangrova.connector.iceberg.IcebergManifestExecution;
+import org.pangrova.connector.iceberg.manifest.IcebergManifestExecution;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFile;

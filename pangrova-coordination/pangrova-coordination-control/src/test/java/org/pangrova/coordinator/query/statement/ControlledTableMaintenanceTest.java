@@ -55,7 +55,7 @@ import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.compaction.WorkerCompactionSource;
+import org.pangrova.connector.api.metadata.table.WorkerCompactionSource;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableCapabilities;
 import org.pangrova.connector.api.enums.WriterFenceKind;

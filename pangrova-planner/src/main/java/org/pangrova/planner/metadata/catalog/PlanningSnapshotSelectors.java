@@ -11,6 +11,8 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.parser.api.ast.TableRef;
+import org.pangrova.connector.api.metadata.table.SnapshotRange;
+import org.pangrova.planner.incrementalquery.PlanningIncrementalSelectors;
 
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -144,6 +146,14 @@ public final class PlanningSnapshotSelectors {
 
     static Optional<ConnectorReadDiscovery.SelectCheck> selectCheck(ConnectorSession session) {
         return session instanceof SelectedSession selected ? selected.externalSelectCheck() : Optional.empty();
+    }
+
+    /** Returns the trusted range for one table, if the session carries one. */
+    public static Optional<SnapshotRange> range(
+            ConnectorSession session, String catalog, String schema, String table) {
+        String value = session.getProperties().get(
+                PlanningIncrementalSelectors.PROPERTY_PREFIX + tableKey(catalog, schema, table));
+        return value == null ? Optional.empty() : Optional.of(SnapshotRange.parse(value));
     }
 
     /** Returns the snapshot pinned for a table in the session properties, if any. */

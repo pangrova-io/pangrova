@@ -7,6 +7,7 @@ import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
 import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission;
 import org.pangrova.coordinator.query.execution.dispatch.RetainedStageFileInsert;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.RetainedQueryRecoveryPlanner;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
 
@@ -1107,11 +1108,13 @@ final class QueryPipelineExecutor {
                 List.of(table.catalog(), table.schema(), table.table()), listing);
     }
 
-    QueryExecutionContext recompileRetainedQuery(
+    RetainedQueryRecoveryPlanner.Compilation recompileRetainedQuery(
             String originalSql, QuerySession fresh, QuerySession.SnapshotReadFence original) {
         var context = QueryExecutionContext.initial(new QueryStateMachine(), originalSql, fresh,
                 securityPolicyApplier.getCompiler());
-        return compilation.recompileRetainedRead(context, original);
+        var compiled = compilation.recompileRetainedRead(context, original);
+        return new RetainedQueryRecoveryPlanner.Compilation(compiled.session(), compiled.compiler(),
+                compiled.compiledPlan(), compiled.preOptColumnNames(), compiled.observedPolicies());
     }
 
     private List<QueryExecutionPhase> buildPipeline() {

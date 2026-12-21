@@ -2,7 +2,6 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
-import org.pangrova.coordinator.query.execution.phase.QueryExecutionContext;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -10,9 +9,13 @@ import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
 import org.pangrova.planner.analysis.AuthorizedStageGraph;
 import org.pangrova.planner.analysis.FragmentedPlan;
+import org.pangrova.planner.analysis.PlannedQuery;
+import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.enums.StageTerminalPurpose;
+import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.QuerySession.SnapshotReadFence;
 import org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 import org.pangrova.shuffle.api.ShuffleCommitReceipt;
 import org.pangrova.shuffle.api.ShuffleExecutionOwner;
 import org.pangrova.shuffle.api.ShuffleHandle;
@@ -22,6 +25,8 @@ import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
 
@@ -30,22 +35,31 @@ import java.util.function.Function;
 public final class RetainedQueryRecoveryPlanner {
     private RetainedQueryRecoveryPlanner() { }
 
+    /** Protected compilation inputs needed to verify the retained stage graph. */
+    public record Compilation(QuerySession session, SqlCompiler compiler, PlannedQuery compiledPlan,
+            List<String> preOptColumnNames, Map<String, PolicySnapshot> observedPolicies) {
+        public Compilation {
+            preOptColumnNames = List.copyOf(preOptColumnNames);
+            observedPolicies = Map.copyOf(observedPolicies);
+        }
+    }
+
     /** The source-free output and its matching durable issuance gate; no dispatch or repository changes yet. */
     public record Prepared(AuthorizedStageGraph.SerializedStage result, OriginalResultIssuanceGate issuance) {}
 
     /** Recompiles the exact retained input and checks the existing provider publication without granting execution. */
     public static Optional<Prepared> prepare(ExecutionAnchor claim, OrdinaryQueryRetry retry,
             LiveReadCheckpointJournal journal, CatalogRegistry catalogs, RecoverableShuffleControl provider,
-            Function<SnapshotReadFence, QueryExecutionContext> recompile,
-            Function<QueryExecutionContext, FragmentedPlan> fragment) throws IOException {
+            Function<SnapshotReadFence, Compilation> recompile,
+            Function<Compilation, FragmentedPlan> fragment) throws IOException {
         return prepareResult(claim, retry, journal, catalogs, provider, recompile, fragment, null);
     }
 
     /** Rechecks the frozen input and binds the exact provider receipt produced by this compute pass. */
     public static Optional<Prepared> prepareResult(ExecutionAnchor claim, OrdinaryQueryRetry retry,
             LiveReadCheckpointJournal journal, CatalogRegistry catalogs, RecoverableShuffleControl provider,
-            Function<SnapshotReadFence, QueryExecutionContext> recompile,
-            Function<QueryExecutionContext, FragmentedPlan> fragment, ShuffleCommitReceipt sameOwnerCompute)
+            Function<SnapshotReadFence, Compilation> recompile,
+            Function<Compilation, FragmentedPlan> fragment, ShuffleCommitReceipt sameOwnerCompute)
             throws IOException {
         var execution = observeOriginal(claim, retry, journal, catalogs, recompile, fragment, true);
         if (execution.isEmpty()) {
@@ -63,8 +77,8 @@ public final class RetainedQueryRecoveryPlanner {
     /** Uses the same original protected recompile; reserves a plan but never dispatches or issues a grant. */
     public static Optional<PreparedAdaptive> prepareAdaptive(ExecutionAnchor claim, OrdinaryQueryRetry retry,
             LiveReadCheckpointJournal journal, CatalogRegistry catalogs, RecoverableShuffleControl provider,
-            Function<SnapshotReadFence, QueryExecutionContext> recompile,
-            Function<QueryExecutionContext, FragmentedPlan> fragment) throws IOException {
+            Function<SnapshotReadFence, Compilation> recompile,
+            Function<Compilation, FragmentedPlan> fragment) throws IOException {
         var execution = observeOriginal(claim, retry, journal, catalogs, recompile, fragment, false);
         if (execution.isEmpty()) {
             return Optional.empty();
@@ -199,13 +213,13 @@ public final class RetainedQueryRecoveryPlanner {
     }
 
     private record Original(LiveQueryRecoveryAdmission admission, LiveReadCheckpointJournal.Checkpoint checkpoint,
-            LiveQueryRecoveryCheckpoint frozen, QueryExecutionContext fresh, AuthorizedStageGraph graph,
+            LiveQueryRecoveryCheckpoint frozen, Compilation fresh, AuthorizedStageGraph graph,
             SnapshotReadFence exactInputs, ShuffleExecutionOwner owner) {}
 
     private static Optional<Original> observeOriginal(ExecutionAnchor claim, OrdinaryQueryRetry retry,
             LiveReadCheckpointJournal journal, CatalogRegistry catalogs,
-            Function<SnapshotReadFence, QueryExecutionContext> recompile,
-            Function<QueryExecutionContext, FragmentedPlan> fragment, boolean resultFrontier) throws IOException {
+            Function<SnapshotReadFence, Compilation> recompile,
+            Function<Compilation, FragmentedPlan> fragment, boolean resultFrontier) throws IOException {
         var admission = LiveQueryRecoveryAdmission.fromAuthorizedObservation(retry, claim.executionId());
         var stored = resultFrontier ? journal.observeOriginalResultFrontier(claim, admission.tenant(), retry.request())
                 : journal.observeLiveReadCheckpoint(claim, admission.tenant(), retry.request());

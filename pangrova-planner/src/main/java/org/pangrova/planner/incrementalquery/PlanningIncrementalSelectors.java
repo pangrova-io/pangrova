@@ -1,4 +1,4 @@
-package org.pangrova.planner.metadata.catalog;
+package org.pangrova.planner.incrementalquery;
 
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -30,22 +30,18 @@ public final class PlanningIncrementalSelectors {
             if (table == null || table.isBlank() || range == null) {
                 throw new IllegalArgumentException("Resolved incremental range selector is invalid");
             }
-            if (table.startsWith(PROPERTY_PREFIX)) {
+            String normalized = table.toLowerCase(Locale.ROOT);
+            if (normalized.startsWith(PROPERTY_PREFIX)) {
                 throw new IllegalArgumentException(
                         "Incremental range selector must be an unqualified table key: " + table);
             }
-            properties.put(PROPERTY_PREFIX + table.toLowerCase(Locale.ROOT), range.encode());
+            String previous = properties.putIfAbsent(PROPERTY_PREFIX + normalized, range.encode());
+            if (previous != null && !previous.equals(range.encode())) {
+                throw new IllegalArgumentException("Conflicting incremental ranges for " + table);
+            }
         });
         return new SelectedSession(session.getUser(), session.getCatalog(), session.getSchema(),
                 Map.copyOf(properties), session.getQueryAuthority());
-    }
-
-    /** Returns the trusted range for one table, if the session carries one. */
-    public static Optional<SnapshotRange> range(
-            ConnectorSession session, String catalog, String schema, String table) {
-        String value = session.getProperties().get(
-                PROPERTY_PREFIX + PlanningSnapshotSelectors.tableKey(catalog, schema, table));
-        return value == null ? Optional.empty() : Optional.of(SnapshotRange.parse(value));
     }
 
     private record SelectedSession(String user, Optional<String> catalog, Optional<String> schema,

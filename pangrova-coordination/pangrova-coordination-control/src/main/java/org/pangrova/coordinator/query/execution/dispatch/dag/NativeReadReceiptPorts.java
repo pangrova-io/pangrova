@@ -60,8 +60,9 @@ public final class NativeReadReceiptPorts {
         if (!session.queryId().equals(owner.executionId())) {
             throw new IllegalStateException("Managed FILE requires its original write owner");
         }
-        var source = new StageFileSnapshotAuthority.Publication(key, snapshot, owner, field, publication);
-        return access.catalogs().apply(snapshot.deployment()).pinRetainedStageFile(source, catalog, destination);
+        var source = new StageFileSnapshotAuthority.Publication(key, snapshot, owner, field, publication,
+                catalog, destination);
+        return access.catalogs().apply(snapshot.deployment()).pinRetainedStageFile(source);
     }
 
     private volatile org.pangrova.protocol.catalog.LanceOssStableMutationQualification mutation;

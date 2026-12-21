@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
+import org.pangrova.coordinator.query.execution.dispatch.shuffle.ExchangeSourceBuilder;
 import org.pangrova.planner.enums.StagePlanMode;
 import org.pangrova.shuffle.api.coordinator.ExternalShuffleDescriptorEncoder;
 

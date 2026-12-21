@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.query.execution.dispatch.dag;
+package org.pangrova.coordinator.query.execution.dispatch.shuffle;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.coordinator.query.stage.Stage;
@@ -27,15 +27,15 @@ public final class AdaptiveShuffleInputs {
 
     private final AdaptiveQueryConfig config;
 
-    AdaptiveShuffleInputs(AdaptiveQueryConfig config) {
+    public AdaptiveShuffleInputs(AdaptiveQueryConfig config) {
         this.config = config;
     }
 
-    org.pangrova.planner.adaptivequery.AdaptiveQueryConfig configuredPolicy() {
-        return config == null ? org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.DISABLED : config;
+    public AdaptiveQueryConfig configuredPolicy() {
+        return config == null ? AdaptiveQueryConfig.DISABLED : config;
     }
 
-    ShuffleInputLayout select(Stage stage, StageDAG dag) {
+    public ShuffleInputLayout select(Stage stage, StageDAG dag) {
         var plan = stage.plan();
         if (config == null || !config.enabled()
                 || !plan.taskType().equals("COMPUTE") || plan.parallelism() < 2

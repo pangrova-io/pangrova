@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
-import org.pangrova.coordinator.query.execution.dispatch.dag.AdaptiveShuffleInputs;
+import org.pangrova.coordinator.query.execution.dispatch.shuffle.AdaptiveShuffleInputs;
+import org.pangrova.coordinator.query.execution.dispatch.shuffle.ExchangeSourceBuilder;
 import org.pangrova.coordinator.query.stage.ShuffleInputLayout;
 import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal.Checkpoint;
@@ -47,8 +48,8 @@ final class AdaptiveQueryRecoveryPreparation {
                 var stageEdge = new org.pangrova.coordinator.query.stage.StageEdge(edge.upstreamStageId(),
                         edge.downstreamStageId(), edge.shuffleType(), edge.distributionKeys(), edge.exchangeId(),
                         edge.partitionCount(), edge.batchSerde(), edge.requireComplete());
-                return org.pangrova.coordinator.query.execution.dispatch.dag.ExchangeSourceBuilder
-                        .recoveredAdaptivePartitions(input.publication(), stageEdge, owner, input.routes(), layout);
+                return ExchangeSourceBuilder.recoveredAdaptivePartitions(
+                        input.publication(), stageEdge, owner, input.routes(), layout);
             }).toList();
             return java.util.stream.IntStream.range(0, layout.consumers().size())
                     .mapToObj(task -> byExchange.stream().map(parts -> parts.get(task)).toList()).toList();

@@ -32,7 +32,7 @@ import org.pangrova.materialization.api.port.PhysicalGenerationStore;
 import org.pangrova.materialization.api.port.SourceSnapshotPinner;
 import org.pangrova.coordinator.maintenance.MaterializationGcExecutor;
 import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator;
-import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator.ScheduledFence;
+import org.pangrova.coordinator.maintenance.contract.ScheduledFence;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 import org.pangrova.materialization.usecase.GcPolicy;
 import org.pangrova.materialization.usecase.GcReport;

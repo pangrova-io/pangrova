@@ -4,7 +4,7 @@ import org.pangrova.coordinator.maintenance.contract.ExactGcContext;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;
-import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator.ScheduledFence;
+import org.pangrova.coordinator.maintenance.contract.ScheduledFence;
 import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
@@ -36,10 +36,10 @@ class UnifiedGcCoordinatorTest {
         var current = new java.util.concurrent.atomic.AtomicLong(19L);
         var snapshot = new ScheduledFence(GcDomain.SNAPSHOT, 19, epoch -> epoch == current.get());
         var cutoff = NOW.minus(Duration.ofDays(10));
-        assertThrows(IllegalArgumentException.class, () -> UnifiedGcCoordinator.runSnapshotExpiration(
-                run, cutoff, new ScheduledFence(GcDomain.FILE, 19, epoch -> true), context -> 1));
+        assertThrows(IllegalArgumentException.class, () -> new ScheduledFence(GcDomain.FILE, 19, epoch -> true)
+                .runSnapshotExpiration(run, cutoff, context -> 1));
         assertThrows(java.util.concurrent.CancellationException.class, () ->
-                UnifiedGcCoordinator.runSnapshotExpiration(run, cutoff, snapshot, context -> {
+                snapshot.runSnapshotExpiration(run, cutoff, context -> {
                     assertEquals(run.toString(), context.cycleId());
                     assertEquals(cutoff, context.cutoff());
                     assertEquals(19L, context.leaderEpoch().orElseThrow());
@@ -48,7 +48,7 @@ class UnifiedGcCoordinatorTest {
                     throw new AssertionError("Replacement maintenance owner admitted");
                 }));
         assertThrows(java.util.concurrent.CancellationException.class, () ->
-                UnifiedGcCoordinator.runSnapshotExpiration(run, cutoff, snapshot, context -> {
+                snapshot.runSnapshotExpiration(run, cutoff, context -> {
                     throw new AssertionError("Stale execution reached the SDK");
                 }));
     }

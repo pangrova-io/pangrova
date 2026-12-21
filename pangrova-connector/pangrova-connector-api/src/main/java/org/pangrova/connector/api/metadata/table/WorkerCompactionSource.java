@@ -1,7 +1,4 @@
-package org.pangrova.connector.api.compaction;
-
-import org.pangrova.connector.api.metadata.table.TableIdentity;
-import org.pangrova.connector.api.metadata.table.TableVersionToken;
+package org.pangrova.connector.api.metadata.table;
 
 import java.util.Objects;
 

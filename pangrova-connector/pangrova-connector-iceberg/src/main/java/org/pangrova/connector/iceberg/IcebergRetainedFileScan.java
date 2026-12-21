@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestExecution;
 import java.util.HashMap;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.apache.iceberg.BaseTable;

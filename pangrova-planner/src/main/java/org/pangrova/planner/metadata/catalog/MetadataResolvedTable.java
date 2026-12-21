@@ -1,6 +1,7 @@
 package org.pangrova.planner.metadata.catalog;
 
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorDerivedQuery;
@@ -100,7 +101,7 @@ public final class MetadataResolvedTable extends AbstractTable {
     @Override
     public RelDataType getRowType(RelDataTypeFactory typeFactory) {
         var columns = declaration().typedColumns();
-        if (columns.stream().anyMatch(column -> org.pangrova.planner.metadata.PlanTable.STABLE_ROW_ID
+        if (columns.stream().anyMatch(column -> ConnectorTableHandle.STABLE_ROW_ID
                 .equalsIgnoreCase(column.name()))) {
             throw new IllegalArgumentException("A declared column cannot replace the internal stable row identity");
         }

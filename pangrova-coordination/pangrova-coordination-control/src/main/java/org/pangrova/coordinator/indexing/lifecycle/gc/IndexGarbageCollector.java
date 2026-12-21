@@ -6,7 +6,7 @@ import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.coordinator.maintenance.contract.ExactGcContext;
 import org.pangrova.coordinator.maintenance.IndexGcExecutor;
 import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator;
-import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator.ScheduledFence;
+import org.pangrova.coordinator.maintenance.contract.ScheduledFence;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappedArtifactRetirement;

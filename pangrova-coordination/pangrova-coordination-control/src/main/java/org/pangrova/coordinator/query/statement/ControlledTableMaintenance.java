@@ -4,7 +4,7 @@ import org.pangrova.coordinator.exception.MaintenancePostSettlementException;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.coordinator.clustering.WorkerReclusterDispatcher;
-import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator;
+import org.pangrova.coordinator.maintenance.contract.ScheduledFence;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.query.session.SessionTableNames;
@@ -632,12 +632,12 @@ public final class ControlledTableMaintenance {
                     ownership.requireHeld();
                 };
                 if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
-                    var fence = new UnifiedGcCoordinator.ScheduledFence(GcDomain.SNAPSHOT, held.epoch(), epoch -> {
+                    var fence = new ScheduledFence(GcDomain.SNAPSHOT, held.epoch(), epoch -> {
                         requireAuthority.run();
                         return epoch == selectedRun.epoch();
                     });
-                    rows = UnifiedGcCoordinator.runSnapshotExpiration(selectedRun.runId(),
-                            connectorArguments.snapshotCutoff(), fence,
+                    rows = fence.runSnapshotExpiration(selectedRun.runId(),
+                            connectorArguments.snapshotCutoff(),
                             gc -> metadata.executeRetention(session, "expire_snapshots", connectorArguments.values(),
                                     selectedRun, gc.requireCurrent()));
                     if (rows == null) rows = List.of();

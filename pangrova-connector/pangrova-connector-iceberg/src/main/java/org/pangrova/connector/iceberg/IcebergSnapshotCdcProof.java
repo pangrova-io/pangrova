@@ -15,6 +15,7 @@ import org.pangrova.connector.api.materialization.AffectedKeyMembership.Key;
 import org.pangrova.connector.api.materialization.AffectedKeyMembership.Value;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
+import org.pangrova.connector.iceberg.manifest.IcebergManifestExecution;
 import org.pangrova.connector.iceberg.write.IcebergLogicalParquetReader;
 
 import java.io.IOException;

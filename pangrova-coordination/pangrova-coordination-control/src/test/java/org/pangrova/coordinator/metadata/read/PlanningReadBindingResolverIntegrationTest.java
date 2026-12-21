@@ -7,7 +7,7 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.planner.metadata.catalog.PlanningReadBindingResolver;
-import org.pangrova.planner.metadata.catalog.PlanningIncrementalSelectors;
+import org.pangrova.planner.incrementalquery.PlanningIncrementalSelectors;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;

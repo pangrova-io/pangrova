@@ -22,8 +22,8 @@ final class JdbcRetainedStageFile {
     }
 
     /** Resolve only a signed locator from the requested FILE field in this exact accepted Stage snapshot. */
-    static OriginalRetainedFile resolve(Connection connection, StageFileSnapshotAuthority.Publication publication,
-            org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String destination) throws SQLException {
+    static OriginalRetainedFile resolve(Connection connection, StageFileSnapshotAuthority.Publication publication)
+            throws SQLException {
         var source = publication.snapshot();
         try (var statement = connection.prepareStatement("""
                 SELECT DISTINCT locator->>'uri',r.content_sha256,r.content_bytes,c.mime_type
@@ -57,7 +57,7 @@ final class JdbcRetainedStageFile {
                         result.getString(2), result.getLong(3), result.getString(4));
                 if (result.next()) throw new IllegalStateException("Ambiguous original managed FILE publication");
             }
-            return OriginalRetainedFile.freeze(row, catalog, requireOriginal(connection, row), locator, destination);
+            return publication.freeze(row, requireOriginal(connection, row), locator);
         }
     }
 

@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.query.execution.dispatch.dag;
+package org.pangrova.coordinator.query.execution.dispatch.shuffle;
 
 import org.pangrova.planner.enums.StagePlanMode;
 
@@ -41,24 +41,27 @@ public final class ExchangeSourceBuilder {
     private ExchangeSourceBuilder() {}
 
     @FunctionalInterface
-    interface PartitionInput {
+    private interface PartitionInput {
         ExchangeInputBinding bind(int partitionId, WorkerInfo localConsumer);
     }
 
-    record StageInputs(List<PartitionInput> inputs) {
+    /** Immutable cohort of inputs prepared once for the consuming stage. */
+    public static final class StageInputs {
         private static final StageInputs EMPTY = new StageInputs(List.of());
 
-        StageInputs {
-            inputs = List.copyOf(inputs);
+        private final List<PartitionInput> inputs;
+
+        private StageInputs(List<PartitionInput> inputs) {
+            this.inputs = List.copyOf(inputs);
         }
 
-        List<ExchangeInputBinding> bind(int partitionId, WorkerInfo localConsumer) {
+        public List<ExchangeInputBinding> bind(int partitionId, WorkerInfo localConsumer) {
             return inputs.isEmpty() ? List.of()
                     : inputs.stream().map(input -> input.bind(partitionId, localConsumer)).toList();
         }
     }
 
-    static StageInputs prepare(StageNode stage, StageDAG dag, List<StageDispatchRecord> allDispatched) {
+    public static StageInputs prepare(StageNode stage, StageDAG dag, List<StageDispatchRecord> allDispatched) {
         List<Integer> upstreamIdList = dag.edges().getOrDefault(stage.stageId(), List.of());
         if (upstreamIdList.isEmpty()) {
             return StageInputs.EMPTY;

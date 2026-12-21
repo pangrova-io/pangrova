@@ -54,7 +54,7 @@ public final class SessionContextConverter {
         props.keySet().removeIf(key -> key.startsWith(
                 org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.PROPERTY_PREFIX)
                 || key.startsWith(
-                        org.pangrova.planner.metadata.catalog.PlanningIncrementalSelectors.PROPERTY_PREFIX));
+                        org.pangrova.planner.incrementalquery.PlanningIncrementalSelectors.PROPERTY_PREFIX));
         props.put("queryId", ctx.queryId());
         if (bindResolvedTable) {
             props.put("catalog", catalog.orElseThrow());
@@ -72,7 +72,7 @@ public final class SessionContextConverter {
         ConnectorSession session = new QueryConnectorSession(user, catalog, schema, props,
                 ctx.queryAuthority());
         if (!ctx.sourceIncrementalRanges().isEmpty()) {
-            session = org.pangrova.planner.metadata.catalog.PlanningIncrementalSelectors.bind(
+            session = org.pangrova.planner.incrementalquery.PlanningIncrementalSelectors.bind(
                     session, ctx.sourceIncrementalRanges());
         }
         return ctx.sourceSnapshots().isEmpty() ? session

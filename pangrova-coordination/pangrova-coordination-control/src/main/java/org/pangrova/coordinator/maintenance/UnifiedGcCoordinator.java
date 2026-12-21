@@ -1,7 +1,8 @@
 package org.pangrova.coordinator.maintenance;
 
 import org.pangrova.coordinator.maintenance.contract.ExactGcContext;
-import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
+import org.pangrova.coordinator.maintenance.contract.MaintenanceLeadership;
+import org.pangrova.coordinator.maintenance.contract.ScheduledFence;
 import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainObservation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,8 +18,6 @@ import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Function;
-import java.util.function.LongPredicate;
 import org.pangrova.coordinator.maintenance.enums.DomainStatus;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
@@ -37,7 +36,7 @@ import org.pangrova.coordinator.maintenance.enums.GcDomain;
  * during a long domain pass cannot authorize the next domain's deletion with a stale token.</p>
  *
  * <p>Scheduling is deliberately not owned here. Index collection runs on the index GC's
- * own scheduler gated by {@link MaintenanceLeaderElection}, while materialization
+ * own scheduler gated by {@link MaintenanceLeadership}, while materialization
  * collection is driven by the maintenance tick under the HA election. Those two
  * leadership authorities are not interchangeable, so this class must not become the sole
  * scheduler before they are unified; doing so would let a Coordinator that holds one lease
@@ -48,7 +47,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(UnifiedGcCoordinator.class);
 
     private final Map<GcDomain, PhysicalGcExecutor> executors;
-    private final MaintenanceLeaderElection leaderElection;
+    private final MaintenanceLeadership leaderElection;
     private final GcCoordinatorSettings settings;
     private final Clock clock;
     private final AtomicBoolean running = new AtomicBoolean();
@@ -62,7 +61,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
      * @param clock           reference clock for every retention floor in a cycle
      */
     public UnifiedGcCoordinator(List<PhysicalGcExecutor> executors,
-            MaintenanceLeaderElection leaderElection, GcCoordinatorSettings settings, Clock clock) {
+            MaintenanceLeadership leaderElection, GcCoordinatorSettings settings, Clock clock) {
         Objects.requireNonNull(executors, "executors");
         Objects.requireNonNull(leaderElection, "leaderElection");
         Objects.requireNonNull(settings, "settings");
@@ -91,7 +90,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
      */
     public GcCoordinatorReport runOnce() {
         Instant startedAt = clock.instant();
-        if (!leaderElection.tryAcquireOrRenew()) {
+        if (leaderElection.acquireOrRenewEpoch().isEmpty()) {
             LOG.debug("event=gc_coordinator_skipped reason=not_leader");
             return new GcCoordinatorReport(initialObservations(), startedAt, startedAt);
         }
@@ -150,20 +149,6 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
         return report;
     }
 
-    /** Exact token of a particular domain's active scheduler or single authorized job. */
-    public record ScheduledFence(GcDomain domain, long epoch, LongPredicate stillOwns) {
-        public ScheduledFence {
-            Objects.requireNonNull(domain, "domain");
-            Objects.requireNonNull(stillOwns, "stillOwns");
-        }
-
-        private void requireCurrent() {
-            if (epoch <= 0 || !stillOwns.test(epoch)) {
-                throw new CancellationException("Original GC domain lease retired");
-            }
-        }
-    }
-
     /**
      * One pass on a domain's existing runner. The captured token is never renewed
      * or replaced here, and cannot authorize another domain. Retirement policy belongs to
@@ -182,24 +167,6 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
             return DomainObservation.withoutResult(DomainStatus.NOT_RUN);
         }
         return runOwnedDomain(executor, clock, OptionalLong.of(originalEpoch), fence::requireCurrent, () -> {});
-    }
-
-    /**
-     * Snapshot expiry runs under the admitted table run, never a background leader's grant.
-     * Keep the original cutoff across SDK planning. The connector owns the result, including
-     * dry runs and metadata-only commits, none of which prove physical object reclamation.
-     */
-    public static <T> T runSnapshotExpiration(UUID runId, Instant cutoff, ScheduledFence fence,
-            Function<ExactGcContext, T> expire) {
-        if (fence.domain() != GcDomain.SNAPSHOT) {
-            throw new IllegalArgumentException("Snapshot expiration requires its table maintenance fence");
-        }
-        var context = new ExactGcContext(cutoff, OptionalLong.of(fence.epoch()),
-                runId.toString(), fence::requireCurrent);
-        fence.requireCurrent();
-        T result = expire.apply(context);
-        fence.requireCurrent();
-        return result;
     }
 
     private static void requireScheduledDomain(PhysicalGcExecutor executor) {
