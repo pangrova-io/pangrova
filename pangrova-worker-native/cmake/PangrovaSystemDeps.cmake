@@ -173,24 +173,10 @@ endif()
 
 # --- curl (required by Velox S3 filesystem adapter) ---
 if(APPLE)
-  execute_process(
-    COMMAND brew --prefix curl
-    OUTPUT_VARIABLE _curl_prefix
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-    RESULT_VARIABLE _curl_rc
-  )
-  if(_curl_rc EQUAL 0 AND EXISTS "${_curl_prefix}")
-    target_include_directories(velox_imported INTERFACE "${_curl_prefix}/include")
-    if(EXISTS "${_curl_prefix}/lib/libcurl.a")
-      target_link_libraries(velox_imported INTERFACE "${_curl_prefix}/lib/libcurl.a")
-    else()
-      find_package(CURL QUIET)
-      if(CURL_FOUND)
-        target_link_libraries(velox_imported INTERFACE CURL::libcurl)
-      endif()
-    endif()
-  endif()
+  # Resolve the SDK's curl dependency only once. Import the same target
+  # used by Native OSS so its include paths and link dependencies travel together.
+  find_package(CURL 7.85 REQUIRED)
+  target_link_libraries(velox_imported INTERFACE CURL::libcurl)
 else()
   if(PANGROVA_PRODUCTION_BUILD)
     pkg_check_modules(_PRODUCTION_CURL REQUIRED libcurl)

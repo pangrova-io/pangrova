@@ -660,15 +660,17 @@ pub unsafe extern "C" fn lance_ffi_writer_drain(
     })
 }
 
-/// Releases joined local owners only; never deletes Dataset objects or sidecars.
+/// Releases the local handle after the host thread joins (or never starts).
+/// This does not establish SDK abort completion or permit object cleanup.
 #[no_mangle]
 pub unsafe extern "C" fn lance_ffi_writer_destroy(writer: *mut LanceCWriter) -> i32 {
     ffi(-1, || {
         if writer.is_null() {
             return Err("Dataset destroy requires its live handle".to_owned());
         }
-        if !unsafe { &*writer }.drained {
-            return Err("Dataset destroy requires actual SDK and writer-thread drain".to_owned());
+        let owner = unsafe { &*writer };
+        if owner.batch_sender.is_some() || owner.writer_thread.is_some() {
+            return Err("Dataset destroy requires its writer thread to have joined".to_owned());
         }
         drop(unsafe { Box::from_raw(writer) });
         Ok(0)
@@ -713,6 +715,51 @@ mod tests {
         assert_eq!(evidence.private_stage_cleaned, 0);
         assert_eq!(unsafe { lance_ffi_writer_destroy(ptr::null_mut()) }, -1);
         assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 46);
+    }
+
+    #[test]
+    fn dataset_destroy_releases_joined_local_owner_without_remote_drain_proof() {
+        let uri = temporary_dataset_uri();
+        let storage = StorageContext::test_local(&uri);
+        let writer = Box::into_raw(Box::new(LanceCWriter {
+            runtime: crate::modern_read_ffi::runtime().expect("modern runtime"),
+            uri: uri.clone(),
+            schema: Arc::new(arrow_schema::Schema::empty()),
+            operation: LanceWriteOperation::Create,
+            expected_read_version: 0,
+            accepted_base_snapshot: None,
+            schema_fence_sha256: [0; SHA256_DIGEST_SIZE],
+            write_id: "local-release".to_owned(),
+            tenant_id: "fixture".to_owned(),
+            generation: "isolated".to_owned(),
+            transaction_staging_prefix: "not-published".to_owned(),
+            task_attempt: CanonicalTaskAttemptId::default(),
+            batch_sender: None,
+            writer_thread: Some(std::thread::spawn(|| Err("SDK abort remains unproved".to_owned()))),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            finished: false,
+            rows_written: 0,
+            input_bytes: 0,
+            storage,
+            drained: false,
+            drain_failure: None,
+        }));
+        // A finished task still owns a JoinHandle until Drain consumes it.
+        assert_eq!(unsafe { lance_ffi_writer_destroy(writer) }, -1);
+        let mut evidence = LanceCWriteDrainEvidence::default();
+        for _ in 0..2 {
+            assert_eq!(unsafe { lance_ffi_writer_drain(writer, &mut evidence) }, -1);
+            assert_eq!(evidence.encoders_and_uploads_joined, 0);
+            assert_eq!(evidence.private_stage_cleaned, 0);
+        }
+        let release = unsafe { lance_ffi_writer_destroy(writer) };
+        if release != 0 {
+            // Let the intentionally failing regression release its fixture.
+            drop(unsafe { Box::from_raw(writer) });
+        }
+        std::fs::remove_dir_all(std::path::Path::new(&uri).parent().unwrap())
+            .expect("remove test directory");
+        assert_eq!(release, 0);
     }
 
     #[test]

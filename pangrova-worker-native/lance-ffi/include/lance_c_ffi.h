@@ -1046,14 +1046,14 @@ int32_t lance_ffi_scan_oss_blob_manifest_from_joined(const uint8_t* request_byte
 
 
 /**
- * Stops new Dataset input and joins the retained writer thread, whose SDK
- * drains its actual encoders/uploads on errors. Retains handle and runtime.
+ * Stops new Dataset input and joins the retained writer thread. An SDK error
+ * can leave abort completion unconfirmed. Retains handle and runtime.
  * Dataset has no private FileStage; staging publication is unobserved (0).
  * Nonzero preserves the real operation/cleanup error, not a GC authorization.
  */
 int32_t lance_ffi_writer_drain(LanceCWriter* writer, LanceCWriteDrainEvidence* evidence);
-/** Frees only an actually drained owner. Failure retains it for observation;
- * never deletes manifests, Dataset data objects, or transaction sidecars. */
+/** Frees only the local handle after the host thread joins (or never starts).
+ * Does not certify an SDK drain or authorize cleanup of Dataset objects. */
 int32_t lance_ffi_writer_destroy(LanceCWriter* writer);
 
 #ifdef __cplusplus

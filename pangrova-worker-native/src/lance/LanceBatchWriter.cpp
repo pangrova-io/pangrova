@@ -88,12 +88,13 @@ LanceBatchWriter::~LanceBatchWriter() {
     try { close(); }
     catch (const std::exception& error) {
       PANGROVA_LOG(ERROR) << "event=dataset_write_cleanup_failed error=" << error.what();
-      if (isDrainedAndCleaned()) {
-        try { releaseDrained(); }
-        catch (const std::exception& release_error) {
-          PANGROVA_LOG(ERROR) << "event=dataset_write_owner_release_failed error=" << release_error.what();
-        }
+      // Disposing the joined host handle does not acknowledge SDK cleanup.
+      if (lance_ffi_writer_destroy(static_cast<LanceCWriter*>(writer_handle_)) != 0) {
+        const auto* diagnostic = lance_ffi_last_error();
+        PANGROVA_LOG(ERROR) << "event=dataset_write_owner_release_failed error="
+                            << (diagnostic ? diagnostic : "missing FFI diagnostic");
       }
+      writer_handle_ = nullptr;
     }
   }
 }

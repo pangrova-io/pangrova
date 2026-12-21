@@ -532,7 +532,6 @@ if(VELOX_BUILD_DIR AND EXISTS "${VELOX_BUILD_DIR}/CMakeCache.txt")
             "-framework Security"
             "-framework CoreFoundation"
             "-framework Network"
-            "-lcurl"
           )
         elseif(NOT PANGROVA_PRODUCTION_BUILD)
           target_link_libraries(velox_imported INTERFACE "-lcurl" "-lssl" "-lcrypto")
@@ -556,7 +555,7 @@ if(NOT _AWS_LIBS)
       endif()
       if(APPLE)
         target_link_libraries(velox_imported INTERFACE
-          "-framework Security" "-framework CoreFoundation" "-lcurl")
+          "-framework Security" "-framework CoreFoundation")
       elseif(NOT PANGROVA_PRODUCTION_BUILD)
         target_link_libraries(velox_imported INTERFACE "-lcurl" "-lssl" "-lcrypto")
       endif()

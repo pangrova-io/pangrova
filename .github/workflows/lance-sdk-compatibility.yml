@@ -214,6 +214,7 @@ jobs:
             modern_snapshot_change::initial_ordinary_tests::official_v20_initial_candidate_reopens_original_two_file_transaction_cohort \
             ordinary_file_skew_tests::official_skewed_variable_native_ordinals_preserve_values_and_history \
             joined_owner::tests::ordinary_completed_command_joins_runtime_before_returning \
+            modern_dataset_write_ffi::tests::dataset_destroy_releases_joined_local_owner_without_remote_drain_proof \
             modern_dataset_stage::tests::ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values; do
             log="$work/${test##*::}.log"
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \

@@ -212,6 +212,17 @@ def main(binary, readback):
         check(invalid.returncode == 2 and b"Invalid Native S3 Worker CA bundle" in invalid.stderr,
               "SDK accepted an invalid Worker trust path")
         check(server.handshakes == 0 and not server.operations, "invalid CA reached loopback storage")
+        # A syntactically valid but unrelated root must fail before the first
+        # HTTP operation. Run in another process because the Worker trust
+        # contract is process-scoped.
+        with tls.server(Fixture, s3=True) as (_unused_port, unrelated_ca):
+            wrong_root = subprocess.run(
+                command,
+                env=dict(env, PANGROVA_NATIVE_S3_CA_BUNDLE=unrelated_ca),
+                capture_output=True, timeout=15,
+            )
+        check(wrong_root.returncode == 2, "SDK accepted an unrelated Worker CA")
+        check(server.handshakes == 0 and not server.operations, "unrelated CA reached loopback storage")
         result = subprocess.run(command, env=env, timeout=45)
         check(not server.errors, server.errors)
         check(result.returncode == 0, f"actual SDK returned {result.returncode}, "

@@ -52,6 +52,60 @@ class DockerNativeBootstrapTest(unittest.TestCase):
         self.assertIn(f"COPY {ATOMIC_PATCH} /workspace/{ATOMIC_PATCH}",
                       self.instructions[:velox_bootstrap])
 
+    @staticmethod
+    def split_native_cache_inputs(instructions):
+        dependency = next(i for i, line in enumerate(instructions)
+                          if line.startswith("RUN ") and "SKIP_VELOX=1" in line)
+        system = next(i for i, line in enumerate(instructions)
+                      if line.startswith("RUN ") and "build-static-system-deps.sh" in line)
+        velox = next(i for i, line in enumerate(instructions)
+                     if line.startswith("RUN ") and "PANGROVA_NATIVE_BUILD_PHASE=velox" in line)
+        if not dependency < system < velox:
+            raise ValueError("Production Native build phases are out of dependency order")
+
+        def copied_sources(lines):
+            return {part for line in lines if line.startswith("COPY ") and not line.startswith("COPY --from=")
+                    for part in shlex.split(line)[1:-1]}
+
+        first_layers = copied_sources(instructions[:system])
+        velox_sources = copied_sources(instructions[system:velox])
+        contract_roots = ("pangrova-protocol/tools/function-contracts/",
+                          "pangrova-protocol/src/main/resources/function-contracts/")
+        if any(path.startswith(contract_roots) or "velox-runtime" in path for path in first_layers):
+            raise ValueError("Velox contract input leaks into the fixed dependency cache")
+        return first_layers, velox_sources
+
+    def test_production_foundation_cache_is_independent_of_velox_registry_changes(self):
+        foundation, velox = self.split_native_cache_inputs(self.instructions)
+        for path in (
+            "pangrova-worker-native/bin/setup-native-build-env.sh",
+            "pangrova-worker-native/cmake/dependency-checks/re2/",
+            "deploy/docker/build-static-system-deps.sh",
+            "pangrova-worker-native/jni_exported_symbols.map",
+        ):
+            self.assertIn(path, foundation)
+        for path in (
+            "pangrova-worker-native/bin/apply-velox-patches.sh",
+            "pangrova-worker-native/bin/record-function-provenance.sh",
+            "pangrova-worker-native/bin/materialize-velox-patch.py",
+            "pangrova-worker-native/patches/velox-runtime.json",
+            "pangrova-worker-native/patches/velox-runtime-*.patch",
+            "pangrova-worker-native/tools/function-contracts/FunctionGenerationIdentity.cpp",
+            "pangrova-protocol/tools/function-contracts/generate_execution_selection.py",
+            "pangrova-protocol/src/main/resources/function-contracts/execution-selection.json",
+        ):
+            self.assertIn(path, velox)
+            self.assertNotIn(path, foundation)
+
+    def test_premature_registry_copy_invalidates_the_foundation_cache(self):
+        for path in ("pangrova-worker-native/patches/velox-runtime-*.patch",
+                     "pangrova-protocol/src/main/resources/function-contracts/execution-selection.json"):
+            with self.subTest(path=path):
+                early = next(line for line in self.instructions if line.startswith("COPY ") and path in line)
+                mutated = [early, *(line for line in self.instructions if line != early)]
+                with self.assertRaisesRegex(ValueError, "leaks into the fixed dependency cache"):
+                    self.split_native_cache_inputs(mutated)
+
     def test_direct_and_container_builds_use_the_same_lz4_archive(self):
         container = " ".join(self.instructions)
         url = re.search(r"https://codeload\.github\.com/lz4/lz4/tar\.gz/refs/tags/v[^ ]+",

@@ -848,6 +848,12 @@ if(PANGROVA_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_fixture.py"
         "$<TARGET_FILE:pangrova_s3_multipart_archive_test>" --readback)
     set_tests_properties(S3MultipartArchiveQualification PROPERTIES TIMEOUT 60)
+    # The Rust-only S3 artifact wire must run even when multipart qualification fails.
+    add_test(NAME S3ArtifactRustWireQualification
+      COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/rust_artifact_fixture.py"
+        "$<TARGET_FILE:pangrova_s3_multipart_archive_test>")
+    set_tests_properties(S3ArtifactRustWireQualification PROPERTIES TIMEOUT 60)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR PANGROVA_LINK_OSS_READER)
       include(PangrovaOssQualification)
     endif()
