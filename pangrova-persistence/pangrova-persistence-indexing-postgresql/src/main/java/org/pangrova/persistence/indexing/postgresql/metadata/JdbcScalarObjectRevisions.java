@@ -55,6 +55,11 @@ final class JdbcScalarObjectRevisions extends JdbcIndexMetadataStoreBase {
                 FOR SHARE OF a))
             """;
 
+    private static final String SELECT_REVISION =
+            "SELECT r.provider,r.scope_sha256,r.object_key,r.version_id,r.size_bytes,r.sha256 " + OWNER;
+    private static final String SELECT_READABLE_REVISION = SELECT_REVISION + READABLE;
+    private static final String SELECT_RECLAIMABLE_REVISION = SELECT_REVISION + RECLAIMABLE;
+
     JdbcScalarObjectRevisions(DataSource source) {
         super(source);
     }
@@ -139,9 +144,9 @@ final class JdbcScalarObjectRevisions extends JdbcIndexMetadataStoreBase {
 
     private static ObjectReceipt read(Connection c, ObjectScope scope, String path, boolean reclaim)
             throws SQLException {
-        var sql = "SELECT r.provider,r.scope_sha256,r.object_key,r.version_id,r.size_bytes,r.sha256 "
-                + OWNER + (reclaim ? RECLAIMABLE : READABLE);
-        try (var query = c.prepareStatement(sql)) {
+        try (var query = reclaim
+                ? c.prepareStatement(SELECT_RECLAIMABLE_REVISION)
+                : c.prepareStatement(SELECT_READABLE_REVISION)) {
             bindIdentity(query, 1, scope, path);
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) throw new IllegalStateException("No exact scalar object authorization");
