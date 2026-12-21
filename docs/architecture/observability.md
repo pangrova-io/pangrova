@@ -229,7 +229,9 @@ The `pangrova.worker.write.batch` and `pangrova.worker.write.commit` spans
 cover the same calls as the histograms. Failures set the span status to
 `ERROR`. A rejected batch contributes no rows or bytes. Later cancellation
 does not reverse accepted input. A cleanup retry does not count the same
-session twice.
+session twice. A competing finish request rejected while an append or
+another finish owns the session cannot abort that owner. The finish claim
+covers retention of the original receipt and retirement of the handle.
 
 A native writer can hand off opaque commit metadata directly. This contributes
 to the receipt counters without synthesizing a connector batch or finish.

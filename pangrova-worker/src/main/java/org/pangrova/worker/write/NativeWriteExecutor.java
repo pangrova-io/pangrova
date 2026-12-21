@@ -384,9 +384,14 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         NativeWriteSession ws = requireSession(writeHandle);
         admission.enterExisting(ws.taskId());
         try {
+            // Refusal to acquire the session gives this caller no authority to abort its owner.
+            ws.beginFinish();
             try {
-                return metrics.commit(writeHandle, () -> finishSession(writeHandle, ws));
+                var result = metrics.commit(writeHandle, () -> finishSession(writeHandle, ws));
+                ws.endFinish(true);
+                return result;
             } catch (RuntimeException | Error failure) {
+                ws.endFinish(false);
                 failWrite(writeHandle, ws, failure);
                 throw failure;
             }
@@ -396,7 +401,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
     }
 
     private WriteCommitResult finishSession(long writeHandle, NativeWriteSession ws) {
-        byte[] commitMetadata = ws.finish();
+        byte[] commitMetadata = ws.finishSink();
         String taskId = ws.taskId();
         long elapsed = System.nanoTime() - ws.startTimeNanos();
         long totalRows = ws.rowsAppended().get();

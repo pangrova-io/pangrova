@@ -27,9 +27,9 @@ final class NativeWriteSession {
     private boolean aborted;
     private boolean closed;
     private boolean operationRunning = true;
-    private byte[] metadata;
-
+    private boolean committed;
     private boolean failureObserved;
+    private byte[] metadata;
 
     NativeWriteSession(String taskId, List<String> columnNames, String catalogName, boolean physicalColumns,
             boolean mutationActions) {
@@ -114,42 +114,46 @@ final class NativeWriteSession {
         operationRunning = true;
     }
 
-    private synchronized void beginFinish() {
+    /** Claim the sink through receipt retention and handle retirement, including close retries. */
+    synchronized void beginFinish() {
         if (operationRunning) {
             throw new IllegalStateException("Write session operation is still in progress");
         }
-        if (stopped && !finished) {
+        if (committed || closed || (stopped && (!finished || metadata == null))) {
             throw new IllegalStateException("Write session cannot finish after failure or abort");
         }
         stopped = true;
         operationRunning = true;
     }
 
-    private synchronized void beginAbort() {
+    synchronized void endFinish(boolean success) {
+        committed = success;
+        operationRunning = false;
+    }
+
+    private synchronized boolean beginAbort() {
+        // A caller may have looked up the handle just before a successful finish retired it.
+        if (committed) return false;
         stopped = true;
         claimOperation();
+        return true;
     }
 
     /** A close retry must never repeat finish or erase the already collected fragment. */
-    byte[] finish() {
-        beginFinish();
-        try {
-            if (!finished) {
-                byte[] collected = sink.finishWithMetadata();
-                // Actual finish transfers prepared files even if metadata validation fails.
-                finished = true;
-                metadata = Objects.requireNonNull(collected, "Connector commit metadata").clone();
-            }
-            closeSink();
-            return metadata.clone();
-        } finally {
-            endOperation();
+    byte[] finishSink() {
+        if (!finished) {
+            byte[] collected = sink.finishWithMetadata();
+            // Actual finish transfers prepared files even if metadata validation fails.
+            finished = true;
+            metadata = Objects.requireNonNull(collected, "Connector commit metadata").clone();
         }
+        closeSink();
+        return metadata.clone();
     }
 
     /** Failure keeps this owner and its precise completed cleanup steps for retry. */
     void abort(WriteMetrics metrics) {
-        beginAbort();
+        if (!beginAbort()) return;
         // Only the operation owner may make this transition, including on a cleanup retry.
         boolean firstAbort = !failureObserved;
         failureObserved = true;
