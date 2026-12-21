@@ -1,0 +1,73 @@
+name: PR 161 macOS ARM Native S3 A/B evidence
+on:
+  push:
+    branches: [ci/native-arm-s3-pr161]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: native-arm-s3-pr161
+  cancel-in-progress: false
+jobs:
+  arm-s3:
+    if: github.repository == 'pangrova-io/pangrova' && github.ref == 'refs/heads/ci/native-arm-s3-pr161'
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/setup-native-build
+      - uses: ./.github/actions/setup-macos-native-cache
+      - name: Verify pinned SDK provenance and identity before download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY_ID" == 1341490154 && "$(uname -m)" == arm64 ]]
+          gh api repos/pangrova-io/pangrova/actions/runs/50723652471 --jq '
+            select(.event == "pull_request" and .path == ".github/workflows/ci.yml" and
+              .repository.id == 1341490154 and .head_repository.id == 1341490154 and
+              .head_sha == "ba356095cc1ec53c8ab007f4cb95bf379264b9d5" and
+              any(.pull_requests[]; .number == 161 and .head.repo.id == 1341490154)) | .id' | grep -qx 50723652471
+          gh api 'repos/pangrova-io/pangrova/actions/runs/50723652471/artifacts?per_page=100' --jq '
+            .artifacts[] | select(.name == "macos-sdk-osx-aarch_64" and .id == 17407781639 and
+              .expired == false and .digest == "sha256:4c20dc4879d1333fca4080f7a6b2996b9b2f3b5d0788f785d804f009616aa24e") | .id' |
+            grep -qx 17407781639
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-sdk-osx-aarch_64
+          path: ${{ runner.temp }}/exact-macos-sdk
+          github-token: ${{ github.token }}
+          run-id: '50723652471'
+          digest-mismatch: error
+      - name: Require identical SDK inputs and toolchain before unpack
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/exact-macos-sdk"
+          grep -qx 'stage=sdk' "$sdk/identity.txt"
+          grep -qx 'run=50723652471' "$sdk/identity.txt"
+          grep -qx 'revision=dabbd9d1974bf97ce00d17dc1d6bea6aa3bc325e' "$sdk/identity.txt"
+          grep -Eq '^[0-9a-f]{64}  prefix\.tar\.gz$' "$sdk/prefix.sha256"
+          bash .pangrova/scripts/macos-native-stage.sh restore-cached sdk "$sdk"
+          rm -f "$sdk/prefix.tar.gz"
+          SKIP_DEPS=1 SKIP_VELOX=1 bash pangrova-worker-native/bin/setup-native-build-env.sh
+      - name: Build the real pinned Lance filesystem archive once
+        shell: bash
+        run: bash pangrova-worker-native/bin/build-lance-ffi.sh
+      - name: Qualify baseline versus single-curl candidate on the same runner
+        shell: bash
+        run: bash .pangrova/scripts/test-macos-s3-native-ab.sh
+      - name: Retain diagnostics (not release or test qualification artifacts)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm-s3-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pangrova-native-s3-a-b/
+          retention-days: 3
+          if-no-files-found: warn
