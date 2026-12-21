@@ -1,9 +1,7 @@
 package org.pangrova.persistence.indexing.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.common.file.StorageObjectScope;
 
 import java.time.Instant;
 import java.util.Objects;
@@ -63,9 +61,7 @@ public record IndexFileMapping(
         if (originalRevision.isPresent()) {
             var original = originalRevision.orElseThrow();
             if (catalogIncarnation.isBlank() || catalogRevision <= 0 || indexSizeBytes <= 0
-                    || original.provider() != StorageType.S3
-                    || !original.matchesArtifact(StorageObjectScope.canonical("s3", indexFilePath),
-                            indexSizeBytes, original.versionId())) {
+                    || !original.matchesLocation(indexFilePath, indexSizeBytes)) {
                 throw new IllegalArgumentException("Scalar index selection differs from its original revision");
             }
         } else if (!catalogIncarnation.isEmpty() || catalogRevision != 0) {

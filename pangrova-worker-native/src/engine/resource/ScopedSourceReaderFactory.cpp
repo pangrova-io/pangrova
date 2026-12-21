@@ -36,6 +36,30 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedSourceReader(
   return openScopedS3SourceReader(selected, storage, tenant);
 }
 
+std::unique_ptr<ScopedObjectVersionReader> openScopedScalarIndexReader(
+    const split::ExactSourceReadContext& context, int ordinal, const std::string& tenant) {
+  const auto& selected = context.split;
+  const auto provider = selected.exact_source_revision().provider();
+  if (provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
+    return openScopedS3ScalarIndexReader(context, ordinal, tenant);
+  }
+#ifdef PANGROVA_LINK_OSS_READER
+  if (provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS && context.storage && ordinal >= 0 &&
+      ordinal < selected.file_detail().index_eval_hints_size()) {
+    const auto& storage = *context.storage;
+    const auto source = split::requireExactSourceIdentity(selected);
+    (void)split::requireExactSourceStorageRoute(source, storage, tenant);
+    const auto& hint = selected.file_detail().index_eval_hints(ordinal);
+    const auto& revision = hint.original_revision();
+    auto route = requireRetainedExactObjectRoute(revision, hint.index_file_path(), selected.catalog(),
+        hint.index_root_uri(), ExactObjectRouteProfile::ScalarIndex, storage, tenant);
+    auto session = std::make_shared<const OssProviderSession>(std::move(route), storage);
+    return session->openVersion(hint.index_file_path(), revision.version_id(), revision.size_bytes());
+  }
+#endif
+  throw std::invalid_argument("No qualified provider for the original scalar index member");
+}
+
 namespace {
 std::unique_ptr<ScopedObjectVersionReader> openOriginalGroupMember(
     const split::ExactSourceIdentity& source, const protocol::v2::ObjectStoreExecutionBinding& storage) {
@@ -93,6 +117,32 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(
   }
 #endif
   throw std::invalid_argument("Retained Paimon MOW vector provider is not qualified");
+}
+
+ScopedLanceOssReaderFactory makeScopedLanceOssScalarReader(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted, const protocol::v2::LanceReadObjectReceipt& manifest,
+    std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage, bool metadata) {
+#ifdef PANGROVA_LINK_OSS_READER
+  if (!storage || manifest.relative_path() != accepted.manifest_relative_path() ||
+      manifest.revision().size_bytes() != accepted.size_bytes()) {
+    throw std::invalid_argument("Original OSS BTree read requires the accepted manifest");
+  }
+  const auto& marker = storage->qualified_lance_scalar_read();
+  const auto& admission = metadata ? marker.metadata_request_sha256() : marker.task_sha256();
+  auto route = requireQualifiedOssScalarReadRoute(accepted, manifest, *storage, storage->tenant_id(), admission, metadata);
+  auto session = std::make_shared<const OssProviderSession>(std::move(route), *storage);
+  const auto mode = marker.server_side_encryption() == protocol::v2::OrdinaryOssWritePolicy::AES256
+      ? "AES256" : "KMS";
+  const OssEncryptionPolicy policy(mode, marker.kms_key_id());
+  return [session = std::move(session), storage, accepted, policy, admission, metadata](
+      const protocol::v2::LanceReadObjectReceipt& receipt) {
+    (void)requireQualifiedOssScalarReadRoute(accepted, receipt, *storage, storage->tenant_id(), admission, metadata);
+    return session->openVersion(accepted.dataset_uri() + "/" + receipt.relative_path(),
+        receipt.revision().version_id(), receipt.revision().size_bytes(), policy);
+  };
+#else
+  throw std::invalid_argument("Native OSS scalar index provider is unavailable");
+#endif
 }
 
 ScopedLanceOssReaderFactory makeScopedLanceOssSelectedReader(

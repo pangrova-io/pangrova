@@ -38,6 +38,7 @@ public final class PackagedLanceOssCompactionQualification {
         assertThat(System.getenv("PANGROVA_NATIVE_OSS_CA_BUNDLE")).isEqualTo(caFile.toString());
         var packaged = LocalRuntimeArtifacts.fromRequiredProperties();
         assertThat(packaged.nativeSha256()).isEqualTo(args[1]);
+        boolean scalar = "oss-index".equals(args[2]);
         try (var ca = new TestTlsAuthority(root);
                 var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("lance-oss-compact", "localhost", false)), bytes -> {
@@ -45,6 +46,7 @@ public final class PackagedLanceOssCompactionQualification {
                             checksum.update(bytes, 0, bytes.length);
                             return checksum.getValue();
                         }, Md5Utils::md5AsBase64);
+                var reader = scalar ? new OssScalarIndexQualification.Reader() : null;
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             Files.copy(ca.root(), caFile);
             Path trustStore = root.resolve("fixture-oss.jks");
@@ -53,16 +55,24 @@ public final class PackagedLanceOssCompactionQualification {
             processes.allowCatalog("lake", "db");
             boolean deleteOnly = "oss-stable-delete".equals(args[2]);
             boolean mutation = deleteOnly || "oss-stable-mutation".equals(args[2]);
-            if (mutation) {
+            if (mutation || scalar) {
                 processes.allowCatalog("lance_physical", "default");
                 processes.enableOrdinaryWriteReceipts();
             }
+            if (scalar) reader.observe(processes);
             processes.startCoordinatorAndFirstWorker();
             processes.startSecondWorker();
             try {
                 var input = OrdinaryPublicationNativeQualification.writeCompactionInput(
                         processes.metadataDataSource(), root, ca, wire, ProcessSecurityAuthority.TENANT,
-                        processes.authenticatedFixtureActor().principal());
+                        processes.authenticatedFixtureActor().principal(), scalar);
+                if (scalar) {
+                    OssScalarIndexQualification.verify(root, processes, input, ca, wire, reader);
+                    verifyHistoricalVersions(input, wire);
+                    OrdinaryPublicationNativeQualification.reopenHistoricalCompactionInput(
+                            processes.metadataDataSource(), root, ca, wire.endpoint(), input, true);
+                    return;
+                }
                 if (mutation) {
                     stableMutation(root, processes, input, ca, wire, deleteOnly);
                     return;
@@ -85,7 +95,7 @@ public final class PackagedLanceOssCompactionQualification {
                         processes.metadataDataSource(), root, ca, wire.endpoint(), input);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
-                String operation = mutation ? "OSS stable mutation" : "OSS COMPACT";
+                String operation = scalar ? "OSS scalar index" : mutation ? "OSS stable mutation" : "OSS COMPACT";
                 failure.addSuppressed(new IllegalStateException(operation + " diagnostics: "
                         + processes.retainDiagnostics()));
                 throw failure;

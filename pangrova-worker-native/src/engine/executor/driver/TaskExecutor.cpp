@@ -112,8 +112,10 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
       if (!found->second.storage->has_qualified_lance_scalar_read()) {
         throw std::invalid_argument("Original scalar local admission evidence is absent");
       }
-      auto unit = lance::SelectedLanceReadUnit::fromOriginalS3Scalar(
-          lookup, found->second.storage, found->second.authority);
+      auto unit = split.selected_oss_qualified
+          ? lance::SelectedLanceReadUnit::fromOriginalOssScalar(lookup, found->second.storage)
+          : lance::SelectedLanceReadUnit::fromOriginalS3Scalar(
+                lookup, found->second.storage, found->second.authority);
       if (unit->dataObjectId() != split.data_object_id) {
         throw std::invalid_argument("Original scalar selected identity differs");
       }

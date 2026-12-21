@@ -48,21 +48,86 @@ class LanceScalarIndexProposalTest {
 
     @Test
     void retainedExactSourceAndOriginalTypedMemberFactsShareOneDeterministicProposal() {
+        verifyReservedPublication(StorageType.S3, ROOT);
+    }
+
+    @Test
+    void ossReservedOutputsCannotBeAcknowledgedAsS3OrReopenedAsMultipleSegments() {
+        verifyReservedPublication(StorageType.OSS, "oss://bucket/warehouse/table.lance");
+    }
+
+    private static void verifyScalarSchemaProof(SourceSnapshot source, AcceptedSourceClosure closure, byte[] schema) {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("lance")
+                .setCatalogIncarnationId("deployment").setCatalogRevision(1)
+                .setConfigurationFingerprint(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(schema))).build();
+        var worker = new LanceScalarIndexEvidence.Worker("observer",
+                "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002");
+        var identity = org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
+                .setAdmissionDomainId(worker.admissionDomainId()).setIncarnationId(worker.incarnationId()).build();
+        var request = org.pangrova.protocol.v2.DatasetScanPartitionsRequest.newBuilder().setCatalog(catalog)
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"))
+                .setDatasetUri(source.reference().datasetUri()).setVersion(source.reference().version())
+                .setPhysicalSchemaSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(schema)))
+                .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(source.reference(), catalog))
+                .setPageSize(1).setIncludeOriginalFields(true).setDeadlineEpochMs(1000)
+                .setOriginalSchemaAuthorizationScope(ByteString.copyFromUtf8("opaque-security-scope"))
+                .setOriginalOssSelectedOwner(org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner.newBuilder()
+                        .setExecutionId("query").setControlEpoch(1).setWorkerId("observer").setWorker(identity)
+                        .setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                                .setOwnerId("owner").setOwnerIncarnation("incarnation").setFencingToken(1)));
+        NativeRetainedManifestScan.attachQualifiedOssSelected(request, source.reference(), closure, 4096);
+        var command = org.pangrova.protocol.v2.RuntimeCommand.newBuilder()
+                .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                .setCommandType(org.pangrova.protocol.v2.RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS)
+                .setPayload(com.google.protobuf.Any.pack(request.build())).build();
+        try {
+            var proof = LanceScalarIndexCommandProof.schema(command, worker);
+            proof.requireClosure(closure);
+            assertThat(org.pangrova.protocol.source.SourceSnapshotCodec.encode(proof.source(), catalog))
+                    .isEqualTo(request.getAcceptedSnapshot());
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> LanceScalarIndexCommandProof.schema(command,
+                    new LanceScalarIndexEvidence.Worker("other", worker.admissionDomainId(), worker.incarnationId())))
+                    .isInstanceOf(IllegalArgumentException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> LanceScalarIndexCommandProof.schema(
+                    command.toBuilder().setPayload(com.google.protobuf.Any.pack(request.clone()
+                            .setIncludeOriginalFields(false).build())).build(), worker))
+                    .isInstanceOf(IllegalArgumentException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> LanceScalarIndexCommandProof.schema(
+                    command.toBuilder().setPayload(com.google.protobuf.Any.pack(request.clone()
+                            .clearOriginalSchemaAuthorizationScope().build())).build(), worker))
+                    .isInstanceOf(IllegalArgumentException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeRetainedManifestScan.requireQualifiedOssSelectedMode(
+                    request.clone().setHasCursor(true).setAfterPartitionId(1).build()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> proof.requireClosure(new AcceptedSourceClosure(
+                    closure.publication(), receipt(source.reference().datasetUri(), StorageType.OSS,
+                            source.reference().manifestRelativePath(), 17, "different-version"),
+                    closure.dataObjects(), closure.dataMembershipSha256())))
+                    .isInstanceOf(IllegalStateException.class);
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new AssertionError(malformed);
+        }
+    }
+
+    private static void verifyReservedPublication(StorageType provider, String root) {
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "docs"));
         byte[] schema = Sha256Digests.sha256().digest(new byte[] {17});
-        var base = new SourceTableState(key, "table-id", ROOT, 1, 5, 4, 32, schema, new byte[] {4, 5, 32});
-        var target = new SourceTableState(key, "table-id", ROOT, 1, 6, 5, 32, schema, new byte[] {5, 6, 32});
+        var base = new SourceTableState(key, "table-id", root, 1, 5, 4, 32, schema, new byte[] {4, 5, 32});
+        var target = new SourceTableState(key, "table-id", root, 1, 6, 5, 32, schema, new byte[] {5, 6, 32});
         var memberId = "b".repeat(64);
-        var manifest = receipt("_pangrova/prepared/" + memberId + ".manifest", 17, "version-manifest");
+        var manifest = receipt(root, provider, "_pangrova/prepared/" + memberId + ".manifest",
+                17, "version-manifest");
         var reference = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "deployment", 1),
-                "tenant", base.tableId(), base.generation(), ROOT, base.version(),
+                "tenant", base.tableId(), base.generation(), root, base.version(),
                 "_pangrova/prepared/" + memberId + ".manifest", HexFormat.of().parseHex(manifest.sha256()),
                 schema, manifest.revision().sizeBytes(), "V2", memberId, 1, SCOPE);
         var source = new SourceSnapshot(base, reference);
-        var first = receipt("data/first.lance", 71, "version-first");
-        var second = receipt("data/second.lance", 89, "version-second");
+        var first = receipt(root, provider, "data/first.lance", 71, "version-first");
+        var second = receipt(root, provider, "data/second.lance", 89, "version-second");
         var data = List.of(first, second);
-        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        var scope = new CatalogObjectMembership.Scope(SCOPE, root);
         var required = data.stream().map(value ->
                 new CatalogObjectMembership.Required(value.uri(), value.revision().sizeBytes())).iterator();
         var membership = CatalogObjectMembership.verifyExact(scope, required, data.iterator());
@@ -101,6 +166,19 @@ class LanceScalarIndexProposalTest {
         assertThat(candidate.metadataBytes(outputs.get(2))).contains(candidate.transaction());
         assertThat(candidate.metadataBytes(outputs.get(3))).contains(candidate.manifest());
         assertThat(outputs.get(1).target().objectKey()).endsWith("/pages.lance");
+
+        assertThat(outputs).allSatisfy(output -> assertThat(output.target().provider()).isEqualTo(provider));
+        if (provider == StorageType.OSS) {
+            verifyScalarSchemaProof(source, closure, schema);
+            for (var output : outputs) {
+                var targetObject = output.target();
+                var foreign = new ExactObjectRevision(StorageType.S3, SCOPE, targetObject.objectKey(),
+                        "original-version", targetObject.sizeBytes());
+                assertThatIllegalArgumentException().isThrownBy(() -> output.verified(root, foreign, output.sha256()));
+            }
+            assertThatIllegalArgumentException().isThrownBy(() -> proposal.withSegmentCount(2));
+            return;
+        }
 
         var dual = new LanceScalarIndexProposal("query", "alice", source, target, closure, data,
                 17, "id", "id_idx", SourceScalarIndexKind.BTREE, budget, 2);
@@ -379,8 +457,13 @@ class LanceScalarIndexProposalTest {
     }
 
     private static CatalogObjectMembership.ExactReceipt receipt(String path, long size, String version) {
-        return new CatalogObjectMembership.ExactReceipt(ROOT + "/" + path,
-                new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/table.lance/" + path, version, size),
+        return receipt(ROOT, StorageType.S3, path, size, version);
+    }
+
+    private static CatalogObjectMembership.ExactReceipt receipt(String root, StorageType provider, String path,
+            long size, String version) {
+        return new CatalogObjectMembership.ExactReceipt(root + "/" + path,
+                new ExactObjectRevision(provider, SCOPE, "warehouse/table.lance/" + path, version, size),
                 Sha256Digests.sha256Hex(path.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
 }

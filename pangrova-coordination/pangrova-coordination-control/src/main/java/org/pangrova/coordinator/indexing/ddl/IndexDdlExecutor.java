@@ -172,8 +172,11 @@ public final class IndexDdlExecutor implements AutoCloseable {
         checkAccess(tableRef, user, true);
         var session = SessionContextConverter.toConnectorSession(context, tableRef.catalog(), tableRef.schema());
         var accessors = deps.accessorResolver().forSession(session);
-        var tableMetadata = IndexDdlValidation.resolveTable(tableRef, deps.catalogRegistry(), session);
         IndexType indexType = parseIndexType(stmt.indexType());
+        var tableMetadata = stmt.properties().containsKey("storage") && indexType == IndexType.BTREE
+                ? IndexDdlValidation.resolveScalarTable(tableRef, deps.catalogRegistry(), session,
+                        formatSnapshot(stmt, indexType, stmt.columnNames()))
+                : IndexDdlValidation.resolveTable(tableRef, deps.catalogRegistry(), session);
         List<String> columns = IndexDdlValidation.validateColumns(
                 tableRef, stmt.columnNames(), indexType, tableMetadata);
         checkRawBuildRead(tableRef, user, columns);

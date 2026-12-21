@@ -516,6 +516,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return originalOssHeldRead;
     }
 
+    void restartWithOssScalarIndexPair(Path sourceManifest) throws Exception {
+        restartWithIndexPair(sourceManifest, "LANCE15:OSS:STABLE_ID:BTREE:",
+                TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
+                TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE);
+    }
+
     void restartWithScalarIndexPair(Path sourceManifest) throws Exception {
         restartWithIndexPair(sourceManifest, "LANCE15:S3:STABLE_ID:BTREE:",
                 TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
@@ -562,8 +568,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     org.pangrova.protocol.v2.WorkerExecutionIdentity restartWithThreeSegmentScalarReader(Path report)
             throws Exception {
+        return restartIndependentScalarReader(report, "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_THREE:");
+    }
+
+    org.pangrova.protocol.v2.WorkerExecutionIdentity restartWithOssScalarReader(Path report) throws Exception {
+        return restartIndependentScalarReader(report, "LANCE15:OSS:STABLE_ID:BTREE:EQUALITY:");
+    }
+
+    private org.pangrova.protocol.v2.WorkerExecutionIdentity restartIndependentScalarReader(Path report,
+            String release) throws Exception {
         var previous = acceptedWorkers.get(workerId(1)).request().workerExecutionIdentity();
-        restartWithScalarReader(report, "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_THREE:");
+        restartWithScalarReader(report, release);
         var actual = acceptedWorkers.get(workerId(1)).request().workerExecutionIdentity();
         if (!actual.admissionDomainId().equals(previous.admissionDomainId())
                 || actual.incarnationId().equals(previous.incarnationId())

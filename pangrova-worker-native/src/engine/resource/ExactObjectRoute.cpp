@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -207,6 +208,36 @@ void projectArtifactOriginalRevision(const ArtifactStorageAuthority& authority,
   }
 }
 
+// Reject any second role, including a new field unknown to the current read profile.
+static void requireExclusiveOssRead(const ObjectStoreExecutionBinding& storage, int role) {
+  std::vector<const google::protobuf::FieldDescriptor*> fields;
+  storage.GetReflection()->ListFields(storage, &fields);
+  for (const auto* field : fields) {
+    if (field->number() != role && field->number() != ObjectStoreExecutionBinding::kCatalogFieldNumber &&
+        field->number() != ObjectStoreExecutionBinding::kTenantIdFieldNumber &&
+        field->number() != ObjectStoreExecutionBinding::kWarehouseUriFieldNumber &&
+        field->number() != ObjectStoreExecutionBinding::kOssFieldNumber) {
+      throw std::invalid_argument("Original OSS read cannot share another storage role");
+    }
+  }
+}
+
+static void requireManagedOssParquetRoute(const ExactObjectRouteIdentity& source,
+    const ObjectStoreExecutionBinding& storage, std::string_view encryption) {
+  const auto& marker = storage.qualified_managed_oss_parquet_read();
+  const bool scalar = source.profile == ExactObjectRouteProfile::ScalarIndex;
+  if (!known(marker) || marker.task_sha256().size() != 32 || marker.scope_sha256().size() != 32 ||
+      !storage.has_oss() || !storage.oss().tls_enabled() || !known(storage.oss()) ||
+      source.provider != ExactObjectRevisionRef::PROVIDER_OSS ||
+      (scalar ? encryption.empty() || source.scope_sha256 == marker.scope_sha256()
+              : (source.profile != ExactObjectRouteProfile::IcebergWarehouse &&
+                 source.profile != ExactObjectRouteProfile::PaimonRetainedSource) ||
+                    source.scope_sha256 != marker.scope_sha256())) {
+    throw std::invalid_argument("Managed OSS Parquet role differs from the original object scope");
+  }
+  requireExclusiveOssRead(storage, ObjectStoreExecutionBinding::kQualifiedManagedOssParquetReadFieldNumber);
+}
+
 static std::pair<ExactObjectRoute, std::string> resolveExactObjectRoute(const ExactObjectRouteIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant,
     std::string_view encryption, std::string_view kmsKey) {
@@ -215,6 +246,15 @@ static std::pair<ExactObjectRoute, std::string> resolveExactObjectRoute(const Ex
   }
   if (!storage.has_catalog() || !known(storage) || !known(storage.catalog())) {
     throw std::invalid_argument("Exact source requires a known local storage binding");
+  }
+  if (storage.has_qualified_managed_oss_parquet_read()) {
+    requireManagedOssParquetRoute(source, storage, encryption);
+  }
+  if (storage.has_oss() && storage.has_qualified_lance_scalar_read()) {
+    requireExclusiveOssRead(storage, ObjectStoreExecutionBinding::kQualifiedLanceScalarReadFieldNumber);
+    if (source.profile != ExactObjectRouteProfile::ManagedSource || encryption.empty()) {
+      throw std::invalid_argument("OSS scalar credentials require their encrypted original Lance source");
+    }
   }
   if (storage.catalog().SerializeAsString() != source.catalog) {
     throw std::invalid_argument("Exact source differs from the local catalog");
@@ -470,6 +510,32 @@ ExactObjectRoute requireQualifiedOssSelectedReadRoute(const ExactObjectRevisionR
       originalOssEncryption(policy), policy.kms_key_id());
 }
 
+ExactObjectRoute requireQualifiedOssScalarReadRoute(const AcceptedSourceSnapshotRef& accepted,
+    const LanceReadObjectReceipt& receipt, const ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, std::string_view admissionSha256, bool metadataRequest) {
+  const auto& marker = storage.qualified_lance_scalar_read();
+  const auto& revision = receipt.revision();
+  const auto& root = accepted.dataset_uri();
+  const auto& catalog = accepted.catalog();
+  if (!storage.has_qualified_lance_scalar_read() || !storage.has_oss() || !storage.oss().tls_enabled() ||
+      !known(storage.oss()) || !known(marker) || !known(accepted) || !known(receipt) || !known(catalog) ||
+      marker.exact_contributors() != 1 || marker.exact_residual() || admissionSha256.size() != 32 ||
+      (metadataRequest ? marker.metadata_request_sha256() != admissionSha256 || !marker.task_sha256().empty() ||
+          !marker.selection_sha256().empty() || receipt.relative_path() != accepted.manifest_relative_path()
+          : marker.task_sha256() != admissionSha256 || !marker.metadata_request_sha256().empty() ||
+              marker.selection_sha256().size() != 32) ||
+      accepted.tenant_id() != tenant || catalog.connector_provider() != "lance" || !root.starts_with("oss://") ||
+      !validExactObjectRevisionEnvelope(revision) || revision.provider() != ExactObjectRevisionRef::PROVIDER_OSS ||
+      marker.scope_sha256() != revision.scope_sha256() ||
+      marker.scope_sha256() != accepted.exact_revision_scope_sha256()) {
+    throw std::invalid_argument("OSS BTree requires its independently admitted original single-segment read");
+  }
+  const auto catalogBytes = catalog.SerializeAsString();
+  return requireExactObjectRouteImpl({revision.provider(), root + "/" + receipt.relative_path(),
+      revision.object_key(), revision.scope_sha256(), catalogBytes, root, ExactObjectRouteProfile::ManagedSource},
+      storage, tenant, originalOssEncryption(marker), marker.kms_key_id());
+}
+
 ExactObjectRoute requireOriginalOssBlobRoute(const OriginalOssBlobRoute& original,
     std::string_view uri, const ObjectStoreExecutionBinding& local, const std::string& tenant) {
   using Role = protocol::v2::QualifiedLanceOssBlobWrite;
@@ -593,11 +659,16 @@ ExactObjectRoute requireRetainedExactObjectRoute(const ExactObjectRevisionRef& o
     throw std::invalid_argument("Invalid exact retained object authority");
   }
   const auto catalogBytes = catalog.SerializeAsString();
-  if (profile == ExactObjectRouteProfile::ScalarIndex && original.provider() != ExactObjectRevisionRef::PROVIDER_S3) {
-    throw std::invalid_argument("Scalar index requires an admitted exact S3 source");
+  const ExactObjectRouteIdentity selected{original.provider(), uri, original.object_key(),
+      original.scope_sha256(), catalogBytes, root, profile};
+  if (profile == ExactObjectRouteProfile::ScalarIndex && original.provider() == ExactObjectRevisionRef::PROVIDER_OSS) {
+    const auto& marker = storage.qualified_managed_oss_parquet_read();
+    if (!storage.has_qualified_managed_oss_parquet_read()) {
+      throw std::invalid_argument("OSS scalar index requires the original managed Parquet role");
+    }
+    return requireExactObjectRouteImpl(selected, storage, tenant, originalOssEncryption(marker), marker.kms_key_id());
   }
-  return requireExactObjectRoute({original.provider(), uri, original.object_key(),
-      original.scope_sha256(), catalogBytes, root, profile}, storage, tenant);
+  return requireExactObjectRoute(selected, storage, tenant);
 }
 
 }  // namespace pangrova::resource

@@ -196,7 +196,8 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         if (warehouse.startsWith("oss://")) {
             var scope = LanceOriginalInputDefinitions.scope(session, catalog, tenant, tableName);
             if (scope.isPresent()) return store.get().loadOriginalOssBlobDefinition(scope.orElseThrow());
-            var admitted = snapshots.currentOssMutationTarget(session, tableName);
+            var admitted = snapshots.observedOssScalarRead(session, tableName)
+                    .or(() -> snapshots.currentOssMutationTarget(session, tableName));
             if (admitted.isPresent()) return admitted.orElseThrow().table();
         }
         return store.get().load(catalog, tenant, tableName);
@@ -435,7 +436,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 Set.of("EXPIRE_SNAPSHOTS"), base.writerFenceKind());
     }
     @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-        return declaration(snapshots.resolve(session, requireTable(session, table)));
+        return declaration(snapshots.catalogDefinition(session, requireTable(session, table)));
     }
 
     private static ConnectorTableMetadata declaration(LanceTableHandle pinned) {
@@ -797,13 +798,32 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
 
     @Override
+    public ConnectorTableHandle scalarIndexTable(ConnectorSession session, SchemaTableName table, long version) {
+        if (!warehouse.startsWith("oss://")) return getTableHandle(session, table);
+        var key = new SourceTableKey(LanceSessionIdentity.tenant(session), table);
+        var source = nativeControl().originalOssScalarIndexTarget(session, key).orElseThrow(() ->
+                new UnsupportedOperationException("OSS B-tree requires its signed original scalar roles"));
+        var selected = LanceCatalogStore.decode(source.table());
+        if (!source.table().key().equals(key) || !selected.catalog().equals(catalog)
+                || !selected.datasetUri().startsWith(warehouse + "/") || selected.version() != version
+                || !selected.requiresStableRowIdentity()
+                || !selected.datasetUri().equals(source.reference().datasetUri())
+                || !selected.tableId().equals(source.reference().tableId())
+                || !java.security.MessageDigest.isEqual(selected.schemaFence(), source.reference().schemaSha256())) {
+            throw new IllegalStateException("Scalar index selection differs from its original accepted source");
+        }
+        return selected;
+    }
+
+    @Override
     public int scalarIndexFieldId(ConnectorSession session, ConnectorTableHandle table, long version, String field) {
         var selected = requireTable(session, table);
         LanceSchemaEvolutionPlan.requireUserColumnName(field);
-        if (!selected.publishedOrdinaryS3() || selected.version() != version || selected.rowCount() <= 0
+        if (!selected.requiresStableRowIdentity() || selected.version() != version || selected.rowCount() <= 0
                 || selected.columns().stream().noneMatch(column -> column.name().equals(field)
                         && column.type() == org.pangrova.types.enums.PangrovaType.BIGINT)) {
-            throw new IllegalArgumentException("B-tree requires the current nonempty S3 snapshot and a BIGINT field");
+            throw new IllegalArgumentException(
+                    "B-tree requires the current nonempty versioned snapshot and a BIGINT field");
         }
         return indexFieldId(session, selected, field);
     }
@@ -837,14 +857,22 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
 
     private int indexFieldId(ConnectorSession session, LanceTableHandle selected, String field) {
         requireOrdinaryTable(selected);
-        var original = store.get().loadSnapshot(selected);
+        var original = scalarSnapshot(session, selected);
         if (!original.table().equals(selected) || original.reference().exactRevisionScopeSha256().isEmpty()) {
             throw new IllegalStateException("Index selection differs from its original accepted source");
         }
         return nativeControl().schemaEvolutionFields(session, original.reference(),
-                        org.pangrova.connector.api.metadata.SplitPlanningBudget.standard()).fields().stream()
+                        org.pangrova.connector.api.metadata.SplitPlanningBudget.standard(), Set.of(field))
+                .fields().stream()
                 .filter(column -> column.name().equals(field)).findFirst().orElseThrow(
                         () -> new IllegalStateException("Index field is absent from its SDK manifest")).fieldId();
+    }
+
+    private LanceCatalogStore.Snapshot scalarSnapshot(ConnectorSession session, LanceTableHandle selected) {
+        if (!selected.datasetUri().startsWith("oss://")) return store.get().loadSnapshot(selected);
+        var source = snapshots.currentOssScalarIndexTarget(session, selected.table()).orElseThrow();
+        if (!source.table().equals(selected)) throw new IllegalStateException("Original OSS scalar parent changed");
+        return new LanceCatalogStore.Snapshot(source.table(), source.publication().orElseThrow());
     }
 
     /** Submit to the independent producer and observer through the original catalog authority. */
@@ -857,9 +885,10 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         requireOrdinaryTable(selected);
         var owner = session.getQueryAuthority().orElseThrow();
         try (var ignored = owner.enterOperation()) {
-            var accepted = store.get().loadSnapshot(selected);
+            var accepted = scalarSnapshot(session, selected);
             var original = accepted.table();
-            if (original.columns().stream().noneMatch(column -> column.name().equals(field))) {
+            if (!original.equals(selected)
+                    || original.columns().stream().noneMatch(column -> column.name().equals(field))) {
                 throw new IllegalArgumentException("Scalar index differs from its original declared field");
             }
             var next = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(),

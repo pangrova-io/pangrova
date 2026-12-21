@@ -703,7 +703,7 @@ form does not create a persistent reference to external storage.
 
 ### Publishing a format-owned B-tree
 
-For a managed, nonempty table on versioned S3, a deployment with the
+For a managed, nonempty table on versioned S3 or OSS, a deployment with the
 [signed producer and independent observer](../../configuration/coordinator.md#signed-dataset-deployment)
 can publish a B-tree on one top-level BIGINT column. Use the exact current
 version of the table. For example, if the published version is 1:
@@ -725,7 +725,12 @@ This index belongs to the published format snapshot. The generic file-pruning
 index registry does not track it. Publication alone gives no assurance that
 a query used the index.
 
-With the [separate reader grant](../../configuration/coordinator.md#signed-dataset-deployment)
+On OSS the build requires a single reserved segment. The producer and
+observer must both be enrolled for OSS. Preserve each original object
+version, including the retained manifest and index members. The OSS
+publication roles grant no selected index reads or indexed row rewrites.
+
+On S3 or OSS, with the [separate reader grant](../../configuration/coordinator.md#signed-dataset-deployment)
 an ordinary single-source query such as
 `SELECT score FROM lake.default.records WHERE id = 2` can use the B-tree
 when the original read contains a direct BIGINT equality, a BIGINT projection

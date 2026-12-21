@@ -51,11 +51,13 @@ public final class WorkerTaskBootstrap {
         var ownership = new WorkerTaskOwnership(openShuffle(config));
         refs.installTaskOwnership(ownership);
         TaskExecutor executor = createTaskExecutor(refs.nativeAvailable(), config, ownership);
+        NativeTaskExecutor catalogOwner = null;
         if (executor instanceof NativeTaskExecutor nativeExecutor
                 && refs.catalogResourceResolver()
                         instanceof
                         org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
             nativeExecutor.setCatalogRuntime(catalogs);
+            catalogOwner = nativeExecutor;
         }
         // Keep the concrete native owner before optional execution backends wrap it.
         var ordinaryFileOwner = config.transportSecurityConfig().fileCustodyTlsPort() != 0
@@ -111,6 +113,7 @@ public final class WorkerTaskBootstrap {
                         retainedOrchestrationExecutor(config, ownership));
         TaskManager tm = new TaskManager(deps, config.workerId(), refs.admissionIncarnation(),
                 new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
+        if (catalogOwner != null) catalogOwner.installManagedOssReadOwner(tm.currentAdmissionOwner());
         if (refs.realtimeHistoryQualification().isPresent()) {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No registered Native retained event read owner");

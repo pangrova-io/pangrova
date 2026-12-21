@@ -272,6 +272,45 @@ class NativeStorageScopeResolverTest {
         }
     }
 
+    @Test void ossScalarReadProjectsOneExclusiveProofAndBindsItsOriginalKmsScope() {
+        var raw = ossProperties();
+        raw.put("native.storage.oss.sse-type", "KMS");
+        raw.put("native.storage.oss.sse-kms-key-id", "tenant-key");
+        String dataset = "oss://bucket/warehouse/db/table";
+        var route = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                org.pangrova.common.enums.StorageType.OSS, dataset, raw.get("native.storage.oss.endpoint"),
+                "cn-hangzhou", Map.of(), Map.of("path-style-access", "false", "sse-type", "KMS",
+                        "sse-kms-key-id", "tenant-key"));
+        var scope = com.google.protobuf.ByteString.copyFrom(
+                java.util.HexFormat.of().parseHex(route.revisionScopeSha256()));
+        var source = org.pangrova.protocol.v2.AcceptedSourceSnapshotRef.newBuilder().setCatalog(CATALOG)
+                .setTenantId("tenant-a").setDatasetUri(dataset).setExactRevisionScopeSha256(scope).build();
+        var digest = com.google.protobuf.ByteString.copyFrom(new byte[32]);
+        var plan = org.pangrova.protocol.v2.QualifiedLanceScalarRead.newBuilder()
+                .setExactContributors(1).setMetadataRequestSha256(digest).build();
+        var task = plan.toBuilder().clearMetadataRequestSha256()
+                .setTaskSha256(digest).setSelectionSha256(digest).build();
+        for (var proof : java.util.List.of(plan, task)) {
+            var storage = NativeStorageScopeResolver.originalOssScalarRead(source, proof, raw, raw);
+            assertTrue(storage.hasOss());
+            assertFalse(storage.hasQualifiedLanceOssSelectedRead());
+            assertFalse(storage.hasOrdinaryOssWritePolicy());
+            var read = storage.getQualifiedLanceScalarRead();
+            assertEquals(scope, read.getScopeSha256());
+            assertEquals("tenant-key", read.getKmsKeyId());
+            assertEquals("KMS", read.getServerSideEncryption().name());
+            assertEquals(proof, read.toBuilder().clearScopeSha256().clearServerSideEncryption()
+                    .clearKmsKeyId().build());
+        }
+        for (var invalid : java.util.List.of(plan.toBuilder().setTaskSha256(digest).build(),
+                task.toBuilder().setExactContributors(2).build(), task.toBuilder().setExactResidual(true).build(),
+                task.toBuilder().clearSelectionSha256().build(), task.toBuilder().setScopeSha256(scope).build())) {
+            assertThrows(IllegalArgumentException.class, () ->
+                    NativeStorageScopeResolver.originalOssScalarRead(source, invalid, raw, raw));
+        }
+    }
+
     @Test void originalAcceptedOssBlobReadProjectsIndependentAesAndKmsScope() throws Exception {
         String dataset = "oss://bucket/warehouse/db/table";
         var request = com.google.protobuf.ByteString.copyFrom(new byte[32]);

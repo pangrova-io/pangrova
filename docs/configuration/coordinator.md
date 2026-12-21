@@ -181,22 +181,36 @@ after checking the caller and publication. It grants no writes, general OSS
 scans or public Dataset exports.
 
 For a [format-owned B-tree](../getting-started/connectors/lance.md#publishing-a-format-owned-b-tree)
-on versioned S3, provision both accepted publication roles in the same signed
+on versioned S3 or OSS, provision both accepted publication roles in the same signed
 manifest. Each proof must cover the same release, role artifacts and inventory.
 
 | Role | Exact signed cohort |
 |---|---|
 | `OFFICIAL_SCALAR_INDEX_BUILD` | `LANCE15:S3:STABLE_ID:BTREE:<producer worker.id>` |
 | `OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE` | `LANCE15:S3:STABLE_ID:BTREE:<observer worker.id>` |
+| `OFFICIAL_SCALAR_INDEX_BUILD` on OSS | `LANCE15:OSS:STABLE_ID:BTREE:<producer worker.id>` |
+| `OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE` on OSS | `LANCE15:OSS:STABLE_ID:BTREE:<observer worker.id>` |
+
+Choose one pair matching the original table provider. Both Workers must
+name the same provider in their signed cohorts. The OSS pair covers one
+reserved segment on an ordinary table. Keep the original object versions
+and the catalog's encryption settings available to both Workers.
 
 Enable the authenticated query service, durable catalog and private receipt
 channel described above. Enroll two distinct processes in the peer roster.
 A partial pair or reused ID is rejected. The operation checks both live
 registrations and their Native inventories before issuing the build.
-Publication and selected reads are separately authorized. To allow exact
-BIGINT equality reads, sign `OFFICIAL_SCALAR_INDEX_SELECTED_READ` with
-`LANCE15:S3:STABLE_ID:BTREE:EQUALITY:<reader worker.id>` and enroll the
-named reader in the same authenticated peer roster. A reader can be deployed
+Publication and selected reads are separately authorized. For exact BIGINT
+equality reads, sign `OFFICIAL_SCALAR_INDEX_SELECTED_READ` with the matching
+provider cohort and enroll that reader in the authenticated peer roster.
+
+| Provider | Single-segment reader cohort |
+|---|---|
+| S3 | `LANCE15:S3:STABLE_ID:BTREE:EQUALITY:<reader worker.id>` |
+| OSS | `LANCE15:OSS:STABLE_ID:BTREE:EQUALITY:<reader worker.id>` |
+
+The OSS reader requires the original versioned objects and the catalog's
+encryption settings. A reader can be deployed
 without either publication role. Selection requires the original observed
 publication, matching field, live Worker incarnation and signed inventory.
 The Coordinator pins that exact publication until the query drains.

@@ -1275,13 +1275,17 @@ unsafe fn scan_original_oss_manifest_from_joined(
                 return Err("Original OSS held-media scan requires its one bounded manifest page".into());
             }
         }
+        if !request.original_schema_authorization_scope.is_empty() && (!selected || !request.include_original_fields) {
+            return Err("Schema authority belongs only to original OSS field observation".into());
+        }
         let location = request.original_oss_blob_location.as_ref();
         if location.is_some_and(|target| selected || request.has_cursor || request.after_partition_id != 0
             || target.row_ordinal >= target.expected_rows || target.max_fragments == 0
             || target.max_fragments > 100_000) {
             return Err("OSS Blob location requires its original owned first manifest and fragment budget".into());
         }
-        if request.include_original_fields || request.delete_selection.is_some()
+        if (request.include_original_fields && (!selected || request.has_cursor
+                || request.after_partition_id != 0 || request.page_size != 1)) || request.delete_selection.is_some()
             || (!request.has_cursor && request.after_partition_id != 0)
             || request.metadata_budget_bytes == 0 || request.metadata_budget_bytes > 8 * 1024 * 1024
             || owner.is_null() {
@@ -1311,7 +1315,19 @@ unsafe fn scan_original_oss_manifest_from_joined(
                     manifest: source.open(manifest).await?, dataset_root: source.root.clone(),
                     bases: HashMap::new(), objects: HashMap::new(),
                 };
-                let (page, location_result) = if let Some(target) = location {
+                let mut original_fields = Vec::new();
+                let mut next_field_id = None;
+                let (page, location_result) = if request.include_original_fields {
+                    let (page, fields, next) = SnapshotReadSession::retained_partition_page_with_fields(
+                        input, request.metadata_budget_bytes,
+                    ).await.map_err(|error| error.to_string())?;
+                    original_fields = fields.into_iter().map(|field|
+                        crate::canonical::pangrova::protocol::v2::LanceOriginalSourceField {
+                            field_id: Some(field.field_id), name: field.name,
+                        }).collect();
+                    next_field_id = next;
+                    (page, None)
+                } else if let Some(target) = location {
                     let (page, offset, inspected) = SnapshotReadSession::retained_blob_location(
                         input, target.row_ordinal, target.expected_rows, target.max_fragments as usize,
                         request.metadata_budget_bytes,
@@ -1338,7 +1354,7 @@ unsafe fn scan_original_oss_manifest_from_joined(
                     total_partitions: page.total_partitions as u64, partitions,
                     has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
                     accepted_snapshot: Some(accepted.clone()), retained_manifest: Some(manifest.clone()),
-                    retained_metadata_read_bytes: None, original_fields: Vec::new(), next_field_id: None,
+                    retained_metadata_read_bytes: None, original_fields, next_field_id,
                     selected_rows: None, original_oss_blob_location: location_result,
                 }.encode_to_vec())
             }.await;

@@ -539,6 +539,33 @@ public final class ExactSourceReadContract {
         return java.util.List.of(split.getOpaqueLocation());
     }
 
+    /** Recognize managed OSS independently of task admission or local credential resolution. */
+    public static boolean isManagedOssParquetRead(DataSplit split) {
+        return ExactScalarIndexHints.eligible(split) && split.getExactSourceRevision().getProvider()
+                == org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS;
+    }
+
+    /** A Worker-local OSS lease can serve only one exact catalog, table, snapshot and object scope. */
+    public static void requireManagedOssReadCohort(List<DataSplit> splits) {
+        if (splits.isEmpty()) {
+            throw new IllegalArgumentException("Managed OSS read requires an original file");
+        }
+        var first = splits.get(0);
+        var seen = new HashSet<String>();
+        for (var split : splits) {
+            if (!isManagedOssParquetRead(split) || !split.getCatalog().equals(first.getCatalog())
+                    || !split.getSourceId().equals(first.getSourceId())
+                    || !split.getSourceSnapshot().equals(first.getSourceSnapshot())
+                    || !publicationScope(split).equals(publicationScope(first))
+                    || !split.getExactSourceRevision().getScopeSha256()
+                            .equals(first.getExactSourceRevision().getScopeSha256())
+                    || !seen.add(split.getOpaqueLocation())) {
+                throw new IllegalArgumentException("Managed OSS read requires distinct files from one publication");
+            }
+            require(split);
+        }
+    }
+
     /** The qualified S3 whole-file read consumes its original publication receipt under a local Worker lease. */
     public static void requireTaskReaderSupported(DataSplit split, TaskKind kind) {
         if (kind == TaskKind.TASK_KIND_READ && publicationScope(split)

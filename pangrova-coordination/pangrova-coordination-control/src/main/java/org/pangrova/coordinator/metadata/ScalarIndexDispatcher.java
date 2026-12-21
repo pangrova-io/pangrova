@@ -124,7 +124,7 @@ final class ScalarIndexDispatcher {
                 case ACKNOWLEDGED -> reopenAcknowledged(original, row, ordinal, lease, originalTarget);
                 case VERIFIED -> row.revision().orElseThrow();
             };
-            // Independent S3 SDK exact-version HEAD/ranged readback, never the producer's current key or bytes.
+            // Independent provider SDK exact-version HEAD/ranged readback, never the producer's current key or bytes.
             var proof = ReservedObjectTransfer.verifyOriginal(storage, location, output.relativePath(),
                     new ReservedObjectTransfer.Intent(output.target(), output.sha256()), revision,
                     lease.requireCurrent());

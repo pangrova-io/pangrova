@@ -56,15 +56,23 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
         var plan = request.getPlan();
         var source = NativeScalarIndexReadCodec.requirePlan(plan, request.getCatalog(), profile);
         requireCurrent(request);
-        var lease = catalogs.leaseControl(request.getCatalog(), request.getSecurity(), Optional.empty());
+        boolean oss = profile == NativeScalarIndexReadProfile.OSS_SINGLE;
+        var lease = oss
+                ? catalogs.leaseQualifiedOssScalar(plan.getAcceptedSnapshot(), request.getSecurity(),
+                        QualifiedLanceScalarRead.newBuilder().setExactContributors(profile.contributors())
+                                .setMetadataRequestSha256(ProtocolChecksums.sha256(request.toByteArray()).getDigest())
+                                .build())
+                : catalogs.leaseControl(request.getCatalog(), request.getSecurity(), Optional.empty());
         long granted = 0;
         boolean joined = true;
         try {
-            if (!lease.storageBinding().hasS3() || lease.storageBinding().hasOss()) {
-                throw new IllegalArgumentException("Scalar planning requires its original S3 deployment");
+            if (lease.storageBinding().hasS3() == oss || lease.storageBinding().hasOss() != oss) {
+                throw new IllegalArgumentException("Scalar planning requires its original provider deployment");
             }
             lease.requireDatasetLocation(source.datasetUri());
-            WorkerStorageRevisionScope.requireSourceSnapshot(plan.getAcceptedSnapshot(), lease.storageBinding());
+            if (!oss) {
+                WorkerStorageRevisionScope.requireSourceSnapshot(plan.getAcceptedSnapshot(), lease.storageBinding());
+            }
             lease.requireDatasetLocation(source.datasetUri() + "/" + source.manifestRelativePath());
             long requested = Math.addExact(plan.getMetadataBudgetBytes(), DECODED_BYTES);
             granted = allocation.reserve(requested);
@@ -72,7 +80,7 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
             requireCurrent(request);
             joined = false;
             var storage = lease.storageBinding().toBuilder();
-            if (profile != NativeScalarIndexReadProfile.SINGLE) {
+            if (profile.contributors() > 1) {
                 storage.setQualifiedLanceScalarRead(QualifiedLanceScalarRead.newBuilder()
                         .setMetadataRequestSha256(ProtocolChecksums.sha256(request.toByteArray()).getDigest())
                         .setExactContributors(profile.contributors())

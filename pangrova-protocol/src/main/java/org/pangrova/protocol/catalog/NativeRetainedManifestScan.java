@@ -78,6 +78,10 @@ public final class NativeRetainedManifestScan {
     private static void requireMode(DatasetScanPartitionsRequest request, AcceptedSourceSnapshot original,
             NativeDatasetReadMode mode) {
         boolean qualifiedOss = mode != NativeDatasetReadMode.ORDINARY;
+        if (!request.getOriginalSchemaAuthorizationScope().isEmpty()
+                && (mode != NativeDatasetReadMode.OSS_SELECTED || !request.getIncludeOriginalFields())) {
+            throw new IllegalArgumentException("Schema authority belongs only to original OSS field observation");
+        }
         if ((mode == NativeDatasetReadMode.OSS_BLOB) != request.hasOriginalOssBlobOwner()
                 || (mode == NativeDatasetReadMode.OSS_SELECTED) != request.hasOriginalOssSelectedOwner()
                 || (qualifiedOss && !request.getUnknownFields().asMap().isEmpty())) {
@@ -116,10 +120,11 @@ public final class NativeRetainedManifestScan {
                 throw new IllegalArgumentException("OSS Blob location needs its registered read owner and budget");
             }
         }
-        boolean ossDelete = mode == NativeDatasetReadMode.OSS_SELECTED && request.hasDeleteSelection();
-        if ((request.getIncludeOriginalFields() || request.hasDeleteSelection()) && ((qualifiedOss && !ossDelete)
+        boolean ossObservation = mode == NativeDatasetReadMode.OSS_SELECTED
+                && (request.hasDeleteSelection() || request.getIncludeOriginalFields());
+        if ((request.getIncludeOriginalFields() || request.hasDeleteSelection()) && ((qualifiedOss && !ossObservation)
                 || original.exactRevisionScopeSha256().isEmpty()
-                || !original.datasetUri().startsWith(ossDelete ? "oss://" : "s3://")
+                || !original.datasetUri().startsWith(ossObservation ? "oss://" : "s3://")
                 || request.getPageSize() != 1 || request.getHasCursor() || request.getAfterPartitionId() != 0)) {
             throw new IllegalArgumentException("Original observation requires the qualified first retained page");
         }
@@ -266,7 +271,8 @@ public final class NativeRetainedManifestScan {
             }
             return Optional.empty();
         }
-        if (!request.hasRetainedManifest() || !request.getDatasetUri().startsWith("s3://")
+        if (!request.hasRetainedManifest()
+                || !(request.getDatasetUri().startsWith("s3://") || request.hasOriginalOssSelectedOwner())
                 || request.getPageSize() != 1 || request.getHasCursor() || request.getAfterPartitionId() != 0
                 || count == 0 || count > 256) {
             throw new IllegalArgumentException("Original field roster differs from its bounded request");

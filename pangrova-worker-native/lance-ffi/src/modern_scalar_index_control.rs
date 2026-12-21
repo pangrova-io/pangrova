@@ -1,5 +1,5 @@
 //! Actual private canonical scalar-index preparation and observation. Reopen
-//! the original immutable retained S3 members through the same joined source
+//! the original immutable retained S3 or OSS members through the same joined source
 //! transport, and never echo a request as proof of SDK completion.
 use std::{collections::HashSet, path::Path as FsPath, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use futures::TryStreamExt;
@@ -32,6 +32,10 @@ use crate::{
     storage::StorageContext,
     physical_payload::OwnedPayload,
 };
+
+#[path = "modern/oss_scalar_index.rs"]
+mod oss_scalar_index;
+use oss_scalar_index::{ScalarRead, ScalarSource, ScalarPut};
 
 type Result<T> = std::result::Result<T, String>;
 const MAX_PREPARE_BYTES: usize = 2 * 1024 * 1024;
@@ -147,6 +151,11 @@ fn generated_fragment_scope(request: &LanceScalarIndexPrepareRequest) -> Result<
 }
 
 fn require_complete_original(request: &LanceScalarIndexPrepareRequest) -> Result<&AcceptedSourceSnapshotRef> {
+    if request.accepted_source.as_ref().is_some_and(|source| source.dataset_uri.starts_with("oss://"))
+        && (!request.second_segment_uuid.is_empty() || !request.sdk_fragments.is_empty()
+            || request.sdk_residual_fragment.is_some()) {
+        return Err("OSS scalar preparation requires one originally reserved BTree".into());
+    }
     require_complete_index_scope(
         request.accepted_source.as_ref(), request.catalog.as_ref(), request.security.as_ref(),
         request.exact_receipts.as_ref(), request.source_read_budget_bytes, false)
@@ -163,7 +172,7 @@ fn require_complete_index_scope<'a>(
     let catalog = catalog.ok_or("Missing original index catalog")?;
     let security = security.ok_or("Missing original index security")?;
     let receipts = receipts.ok_or("Missing original index DATA closure")?;
-    let root = exact_managed_root(accepted)?;
+    let (provider, root) = oss_scalar_index::index_root(accepted, !allow_original_ranked_index)?;
     if accepted.catalog.as_ref() != Some(catalog) || accepted.tenant_id != security.tenant_id
         || !receipts.physical_projection.is_empty() || receipts.objects.is_empty()
         || receipts.objects.len() >= MAX_PARTITION_REQUIREMENTS
@@ -173,14 +182,14 @@ fn require_complete_index_scope<'a>(
         return Err("Scalar preparation requires its complete original accepted DATA closure".into());
     }
     let original_receipt = receipts.manifest.as_ref().ok_or("Missing exact original scalar manifest")?;
-    let original_manifest = original_managed_object(&root, &accepted.exact_revision_scope_sha256, original_receipt)?;
+    let original_manifest = crate::managed_reference::original_managed_object_for(&root, &accepted.exact_revision_scope_sha256, original_receipt, provider)?;
     require_original_manifest(accepted, original_receipt, &original_manifest)?;
     let mut path_bytes = 0usize;
     let mut read_bytes = original_manifest.bytes;
     let mut previous: Option<&str> = None;
     let mut has_data = false;
     for receipt in &receipts.objects {
-        let current = original_managed_object(&root, &accepted.exact_revision_scope_sha256, receipt)?;
+        let current = crate::managed_reference::original_managed_object_for(&root, &accepted.exact_revision_scope_sha256, receipt, provider)?;
         let is_data = receipt.relative_path.starts_with("data/");
         has_data |= is_data;
         if current.path == original_manifest.path || previous.is_some_and(|path| path >= receipt.relative_path.as_str())
@@ -203,11 +212,14 @@ fn require_complete_index_scope<'a>(
     Ok(accepted)
 }
 
-async fn open_complete_original(source: &RetainedSource<'_>, request: &LanceScalarIndexPrepareRequest,
+async fn open_complete_original(source: &ScalarSource<'_>, request: &LanceScalarIndexPrepareRequest,
     accepted: &AcceptedSourceSnapshotRef, decoded_budget: usize, task: &Arc<JoinedReadTask>)
     -> Result<Arc<SnapshotReadSession>> {
-    open_complete_index_scope(source, request.exact_receipts.as_ref(), accepted,
-        request.expected_rows, request.metadata_budget_bytes, decoded_budget, task).await
+    match source {
+        ScalarSource::S3(reader) => open_complete_index_scope(reader, request.exact_receipts.as_ref(), accepted,
+            request.expected_rows, request.metadata_budget_bytes, decoded_budget, task).await,
+        ScalarSource::Oss { .. } => source.open_original(request, accepted, decoded_budget, task).await,
+    }
 }
 
 async fn open_complete_index_scope(source: &RetainedSource<'_>,
@@ -240,27 +252,22 @@ pub(crate) struct PreparedScalarStage {
 /// The host passes actual separately reserved local memory/spill/read limits.
 /// SDK success is returned only after real exact input callbacks have joined;
 /// the bounded closed INDEX stage remains privately owned until durable retire.
-pub(crate) async fn prepare_scalar_stage(
-    storage: &StorageContext, request: LanceScalarIndexPrepareRequest, spill: &FsPath,
+async fn prepare_scalar_stage(
+    storage: ScalarRead<'_>, request: LanceScalarIndexPrepareRequest, spill: &FsPath,
     local_read_bytes: u64, local_spill_bytes: u64, local_decoded_bytes: usize,
 ) -> Result<PreparedScalarStage> {
     let (grant, second) = original_grant(&request)?;
     let sdk_fragments = generated_fragment_scope(&request)?;
     let accepted = require_complete_original(&request)?;
-    let catalog = request.catalog.as_ref().unwrap();
     if request.source_read_budget_bytes > local_read_bytes
         || request.index_write_budget_bytes > local_spill_bytes
         || local_decoded_bytes == 0 || local_decoded_bytes > MAX_DECODED_BYTES {
         return Err("Scalar preparation exceeds its actual Worker-local grants".into());
     }
     remaining_commit_time(request.deadline_epoch_ms)?;
-    storage.require_binding(catalog, &accepted.tenant_id)?;
-    storage.require_uri(&accepted.dataset_uri, Some(&accepted.tenant_id))?;
-    storage.require_source_revision_scope(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256)?;
     let task = Arc::new(JoinedReadTask::default());
     let result = async {
-        let source = joined_source(storage, accepted, request.deadline_epoch_ms,
-            request.source_read_budget_bytes, task.clone())?;
+        let source = storage.source(accepted, &request, None, task.clone()).await?;
         let session = open_complete_original(&source, &request, accepted, local_decoded_bytes, &task).await?;
         if sdk_fragments.is_empty() {
             session.prepare_scalar_index(&grant, spill, second).await
@@ -421,11 +428,11 @@ fn require_observe_scope(request: &LanceScalarIndexObserveRequest) -> Result<Obs
     {
         return Err("Scalar independent observation exceeds its original issued owner/grant".into());
     }
-    let root = exact_managed_root(accepted)?;
+    let (provider, root) = oss_scalar_index::index_root(accepted, true)?;
     let manifest = request.manifest.as_ref().ok_or("Missing actual scalar candidate manifest receipt")?;
     let transaction = request.transaction.as_ref().ok_or("Missing actual scalar candidate transaction receipt")?;
-    let observed_manifest = original_managed_object(&root, &accepted.exact_revision_scope_sha256, manifest)?;
-    let observed_transaction = original_managed_object(&root, &accepted.exact_revision_scope_sha256, transaction)?;
+    let observed_manifest = crate::managed_reference::original_managed_object_for(&root, &accepted.exact_revision_scope_sha256, manifest, provider)?;
+    let observed_transaction = crate::managed_reference::original_managed_object_for(&root, &accepted.exact_revision_scope_sha256, transaction, provider)?;
     if manifest.relative_path != format!("_pangrova/prepared/{}.manifest", original.proposal_fingerprint)
         || transaction.relative_path != format!("_transactions/{}-{}.txn", accepted.version, original.transaction_uuid)
         || observed_manifest.bytes == 0 || observed_transaction.bytes == 0
@@ -451,7 +458,7 @@ fn require_observe_scope(request: &LanceScalarIndexObserveRequest) -> Result<Obs
     let mut previous: Option<&str> = None;
     let mut bytes = 0u64;
     for member in &request.index_members {
-        let object = original_managed_object(&root, &accepted.exact_revision_scope_sha256, member)?;
+        let object = crate::managed_reference::original_managed_object_for(&root, &accepted.exact_revision_scope_sha256, member, provider)?;
         let segment = prefixes.iter().position(|prefix| member.relative_path.strip_prefix(prefix.as_str())
             .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")))
             .ok_or("Scalar observed member differs from its original allocated segments")?;
@@ -485,8 +492,8 @@ fn require_observe_scope(request: &LanceScalarIndexObserveRequest) -> Result<Obs
 /// already-verified candidate object, on its own original Worker-local grant.
 /// Native manifest, transaction and complete official search coverage must
 /// all agree before the original owner can adopt the result.
-pub(crate) async fn observe_scalar_index(
-    storage: &StorageContext, request: &LanceScalarIndexObserveRequest,
+async fn observe_scalar_index(
+    storage: ScalarRead<'_>, request: &LanceScalarIndexObserveRequest,
     local_read_bytes: u64, local_decoded_bytes: usize,
 ) -> Result<LanceScalarIndexObserveResult> {
     let scope = require_observe_scope(request)?;
@@ -496,13 +503,9 @@ pub(crate) async fn observe_scalar_index(
         return Err("Scalar observation exceeds its actual Worker-local resource grants".into());
     }
     remaining_commit_time(request.deadline_epoch_ms)?;
-    storage.require_binding(scope.original.catalog.as_ref().unwrap(), &scope.accepted.tenant_id)?;
-    storage.require_uri(&scope.accepted.dataset_uri, Some(&scope.accepted.tenant_id))?;
-    storage.require_source_revision_scope(&scope.accepted.dataset_uri, &scope.accepted.exact_revision_scope_sha256)?;
     let task = Arc::new(JoinedReadTask::default());
     let result = async {
-        let source = joined_source(storage, scope.accepted, request.deadline_epoch_ms,
-            request.object_read_budget_bytes, task.clone())?;
+        let source = storage.source(scope.accepted, scope.original, Some(request), task.clone()).await?;
         let original = open_complete_original(&source, scope.original, scope.accepted, local_decoded_bytes, &task).await?;
         let original_members = &scope.original.exact_receipts.as_ref().unwrap().objects;
         let mut objects = std::collections::HashMap::new();
@@ -528,7 +531,7 @@ pub(crate) async fn observe_scalar_index(
             },
             version: scope.accepted.version.checked_add(1).ok_or("Scalar candidate version overflow")?,
             manifest_sha256: scope.expected_manifest_sha256,
-            manifest: candidate_manifest, dataset_root: source.root.clone(),
+            manifest: candidate_manifest, dataset_root: source.root().clone(),
             bases: std::collections::HashMap::new(), objects,
         }, &task, grant.rows, grant.metadata_bytes, local_decoded_bytes).await.map_err(|error| error.to_string())?;
         let rows = if scope.sdk_ids.is_empty() {
@@ -579,10 +582,8 @@ fn require_index_payload(storage: &StorageContext, source: &AcceptedSourceSnapsh
     Ok(())
 }
 
-fn transfer_closed_index_member(storage: &StorageContext, source: &AcceptedSourceSnapshotRef,
-    output: &crate::modern_read::scalar_index_build::OfficialIndexOutput,
-    mut payload: OwnedPayload, deadline: u64, release_state: &mut Option<Arc<AtomicBool>>,
-) -> Result<ClosedIndexMemberReceipt> {
+fn fill_index_payload(output: &crate::modern_read::scalar_index_build::OfficialIndexOutput,
+    payload: &mut OwnedPayload) -> Result<()> {
     let runtime = crate::modern_read_ffi::runtime()?;
     runtime.block_on(async {
         let mut offset = 0usize;
@@ -596,6 +597,14 @@ fn transfer_closed_index_member(storage: &StorageContext, source: &AcceptedSourc
         if offset != payload.as_ref().len() { return Err("Original index member is incomplete".to_owned()); }
         Ok(())
     })?;
+    Ok(())
+}
+
+fn transfer_closed_index_member(storage: &StorageContext, source: &AcceptedSourceSnapshotRef,
+    output: &crate::modern_read::scalar_index_build::OfficialIndexOutput,
+    mut payload: OwnedPayload, deadline: u64, release_state: &mut Option<Arc<AtomicBool>>,
+) -> Result<ClosedIndexMemberReceipt> {
+    fill_index_payload(output, &mut payload)?;
     remaining_commit_time(deadline)?;
     let uri = format!("{}/{}", source.dataset_uri, output.relative);
     storage.require_uri(&uri, Some(&source.tenant_id))?;
@@ -676,10 +685,12 @@ impl PreparedScalarStage {
     /// durably starts the exact slot. The host is responsible for that
     /// original START authorization; this private implementation refuses
     /// different bytes or repeated physical creation even on an uncertain response.
-    pub(crate) fn put_member(&mut self, storage: &StorageContext,
+    fn put_member(&mut self, storage: ScalarPut<'_>,
         request: &LanceScalarIndexMemberPutRequest, payload: Option<OwnedPayload>)
         -> Result<LanceScalarIndexMemberPutResult> {
         let ordinal = self.require_member(request)?;
+        let source = self.original.accepted_source.as_ref().ok_or("Missing original scalar source")?;
+        storage.require_route(source)?;
         if let Some(acknowledged) = request.acknowledged_revision.as_ref() {
             if payload.is_some() {
                 return Err("Original scalar acknowledgement reopen cannot allocate a new provider payload".into());
@@ -696,17 +707,25 @@ impl PreparedScalarStage {
         if self.uploads[ordinal].is_some() {
             return Err("Original scalar member has already STARTED and cannot re-enter physical creation".into());
         }
-        let source = self.original.accepted_source.as_ref().ok_or("Missing original scalar source")?;
         let catalog = self.original.catalog.as_ref().ok_or("Missing original scalar catalog")?;
         let output = self.stage.outputs().get(ordinal).ok_or("Original closed scalar output is absent")?;
         let payload = payload.ok_or("Original scalar first START lacks its actual Native payload allocation")?;
-        require_index_payload(storage, source, catalog, output, &payload)?;
+        if let ScalarPut::S3(context) = &storage {
+            require_index_payload(context, source, catalog, output, &payload)?;
+        }
+        if payload.as_ref().len() as u64 != output.size() {
+            return Err("Scalar member differs from the closed stage extent".into());
+        }
         self.uploads[ordinal] = Some(MemberUpload {
             reservation: request.reservation_id.clone(), returned: None, released: None,
         });
         let state = self.uploads[ordinal].as_mut().ok_or("Missing original scalar START")?;
-        let receipt = transfer_closed_index_member(storage, source, output, payload,
-            request.deadline_epoch_ms, &mut state.released)?;
+        let receipt = match storage {
+            ScalarPut::S3(context) => transfer_closed_index_member(context, source, output, payload,
+                request.deadline_epoch_ms, &mut state.released)?,
+            ScalarPut::Oss(callback) => callback.transfer(source, output, payload,
+                request.deadline_epoch_ms, &mut state.released)?,
+        };
         let receipt = LanceScalarIndexMemberPutResult {
             proposal_fingerprint: self.original.proposal_fingerprint.clone(),
             prepare_response_sha256: Some(checksum(self.response_sha256)),
@@ -839,7 +858,7 @@ pub unsafe extern "C" fn lance_ffi_scalar_index_stage_prepare(
         let decoded = usize::try_from(options.decoded_bytes).map_err(|_| "Invalid scalar decoded memory grant")?;
         let request = decode_prepare(unsafe { canonical_bytes(request, request_len, MAX_PREPARE_BYTES)? })?;
         let stage = runtime()?.block_on(prepare_scalar_stage(
-            unsafe { original_storage(storage)? }, request, FsPath::new(spill),
+            ScalarRead::S3(unsafe { original_storage(storage)? }), request, FsPath::new(spill),
             options.source_read_bytes, options.spill_bytes, decoded))?;
         unsafe { *result = into_c_buffer(stage.response.encode_to_vec()); }
         Ok(Box::into_raw(Box::new(LanceCScalarIndexStage { stage })))
@@ -861,7 +880,7 @@ pub unsafe extern "C" fn lance_ffi_scalar_index_stage_member_put(
         unsafe { initialize_output(result)?; }
         let request = decode_member_put(unsafe { canonical_bytes(request, request_len, 2 * MAX_PREPARE_BYTES)? })?;
         let stage = unsafe { stage.as_mut() }.ok_or("Original scalar stage owner is absent")?;
-        let actual = stage.stage.put_member(unsafe { original_storage(storage)? }, &request, payload)?;
+        let actual = stage.stage.put_member(ScalarPut::S3(unsafe { original_storage(storage)? }), &request, payload)?;
         unsafe { *result = into_c_buffer(actual.encode_to_vec()); }
         Ok(0)
     })
@@ -877,7 +896,7 @@ pub unsafe extern "C" fn lance_ffi_scalar_index_observe(
         let request = decode_observe(unsafe { canonical_bytes(request, request_len, 2 * MAX_PREPARE_BYTES)? })?;
         let decoded = usize::try_from(local_decoded_bytes).map_err(|_| "Invalid scalar observer decoded grant")?;
         let actual = runtime()?.block_on(observe_scalar_index(
-            unsafe { original_storage(storage)? }, &request, local_read_bytes, decoded))?;
+            ScalarRead::S3(unsafe { original_storage(storage)? }), &request, local_read_bytes, decoded))?;
         unsafe { *result = into_c_buffer(actual.encode_to_vec()); }
         Ok(0)
     })

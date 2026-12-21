@@ -78,6 +78,13 @@ final class IcebergOssScalarAssertions {
             var reopened = published(db, head, root, expected);
             assertThat(reopened).isEqualTo(initial);
             verifyContents(reopened, location, stores, wire, expected);
+            var indexes = reopened.files().values().stream().map(Artifact::revision).toList();
+            ScalarIndexReadAssertions.replaceIndexHeads(stores, location, indexes);
+            var matches = expected.entrySet().stream().filter(entry -> entry.getValue().contains(22L)).toList();
+            assertThat(matches).hasSize(1);
+            var data = inventory.get(matches.get(0).getKey()).revision();
+            ScalarIndexReadAssertions.requireOssRead(processes, sql, wire, indexes, data.objectKey(),
+                    data.versionId(), "id", 22L, 22L);
             sql.execute("DROP INDEX " + NAME + " ON lake.db.docs");
             visible(sql, false);
             assertThat(published(db, head, root, expected)).isNull();

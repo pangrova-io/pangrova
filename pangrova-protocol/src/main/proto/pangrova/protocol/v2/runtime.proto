@@ -269,6 +269,8 @@ message DatasetScanPartitionsRequest {
   LanceDeleteSelection delete_selection = 16;
   // Private OSS Blob owner only. Observe one physical candidate, not stable-row proof.
   LanceOssBlobLocationRequest original_oss_blob_location = 17;
+  // Current same-table SELECT and ALTER requirements for original OSS field observation.
+  bytes original_schema_authorization_scope = 18;
 }
 
 message DatasetScanPartitionsResult {

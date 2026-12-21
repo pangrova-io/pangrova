@@ -222,6 +222,12 @@ public final class OrdinaryPublicationNativeQualification {
      */
     public static CompactionInput writeCompactionInput(DataSource db, Path directory, TestTlsAuthority ca,
             OssVersionedObjectFixture wire, String tenant, String principal) throws Exception {
+        return writeCompactionInput(db, directory, ca, wire, tenant, principal, false);
+    }
+
+    /** The signed scalar index requires a physical BIGINT key from the original writer onward. */
+    public static CompactionInput writeCompactionInput(DataSource db, Path directory, TestTlsAuthority ca,
+            OssVersionedObjectFixture wire, String tenant, String principal, boolean scalar) throws Exception {
         var actor = new LanceOrdinaryFileOwnerIntegrationTest.FixtureActor(tenant, principal);
         var trust = TestHttpsEndpoint.trustContext(ca.root());
         var physical = new OrdinaryPublicationStorage(
@@ -236,12 +242,18 @@ public final class OrdinaryPublicationNativeQualification {
             var worker = new LanceOrdinaryFileOwnerIntegrationTest.Worker("oss-compaction-seed",
                     WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(process.ownershipDomainId())
                             .setIncarnationId(process.incarnationId()).build());
+            var initialPlan = scalar ? OrdinaryPublicationNativeProducer.i64InputPlan(initialRows)
+                    : OrdinaryPublicationNativeProducer.inputPlan(initialRows);
+            var appendPlan = scalar ? OrdinaryPublicationNativeProducer.i64InputPlan(appendRows)
+                    : OrdinaryPublicationNativeProducer.inputPlan(appendRows);
+            var column = new org.pangrova.connector.lance.LanceColumn("id",
+                    scalar ? org.pangrova.types.enums.PangrovaType.BIGINT : org.pangrova.types.enums.PangrovaType.INTEGER,
+                    scalar ? org.pangrova.types.primitive.BigIntType.INSTANCE.getTypeSignature()
+                            : org.pangrova.types.primitive.IntegerType.INSTANCE.getTypeSignature());
             var source = LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
-                    descriptor -> OrdinaryPublicationNativeProducer.physicalFence(descriptor, actor),
-                    OrdinaryPublicationNativeProducer.inputPlan(initialRows), memory, physical,
-                    java.time.Duration.ofMinutes(10), null, List.of(new org.pangrova.connector.lance.LanceColumn("id",
-                            org.pangrova.types.enums.PangrovaType.INTEGER,
-                            org.pangrova.types.primitive.IntegerType.INSTANCE.getTypeSignature())),
+                    descriptor -> scalar ? OrdinaryPublicationNativeProducer.i64PhysicalFence(descriptor, actor)
+                            : OrdinaryPublicationNativeProducer.physicalFence(descriptor, actor),
+                    initialPlan, memory, physical, java.time.Duration.ofMinutes(10), null, List.of(column),
                     org.pangrova.common.enums.StorageType.OSS, actor);
             var enrollment = new WorkerRegistrationIdentity(worker.id(), process.ownershipDomainId(),
                     process.incarnationId());
@@ -257,17 +269,19 @@ public final class OrdinaryPublicationNativeQualification {
                         fixture.admissionIncarnation(), TaskLifecycleMetrics.disabled())) {
                     manager.requireControlEpochHandshake();
                     var cohort = new Cohort(db, wire, deployment, fixture, manager, trust);
-                    var first = publish(cohort, source, custody, initialRows, Optional.empty());
+                    var first = publishInputs(cohort, source, custody, initialRows, initialPlan,
+                            Optional.empty(), Optional.empty());
                     var next = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, source, first.accepted(),
-                            worker, OrdinaryPublicationNativeProducer.inputPlan(appendRows), memory, physical);
+                            worker, appendPlan, memory, physical);
                     try (var appendCa = new TestTlsAuthority(directory);
                             var appendCustody = new OrdinaryFileCustodyTestTransport(appendCa, workers,
                                     enrollment, next.exchange())) {
-                        var second = publish(cohort, next, appendCustody, appendRows, Optional.of(first));
+                        var second = publishInputs(cohort, next, appendCustody, appendRows, appendPlan,
+                                Optional.of(first), Optional.empty());
                         assertThat(second.members()).containsAll(first.members());
                         assertThat(second.members().size()).isGreaterThan(first.members().size());
-                        verifyRows(cohort, source, first, directory.resolve("seed-first-oracle"), 2);
-                        verifyRows(cohort, next, second, directory.resolve("seed-current-oracle"), 2);
+                        verifyRows(cohort, source, first, directory.resolve("seed-first-oracle"), 2, scalar);
+                        verifyRows(cohort, next, second, directory.resolve("seed-current-oracle"), 2, scalar);
                         return new CompactionInput(first.accepted(), second.accepted(), first.members(),
                                 second.members(), second.rows());
                     }
@@ -352,6 +366,12 @@ public final class OrdinaryPublicationNativeQualification {
     /** Read the originally accepted versions back over the provider after the maintenance commit. */
     public static void reopenHistoricalCompactionInput(DataSource db, Path directory, TestTlsAuthority ca,
             String endpoint, CompactionInput input) throws Exception {
+        reopenHistoricalCompactionInput(db, directory, ca, endpoint, input, false);
+    }
+
+    /** Read both original snapshots with the original logical width after an independent publication. */
+    public static void reopenHistoricalCompactionInput(DataSource db, Path directory, TestTlsAuthority ca,
+            String endpoint, CompactionInput input, boolean scalar) throws Exception {
         var current = input.current();
         var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db,
                 current.deployment(), ignored -> { throw new IllegalStateException("Historical probe is read only"); },
@@ -366,6 +386,13 @@ public final class OrdinaryPublicationNativeQualification {
                         "secret-access-key", "fixture"), java.util.Map.of("path-style-access", "true", "sse-type", "AES256"));
         try (var provider = new OssObjectStoreAccessorProvider(credentials, TestHttpsEndpoint.trustContext(ca.root()))) {
             var objects = provider.accessor(location.profile());
+            if (scalar) {
+                OrdinaryAcceptedReadQualification.verifyI64(authority, input.original(), input.originalData(), location,
+                        objects, directory.resolve("retained-create"), OrdinaryPublicationNativeProducer.INITIAL_ROWS);
+                OrdinaryAcceptedReadQualification.verifyI64(authority, current, input.currentData(), location, objects,
+                        directory.resolve("retained-pre-index"), input.rows());
+                return;
+            }
             OrdinaryAcceptedReadQualification.verify(authority, input.original(), input.originalData(), location,
                     objects, directory.resolve("retained-original"), OrdinaryPublicationNativeProducer.INITIAL_ROWS);
             OrdinaryAcceptedReadQualification.verify(authority, current, input.currentData(), location, objects,
@@ -663,10 +690,21 @@ public final class OrdinaryPublicationNativeQualification {
 
     private static void verifyRows(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
             Accepted<Integer> accepted, Path directory, long expectedPuts) throws Exception {
+        verifyRows(cohort, original, accepted, directory, expectedPuts, false);
+    }
+
+    private static void verifyRows(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            Accepted<Integer> accepted, Path directory, long expectedPuts, boolean scalar) throws Exception {
         try (var provider = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
                 cohort.trust())) {
-            OrdinaryAcceptedReadQualification.verify(original.catalog(), accepted.accepted(), accepted.members(),
-                    original.location(), provider.accessor(original.location().profile()), directory, accepted.rows());
+            var objects = provider.accessor(original.location().profile());
+            if (scalar) {
+                OrdinaryAcceptedReadQualification.verifyI64(original.catalog(), accepted.accepted(), accepted.members(),
+                        original.location(), objects, directory, accepted.rows());
+            } else {
+                OrdinaryAcceptedReadQualification.verify(original.catalog(), accepted.accepted(), accepted.members(),
+                        original.location(), objects, directory, accepted.rows());
+            }
         }
         // Independent read is not a new provider object or publication.
         assertThat(puts(cohort.wire())).isEqualTo(expectedPuts);

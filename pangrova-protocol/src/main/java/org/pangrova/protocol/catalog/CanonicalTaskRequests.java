@@ -44,6 +44,7 @@ public final class CanonicalTaskRequests {
                 || task.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())
                 || IcebergEqualityReadContract.containsCandidate(task)
                 || PaimonOssLogicalReadContract.containsCandidate(task)
+                || task.getSplitsList().stream().anyMatch(ExactSourceReadContract::isManagedOssParquetRead)
                 || task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
                 && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()
                         || split.getFileDetail().hasLanceRealtimeHistory()));
@@ -700,6 +701,19 @@ public final class CanonicalTaskRequests {
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
+        if (request.getSplitsList().stream().anyMatch(ExactSourceReadContract::isManagedOssParquetRead)) {
+            if (request.getTaskKind() != TaskKind.TASK_KIND_READ || request.getExecutionOptions().hasWrite()
+                    || request.hasWorkerLocalCopyInput() || request.hasCopySourceStagingCommandSha256()
+                    || request.hasWorkerLocalRetainedFile() || !request.getSourceManifestSha256().isEmpty()
+                    || request.hasCdcIngest() || request.hasCompactionStage() || request.getOperatorBindingsCount() != 0
+                    || request.getSecurity().getTenantId().isBlank() || request.getSecurity().getPrincipal().isBlank()
+                    || request.getResourceGrant().getNativeMemoryBytes() <= 0
+                    || request.getResourceGrant().getObjectStoreReadBytes() <= 0) {
+                throw new IllegalArgumentException("Managed OSS Parquet requires an admitted bounded READ");
+            }
+            ExactSourceReadContract.requireManagedOssReadCohort(request.getSplitsList());
+            return;
+        }
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.source.IcebergMixedReadContract::hasPositions)) {
             IcebergMixedReadQualification.requireAdmissionShape(request);

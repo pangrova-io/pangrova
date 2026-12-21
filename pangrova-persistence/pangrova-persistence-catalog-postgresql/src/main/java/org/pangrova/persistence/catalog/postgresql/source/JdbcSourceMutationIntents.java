@@ -50,9 +50,10 @@ final class JdbcSourceMutationIntents {
             byte[] fieldSchema, String fieldAllocationId, Integer allocatedFieldId) {
         Intent {
             if (base.table().datasetUri().startsWith("oss://")
-                    && (!"DELETE_ROWS".equals(operation) || base.reference().exactRevisionScopeSha256().isEmpty()
+                    && (!("DELETE_ROWS".equals(operation) || "CREATE_SCALAR_INDEX".equals(operation))
+                        || base.reference().exactRevisionScopeSha256().isEmpty()
                         || base.reference().acceptedOriginRevision() != base.reference().deployment().revision())) {
-                throw new IllegalArgumentException("OSS mutation requires original stable row deletion");
+                throw new IllegalArgumentException("Expected OSS stable row deletion or a reserved scalar index");
             }
         }
 

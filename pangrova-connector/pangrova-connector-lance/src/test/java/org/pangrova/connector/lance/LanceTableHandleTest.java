@@ -47,8 +47,9 @@ class LanceTableHandleTest {
         }, java.util.Optional.empty());
         assertThatThrownBy(() -> metadata.invalidatedBtree(session, table, 1, "by_id"))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("S3 snapshot");
-        assertThatThrownBy(() -> metadata.scalarIndexFieldId(session, table, 1, "id"))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("S3 snapshot");
+        assertThatThrownBy(() -> metadata.scalarIndexTable(session, table.table(), 1))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("Native dataset control port");
         assertThatThrownBy(() -> metadata.officialIndexField(session, table, 1, "id"))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("S3 snapshot");
     }

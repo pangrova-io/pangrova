@@ -90,6 +90,53 @@ public final class LanceScalarIndexCommandProof {
         return result;
     }
 
+    public record Schema(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request,
+            AcceptedSourceSnapshot source, Lease lease, Worker worker) {
+        public Schema {
+            NativeRetainedManifestScan.requireQualifiedOssSelectedMode(request);
+            var owner = request.getOriginalOssSelectedOwner();
+            var expectedLease = new Lease(owner.getExecutionOwner().getOwnerId(),
+                    owner.getExecutionOwner().getOwnerIncarnation(), owner.getExecutionOwner().getFencingToken(),
+                    owner.getControlEpoch(), request.getDeadlineEpochMs());
+            var expectedWorker = new Worker(owner.getWorkerId(), owner.getWorker().getAdmissionDomainId(),
+                    owner.getWorker().getIncarnationId());
+            if (!request.getIncludeOriginalFields() || request.hasDeleteSelection()
+                    || request.getOriginalSchemaAuthorizationScope().isEmpty()
+                    || !SourceSnapshotCodec.encode(source, request.getCatalog()).equals(request.getAcceptedSnapshot())
+                    || !expectedLease.equals(lease) || !expectedWorker.equals(worker)) {
+                throw new IllegalArgumentException("Expected original manifest-only scalar schema observation");
+            }
+        }
+
+        /** Only the original durable closure can confirm a manifest observation. */
+        public void requireClosure(AcceptedSourceClosure closure) {
+            if (!org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(source).equals(closure.publication())
+                    || !request.getRetainedManifest().equals(
+                            NativeDatasetReadReceiptCodec.encodeObject(source.datasetUri(), closure.manifest()))) {
+                throw new IllegalStateException("Scalar schema manifest receipt changed");
+            }
+        }
+    }
+
+    /** A registered Worker may request original field identities, not an index or data read grant. */
+    public static Schema schema(RuntimeCommand command, Worker authenticated) throws InvalidProtocolBufferException {
+        if (command.getCommandType() != org.pangrova.protocol.v2.RuntimeCommandType
+                .RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
+            throw new IllegalArgumentException("Expected scalar schema observation");
+        }
+        var request = command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class);
+        var source = NativeRetainedManifestScan.requireQualifiedOssSelectedMode(request);
+        var owner = request.getOriginalOssSelectedOwner();
+        var lease = new Lease(owner.getExecutionOwner().getOwnerId(), owner.getExecutionOwner().getOwnerIncarnation(),
+                owner.getExecutionOwner().getFencingToken(), owner.getControlEpoch(), request.getDeadlineEpochMs());
+        var result = new Schema(request, source, lease, authenticated);
+        if (!command.equals(RuntimeCommand.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                .setCommandType(command.getCommandType()).setPayload(Any.pack(request)).build())) {
+            throw new IllegalArgumentException("Noncanonical scalar schema observation");
+        }
+        return result;
+    }
+
     public LanceIndexCommandOperation operation() { return operation; }
     public Lease lease() { return lease; }
     public Worker worker() { return worker; }

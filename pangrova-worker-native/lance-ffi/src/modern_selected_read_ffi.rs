@@ -21,7 +21,7 @@ use crate::{
     joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner},
         JoinedReadTask, JOINED_RANGE_BYTES},
     managed_reference::{exact_digest32 as digest32, exact_managed_root, exact_managed_oss_root,
-        original_managed_object as original_object, original_managed_object_for,
+        original_managed_object as original_object, original_managed_object_for, ordinary_provider,
         require_original_manifest, OriginalManagedObject as OriginalObject, remaining_commit_time,
         lance_object_membership_digest as membership_digest},
     modern_read::scalar_index_control::official::decode_spec,
@@ -58,6 +58,16 @@ enum ScalarReadLane {
 }
 
 impl ScalarReadLane {
+    // Native already selected the joined owner. The ABI receives no credentials
+    // and can only check the original receipts against that exact remote root.
+    fn provider(self, uri: &str) -> Result<Provider> {
+        let provider = ordinary_provider(uri)?;
+        if provider == Provider::Oss && self != Self::Single {
+            return Err("OSS scalar reads require one complete index segment".into());
+        }
+        Ok(provider)
+    }
+
     fn contributor_limit(self) -> Option<usize> {
         match self {
             Self::Single => None,
@@ -108,6 +118,16 @@ fn requested_scalar_limit(limit: Option<u32>, qualification: bool) -> Result<Opt
 #[cfg(test)]
 mod scalar_roster_tests {
     use super::*;
+
+    #[test]
+    fn oss_scalar_members_are_exclusive_to_the_single_segment_reader() {
+        let uri = "oss://bucket/warehouse/table.lance";
+        assert_eq!(ScalarReadLane::Single.provider(uri).unwrap(), Provider::Oss);
+        for lane in [ScalarReadLane::ExactTwo, ScalarReadLane::ExactThree, ScalarReadLane::ExactResidual] {
+            assert!(lane.provider(uri).is_err());
+            assert_eq!(lane.provider("s3://bucket/warehouse/table.lance").unwrap(), Provider::S3);
+        }
+    }
 
     #[test]
     fn selected_read_has_only_one_canonical_contributor_form() {
@@ -479,8 +499,12 @@ struct IndexedSelection {
 
 fn decode_index_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSourceSnapshotRef,
     receipts: &LancePartitionReadReceipts, field: Option<i32>, projection: &[String],
-    manifest_only: bool) -> Result<IndexedSelection> {
-    let root = exact_managed_root(accepted)?;
+    manifest_only: bool, provider: Provider) -> Result<IndexedSelection> {
+    let root = match provider {
+        Provider::S3 => exact_managed_root(accepted)?,
+        Provider::Oss => exact_managed_oss_root(accepted)?,
+        _ => return Err("Indexed query requires its original exact provider".into()),
+    };
     let scope = accepted.exact_revision_scope_sha256.as_slice();
     let field = field.filter(|field| *field >= 0).ok_or("Indexed query requires its original field ID")?;
     require_projection(projection)?;
@@ -494,7 +518,7 @@ fn decode_index_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSource
         return Err("Indexed query requires its original bounded exact membership".into());
     }
     let manifest_receipt = receipts.manifest.as_ref().ok_or("Indexed query lacks its original manifest receipt")?;
-    let manifest = original_object(&root, scope, manifest_receipt)?;
+    let manifest = original_managed_object_for(&root, scope, manifest_receipt, provider)?;
     require_original_manifest(accepted, manifest_receipt, &manifest)?;
     let mut objects = Vec::with_capacity(receipts.objects.len());
     let mut previous: Option<&str> = None;
@@ -505,7 +529,7 @@ fn decode_index_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSource
         if previous.is_some_and(|value| value >= receipt.relative_path.as_str()) {
             return Err("Indexed receipt keys must be original unique ordered members".into());
         }
-        let object = original_object(&root, scope, receipt)?;
+        let object = original_managed_object_for(&root, scope, receipt, provider)?;
         if object.path == manifest.path { return Err("Indexed data repeats the original manifest".into()); }
         previous = Some(&receipt.relative_path);
         objects.push(object);
@@ -606,7 +630,7 @@ fn selected_scalar_open(task: *mut LanceCSelectedReadTask, bytes: *const u8, len
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original scalar accepted snapshot")?;
         let receipts = request.exact_read_receipts.as_ref().ok_or("Missing original scalar receipts")?;
         let selection = decode_index_members(task, accepted, receipts, request.field_id,
-            &receipts.physical_projection, false)?;
+            &receipts.physical_projection, false, lane.provider(&accepted.dataset_uri)?)?;
         let owners = unsafe { std::slice::from_raw_parts_mut(owners, owner_count) };
         require_index_owners(owners, selection.objects.len() + 1)?;
         let reader = task.runtime.block_on(async {
@@ -680,7 +704,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_official_index_open(
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original accepted official snapshot")?;
         let receipts = request.exact_read_receipts.as_ref().ok_or("Missing original official receipts")?;
         let selection = decode_index_members(task, accepted, receipts, request.field_id,
-            &receipts.physical_projection, false)?;
+            &receipts.physical_projection, false, Provider::S3)?;
         let owners = unsafe { std::slice::from_raw_parts_mut(owners, owner_count) };
         require_index_owners(owners, selection.objects.len() + 1)?;
         let batch = task.runtime.block_on(async {
@@ -775,7 +799,7 @@ fn plan_scalar_index_read(bytes: *const u8, len: usize, owner: *mut LanceCJoined
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original scalar accepted snapshot")?;
         let receipts = request.manifest_only.as_ref().ok_or("Missing original manifest-only scalar receipts")?;
         let selection = decode_index_members(&task, accepted, receipts, request.field_id,
-            &request.physical_projection, true)?;
+            &request.physical_projection, true, lane.provider(&accepted.dataset_uri)?)?;
         let owner = unsafe { &mut *owner };
         require_index_owners(std::slice::from_ref(owner), 1)?;
         let planned = task.runtime.block_on(async {
@@ -839,7 +863,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_official_index_read(
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original official accepted snapshot")?;
         let receipts = request.manifest_only.as_ref().ok_or("Missing original manifest-only official receipts")?;
         let selection = decode_index_members(&task, accepted, receipts, request.field_id,
-            &request.physical_projection, true)?;
+            &request.physical_projection, true, Provider::S3)?;
         let owner = unsafe { &mut *owner };
         require_index_owners(std::slice::from_ref(owner), 1)?;
         let planned = task.runtime.block_on(async {

@@ -115,13 +115,7 @@ public final class NativeRetainedBlobResultQualification {
         }
         try (var lease = catalogs.leaseControl(accepted.getCatalog(), original.getSecurity(), Optional.empty())) {
             var storage = lease.storageBinding();
-            if (!storage.hasS3() || storage.hasOss() || storage.hasOrdinaryOssWritePolicy()
-                    || storage.hasQualifiedLanceOssBlobRead() || storage.hasQualifiedLanceOssBlobWrite()
-                    || storage.hasQualifiedLanceScalarRead() || storage.hasQualifiedLanceOfficialIndexRead()
-                    || storage.hasQualifiedLanceRealtimeHistoryRead() || storage.hasQualifiedLanceOssSelectedRead()
-                    || storage.hasQualifiedPaimonOssLogicalRead() || storage.hasQualifiedIcebergEqualityRead()
-                    || storage.hasQualifiedNativeIndexOutput() || storage.getQualifiedNativeIndexReadsCount() != 0
-                    || storage.hasQualifiedLanceRetainedBlobResult()) {
+            if (!storage.hasS3() || !NativeStorageScopeResolver.isUnqualifiedRoute(storage)) {
                 throw new IllegalArgumentException("Retained Blob result requires its read-only S3 deployment");
             }
             lease.requireDatasetLocation(accepted.getDatasetUri());

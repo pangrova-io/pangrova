@@ -176,11 +176,19 @@ class NativePartitionReadPlannerTest {
                 java.util.Map.of("warehouse", "s3://bucket/root"), "", java.util.Set.of());
         var reads = new NativePartitionReadPlanner(name -> source, ports);
         var equality = planner.plan("SELECT score FROM lake.raw.a WHERE id = 1").toPlannedQuery();
+        var oss = new NativePartitionReadPlanner(name -> new org.pangrova.metadata.api.catalog.CatalogDescriptor(
+                "lake", org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "lance",
+                org.pangrova.metadata.api.enums.CatalogState.ACTIVE,
+                java.util.Map.of("warehouse", "oss://bucket/root"), "", java.util.Set.of()), ports);
         assertThat(reads.prefersScalarRoot(equality)).isFalse();
+        assertThat(oss.prefersScalarRoot(equality)).isFalse();
         ports.bindPrivateScalarQualification((session, key, snapshot, predicate) -> {
             throw new AssertionError("Fragmentation must not acquire the original pin");
         });
         assertThat(reads.prefersScalarRoot(equality)).isTrue();
+        assertThat(oss.prefersScalarRoot(equality)).isTrue();
+        assertThat(oss.prefersScalarRoot(planner.plan(
+                "SELECT score FROM lake.raw.a WHERE id > 1").toPlannedQuery())).isFalse();
         assertThat(equality.fragmentForCluster(1).stages()).hasSize(1);
         assertThat(reads.prefersScalarRoot(planner.plan(
                 "SELECT score FROM lake.raw.a WHERE id > 1").toPlannedQuery())).isFalse();

@@ -48,15 +48,29 @@ import static org.assertj.core.api.Assertions.assertThat;
 class NativeScalarIndexReadCodecTest {
     @Test
     void privateCodecRetainsOriginalManifestIndexMembersAndTypedQueryIdentity() {
+        checkSingleRead("s3://bucket/db/t", NativeScalarIndexReadProfile.SINGLE);
+    }
+
+    @Test
+    void ossSingleReadRetainsOnlyItsOwnProviderAndExactSegment() {
+        checkSingleRead("oss://bucket/db/t", NativeScalarIndexReadProfile.OSS_SINGLE);
+    }
+
+    private static void checkSingleRead(String root, NativeScalarIndexReadProfile single) {
         String route = Sha256Digests.sha256Hex("route");
-        String root = "s3://bucket/db/t";
         String intent = Sha256Digests.sha256Hex("intent");
         String manifestPath = "_pangrova/prepared/" + intent + ".manifest";
         byte[] manifestHash = HexFormat.of().parseHex(Sha256Digests.sha256Hex("manifest"));
         byte[] schemaHash = HexFormat.of().parseHex(Sha256Digests.sha256Hex("schema"));
         var deployment = new SourceCatalogDeployment("lake", "catalog-incarnation", 2);
+        boolean oss = single == NativeScalarIndexReadProfile.OSS_SINGLE;
+        if (oss) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> new AcceptedSourceSnapshot(
+                    deployment, "tenant", "table", 1, root, 3, manifestPath, manifestHash, schemaHash,
+                    8, "V2", intent, 1, route)).isInstanceOf(IllegalArgumentException.class);
+        }
         var snapshot = new AcceptedSourceSnapshot(deployment, "tenant", "table", 1, root, 3,
-                manifestPath, manifestHash, schemaHash, 8, "V2", intent, 1, route);
+                manifestPath, manifestHash, schemaHash, 8, "V2", intent, oss ? deployment.revision() : 1, route);
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
                 .setConnectorProvider("lance").setCatalogIncarnationId("catalog-incarnation")
                 .setCatalogRevision(2).setConfigurationFingerprint(
@@ -73,15 +87,17 @@ class NativeScalarIndexReadCodecTest {
         var authority = new FixtureAuthority(snapshot, closure, scope, required, members);
         var request = NativeScalarIndexReadCodec.plan(snapshot, catalog, 7, List.of("key", "payload"),
                 new NativeDatasetReadReceiptPort.ReadPlanningLimits(System.currentTimeMillis() + 30_000, 65_536),
-                authority);
+                authority, single);
+        assertThat(request.hasMaxIndexContributors()).isFalse();
         assertThat(request.getManifestOnly().getObjectsCount()).isZero();
         assertThat(request.getMetadataBudgetBytes()).isEqualTo(65_536);
         var standard = NativeScalarIndexReadCodec.plan(snapshot, catalog, 7, List.of("key", "payload"),
-                NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority);
+                NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority, single);
         assertThat(standard.getMetadataBudgetBytes()).isEqualTo(8L << 20);
         var excessive = standard.toBuilder().setMetadataBudgetBytes((8L << 20) + 1).build();
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                NativeScalarIndexReadCodec.requirePlan(excessive, catalog)).isInstanceOf(IllegalArgumentException.class);
+                NativeScalarIndexReadCodec.requirePlan(excessive, catalog, single))
+                .isInstanceOf(IllegalArgumentException.class);
         var plan = LanceScalarIndexReadPlanResult.newBuilder().setAcceptedSnapshot(request.getAcceptedSnapshot())
                 .setFieldId(7).setFieldName("key").setSegmentUuid(ByteString.copyFrom(new byte[16]))
                 .setPhysicalRows(514).addAllPhysicalProjection(request.getPhysicalProjectionList()).setSdkJoined(true)
@@ -89,28 +105,41 @@ class NativeScalarIndexReadCodecTest {
                         .setExpectedSizeBytes(index.revision().sizeBytes()))
                 .addObjects(LancePartitionObjectRequirement.newBuilder().setRelativePath("data/part-a.lance")
                         .setExpectedSizeBytes(data.revision().sizeBytes())).build();
-        var selection = NativeScalarIndexReadCodec.bind(request, plan, -42, authority);
+        var selection = NativeScalarIndexReadCodec.bind(request, plan, -42, authority, single);
         var contributor = ByteString.copyFromUtf8("contributor-0001");
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeScalarIndexReadCodec.requirePlan(
-                request.toBuilder().setMaxIndexContributors(2).build(), catalog))
+                request.toBuilder().setMaxIndexContributors(2).build(), catalog, single))
                 .isInstanceOf(IllegalArgumentException.class);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeScalarIndexReadCodec.bind(
-                request, plan.toBuilder().addContributorUuids(contributor).build(), -42, authority))
+                request, plan.toBuilder().addContributorUuids(contributor).build(), -42, authority, single))
                 .isInstanceOf(IllegalArgumentException.class);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeScalarIndexReadCodec.requireSelection(
-                selection.toBuilder().addContributorUuids(contributor).build(), catalog))
+                selection.toBuilder().addContributorUuids(contributor).build(), catalog, single))
                 .isInstanceOf(IllegalArgumentException.class);
-        var actual = NativeScalarIndexReadCodec.requireSelection(selection, catalog);
+        var actual = NativeScalarIndexReadCodec.requireSelection(selection, catalog, single);
         assertThat(actual.manifest()).isEqualTo(manifest);
         assertThat(actual.objects()).containsExactly(index, data);
         assertThat(actual.completeMembershipSha256()).isEqualTo(seal);
         var query = query(-42);
-        var split = NativeScalarIndexReadCodec.split("lake.data.table", selection, query);
+        var split = NativeScalarIndexReadCodec.split("lake.data.table", selection, query, single);
         assertThat(DataSplitProtoCodec.requireStableSplitId(split)).hasSize(64);
         assertThat(split.getDataObjectId()).startsWith("table:3:scalar:");
         assertThat(split.getFileDetail().getLanceScalarIndex()).isEqualTo(selection);
         assertThat(split.getFileDetail().hasScanPartition()).isFalse();
 
+        if (single == NativeScalarIndexReadProfile.OSS_SINGLE) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    NativeScalarIndexReadCodec.requireSelection(selection, catalog))
+                    .isInstanceOf(IllegalArgumentException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeScalarIndexReadCodec.plan(
+                    snapshot, catalog, 7, List.of("key", "payload"),
+                    NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority,
+                    NativeScalarIndexReadProfile.EXACT_TWO)).isInstanceOf(IllegalArgumentException.class);
+            return;
+        }
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeScalarIndexReadCodec.requireSelection(
+                selection, catalog, NativeScalarIndexReadProfile.OSS_SINGLE))
+                .isInstanceOf(IllegalArgumentException.class);
         var profile = NativeScalarIndexReadProfile.EXACT_TWO;
         var multiRequest = NativeScalarIndexReadCodec.plan(snapshot, catalog, 7, List.of("key", "payload"),
                 NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), authority, profile);
@@ -224,7 +253,8 @@ class NativeScalarIndexReadCodecTest {
 
     private static ExactReceipt receipt(CatalogObjectMembership.Scope scope, String relative, String version,
             String contents) {
-        var revision = new ExactObjectRevision(StorageType.S3, scope.namespaceId(), "db/t/" + relative,
+        var provider = scope.tableRoot().startsWith("oss://") ? StorageType.OSS : StorageType.S3;
+        var revision = new ExactObjectRevision(provider, scope.namespaceId(), "db/t/" + relative,
                 version, contents.getBytes(StandardCharsets.UTF_8).length);
         return new ExactReceipt(scope.tableRoot() + "/" + relative, revision, Sha256Digests.sha256Hex(contents));
     }

@@ -2,6 +2,8 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
@@ -96,6 +98,11 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         sdkFragments = List.copyOf(sdkFragments).stream()
                 .sorted(Comparator.comparingLong(LanceSdkScalarIndexRoster.Fragment::id)).toList();
         Objects.requireNonNull(sdkResidual);
+        if (StorageObjectScope.requireRemoteProvider(source.table().datasetUri()) == StorageType.OSS
+                && (kind != SourceScalarIndexKind.BTREE || segmentCount != 1 || !sdkFragments.isEmpty()
+                        || sdkResidual.isPresent())) {
+            throw new IllegalArgumentException("OSS requires an original single-segment reserved B-tree");
+        }
         if (sdkResidual.isPresent() && sdkFragments.size() != 2) {
             throw new IllegalArgumentException("Residual SDK BTree profile requires exactly two covered fragments");
         }
@@ -137,11 +144,13 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         var accepted = source.reference();
         if (table.rows() <= 0 || table.version() != accepted.version() || table.generation() != accepted.generation()
                 || !table.tableId().equals(accepted.tableId()) || !table.key().tenant().equals(accepted.tenant())
-                || !table.datasetUri().equals(accepted.datasetUri()) || !table.datasetUri().startsWith("s3://")
+                || !table.datasetUri().equals(accepted.datasetUri())
+                || StorageObjectScope.remoteProvider(table.datasetUri()).isEmpty()
                 || accepted.exactRevisionScopeSha256().isEmpty()
                 || !MessageDigest.isEqual(table.schemaSha256(), accepted.schemaSha256())
                 || !closure.publication().equals(SourceRetentionIdentity.from(accepted))) {
-            throw new IllegalArgumentException("Scalar index proposal requires its original accepted exact S3 source");
+            throw new IllegalArgumentException(
+                    "Scalar index proposal requires its original accepted exact object source");
         }
         var manifest = closure.manifest();
         if (!manifest.uri().equals(table.datasetUri() + "/" + accepted.manifestRelativePath())

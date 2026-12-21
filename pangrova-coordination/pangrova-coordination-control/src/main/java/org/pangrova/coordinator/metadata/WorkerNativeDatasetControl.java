@@ -312,6 +312,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final SourcePublicationOperations sourceOperations;
     private final ManagedSourceCatalog sourceCatalog;
     private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
+    private volatile Supplier<Optional<WorkerInfo>> ossScalarManifestReader;
     private volatile Supplier<Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>>
             ossSelectedRead;
     private volatile Supplier<Optional<org.pangrova.protocol.catalog.LanceOssOverwriteQualification>>
@@ -340,10 +341,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    /** Qualifies only the signed current S3 B-tree producer or independent observer. */
+    /** Qualifies only the signed current B-tree producer or independent observer. */
     @FunctionalInterface
     public interface ScalarIndexWorkerQualification {
         boolean qualifies(WorkerInfo worker, boolean independentObserver);
+
+        /** A signed producer and observer must agree on a single storage provider. */
+        default StorageType provider() { return StorageType.S3; }
 
         /** Existing independently qualified releases remain single-segment. */
         default int segmentCount() { return 1; }
@@ -843,12 +847,15 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, AcceptedSourceSnapshot snapshot,
             java.util.OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
         if (snapshot.datasetUri().startsWith("oss://")) {
+            if (scalarManifestReader().isPresent()) {
+                return scanObservedScalarManifest(session, snapshot, afterPartitionId, pageSize, budget);
+            }
             return withOssMutationRead(session, snapshot, true, (execution, context, worker) ->
                     scanOriginalOssSelectedManifest(snapshot, afterPartitionId, pageSize, budget,
                             execution, context, worker));
         }
         return scan(session, snapshot, afterPartitionId, pageSize, budget,
-                Optional.empty(), Optional.empty(), false).page();
+                Optional.empty(), Optional.empty(), false, ByteString.EMPTY).page();
     }
 
     @Override
@@ -866,7 +873,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                             && proof.supportsInventory(candidate.capabilityInventory()))
                     .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                     .orElseThrow(NativeDatasetWorkerUnavailableException::new);
-            var observed = scanFields(session, snapshot, budget, worker);
+            var observed = scanFields(session, snapshot, budget, worker, ByteString.EMPTY);
             if (!dependencies.currentGeneratedSourceQualification().filter(proof::equals).isPresent()
                     || dependencies.workers().get().stream().noneMatch(current ->
                             current.healthState() == HealthState.ACTIVE
@@ -882,7 +889,36 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     @Override
     public NativeDatasetOriginalSchema schemaEvolutionFields(ConnectorSession session,
-            AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget) {
+            AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget, Set<String> columns) {
+        if (snapshot.datasetUri().startsWith("oss://")) {
+            var qualification = dependencies.requireScalarIndexQualification();
+            if (qualification.provider() != StorageType.OSS
+                    || !(sourceCatalog instanceof LanceOrdinaryFileAuthority original)) {
+                throw new UnsupportedOperationException("OSS schema discovery requires its signed scalar roles");
+            }
+            var query = session.getQueryAuthority().orElseThrow();
+            try (var operation = query.enterOperation()) {
+                var current = original.requireCurrentOssMutationTarget(snapshot);
+                var key = current.table().key();
+                var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                        catalog.name(), key.table().schema(), key.table().table());
+                var scope = org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
+                        table, columns, table);
+                var encodedScope = ByteString.copyFrom(DeferredAuthorizationScopeCodec.encode(scope));
+                var builder = selectScalarIndexWorker(false, Optional.empty());
+                var target = selectScalarIndexWorker(true, Optional.of(builder.worker()));
+                var observer = dependencies.workers().get().stream()
+                        .filter(WorkerNativeDatasetControl::activeScalarIndexWorker)
+                        .filter(worker -> scalarIndexTarget(worker).equals(target)).findFirst().orElseThrow();
+                var result = scanFields(session, snapshot, budget, observer, encodedScope);
+                original.requireCurrentOssMutationTarget(snapshot);
+                selectScalarIndexWorker(false, Optional.empty());
+                if (!selectScalarIndexWorker(true, Optional.of(builder.worker())).equals(target)) {
+                    throw new IllegalStateException("Original scalar schema observer changed");
+                }
+                return result.schema().orElseThrow();
+            }
+        }
         if (schemaMutationAuthority.isEmpty() || mutationStorage.isEmpty() || readReceiptAuthority.isEmpty()
                 || !snapshot.datasetUri().startsWith("s3://") || snapshot.exactRevisionScopeSha256().isEmpty()) {
             throw new UnsupportedOperationException("Published schema alteration requires exact managed S3 storage");
@@ -891,7 +927,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         try (var ignored = query.enterOperation()) {
             var lease = mutationLease(query, query.queryId());
             var producer = mutationProducer();
-            var observed = scanFields(session, snapshot, budget, producer);
+            var observed = scanFields(session, snapshot, budget, producer, ByteString.EMPTY);
             currentOriginalReadWorker(producer);
             lease.requireCurrent().run();
             return observed.schema().orElseThrow();
@@ -915,13 +951,15 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     // Worker placement and observation shape are independent. Schema inspection alone requests
     // original fields, which are valid only on the first single-partition page.
     private ScanObservation scanFields(ConnectorSession session, AcceptedSourceSnapshot snapshot,
-            SplitPlanningBudget budget, WorkerInfo observer) {
-        return scan(session, snapshot, OptionalLong.empty(), 1, budget, Optional.of(observer), Optional.empty(), true);
+            SplitPlanningBudget budget, WorkerInfo observer, ByteString schemaScope) {
+        return scan(session, snapshot, OptionalLong.empty(), 1, budget, Optional.of(observer), Optional.empty(),
+                true, schemaScope);
     }
 
     private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
-            Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection, boolean includeOriginalFields) {
+            Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection, boolean includeOriginalFields,
+            ByteString schemaScope) {
         long version = snapshot.version();
         byte[] schemaFingerprint = snapshot.schemaSha256();
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
@@ -939,8 +977,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         .setDigest(ByteString.copyFrom(schemaFingerprint)))
                 .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
                 .setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent())
-                .setIncludeOriginalFields(includeOriginalFields);
-        if (selection.isPresent() && snapshot.datasetUri().startsWith("oss://")) {
+                .setIncludeOriginalFields(includeOriginalFields).setOriginalSchemaAuthorizationScope(schemaScope);
+        if ((selection.isPresent() || includeOriginalFields) && snapshot.datasetUri().startsWith("oss://")) {
             var worker = observer.orElseThrow();
             var query = session.getQueryAuthority().orElseThrow();
             var owner = mutationLease(query, query.queryId());
@@ -1356,7 +1394,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var budget = SplitPlanningBudget.standard();
         var located = RetainedBlobPartitionLookup.locate(stableRowId, field.rows(), budget,
                 (after, limit) -> scan(session, snapshot, after, limit, budget,
-                        worker.map(this::currentOriginalReadWorker), Optional.empty(), false).page());
+                        worker.map(this::currentOriginalReadWorker), Optional.empty(), false, ByteString.EMPTY).page());
         var descriptor = blobPartition(snapshot, located.page(), located.partition());
         return openRetainedBlobCell(session, key, pin, snapshot, descriptor,
                 located.offset(), stableRowId, field.id(), column, worker);
@@ -1503,6 +1541,65 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Supplier<Optional<org.pangrova.protocol.catalog.LanceOssStableMutationQualification>> qualification) {
         if (ossMutation != null) throw new IllegalStateException("Original OSS mutation owner already installed");
         ossMutation = Objects.requireNonNull(qualification);
+    }
+
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installOssScalarManifestReader(Supplier<Optional<WorkerInfo>> reader) {
+        if (ossScalarManifestReader != null) throw new IllegalStateException("Scalar reader already installed");
+        ossScalarManifestReader = Objects.requireNonNull(reader);
+    }
+
+    private Optional<WorkerInfo> scalarManifestReader() {
+        var reader = ossScalarManifestReader;
+        return reader == null ? Optional.empty() : reader.get().map(this::currentOriginalReadWorker);
+    }
+
+    @Override
+    public Optional<SourceSnapshot> observedOssScalarRead(ConnectorSession session, SourceTableKey key) {
+        if (scalarManifestReader().isEmpty() || !security(session).getTenantId().equals(key.tenant())
+                || !(sourceCatalog instanceof LanceOrdinaryFileAuthority original)) return Optional.empty();
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var operation = query.enterOperation()) {
+            return original.currentObservedOssBtree(key).filter(source -> !query.isClosed());
+        }
+    }
+
+    private org.pangrova.connector.api.metadata.NativeDatasetScanPage scanObservedScalarManifest(
+            ConnectorSession session, AcceptedSourceSnapshot snapshot, OptionalLong after, int size,
+            SplitPlanningBudget budget) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var operation = query.enterOperation()) {
+            var worker = scalarManifestReader().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+            if (!security(session).getTenantId().equals(snapshot.tenant())
+                    || !(sourceCatalog instanceof LanceOrdinaryFileAuthority original)) {
+                throw new SecurityException("Original scalar manifest requires its tenant and catalog");
+            }
+            var key = original.requireCurrentOssMutationTarget(snapshot).table().key();
+            var observed = original.currentObservedOssBtree(key).orElseThrow();
+            var context = readOwner(query.queryId(), security(session), snapshot, observed);
+            var page = scanOriginalOssSelectedManifest(snapshot, after, size, budget, query.queryId(), context, worker);
+            if (query.isClosed() || scalarManifestReader().filter(current ->
+                    current.workerId().equals(worker.workerId())
+                            && current.workerExecutionIdentity().equals(worker.workerExecutionIdentity())).isEmpty()) {
+                throw new IllegalStateException("Original scalar reader changed during manifest planning");
+            }
+            original.requireCurrentOssMutationTarget(snapshot);
+            return page;
+        }
+    }
+
+    @Override
+    public Optional<SourceSnapshot> originalOssScalarIndexTarget(ConnectorSession session, SourceTableKey key) {
+        if (!security(session).getTenantId().equals(key.tenant())
+                || !(sourceCatalog instanceof LanceOrdinaryFileAuthority original)) return Optional.empty();
+        var qualified = Objects.requireNonNull(dependencies.scalarIndexQualification.get());
+        if (qualified.filter(role -> role.provider() == StorageType.OSS).isEmpty()) return Optional.empty();
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var operation = query.enterOperation()) {
+            var builder = selectScalarIndexWorker(false, Optional.empty());
+            selectScalarIndexWorker(true, Optional.of(builder.worker()));
+            return original.currentOssMutationTarget(key).filter(source -> !query.isClosed());
+        }
     }
 
     @Override
@@ -2478,7 +2575,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
         var identity = SourceRetentionIdentity.from(snapshot);
         org.pangrova.connector.api.metadata.SourceSnapshot held;
-        if (snapshot.datasetUri().startsWith("oss://")) {
+        if (snapshot.datasetUri().startsWith("oss://")
+                && !pin.equals(new SnapshotPinOwner("index-read:" + query.queryId(), 0, snapshot.membershipId()))) {
             var scope = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(query)
                     .originalInputDefinition().orElseThrow();
             if ((!SnapshotPinOwner.forOriginalRetainedMedia(query.queryId()).equals(pin)
@@ -3011,8 +3109,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         boolean sdkAssigned = qualification.mode() != LanceScalarIndexIdentityMode.RESERVED;
         boolean signedResidual = qualification.mode() == LanceScalarIndexIdentityMode.SDK_ASSIGNED_RESIDUAL;
         if (StorageObjectScope.remoteProvider(intent.base().table().datasetUri())
-                .filter(provider -> provider == StorageType.S3).isEmpty()) {
-            throw new UnsupportedOperationException("Scalar index release covers only retained S3 sources");
+                .filter(qualification.provider()::equals).isEmpty()) {
+            throw new UnsupportedOperationException("Scalar index source differs from the signed storage provider");
         }
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
@@ -3072,7 +3170,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 issued = authority.issueIndex(request, selected.endpoint().toString(), originalAuthorizationScope);
             }
             var original = issued.request().worker();
-            return mutationStorage.orElseThrow().execute(catalog, intent.base().reference(),
+            return mutationStorage.orElseThrow().executeScalarIndex(catalog, intent.base().reference(),
                     (accessor, location) -> new ScalarIndexDispatcher(authority, client).complete(issued,
                             accessor, location, () -> mutationLease(query, intent.executionId()),
                             this::resolveOriginalScalarIndexWorker,
@@ -3119,7 +3217,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         && sameScalarIndexProcess(candidate, observer.worker()) && qualified.qualifies(candidate, true))
                 .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
         var page = scan(session, original, OptionalLong.empty(), fragments, SplitPlanningBudget.standard(),
-                Optional.of(worker), Optional.empty(), false).page();
+                Optional.of(worker), Optional.empty(), false, ByteString.EMPTY).page();
         var current = dependencies.requireScalarIndexQualification();
         if (current.mode() != mode || current.segmentCount() != indexed
                 || dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeScalarIndexWorker)
@@ -3353,7 +3451,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         NativeDatasetMutationCodec.completeReceipts(base.reference(), sources)).build();
                 lease.requireCurrent().run();
                 var rows = scan(session, base.reference(), OptionalLong.empty(), 1, SplitPlanningBudget.standard(),
-                        Optional.of(producer), Optional.of(selection), false).rows().orElseThrow();
+                        Optional.of(producer), Optional.of(selection), false, ByteString.EMPTY).rows().orElseThrow();
                 currentOriginalReadWorker(producer);
                 if (oss) {
                     requireOssDeletionSource(base.reference());

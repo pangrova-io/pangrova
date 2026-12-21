@@ -147,6 +147,23 @@ final class JdbcSourceExactClosures {
         return coverage.indexMembers().stream().map(member -> relativePath(base.datasetUri(), member)).toList();
     }
 
+    static boolean isObservedOssBtree(Connection connection, AcceptedSourceSnapshot source) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM managed_source_publications p
+                 WHERE p.fingerprint=? AND p.dataset_uri=? AND p.exact_revision_scope_sha256=?
+                   AND p.catalog_revision=? AND p.published_version=? AND oss_lance_observed_btree(p)
+                """)) {
+            query.setString(1, source.membershipId());
+            query.setString(2, source.datasetUri());
+            query.setString(3, source.exactRevisionScopeSha256());
+            query.setLong(4, source.deployment().revision());
+            query.setLong(5, source.version());
+            try (var row = query.executeQuery()) {
+                return row.next();
+            }
+        }
+    }
+
     static void requireOrdinaryOssParent(Connection connection, AcceptedSourceSnapshot base)
             throws SQLException {
         try (var query = connection.prepareStatement("""

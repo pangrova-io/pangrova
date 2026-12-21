@@ -232,6 +232,36 @@ final class LanceSnapshotResolver {
         });
     }
 
+    Optional<Selection> currentOssScalarIndexTarget(ConnectorSession session,
+            org.pangrova.connector.api.metadata.table.SchemaTableName table) {
+        if (!warehouse.startsWith("oss://") || session.getQueryAuthority().isEmpty()) return Optional.empty();
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(LanceSessionIdentity.tenant(session), table);
+        return scalarTarget(key, control.flatMap(owner -> owner.originalOssScalarIndexTarget(session, key)));
+    }
+
+    Optional<Selection> observedOssScalarRead(ConnectorSession session,
+            org.pangrova.connector.api.metadata.table.SchemaTableName table) {
+        if (!warehouse.startsWith("oss://") || session.getQueryAuthority().isEmpty()) return Optional.empty();
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(LanceSessionIdentity.tenant(session), table);
+        return scalarTarget(key, control.flatMap(owner -> owner.observedOssScalarRead(session, key)));
+    }
+
+    private Optional<Selection> scalarTarget(org.pangrova.connector.api.metadata.SourceTableKey key,
+            Optional<org.pangrova.connector.api.metadata.SourceSnapshot> target) {
+        return target.map(source -> {
+            var current = LanceCatalogStore.decode(source.table());
+            if (!source.table().key().equals(key) || !current.catalog().equals(catalog)
+                    || !current.datasetUri().startsWith(warehouse + "/") || !current.requiresStableRowIdentity()
+                    || !current.datasetUri().equals(source.reference().datasetUri())
+                    || current.version() != source.reference().version()
+                    || !current.tableId().equals(source.reference().tableId())
+                    || !MessageDigest.isEqual(current.schemaFence(), source.reference().schemaSha256())) {
+                throw new IllegalStateException("Original OSS scalar target changed");
+            }
+            return new Selection(current, Optional.of(source.reference()));
+        });
+    }
+
     private Selection exactCatalogSelection(ConnectorSession session, LanceTableHandle selector) {
         if (!catalog.equals(selector.catalog()) || !selector.datasetUri().startsWith(warehouse + "/")) {
             throw new IllegalArgumentException("Lance snapshot belongs to another catalog or warehouse");
@@ -246,6 +276,16 @@ final class LanceSnapshotResolver {
                     throw new IllegalStateException("Only the current exact OSS mutation parent is eligible");
                 }
                 return exact;
+            }
+        }
+        if (selector.datasetUri().startsWith("oss://") && selector.requiresStableRowIdentity()) {
+            var scalar = observedOssScalarRead(session, selector.table())
+                    .or(() -> currentOssScalarIndexTarget(session, selector.table()));
+            if (scalar.isPresent()) {
+                if (!scalar.orElseThrow().table().equals(selector)) {
+                    throw new IllegalStateException("Original OSS scalar parent changed");
+                }
+                return scalar.orElseThrow();
             }
         }
         var current = authority.load(selector.catalog(), selector.tenantId(), selector.table());

@@ -123,11 +123,15 @@ class IndexSplitFilterContractTest {
 
     @Test
     void remoteHintsRequireTheSelectedPublicationVersionAndCatalog() {
+        assertRemoteHint(StorageType.S3, "s3://bucket/wh/index.idx");
+        assertRemoteHint(StorageType.OSS, "oss://bucket/wh/index.idx");
+    }
+
+    private static void assertRemoteHint(StorageType provider, String artifact) {
         var hint = hint(List.of("value"), new EqualTo("value", 7L));
-        var source = exactIceberg(StorageType.S3);
+        var source = exactIceberg(provider);
         String path = source.indexPruningFilePaths().get(0);
-        String artifact = "s3://bucket/wh/index.idx";
-        var revision = new ExactObjectRevision(StorageType.S3, "b".repeat(64), "wh/index.idx", "v1", 256);
+        var revision = new ExactObjectRevision(provider, "b".repeat(64), "wh/index.idx", "v1", 256);
         var mapped = new IndexFileMapping(hint.indexId(), path, artifact, 1, 256, "a".repeat(64), 0, "1", 0,
                 Instant.EPOCH, 0, Optional.of(revision), "original", 2);
         var evaluated = (IndexEvaluatedSplit) remoteSelection(source, hint, mapped);
@@ -141,7 +145,7 @@ class IndexSplitFilterContractTest {
         var unknown = new IndexFileMapping(hint.indexId(), path, artifact, 1, 256, mapped.checksum(), 0, "1", 0,
                 Instant.EPOCH, 0);
         assertThat(remoteSelection(source, hint, unknown)).isSameAs(source);
-        assertThat(exactIceberg(StorageType.OSS).indexPruningFilePaths()).isEmpty();
+        assertThat(source.indexPruningFilePaths()).containsExactly(path);
     }
 
     private static ConnectorSplit remoteSelection(ConnectorSplit source, IndexHint hint, IndexFileMapping mapping) {

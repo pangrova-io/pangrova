@@ -4,7 +4,7 @@ import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 
@@ -147,16 +147,17 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
     }
 
     private static ExactObjectRevision.Target indexTarget(LanceScalarIndexProposal proposal, IndexMember member) {
-        String key = URI.create(proposal.source().table().datasetUri() + "/" + member.relativePath())
+        String root = proposal.source().table().datasetUri();
+        String key = URI.create(root + "/" + member.relativePath())
                 .getRawPath().substring(1);
-        return new ExactObjectRevision.Target(StorageType.S3,
+        return new ExactObjectRevision.Target(StorageObjectScope.requireRemoteProvider(root),
                 proposal.source().reference().exactRevisionScopeSha256(), key, member.bytes());
     }
 
     private Output metadata(LanceIndexObjectRole role, String path, ByteString body) {
         var root = proposal.source().table().datasetUri();
         String key = URI.create(root + "/" + path).getRawPath().substring(1);
-        var target = new ExactObjectRevision.Target(StorageType.S3,
+        var target = new ExactObjectRevision.Target(StorageObjectScope.requireRemoteProvider(root),
                 proposal.source().reference().exactRevisionScopeSha256(), key, body.size());
         return new Output(role, path, target, sha256(body));
     }

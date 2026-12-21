@@ -266,6 +266,68 @@ TEST(ExactObjectRouteTest, SeparatesQualifiedOssDatasetMetadataAndTaskAdmissions
   EXPECT_THROW(read(admitted, false), std::invalid_argument);
 }
 
+TEST(ExactObjectRouteTest, BindsSingleOssBTreeToItsOwnEncryptedOriginalAndReadPhase) {
+  ObjectStoreExecutionBinding storage;
+  storage.mutable_catalog()->set_catalog_name("lake");
+  storage.mutable_catalog()->set_connector_provider("lance");
+  storage.set_tenant_id("tenant");
+  storage.set_warehouse_uri("oss://bucket/warehouse");
+  auto* oss = storage.mutable_oss();
+  oss->set_endpoint("https://oss.example.test");
+  oss->set_region("cn-hangzhou");
+  oss->set_path_style_access(true);
+  oss->set_tls_enabled(true);
+  const auto scope = fixture::unhex("ad9885718f1befa2b30d5da572122a67a47a5840dbacfbe33ccfe679ddc0196c");
+  AcceptedSourceSnapshotRef accepted;
+  *accepted.mutable_catalog() = storage.catalog();
+  accepted.set_tenant_id("tenant");
+  accepted.set_dataset_uri("oss://bucket/warehouse/table.lance");
+  accepted.set_manifest_relative_path("_versions/2.manifest");
+  accepted.set_exact_revision_scope_sha256(scope);
+  LanceReadObjectReceipt receipt;
+  receipt.set_relative_path(accepted.manifest_relative_path());
+  auto* original = receipt.mutable_revision();
+  original->set_provider(ExactObjectRevisionRef::PROVIDER_OSS);
+  original->set_scope_sha256(scope);
+  original->set_object_key("warehouse/table.lance/" + receipt.relative_path());
+  original->set_version_id("original");
+  original->set_size_bytes(17);
+
+  const std::string admitted(32, 'a');
+  auto* policy = storage.mutable_qualified_lance_scalar_read();
+  policy->set_exact_contributors(1);
+  policy->set_server_side_encryption(OrdinaryOssWritePolicy::AES256);
+  policy->set_scope_sha256(scope);
+  policy->set_metadata_request_sha256(admitted);
+  const auto read = [&](bool metadata) {
+    return requireQualifiedOssScalarReadRoute(accepted, receipt, storage, "tenant", admitted, metadata);
+  };
+  EXPECT_EQ(read(true).bucket, "bucket");
+  EXPECT_THROW(read(false), std::invalid_argument);
+  receipt.set_relative_path("_indices/segment/page_data.lance");
+  original->set_object_key("warehouse/table.lance/" + receipt.relative_path());
+  EXPECT_THROW(read(true), std::invalid_argument);
+  policy->set_task_sha256(admitted);
+  policy->set_selection_sha256(std::string(32, 'b'));
+  EXPECT_THROW(read(false), std::invalid_argument);
+  policy->clear_metadata_request_sha256();
+  EXPECT_EQ(read(false).bucket, "bucket");
+  policy->set_exact_contributors(2);
+  EXPECT_THROW(read(false), std::invalid_argument);
+  policy->set_exact_contributors(1);
+  policy->set_exact_residual(true);
+  EXPECT_THROW(read(false), std::invalid_argument);
+  policy->set_exact_residual(false);
+  policy->clear_server_side_encryption();
+  EXPECT_THROW(read(false), std::invalid_argument);
+  policy->set_server_side_encryption(OrdinaryOssWritePolicy::AES256);
+  original->set_version_id("null");
+  EXPECT_THROW(read(false), std::invalid_argument);
+  original->set_version_id("original");
+  storage.mutable_qualified_lance_oss_selected_read();
+  EXPECT_THROW(read(false), std::invalid_argument);
+}
+
 TEST(ExactObjectRouteTest, PreservesArtifactRootIdentityAcrossQualifiedAddressingModes) {
   ObjectStoreExecutionBinding storage;
   *storage.mutable_catalog() = fixture::qualifiedOss().catalog();

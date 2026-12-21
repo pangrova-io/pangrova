@@ -122,6 +122,9 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         assertThat(wire.currentObjects()).isEmpty();
         processes.enrollPaimonCompaction("lake", report);
         var keys = new java.util.HashMap<String, List<Long>>();
+        var payloads = new ArrayList<Long>();
+        long probe = 9L;
+        OriginalData replaced;
         PaimonScalarIndexAssertions.Publication accepted;
         PaimonRetainedPublication original;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
@@ -135,11 +138,27 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
             original = serving.select(KEY, OptionalLong.empty()).orElseThrow().publication();
             assertThat(original.snapshot()).isEqualTo(2);
             var data = verifyOriginal(serving, wire, stores, root, source, original, Snapshot.CommitKind.APPEND,
-                    table -> keys.putAll(PaimonScalarIndexAssertions.sdkKeys(table, original.snapshot())));
+                    table -> {
+                        keys.putAll(PaimonScalarIndexAssertions.sdkKeys(table, original.snapshot()));
+                        var builder = table.newReadBuilder();
+                        var plan = builder.newScan().plan();
+                        try (var rows = builder.newRead().createReader(plan).toCloseableIterator()) {
+                            while (rows.hasNext()) {
+                                var row = rows.next();
+                                if (row.getLong(0) == probe) payloads.add(row.getLong(1));
+                            }
+                        }
+                    });
+            assertThat(payloads).containsExactly(90L);
             assertThat(data).hasSize(4);
             assertThat(keys.values().stream().flatMap(List::stream).sorted().toList())
                     .isEqualTo(java.util.stream.LongStream.rangeClosed(1, 32).boxed().toList());
-            var replaced = data.get(0);
+            // Replace exactly the matching file, so a successful query must read the retained version.
+            var matches = keys.entrySet().stream().filter(entry -> entry.getValue().contains(probe)).toList();
+            assertThat(matches).hasSize(1);
+            var uri = original.root().scope().tableRoot() + "/" + matches.get(0).getKey();
+            replaced = data.stream().filter(file -> uri.equals(WAREHOUSE + "/" + file.path()))
+                    .findFirst().orElseThrow();
             var replacement = stores.accessor(source.profile()).put(source, replaced.path(),
                     new ByteArrayInputStream(new byte[]{1}), 1, null);
             assertThat(replacement.immutableVersionId()).isNotBlank().isNotEqualTo(replaced.version());
@@ -179,6 +198,11 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
                     PaimonScalarIndexAssertions.verifyBtree(artifact, input.readAllBytes(), keys.get(entry.getKey()));
                 }
             }
+            var artifacts = reopened.files().values().stream().map(PaimonScalarIndexAssertions.Artifact::revision)
+                    .toList();
+            ScalarIndexReadAssertions.replaceIndexHeads(stores, indexes, artifacts);
+            ScalarIndexReadAssertions.requireOssRead(processes, sql, wire, artifacts, source.key(replaced.path()),
+                    replaced.version(), "payload", probe, payloads.get(0));
             sql.execute("DROP INDEX idx_append_id ON lake.db.docs");
             visible(sql, false);
         }

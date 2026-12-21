@@ -73,6 +73,16 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
         assertThat(release.producer().worker()).isSameAs(producer);
         assertThat(release.observer().worker()).isSameAs(observer);
         assertThat(release.segmentCount()).isEqualTo(1);
+        var ossObserver = new TrustedScalarIndexCoordinatorRelease.WorkerRole(observer,
+                signed(root, observer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE,
+                        Set.of("LANCE15:OSS:STABLE_ID:BTREE:scalar-observe")));
+        assertThatThrownBy(() -> new TrustedScalarIndexCoordinatorRelease(build, ossObserver))
+                .isInstanceOf(IllegalArgumentException.class);
+        var ossBuild = new TrustedScalarIndexCoordinatorRelease.WorkerRole(producer,
+                signed(root, producer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
+                        Set.of("LANCE15:OSS:STABLE_ID:BTREE:scalar-build")));
+        assertThat(new TrustedScalarIndexCoordinatorRelease(ossBuild, ossObserver).provider())
+                .isEqualTo(org.pangrova.common.enums.StorageType.OSS);
         var dualBuild = new TrustedScalarIndexCoordinatorRelease.WorkerRole(producer,
                 signed(root, producer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
                         Set.of("LANCE15:S3:STABLE_ID:BTREE_TWO:scalar-build")));
@@ -104,7 +114,7 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
         var vector = new TrustedScalarIndexCoordinatorRelease.WorkerRole(producer,
                 signed(root, producer, TrustedReleaseRole.OFFICIAL_INDEX_BUILD, Set.of(VECTOR)));
         assertThatThrownBy(() -> new TrustedScalarIndexCoordinatorRelease(vector, observe))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exact S3 B-tree");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exact B-tree publication role");
     }
 
     @Test
@@ -118,6 +128,16 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
         var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                 reader.workerId(), reader.workerExecutionIdentity().toProto(), reader.capabilityInventory());
         assertThat(role.matchesTarget(target, reader)).isTrue();
+        var ossReader = new TrustedScalarIndexCoordinatorRelease.WorkerRole(reader,
+                signed(root, reader, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
+                        Set.of("LANCE15:OSS:STABLE_ID:BTREE:EQUALITY:" + reader.workerId())));
+        var oss = new TrustedScalarIndexCoordinatorRelease.SelectedRead(ossReader,
+                (query, key, snapshot, predicate) -> Optional.empty());
+        var ossTarget = new ScalarReadTarget(reader.workerId(), reader.workerExecutionIdentity().toProto(),
+                reader.capabilityInventory(), NativeScalarIndexReadProfile.OSS_SINGLE);
+        assertThat(oss.matchesTarget(ossTarget, reader)).isTrue();
+        assertThat(oss.matchesTarget(target, reader)).isFalse();
+        assertThat(role.matchesTarget(ossTarget, reader)).isFalse();
         var dualReader = new TrustedScalarIndexCoordinatorRelease.WorkerRole(reader,
                 signed(root, reader, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
                         Set.of("LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO:" + reader.workerId())));

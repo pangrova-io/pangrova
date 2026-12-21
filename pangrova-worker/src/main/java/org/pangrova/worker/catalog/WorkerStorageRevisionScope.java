@@ -40,7 +40,7 @@ public final class WorkerStorageRevisionScope {
                 || !source.getTenantId().equals(storage.getTenantId())
                 || source.getExactRevisionScopeSha256().size() != 32
                 || storage.hasQualifiedLanceOssBlobRead() || storage.hasQualifiedLanceOssBlobWrite()
-                || storage.hasQualifiedLanceOssSelectedRead()
+                || storage.hasQualifiedLanceOssSelectedRead() || storage.hasQualifiedManagedOssParquetRead()
                 || !ordinaryScope(source.getDatasetUri(), storage).equals(source.getExactRevisionScopeSha256())) {
             throw new SecurityException("Original Lance maintenance source differs from its admitted provider scope");
         }
@@ -105,7 +105,7 @@ public final class WorkerStorageRevisionScope {
         ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
         if (!ArtifactStorageAuthorityContract.isOssCandidate(authority)
                 || !authority.getCatalog().equals(storage.getCatalog()) || !storage.hasOss()
-                || storage.hasS3() || storage.getTenantId().isBlank()) {
+                || !NativeStorageScopeResolver.isUnqualifiedRoute(storage) || storage.getTenantId().isBlank()) {
             throw new SecurityException("Qualified artifact scope differs from its admitted OSS deployment");
         }
         requireExactOssArtifactRoute(authority, storage);
@@ -118,13 +118,7 @@ public final class WorkerStorageRevisionScope {
                 .orElseThrow(() -> new IllegalArgumentException("Native index requires a versioned provider"));
         if (tenant == null || tenant.isBlank() || !tenant.equals(storage.getTenantId())
                 || !authority.getCatalog().equals(storage.getCatalog())
-                || storage.hasQualifiedLanceOssBlobRead() || storage.hasQualifiedLanceOssBlobWrite()
-                || storage.hasQualifiedLanceOssSelectedRead() || storage.hasOrdinaryOssWritePolicy()
-                || storage.hasQualifiedLanceScalarRead() || storage.hasQualifiedLanceOfficialIndexRead()
-                || storage.hasQualifiedLanceRealtimeHistoryRead() || storage.hasQualifiedPaimonOssLogicalRead()
-                || storage.hasQualifiedIcebergEqualityRead() || storage.hasQualifiedNativeIndexOutput()
-                || storage.getQualifiedNativeIndexReadsCount() != 0
-                || !storage.getUnknownFields().asMap().isEmpty()
+                || !NativeStorageScopeResolver.isUnqualifiedRoute(storage)
                 || storage.hasS3() != (provider == StorageType.S3)
                 || storage.hasOss() != (provider == StorageType.OSS)
                 || authority.getExactRevisionScopeSha256().size() != 32) {
@@ -174,17 +168,40 @@ public final class WorkerStorageRevisionScope {
             }
             return;
         }
+        boolean oss = ExactSourceReadContract.isManagedOssParquetRead(split);
         if (kind != TaskKind.TASK_KIND_READ || !split.getCatalog().equals(storage.getCatalog())
-                || !storage.hasS3() || storage.hasOss()) {
-            throw new SecurityException("Scalar index requires the original read task and S3 deployment");
+                || storage.hasOss() != oss || storage.hasS3() == oss
+                || storage.hasQualifiedManagedOssParquetRead() != oss || storage.hasOrdinaryOssWritePolicy()) {
+            throw new SecurityException("Scalar index requires the original read task and provider deployment");
         }
         ExactSourceReadContract.require(split);
         for (var hint : split.getFileDetail().getIndexEvalHintsList()) {
             NativeStorageScopeResolver.requireLocation(storage, hint.getIndexRootUri());
             var scope = hint.getOriginalRevision().getScopeSha256();
-            requireQualifiedS3(scope, storage);
-            verify(scope, location("scalar-index", hint.getIndexRootUri(), storage, Map.of()));
+            var route = oss ? scalarOssRoute(split, storage, hint.getIndexRootUri())
+                    : location("scalar-index", hint.getIndexRootUri(), storage, Map.of());
+            verify(scope, route);
         }
+    }
+
+    private static ObjectLocation scalarOssRoute(DataSplit split, ObjectStoreExecutionBinding storage, String root) {
+        var read = storage.getQualifiedManagedOssParquetRead();
+        var settings = storage.getOss();
+        boolean keyValid = switch (read.getServerSideEncryption()) {
+            case AES256 -> read.getKmsKeyId().isEmpty();
+            case KMS -> !read.getKmsKeyId().isBlank();
+            default -> false;
+        };
+        if (!keyValid || !settings.getTlsEnabled() || read.getTaskSha256().size() != 32
+                || !read.getScopeSha256().equals(split.getExactSourceRevision().getScopeSha256())) {
+            throw new SecurityException("OSS scalar index differs from its original read scope");
+        }
+        var mode = CatalogStorageRoutingContract.ossAddressing(settings);
+        var options = Map.of("path-style-access", Boolean.toString(mode.pathStyle()),
+                StorageAddressingMode.OPTION, mode.literal(), "sse-type", read.getServerSideEncryption().name(),
+                "sse-kms-key-id", read.getKmsKeyId());
+        return ObjectLocation.forRoot("scalar-index", StorageType.OSS, root,
+                settings.getEndpoint().replaceAll("/+$", ""), settings.getRegion(), Map.of(), options);
     }
 
     /** Private source-file qualification uses the same pure route, never a new provider client or latest HEAD. */
@@ -329,7 +346,8 @@ public final class WorkerStorageRevisionScope {
         if (!ArtifactStorageAuthorityContract.isOssCandidate(authority)
                 || !authority.getCatalog().equals(storage.getCatalog())
                 || !storage.hasOss() || !storage.hasQualifiedLanceOssBlobWrite()
-                || storage.hasOrdinaryOssWritePolicy() || storage.hasQualifiedLanceOssBlobRead()) {
+                || storage.hasOrdinaryOssWritePolicy() || storage.hasQualifiedLanceOssBlobRead()
+                || storage.hasQualifiedManagedOssParquetRead()) {
             throw new IllegalArgumentException("Original OSS Blob input requires its separate authorized scope");
         }
         var oss = storage.getOss();

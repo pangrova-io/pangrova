@@ -68,10 +68,7 @@ public final class NativePaimonOssLogicalReadQualification {
     }
 
     private static void requireReadOnly(ObjectStoreExecutionBinding storage) {
-        if (!storage.hasOss() || storage.hasS3() || storage.hasOrdinaryOssWritePolicy()
-                || storage.hasQualifiedLanceScalarRead() || storage.hasQualifiedLanceOfficialIndexRead()
-                || storage.hasQualifiedLanceOssBlobRead() || storage.hasQualifiedLanceOssBlobWrite()
-                || storage.hasQualifiedLanceRealtimeHistoryRead() || storage.hasQualifiedPaimonOssLogicalRead()) {
+        if (!storage.hasOss() || !NativeStorageScopeResolver.isUnqualifiedRoute(storage)) {
             throw new IllegalArgumentException("Original Paimon OSS logical read requires its own readonly scope");
         }
     }

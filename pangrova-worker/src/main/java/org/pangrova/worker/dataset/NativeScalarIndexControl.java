@@ -19,7 +19,6 @@ import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.pangrova.worker.catalog.CatalogControlLease;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
-import org.pangrova.worker.catalog.WorkerStorageRevisionScope;
 import org.pangrova.worker.exception.ControlAdmissionRejectedException;
 import org.pangrova.worker.exception.ControlDeadlineExceededException;
 import org.pangrova.worker.jni.NativeRuntime;
@@ -27,7 +26,6 @@ import org.pangrova.worker.memory.AllocationListener;
 import org.pangrova.worker.task.TaskManager;
 
 import java.util.Objects;
-import java.util.Optional;
 
 /** Private, independently enrolled scalar stage control. Never installed by default. */
 @Internal
@@ -229,17 +227,12 @@ public final class NativeScalarIndexControl implements AutoCloseable {
     }
 
     private Held acquire(LanceScalarIndexPrepareRequest original, long requested) {
-        var lease = catalogs.leaseControl(original.getCatalog(), original.getSecurity(), Optional.empty());
+        var lease = catalogs.leaseScalarIndex(original);
         long granted = 0;
         boolean acquired = false;
         try {
             String root = original.getAcceptedSource().getDatasetUri();
             lease.requireDatasetLocation(root);
-            if (!lease.storageBinding().hasS3() || lease.storageBinding().hasOss()
-                    || original.getAcceptedSource().getExactRevisionScopeSha256().size() != 32) {
-                throw new IllegalArgumentException("Original scalar storage must have its exact S3 revision scope");
-            }
-            WorkerStorageRevisionScope.requireSourceSnapshot(original.getAcceptedSource(), lease.storageBinding());
             lease.requireDatasetLocation(root + "/" + original.getExactReceipts().getManifest().getRelativePath());
             for (var object : original.getExactReceipts().getObjectsList()) {
                 lease.requireDatasetLocation(root + "/" + object.getRelativePath());

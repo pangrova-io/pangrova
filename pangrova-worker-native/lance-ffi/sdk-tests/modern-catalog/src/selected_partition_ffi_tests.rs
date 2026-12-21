@@ -315,8 +315,19 @@ fn output(reader: *mut LanceCSelectedPartition) -> Option<RecordBatch> {
 #[cfg(not(feature = "native-owner-fixtures"))]
 #[test]
 fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
+    check_single_scalar_index_read(ROOT, Provider::S3);
+}
+
+#[cfg(not(feature = "native-owner-fixtures"))]
+#[test]
+fn actual_host_oss_scalar_index_c_abi_projects_original_stable_rows() {
+    check_single_scalar_index_read("oss://bucket/warehouse/table.lance", Provider::Oss);
+}
+
+#[cfg(not(feature = "native-owner-fixtures"))]
+fn check_single_scalar_index_read(uri: &str, provider: Provider) {
     // Positive local fixture only: actual official SDK data + index bytes from
-    // its historical stable table. No production S3 provider or catalog proof.
+    // its historical stable table. No production transport or catalog proof.
     let root = PathBuf::from(std::env::var("PANGROVA_LANCE_PARTITION_FIXTURE_ROOT").unwrap())
         .join("stable-btree");
     let inventory: serde_json::Value = serde_json::from_slice(
@@ -363,20 +374,25 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
         let sdk = LanceStore::memory();
         write_manifest_file_to_path(&sdk, &mut manifest, Some(indices), &path, None).await.unwrap();
         let manifest_bytes: Arc<[u8]> = sdk.read_one_all(&path).await.unwrap().to_vec().into();
-        let manifest_receipt = receipt(&relative, &manifest_bytes);
+        let original_receipt = |path: &str, bytes: &[u8]| {
+            let mut object = receipt(path, bytes);
+            object.revision.as_mut().unwrap().provider = provider as i32;
+            object
+        };
+        let manifest_receipt = original_receipt(&relative, &manifest_bytes);
         let mut data = vec![manifest_bytes];
         let objects = original.into_iter().map(|(relative, bytes)| {
-            let exact = receipt(&relative, &bytes);
+            let exact = original_receipt(&relative, &bytes);
             data.push(bytes);
             exact
         }).collect::<Vec<_>>();
         let membership_sha = Checksum { algorithm: Algorithm::Sha256 as i32,
-            digest: membership_digest(ROOT, &SCOPE, &objects).unwrap().to_vec() };
+            digest: membership_digest(uri, &SCOPE, &objects).unwrap().to_vec() };
         let accepted = AcceptedSourceSnapshotRef {
             catalog: Some(CatalogExecutionBinding { catalog_name: "lake".into(), connector_provider: "lance".into(),
                 catalog_incarnation_id: "ordinary-fixture".into(), catalog_revision: 1,
                 configuration_fingerprint: Some(checksum(b"local-fixture")) }),
-            table_id: "fixture-table".into(), table_generation: 1, tenant_id: "fixture".into(), dataset_uri: ROOT.into(),
+            table_id: "fixture-table".into(), table_generation: 1, tenant_id: "fixture".into(), dataset_uri: uri.into(),
             version: manifest.version, manifest_relative_path: relative, manifest_sha256: manifest_receipt.content_sha256.clone(),
             physical_schema_sha256: Some(physical_schema_sha256), size_bytes: data[0].len() as u64,
             naming_scheme: "V2".into(), membership_id: membership, accepted_origin_catalog_revision: 1,
@@ -392,7 +408,7 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
     let mut metadata_owner = callbacks(&data[..1], &closed);
     let manifest_only = LancePartitionReadReceipts { manifest: receipts.manifest.clone(),
         selected_membership_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32,
-            digest: membership_digest(ROOT, &SCOPE, &[]).unwrap().to_vec() }),
+            digest: membership_digest(uri, &SCOPE, &[]).unwrap().to_vec() }),
         complete_data_objects: receipts.complete_data_objects,
         complete_membership_sha256: receipts.complete_membership_sha256.clone(),
         objects: Vec::new(), physical_projection: Vec::new() };
@@ -755,7 +771,7 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
     }
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 46);
+    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 47);
     let task = lance_ffi_selected_read_task_open(now + 60_000, 1_048_576, METADATA_BUDGET,
         MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());

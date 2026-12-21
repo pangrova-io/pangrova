@@ -55,6 +55,15 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private final NativeOperationLifetime globalOperations = new NativeOperationLifetime();
 
     private volatile org.pangrova.worker.catalog.NativeIndexWriteQualification nativeIndexWrite;
+    private volatile org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner managedOssReadOwner;
+
+    /** Borrow the same live execution fences as the task manager that admits this Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installManagedOssReadOwner(
+            org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
+        if (managedOssReadOwner != null) throw new IllegalStateException("Managed OSS read owner already installed");
+        managedOssReadOwner = java.util.Objects.requireNonNull(owner);
+    }
 
     @org.pangrova.common.api.annotation.Internal
     public synchronized void installNativeIndexWrite(
@@ -293,6 +302,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private TaskRequest prepareLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
+        if (request.getSplitsList().stream().anyMatch(
+                org.pangrova.protocol.source.ExactSourceReadContract::isManagedOssParquetRead)) {
+            return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedOssRead(
+                    request, catalogRuntime, managedOssReadOwner);
+        }
         if (request.getSplitsList().stream().anyMatch(split ->
                 split.getFileDetail().getScanPartition().hasExternalLance())) {
             return java.util.Optional.ofNullable(externalLanceRead).orElseThrow(() ->

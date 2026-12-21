@@ -110,6 +110,9 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
                 Optional.of(scan), Optional.of(fixture.authority()));
         var actor = session(pinned.tenantId(), pinned.catalog(), pinned.table().schema());
         var metadata = connector.getMetadata(actor);
+        assertThat(metadata.getTableMetadata(actor, historical.table()).columns())
+                .containsExactlyElementsOf(historical.table().columns().stream().map(LanceColumn::name).toList());
+        assertThat(calls).hasValue(0);
         var selected = metadata.bindRead(actor, historical.table());
         assertThat(selected.statistics().sourceWorkUnits()).isEqualTo(43);
         assertThat(metadata.retainedSnapshotUses(actor, selected)).containsExactly(

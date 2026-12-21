@@ -152,7 +152,8 @@ record LancePublishedSchemaAlter(LanceCatalogStore store, NativeDatasetControlPl
     }
 
     private NativeDatasetOriginalSchema fields(LanceCatalogStore.Snapshot base) {
-        var schema = control.schemaEvolutionFields(session, base.reference(), SplitPlanningBudget.standard());
+        var schema = control.schemaEvolutionFields(session, base.reference(), SplitPlanningBudget.standard(),
+                selected.columns().stream().map(LanceColumn::name).collect(Collectors.toUnmodifiableSet()));
         if (!schema.fields().stream().map(NativeDatasetOriginalField::name).toList()
                 .equals(selected.columns().stream().map(LanceColumn::name).toList())) {
             throw new IllegalStateException("Original SDK fields differ from the accepted declaration");

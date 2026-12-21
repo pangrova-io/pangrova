@@ -240,7 +240,7 @@ class ExactSourceReadContractTest {
         }
         var oss = ExactSourceReadContract.attachIceberg(split(URI.replace("s3:", "oss:")),
                 revision(StorageType.OSS, "original"), root.replace("s3:", "oss:"));
-        assertThat(ExactSourceReadContract.indexPruningFilePaths(oss)).isEmpty();
+        assertThat(ExactSourceReadContract.indexPruningFilePaths(oss)).containsExactly(oss.getOpaqueLocation());
         assertThatThrownBy(() -> ExactSourceReadContract.require(withIndex(oss, hint)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> DataSplitProtoCodec.requireStableSplitId(withIndex(split(URI), hint)))
@@ -255,15 +255,52 @@ class ExactSourceReadContractTest {
         return data.toBuilder().setFileDetail(data.getFileDetail().toBuilder().addIndexEvalHints(hint)).build();
     }
 
+    @Test
+    void managedOssHintsRequireOneOriginalPublicationAndAnAdmittedRead() {
+        var data = URI.replace("s3:", "oss:");
+        var receipt = revision(StorageType.OSS, "original");
+        var exact = ExactSourceReadContract.attachIceberg(split(data), receipt, "oss://bucket/warehouse");
+        var hint = acceptedIndex(StorageType.OSS, data, "oss://bucket/");
+        var selected = withIndex(exact, hint);
+        assertThat(ExactSourceReadContract.require(selected)).isEqualTo(receipt);
+        assertThat(DataSplitProtoCodec.requireStableSplitId(selected)).isEqualTo(exact.getSplitId());
+        var request = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ, new byte[]{1})
+                .addSplits(selected);
+        request.getResourceGrantBuilder().setObjectStoreReadBytes(2 * SIZE).setNativeMemoryBytes(4096);
+        request.getSecurityBuilder().setTenantId("tenant").setPrincipal("reader");
+        CanonicalTaskRequests.requireTaskReadersSupported(request.build());
+        assertThat(CanonicalTaskRequests.requiresOriginalWorkerPlacement(request.build())).isTrue();
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(selected))
+                .isInstanceOf(IllegalArgumentException.class);
+        var other = ExactSourceReadContract.attachIceberg(split(URI), revision(StorageType.S3, "original"),
+                "s3://bucket/warehouse");
+        for (var invalid : List.of(request.clone().addSplits(other), request.clone().addSplits(exact),
+                request.clone().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT),
+                request.clone().setTaskKind(TaskKind.TASK_KIND_WRITE), request.clone().clearResourceGrant(),
+                request.clone().clearSecurity(), request.clone().setSourceManifestSha256(ByteString.copyFromUtf8("x")))) {
+            assertThatThrownBy(() -> CanonicalTaskRequests.requireTaskReadersSupported(invalid.build()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var s3Revision = acceptedIndex().getOriginalRevision();
+        var crossed = hint.toBuilder().setOriginalRevision(s3Revision.toBuilder()
+                .setObjectKey(hint.getOriginalRevision().getObjectKey())).build();
+        assertThatThrownBy(() -> ExactSourceReadContract.require(withIndex(exact, crossed)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static IndexEvalHintDetail acceptedIndex() {
+        return acceptedIndex(StorageType.S3, URI, "s3://bucket/");
+    }
+
+    private static IndexEvalHintDetail acceptedIndex(StorageType provider, String data, String root) {
         var index = "1eb51c6f-76ef-42a6-9288-68c59af0ef6d";
         var key = "warehouse/indexes/v3/lake/db/records/" + index + "/g0/e6d8e704-c064-42dc-acf8-1bc68ea85211/"
-                + org.pangrova.common.crypto.Sha256Digests.sha256Hex(URI).substring(0, 32) + ".idx";
-        var artifact = new ExactObjectRevision(StorageType.S3, "b".repeat(64), key, "idx-v1", 123);
+                + org.pangrova.common.crypto.Sha256Digests.sha256Hex(data).substring(0, 32) + ".idx";
+        var artifact = new ExactObjectRevision(provider, "b".repeat(64), key, "idx-v1", 123);
         var hint = IndexEvalHintDetail.newBuilder().setIndexId(index).setIndexType("BTREE").setGeneration(2)
-                .setIndexFilePath("s3://bucket/" + key).setIndexRootUri("s3://bucket/warehouse/indexes")
+                .setIndexFilePath(root + key).setIndexRootUri(root + "warehouse/indexes")
                 .setOriginalRevision(ObjectRevisionCodec.encode(artifact)).setIndexSizeBytes(artifact.sizeBytes())
-                .setIndexSha256(ByteString.copyFrom(new byte[32])).setDataFilePath(URI);
+                .setIndexSha256(ByteString.copyFrom(new byte[32])).setDataFilePath(data);
         hint.getPredicateBuilder().setColumn("id").getEqualToBuilder().getValueBuilder().setInt64Value(7);
         return hint.build();
     }

@@ -2181,8 +2181,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
-    /** Only inline row deletion may use the ordinary OSS parent. Never borrow Blob or external owners. */
-    private <T> T rowDeletionTransaction(String executionId, SourceSnapshot selected, ExecutionAnchor expected,
+    /** Row deletion and reserved scalar indexing require the original DATA-only OSS parent. */
+    private <T> T dataMutationTransaction(String executionId, SourceSnapshot selected, ExecutionAnchor expected,
             SqlOperation<T> operation) {
         if (!selected.table().datasetUri().startsWith("oss://")) {
             return sourceMutationTransaction(executionId, selected, expected, operation);
@@ -2192,7 +2192,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var original = exactSnapshot(connection, base, true);
             requireBase(original.table(), base);
             if (original.table().rows() != base.rows() || !sameReference(original.reference(), selected.reference())) {
-                throw new IllegalStateException("OSS row deletion differs from the exact accepted base");
+                throw new IllegalStateException("OSS mutation differs from the exact accepted base");
             }
             JdbcSourceExactClosures.requireOrdinaryOssParent(connection, original.reference());
             return null;
@@ -2201,7 +2201,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private void requireCurrentRowBase(Connection connection, SourceSnapshot selected) throws SQLException {
         if (selected.table().datasetUri().startsWith("oss://")) {
-            // rowDeletionTransaction has already reopened the exact immutable base under the locked head.
+            // dataMutationTransaction has already reopened the exact immutable base under the locked head.
             requireBase(head(connection, selected.table().key(), true), selected.table());
         } else {
             requireCurrentMutationBase(connection, selected);
@@ -2212,7 +2212,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             Request request, String workerEndpoint, byte[] authorizationScope) {
         request.requireRow(intent);
         var expected = currentOwner.apply(intent.executionId());
-        return rowDeletionTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return dataMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var previous = reopenRowDeletion(connection, intent, expected);
             if (previous.isPresent()) {
                 var stored = previous.orElseThrow();
@@ -2241,7 +2241,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public Optional<Issuance> reopenRow(SourceRowDeletionIntent intent) {
         var expected = currentOwner.apply(intent.executionId());
-        return rowDeletionTransaction(intent.executionId(), intent.base(), expected, connection ->
+        return dataMutationTransaction(intent.executionId(), intent.base(), expected, connection ->
                 reopenRowDeletion(connection, intent, expected)
                         .map(JdbcSourceMutationPreparations.RowDeletionStored::issued));
     }
@@ -2250,7 +2250,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public Optional<SourceRowDeletionIntent> reopenRowDeletionIntent(String executionId, SourceSnapshot base,
             String principal, byte[] originalAuthorizationScope) {
         var expected = currentOwner.apply(executionId);
-        return rowDeletionTransaction(executionId, base, expected, connection -> {
+        return dataMutationTransaction(executionId, base, expected, connection -> {
             guard.requireRowDeletionAuthority(connection, principal, base.table().key(), originalAuthorizationScope);
             var intent = JdbcSourceMutationIntents.reopenRows(connection, executionId, base, expected);
             if (intent.isEmpty()) return Optional.empty();
@@ -2269,7 +2269,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             Issuance issued, Response result) {
         issued.request().requireResponse(result);
         var expected = currentOwner.apply(intent.executionId());
-        return rowDeletionTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return dataMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var original = requireOriginalRowDeletion(connection, intent, expected, issued);
             if (original.joined().isPresent()) {
                 if (!original.joined().orElseThrow().same(result)) {
@@ -2418,7 +2418,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             Issuance issued,
             SourceMutationOutput output, SqlOperation<T> operation) {
         var expected = currentOwner.apply(intent.executionId());
-        return rowDeletionTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return dataMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var original = requireOriginalRowDeletion(connection, intent, expected, issued);
             if (!original.expectedRowOutput(output.kind()).equals(output)) {
                 throw new IllegalArgumentException("Mutation output differs from the durable original candidate");
@@ -2492,7 +2492,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public SourceSnapshot adoptRowDeletion(SourceRowDeletionIntent intent, Issuance issued,
             QualifiedObservation observation) {
         var expected = currentOwner.apply(intent.executionId());
-        return rowDeletionTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return dataMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var original = requireOriginalRowDeletion(connection, intent, expected, issued);
             var reservation = original.reservation();
             observation.requireOriginal(original);
@@ -2565,6 +2565,53 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return prepared;
     }
 
+    private static void requireScalarLayout(LanceScalarIndexProposal proposal) {
+        if (proposal.source().table().datasetUri().startsWith("oss://")
+                && (proposal.kind() != org.pangrova.connector.api.enums.SourceScalarIndexKind.BTREE
+                    || proposal.segmentCount() != 1 || !proposal.sdkFragments().isEmpty()
+                    || proposal.sdkResidual().isPresent())) {
+            throw new IllegalArgumentException("OSS requires the original single-segment reserved BTree");
+        }
+    }
+
+    private <T> T scalarMutationTransaction(LanceScalarIndexProposal proposal, ExecutionAnchor owner,
+            SqlOperation<T> operation) {
+        requireScalarLayout(proposal);
+        return dataMutationTransaction(proposal.executionId(), proposal.source(), owner, operation);
+    }
+
+    private Optional<SourceSnapshot> scalarFingerprint(Connection connection, SourceTableState table, String id)
+            throws SQLException {
+        if (!table.datasetUri().startsWith("oss://")) return byFingerprint(connection, table, id);
+        var selected = retainedFingerprint(connection, table, id);
+        if (selected.isPresent()) {
+            var source = selected.orElseThrow();
+            requireStableIncarnation(source.table(), table);
+            requireOriginalOrdinaryClosureRead(connection, source.reference());
+        }
+        return selected;
+    }
+
+    @Override public void requireIndexSchemaProof(LanceScalarIndexCommandProof.Schema proof) {
+        var reference = proof.source();
+        if (!deployment.equals(reference.deployment())) throw new SecurityException("Scalar schema deployment changed");
+        String execution = proof.request().getOriginalOssSelectedOwner().getExecutionId();
+        var owner = currentOwner.apply(execution);
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            requireIndexLease(proof.lease(), owner);
+            guard.requireCatalog(connection, reference.tenant());
+            var current = requireCurrentOssMutationTarget(connection, reference);
+            guard.requireScalarIndexAuthority(connection, proof.request().getSecurity().getPrincipal(),
+                    current.table().key(), proof.request().getOriginalSchemaAuthorizationScope().toByteArray());
+            var closure = JdbcSourceExactClosures.accepted(connection, reference).orElseThrow();
+            proof.requireClosure(closure);
+            requireExecutionOwner(connection, owner);
+            return null;
+        });
+    }
+
     @Override public void requireIndexCommandProof(LanceScalarIndexCommandProof proof) {
         var reference = proof.source();
         if (!deployment.equals(reference.deployment())) {
@@ -2580,10 +2627,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     reference);
             var target = intent.target();
             requireStableIncarnation(head(connection, target.key(), true), target);
-            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
-            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
-                    reference.exactRevisionScopeSha256());
-            var source = byFingerprint(connection, target, reference.membershipId()).orElseThrow();
+            var source = scalarFingerprint(connection, target, reference.membershipId()).orElseThrow();
+            if (reference.datasetUri().startsWith("oss://")) {
+                JdbcSourceExactClosures.requireOrdinaryOssParent(connection, source.reference());
+            } else {
+                JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+                JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
+                        reference.exactRevisionScopeSha256());
+            }
             if (!sameReference(source.reference(), reference)) {
                 throw new IllegalStateException("Scalar index command differs from its original accepted source");
             }
@@ -2595,7 +2646,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var original = reopenIndex(connection, exact, owner).orElseThrow().issued();
             proof.requireOriginal(original);
             if (proof.operation() != LanceIndexCommandOperation.RETIRE) {
-                requireCurrentMutationBase(connection, source);
+                requireCurrentRowBase(connection, source);
             }
             requireIndexStageProof(connection, owner, original, proof);
             requireExecutionOwner(connection, owner);
@@ -2645,7 +2696,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 var observation = JdbcSourceMutationPreparations.readIndexObservation(connection, original,
                         verifiedIndex(connection, original)).orElseThrow();
                 proof.requireRetirement(observation);
-                var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint())
+                var accepted = scalarFingerprint(connection, reservation.base(), reservation.fingerprint())
                         .orElseThrow();
                 if (accepted.reference().version() != original.request().proposal().target().version()) {
                     throw new IllegalStateException("Original scalar index retirement lacks accepted publication");
@@ -2701,7 +2752,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             String endpoint, byte[] authorizationScope) {
         var proposal = request.proposal();
         var owner = currentOwner.apply(proposal.executionId());
-        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection -> {
+        return scalarMutationTransaction(proposal, owner, connection -> {
             var prior = reopenIndex(connection, proposal, owner);
             if (prior.isPresent()) {
                 var original = prior.orElseThrow();
@@ -2715,7 +2766,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireIndexLease(request.lease(), owner);
             guard.requireScalarIndexAuthority(connection, proposal.principal(), proposal.source().table().key(),
                     authorizationScope);
-            requireCurrentMutationBase(connection, proposal.source());
+            requireCurrentRowBase(connection, proposal.source());
             requireIndexSource(connection, proposal);
             JdbcSourceMutationIntents.record(connection, proposal, owner);
             var reservation = request.reservation();
@@ -2730,13 +2781,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public Optional<LanceScalarIndexAuthority.Issued> reopenIndex(LanceScalarIndexProposal proposal) {
         var owner = currentOwner.apply(proposal.executionId());
-        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection ->
+        return scalarMutationTransaction(proposal, owner, connection ->
                 reopenIndex(connection, proposal, owner).map(JdbcSourceMutationPreparations.IndexStored::issued));
     }
 
     @Override public Optional<LanceScalarIndexAuthority.Issued> reopenIssuedIndex(LanceScalarIndexProposal proposal) {
         var owner = currentOwner.apply(proposal.executionId());
-        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection -> {
+        return scalarMutationTransaction(proposal, owner, connection -> {
             var exact = JdbcSourceMutationPreparations.reopenIndexLayout(connection, proposal);
             if (exact.isEmpty()) return Optional.empty();
             return Optional.of(reopenIndex(connection, exact.orElseThrow(), owner).orElseThrow().issued());
@@ -2748,6 +2799,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         if (JdbcSourceMutationPreparations.fingerprint(connection, proposal.executionId()).isEmpty()) {
             return Optional.empty();
         }
+        requireScalarLayout(proposal);
         JdbcSourceMutationIntents.requireRecorded(connection, proposal, owner);
         var stored = JdbcSourceMutationPreparations.readIndex(connection, proposal).orElseThrow();
         guard.requireScalarIndexAuthority(connection, proposal.principal(), proposal.source().table().key(),
@@ -2792,7 +2844,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             IndexOperation<T> operation) {
         var proposal = issued.request().proposal();
         var owner = currentOwner.apply(proposal.executionId());
-        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection ->
+        return scalarMutationTransaction(proposal, owner, connection ->
                 operation.execute(connection, requireOriginalIndex(connection, issued, owner), owner));
     }
 
@@ -2813,7 +2865,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 return original;
             }
             requireIndexLease(original.request().lease(), owner);
-            requireCurrentMutationBase(connection, original.request().proposal().source());
+            requireCurrentRowBase(connection, original.request().proposal().source());
             JdbcSourceMutationPreparations.joinIndex(connection, original, result);
             return new LanceScalarIndexAuthority.Issued(original.request(), original.invocation(),
                     Optional.of(result), false);
@@ -2856,7 +2908,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private <T> T indexOutputs(LanceScalarIndexAuthority.Issued issued, IndexOutputOperation<T> operation) {
         return indexTransaction(issued, (connection, original, owner) -> {
-            requireCurrentMutationBase(connection, original.request().proposal().source());
+            requireCurrentRowBase(connection, original.request().proposal().source());
             return operation.execute(connection, original.joined().orElseThrow());
         });
     }
@@ -2889,7 +2941,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 return observed;
             }
             requireIndexLease(request.lease(), owner);
-            requireCurrentMutationBase(connection, original.request().proposal().source());
+            requireCurrentRowBase(connection, original.request().proposal().source());
             var reservation = original.request().reservation();
             var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, owner, 1,
                     reservation.manifestRelativePath(), endpoint, request.digest());
@@ -2934,7 +2986,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 return observation;
             }
             requireIndexLease(observation.request().lease(), owner);
-            requireCurrentMutationBase(connection, original.request().proposal().source());
+            requireCurrentRowBase(connection, original.request().proposal().source());
             JdbcSourceMutationPreparations.joinIndexObservation(connection, original, observation, result);
             return new LanceScalarIndexAuthority.ObservationIssued(observation.request(), observation.invocation(),
                     Optional.of(result), false);
@@ -2955,7 +3007,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     java.util.HexFormat.of().parseHex(verified.manifest().sha256()), next.schemaSha256(),
                     verified.manifest().revision().sizeBytes(), proposal.source().reference().namingScheme(),
                     reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
-            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            var accepted = scalarFingerprint(connection, reservation.base(), reservation.fingerprint());
             if (accepted.isPresent()) {
                 if (!sameReference(accepted.orElseThrow().reference(), reference)
                         || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())
@@ -2964,7 +3016,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 }
                 return accepted.orElseThrow();
             }
-            requireCurrentMutationBase(connection, proposal.source());
+            requireCurrentRowBase(connection, proposal.source());
             var prepared = registerIndexOutputs(connection, reservation, reference, original.joined().orElseThrow(),
                     next.rows());
             JdbcSourceMutationPreparations.retainIndexTransaction(connection, original, verified.transaction());
@@ -4406,8 +4458,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private Optional<ObservedIndexAdmission> pinObservedIndex(SourceTableKey key, AcceptedSourceSnapshot source,
             String field, String queryId, SnapshotPinOwner owner, String operation, int scalarSegments,
             boolean residual) {
+        boolean oss = source.datasetUri().startsWith("oss://");
         if (!source.deployment().equals(deployment) || !source.tenant().equals(key.tenant())
-                || !source.datasetUri().startsWith("s3://")) {
+                || !(source.datasetUri().startsWith("s3://") || (oss && "CREATE_SCALAR_INDEX".equals(operation)
+                    && scalarSegments == 1 && !residual))) {
             throw new IllegalArgumentException("Index selection differs from source deployment");
         }
         if (!owner.equals(new SnapshotPinOwner("index-read:" + queryId, 0, source.membershipId()))) {
@@ -4422,7 +4476,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 if (scalarSegments == 0) {
                     return pinRetainedOfficialIndex(connection, key, source, field, owner);
                 }
-                if (scalarSegments != 1 || residual) return Optional.empty();
+                if (oss || scalarSegments != 1 || residual) return Optional.empty();
                 var remapped = JdbcAcceptedLanceIndex.selectRemappedField(connection, key, source, field);
                 if (remapped.isEmpty()) return Optional.empty();
                 pinQualifiedIndex(connection, key, source, owner);
@@ -4501,17 +4555,36 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private void pinQualifiedIndex(Connection connection, SourceTableKey key, AcceptedSourceSnapshot source,
             SnapshotPinOwner owner) throws SQLException {
-        JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
-                new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, RetainedSourceSnapshotOperation.PIN),
-                SourceRetentionIdentity.from(source), retainedReads());
+        var hold = new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, RetainedSourceSnapshotOperation.PIN);
+        if (source.datasetUri().startsWith("oss://")) {
+            JdbcRetainedSourceSnapshotAuthority.byObservedOssBtree(connection, deployment, hold,
+                    SourceRetentionIdentity.from(source), ossIndexReads());
+        } else {
+            JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment, hold,
+                    SourceRetentionIdentity.from(source), retainedReads());
+        }
+    }
+
+    private JdbcRetainedSourceSnapshotAuthority.ReadAccess ossIndexReads() {
+        return new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
+                (connection, key) -> head(connection, key, false), this::mapSnapshot,
+                (connection, snapshot) -> requireOriginalOrdinaryClosureRead(connection, snapshot.reference()));
     }
 
     private SourceSnapshot retainedPublication(SourceTableKey key, SourceRetentionIdentity expected,
             SnapshotPinOwner owner, RetainedSourceSnapshotOperation operation) {
         return transaction(connection -> {
             guard.requireCatalog(connection, key.tenant());
-            return JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
-                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), expected,
+            var hold = new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation);
+            if (operation == RetainedSourceSnapshotOperation.VALIDATE && owner.indexId().startsWith("index-read:")
+                    && owner.generation() == 0 && expected.membershipId().equals(owner.attemptId())) {
+                var current = head(connection, key, false);
+                if (current != null && current.datasetUri().startsWith("oss://")) {
+                    return JdbcRetainedSourceSnapshotAuthority.byObservedOssBtree(connection, deployment,
+                            hold, expected, ossIndexReads());
+                }
+            }
+            return JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment, hold, expected,
                     retainedReads(owner));
         });
     }
@@ -4674,6 +4747,22 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public Optional<SourceSnapshot> currentObservedOssBtree(SourceTableKey key) {
+        return transaction(c -> {
+            guard.requireCatalog(c, key.tenant());
+            var current = head(c, key, false);
+            if (current == null || current.version() <= 0 || !current.datasetUri().startsWith("oss://")
+                    || !"lance".equals(guard.currentDeclaration(c).provider())) {
+                return Optional.empty();
+            }
+            var snapshot = retainedSnapshot(c, current);
+            if (!JdbcSourceExactClosures.isObservedOssBtree(c, snapshot.reference())) return Optional.empty();
+            requireOriginalOrdinaryClosureRead(c, snapshot.reference());
+            return Optional.of(snapshot);
+        });
+    }
+
+    @Override
     public Optional<SourceSnapshot> currentOssMutationTarget(SourceTableKey key) {
         return transaction(c -> {
             guard.requireCatalog(c, key.tenant());
@@ -4692,32 +4781,35 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 || expected.version() <= 0 || expected.exactRevisionScopeSha256().isEmpty()) {
             throw new IllegalArgumentException("Expected the original current OSS mutation target");
         }
-        return transaction(c -> {
-            guard.requireCatalog(c, expected.tenant());
-            try (var statement = c.prepareStatement("""
-                    SELECT * FROM managed_source_heads
-                    WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=?
-                      AND generation=? AND visible_version=? AND dataset_uri=? FOR SHARE
-                    """)) {
-                statement.setString(1, deployment.catalog());
-                statement.setString(2, deployment.incarnation());
-                statement.setString(3, expected.tenant());
-                statement.setString(4, expected.tableId());
-                statement.setLong(5, expected.generation());
-                statement.setLong(6, expected.version());
-                statement.setString(7, expected.datasetUri());
-                try (var rows = statement.executeQuery()) {
-                    if (!rows.next()) throw new IllegalStateException("Original OSS mutation head changed");
-                    var current = mapHead(rows);
-                    if (rows.next()) throw new IllegalStateException("Ambiguous OSS mutation target");
-                    var held = exactSnapshot(c, current, true);
-                    if (!sameReference(expected, held.reference())) {
-                        throw new IllegalStateException("Original OSS mutation membership changed");
-                    }
-                    return held;
+        return transaction(c -> requireCurrentOssMutationTarget(c, expected));
+    }
+
+    private SourceSnapshot requireCurrentOssMutationTarget(Connection c, AcceptedSourceSnapshot expected)
+            throws SQLException {
+        guard.requireCatalog(c, expected.tenant());
+        try (var statement = c.prepareStatement("""
+                SELECT * FROM managed_source_heads
+                WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=?
+                  AND generation=? AND visible_version=? AND dataset_uri=? FOR SHARE
+                """)) {
+            statement.setString(1, deployment.catalog());
+            statement.setString(2, deployment.incarnation());
+            statement.setString(3, expected.tenant());
+            statement.setString(4, expected.tableId());
+            statement.setLong(5, expected.generation());
+            statement.setLong(6, expected.version());
+            statement.setString(7, expected.datasetUri());
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Original OSS mutation head changed");
+                var current = mapHead(rows);
+                if (rows.next()) throw new IllegalStateException("Ambiguous OSS mutation target");
+                var held = exactSnapshot(c, current, true);
+                if (!sameReference(expected, held.reference())) {
+                    throw new IllegalStateException("Original OSS mutation membership changed");
                 }
+                return held;
             }
-        });
+        }
     }
 
     @Override
@@ -5379,8 +5471,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private void requireOriginalOrdinaryClosureRead(Connection connection, AcceptedSourceSnapshot reference)
             throws SQLException {
         if (reference.datasetUri().startsWith("oss://")) {
-            // A DELETE_ROWS head has its own observed metadata pair, never a synthetic task writer slot.
-            JdbcLanceOrdinaryFinalSlots.appendParent(connection, reference);
+            // A scalar publication is a read owner only. It cannot lend its receipt to an APPEND.
+            if (JdbcSourceExactClosures.isObservedOssBtree(connection, reference)) {
+                JdbcSourceExactClosures.accepted(connection, reference).orElseThrow();
+            } else {
+                JdbcLanceOrdinaryFinalSlots.appendParent(connection, reference);
+            }
             var route = JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
                     reference.tenant(), reference.datasetUri());
             if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(

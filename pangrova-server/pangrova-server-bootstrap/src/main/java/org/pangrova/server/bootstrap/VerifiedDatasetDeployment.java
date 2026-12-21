@@ -1,5 +1,6 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.server.bootstrap.enums.ScalarPublicationIdentityKind;
 import org.pangrova.server.bootstrap.enums.ScalarReadKind;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
@@ -187,6 +188,7 @@ public final class VerifiedDatasetDeployment {
             if (producer.acceptance().role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD
                     || observer.acceptance().role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE
                     || scalarWorkerId(producer).equals(scalarWorkerId(observer))
+                    || scalarPublicationCohort(producer).provider() != scalarPublicationCohort(observer).provider()
                     || scalarPublicationCohort(producer).segments() != scalarPublicationCohort(observer).segments()
                     || scalarPublicationCohort(producer).mode() != scalarPublicationCohort(observer).mode()
                     || !producer.acceptance().release().equals(observer.acceptance().release())
@@ -214,33 +216,39 @@ public final class VerifiedDatasetDeployment {
         if ((acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD
                 && acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE)
                 || acceptance.cohorts().size() != 1) {
-            throw new IllegalArgumentException("Expected an independent exact S3 B-tree Worker cohort");
+            throw new IllegalArgumentException("Expected an independent exact B-tree Worker cohort");
         }
         String cohort = acceptance.cohorts().iterator().next();
+        String oss = "LANCE15:OSS:STABLE_ID:BTREE:";
+        if (cohort.startsWith(oss) && cohort.length() > oss.length()) {
+            return new ScalarPublicationCohort(cohort.substring(oss.length()), 1,
+                    ScalarPublicationIdentityKind.RESERVED, StorageType.OSS);
+        }
         String single = "LANCE15:S3:STABLE_ID:BTREE:";
         String dual = "LANCE15:S3:STABLE_ID:BTREE_TWO:";
         String sdkThree = "LANCE15:S3:STABLE_ID:BTREE_SDK_EXACT_THREE:";
         String residual = "LANCE15:S3:STABLE_ID:BTREE_SDK_TWO_WITH_EXACT_RESIDUAL:";
         if (cohort.startsWith(single) && cohort.length() > single.length()) {
             return new ScalarPublicationCohort(cohort.substring(single.length()), 1,
-                    ScalarPublicationIdentityKind.RESERVED);
+                    ScalarPublicationIdentityKind.RESERVED, StorageType.S3);
         }
         if (cohort.startsWith(dual) && cohort.length() > dual.length()) {
             return new ScalarPublicationCohort(cohort.substring(dual.length()), 2,
-                    ScalarPublicationIdentityKind.RESERVED);
+                    ScalarPublicationIdentityKind.RESERVED, StorageType.S3);
         }
         if (cohort.startsWith(sdkThree) && cohort.length() > sdkThree.length()) {
             return new ScalarPublicationCohort(cohort.substring(sdkThree.length()), 3,
-                    ScalarPublicationIdentityKind.SDK_ASSIGNED);
+                    ScalarPublicationIdentityKind.SDK_ASSIGNED, StorageType.S3);
         }
         if (cohort.startsWith(residual) && cohort.length() > residual.length()) {
             return new ScalarPublicationCohort(cohort.substring(residual.length()), 2,
-                    ScalarPublicationIdentityKind.SDK_ASSIGNED_RESIDUAL);
+                    ScalarPublicationIdentityKind.SDK_ASSIGNED_RESIDUAL, StorageType.S3);
         }
-        throw new IllegalArgumentException("Expected an independent exact S3 B-tree Worker cohort");
+        throw new IllegalArgumentException("Expected an independent exact B-tree Worker cohort");
     }
 
-    public record ScalarPublicationCohort(String workerId, int segments, ScalarPublicationIdentityKind mode) {}
+    public record ScalarPublicationCohort(String workerId, int segments, ScalarPublicationIdentityKind mode,
+            StorageType provider) {}
 
     /** Read grants are independent of both publication roles and name exactly one registered process. */
     public static String scalarReadWorkerId(VerifiedRole proof) {
@@ -252,10 +260,14 @@ public final class VerifiedDatasetDeployment {
         var acceptance = proof.acceptance();
         if (acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ
                 || acceptance.cohorts().size() != 1) {
-            throw new IllegalArgumentException("Expected an independent exact S3 B-tree selected-read role");
+            throw new IllegalArgumentException("Expected an independent exact B-tree selected-read role");
         }
         String cohort = acceptance.cohorts().iterator().next();
         String single = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY:";
+        String oss = "LANCE15:OSS:STABLE_ID:BTREE:EQUALITY:";
+        if (cohort.startsWith(oss) && cohort.length() > oss.length()) {
+            return new ScalarReadCohort(cohort.substring(oss.length()), ScalarReadKind.OSS_SINGLE);
+        }
         String dual = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO:";
         String triple = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_THREE:";
         String residual = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO_RESIDUAL:";
@@ -271,7 +283,7 @@ public final class VerifiedDatasetDeployment {
         if (cohort.startsWith(residual) && cohort.length() > residual.length()) {
             return new ScalarReadCohort(cohort.substring(residual.length()), ScalarReadKind.EXACT_TWO_RESIDUAL);
         }
-        throw new IllegalArgumentException("Unknown exact S3 B-tree selected-read cohort");
+        throw new IllegalArgumentException("Unknown exact B-tree selected-read cohort");
     }
 
     /** Profile and process extracted together from one independently signed cohort. */

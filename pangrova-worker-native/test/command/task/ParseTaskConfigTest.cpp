@@ -22,6 +22,7 @@
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/ExactSourceIdentityFixture.h"
 #include "engine/resource/ScopedObjectVersionReader.h"
+#include "engine/resource/ScopedSourceReaderFactory.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/split/ExactSourceIdentity.h"
 #include "indexing/index/IndexHintFilter.h"
@@ -950,32 +951,112 @@ TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBin
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
 }
 
-TEST(ParseTaskConfigTest, RetainedScalarIndexBindsIndependentScopeAndOriginalTaskReadGrant) {
-  auto request = validRequest();
-  addRetainedIcebergInput(request);
-  auto* input = request.mutable_splits(0);
+void addRetainedScalarIndex(proto::DataSplit* input) {
+  const bool oss = input->exact_source_revision().provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS;
+  const std::string bucket = oss ? "oss://bucket/" : "s3://bucket/";
   auto* hint = input->mutable_file_detail()->add_index_eval_hints();
   const std::string id = "159c876a-84c8-4049-b506-82f38ded608a";
   // Retained g1 bytes may still be selected by the published g2 mapping.
   const auto key = "indexes/v3/lake/db/records/" + id +
-      "/g1/0b6e6808-2b24-49db-9080-07b1b5458990/44f5ae6a42d64681a5132d17cead8ecc.idx";
+      "/g1/0b6e6808-2b24-49db-9080-07b1b5458990/" +
+      (oss ? "e0c4037cccddc4b836a71799b31fff3d.idx" : "44f5ae6a42d64681a5132d17cead8ecc.idx");
   hint->set_index_id(id);
   hint->set_generation(2);
   hint->set_index_type("HASH");
   hint->set_data_file_path(input->opaque_location());
-  hint->set_index_root_uri("s3://bucket/indexes");
-  hint->set_index_file_path("s3://bucket/" + key);
+  hint->set_index_root_uri(bucket + "indexes");
+  hint->set_index_file_path(bucket + key);
   hint->set_index_size_bytes(128);
   hint->set_index_sha256(std::string(32, 'i'));
   hint->mutable_predicate()->set_column("id");
   hint->mutable_predicate()->mutable_equal_to()->mutable_value()->set_int64_value(17);
   auto* revision = hint->mutable_original_revision();
-  revision->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
-  revision->set_scope_sha256(resource::test::fixture::unhex(
-      "00bb54c2b744eb44eb75b565cf53168a2f060172ccc6c7e91c83f42113a3d336"));
+  revision->set_provider(input->exact_source_revision().provider());
+  revision->set_scope_sha256(resource::test::fixture::unhex(oss
+      ? "4d3a7f04c5e465bc2791151b5bcfdd98eb2cf6cb33275a5b7eb091ca54bf35fd"
+      : "00bb54c2b744eb44eb75b565cf53168a2f060172ccc6c7e91c83f42113a3d336"));
   revision->set_object_key(key);
   revision->set_size_bytes(128);
   revision->set_version_id("index-original+1/=");
+}
+
+TEST(ParseTaskConfigTest, ManagedOssParquetReadRequiresOneSealedSourceAndIndependentScalarPolicy) {
+  auto request = validRequest();
+  auto* input = request.add_splits();
+  *input = resource::test::fixture::qualifiedOss();
+  input->set_iceberg_exact_table_root("oss://bucket/warehouse");
+  input->set_split_id("exact-source-v1:67fbf509f55f7ae94eeb5c47cd259f6d522d150d09956e167b476570c0e170fa");
+  input->mutable_exact_source_revision()->set_scope_sha256(resource::test::fixture::unhex(
+      "0ab65243d28388f2f9dc73912be1c2b956ab30838792df0178b3dd6340e90f0b"));
+  const auto admission = std::string(32, 'a');
+  auto* binding = request.add_worker_local_storage_bindings();
+  binding->set_tenant_id(request.security().tenant_id());
+  binding->set_warehouse_uri("oss://bucket/");
+  *binding->mutable_catalog() = input->catalog();
+  auto* settings = binding->mutable_oss();
+  settings->set_endpoint("https://127.0.0.1:9000");
+  settings->set_region("cn-hangzhou");
+  settings->set_path_style_access(true);
+  settings->set_tls_enabled(true);
+  settings->set_access_key("fixture");
+  settings->set_secret_key("fixture-secret");
+  auto* marker = binding->mutable_qualified_managed_oss_parquet_read();
+  marker->set_task_sha256(admission);
+  marker->set_scope_sha256(input->exact_source_revision().scope_sha256());
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  request.mutable_resource_grant()->set_object_store_read_bytes(128);
+  EXPECT_THROW(taskConfigFromRequest(request), std::invalid_argument);
+  EXPECT_THROW(taskConfigFromRequest(request, std::string(32, 'b')), std::invalid_argument);
+  auto other = request;
+  other.set_source_manifest_sha256(std::string(32, 'm'));
+  EXPECT_THROW(taskConfigFromRequest(other, admission), std::invalid_argument);
+  other = request;
+  *other.add_splits() = *input;
+  other.mutable_splits(1)->mutable_exact_source_revision()->set_version_id("another-version");
+  EXPECT_THROW(taskConfigFromRequest(other, admission), std::invalid_argument);
+  other.mutable_splits(1)->set_source_snapshot("2");
+  EXPECT_THROW(taskConfigFromRequest(other, admission), std::invalid_argument);
+#ifdef PANGROVA_LINK_OSS_READER
+  const auto plain = taskConfigFromRequest(request, admission);
+  ASSERT_TRUE(plain.splits.at(0).exact_source);
+  EXPECT_FALSE(plain.splits.at(0).file_system_config);
+  marker->set_server_side_encryption(proto::OrdinaryOssWritePolicy::AES256);
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  marker->clear_server_side_encryption();
+  addRetainedScalarIndex(input);
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  marker->set_server_side_encryption(proto::OrdinaryOssWritePolicy::AES256);
+  const auto indexed = taskConfigFromRequest(request, admission);
+  const auto& scan = indexed.splits.at(0);
+  ASSERT_TRUE(scan.exact_source);
+  ASSERT_TRUE(scan.index_hints);
+  ASSERT_EQ(scan.index_hints->size(), 1U);
+  // Opening the linked session does not issue a GET. Transport starts inside the caller's read lease.
+  EXPECT_TRUE(resource::openScopedScalarIndexReader(*scan.exact_source, 0, request.security().tenant_id()));
+  binding->mutable_ordinary_oss_write_policy();
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  binding->clear_ordinary_oss_write_policy();
+  marker->set_server_side_encryption(proto::OrdinaryOssWritePolicy::KMS);
+  marker->set_kms_key_id("fixture-key");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  auto* revision = input->mutable_file_detail()->mutable_index_eval_hints(0)->mutable_original_revision();
+  revision->set_scope_sha256(resource::test::fixture::unhex(
+      "ed3d7c0d102342fdd125b63f25dcac614cb69dab1f6a500ca2b2af877d94a7a0"));
+  EXPECT_NO_THROW(taskConfigFromRequest(request, admission));
+  marker->set_kms_key_id("other");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+#else
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+#endif
+}
+
+TEST(ParseTaskConfigTest, RetainedScalarIndexBindsIndependentScopeAndOriginalTaskReadGrant) {
+  auto request = validRequest();
+  addRetainedIcebergInput(request);
+  auto* input = request.mutable_splits(0);
+  addRetainedScalarIndex(input);
+  auto* hint = input->mutable_file_detail()->mutable_index_eval_hints(0);
+  auto* revision = hint->mutable_original_revision();
 
   const auto admission = std::string(32, 'a');
   EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);

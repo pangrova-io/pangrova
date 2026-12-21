@@ -19,6 +19,9 @@ public interface ScalarIndexPublicationMetadata {
     /** Requires the named invalidation to belong to the current accepted table and version. */
     InvalidatedBtree invalidatedBtree(ConnectorSession session, ConnectorTableHandle table, long version, String index);
 
+    org.pangrova.connector.api.metadata.table.ConnectorTableHandle scalarIndexTable(
+            ConnectorSession session, org.pangrova.connector.api.metadata.table.SchemaTableName table, long version);
+
     /** Resolve the physical field on the current accepted version, never from a SQL column ordinal. */
     int scalarIndexFieldId(ConnectorSession session, ConnectorTableHandle table, long version, String field);
 

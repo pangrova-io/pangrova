@@ -87,6 +87,7 @@ public interface LanceScalarIndexAuthority extends LanceSourceDefinitions.BtreeI
 
     /** Read-only confirmation from the original enrolled command owner. */
     void requireIndexCommandProof(LanceScalarIndexCommandProof proof);
+    void requireIndexSchemaProof(LanceScalarIndexCommandProof.Schema proof);
 
     Issued issueIndex(Request request, String endpoint, byte[] authorizationScope);
     Optional<Issued> reopenIndex(LanceScalarIndexProposal proposal);

@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.server.bootstrap.enums.ScalarReadKind;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts.ScalarQualificationResolver;
 import org.pangrova.coordinator.worker.WorkerInfo;
@@ -15,7 +16,7 @@ import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.util.Objects;
 
-/** Independent original S3 B-tree producer and observer acceptance bound to registered processes. */
+/** Independent original B-tree producer and observer acceptance bound to registered processes. */
 @Internal
 public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRole observer) {
 
@@ -25,6 +26,8 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         var produced = producer.proof();
         var observed = observer.proof();
         if (!produced.acceptance().release().equals(observed.acceptance().release())
+                || VerifiedDatasetDeployment.scalarPublicationCohort(produced).provider()
+                        != VerifiedDatasetDeployment.scalarPublicationCohort(observed).provider()
                 || VerifiedDatasetDeployment.scalarPublicationCohort(produced).segments()
                         != VerifiedDatasetDeployment.scalarPublicationCohort(observed).segments()
                 || VerifiedDatasetDeployment.scalarPublicationCohort(produced).mode()
@@ -35,6 +38,10 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
                 || producer.worker().workerExecutionIdentity().equals(observer.worker().workerExecutionIdentity())) {
             throw new IllegalArgumentException("Scalar index requires two independent Workers of the same release");
         }
+    }
+
+    public StorageType provider() {
+        return VerifiedDatasetDeployment.scalarPublicationCohort(producer.proof()).provider();
     }
 
     public int segmentCount() {
@@ -78,6 +85,7 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
     static NativeScalarIndexReadProfile readProfile(ScalarReadKind kind) {
         return switch (kind) {
             case SINGLE -> NativeScalarIndexReadProfile.SINGLE;
+            case OSS_SINGLE -> NativeScalarIndexReadProfile.OSS_SINGLE;
             case EXACT_TWO -> NativeScalarIndexReadProfile.EXACT_TWO;
             case EXACT_THREE -> NativeScalarIndexReadProfile.EXACT_THREE;
             case EXACT_TWO_RESIDUAL -> NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL;
@@ -91,7 +99,7 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
             Objects.requireNonNull(original);
             if (!reader.worker().workerId().equals(
                     VerifiedDatasetDeployment.scalarReadWorkerId(reader.proof()))) {
-                throw new IllegalArgumentException("Expected an independent exact S3 B-tree selected-read role");
+                throw new IllegalArgumentException("Expected an independent exact B-tree selected-read role");
             }
         }
 
@@ -109,7 +117,7 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         if (role.proof().acceptance().role() != expected
                 || !role.worker().workerId().equals(
                         org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarWorkerId(role.proof()))) {
-            throw new IllegalArgumentException("Expected an independent exact S3 B-tree publication role");
+            throw new IllegalArgumentException("Expected an independent exact B-tree publication role");
         }
     }
 }

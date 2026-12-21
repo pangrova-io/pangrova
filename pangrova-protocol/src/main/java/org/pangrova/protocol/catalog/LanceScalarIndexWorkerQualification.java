@@ -1,6 +1,8 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
@@ -12,11 +14,11 @@ import org.pangrova.protocol.v2.RuntimeCommandType;
 
 import java.util.Objects;
 
-/** One independently accepted original S3 B-tree role, bound to a Native capability inventory. */
+/** One independently accepted original B-tree role, bound to a Native capability inventory. */
 @Internal
 public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole role,
         String acceptanceEvidenceSha256, String nativeInventorySha256, int segments,
-        LanceScalarIndexIdentityMode mode) {
+        LanceScalarIndexIdentityMode mode, StorageType provider) {
     public LanceScalarIndexWorkerQualification(LanceIndexQualificationRole role,
             String acceptanceEvidenceSha256, String nativeInventorySha256) {
         this(role, acceptanceEvidenceSha256, nativeInventorySha256, 1);
@@ -24,7 +26,8 @@ public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole ro
 
     public LanceScalarIndexWorkerQualification(LanceIndexQualificationRole role,
             String acceptanceEvidenceSha256, String nativeInventorySha256, int segments) {
-        this(role, acceptanceEvidenceSha256, nativeInventorySha256, segments, LanceScalarIndexIdentityMode.RESERVED);
+        this(role, acceptanceEvidenceSha256, nativeInventorySha256, segments,
+                LanceScalarIndexIdentityMode.RESERVED, StorageType.S3);
     }
 
     public LanceScalarIndexWorkerQualification {
@@ -36,6 +39,7 @@ public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole ro
         };
         if ((role != LanceIndexQualificationRole.BUILD && role != LanceIndexQualificationRole.INDEPENDENT_OBSERVE)
                 || !admitted
+                || (provider != StorageType.S3 && !(provider == StorageType.OSS && segments == 1))
                 || !Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
                 || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
             throw new IllegalArgumentException("Expected a signed original scalar publication role");
@@ -53,6 +57,10 @@ public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole ro
 
     /** The mode and exact count must match the independently signed release cohort. */
     public void requireOriginalProfile(LanceScalarIndexPrepareRequest original) {
+        if (StorageObjectScope.remoteProvider(original.getAcceptedSource().getDatasetUri())
+                .filter(provider::equals).isEmpty()) {
+            throw new IllegalStateException("Original scalar source differs from this signed Worker provider");
+        }
         boolean generated = original.getSdkFragmentsCount() != 0;
         if (generated != (mode != LanceScalarIndexIdentityMode.RESERVED)
                 || original.hasSdkResidualFragment() != (mode == LanceScalarIndexIdentityMode.SDK_ASSIGNED_RESIDUAL)) {

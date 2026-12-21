@@ -118,14 +118,17 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         assertThat(empty.parent().initial()).isTrue();
         verifyOriginal(db, wire, stores, empty, true);
         Prepared first;
-        List<String> initialFiles;
+        // Keep the probe key inside both files' bounds so metadata pruning cannot prove the miss.
+        long lastInitial = scalar ? 44L : 22L;
+        SdkRead initial;
         Prepared latest;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-            sql.execute("INSERT INTO lake.db.docs VALUES (11),(22)");
+            sql.execute("INSERT INTO lake.db.docs VALUES (11),(" + lastInitial + ")");
             first = reads.parent(deployment, KEY, OptionalLong.empty());
             assertThat(first.parent().identity().sequence()).isOne();
-            initialFiles = verifyOriginal(db, wire, stores, first, true, 11L, 22L);
-            sql.execute("INSERT INTO lake.db.docs VALUES (33),(44)");
+            initial = readOriginal(db, wire, stores, first, true, 11L, lastInitial);
+            sql.execute(scalar ? "INSERT INTO lake.db.docs VALUES (22),(33)"
+                    : "INSERT INTO lake.db.docs VALUES (33),(44)");
             latest = reads.parent(deployment, KEY, OptionalLong.empty());
         }
         assertThat(latest.parent().identity().sequence()).isEqualTo(2L);
@@ -133,7 +136,9 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         assertThat(latest.controlTableId()).isEqualTo(first.controlTableId()).isEqualTo(empty.controlTableId());
         assertThat(latest.parent().identity().tableUuid()).isEqualTo(first.parent().identity().tableUuid())
                 .isEqualTo(empty.parent().identity().tableUuid());
-        var latestFiles = verifyOriginal(db, wire, stores, latest, true, 11L, 22L, 33L, 44L);
+        var current = readOriginal(db, wire, stores, latest, true, 11L, 22L, 33L, 44L);
+        var initialFiles = initial.files();
+        var latestFiles = current.files();
         var puts = wire.requests().stream().filter(request -> "PUT".equals(request.method())).toList();
         assertThat(puts).isNotEmpty().allSatisfy(request -> {
             assertThat(request.path()).startsWith("/fixture-bucket/managed-iceberg/");
@@ -153,7 +158,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         var seed = reads.parent(deployment, KEY, OptionalLong.of(-1));
         assertThat(seed).isEqualTo(empty);
         verifyOriginal(db, wire, stores, seed, false);
-        verifyOriginal(db, wire, stores, past, false, 11L, 22L);
+        verifyOriginal(db, wire, stores, past, false, 11L, lastInitial);
         assertThat(reads.parent(deployment, KEY, OptionalLong.empty())).isEqualTo(latest);
         assertThat(wire.requests()).isNotEmpty().allSatisfy(request -> {
             assertThat(request.method()).isIn("GET", "HEAD");
@@ -167,13 +172,15 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             assertThat(initialFiles).hasSize(1);
             assertThat(latestFiles).hasSize(2).doesNotHaveDuplicates().containsAll(initialFiles);
             String added = latestFiles.stream().filter(file -> !initialFiles.contains(file)).findFirst().orElseThrow();
-            var expected = Map.of(initialFiles.get(0), List.of(11L, 22L), added, List.of(33L, 44L));
+            var appended = current.ids().stream().filter(id -> !initial.ids().contains(id)).toList();
+            assertThat(appended).containsExactlyInAnyOrder(22L, 33L);
+            var expected = Map.of(initialFiles.get(0), initial.ids(), added, appended);
             IcebergOssScalarAssertions.verify(processes, wire, stores, latest, members(db, latest),
                     WAREHOUSE + "/indexes", expected);
             assertThat(reads.parent(deployment, KEY, OptionalLong.empty())).isEqualTo(latest);
             assertThat(verifyOriginal(db, wire, stores, latest, true, 11L, 22L, 33L, 44L))
                     .containsExactlyInAnyOrderElementsOf(latestFiles);
-            assertThat(verifyOriginal(db, wire, stores, past, false, 11L, 22L)).isEqualTo(initialFiles);
+            assertThat(verifyOriginal(db, wire, stores, past, false, 11L, lastInitial)).isEqualTo(initialFiles);
         } else {
             compactOriginalFiles(processes, wire, stores, latest);
         }
@@ -246,7 +253,14 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         }
     }
 
+    private record SdkRead(List<String> files, List<Long> ids) {}
+
     private static List<String> verifyOriginal(DataSource db, OssVersionedObjectFixture wire,
+            OssObjectStoreAccessorProvider stores, Prepared head, boolean current, Long... expected) throws Exception {
+        return readOriginal(db, wire, stores, head, current, expected).files();
+    }
+
+    private static SdkRead readOriginal(DataSource db, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Prepared head, boolean current, Long... expected) throws Exception {
         var identity = head.parent().identity();
         assertThat(identity.tableRoot()).startsWith(WAREHOUSE + "/");
@@ -289,7 +303,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             if (head.parent().initial()) {
                 assertThat(metadata.currentSnapshot()).isNull();
                 assertThat(expected).isEmpty();
-                return List.of();
+                return new SdkRead(List.of(), List.of());
             }
             assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(identity.snapshot());
             assertThat(selected).containsKey(metadata.currentSnapshot().manifestListLocation());
@@ -314,7 +328,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                     "OSS Iceberg snapshot={} sequence={} membership={} metadata={} objects={}",
                     identity.snapshot(), identity.sequence(), identity.membershipDigest(),
                     head.parent().metadata().sha256(), selected.size());
-            return List.copyOf(dataFiles);
+            return new SdkRead(List.copyOf(dataFiles), List.copyOf(found));
         }
     }
 

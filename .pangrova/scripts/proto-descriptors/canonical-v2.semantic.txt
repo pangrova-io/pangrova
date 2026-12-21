@@ -3432,6 +3432,14 @@ file {
     field { name: "qualified_lance_retained_blob_result" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceRetainedBlobResult" json_name: "qualifiedLanceRetainedBlobResult" }
     field { name: "qualified_external_paimon_read" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedExternalPaimonRead" json_name: "qualifiedExternalPaimonRead" }
     field { name: "qualified_external_lance_read" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedExternalLanceRead" json_name: "qualifiedExternalLanceRead" }
+    field { name: "qualified_managed_oss_parquet_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedManagedOssParquetRead" json_name: "qualifiedManagedOssParquetRead" }
+  }
+  message_type {
+    name: "QualifiedManagedOssParquetRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "server_side_encryption" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption" json_name: "serverSideEncryption" }
+    field { name: "kms_key_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "kmsKeyId" }
   }
   message_type {
     name: "QualifiedExternalLanceRead"
@@ -3541,6 +3549,9 @@ file {
     field { name: "metadata_request_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "metadataRequestSha256" }
     field { name: "exact_residual" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "exactResidual" }
     field { name: "exact_contributors" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "exactContributors" }
+    field { name: "server_side_encryption" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption" json_name: "serverSideEncryption" }
+    field { name: "kms_key_id" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "kmsKeyId" }
+    field { name: "scope_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
   }
   message_type {
     name: "OrdinaryOssWritePolicy"
@@ -5344,6 +5355,7 @@ file {
     field { name: "original_oss_selected_owner" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner" json_name: "originalOssSelectedOwner" }
     field { name: "delete_selection" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceDeleteSelection" json_name: "deleteSelection" }
     field { name: "original_oss_blob_location" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobLocationRequest" json_name: "originalOssBlobLocation" }
+    field { name: "original_schema_authorization_scope" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalSchemaAuthorizationScope" }
   }
   message_type {
     name: "DatasetScanPartitionsResult"

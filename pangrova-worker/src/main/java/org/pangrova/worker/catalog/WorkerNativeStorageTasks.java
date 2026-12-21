@@ -19,6 +19,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjection;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
@@ -31,6 +32,21 @@ public final class WorkerNativeStorageTasks {
     /** Authenticates every Native source/output deployment before enriching its local JNI payload. */
     public static TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs) {
         return prepare(request, catalogs, Optional.empty());
+    }
+
+    /** Only the registered Worker may project its one local read grant for the original task. */
+    @org.pangrova.common.api.annotation.Internal
+    public static TaskRequest prepareManagedOssRead(TaskRequest request, WorkerCatalogRuntime catalogs,
+            org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
+        if (catalogs == null || owner == null) throw new IllegalStateException("No managed OSS read owner");
+        ManagedOssParquetRead.requireCurrent(request, owner);
+        try (var lease = catalogs.leaseManagedOssRead(request)) {
+            var storage = lease.storageBinding();
+            ManagedOssParquetRead.requireExclusiveRole(storage);
+            requireSplitLocations(request, storage.getCatalog(), lease, null);
+            ManagedOssParquetRead.requireCurrent(request, owner);
+            return request.toBuilder().addWorkerLocalStorageBindings(storage).build();
+        }
     }
 
     /** The authenticated index writer supplies its one already validated private output binding. */
@@ -108,7 +124,8 @@ public final class WorkerNativeStorageTasks {
     }
 
     private static void requireOrdinaryReaders(TaskRequest request) {
-        if (NativeScalarReadTaskQualification.containsScalar(request)
+        if (request.getSplitsList().stream().anyMatch(ExactSourceReadContract::isManagedOssParquetRead)
+                || NativeScalarReadTaskQualification.containsScalar(request)
                 || NativeOfficialReadTaskQualification.containsOfficial(request)
                 || NativeRealtimeHistoryReadTaskQualification.containsHistory(request)
                 || org.pangrova.protocol.catalog.PaimonOssLogicalReadContract.containsCandidate(request)) {

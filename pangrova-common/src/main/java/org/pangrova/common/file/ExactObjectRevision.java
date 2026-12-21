@@ -16,6 +16,13 @@ import java.util.Optional;
 public record ExactObjectRevision(StorageType provider, String scopeSha256, String objectKey,
         String versionId, long sizeBytes) {
 
+    /** Match the original provider, canonical key and length without an auxiliary S3 version column. */
+    public boolean matchesLocation(String location, long bytes) {
+        String scheme = provider == StorageType.S3 ? "s3" : "oss";
+        return sizeBytes == bytes && matchesObjectUri(StorageObjectScope.canonical(scheme, location),
+                provider, objectKey);
+    }
+
     /** Validate the persisted projection. Authorization and the accepted root remain with the caller. */
     public boolean matchesArtifact(URI uri, long bytes, String s3VersionId) {
         return sizeBytes == bytes && matchesObjectUri(uri, provider, objectKey)

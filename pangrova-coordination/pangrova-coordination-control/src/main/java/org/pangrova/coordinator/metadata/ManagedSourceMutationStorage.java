@@ -39,6 +39,12 @@ final class ManagedSourceMutationStorage {
         return execute(location(catalog, source), operation, true);
     }
 
+    /** Staged index outputs require immutable reads and provider-reserved writes on the signed route. */
+    <T> T executeScalarIndex(CatalogDescriptor catalog, AcceptedSourceSnapshot source, Operation<T> operation)
+            throws IOException {
+        return execute(location(catalog, source), operation, true);
+    }
+
     /** Independently qualified empty-event initialization uses its own two-slot provider route. */
     <T> T executeRealtime(CatalogDescriptor catalog, AcceptedSourceSnapshot source, Operation<T> operation)
             throws IOException {

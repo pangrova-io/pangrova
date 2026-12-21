@@ -411,7 +411,7 @@ public interface NativeDatasetReadReceiptPort {
             Objects.requireNonNull(worker);
             originalSplits = List.copyOf(originalSplits);
             if (originalSplits.isEmpty() || originalSplits.size() > NativeScalarIndexReadCodec.MAX_SELECTED_OBJECTS
-                    || fieldId < 0) {
+                    || !worker.profile().accepts(snapshot.datasetUri()) || fieldId < 0) {
                 throw new IllegalArgumentException("Original scalar scan lacks its bound source or field");
             }
         }

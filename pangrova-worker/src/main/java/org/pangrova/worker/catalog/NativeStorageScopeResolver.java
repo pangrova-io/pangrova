@@ -21,12 +21,22 @@ final class NativeStorageScopeResolver {
 
     private NativeStorageScopeResolver() {}
 
+    /** Match only the immutable remote route. A second operation cannot inherit a role from the first. */
+    static boolean isUnqualifiedRoute(ObjectStoreExecutionBinding storage) {
+        if (storage.hasS3() == storage.hasOss()) return false;
+        var plain = ObjectStoreExecutionBinding.newBuilder().setCatalog(storage.getCatalog())
+                .setWarehouseUri(storage.getWarehouseUri()).setTenantId(storage.getTenantId());
+        if (storage.hasOss()) plain.setOss(storage.getOss());
+        else plain.setS3(storage.getS3());
+        return storage.equals(plain.build());
+    }
+
     static ObjectStoreExecutionBinding create(CatalogExecutionBinding catalog, String tenant,
             Map<String, String> resolved) {
         String warehouse = required(resolved, "warehouse");
         URI uri = normalized(warehouse);
         if ("oss".equals(uri.getScheme())) {
-            throw new IllegalArgumentException("Native OSS storage execution is not qualified");
+            throw new IllegalArgumentException("Native OSS storage execution is not qualified for generic leases");
         }
         var binding = ObjectStoreExecutionBinding.newBuilder().setCatalog(catalog).setTenantId(tenant)
                 .setWarehouseUri(warehouse);
@@ -37,10 +47,7 @@ final class NativeStorageScopeResolver {
         return binding.build();
     }
 
-    /**
-     * Builds the future OSS JNI authority for validation only. Do not use for
-     * task dispatch until the packaged Native backend qualifies this provider.
-     */
+    /** Projects the catalog route only. Each OSS operation still requires its own qualified authority. */
     static ObjectStoreExecutionBinding createOssCandidate(CatalogExecutionBinding catalog, String tenant,
             Map<String, String> resolved) {
         String warehouse = required(resolved, "warehouse");
@@ -138,6 +145,28 @@ final class NativeStorageScopeResolver {
         if (metadataRequest) owner.setMetadataRequestSha256(digest);
         else owner.setTaskSha256(digest);
         return route.storage().toBuilder().setQualifiedLanceOssSelectedRead(owner).build();
+    }
+
+    /** The signed scalar reader derives its own scope without projecting an ordinary selected-read role. */
+    static ObjectStoreExecutionBinding originalOssScalarRead(org.pangrova.protocol.v2.AcceptedSourceSnapshotRef source,
+            org.pangrova.protocol.v2.QualifiedLanceScalarRead proof, Map<String, String> raw,
+            Map<String, String> resolved) {
+        boolean planning = !proof.getMetadataRequestSha256().isEmpty();
+        if (proof.getExactContributors() != 1 || proof.getExactResidual() || !proof.getScopeSha256().isEmpty()
+                || !proof.getKmsKeyId().isEmpty() || proof.getServerSideEncryptionValue() != 0
+                || !proof.getUnknownFields().asMap().isEmpty()
+                || (planning && (!proof.getTaskSha256().isEmpty() || !proof.getSelectionSha256().isEmpty()))
+                || (!planning && proof.getSelectionSha256().size() != 32)
+                || !"true".equals(raw.get("native.storage.oss.tls-enabled"))) {
+            throw new IllegalArgumentException("OSS scalar read requires its unprojected single-segment proof");
+        }
+        var route = originalOssReadRoute(source.getCatalog(), source.getTenantId(), source.getDatasetUri(),
+                source.getExactRevisionScopeSha256(),
+                planning ? proof.getMetadataRequestSha256() : proof.getTaskSha256(),
+                raw, resolved);
+        return route.storage().toBuilder().setQualifiedLanceScalarRead(proof.toBuilder()
+                .setScopeSha256(source.getExactRevisionScopeSha256()).setServerSideEncryption(route.encryption())
+                .setKmsKeyId(route.kmsKeyId())).build();
     }
 
     /** Project the independently admitted public result's original OSS scope without lending a writer. */

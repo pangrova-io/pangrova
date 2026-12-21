@@ -816,13 +816,21 @@ paths use their own durable artifact formats.
 
 ## Scalar file-pruning query path
 
-On managed S3, a scalar hint for an ordinary Iceberg or append-only Paimon
+On managed S3 or OSS, a scalar hint for an ordinary Iceberg or append-only Paimon
 scan needs two independently scoped object versions. The source receipt
 identifies the data file. The active index mapping must match the artifact
 receipt, tenant, catalog incarnation and revision, data path, size and
 checksum. Only whole Parquet files without delete or merge dependencies
-qualify. A hint cannot turn an external registration, an OSS build, or a
-primary-key merge into an authorized S3 scan.
+qualify. Both receipts must use the same provider. External registrations
+and primary-key merges cannot use this route.
+
+For OSS, the Worker acquires a read-only authorization for the original
+task on its assigned Worker instance. All splits must belong to one managed
+table, snapshot and storage scope. The Worker checks the task digest and
+the active assignment before dispatch. The request cannot include writes
+or operator bindings. A scalar hint additionally binds the original index
+encryption settings (AES256 or KMS with the recorded key). This grant
+does not authorize publication or a read on another Worker.
 
 The Worker validates the index root under the authorized warehouse and
 recomputes its storage scope separately from the table root. The Native

@@ -153,6 +153,11 @@ final class JdbcRetainedSourceSnapshotAuthority {
         return byPublication(c, deployment, hold, expected, reads, PublicationSelection.HISTORICAL_OSS_BLOB);
     }
 
+    static SourceSnapshot byObservedOssBtree(Connection c, SourceCatalogDeployment deployment, Hold hold,
+            SourceRetentionIdentity expected, ReadAccess reads) throws SQLException {
+        return byPublication(c, deployment, hold, expected, reads, PublicationSelection.OBSERVED_OSS_BTREE);
+    }
+
     private static SourceSnapshot byPublication(Connection c, SourceCatalogDeployment deployment, Hold hold,
             SourceRetentionIdentity expected, ReadAccess reads, PublicationSelection selection) throws SQLException {
         // Same head-before-publication lock order as the physical-table acquisition. Release never selects HEAD.
@@ -173,6 +178,11 @@ final class JdbcRetainedSourceSnapshotAuthority {
         if (!hold.releasing()) {
             if (selection == PublicationSelection.ORDINARY) {
                 requireRetainedNamespace(c, deployment, hold, table.datasetUri());
+            } else if (selection == PublicationSelection.OBSERVED_OSS_BTREE) {
+                if (!table.datasetUri().startsWith("oss://")
+                        || !JdbcSourceExactClosures.isObservedOssBtree(c, accepted.reference())) {
+                    throw new IllegalStateException("Missing original OSS BTree observation");
+                }
             } else if (!table.datasetUri().startsWith("oss://")
                     || (selection == PublicationSelection.CURRENT_OSS_BLOB
                         && (live == null || live.version() != table.version()))) {

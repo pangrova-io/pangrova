@@ -698,6 +698,9 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       "Retained partition listing requires its original manifest receipt and bounded grant");
   require(!(request.include_original_fields() && request.has_delete_selection()),
       "Schema discovery and stable row selection are separate operations");
+  require(request.original_schema_authorization_scope().empty() ||
+      (request.include_original_fields() && request.has_original_oss_selected_owner()),
+      "Schema authority belongs only to original OSS field observation");
   if (request.has_original_oss_blob_location()) {
     const auto& target = request.original_oss_blob_location();
     require(retained && request.has_original_oss_blob_owner() && !request.has_original_oss_selected_owner()
@@ -710,7 +713,7 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   require((!request.include_original_fields() && !request.has_delete_selection()) ||
         (retained && ((accepted.dataset_uri().starts_with("s3://") && !request.has_original_oss_selected_owner())
             || (accepted.dataset_uri().starts_with("oss://") && request.has_original_oss_selected_owner()
-                && request.has_delete_selection()))
+                && (request.has_delete_selection() || request.include_original_fields())))
         && !request.has_original_oss_blob_owner() && request.page_size() == 1
         && !request.has_cursor() && request.after_partition_id() == 0),
         "Original observation requires its authorized first retained manifest page");
@@ -748,7 +751,7 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
     parsed = result.ParseFromString(response) && !result.has_retained_metadata_read_bytes();
     if (parsed) result.set_retained_metadata_read_bytes(consumed);
   } else if (request.has_original_oss_selected_owner()) {
-    require(retained && !request.has_original_oss_blob_owner() && !request.include_original_fields()
+    require(retained && !request.has_original_oss_blob_owner()
         && accepted.dataset_uri().starts_with("oss://")
         && (request.has_cursor() || request.after_partition_id() == 0)
         && request.after_partition_id() < std::numeric_limits<uint32_t>::max(),

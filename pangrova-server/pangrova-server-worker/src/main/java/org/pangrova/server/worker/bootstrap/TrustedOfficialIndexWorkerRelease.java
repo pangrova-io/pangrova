@@ -15,7 +15,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.stream.Stream;
 
-/** Independent signed exact profiles for the original S3 official index Worker roles. */
+/** Independent signed exact profiles for the original index Worker roles. */
 @Internal
 public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.VerifiedRole> build,
         Optional<TrustedReleaseEvidence.VerifiedRole> observe,
@@ -66,7 +66,7 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
                 case SDK_ASSIGNED_RESIDUAL -> LanceScalarIndexIdentityMode.SDK_ASSIGNED_RESIDUAL;
             };
             return new LanceScalarIndexWorkerQualification(role, acceptance.acceptanceSha256(),
-                    proof.observedArtifacts().inventorySha256(), cohort.segments(), mode);
+                    proof.observedArtifacts().inventorySha256(), cohort.segments(), mode, cohort.provider());
         });
     }
 
@@ -76,6 +76,7 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
             var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadCohort(proof);
             var profile = switch (cohort.kind()) {
                 case SINGLE -> NativeScalarIndexReadProfile.SINGLE;
+                case OSS_SINGLE -> NativeScalarIndexReadProfile.OSS_SINGLE;
                 case EXACT_TWO -> NativeScalarIndexReadProfile.EXACT_TWO;
                 case EXACT_THREE -> NativeScalarIndexReadProfile.EXACT_THREE;
                 case EXACT_TWO_RESIDUAL -> NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL;

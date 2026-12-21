@@ -48,6 +48,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private boolean closed;
     private TrustedScalarIndexCoordinatorRelease scalarIndexRelease;
     private TrustedScalarIndexCoordinatorRelease.SelectedRead scalarIndexReadRelease;
+    private EnrolledWorker scalarReadEnrollment;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
     private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
@@ -119,6 +120,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
                 this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
         control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
+        control.installOssScalarManifestReader(this::currentOssScalarManifestReader);
         control.installQualifiedOssOverwrite(this::currentOriginalOssOverwrite);
         control.installQualifiedOssStableMutation(this::currentOriginalOssStableMutation);
         return Optional.of(control);
@@ -565,7 +567,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     synchronized void enrollScalarRead(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole proof,
             OrdinaryFileDeployment.Roster roster,
             org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
-        if (closed || scalarIndexReadRelease != null) {
+        if (closed || scalarIndexReadRelease != null || scalarReadEnrollment != null) {
             throw new IllegalStateException("Original scalar index selected-read release cannot be replaced");
         }
         var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadCohort(proof);
@@ -574,15 +576,16 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         var id = cohort.workerId();
         var enrolled = new EnrolledWorker(proof, roster.requirePeer(id));
         ports.bindPrivateScalarQualification((query, key, source, predicate) -> {
-            var worker = dependencies.workers().get().stream().filter(enrolled::matches).findFirst();
-            if (worker.isEmpty() || !query.tenantId().equals(source.tenant())) return Optional.empty();
-            var role = new TrustedScalarIndexCoordinatorRelease.WorkerRole(worker.orElseThrow(), proof);
-            if (!role.matches(worker.orElseThrow())) return Optional.empty();
+            if (!profile.accepts(source.datasetUri()) || !query.tenantId().equals(source.tenant())) {
+                return Optional.empty();
+            }
+            var worker = currentScalarReader(enrolled);
+            if (worker.isEmpty()) return Optional.empty();
+            var reader = worker.orElseThrow();
             var owner = query.queryAuthority().orElseThrow();
             var catalog = catalogAuthority(source.deployment());
             var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
-                    id, role.worker().workerExecutionIdentity().toProto(),
-                    role.worker().capabilityInventory(), profile);
+                    id, reader.workerExecutionIdentity().toProto(), reader.capabilityInventory(), profile);
             if (profile == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL) {
                 return dependencies.indexReads().acquireQualified(owner, key, source, catalog,
                         pin -> catalog.pinObservedResidualScalarIndex(
@@ -598,20 +601,52 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                     .map(held -> new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts
                             .ScalarQualification(owner, held.publication(), held.pin(), held.fieldId(), target));
         });
+        scalarReadEnrollment = enrolled;
+    }
+
+    private synchronized Optional<org.pangrova.coordinator.worker.WorkerInfo> currentScalarReader(
+            EnrolledWorker enrolled) {
+        if (closed || enrolled != scalarReadEnrollment) return Optional.empty();
+        var workers = dependencies.workers().get().stream().filter(enrolled::matches).limit(2).toList();
+        if (workers.size() != 1) return Optional.empty();
+        var current = workers.get(0);
+        var role = new TrustedScalarIndexCoordinatorRelease.WorkerRole(current, enrolled.verified());
+        return role.matches(current) ? Optional.of(current) : Optional.empty();
+    }
+
+    private synchronized Optional<org.pangrova.coordinator.worker.WorkerInfo> currentOssScalarManifestReader() {
+        if (closed) return Optional.empty();
+        if (scalarReadEnrollment != null) {
+            var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment
+                    .scalarReadCohort(scalarReadEnrollment.verified());
+            if (cohort.kind() != org.pangrova.server.bootstrap.enums.ScalarReadKind.OSS_SINGLE) return Optional.empty();
+            return currentScalarReader(scalarReadEnrollment).filter(readyForPrivateControl);
+        }
+        if (scalarIndexReadRelease == null) return Optional.empty();
+        var reader = scalarIndexReadRelease.reader();
+        var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadCohort(reader.proof());
+        if (cohort.kind() != org.pangrova.server.bootstrap.enums.ScalarReadKind.OSS_SINGLE) return Optional.empty();
+        var workers = dependencies.workers().get().stream().filter(reader::matches).limit(2).toList();
+        return workers.size() == 1 ? Optional.of(workers.get(0)).filter(readyForPrivateControl) : Optional.empty();
     }
 
     /** Preserves the original retained read resolver; only its enrolled process can supply the placement. */
     synchronized void installScalarIndexSelectedRead(TrustedScalarIndexCoordinatorRelease.SelectedRead release,
             org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
-        if (closed || scalarIndexReadRelease != null) {
+        if (closed || scalarIndexReadRelease != null || scalarReadEnrollment != null) {
             throw new IllegalStateException("Original scalar index selected-read release cannot be replaced");
         }
         if (dependencies.workers().get().stream().noneMatch(release.reader()::matches)) {
             throw new IllegalStateException("Scalar index read requires its currently registered Worker");
         }
+        var profile = TrustedScalarIndexCoordinatorRelease.readProfile(
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadCohort(
+                        release.reader().proof()).kind());
         receiptPorts.bindPrivateScalarQualification((query, key, snapshot, predicate) ->
-                release.original().resolve(query, key, snapshot, predicate).filter(proof ->
-                        currentScalarIndexReadTargetMatches(release, proof.worker())));
+                profile.accepts(snapshot.datasetUri()) && query.tenantId().equals(snapshot.tenant())
+                        ? release.original().resolve(query, key, snapshot, predicate).filter(proof ->
+                                currentScalarIndexReadTargetMatches(release, proof.worker()))
+                        : Optional.empty());
         scalarIndexReadRelease = release;
     }
 
@@ -632,6 +667,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private synchronized Optional<WorkerNativeDatasetControl.ScalarIndexWorkerQualification>
             currentScalarIndexQualification() {
         if (!scalarIndexPublicationInstalled()) return Optional.empty();
+        StorageType provider = scalarIndexRelease.provider();
         int segments = scalarIndexRelease.segmentCount();
         var mode = scalarIndexRelease.mode();
         return Optional.of(new WorkerNativeDatasetControl.ScalarIndexWorkerQualification() {
@@ -639,6 +675,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             public boolean qualifies(org.pangrova.coordinator.worker.WorkerInfo worker, boolean observer) {
                 return currentScalarIndexWorkerMatches(worker, observer);
             }
+
+            @Override
+            public StorageType provider() { return provider; }
 
             @Override
             public int segmentCount() { return segments; }
@@ -835,6 +874,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 Optional.ofNullable(realtimeEvents), Optional.empty(), Optional.empty(),
                 this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
         control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
+        control.installOssScalarManifestReader(this::currentOssScalarManifestReader);
         control.installQualifiedOssStableMutation(this::currentOriginalOssStableMutation);
         return Optional.of(control);
     }

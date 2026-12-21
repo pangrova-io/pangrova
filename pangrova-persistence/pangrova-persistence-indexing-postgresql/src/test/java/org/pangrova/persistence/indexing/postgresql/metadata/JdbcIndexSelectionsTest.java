@@ -154,14 +154,23 @@ class JdbcIndexSelectionsTest {
 
     @Test
     void querySelectsOnlyAnActiveOriginalS3ArtifactOnTheSameDeployment() {
+        assertOriginalSelection(StorageType.S3, "s3://bucket/");
+    }
+
+    @Test
+    void querySelectsOnlyAnActiveOriginalOssArtifactOnTheSameDeployment() {
+        assertOriginalSelection(StorageType.OSS, "oss://bucket/");
+    }
+
+    private void assertOriginalSelection(StorageType provider, String root) {
         String id = UUID.randomUUID().toString();
         String owner = UUID.randomUUID().toString();
-        String data = "s3://bucket/wh/data.parquet";
+        String data = root + "wh/data.parquet";
         String key = "wh/index/v3/catalog/schema/table/" + id + "/g0/" + owner + "/"
                 + org.pangrova.common.crypto.Sha256Digests.sha256Hex(data).substring(0, 32) + ".idx";
-        String path = "s3://bucket/" + key;
+        String path = root + key;
         var scope = new ObjectScope("tenant", "catalog", "schema", "original", 2);
-        var target = new ExactObjectRevision.Target(StorageType.S3, "b".repeat(64), key, 256);
+        var target = new ExactObjectRevision.Target(provider, "b".repeat(64), key, 256);
         var receipt = new ObjectReceipt(target.acknowledged("first-version"), "a".repeat(64));
         store.registerIndexWithBuildAuthority(descriptor(id, "tenant", IndexState.BUILDING), BUILDER);
         assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim(id, 0, owner, Instant.now())).isTrue();

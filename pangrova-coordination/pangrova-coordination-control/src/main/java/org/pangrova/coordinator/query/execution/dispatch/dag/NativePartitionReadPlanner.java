@@ -73,8 +73,9 @@ final class NativePartitionReadPlanner {
                 || splits.stream().anyMatch(split -> !requiresPartitionReceiptPlanning(split.data()))) {
             throw new IllegalStateException("Official ranked read requires its one complete original retained stage");
         }
-        var source = singleRetainedIndexSource(splits).orElseThrow(() ->
-                new IllegalStateException("Original official ranked cohort is not one retained S3 source"));
+        var source = singleRetainedIndexSource(splits)
+                .filter(retained -> retained.snapshot().getDatasetUri().startsWith("s3://")).orElseThrow(() ->
+                    new IllegalStateException("Original official ranked cohort is not one retained S3 source"));
         if (!source.first().getSourceId().equals(intent.getSourceId())) {
             throw new IllegalStateException("Original official ranked plan differs from its retained source");
         }
@@ -116,9 +117,10 @@ final class NativePartitionReadPlanner {
                 || !(scope.predicates().get(0) instanceof org.pangrova.connector.api.index.predicate.EqualTo equal)
                 || !(equal.value() instanceof Long)) return false;
         var catalog = catalogs.apply(scope.table().catalog());
+        var warehouse = catalog.providerProperties().getOrDefault("warehouse", "");
         return catalog.type() == org.pangrova.metadata.api.enums.CatalogType.CONNECTOR
                 && org.pangrova.connector.api.enums.ConnectorFormat.LANCE.connectorId().equals(catalog.provider())
-                && catalog.providerProperties().getOrDefault("warehouse", "").startsWith("s3://");
+                && (warehouse.startsWith("s3://") || warehouse.startsWith("oss://"));
     }
 
     /** Called only for the actual ordinary whole root stage, before any task issuance. */
@@ -142,6 +144,9 @@ final class NativePartitionReadPlanner {
         var qualification = ports.scalarQualification(session, key, accepted, equality.orElseThrow());
         if (qualification.isEmpty()) return Optional.empty();
         var proof = qualification.orElseThrow();
+        if (!proof.worker().profile().accepts(accepted.datasetUri())) {
+            throw new IllegalStateException("Scalar Worker storage profile differs from retained source");
+        }
         // Use the existing tenant placement policy, not the qualifier's self-selected endpoint.
         try {
             workers.selectMatching(session.tenantId(), worker -> matches(proof.worker(), worker));
@@ -176,7 +181,8 @@ final class NativePartitionReadPlanner {
         String[] name = sourceId.split("\\.", 3);
         if (name.length != 3) return Optional.empty();
         var snapshot = first.getFileDetail().getScanPartition().getAcceptedSnapshot();
-        if (!snapshot.getDatasetUri().startsWith("s3://") || splits.stream().anyMatch(split ->
+        var uri = snapshot.getDatasetUri();
+        if (!(uri.startsWith("s3://") || uri.startsWith("oss://")) || splits.stream().anyMatch(split ->
                 !sourceId.equals(split.data().getSourceId()) || !first.getCatalog().equals(split.data().getCatalog())
                         || !snapshot.equals(split.data().getFileDetail().getScanPartition().getAcceptedSnapshot()))) {
             return Optional.empty();

@@ -686,6 +686,30 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         return catalogs.leaseSchema(binding, security.getTenantId());
     }
 
+    /** Resolve the issued scalar request after the original control and signed Worker role were checked. */
+    @Internal
+    public CatalogControlLease leaseScalarIndex(
+            org.pangrova.protocol.v2.LanceScalarIndexPrepareRequest request) {
+        var source = request.getAcceptedSource();
+        var security = request.getSecurity();
+        String tenant = security.getTenantId();
+        if (tenant.isBlank() || security.getPrincipal().isBlank() || !tenant.equals(source.getTenantId())
+                || !source.hasCatalog() || !source.getCatalog().equals(request.getCatalog())
+                || source.getExactRevisionScopeSha256().size() != 32) {
+            throw new IllegalArgumentException("Scalar index requires its exact original tenant and deployment");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(request.getCatalog(), tenant);
+        try {
+            var storage = NativeStorageScopeResolver.ordinaryMaintenance(request.getCatalog(), tenant,
+                    source.getDatasetUri(), lease.declaration());
+            WorkerStorageRevisionScope.ordinaryMaintenanceLocation(source, storage);
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
     /** Leases an exact tenant deployment for metadata control, without acquiring a PageSink. */
     public CatalogControlLease leaseControl(
             CatalogExecutionBinding binding,
@@ -789,6 +813,10 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    CatalogControlLease leaseManagedOssRead(TaskRequest original) {
+        return ManagedOssParquetRead.acquire(original, catalogs);
+    }
+
     CatalogControlLease leaseExternalOssRead(org.pangrova.protocol.v2.TaskRequest original,
             org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner) {
         return catalogs.leaseExternalOssRead(original, selected, requireOriginalOwner);
@@ -829,6 +857,29 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             org.pangrova.protocol.v2.AcceptedSourceSnapshotRef accepted, SecurityContext security,
             com.google.protobuf.ByteString taskSha256) {
         return leaseQualifiedOssSelected(accepted, security, taskSha256, false);
+    }
+
+    /** Separate OSS read-only route for the independently signed scalar planner and task. */
+    @Internal
+    public CatalogControlLease leaseQualifiedOssScalar(
+            org.pangrova.protocol.v2.AcceptedSourceSnapshotRef accepted, SecurityContext security,
+            org.pangrova.protocol.v2.QualifiedLanceScalarRead proof) {
+        if (!accepted.hasCatalog() || !accepted.getDatasetUri().startsWith("oss://")
+                || !accepted.getTenantId().equals(security.getTenantId()) || security.getPrincipal().isBlank()) {
+            throw new IllegalArgumentException("Original OSS scalar read differs from its accepted principal");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(accepted.getCatalog(), security.getTenantId());
+        boolean transferred = false;
+        try {
+            var declaration = lease.declaration();
+            var storage = NativeStorageScopeResolver.originalOssScalarRead(accepted, proof,
+                    declaration.declaration().properties(), declaration.resolved());
+            var result = new CatalogControlLease(lease::close, storage);
+            transferred = true;
+            return result;
+        } finally {
+            if (!transferred) lease.close();
+        }
     }
 
     private CatalogControlLease leaseQualifiedOssSelected(

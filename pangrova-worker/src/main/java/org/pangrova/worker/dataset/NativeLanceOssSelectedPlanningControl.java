@@ -7,6 +7,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.protocol.catalog.LanceOssSelectedReadQualification;
 import org.pangrova.protocol.catalog.LanceOssStableMutationQualification;
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
+import org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeRetainedManifestScan;
@@ -19,6 +21,7 @@ import org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner;
 import org.pangrova.protocol.v2.ObserveRowDeletionRequest;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.protocol.v2.RuntimeCommand;
+import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.worker.catalog.CatalogControlLease;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
@@ -32,14 +35,20 @@ import java.util.Optional;
 public final class NativeLanceOssSelectedPlanningControl {
     private final String workerId;
     private final NativeDatasetTaskAuthority tasks;
-    private final LanceOssSelectedReadQualification qualification;
+    private final Optional<LanceOssSelectedReadQualification> qualification;
     private final CapabilityInventory inventory;
     private final Optional<LanceOssStableMutationQualification> mutations;
+    private final Optional<org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification> scalar;
+    private final Optional<NativeScalarIndexControl.OriginalProof> scalarProof;
+    private final boolean scalarManifestReader;
 
     /** Uses the existing Worker task authority and independent selected-partition release. */
     public NativeLanceOssSelectedPlanningControl(String workerId, TaskManager tasks,
-            LanceOssSelectedReadQualification qualification, CapabilityInventory inventory,
-            Optional<LanceOssStableMutationQualification> mutations) {
+            Optional<LanceOssSelectedReadQualification> qualification, CapabilityInventory inventory,
+            Optional<LanceOssStableMutationQualification> mutations,
+            Optional<org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification> scalar,
+            Optional<NativeScalarIndexControl.OriginalProof> scalarProof,
+            Optional<org.pangrova.protocol.catalog.LanceScalarIndexReadQualification> scalarReader) {
         if (workerId == null || workerId.isBlank()) {
             throw new IllegalArgumentException("Original OSS Dataset read requires Worker registration");
         }
@@ -48,7 +57,20 @@ public final class NativeLanceOssSelectedPlanningControl {
         this.qualification = Objects.requireNonNull(qualification);
         this.inventory = Objects.requireNonNull(inventory);
         this.mutations = Objects.requireNonNull(mutations);
-        qualification.requireInventory(inventory);
+        this.scalar = Objects.requireNonNull(scalar);
+        this.scalarProof = Objects.requireNonNull(scalarProof);
+        scalarReader.ifPresent(role -> {
+            if (role.profile() != org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.OSS_SINGLE) {
+                throw new IllegalArgumentException("Expected an independent OSS scalar manifest reader");
+            }
+            role.requireInventory(inventory);
+        });
+        scalarManifestReader = scalarReader.isPresent();
+        if (qualification.isEmpty() && scalar.isEmpty() && !scalarManifestReader) {
+            throw new IllegalArgumentException("Missing OSS metadata role");
+        }
+        qualification.ifPresent(role -> role.requireInventory(inventory));
+        scalar.ifPresent(role -> role.requireInventory(inventory));
         var loaded = NativeCapabilityLoader.loadInventory().inventory();
         if (!loaded.toBuilder().clearModels().build().equals(inventory.toBuilder().clearModels().build())) {
             throw new IllegalStateException("Original OSS Dataset read requires its actual Native inventory");
@@ -140,7 +162,21 @@ public final class NativeLanceOssSelectedPlanningControl {
             WorkerCatalogRuntime catalogs, JoinedExecution joined)
             throws InvalidProtocolBufferException {
         requireCurrent(owner, deadline);
-        if (!qualification.supports(snapshot, accepted.getCatalog(), tasks.workerExecutionIdentity(), inventory)) {
+        if (request instanceof DatasetScanPartitionsRequest scan && scan.getIncludeOriginalFields()) {
+            var role = scalar.orElseThrow(() -> new IllegalStateException("No signed scalar schema observer"));
+            if (role.provider() != org.pangrova.common.enums.StorageType.OSS || role.segments() != 1
+                    || role.role() != LanceIndexQualificationRole.INDEPENDENT_OBSERVE
+                    || role.mode() != LanceScalarIndexIdentityMode.RESERVED) {
+                throw new IllegalStateException("Scalar schema observation differs from its signed role");
+            }
+            var command = RuntimeCommand.newBuilder().setProtocol(
+                    org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                    .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS)
+                    .setPayload(com.google.protobuf.Any.pack(scan)).build();
+            scalarProof.orElseThrow().requireOriginal(command, deadline);
+        } else if (!allowsScalarManifest(request)
+                && qualification.filter(role -> role.supports(snapshot, accepted.getCatalog(),
+                tasks.workerExecutionIdentity(), inventory)).isEmpty()) {
             throw new IllegalStateException("Worker lacks the exact OSS Dataset metadata cohort");
         }
         var digest = ByteString.copyFrom(Sha256Digests.sha256().digest(request.toByteArray()));
@@ -149,6 +185,13 @@ public final class NativeLanceOssSelectedPlanningControl {
             requireCurrent(owner, deadline);
             return result;
         }
+    }
+
+    private boolean allowsScalarManifest(Message request) {
+        return scalarManifestReader && request instanceof DatasetScanPartitionsRequest scan
+                && scan.hasOriginalOssSelectedOwner() && scan.hasRetainedManifest()
+                && !scan.getIncludeOriginalFields() && scan.getOriginalSchemaAuthorizationScope().isEmpty()
+                && !scan.hasDeleteSelection() && !scan.hasOriginalOssBlobLocation() && !scan.hasOriginalOssBlobOwner();
     }
 
     private void requireCurrent(LanceOssSelectedPartitionPlanOwner owner, long deadline) {

@@ -20,6 +20,13 @@ import java.util.Optional;
 /** Existing accepted mutation evidence, selected inside the caller's fenced catalog transaction. */
 final class JdbcAcceptedLanceIndex {
     private static final int MAX_ROSTER_CHARS = LanceCompactionIndexCandidate.MAX_FILES * 2048;
+    private static final int CATALOG_PARAMETER = 11;
+    private static final int INCARNATION_PARAMETER = 12;
+    private static final int ORIGIN_REVISION_PARAMETER = 13;
+    private static final int GENERATION_PARAMETER = 14;
+    private static final int MANIFEST_PATH_PARAMETER = 15;
+    private static final int MANIFEST_DIGEST_PARAMETER = 17;
+    private static final int SCHEMA_DIGEST_PARAMETER = 18;
     private final int fieldId;
     private final String field;
     private final byte[] request;
@@ -55,8 +62,12 @@ final class JdbcAcceptedLanceIndex {
     /** A rewrite picks the one observed field of the original publication, never a user-supplied index name. */
     static Optional<JdbcAcceptedLanceIndex> find(Connection connection, SourceTableKey key,
             AcceptedSourceSnapshot source, Optional<String> field, String operation) throws SQLException {
-        if (!source.tenant().equals(key.tenant()) || !source.datasetUri().startsWith("s3://")) {
-            throw new IllegalArgumentException("Observed Lance index requires its original S3 publication");
+        boolean oss = source.datasetUri().startsWith("oss://");
+        if (!source.tenant().equals(key.tenant()) || !(source.datasetUri().startsWith("s3://")
+                || (oss && operation.equals("CREATE_SCALAR_INDEX")
+                    && source.acceptedOriginRevision() == source.deployment().revision()
+                    && !source.exactRevisionScopeSha256().isEmpty()))) {
+            throw new IllegalArgumentException("Observed Lance index requires its original qualified publication");
         }
         try (var statement = connection.prepareStatement("""
                 SELECT i.field_id,i.source_name,m.index_observation_request,m.index_observation_response
@@ -67,6 +78,11 @@ final class JdbcAcceptedLanceIndex {
                   AND i.tenant_id=? AND i.schema_name=? AND i.table_name=?
                   AND i.source_name=COALESCE(?, i.source_name)
                   AND i.table_id=? AND i.target_version=? AND m.index_observation_response IS NOT NULL
+                  AND p.dataset_uri=? AND p.exact_revision_scope_sha256=?
+                  AND p.catalog_name=? AND p.catalog_incarnation=? AND p.catalog_revision=?
+                  AND p.generation=? AND p.manifest_relative_path=? AND p.manifest_size=?
+                  AND p.manifest_sha256=? AND p.schema_sha256=?
+                  AND (p.dataset_uri LIKE 's3://%' OR oss_lance_observed_btree(p))
                 """)) {
             statement.setString(1, source.membershipId());
             statement.setString(2, operation);
@@ -76,6 +92,16 @@ final class JdbcAcceptedLanceIndex {
             statement.setString(6, field.orElse(null));
             statement.setString(7, source.tableId());
             statement.setLong(8, source.version());
+            statement.setString(9, source.datasetUri());
+            statement.setString(10, source.exactRevisionScopeSha256());
+            statement.setString(CATALOG_PARAMETER, source.deployment().catalog());
+            statement.setString(INCARNATION_PARAMETER, source.deployment().incarnation());
+            statement.setLong(ORIGIN_REVISION_PARAMETER, source.acceptedOriginRevision());
+            statement.setLong(GENERATION_PARAMETER, source.generation());
+            statement.setString(MANIFEST_PATH_PARAMETER, source.manifestRelativePath());
+            statement.setLong(16, source.manifestSize());
+            statement.setBytes(MANIFEST_DIGEST_PARAMETER, source.manifestSha256());
+            statement.setBytes(SCHEMA_DIGEST_PARAMETER, source.schemaSha256());
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
                 int id = rows.getInt(1);

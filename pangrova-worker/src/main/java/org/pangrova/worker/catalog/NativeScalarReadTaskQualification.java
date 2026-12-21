@@ -52,22 +52,25 @@ public final class NativeScalarReadTaskQualification {
                     "Original scalar receipt cohort exceeds its already admitted I/O budget");
 
         }
-        try (var lease = catalogs.leaseControl(split.getCatalog(), original.getSecurity(), Optional.empty())) {
-            if (!lease.storageBinding().hasS3() || lease.storageBinding().hasOss()) {
-                throw new IllegalArgumentException("Scalar read requires its original retained S3 deployment");
+        boolean oss = profile == NativeScalarIndexReadProfile.OSS_SINGLE;
+        var marker = QualifiedLanceScalarRead.newBuilder()
+                .setTaskSha256(ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(original)))
+                .setSelectionSha256(ProtocolChecksums.sha256(scalar.toByteArray()).getDigest())
+                .setExactContributors(profile.contributors())
+                .setExactResidual(profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL).build();
+        try (var lease = oss ? catalogs.leaseQualifiedOssScalar(accepted, original.getSecurity(), marker)
+                : catalogs.leaseControl(split.getCatalog(), original.getSecurity(), Optional.empty())) {
+            if (lease.storageBinding().hasS3() == oss || lease.storageBinding().hasOss() != oss) {
+                throw new IllegalArgumentException("Scalar read requires its original retained provider deployment");
             }
             lease.requireDatasetLocation(accepted.getDatasetUri());
-            WorkerStorageRevisionScope.requireSourceSnapshot(accepted, lease.storageBinding());
+            if (!oss) WorkerStorageRevisionScope.requireSourceSnapshot(accepted, lease.storageBinding());
             lease.requireDatasetLocation(selected.manifest().uri());
             selected.objects().forEach(object -> lease.requireDatasetLocation(object.uri()));
             requireCurrent(original);
-            var marker = QualifiedLanceScalarRead.newBuilder()
-                    .setTaskSha256(ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(original)))
-                    .setSelectionSha256(ProtocolChecksums.sha256(scalar.toByteArray()).getDigest())
-                    .setExactContributors(profile.contributors())
-                    .setExactResidual(profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL).build();
-            return original.toBuilder().addWorkerLocalStorageBindings(
-                    lease.storageBinding().toBuilder().setQualifiedLanceScalarRead(marker)).build();
+            var storage = oss ? lease.storageBinding()
+                    : lease.storageBinding().toBuilder().setQualifiedLanceScalarRead(marker).build();
+            return original.toBuilder().addWorkerLocalStorageBindings(storage).build();
         }
     }
 

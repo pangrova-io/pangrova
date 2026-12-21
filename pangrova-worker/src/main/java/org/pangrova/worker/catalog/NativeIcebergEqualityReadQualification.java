@@ -142,11 +142,7 @@ public final class NativeIcebergEqualityReadQualification {
     }
 
     private static void requireReadOnly(ObjectStoreExecutionBinding storage) {
-        if (storage.hasS3() == storage.hasOss() || storage.hasOrdinaryOssWritePolicy()
-                || storage.hasQualifiedPaimonOssLogicalRead() || storage.hasQualifiedIcebergEqualityRead()
-                || storage.hasQualifiedLanceScalarRead() || storage.hasQualifiedLanceOfficialIndexRead()
-                || storage.hasQualifiedLanceOssBlobRead() || storage.hasQualifiedLanceOssBlobWrite()
-                || storage.hasQualifiedLanceOssSelectedRead() || storage.hasQualifiedLanceRealtimeHistoryRead()) {
+        if (!NativeStorageScopeResolver.isUnqualifiedRoute(storage)) {
             throw new IllegalArgumentException("Iceberg equality READ requires its original readonly scope");
         }
     }

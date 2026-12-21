@@ -763,10 +763,6 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                         materializationScan(queryContext)),
                 result -> result.splits().size());
         List<QuerySplit> splits = fetched.splits();
-        for (var split : splits) {
-            NativePartitionReadPlanner.requireOssMutationOwner(
-                    state.queryId(), outputStage, queryContext, split.data());
-        }
         long planEpoch = Math.addExact(generation, 1L);
         var probeFilter = state.filterForProbe(plan.stageId());
         if (probeFilter != null) {
@@ -803,6 +799,14 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         var scalar = wholeRoot && official.isEmpty()
                 ? nativeReadPlanner.tryScalar(state.session(), boundPlan, splits, state.workerSelector())
                 : Optional.<NativePartitionReadPlanner.ScalarPlan>empty();
+        // Only an independently pinned scalar selection may replace the complete OSS
+        // manifest cohort. No ordinary partition can reach planning on that read grant.
+        if (scalar.isEmpty()) {
+            for (var split : splits) {
+                NativePartitionReadPlanner.requireOssMutationOwner(
+                        state.queryId(), outputStage, queryContext, split.data());
+            }
+        }
         List<QuerySplit> plannedSplits = official.map(NativePartitionReadPlanner.OfficialPlan::splits)
                 .orElseGet(() -> scalar.map(NativePartitionReadPlanner.ScalarPlan::splits)
                         .orElseGet(() -> writeConfig == null

@@ -159,7 +159,9 @@ class LanceSelectedPartitionReader final {
     members.reserve(static_cast<size_t>(receipts.objects_size()) + 1);
     for (const auto& receipt : receipts.objects()) members.push_back(&receipt);
     LanceOriginalReadOwners owners(selection.accepted_snapshot(), members, storage, originalTenant,
-        task_->lease_, task_->epoch_, task_->until_, std::move(originalFactory));
+        task_->lease_, task_->epoch_, task_->until_, std::move(originalFactory),
+        storage.has_oss() ? LanceOriginalReadOwners::OriginalRead::OssScalarSelection
+                          : LanceOriginalReadOwners::OriginalRead::S3);
     auto slots = owners.slots();
     const auto openScalar = exactResidual ? lance_ffi_selected_exact_residual_scalar_open
         : selection.contributor_uuids_size() == 3 ? lance_ffi_selected_exact_three_scalar_open

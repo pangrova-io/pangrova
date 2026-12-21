@@ -10,8 +10,8 @@
 #include "indexing/index/FileIndexFilter.h"
 #include "indexing/index/MembershipIndexReader.h"
 #include "engine/observability/PangrovaLog.h"
+#include "engine/resource/ScopedSourceReaderFactory.h"
 #include "engine/resource/ScopedVersionReadLease.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
 #include "engine/split/ExactSourceIdentity.h"
 #include "pangrova/protocol/v2/connector.pb.h"
 #include "engine/split/LocalFileUri.h"
@@ -63,7 +63,7 @@ std::string readOriginalIndex(const proto::IndexEvalHintDetail& hint, size_t ord
       source->split.file_detail().index_eval_hints(static_cast<int>(ordinal)).SerializeAsString() !=
           hint.SerializeAsString() ||
       hint.data_file_path() != source->split.opaque_location() ||
-      hint.original_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 ||
+      hint.original_revision().provider() != source->split.exact_source_revision().provider() ||
       hint.original_revision().size_bytes() != length) {
     return {};
   }
@@ -75,7 +75,7 @@ std::string readOriginalIndex(const proto::IndexEvalHintDetail& hint, size_t ord
   auto lease = std::make_shared<StorageReadLease>(budget, *until, 1, kExactReadRangeBytes);
   auto reader = ScopedVersionReadLease::openRetained(hint.original_revision(), lease,
       source->deadline_epoch_ms, *until, [&](const auto&) {
-        return openScopedS3ScalarIndexReader(*source, static_cast<int>(ordinal), budget->tenantId());
+        return openScopedScalarIndexReader(*source, static_cast<int>(ordinal), budget->tenantId());
       });
   std::string bytes(length, '\0');
   forEachBoundedReadRange(0, length, [&](uint64_t offset, uint64_t size) {

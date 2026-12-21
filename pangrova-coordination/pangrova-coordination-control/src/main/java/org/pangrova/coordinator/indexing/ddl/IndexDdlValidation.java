@@ -48,6 +48,19 @@ final class IndexDdlValidation {
         return metadata.getTableMetadata(session, tableHandle);
     }
 
+    static ConnectorTableMetadata resolveScalarTable(QualifiedTableName ref, CatalogRegistry catalogs,
+            ConnectorSession session, long version) {
+        var catalog = catalogs.getCatalog(ref.catalog());
+        if (catalog == null) throw new IllegalArgumentException("Missing scalar index catalog");
+        var metadata = catalog.getMetadata(session);
+        if (!(metadata instanceof org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata scalar)) {
+            throw new UnsupportedOperationException("Catalog cannot publish a format B-tree");
+        }
+        var table = scalar.scalarIndexTable(session, new SchemaTableName(ref.schema(), ref.table()), version);
+        if (table == null) throw new IllegalArgumentException("Missing scalar index table");
+        return metadata.getTableMetadata(session, table);
+    }
+
     static List<String> validateColumns(QualifiedTableName ref, List<String> columns,
                                         IndexType indexType, ConnectorTableMetadata tableMeta) {
         return validateColumns(ref, columns, indexType, tableMeta, false);

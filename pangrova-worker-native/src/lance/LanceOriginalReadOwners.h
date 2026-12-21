@@ -26,15 +26,17 @@ class LanceOriginalReadOwners final {
   using Lease = resource::StorageReadLease;
   using Factory = std::function<std::unique_ptr<resource::ScopedObjectVersionReader>(
       const protocol::v2::LanceReadObjectReceipt&)>;
+  enum class OriginalRead { S3, OssScalarPlan, OssScalarSelection };
 
   LanceOriginalReadOwners(const protocol::v2::AcceptedSourceSnapshotRef& accepted,
       std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
       std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
-      Factory originalFactory) {
+      Factory originalFactory, OriginalRead route = OriginalRead::S3) {
     using namespace protocol::v2;
     if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.empty() ||
-        members.size() > 257 || std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; }) ||
+        members.size() > 257 || (route == OriginalRead::OssScalarPlan && members.size() != 1) ||
+        std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; }) ||
         accepted.tenant_id() != originalTenant || !accepted.has_catalog() ||
         accepted.exact_revision_scope_sha256().size() != 32 ||
         members.front()->relative_path() != accepted.manifest_relative_path() ||
@@ -43,6 +45,13 @@ class LanceOriginalReadOwners final {
     }
     initialize(members, originalLease, originalDeadlineEpochMs, until, std::move(originalFactory),
         [&](const LanceReadObjectReceipt& receipt) {
+          if (route != OriginalRead::S3) {
+            const auto& marker = storage.qualified_lance_scalar_read();
+            const bool metadata = route == OriginalRead::OssScalarPlan;
+            (void)resource::requireQualifiedOssScalarReadRoute(accepted, receipt, storage, originalTenant,
+                metadata ? marker.metadata_request_sha256() : marker.task_sha256(), metadata);
+            return;
+          }
           if (!receipt.has_revision() || receipt.revision().provider() != ExactObjectRevisionRef::PROVIDER_S3 ||
               receipt.revision().scope_sha256() != accepted.exact_revision_scope_sha256()) {
             throw std::invalid_argument("Original Lance read differs from its qualified original source scope");

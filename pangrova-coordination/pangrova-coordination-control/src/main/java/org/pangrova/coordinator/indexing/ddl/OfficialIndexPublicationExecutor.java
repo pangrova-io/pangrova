@@ -132,8 +132,11 @@ public final class OfficialIndexPublicationExecutor {
             var descriptor = catalog.handle().getDescriptor();
             var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
                     descriptor.revision());
-            var selected = Objects.requireNonNull(catalog.metadata().getTableHandle(connector,
-                    new SchemaTableName(table.schema(), table.table())), "Missing format index target");
+            var name = new SchemaTableName(table.schema(), table.table());
+            var selected = Objects.requireNonNull(
+                    type == IndexType.BTREE && catalog.metadata() instanceof ScalarIndexPublicationMetadata scalar
+                            ? scalar.scalarIndexTable(connector, name, snapshot)
+                            : catalog.metadata().getTableHandle(connector, name), "Missing format index target");
             var identity = selected.tableIdentity().orElseThrow();
             if (type == IndexType.BTREE && catalog.metadata() instanceof ScalarIndexPublicationMetadata scalar) {
                 var rebuild = requested.isEmpty()

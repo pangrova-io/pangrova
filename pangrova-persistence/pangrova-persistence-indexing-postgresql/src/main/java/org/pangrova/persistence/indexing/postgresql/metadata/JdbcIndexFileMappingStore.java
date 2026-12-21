@@ -220,7 +220,8 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
                           ON r.artifact_digest=encode(sha256(convert_to(m.index_file_path,'UTF8')),'hex')
                          AND r.artifact_path=m.index_file_path AND r.released_at IS NULL AND r.version_id IS NOT NULL
                          AND r.index_id=m.index_id AND r.descriptor_ref=d.index_id AND r.generation<=m.generation
-                         AND r.provider='S3' AND m.data_file_path LIKE 's3://%'
+                         AND ((r.provider='S3' AND m.data_file_path LIKE 's3://%' AND r.artifact_path LIKE 's3://%')
+                           OR (r.provider='OSS' AND m.data_file_path LIKE 'oss://%' AND r.artifact_path LIKE 'oss://%'))
                          AND r.data_file_path=m.data_file_path AND r.size_bytes=m.index_size_bytes
                          AND r.sha256=lower(m.checksum) AND r.tenant_id=d.tenant_id AND r.catalog_name=d.catalog_name
                          AND r.schema_name=d.schema_name AND r.table_name=d.table_name
@@ -269,8 +270,7 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
             }
             if (!qualified) continue;
             IndexFileMapping mapping = IndexMetadataMapper.mapMapping(rows);
-            if (mapping.indexFilePath().startsWith("oss://")) continue;
-            if (mapping.indexFilePath().startsWith("s3://")) {
+            if (org.pangrova.common.file.StorageObjectScope.remoteProvider(mapping.indexFilePath()).isPresent()) {
                 if (!matchesDeployment(rows, selection)) continue;
                 var scope = selection.objectScope().orElseThrow();
                 var original = ExactObjectRevision.restore(rows.getString("provider"), rows.getString("scope_sha256"),

@@ -75,7 +75,8 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
                 segments, residual
                         ? org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.SDK_ASSIGNED_RESIDUAL
                         : segments == 3 ? org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.SDK_ASSIGNED
-                        : org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.RESERVED);
+                        : org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode.RESERVED,
+                org.pangrova.common.enums.StorageType.S3);
         var scalar = new NativeScalarIndexControl(workerId, tasks, catalogs, memory,
                 reporter.scalarIndexProof().orElseThrow(), scalarQualification, actual);
         var profile = residual ? NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL

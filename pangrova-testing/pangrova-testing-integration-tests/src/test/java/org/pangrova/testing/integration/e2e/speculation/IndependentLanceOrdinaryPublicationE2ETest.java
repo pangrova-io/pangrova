@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @E2ETest
 @Tag("native-runtime-owner")
 class IndependentLanceOrdinaryPublicationE2ETest {
+    private static final int MAX_SCALAR_EVIDENCE_LINES = 64;
     @Test void actualOriginalTaskFeedsAnOfficialCandidateFromBothImmutableVersions(@TempDir Path directory)
             throws Exception {
         run(directory, "nonempty");
@@ -67,6 +68,12 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "s3-official-text");
     }
 
+    @Test void ordinaryOssScalarIndexUsesIndependentPackagedWorkers(@TempDir Path directory) throws Exception {
+        assertThat(System.getProperty("pangrova.e2e.local.isolated-connector-candidate"))
+                .as("OSS index requires the isolated OSS-linked Native classifier").isEqualTo("true");
+        run(directory, "oss-index");
+    }
+
     @Test void ordinaryOssStableMutationReadsAndWritesOnlyTheSignedTarget(@TempDir Path directory)
             throws Exception {
         assertThat(System.getProperty("pangrova.e2e.local.isolated-connector-candidate"))
@@ -94,14 +101,15 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         var log = directory.resolve("ordinary-native-worker.log");
         boolean mutation = "oss-stable-mutation".equals(scenario) || "oss-stable-delete".equals(scenario);
-        boolean packaged = "oss-compaction".equals(scenario) || mutation;
+        boolean scalar = "oss-index".equals(scenario);
+        boolean packaged = "oss-compaction".equals(scenario) || mutation || scalar;
         var command = new java.util.ArrayList<>(java.util.List.of(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xms128m", "-Xmx768m", "-XX:MaxDirectMemorySize=256m", "-Dio.netty.maxDirectMemory=0",
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", roles.workerClasspath() + File.pathSeparator + test));
-        if (mutation) {
+        if (mutation || scalar) {
             command.add("-Dpangrova.e2e.lance.python=" + System.getProperty("pangrova.e2e.lance.python", "python3"));
         }
         if (packaged) {
@@ -126,6 +134,13 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         var process = child.start();
         try {
             assertThat(process.waitFor(packaged ? 16 : 8, TimeUnit.MINUTES)).as("linked original Worker completed").isTrue();
+            if (scalar) {
+                try (var lines = java.nio.file.Files.lines(log, StandardCharsets.UTF_8)) {
+                    lines.filter(line -> line.contains(".IndependentLocalProcesses -- event=local_process_spawn ")
+                            || line.contains(".OssScalarIndexQualification -- event=oss_scalar_index_"))
+                            .limit(MAX_SCALAR_EVIDENCE_LINES).forEach(System.out::println);
+                }
+            }
             assertThat(process.exitValue()).withFailMessage(() -> {
                 try (var input = new RandomAccessFile(log.toFile(), "r")) {
                     int size = (int) Math.min(24 * 1024L, input.length());

@@ -795,6 +795,60 @@ void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
   }
 }
 
+// A local OSS read is issued for one original admission and one immutable
+// publication. Dependent reads, exports and external tables have separate owners.
+bool qualifiedManagedOssParquetRead(const proto::TaskRequest& request, std::string_view admission) {
+  const auto& bindings = request.worker_local_storage_bindings();
+  if (std::none_of(bindings.begin(), bindings.end(),
+          [](const auto& binding) { return binding.has_qualified_managed_oss_parquet_read(); })) {
+    return false;
+  }
+  const auto& grant = request.resource_grant();
+  if (bindings.size() != 1 || request.splits().empty() || admission.size() != 32 ||
+      request.task_kind() != proto::TASK_KIND_READ || request.execution_options().has_write() ||
+      request.has_copy_source_staging_command_sha256() || request.has_worker_local_copy_input() ||
+      request.has_cdc_ingest() || request.has_compaction_stage() || request.has_worker_local_retained_file() ||
+      !request.source_manifest_sha256().empty() || !request.operator_bindings().empty() ||
+      grant.native_memory_bytes() <= 0 || grant.object_store_read_bytes() <= 0) {
+    throw std::invalid_argument("Managed OSS Parquet requires a sealed ordinary READ and its task grant");
+  }
+  const auto& first = request.splits(0);
+  const auto& local = bindings.Get(0);
+  const auto& marker = local.qualified_managed_oss_parquet_read();
+  if (!local.has_oss() || local.has_s3() || !constantTimeEqual(marker.task_sha256(), std::string(admission))) {
+    throw std::invalid_argument("Managed OSS Parquet role differs from its admitted task");
+  }
+  bool indexed = false;
+  const auto catalog = first.catalog().SerializeAsString();
+  std::unordered_set<std::string_view> locations;
+  for (const auto& split : request.splits()) {
+    const auto& detail = split.file_detail();
+    const bool iceberg = split.has_iceberg_exact_table_root() && detail.has_iceberg() &&
+        detail.iceberg().delete_files().empty() && detail.read_unit_case() == proto::FileSplitDetail::READ_UNIT_NOT_SET;
+    const bool append = split.has_paimon_exact_table_root() && detail.has_paimon() &&
+        detail.paimon().read_mode() == proto::PAIMON_READ_MODE_APPEND && !detail.paimon().needs_merge() &&
+        !detail.paimon().deletion_vectors_enabled() && detail.paimon().primary_keys().empty();
+    if (iceberg == append || detail.file_format() != proto::FILE_FORMAT_PARQUET || detail.has_system_table() ||
+        split.has_external_iceberg_read() || split.has_external_paimon_read() || split.has_lance_exact_table_root() ||
+        split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_OSS ||
+        split.exact_source_revision().scope_sha256() != marker.scope_sha256() ||
+        split.source_id() != first.source_id() || split.source_snapshot() != first.source_snapshot() ||
+        split.iceberg_exact_table_root() != first.iceberg_exact_table_root() ||
+        split.paimon_exact_table_root() != first.paimon_exact_table_root() ||
+        split.catalog().SerializeAsString() != catalog || !locations.insert(split.opaque_location()).second) {
+      throw std::invalid_argument("Managed OSS Parquet requires one original table, snapshot and object scope");
+    }
+    indexed |= !detail.index_eval_hints().empty();
+  }
+  // The scalar route verifies the exact encryption policy against its own
+  // receipt. Plain data reads never inherit an index or writer policy.
+  if (!indexed && (marker.server_side_encryption() != proto::OrdinaryOssWritePolicy::UNSPECIFIED ||
+                   !marker.kms_key_id().empty())) {
+    throw std::invalid_argument("Plain managed OSS data reads do not carry an index encryption policy");
+  }
+  return true;
+}
+
 bool isPaimonOssLogicalRead(const proto::DataSplit& split) {
   return split.has_paimon_exact_table_root() &&
       split.exact_source_revision().provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS &&
@@ -1015,7 +1069,8 @@ const proto::ObjectStoreExecutionBinding* qualifiedIcebergEqualityRead(
 }
 
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
-    std::string_view originalAdmissionDigest, bool paimonOssLogicalRead, bool icebergEqualityRead) {
+    std::string_view originalAdmissionDigest, bool paimonOssLogicalRead, bool icebergEqualityRead,
+    bool managedOssParquetRead) {
   // Fixed-PK MOR and MOW are logical READs, not retained physical export/compute qualification.
   if ((pangrova::split::hasPaimonExactMembers(split) || pangrova::split::hasPaimonExactDeletionVector(split)
           || pangrova::split::requiresPaimonExactMorReader(split)
@@ -1029,7 +1084,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       ((request.task_kind() != proto::TASK_KIND_READ && !retainedExportStage(request)) ||
        !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
        (split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 &&
-           !split.has_external_paimon_read() &&
+           !managedOssParquetRead && !split.has_external_paimon_read() &&
            !(paimonOssLogicalRead && isPaimonOssLogicalRead(split)) && !icebergEqualityRead))) {
     throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
   }
@@ -1546,11 +1601,32 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       const auto wire = scalar.SerializeAsString();
       const auto scalarDigest = sha256(wire.data(), wire.size());
       const auto expected = accepted.table_id() + ":" + std::to_string(accepted.version()) + ":scalar:" + hex(scalarDigest);
-      if (!local.has_s3() || local.has_oss() || !local.has_qualified_lance_scalar_read() ||
+      const bool oss = local.has_oss();
+      if (local.has_s3() == oss || !local.has_qualified_lance_scalar_read() ||
+          (!oss && (!marker.scope_sha256().empty() || !marker.kms_key_id().empty() ||
+                    marker.server_side_encryption() != proto::OrdinaryOssWritePolicy::UNSPECIFIED)) ||
           !marker.GetReflection()->GetUnknownFields(marker).empty() || !marker.metadata_request_sha256().empty() ||
           !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
           !constantTimeEqual(marker.selection_sha256(), scalarDigest) || split.data_object_id() != expected) {
         throw std::runtime_error("Private scalar scan differs from its original admitted local qualification");
+      }
+      if (oss) {
+        const auto& receipts = scalar.exact_read_receipts();
+        if (!scalar.has_field_id() || scalar.field_id() < 0 || !scalar.has_equals_i64() ||
+            contributors != 0 || residualSize != 0 || !receipts.has_manifest() ||
+            receipts.objects().empty() || receipts.objects_size() >= 256 ||
+            request.worker_local_storage_bindings_size() != 1 || request.has_worker_local_retained_file() ||
+            request.has_compaction_stage() || request.has_cdc_ingest() || request.has_copy_source_staging_command_sha256() ||
+            request.resource_grant().native_memory_bytes() <= 0 || request.resource_grant().object_store_read_bytes() <= 0) {
+          throw std::invalid_argument("Original OSS BTree requires a bounded single-segment equality read");
+        }
+        const auto requireMember = [&](const auto& receipt) {
+          (void)resource::requireQualifiedOssScalarReadRoute(accepted, receipt, local,
+              request.security().tenant_id(), originalAdmissionDigest, false);
+        };
+        requireMember(receipts.manifest());
+        for (const auto& receipt : receipts.objects()) requireMember(receipt);
+        config.selected_oss_qualified = true;
       }
       config.selected_scalar_qualified = true;
     } else if (detail.has_lance_official_index()) {
@@ -2979,6 +3055,13 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       request.substrait_plan().begin(), request.substrait_plan().end());
 
   requireRetainedExportReadBudget(request);
+  for (const auto& local : request.worker_local_storage_bindings()) {
+    if (local.has_oss() && local.has_qualified_lance_scalar_read() &&
+        (request.splits_size() != 1 || !request.splits(0).file_detail().has_lance_scalar_index())) {
+      throw std::invalid_argument("OSS BTree role is exclusive to its original scalar selection");
+    }
+  }
+  const bool managedOssParquetRead = qualifiedManagedOssParquetRead(request, originalAdmissionDigest);
   requireExternalLanceRead(request, originalAdmissionDigest);
   requireExternalPaimonRead(request, originalAdmissionDigest);
   const bool paimonOssLogicalRead = qualifiedPaimonOssLogicalRead(request, originalAdmissionDigest);
@@ -3007,7 +3090,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       acceptedPaimonMetadataBytes += bytes;
     }
     auto parsed = parseSplit(split, request, originalAdmissionDigest, paimonOssLogicalRead,
-        icebergEqualityStorage != nullptr);
+        icebergEqualityStorage != nullptr, managedOssParquetRead);
     const auto& detail = split.file_detail();
     if (detail.system_table().kind() == proto::SystemTableSplitDetail::PAIMON_ACCEPTED_FILES) {
       const auto [entry, added] = paimonManifestVersions.emplace(split.source_id(), split.source_snapshot());
@@ -3078,10 +3161,12 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
           request.task_kind() != proto::TASK_KIND_READ || request.execution_options().has_write() ||
           request.deadline_epoch_ms() <= 0 || request.resource_grant().native_memory_bytes() <= 0 ||
           request.resource_grant().object_store_read_bytes() <= 0 ||
-          !split.has_exact_source_revision() || split.exact_source_revision().provider() !=
-              proto::ExactObjectRevisionRef::PROVIDER_S3 || detail.has_system_table() ||
+          !split.has_exact_source_revision() || detail.has_system_table() ||
+          (!managedOssParquetRead && split.exact_source_revision().provider() !=
+              proto::ExactObjectRevisionRef::PROVIDER_S3) ||
+          hint.original_revision().provider() != split.exact_source_revision().provider() ||
           hint.data_file_path() != parsed.file_path || hint.original_revision().size_bytes() != hint.index_size_bytes()) {
-        throw std::invalid_argument("Remote scalar index requires a sealed exact S3 read and its original grant");
+        throw std::invalid_argument("Remote scalar index requires a sealed exact read and its original grant");
       }
       (void)resource::requireRetainedExactObjectRoute(hint.original_revision(), hint.index_file_path(),
           split.catalog(), hint.index_root_uri(), resource::ExactObjectRouteProfile::ScalarIndex,

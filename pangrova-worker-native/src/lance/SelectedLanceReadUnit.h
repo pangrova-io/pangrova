@@ -119,8 +119,19 @@ struct SelectedLanceReadUnit final {
         SelectedLanceReadUnit{std::move(partition), std::move(storage), std::move(factory)});
   }
 
-  // Only future independently qualified ordinary scalar admission may call
-  // this owner factory. It is not obtainable through the generic parser.
+  static std::shared_ptr<const SelectedLanceReadUnit> fromOriginalOssScalar(
+      Scalar scalar, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage) {
+    if (!storage || !scalar.has_accepted_snapshot() || !scalar.has_exact_read_receipts() ||
+        !scalar.has_equals_i64() || scalar.segment_uuid().size() != 16 ||
+        !scalar.contributor_uuids().empty() || !scalar.residual_coverage_sha256().empty()) {
+      throw std::invalid_argument("OSS scalar read requires one exact original BTree segment");
+    }
+    auto factory = resource::makeScopedLanceOssScalarReader(
+        scalar.accepted_snapshot(), scalar.exact_read_receipts().manifest(), storage, false);
+    return std::make_shared<const SelectedLanceReadUnit>(
+        SelectedLanceReadUnit{std::move(scalar), std::move(storage), std::move(factory)});
+  }
+
   static std::shared_ptr<const SelectedLanceReadUnit> fromOriginalS3Scalar(
       Scalar scalar, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
       std::shared_ptr<const LanceStorageContext> authority) {

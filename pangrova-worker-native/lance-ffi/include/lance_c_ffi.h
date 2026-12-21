@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 46u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 47u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -434,6 +434,24 @@ typedef struct LanceCJoinedReadOwner {
   void (*cancel)(void*);
   void (*close)(void*);
 } LanceCJoinedReadOwner;
+
+/** One reserved OSS BTree. Readers are the original manifest, complete DATA,
+ * then (observation only) INDEX members, candidate manifest and transaction.
+ * The synchronous single-use writer borrows the checked Native allocation,
+ * returns the byte length of the actual version, or zero on unconfirmed PUT.
+ * As with S3, START consumes payload on entry and ACK reopen requires an
+ * empty payload and no writer. Validation and retirement share the stage. */
+typedef size_t (*LanceCOssScalarPut)(void* owner, const uint8_t* data, size_t len,
+    uint8_t* out_version, size_t capacity);
+LanceCScalarIndexStage* lance_ffi_oss_scalar_index_prepare_from_joined(
+    const uint8_t* request, size_t len, LanceCJoinedReadOwner* owners, size_t count,
+    const LanceCScalarIndexStageOptions* options, LanceCBuffer* output);
+int32_t lance_ffi_oss_scalar_index_member_put(LanceCScalarIndexStage* stage,
+    const uint8_t* request, size_t len, LanceCNativePayload payload,
+    void* owner, LanceCOssScalarPut put, LanceCBuffer* output);
+int32_t lance_ffi_oss_scalar_index_observe_from_joined(
+    const uint8_t* request, size_t len, LanceCJoinedReadOwner* owners, size_t count,
+    uint64_t read_bytes, uint64_t decoded_bytes, LanceCBuffer* output);
 
 /* Prepares the bounded official v1 -> v2 metadata candidate from two
  * original exact joined read owners (manifest, transaction).

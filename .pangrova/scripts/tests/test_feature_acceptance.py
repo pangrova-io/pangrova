@@ -71,6 +71,29 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write(outcome="failure", runtime="2" * 64)
         self.assertEqual(self.row()["status"], "different-runtime")
 
+    def test_qualified_oss_features_require_their_own_exact_client_case(self):
+        for feature in ("Registered Iceberg on OSS", "Registered Paimon on OSS",
+                        "Managed Iceberg scalar SQL on OSS", "Managed Paimon scalar SQL on OSS",
+                        "Lance original BTree publication on OSS"):
+            _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
+            self.name = capture.PACKAGE + suite
+            self.path = self.root / f"TEST-{self.name}.xml"
+
+            def status():
+                return next(row["status"] for row in capture.matrix(self.args)["features"]
+                            if row["feature"] == feature)
+
+            self.method = "differentReadCase"
+            self.write()
+            self.assertEqual(status(), "not-run")
+            self.method = method
+            self.write(outcome="skipped")
+            self.assertEqual(status(), "skipped")
+            self.write(outcome="failure")
+            self.assertEqual(status(), "failed")
+            self.write()
+            self.assertEqual(status(), "observed-local")
+
     def test_exact_stage_replay_has_its_own_evidence_row(self):
         feature = "Exact Stage FILE publication and replay"
         self.suite = "IndependentStageStoragePilotE2ETest"

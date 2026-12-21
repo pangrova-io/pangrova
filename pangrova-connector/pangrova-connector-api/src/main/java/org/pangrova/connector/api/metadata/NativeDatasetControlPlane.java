@@ -56,6 +56,15 @@ public interface NativeDatasetControlPlane {
         return Optional.empty();
     }
 
+    /** Current observed OSS BTree, visible only to the independently qualified scalar reader. */
+    default Optional<SourceSnapshot> observedOssScalarRead(ConnectorSession session, SourceTableKey key) {
+        return Optional.empty();
+    }
+
+    default Optional<SourceSnapshot> originalOssScalarIndexTarget(ConnectorSession session, SourceTableKey key) {
+        return Optional.empty();
+    }
+
     /** Independently reopens an already admitted event table and observes its actual official SDK identity. */
     default void verifyRealtimeEventTable(ConnectorSession session, AcceptedSourceSnapshot accepted,
             byte[] originalAuthorizationScope) {
@@ -76,7 +85,7 @@ public interface NativeDatasetControlPlane {
 
     /** Read the exact stored field IDs under the current schema mutation owner. */
     default NativeDatasetOriginalSchema schemaEvolutionFields(ConnectorSession session,
-            AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget) {
+            AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget, java.util.Set<String> columns) {
         throw new UnsupportedOperationException("Published schema discovery is unavailable");
     }
 

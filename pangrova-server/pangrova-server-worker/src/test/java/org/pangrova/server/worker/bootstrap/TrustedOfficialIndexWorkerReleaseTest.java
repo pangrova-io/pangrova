@@ -132,6 +132,21 @@ class TrustedOfficialIndexWorkerReleaseTest {
     }
 
     @Test
+    void signedOssReaderIsBoundToOneWorkerAndProvider(@TempDir Path root) throws Exception {
+        var selected = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
+                Set.of("LANCE15:OSS:STABLE_ID:BTREE:EQUALITY:oss-reader"));
+        var deployment = new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.of(selected), Optional.empty(), Optional.empty());
+        var roles = deployment.indexRoles("oss-reader");
+        var profile = roles.scalarReadQualification().orElseThrow().profile();
+        assertThat(profile).isEqualTo(org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.OSS_SINGLE);
+        assertThat(profile.accepts("oss://bucket/table")).isTrue();
+        assertThat(profile.accepts("s3://bucket/table")).isFalse();
+        assertThat(roles.scalarQualification()).isEmpty();
+        assertThat(deployment.indexRoles("other").scalarReadQualification()).isEmpty();
+    }
+
+    @Test
     void signedExactTwoCohortBindsOnlyItsNamedScalarWorker(@TempDir Path root) throws Exception {
         var selected = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
                 Set.of(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification.TWO_CONTRIBUTOR_COHORT
@@ -183,6 +198,16 @@ class TrustedOfficialIndexWorkerReleaseTest {
         assertThatThrownBy(() -> pair.forWorker("other")).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
                 java.util.Map.of(build, producer))).isInstanceOf(IllegalArgumentException.class);
+        var ossObserver = signed(root, observe, Set.of("LANCE15:OSS:STABLE_ID:BTREE:two"));
+        assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
+                Map.of(build, producer, observe, ossObserver))).isInstanceOf(IllegalArgumentException.class);
+        var ossProducer = signed(root, build, Set.of("LANCE15:OSS:STABLE_ID:BTREE:one"));
+        var ossPair = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
+                Map.of(build, ossProducer, observe, ossObserver));
+        var ossDeployment = new WorkerDatasetReleaseDeployment.Roles(Optional.empty(), Optional.empty(),
+                Optional.empty(), ossPair, Optional.empty(), Optional.empty(), Optional.empty());
+        assertThat(ossDeployment.indexRoles("one").scalarQualification().orElseThrow().provider())
+                .isEqualTo(org.pangrova.common.enums.StorageType.OSS);
         var dualObserver = signed(root, observe, Set.of("LANCE15:S3:STABLE_ID:BTREE_TWO:two"));
         assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarPublication(
                 Map.of(build, producer, observe, dualObserver))).isInstanceOf(IllegalArgumentException.class);

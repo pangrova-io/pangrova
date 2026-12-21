@@ -169,6 +169,15 @@ public final class OrdinaryFileCustodyExchange {
     /** The existing original source authority confirms, but never creates, this command. */
     public RuntimeCommand proveScalarIndex(LanceScalarIndexEvidence.Worker authenticated, RuntimeCommand command)
             throws InvalidProtocolBufferException {
+        if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
+                .RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
+            var schema = LanceScalarIndexCommandProof.schema(command, authenticated);
+            if (!(authorities.apply(schema.source().deployment()) instanceof LanceScalarIndexAuthority original)) {
+                throw new IllegalStateException("Original scalar schema authority is not installed");
+            }
+            original.requireIndexSchemaProof(schema);
+            return command;
+        }
         var proof = LanceScalarIndexCommandProof.from(command, authenticated);
         if (!(authorities.apply(proof.source().deployment()) instanceof LanceScalarIndexAuthority original)) {
             throw new IllegalStateException("Original scalar index authority is not installed");

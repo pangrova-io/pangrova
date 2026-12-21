@@ -2,6 +2,11 @@
 #include "lance/NativeScalarIndexControl.h"
 
 #include <array>
+#include <atomic>
+#include <cstring>
+#include <exception>
+#include <istream>
+#include <vector>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -10,8 +15,16 @@
 
 #include "engine/observability/PangrovaLog.h"
 #include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/BoundedCallVersionReader.h"
+#include "engine/resource/OrdinaryFileProviderSession.h"
+#include "engine/resource/ScopedTaskReadDeadline.h"
+#include "engine/resource/TaskObjectReadBudget.h"
+#ifdef PANGROVA_LINK_OSS_READER
+#include "engine/resource/oss/OssVersionedPutBody.h"
+#endif
 #include "engine/resource/OriginalOwnedStageSlot.h"
 #include "engine/resource/RetainedPoolBuffer.h"
+#include "engine/resource/ScopedSourceReaderFactory.h"
 #include "engine/resource/StorageReadLease.h"
 #include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceOriginalReadOwners.h"
@@ -128,11 +141,126 @@ std::string localBinding(const proto::RuntimeCommand& command, const proto::Lanc
       request.security().tenant_id(), request.accepted_source().dataset_uri());
 }
 
+// The host has checked the original signed command. The V4 session is
+// additionally bound to that exact catalog, tenant, SSE policy and scope.
+template <typename Call>
+void withOssScalarOwners(const proto::LanceScalarIndexPrepareRequest& request,
+    const proto::LanceScalarIndexObserveRequest* observation, const std::string& binding, Call&& call) {
+  const auto& accepted = request.accepted_source();
+  const auto& receipts = request.exact_receipts();
+  proto::ObjectStoreExecutionBinding local;
+  if (!local.ParseFromString(binding) || !local.GetReflection()->GetUnknownFields(local).empty() ||
+      !local.has_oss() || local.has_s3() || !local.has_ordinary_oss_write_policy() ||
+      !accepted.dataset_uri().starts_with("oss://") || !request.second_segment_uuid().empty() ||
+      request.sdk_fragments_size() != 0 || request.has_sdk_residual_fragment() ||
+      !receipts.has_manifest() || receipts.objects_size() < 1 || receipts.objects_size() > 256 ||
+      receipts.complete_data_objects() != static_cast<uint64_t>(receipts.objects_size()) ||
+      (observation && (!observation->has_manifest() || !observation->has_transaction() ||
+          observation->index_members_size() < 1 ||
+          observation->index_members_size() + receipts.objects_size() > 256))) {
+    throw std::invalid_argument("OSS BTree requires the original reserved single-segment V4 owner");
+  }
+  const auto& root = accepted.dataset_uri();
+  const auto& scope = accepted.exact_revision_scope_sha256();
+  const auto& tenant = request.security().tenant_id();
+  auto session = std::make_shared<resource::OrdinaryFileProviderSession>(local, request.catalog(),
+      root, scope, tenant, root + "/" + receipts.manifest().relative_path());
+  std::vector<const proto::LanceReadObjectReceipt*> members{&receipts.manifest()};
+  for (const auto& member : receipts.objects()) members.push_back(&member);
+  if (observation) {
+    for (const auto& member : observation->index_members()) members.push_back(&member);
+    members.push_back(&observation->manifest());
+    members.push_back(&observation->transaction());
+  }
+  const auto bytes = observation ? observation->object_read_budget_bytes() : request.source_read_budget_bytes();
+  const auto deadline = observation ? observation->deadline_epoch_ms() : request.deadline_epoch_ms();
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(bytes);
+  auto calls = std::make_shared<std::atomic_uint32_t>(8192);
+  using Lease = resource::StorageReadLease;
+  auto lease = std::make_shared<Lease>(budget, Lease::Deadline::max(), 1, resource::kExactReadRangeBytes);
+  try {
+    LanceOriginalReadOwners owners(request.catalog(), root, scope, members, local, tenant, lease,
+        deadline, Lease::Deadline::max(), [session, root, calls](const proto::LanceReadObjectReceipt& member) {
+          auto reader = session->openVersion(root + "/" + member.relative_path(), member.revision());
+          return std::make_unique<resource::BoundedCallVersionReader>(std::move(reader), calls);
+        });
+    call(owners.slots(), session);
+  } catch (...) {
+    lease->revokeAndDrain();
+    budget->stopAndDrain();
+    throw;
+  }
+  lease->revokeAndDrain();
+  budget->stopAndDrain();
+}
+
+#ifdef PANGROVA_LINK_OSS_READER
+// A read-only view of Rust's sealed Velox allocation. OSS inspects the
+// complete payload, rewinds once and checks the SHA again while uploading.
+class IndexPayloadView final : public std::streambuf {
+ public:
+  IndexPayloadView(const uint8_t* bytes, size_t size) {
+    auto* first = const_cast<char*>(reinterpret_cast<const char*>(bytes));
+    setg(first, first, first + size);
+  }
+ private:
+  pos_type seekoff(off_type offset, std::ios_base::seekdir way, std::ios_base::openmode mode) override {
+    if (offset != 0 || way != std::ios_base::beg || mode != std::ios_base::in) return pos_type(off_type(-1));
+    setg(eback(), eback(), egptr());
+    return pos_type(0);
+  }
+};
+
+struct OssScalarWriter {
+  const resource::OrdinaryFileProviderSession& session;
+  const proto::LanceScalarIndexMemberPutRequest& request;
+  velox::VeloxMemoryGovernor& governor;
+  std::exception_ptr failure{};
+
+  static size_t put(void* context, const uint8_t* data, size_t size, uint8_t* result, size_t capacity) noexcept {
+    auto& writer = *static_cast<OssScalarWriter*>(context);
+    try {
+      const auto& member = writer.request.member();
+      const auto& original = writer.request.original();
+      if (!data || !result || !size || size != member.size_bytes() || !sha(member.content_sha256()) ||
+          !member.relative_path().starts_with("_indices/" + original.index_uuid() + "/")) {
+        throw std::invalid_argument("OSS BTree START differs from the original stage");
+      }
+      auto deadline = resource::ScopedTaskReadDeadline::admit(writer.request.deadline_epoch_ms());
+      auto checkpoint = [&deadline] {
+        if (!deadline || !deadline->callDeadline()) throw std::runtime_error("Expired OSS BTree member START");
+      };
+      checkpoint();
+      const auto uri = original.accepted_source().dataset_uri() + "/" + member.relative_path();
+      (void)writer.session.requireKey(uri);
+      IndexPayloadView view(data, size);
+      std::istream input(&view);
+      const resource::FileContentIdentity content{member.content_sha256().digest(), size};
+      auto pool = writer.governor.veloxMemoryManager()->addLeafPool("original-oss-btree-md5-window");
+      auto body = resource::withRetainedPoolScratch(pool,
+          std::min(size, resource::OssVersionedPutBody::kWindowBytes), [&](std::span<char> scratch) {
+            return std::make_unique<resource::OssVersionedPutBody>(input, content, scratch, checkpoint);
+          });
+      checkpoint();
+      const auto version = writer.session.oss().putVersioned(uri, *body, writer.session.encryption());
+      if (!body->complete() || version.empty() || version.size() > capacity) {
+        throw std::runtime_error("Incomplete original OSS BTree version receipt");
+      }
+      std::memcpy(result, version.data(), version.size());
+      return version.size();
+    } catch (...) {
+      writer.failure = std::current_exception();
+      return 0;
+    }
+  }
+};
+#endif
+
 class ScalarStage final {
  public:
   ScalarStage(const proto::LanceScalarIndexPrepareRequest& request, std::string binding,
       velox::VeloxMemoryGovernor& governor)
-      : binding_(std::move(binding)), storage_(binding_) {
+      : binding_(std::move(binding)) {
     if (!governor.spillEnabled() || governor.spillDirectory().empty() ||
         !std::filesystem::path(governor.spillDirectory()).is_absolute() ||
         (governor.maxSpillBytes() > 0 &&
@@ -148,8 +276,18 @@ class ScalarStage final {
         request.source_read_budget_bytes(), request.index_write_budget_bytes(), kDecodedBytes};
     const auto bytes = request.SerializeAsString();
     Returned returned;
-    handle_.reset(lance_ffi_scalar_index_stage_prepare(storage_.get(),
-        reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &options, &returned.value));
+    if (request.accepted_source().dataset_uri().starts_with("oss://")) {
+      withOssScalarOwners(request, nullptr, binding_, [&](auto slots, const auto& session) {
+        oss_ = session;
+        handle_.reset(lance_ffi_oss_scalar_index_prepare_from_joined(
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), slots.data(), slots.size(),
+            &options, &returned.value));
+      });
+    } else {
+      storage_ = std::make_unique<LanceStorageContext>(binding_);
+      handle_.reset(lance_ffi_scalar_index_stage_prepare(storage_->get(),
+          reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &options, &returned.value));
+    }
     if (!handle_) failure("Original scalar stage preparation failed");
     result_ = returned.bytes();
     const auto result = decode<proto::LanceScalarIndexPrepareResult>(result_);
@@ -179,8 +317,23 @@ class ScalarStage final {
     Returned returned;
     // The C ABI adopts the actual allocation even on error. A durable
     // ACK reopen passes no payload and cannot re-enter physical create.
+    if (oss_) {
+#ifdef PANGROVA_LINK_OSS_READER
+      OssScalarWriter writer{*oss_, request, governor};
+      const bool start = !request.has_acknowledged_revision();
+      allocation.release();
+      const auto status = lance_ffi_oss_scalar_index_member_put(handle_.get(),
+          reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), payload, start ? &writer : nullptr,
+          start ? &OssScalarWriter::put : nullptr, &returned.value);
+      if (writer.failure) std::rethrow_exception(writer.failure);
+      if (status != 0) failure("Original OSS BTree member result is unconfirmed");
+      return decode<proto::LanceScalarIndexMemberPutResult>(returned.bytes());
+#else
+      throw std::logic_error("OSS BTree requires the linked V4 provider");
+#endif
+    }
     allocation.release();
-    if (lance_ffi_scalar_index_stage_member_put(handle_.get(), storage_.get(),
+    if (lance_ffi_scalar_index_stage_member_put(handle_.get(), storage_->get(),
         reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), payload, &returned.value) != 0) {
       failure("Original scalar member result is unconfirmed");
     }
@@ -211,7 +364,8 @@ class ScalarStage final {
     }
   };
   const std::string binding_;
-  const LanceStorageContext storage_;
+  std::unique_ptr<LanceStorageContext> storage_;
+  std::shared_ptr<resource::OrdinaryFileProviderSession> oss_;
   std::string result_;
   std::unique_ptr<LanceCScalarIndexStage, Deleter> handle_;
 };
@@ -249,12 +403,21 @@ proto::RuntimeCommandResponse observe(const proto::RuntimeCommand& command) {
     throw std::invalid_argument("Original scalar observer lacks its actual separate read grant");
   }
   identity(request.original());
-  const LanceStorageContext storage(localBinding(command, request.original()));
+  const auto binding = localBinding(command, request.original());
   const auto bytes = request.SerializeAsString();
   Returned returned;
-  if (lance_ffi_scalar_index_observe(storage.get(), reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
-      request.object_read_budget_bytes(), kDecodedBytes, &returned.value) != 0) {
-    failure("Original independent scalar observation failed");
+  if (request.original().accepted_source().dataset_uri().starts_with("oss://")) {
+    withOssScalarOwners(request.original(), &request, binding, [&](auto slots, const auto&) {
+      if (lance_ffi_oss_scalar_index_observe_from_joined(reinterpret_cast<const uint8_t*>(bytes.data()),
+          bytes.size(), slots.data(), slots.size(), request.object_read_budget_bytes(), kDecodedBytes,
+          &returned.value) != 0) failure("Original OSS BTree observation failed");
+    });
+  } else {
+    const LanceStorageContext storage(binding);
+    if (lance_ffi_scalar_index_observe(storage.get(), reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
+        request.object_read_budget_bytes(), kDecodedBytes, &returned.value) != 0) {
+      failure("Original independent scalar observation failed");
+    }
   }
   const auto result = decode<proto::LanceScalarIndexObserveResult>(returned.bytes());
   const bool residual = request.original().has_sdk_residual_fragment();
@@ -294,23 +457,34 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
   const auto bytes = resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
       request.security().tenant_id(), accepted.dataset_uri());
   proto::ObjectStoreExecutionBinding local;
-  if (!local.ParseFromString(bytes) || !local.has_s3() || local.has_oss()) {
-    throw std::invalid_argument("Scalar read planning requires its original qualified S3 provider");
+  if (!local.ParseFromString(bytes) || local.has_s3() == local.has_oss()) {
+    throw std::invalid_argument("Scalar read planning requires one original qualified provider");
   }
+  const bool oss = local.has_oss();
   const bool multi = plan.has_max_index_contributors();
   const auto& scalarMarker = local.qualified_lance_scalar_read();
   const bool exactResidual = plan.exact_residual();
-  if ((exactResidual && plan.max_index_contributors() != 2) ||
-      scalarMarker.exact_contributors() != plan.max_index_contributors() ||
+  if ((oss && (multi || exactResidual)) || (exactResidual && plan.max_index_contributors() != 2) ||
+      (!oss && (!scalarMarker.scope_sha256().empty() || !scalarMarker.kms_key_id().empty() ||
+                scalarMarker.server_side_encryption() != proto::OrdinaryOssWritePolicy::UNSPECIFIED)) ||
+      scalarMarker.exact_contributors() != (oss ? 1u : plan.max_index_contributors()) ||
       exactResidual != scalarMarker.exact_residual() ||
-      multi != local.has_qualified_lance_scalar_read() ||
-      (multi && (!scalarMarker.GetReflection()->GetUnknownFields(scalarMarker).empty() ||
+      (multi || oss) != local.has_qualified_lance_scalar_read() ||
+      ((multi || oss) && (!scalarMarker.GetReflection()->GetUnknownFields(scalarMarker).empty() ||
           !scalarMarker.task_sha256().empty() || !scalarMarker.selection_sha256().empty() ||
           scalarMarker.metadata_request_sha256() != sha256(request.SerializeAsString())))) {
     throw std::invalid_argument("Scalar metadata plan differs from the verified original Worker-local read profile");
   }
-  const LanceStorageContext storage(bytes);
-  auto budget = std::make_shared<resource::TaskObjectReadBudget>(plan.metadata_budget_bytes());
+  LanceOriginalReadOwners::Factory factory;
+  if (oss) {
+    factory = resource::makeScopedLanceOssScalarReader(accepted, receipts.manifest(),
+        std::make_shared<const proto::ObjectStoreExecutionBinding>(local), true);
+  } else {
+    factory = [&, storage = std::make_shared<const LanceStorageContext>(bytes)](const auto& original) {
+      return openRetainedS3Reader(storage->get(), accepted, original, local, request.security().tenant_id());
+    };
+  }
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(plan.metadata_budget_bytes(), accepted.tenant_id());
   auto lease = std::make_shared<resource::StorageReadLease>(budget,
       resource::StorageReadLease::Deadline::max(), 1, resource::kExactReadRangeBytes);
   const std::array<const proto::LanceReadObjectReceipt*, 1> manifest{&receipts.manifest()};
@@ -318,11 +492,8 @@ proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
   Returned returned;
   try {
     LanceOriginalReadOwners owners(accepted, manifest, local, request.security().tenant_id(),
-        lease, plan.deadline_epoch_ms(), resource::StorageReadLease::Deadline::max(),
-        [&](const proto::LanceReadObjectReceipt& original) {
-          return openRetainedS3Reader(storage.get(), accepted, original,
-              local, request.security().tenant_id());
-        });
+        lease, plan.deadline_epoch_ms(), resource::StorageReadLease::Deadline::max(), std::move(factory),
+        oss ? LanceOriginalReadOwners::OriginalRead::OssScalarPlan : LanceOriginalReadOwners::OriginalRead::S3);
     auto slots = owners.slots();
     const auto planRead = exactResidual ? lance_ffi_plan_exact_residual_scalar_index_read
         : plan.max_index_contributors() == 3 ? lance_ffi_plan_exact_three_scalar_index_read

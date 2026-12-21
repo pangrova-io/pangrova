@@ -1,6 +1,8 @@
 package org.pangrova.protocol.catalog;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.protocol.catalog.enums.LanceScalarIndexIdentityMode;
 import org.pangrova.protocol.v2.LanceScalarIndexKind;
@@ -36,10 +38,28 @@ class LanceScalarIndexWorkerQualificationTest {
     }
 
     @Test
+    void signedPublicationCannotCrossProvidersOrUseUnqualifiedOssSegments() {
+        var build = LanceIndexQualificationRole.BUILD;
+        var oss = new LanceScalarIndexWorkerQualification(build, DIGEST, DIGEST, 1,
+                LanceScalarIndexIdentityMode.RESERVED, StorageType.OSS);
+        var source = AcceptedSourceSnapshotRef.newBuilder().setDatasetUri("oss://bucket/docs");
+        var request = LanceScalarIndexPrepareRequest.newBuilder().setAcceptedSource(source).build();
+        oss.requireOriginalProfile(request);
+        assertThatThrownBy(() -> qualification(build).requireOriginalProfile(request))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> oss.requireOriginalProfile(request.toBuilder()
+                .setAcceptedSource(source.setDatasetUri("s3://bucket/docs")).build()))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> new LanceScalarIndexWorkerQualification(build, DIGEST, DIGEST, 2,
+                LanceScalarIndexIdentityMode.RESERVED, StorageType.OSS)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void originalPublicationSegmentCountRequiresItsExactSignedCohort() {
         var single = qualification(LanceIndexQualificationRole.BUILD);
         var dual = new LanceScalarIndexWorkerQualification(LanceIndexQualificationRole.BUILD, DIGEST, DIGEST, 2);
-        var original = LanceScalarIndexPrepareRequest.getDefaultInstance();
+        var original = LanceScalarIndexPrepareRequest.newBuilder()
+                .setAcceptedSource(AcceptedSourceSnapshotRef.newBuilder().setDatasetUri("s3://bucket/docs")).build();
         var two = original.toBuilder().setSecondSegmentUuid("00000000-0000-4000-8000-000000000001").build();
         single.requireOriginalProfile(original);
         dual.requireOriginalProfile(two);
@@ -51,9 +71,10 @@ class LanceScalarIndexWorkerQualificationTest {
     void sdkGeneratedRosterRequiresItsOwnSignedExactThreeProfile() {
         var build = LanceIndexQualificationRole.BUILD;
         var sdk = new LanceScalarIndexWorkerQualification(build, DIGEST, DIGEST, 3,
-                LanceScalarIndexIdentityMode.SDK_ASSIGNED);
+                LanceScalarIndexIdentityMode.SDK_ASSIGNED, StorageType.S3);
         var legacy = new LanceScalarIndexWorkerQualification(build, DIGEST, DIGEST, 2);
         var request = LanceScalarIndexPrepareRequest.newBuilder()
+                .setAcceptedSource(AcceptedSourceSnapshotRef.newBuilder().setDatasetUri("s3://bucket/docs"))
                 .setKind(LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE)
                 .setExpectedRows(3).setMaximumIndexMembers(3);
         for (int fragment : new int[] {2, 4, 8}) {

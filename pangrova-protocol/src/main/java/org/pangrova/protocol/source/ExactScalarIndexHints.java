@@ -29,7 +29,8 @@ final class ExactScalarIndexHints {
         var detail = split.getFileDetail();
         if (!split.hasExactSourceRevision() || split.hasExternalIcebergRead() || split.hasExternalPaimonRead()
                 || split.hasLanceExactTableRoot() || split.hasIcebergExactTableRoot() == split.hasPaimonExactTableRoot()
-                || split.getExactSourceRevision().getProvider() != ExactObjectRevisionRef.Provider.PROVIDER_S3
+                || (split.getExactSourceRevision().getProvider() != ExactObjectRevisionRef.Provider.PROVIDER_S3
+                        && split.getExactSourceRevision().getProvider() != ExactObjectRevisionRef.Provider.PROVIDER_OSS)
                 || detail.getFileFormat() != FileFormat.FILE_FORMAT_PARQUET) return false;
         if (split.hasIcebergExactTableRoot()) {
             return detail.hasIceberg() && detail.getIceberg().getDeleteFilesCount() == 0
@@ -50,7 +51,8 @@ final class ExactScalarIndexHints {
             if (name.isBlank() || name.indexOf('/') >= 0) throw unsupported();
         }
         var root = detail.getIndexEvalHints(0).getIndexRootUri();
-        var directory = StorageObjectScope.canonical("s3", root);
+        var provider = ObjectRevisionCodec.decode(split.getExactSourceRevision()).provider();
+        var directory = StorageObjectScope.canonical(provider.name().toLowerCase(java.util.Locale.ROOT), root);
         if (root.endsWith("/") || !directory.getHost().equals(directory.getRawAuthority())
                 || !directory.getHost().equals(URI.create(split.getOpaqueLocation()).getRawAuthority())) {
             throw unsupported();
@@ -58,13 +60,13 @@ final class ExactScalarIndexHints {
         var prefix = root + "/v3/" + String.join("/", table) + "/";
         var file = Sha256Digests.sha256Hex(split.getOpaqueLocation()).substring(0, 32) + ".idx";
         for (var hint : detail.getIndexEvalHintsList()) {
-            requireArtifact(split, hint, root, prefix, file);
+            requireArtifact(split, hint, root, prefix, file, provider);
         }
         return split.toBuilder().setFileDetail(detail.toBuilder().clearIndexEvalHints()).build();
     }
 
     private static void requireArtifact(DataSplit split, IndexEvalHintDetail hint, String root, String prefix,
-            String file) {
+            String file, StorageType provider) {
         var predicate = hint.getPredicate();
         if (!hint.hasOriginalRevision() || !root.equals(hint.getIndexRootUri())
                 || !hint.getUnknownFields().asMap().isEmpty() || !TYPES.contains(hint.getIndexType())
@@ -77,13 +79,13 @@ final class ExactScalarIndexHints {
         var path = hint.getIndexFilePath();
         String index = hint.getIndexId();
         String base = prefix + index + "/g";
-        if (revision.provider() != StorageType.S3 || revision.sizeBytes() != hint.getIndexSizeBytes()
+        if (revision.provider() != provider || revision.sizeBytes() != hint.getIndexSizeBytes()
                 || hint.getOriginalRevision().getScopeSha256().equals(split.getExactSourceRevision().getScopeSha256())
                 || !hint.getOriginalRevision().getScopeSha256().equals(
                         split.getFileDetail().getIndexEvalHints(0).getOriginalRevision().getScopeSha256())
                 || !path.startsWith(base) || !canonicalUuid(index)) throw unsupported();
         ExactSourceReadContract.requireCanonicalUri(path, revision);
-        StorageObjectScope.object("s3", root, path);
+        StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT), root, path);
         String[] parts = path.substring(base.length()).split("/", -1);
         if (parts.length != 3 || !canonicalUuid(parts[1]) || !parts[2].equals(file)) throw unsupported();
         int physical = Integer.parseInt(parts[0]);

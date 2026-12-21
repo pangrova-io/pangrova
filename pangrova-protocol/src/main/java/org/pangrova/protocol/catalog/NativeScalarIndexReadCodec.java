@@ -64,7 +64,7 @@ public final class NativeScalarIndexReadCodec {
                 .setMetadataBudgetBytes(Math.min(limits.metadataBytes(),
                         NativeDatasetReadReceiptPort.MAX_INDEX_METADATA_BYTES))
                 .setManifestOnly(NativeDatasetReadReceiptCodec.encodeSelected(snapshot, original, List.of()));
-        if (profile != NativeScalarIndexReadProfile.SINGLE) request.setMaxIndexContributors(profile.contributors());
+        if (profile.contributors() > 1) request.setMaxIndexContributors(profile.contributors());
         if (profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL) request.setExactResidual(true);
         var result = request.build();
         requirePlan(result, catalog, profile);
@@ -90,7 +90,7 @@ public final class NativeScalarIndexReadCodec {
                 || request.getManifestOnly().getPhysicalProjectionCount() != 0) {
             throw invalid("Scalar metadata planning requires its original manifest-only selection");
         }
-        var source = source(request.getAcceptedSnapshot(), catalog);
+        var source = source(request.getAcceptedSnapshot(), catalog, profile);
         if (source.manifestSize() > request.getMetadataBudgetBytes()) {
             throw invalid("Scalar manifest exceeds its original metadata reservation");
         }
@@ -207,7 +207,7 @@ public final class NativeScalarIndexReadCodec {
         }
         NativeDatasetReadPlanCodec.requireProjection(selection.getExactReadReceipts().getPhysicalProjectionList());
         return NativeDatasetReadReceiptCodec.decodeSelection(selection.getExactReadReceipts(),
-                source(selection.getAcceptedSnapshot(), catalog), Optional.empty());
+                source(selection.getAcceptedSnapshot(), catalog, profile), Optional.empty());
     }
 
     /** Original bound predicate and projection, with no storage or Worker authorization. */
@@ -348,11 +348,11 @@ public final class NativeScalarIndexReadCodec {
     }
 
     private static AcceptedSourceSnapshot source(org.pangrova.protocol.v2.AcceptedSourceSnapshotRef wire,
-            CatalogExecutionBinding catalog) {
+            CatalogExecutionBinding catalog, NativeScalarIndexReadProfile profile) {
         var source = SourceSnapshotCodec.decode(wire, catalog);
-        if (!source.datasetUri().startsWith("s3://") || source.exactRevisionScopeSha256().isEmpty()
+        if (!profile.accepts(source.datasetUri()) || source.exactRevisionScopeSha256().isEmpty()
                 || !SourceSnapshotCodec.encode(source, catalog).equals(wire)) {
-            throw invalid("Scalar read requires its original root-local retained S3 cohort");
+            throw invalid("Scalar read requires its original root-local retained provider cohort");
         }
         return source;
     }
@@ -363,7 +363,7 @@ public final class NativeScalarIndexReadCodec {
     }
 
     private static void requireLimit(NativeScalarIndexReadProfile profile, LanceScalarIndexReadPlanRequest request) {
-        boolean multi = profile != NativeScalarIndexReadProfile.SINGLE;
+        boolean multi = profile.contributors() > 1;
         if (request.hasMaxIndexContributors() != multi
                 || (multi && request.getMaxIndexContributors() != profile.contributors())
                 || request.getExactResidual() != (profile == NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL)) {
@@ -377,7 +377,7 @@ public final class NativeScalarIndexReadCodec {
 
     private static boolean exactRoster(NativeScalarIndexReadProfile profile, ByteString single,
             List<ByteString> contributors) {
-        if (profile == NativeScalarIndexReadProfile.SINGLE) {
+        if (profile.contributors() == 1) {
             return single.size() == 16 && contributors.isEmpty();
         }
         if (!single.isEmpty() || contributors.size() != profile.contributors()) return false;

@@ -28,6 +28,10 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedSourceReader(
     const protocol::v2::DataSplit& selected, const protocol::v2::ObjectStoreExecutionBinding& storage,
     const std::string& tenant, const ScopedSourceReaderFactory& ossProvider = {});
 
+// Only a sealed member of the original data split may select a scalar artifact.
+std::unique_ptr<ScopedObjectVersionReader> openScopedScalarIndexReader(
+    const split::ExactSourceReadContext& context, int ordinal, const std::string& tenant);
+
 // The only source of a retained MOR member is the previously validated
 // original group. The normal whole-file injected factory is unchanged.
 std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
@@ -52,6 +56,10 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedIcebergEqualityMember(
 
 using ScopedLanceOssReaderFactory = std::function<std::unique_ptr<ScopedObjectVersionReader>(
     const protocol::v2::LanceReadObjectReceipt&)>;
+
+ScopedLanceOssReaderFactory makeScopedLanceOssScalarReader(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted, const protocol::v2::LanceReadObjectReceipt& manifest,
+    std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage, bool metadata);
 
 // Build a task-local provider session from the already admitted selected route.
 ScopedLanceOssReaderFactory makeScopedLanceOssSelectedReader(

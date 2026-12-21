@@ -291,7 +291,8 @@ public final class NativeReadReceiptPorts {
         var current = scalarQualification;
         if (current == null || query.queryAuthority().isEmpty()) return Optional.empty();
         var result = current.resolve(query, key, snapshot, equality);
-        return result.filter(proof -> proof.owner() == query.queryAuthority().orElseThrow()
+        return result.filter(proof -> proof.worker().profile().accepts(snapshot.datasetUri())
+                && proof.owner() == query.queryAuthority().orElseThrow()
                 && !proof.owner().isClosed() && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
     }
 

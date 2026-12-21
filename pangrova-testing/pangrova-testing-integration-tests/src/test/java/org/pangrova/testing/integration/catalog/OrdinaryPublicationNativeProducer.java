@@ -123,6 +123,11 @@ final class OrdinaryPublicationNativeProducer {
         return physicalFence(descriptor, SCHEMA, java.util.List.of("INTEGER"), actor.tenant(), actor.principal());
     }
 
+    static byte[] i64PhysicalFence(CatalogDescriptor descriptor,
+            LanceOrdinaryFileOwnerIntegrationTest.FixtureActor actor) {
+        return physicalFence(descriptor, I64_SCHEMA, java.util.List.of("BIGINT"), actor.tenant(), actor.principal());
+    }
+
     static byte[] i64PhysicalFence(CatalogDescriptor descriptor) {
         return physicalFence(descriptor, I64_SCHEMA, java.util.List.of("BIGINT"));
     }

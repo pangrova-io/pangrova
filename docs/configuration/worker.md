@@ -118,6 +118,14 @@ installs only the role matching its own `worker.id`. Both require the Native
 catalog runtime and enrolled mTLS receipt port. Keep the pair out of the
 manifest on unrelated Workers.
 
+For a single-segment OSS B-tree, use the OSS producer and observer cohorts
+from the same release. The Worker checks the original tenant, deployment,
+provider and exact object scope before opening the catalog lease for Native
+execution. Neither role authorizes ordinary queries against the index.
+The OSS equality reader must be signed separately for its own Worker ID.
+It can enumerate the original manifest and read the selected index members
+under the recorded encryption scope. It cannot update rows or publish an index.
+
 For indexed equality or ranked search reads, the [separate reader grant](coordinator.md#signed-dataset-deployment)
 must name this `worker.id`. The Worker verifies the artifact and inventory at
 startup and requires the authenticated catalog runtime. Build and observation

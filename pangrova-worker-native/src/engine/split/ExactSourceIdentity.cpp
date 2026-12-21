@@ -550,8 +550,9 @@ bool canonicalIndexUuid(std::string_view id) {
 DataSplit requireScalarOriginal(const DataSplit& split) {
   const auto& detail = split.file_detail();
   const auto& source = split.exact_source_revision();
-  const auto s3 = ExactObjectRevisionRef::PROVIDER_S3;
-  if (!split.has_exact_source_revision() || source.provider() != s3 || split.has_external_iceberg_read() ||
+  const auto provider = source.provider();
+  if (!split.has_exact_source_revision() || !resource::validExactObjectRevisionEnvelope(source) ||
+      split.has_external_iceberg_read() ||
       split.has_external_paimon_read() || split.has_lance_exact_table_root() ||
       split.has_iceberg_exact_table_root() == split.has_paimon_exact_table_root() ||
       detail.file_format() != FILE_FORMAT_PARQUET) invalidScalarHint();
@@ -570,8 +571,8 @@ DataSplit requireScalarOriginal(const DataSplit& split) {
   if (javaBlank(table.substr(schema, last - schema)) || javaBlank(table.substr(last + 1))) invalidScalarHint();
   std::replace(table.begin(), table.end(), '.', '/');
   const auto& root = detail.index_eval_hints(0).index_root_uri();
-  const auto bucket = resource::requireExactObjectLocation(s3, split.opaque_location(), false).first;
-  if (resource::requireExactObjectLocation(s3, root, false).first != bucket) invalidScalarHint();
+  const auto bucket = resource::requireExactObjectLocation(provider, split.opaque_location(), false).first;
+  if (resource::requireExactObjectLocation(provider, root, false).first != bucket) invalidScalarHint();
   const auto prefix = root + "/v3/" + table + "/";
   const auto suffix = "/" + hex(digest(split.opaque_location())).substr(0, 32) + ".idx";
   for (const auto& hint : detail.index_eval_hints()) {
@@ -586,11 +587,11 @@ DataSplit requireScalarOriginal(const DataSplit& split) {
         hint.index_sha256().size() != 32 || hint.index_size_bytes() < 20 ||
         hint.index_size_bytes() > 50ULL * 1024 * 1024 ||
         !canonicalIndexUuid(hint.index_id()) || hint.generation() < 0 || !hint.has_original_revision() ||
-        !resource::validExactObjectRevisionEnvelope(receipt) || receipt.provider() != s3 ||
+        !resource::validExactObjectRevisionEnvelope(receipt) || receipt.provider() != provider ||
         javaBlank(receipt.version_id()) || receipt.scope_sha256() == source.scope_sha256() ||
         receipt.scope_sha256() != detail.index_eval_hints(0).original_revision().scope_sha256() ||
         receipt.size_bytes() != hint.index_size_bytes() ||
-        resource::requireExactObjectLocation(s3, path, false).second != receipt.object_key()) invalidScalarHint();
+        resource::requireExactObjectLocation(provider, path, false).second != receipt.object_key()) invalidScalarHint();
     const auto base = prefix + hint.index_id() + "/g";
     if (!path.starts_with(base) || !path.ends_with(suffix)) invalidScalarHint();
     const auto start = base.size();

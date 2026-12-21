@@ -22,6 +22,12 @@ public final class LanceSourceDefinitions {
     }
 
     public interface OrdinaryAppend {
+        /** Read metadata for an independently observed scalar publication, without granting mutation. */
+        default Optional<SourceSnapshot> currentObservedOssBtree(
+                org.pangrova.connector.api.metadata.SourceTableKey key) {
+            return Optional.empty();
+        }
+
         /** Returns only the current, independently sealed ordinary OSS parent. */
         default Optional<SourceSnapshot> currentOssMutationTarget(
                 org.pangrova.connector.api.metadata.SourceTableKey key) {

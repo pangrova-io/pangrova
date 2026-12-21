@@ -337,12 +337,19 @@ public final class WorkerHttpBootstrap {
                     new org.pangrova.worker.dataset.NativeOssBlobReadControl(config.workerId(), refs.taskManager(),
                             qualification, org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                                     refs.nativeCapabilityInventory()))).orElse(null);
-            var selectedOss = refs.originalOssSelectedQualification().map(qualification ->
-                    new org.pangrova.worker.dataset.NativeLanceOssSelectedPlanningControl(
-                            config.workerId(), refs.taskManager(), qualification,
+            var scalarSchema = refs.scalarIndexQualification().filter(role ->
+                    role.provider() == org.pangrova.common.enums.StorageType.OSS
+                    && role.role() == LanceIndexQualificationRole.INDEPENDENT_OBSERVE);
+            var scalarReader = refs.scalarReadQualification().filter(role ->
+                    role.profile() == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.OSS_SINGLE);
+            var selectedOss = refs.originalOssSelectedQualification().isPresent() || scalarSchema.isPresent()
+                    || scalarReader.isPresent()
+                    ? new org.pangrova.worker.dataset.NativeLanceOssSelectedPlanningControl(
+                            config.workerId(), refs.taskManager(), refs.originalOssSelectedQualification(),
                             org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                                     refs.nativeCapabilityInventory()),
-                            refs.originalOssMutationQualification())).orElse(null);
+                            refs.originalOssMutationQualification(), scalarSchema, refs.scalarIndexProof(),
+                            scalarReader) : null;
             return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary,
                     scalarIndex, scalarRead,
                     realtime, officialIndex, officialRead, ossBlobRead, history, selectedOss);

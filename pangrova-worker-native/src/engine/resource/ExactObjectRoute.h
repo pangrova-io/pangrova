@@ -117,6 +117,13 @@ ExactObjectRoute requireQualifiedOssSelectedReadRoute(
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant,
     std::string_view admissionSha256, bool metadataRequest);
 
+// The manifest-only and selected single-segment BTree reads have their own
+// local role. No ordinary selected Dataset or writer policy is transferable.
+ExactObjectRoute requireQualifiedOssScalarReadRoute(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted, const protocol::v2::LanceReadObjectReceipt& receipt,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant,
+    std::string_view admissionSha256, bool metadataRequest);
+
 // Original private Blob CREATE role and immutable owner. Input artifact roots
 // retain their own scope in addition to the independently frozen target root.
 struct OriginalOssBlobRoute {

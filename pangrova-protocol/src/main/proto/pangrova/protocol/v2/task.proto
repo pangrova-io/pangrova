@@ -307,6 +307,18 @@ message ObjectStoreExecutionBinding {
   QualifiedExternalPaimonRead qualified_external_paimon_read = 18;
   // Local only. Dedicated read admission over the original external Lance observation.
   QualifiedExternalLanceRead qualified_external_lance_read = 19;
+  // Worker-local only. Never authorizes an external registration, write, or retained export.
+  QualifiedManagedOssParquetRead qualified_managed_oss_parquet_read = 20;
+}
+
+// Original managed Iceberg or append-only Paimon file admission. The data
+// scope and catalog encryption settings let Native independently verify
+// the source and the separately scoped index artifacts before any GET.
+message QualifiedManagedOssParquetRead {
+  bytes task_sha256 = 1;
+  bytes scope_sha256 = 2;
+  OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 3;
+  string kms_key_id = 4;
 }
 
 message QualifiedExternalLanceRead {
@@ -414,13 +426,18 @@ message QualifiedLanceOfficialIndexRead {
 message QualifiedLanceScalarRead {
   bytes task_sha256 = 1;
   bytes selection_sha256 = 2;
-  // Worker-local only, for the independently qualified multi-contributor planning
+  // Worker-local only, for independently qualified multi-contributor or OSS planning
   // request. Never supplied together with a physical task admission seal.
   bytes metadata_request_sha256 = 3;
   // Worker-local annotation from the verified partial-coverage release, not request input.
   bool exact_residual = 4;
   // Copied from the installed read role independently of plan and selection.
   uint32 exact_contributors = 5;
+  // Only a signed single-contributor OSS reader may supply these fields.
+  // Both the planning and execution grants bind the original storage scope.
+  OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 6;
+  string kms_key_id = 7;
+  bytes scope_sha256 = 8;
 }
 
 // Projected from the immutable original Catalog revision, never a write grant.

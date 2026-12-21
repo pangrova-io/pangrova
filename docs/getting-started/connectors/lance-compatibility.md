@@ -29,7 +29,7 @@ when the installed reader lacks the required coverage profile.
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 46 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 47 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -37,7 +37,7 @@ when the installed reader lacks the required coverage profile.
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-declares C ABI 46. Ordinary, Iceberg and Paimon exact readers use only
+declares C ABI 47. Ordinary, Iceberg and Paimon exact readers use only
 the filesystem ABI. The filesystem transport owns the shared canonical binding
 decoder and can open an S3 session without a Lance registry. The Lance ABI
 retains its own managed member reader, including the internal selected-partition cursor and original
@@ -53,15 +53,27 @@ versions to the original V4 readers. Candidate observation also requires the
 two exact staged metadata versions. Every operation consumes its own bounded
 grant and drains the readers before returning a receipt.
 
+The OSS scalar publication candidate uses a separately signed single-segment
+B-tree producer and independent observer. Schema discovery reads the exact
+accepted manifest under the observer's original query and registered mTLS proof;
+field IDs come from that manifest, not SQL column positions. DDL table metadata
+uses the exact catalog definition without requesting an ordinary data-read grant.
+The schema observation carries the requested field's canonical SELECT/ALTER scope;
+the catalog checks it against current policy before the Worker opens the manifest.
+A separately signed OSS reader can use this observed single-segment publication
+for whole-table BIGINT equality queries. It verifies the original manifest and
+member versions before returning rows. Segmented builds, partial coverage,
+ranked search and writes against indexed OSS tables remain outside this grant.
+
 Version 3 realtime publication and store observation require the catalog's original
-S3 manifest and DATA receipts. ABI 46 supplies both joined read owners for the
+S3 manifest and DATA receipts. ABI 47 supplies both joined read owners for the
 entire operation, including each SDK reopen. The merged base file is read by
 version and verified against its original size and SHA-256. A missing version
 or a different digest fails the operation. The empty version 2 base cannot
 supply a merged file.
 
 The linked C++ qualification probe reads original row positions from historical
-datasets and exercises ordinary compaction through ABI 46. It replans the
+datasets and exercises ordinary compaction through ABI 47. It replans the
 three fixture groups, reads two closed output members and verifies release of
 all 14 source owners. The write probe passes Arrow C Data into the physical
 writer and checks the returned receipt against an independent SDK readback.
@@ -276,7 +288,7 @@ after deleting every row, and appends with retained inline deletions. Each
 new row receives an ID above the previous allocation boundary. Earlier IDs
 stay reserved even after the last fragment disappears. A whole-table
 replacement allocates fresh fields and rows. Its first append preserves the
-replacement IDs. C ABI 46 passes the original operation to the finalizer so
+replacement IDs. C ABI 47 passes the original operation to the finalizer so
 an append sidecar cannot be used to replace a dataset.
 
 The same Java JNI cohort has an upstream OSS provider with explicit endpoint,

@@ -60,7 +60,7 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
                 && !LanceRealtimeTableDeclaration.declared(properties);
     }
 
-    // Stable row take and index publication have a narrower scope than identity protection.
+    // Stable row take and search index publication have a narrower scope than identity protection.
     boolean publishedOrdinaryS3() {
         return datasetUri.startsWith("s3://") && requiresStableRowIdentity();
     }

@@ -1,9 +1,7 @@
 package org.pangrova.indexing.api.evaluation;
 
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.common.file.StorageObjectScope;
 
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.connector.api.index.predicate.IndexPredicate;
@@ -68,9 +66,7 @@ public record IndexEvalHint(
         if (originalRevision.isPresent()) {
             var revision = originalRevision.orElseThrow();
             if (catalogIncarnation.isBlank() || catalogRevision <= 0 || indexSizeBytes <= 0
-                    || revision.provider() != StorageType.S3
-                    || !revision.matchesArtifact(StorageObjectScope.canonical("s3", indexFilePath),
-                            indexSizeBytes, revision.versionId())) {
+                    || !revision.matchesLocation(indexFilePath, indexSizeBytes)) {
                 throw new IllegalArgumentException("Index hint differs from the exact object deployment");
             }
         } else if (!catalogIncarnation.isEmpty() || catalogRevision != 0

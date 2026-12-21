@@ -245,7 +245,7 @@ final class JdbcSourceIndexOutputs {
                 (reservation,fingerprint,execution_id,tenant_id,catalog_name,catalog_incarnation,catalog_revision,
                  schema_name,table_name,control_table_id,format_table_uuid,base_snapshot,provider,storage_scope,
                  table_root,uri,object_key,bytes,sha256)
-                VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,'S3',?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?)
                 """)) {
             int p = 1;
             insert.setObject(p++, slot.id());
@@ -258,6 +258,7 @@ final class JdbcSourceIndexOutputs {
             insert.setString(p++, base.key().table().schema());
             insert.setString(p++, base.key().table().table());
             insert.setObject(p++, table);
+            insert.setString(p++, output.target().provider().name());
             insert.setString(p++, output.target().scopeSha256());
             insert.setString(p++, base.datasetUri());
             insert.setString(p++, base.datasetUri() + "/" + output.relativePath());
