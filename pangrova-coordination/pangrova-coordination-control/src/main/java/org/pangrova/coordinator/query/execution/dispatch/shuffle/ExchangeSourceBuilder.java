@@ -61,6 +61,15 @@ public final class ExchangeSourceBuilder {
         }
     }
 
+    /**
+     * Freezes the inputs for a consuming stage before individual partitions are bound.
+     *
+     * @param stage non-null consuming stage
+     * @param dag non-null stage graph containing the incoming exchanges
+     * @param allDispatched non-null dispatch records used to resolve direct producers
+     * @return prepared inputs, empty when the stage has no upstream producers
+     * @throws IllegalStateException if a required shuffle allocation or direct producer is missing
+     */
     public static StageInputs prepare(StageNode stage, StageDAG dag, List<StageDispatchRecord> allDispatched) {
         List<Integer> upstreamIdList = dag.edges().getOrDefault(stage.stageId(), List.of());
         if (upstreamIdList.isEmpty()) {

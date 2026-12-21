@@ -35,6 +35,14 @@ public final class AdaptiveShuffleInputs {
         return config == null ? AdaptiveQueryConfig.DISABLED : config;
     }
 
+    /**
+     * Chooses an adaptive input layout for a consuming stage using committed shuffle receipts.
+     *
+     * @param stage non-null consuming stage to evaluate
+     * @param dag non-null stage graph containing producer stages and exchange edges
+     * @return the selected layout, or the default layout when adaptation does not apply
+     * @throws IllegalStateException if an eligible input has no required shuffle receipt
+     */
     public ShuffleInputLayout select(Stage stage, StageDAG dag) {
         var plan = stage.plan();
         if (config == null || !config.enabled()
