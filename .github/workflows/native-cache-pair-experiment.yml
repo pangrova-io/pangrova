@@ -1,0 +1,37 @@
+name: Native dependency cache pair experiment
+
+on:
+  push:
+    branches: [ci/native-cache-pair-pr161]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-cache-pair-pr161
+  cancel-in-progress: false
+
+jobs:
+  pair:
+    if: github.repository == 'pangrova-io/pangrova' && github.ref == 'refs/heads/ci/native-cache-pair-pr161'
+    name: Cold and warm Native dependencies (linux/amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+        with:
+          install: false
+      - name: Measure canonical dependency layers in one isolated builder
+        shell: bash
+        run: bash deploy/docker/benchmark-native-cache-pair.sh
+      - name: Retain measurement logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-cache-pair-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pangrova-cache-pair.*/
+          retention-days: 3
+          if-no-files-found: warn
