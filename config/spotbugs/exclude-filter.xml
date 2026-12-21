@@ -167,6 +167,14 @@
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
     </Match>
 
+    <!-- The service intentionally shares the enrolled read-only role and its live Worker authority. -->
+    <Match>
+        <Class name="org.pangrova.worker.dataset.NativeDatasetControlService"/>
+        <Method name="&lt;init&gt;" params="org.pangrova.worker.task.TaskManager,org.pangrova.worker.catalog.WorkerCatalogRuntime,org.pangrova.worker.memory.AllocationListener,org.pangrova.worker.dataset.OrdinaryPublicationControl,org.pangrova.worker.dataset.NativeScalarIndexControl,org.pangrova.worker.dataset.NativeScalarIndexReadControl,org.pangrova.worker.dataset.NativeRealtimeEventControl,org.pangrova.worker.dataset.NativeOfficialIndexControl,org.pangrova.worker.dataset.NativeOfficialIndexReadControl,org.pangrova.worker.dataset.NativeOssBlobReadControl,org.pangrova.worker.dataset.NativeRealtimeHistoryControl,org.pangrova.worker.dataset.NativeLanceOssSelectedPlanningControl" returns="void"/>
+        <Field name="ossSelectedPlanning" type="org.pangrova.worker.dataset.NativeLanceOssSelectedPlanningControl"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+
     <!-- Cross-stage bindings share only immutable Protobuf values. -->
     <Match>
         <Class name="org.pangrova.planner.exchange.AggregateExchangeBinding"/>

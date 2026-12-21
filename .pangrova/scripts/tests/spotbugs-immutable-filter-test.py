@@ -125,6 +125,23 @@ public final class ImmutableFilterBoundary {
         verifyQueryOwnership(args[6]);
         verifyPolicyStoreConstructor(args[6]);
         verifyTableStoreBorrowing(args[6]);
+        String dataset = "org.pangrova.worker.dataset.";
+        String owner = dataset + "NativeDatasetControlService";
+        String control = dataset + "NativeLanceOssSelectedPlanningControl";
+        String[] types = {"org.pangrova.worker.task.TaskManager",
+                "org.pangrova.worker.catalog.WorkerCatalogRuntime",
+                "org.pangrova.worker.memory.AllocationListener",
+                dataset + "OrdinaryPublicationControl", dataset + "NativeScalarIndexControl",
+                dataset + "NativeScalarIndexReadControl", dataset + "NativeRealtimeEventControl",
+                dataset + "NativeOfficialIndexControl", dataset + "NativeOfficialIndexReadControl",
+                dataset + "NativeOssBlobReadControl", dataset + "NativeRealtimeHistoryControl", control};
+        String params = SignatureUtil.createMethodSignature(String.join(",", types), "void");
+        params = params.substring(1, params.indexOf(')'));
+        String fieldType = SignatureUtil.createFieldSignature(control);
+        check(full, owner, "<init>", params, "V", "ossSelectedPlanning", fieldType, "EI_EXPOSE_REP2", true);
+        check(full, owner, "<init>", params + "I", "V", "ossSelectedPlanning", fieldType, "EI_EXPOSE_REP2", false);
+        check(full, owner, "<init>", params, "V", "ossSelectedPlanning", fieldType, "EI_EXPOSE_REP", false);
+        check(full, owner, "<init>", params, "V", "other", fieldType, "EI_EXPOSE_REP2", false);
     }
 
     private static void verifyCandidatePaths(Filter filter) {
