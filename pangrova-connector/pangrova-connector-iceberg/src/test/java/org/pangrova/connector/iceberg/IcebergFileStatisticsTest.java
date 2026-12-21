@@ -118,6 +118,27 @@ class IcebergFileStatisticsTest {
     }
 
     @Test
+    void physicalColumnBytesFollowFieldIdsAndSurvivePositionDeletes() throws IOException {
+        Table table = createV3Table("physical_column_bytes");
+        DataFile file = writeDataFileWithColumn(table, "name", "one", "two", "three");
+        int id = table.schema().findField("name").fieldId();
+        long nameBytes = file.columnSizes().get(id);
+        assertThat(nameBytes).isPositive();
+        // Retain only the name column's physical size while keeping both columns' pruning evidence.
+        var metrics = new Metrics(file.recordCount(), Map.of(id, nameBytes), file.valueCounts(),
+                file.nullValueCounts(), file.nanValueCounts(), file.lowerBounds(), file.upperBounds());
+        table.newAppend().appendFile(DataFiles.builder(table.spec()).copy(file).withMetrics(metrics).build())
+                .commit();
+        assertThat(publicFileStats(table, file.location(), "id").totalSizeBytes()).isEqualTo(-1L);
+        assertThat(publicFileStats(table, file.location(), "name").totalSizeBytes()).isEqualTo(nameBytes);
+
+        commitDvFor(table, file.location(), List.of(0L));
+        var retained = publicFileStats(table, file.location(), "name");
+        assertThat(retained.rowCount()).isEqualTo(2L);
+        assertThat(retained.totalSizeBytes()).isEqualTo(nameBytes);
+    }
+
+    @Test
     void absentNullMetricCannotProveAllRowsMatchAValue() throws IOException {
         var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
                 Types.NestedField.optional(2, "score", Types.LongType.get()));

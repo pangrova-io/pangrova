@@ -109,6 +109,10 @@ Pangrova has two deliberately separate index families:
 - JVM file-pruning indexes (B-tree, Bloom, prefix, N-gram Bloom, bitmap, hash,
   sparse, R-tree and GIN) implement `IndexStrategyProvider`. They produce small
   per-file metadata used to decide whether a split can be skipped.
+  For Iceberg, each reported column's `totalSizeBytes` comes from the data
+  file's physical size metric for that field ID. Missing or invalid sizes
+  are recorded as `-1`. Position deletes change the live row count while
+  the physical bytes stay unchanged until the file is rewritten.
 - Retrieval indexes (HNSW, IVF-PQ, DiskANN and BM25) are immutable durable
   artifacts. Their build and query data plane runs only in the C++ Native
   worker.

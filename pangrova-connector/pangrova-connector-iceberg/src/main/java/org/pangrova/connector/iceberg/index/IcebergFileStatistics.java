@@ -25,6 +25,7 @@ public final class IcebergFileStatistics {
     private static final Logger LOG = LoggerFactory.getLogger(IcebergFileStatistics.class);
     private static final long UNKNOWN_ROW_COUNT = -1L;
     private static final long UNKNOWN_NULL_COUNT = -1L;
+    private static final long UNKNOWN_COLUMN_SIZE = -1L;
     private static final long UNKNOWN_FILE_NDV = -1L;
 
     private IcebergFileStatistics() {}
@@ -92,11 +93,12 @@ public final class IcebergFileStatistics {
         Map<Integer, ByteBuffer> lowerBounds = dataFile.lowerBounds();
         Map<Integer, ByteBuffer> upperBounds = dataFile.upperBounds();
         Map<Integer, Long> nullCounts = dataFile.nullValueCounts();
+        Map<Integer, Long> sizes = dataFile.columnSizes();
         List<FileColumnStatistics> stats = new ArrayList<>();
 
         for (Types.NestedField field : schema.columns()) {
             var column = buildColumnStatistics(field, lowerBounds, upperBounds, nullCounts,
-                    dataFile.recordCount(), liveRowCount);
+                    dataFile.recordCount(), liveRowCount, sizes == null ? null : sizes.get(field.fieldId()));
             if (column.minValue() != null || column.maxValue() != null
                     || column.nullCount() >= 0) {
                 stats.add(column);
@@ -110,7 +112,7 @@ public final class IcebergFileStatistics {
             Map<Integer, ByteBuffer> lowerBounds,
             Map<Integer, ByteBuffer> upperBounds,
             Map<Integer, Long> nullCounts,
-            long physicalRowCount, long liveRowCount) {
+            long physicalRowCount, long liveRowCount, Long columnSize) {
         int fieldId = field.fieldId();
         Comparable<?> minVal = null;
         Comparable<?> maxVal = null;
@@ -125,7 +127,8 @@ public final class IcebergFileStatistics {
         long nullCount = resolveNullCount(nullCounts, fieldId, physicalRowCount, liveRowCount);
         return new FileColumnStatistics(
                 field.name(), minVal, maxVal, nullCount,
-                liveRowCount, UNKNOWN_FILE_NDV, 0L);
+                liveRowCount, UNKNOWN_FILE_NDV,
+                columnSize == null || columnSize < 0 ? UNKNOWN_COLUMN_SIZE : columnSize);
     }
 
     private static long resolveNullCount(Map<Integer, Long> nullCounts, int fieldId,
