@@ -51,6 +51,7 @@ cache_identity() (
         pangrova-worker-native/patch_flight_types.py pangrova-worker-native/patches \
         pangrova-worker-native/bin/setup-native-build-env.sh \
         pangrova-worker-native/bin/apply-velox-patches.sh \
+        pangrova-worker-native/bin/materialize-velox-patch.py \
         pangrova-worker-native/bin/isolate-arrow-macos-exports.py \
         pangrova-worker-native/bin/record-function-provenance.sh \
         pangrova-worker-native/bin/resolve-darwin-libevent.sh \

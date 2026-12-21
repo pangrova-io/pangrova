@@ -17,6 +17,23 @@ env:
   NATIVE_LIB_DIR: ${{ github.workspace }}/pangrova-worker-native/build
 
 jobs:
+  macos-s3-trust-evidence:
+    name: Observe macOS S3 fixture trust
+    if: ${{ !inputs.sdk-only && fromJSON(inputs.platform).name == 'osx-aarch_64' && github.event_name == 'pull_request' }}
+    runs-on: ${{ fromJSON(inputs.platform).runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Record scoped trust observations (not SDK qualification)
+        run: python3 pangrova-worker-native/test-tools/oss-range-qualification/darwin_s3_trust_probe.py --observe
+
   # A scheduled baseline builds the SDK on one runner; ordinary validation
   # uses that same action inside the runner that actually compiles and tests.
   macos-native-sdk:
@@ -62,12 +79,6 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-
-      - name: Attribute macOS S3 fixture trust before Native build
-        if: runner.os == 'macOS' && runner.arch == 'ARM64'
-        # Evidence only. The real SDK and archive tests remain authoritative.
-        continue-on-error: true
-        run: python3 pangrova-worker-native/test-tools/oss-range-qualification/darwin_s3_trust_probe.py
 
       - name: Prepare the Lance Java fixture
         uses: ./.github/actions/prepare-native-java-fixture

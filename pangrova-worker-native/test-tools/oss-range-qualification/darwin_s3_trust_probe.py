@@ -1,4 +1,5 @@
 """Observe scoped Apple trust for the original loopback fixture."""
+import argparse
 import http.server
 import pathlib
 import subprocess
@@ -22,6 +23,10 @@ def check(label, args, expected):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--observe", action="store_true",
+                        help="Record trust verdicts as evidence rather than a qualification")
+    observe = parser.parse_args().observe
     results = []
     with server(Handler, s3=True) as (port, ca), server(Handler, s3=True) as (_, wrong_ca):
         chain = pathlib.Path(ca).with_name("leaf.pem").read_bytes()
@@ -44,7 +49,11 @@ def main():
                 "--fail", "--silent", "--show-error", "--output", "/dev/null",
                 "--cacert", anchor, f"https://127.0.0.1:{port}/",
             ], expected))
-    return 0 if all(results) else 1
+    complete = all(results)
+    print(f"fixture_trust_expectations_matched={complete}", flush=True)
+    if observe and not complete:
+        print("::warning::Apple trust or curl fixture did not match expectations. This does not change SDK qualification.")
+    return 0 if observe or complete else 1
 
 
 if __name__ == "__main__":
