@@ -1177,7 +1177,11 @@ class RuntimeScopeTest(unittest.TestCase):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
         job = workflow.split('  jmh-benchmarks:\n', 1)[1].split('\n  lint:', 1)[0]
         self.assertIn('needs: [change-scope, iceberg-sdk]', job)
-        self.assertIn('ref: ${{ github.event.pull_request.base.sha }}', job)
+        self.assertIn('EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}', job)
+        self.assertIn('EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}', job)
+        self.assertIn('fetch-depth: 0', job)
+        self.assertIn('resolve-jmh-merge-base.sh', job)
+        self.assertIn('ref: ${{ steps.jmh-base.outputs.sha }}', job)
         self.assertIn('[[ "$(git -C jmh-base rev-parse HEAD)" == "$BASE_SHA" ]]', job)
         self.assertIn('(cd jmh-base && mvn "${benchmark_args[@]}")', job)
         self.assertNotIn('-Dmaven.test.skip', job)
@@ -1187,6 +1191,41 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('-foe true', job)
         self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
         self.assertIn('path: target/jmh/', job)
+
+    def test_jmh_base_is_verified_against_the_real_merge_graph(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(['git', '-C', repo, *args], text=True).strip()
+
+            git('init', '-q', '-b', 'main')
+            git('config', 'user.name', 'Fixture')
+            git('config', 'user.email', 'fixture@example.invalid')
+            git('commit', '--allow-empty', '-qm', 'base')
+            event_base = git('rev-parse', 'HEAD')
+            git('checkout', '-qb', 'pull')
+            git('commit', '--allow-empty', '-qm', 'head')
+            event_head = git('rev-parse', 'HEAD')
+            git('checkout', '-q', 'main')
+            git('commit', '--allow-empty', '-qm', 'base moved')
+            actual_base = git('rev-parse', 'HEAD')
+            git('merge', '--no-ff', '-qm', 'synthetic merge', 'pull')
+            merge = git('rev-parse', 'HEAD')
+
+            def resolve(candidate, base, head):
+                return subprocess.run(
+                    ['bash', str(SCRIPTS / 'resolve-jmh-merge-base.sh'), candidate, base, head],
+                    cwd=repo, text=True, capture_output=True, check=False,
+                )
+
+            for base in (event_base, actual_base):
+                result = resolve(merge, base, event_head)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(actual_base, result.stdout.strip())
+            for bad in ((merge, event_head, event_head), (merge, event_base, event_base),
+                        (actual_base, event_base, event_head), ('HEAD', event_base, event_head)):
+                self.assertNotEqual(0, resolve(*bad).returncode)
+            git('checkout', '-q', '--detach', actual_base)
+            self.assertNotEqual(0, resolve(actual_base, event_base, event_head).returncode)
 
     def test_docs_policy_website_and_gate_tools_use_lightweight_checks(self):
         paths = ['AGENTS.md', '.pangrova/rules/testing.md', '.pangrova/setup.sh',

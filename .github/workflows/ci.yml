@@ -626,11 +626,21 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # Parent ancestry must be visible even when the base advanced after the event.
+          fetch-depth: 0
+      - name: Resolve the base of the exact checked-out merge revision
+        id: jmh-base
+        env:
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base="$(bash .pangrova/scripts/resolve-jmh-merge-base.sh "$GITHUB_SHA" "$EVENT_BASE_SHA" "$EVENT_HEAD_SHA")"
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
       - name: Check out the exact pull request base
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ steps.jmh-base.outputs.sha }}
           path: jmh-base
 
       - name: Set up function-contract Python
@@ -647,7 +657,7 @@ jobs:
 
       - name: Build JMH harnesses for the base and candidate
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ steps.jmh-base.outputs.sha }}
         run: |
           [[ "$(git -C jmh-base rev-parse HEAD)" == "$BASE_SHA" ]]
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
@@ -657,10 +667,14 @@ jobs:
           mvn "${benchmark_args[@]}"
 
       - name: Measure the base and candidate on the same runner
+        env:
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           jar=pangrova-testing/pangrova-testing-benchmark/target/pangrova-benchmarks.jar
           mkdir -p target/jmh
-          printf 'base=%s\ncandidate=%s\n' "$(git -C jmh-base rev-parse HEAD)" "$GITHUB_SHA" \
+          printf 'base=%s\ncandidate=%s\nevent_base=%s\nevent_head=%s\n' \
+            "$(git -C jmh-base rev-parse HEAD)" "$GITHUB_SHA" "$EVENT_BASE_SHA" "$EVENT_HEAD_SHA" \
             > target/jmh/revisions.txt
           measure() {
             java --add-opens=java.base/java.nio=ALL-UNNAMED -jar "$1" \
