@@ -79,7 +79,7 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
 
-    def build(self, *, fetch_status=0, build_status=0, diagnostic="", record_link=False):
+    def build(self, *, fetch_status=0, build_status=0, diagnostic="", record_link=False, target=TARGET):
         env = os.environ.copy()
         env.update({
             "CI": "false",
@@ -93,7 +93,7 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
             "BUILD_DIAGNOSTIC": diagnostic,
         })
         return subprocess.run(
-            ["bash", "--noprofile", "--norc", str(self.script), "--target", TARGET]
+            ["bash", "--noprofile", "--norc", str(self.script), "--target", target]
             + (["--record-native-link-flags"] if record_link else []),
             env=env, cwd=self.root, capture_output=True, text=True, timeout=15,
         )
@@ -125,6 +125,16 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
                                     "--filter-platform", TARGET])
         self.assertEqual(build, ["build", "--color", "never", "--locked", "--offline", "--release",
                                  "--target", TARGET])
+        self.assertEqual(self.provenance_calls.read_text().splitlines(),
+                         ["capture", "verify-official-resolution", "seal"])
+
+    def test_macos_archive_seals_without_linux_link_arguments(self):
+        target = "aarch64-apple-darwin"
+        result = self.build(target=target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        build = self.cargo_commands()[-1]
+        self.assertEqual(build, ["build", "--color", "never", "--locked", "--offline", "--release",
+                                 "--target", target])
         self.assertEqual(self.provenance_calls.read_text().splitlines(),
                          ["capture", "verify-official-resolution", "seal"])
 

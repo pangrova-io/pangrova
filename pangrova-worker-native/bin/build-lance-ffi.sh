@@ -79,7 +79,7 @@ build_target() {
     export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
   fi
   local build_log input_capture source_root lib_path
-  local -a cargo_command seal_options=()
+  local -a cargo_command
   source_root="$(cd "${SCRIPT_DIR}/../.." && pwd)"
   lib_path="target/${target}/release/liblance_c_ffi.a"
   cargo_command=(cargo build --color never --locked --offline --release --target "$target")
@@ -113,13 +113,16 @@ build_target() {
   if grep -Eq '^warning(\[|:)' "$build_log"; then
     die "Lance compilation emitted warnings; diagnostics retained at ${build_log}"
   fi
-  if [[ "$RECORD_LINK_FLAGS" == true ]]; then
-    seal_options=(--link-log "$build_log")
-  fi
   if [ -f "${lib_path}" ]; then
-    python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" seal \
-      --root "$source_root" --capture "$input_capture" \
-      --archive "$lib_path" --header include/lance_c_ffi.h --target "$target" "${seal_options[@]}"
+    if [[ "$RECORD_LINK_FLAGS" == true ]]; then
+      python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" seal \
+        --root "$source_root" --capture "$input_capture" \
+        --archive "$lib_path" --header include/lance_c_ffi.h --target "$target" --link-log "$build_log"
+    else
+      python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" seal \
+        --root "$source_root" --capture "$input_capture" \
+        --archive "$lib_path" --header include/lance_c_ffi.h --target "$target"
+    fi
     rm -- "$input_capture" "$build_log"
     local size
     size=$(du -h "${lib_path}" | cut -f1)
