@@ -942,6 +942,7 @@ artifacts:
       - org.pangrova.coordinator.scheduler.contract
       - org.pangrova.coordinator.scheduler.placement
       - org.pangrova.coordinator.streaming
+      - org.pangrova.coordinator.streaming.enums
       - org.pangrova.coordinator.task
       - org.pangrova.coordinator.transport
       - org.pangrova.coordinator.worker
@@ -1241,6 +1242,7 @@ artifacts:
       - org.pangrova.coordinator.scheduler.contract
       - org.pangrova.coordinator.scheduler.placement
       - org.pangrova.coordinator.streaming
+      - org.pangrova.coordinator.streaming.enums
       - org.pangrova.coordinator.task
       - org.pangrova.coordinator.testinfra
       - org.pangrova.coordinator.transport
@@ -2349,8 +2351,6 @@ artifacts:
   pangrova-observability-sdk:
     path: pangrova-observability/pangrova-observability-sdk
     mainPackages:
-      - org.pangrova.observability.sdk.alerting
-      - org.pangrova.observability.sdk.alerting.enums
       - org.pangrova.observability.sdk.config
       - org.pangrova.observability.sdk.logging.otel
       - org.pangrova.observability.sdk.metrics
@@ -3671,8 +3671,6 @@ artifacts:
       - org.pangrova.planner.extension
       - org.pangrova.planner.generation
       - org.pangrova.planner.generation.exception
-      - org.pangrova.planner.incrementalquery
-      - org.pangrova.planner.incrementalquery.enums
       - org.pangrova.planner.lineage
       - org.pangrova.planner.metadata
       - org.pangrova.planner.metadata.catalog

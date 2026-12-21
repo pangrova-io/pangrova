@@ -3,7 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import javax.sql.DataSource;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.coordinator.streaming.EventWorkerCapacity;
+import org.pangrova.coordinator.streaming.enums.EventWorkerCapacity;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;

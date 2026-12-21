@@ -13,7 +13,7 @@ import org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator;
 import org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
-import org.pangrova.coordinator.streaming.EventWorkerCapacity;
+import org.pangrova.coordinator.streaming.enums.EventWorkerCapacity;
 import org.pangrova.coordinator.streaming.WorkerCdcTaskDispatcher;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;

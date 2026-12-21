@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.catalog.postgresql.enums.WriteReceiptAdoption;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
@@ -187,11 +188,11 @@ public final class JdbcWriteCommitObjectAuthority {
         requirePublicationSdk();
         List<CatalogWriteObjectReservation.Recorded> adopted = JdbcObjectAcknowledgement.record(
                 recorded -> authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
-                    recorded.accept(workers(c, intent, declaration, plan, JdbcWriteReservedObjectRows.Adoption.RECORD));
+                    recorded.accept(workers(c, intent, declaration, plan, WriteReceiptAdoption.RECORD));
                     return null;
                 }),
                 () -> authorizedContext(owner, plan, null, false, (c, intent, declaration) ->
-                        workers(c, intent, declaration, plan, JdbcWriteReservedObjectRows.Adoption.OBSERVE)));
+                        workers(c, intent, declaration, plan, WriteReceiptAdoption.OBSERVE)));
         var authority = bind(owner, plan);
         for (var record : adopted) {
             if (record.state() == CatalogWriteObjectState.ACKNOWLEDGED) {
@@ -206,7 +207,7 @@ public final class JdbcWriteCommitObjectAuthority {
 
     private List<CatalogWriteObjectReservation.Recorded> workers(Connection c, WriteCommitEntry intent,
             SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan,
-            JdbcWriteReservedObjectRows.Adoption mode) throws SQLException {
+            WriteReceiptAdoption mode) throws SQLException {
         java.util.function.Consumer<String> verify = uri -> security.sdk().verify(intent, declaration, plan, uri);
         return intent.cdcSource() == null ? JdbcIcebergWorkerReceipts.adopt(c, intent, plan, verify, mode)
                 : JdbcIcebergCdcWorkerReceipts.adopt(c, intent, plan, verify, mode);

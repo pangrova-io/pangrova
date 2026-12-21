@@ -5,7 +5,7 @@ import java.util.Optional;
 import java.util.function.Function;
 
 import org.pangrova.common.enums.CdcTargetKind;
-import org.pangrova.coordinator.streaming.EventWorkerCapacity;
+import org.pangrova.coordinator.streaming.enums.EventWorkerCapacity;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;

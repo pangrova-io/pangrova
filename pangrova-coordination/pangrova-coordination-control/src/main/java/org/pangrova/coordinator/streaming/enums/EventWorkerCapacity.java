@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.streaming;
+package org.pangrova.coordinator.streaming.enums;
 
 import org.pangrova.common.api.annotation.Internal;
 

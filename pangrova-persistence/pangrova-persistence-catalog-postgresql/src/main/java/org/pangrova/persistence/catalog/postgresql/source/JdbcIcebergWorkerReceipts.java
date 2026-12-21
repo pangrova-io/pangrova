@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.catalog.postgresql.enums.WriteReceiptAdoption;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
@@ -27,7 +28,7 @@ final class JdbcIcebergWorkerReceipts {
 
     static List<CatalogWriteObjectReservation.Recorded> adopt(Connection c, WriteCommitEntry intent,
             CatalogWriteObjectReservation.Plan plan, Consumer<String> requireUri,
-            JdbcWriteReservedObjectRows.Adoption mode) throws SQLException {
+            WriteReceiptAdoption mode) throws SQLException {
         var result = new ArrayList<CatalogWriteObjectReservation.Recorded>();
         for (var worker : originalWorkers(c, intent, plan, requireUri)) {
             if (worker.receipt().isEmpty()) {

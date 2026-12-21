@@ -80,7 +80,6 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-coordination-control:DomainStatus",
             "pangrova-coordination-control:PurgeState",
             "pangrova-coordination-control:Status",
-            "pangrova-coordination-control:TransactionState",
             "pangrova-persistence-indexing-api:MappingRetirementState",
             "pangrova-protocol:LanceBlobRetirementState",
             "pangrova-table:ExecutionState"

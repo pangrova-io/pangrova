@@ -8,6 +8,7 @@ import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.io.DataFileMeta;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.paimon.enums.PaimonMergeLayout;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -53,15 +54,13 @@ import java.util.function.Supplier;
 final class PaimonRetainedMergeScan {
     private PaimonRetainedMergeScan() {}
 
-    private enum Layout { FIXED, DYNAMIC, LOOKUP }
-
     static ConnectorReadSelection inspectLookup(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> originalMembers, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
             Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
         return inspect(accepted, originalMembers, location, stores, declaration, false, owner, checkpoint,
-                visitor, Layout.LOOKUP, null);
+                visitor, PaimonMergeLayout.LOOKUP, null);
     }
 
     static ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
@@ -70,7 +69,7 @@ final class PaimonRetainedMergeScan {
             boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
         return inspect(accepted, originalMembers, location, stores, declaration, qualifiedOss, owner, checkpoint,
-                visitor, Layout.FIXED, null);
+                visitor, PaimonMergeLayout.FIXED, null);
     }
 
     static ConnectorReadSelection inspectDynamicHash(PaimonAcceptedRequest accepted,
@@ -79,7 +78,7 @@ final class PaimonRetainedMergeScan {
             boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
         return inspect(accepted, originalMembers, location, stores, declaration, qualifiedOss, owner, checkpoint,
-                visitor, Layout.DYNAMIC, null);
+                visitor, PaimonMergeLayout.DYNAMIC, null);
     }
 
     static ConnectorReadSelection inspectAddition(PaimonAcceptedRequest accepted,
@@ -91,14 +90,14 @@ final class PaimonRetainedMergeScan {
             throw new IllegalArgumentException("Paimon ADD COLUMN requires its original publication");
         }
         return inspect(accepted, originalMembers, location, stores, selected.declaration(), false, owner, checkpoint,
-                visitor, Layout.FIXED, selected);
+                visitor, PaimonMergeLayout.FIXED, selected);
     }
 
     private static ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> originalMembers, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
             boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
-            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor, Layout layout,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor, PaimonMergeLayout layout,
             PaimonServingCatalog.Selected addition) throws IOException {
         // Original S3 or the independent qualified OSS logical Native reader. Protected physical
         // locators remain closed until their own full qualification.
@@ -170,7 +169,7 @@ final class PaimonRetainedMergeScan {
         owner.accept(publication);
         Runnable checkpoint = () -> owner.accept(publication);
         var verified = verify(accepted, input, snapshot, bound,
-                dynamic ? Layout.DYNAMIC : Layout.FIXED, checkpoint);
+                dynamic ? PaimonMergeLayout.DYNAMIC : PaimonMergeLayout.FIXED, checkpoint);
         for (var entry : groups(verified, input, checkpoint).entrySet()) {
             checkpoint.run();
             var files = entry.getValue().stream().map(Member::file).toList();
@@ -218,7 +217,7 @@ final class PaimonRetainedMergeScan {
             Map<String, DeletionFile> vectors, boolean lookup) {}
 
     private static MergeInput verify(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
-            Snapshot snapshot, PaimonRetainedSchema.Bound bound, Layout layout, Runnable checkpoint)
+            Snapshot snapshot, PaimonRetainedSchema.Bound bound, PaimonMergeLayout layout, Runnable checkpoint)
             throws IOException {
         var publication = accepted.accepted();
         var expectedKind = switch (accepted.kind()) {
@@ -228,7 +227,7 @@ final class PaimonRetainedMergeScan {
         if (snapshot.id() != publication.snapshot() || snapshot.commitKind() != expectedKind) {
             throw new IOException("Original Paimon merge snapshot differs from its accepted publication");
         }
-        if (layout == Layout.LOOKUP) {
+        if (layout == PaimonMergeLayout.LOOKUP) {
             var selected = PaimonSnapshotCommitPolicy.verifyLookupMorOriginal(
                     input.head(), snapshot, bound, input.io(), publication, checkpoint).selected();
             var data = selected.data();
@@ -236,7 +235,7 @@ final class PaimonRetainedMergeScan {
                     selected.completeObjects().stream().map(CatalogObjectMembership.Required::uri).toList(),
                     data.vectors(), true);
         }
-        if (layout == Layout.DYNAMIC) {
+        if (layout == PaimonMergeLayout.DYNAMIC) {
             var verified = PaimonSnapshotCommitPolicy.dynamicHashPlanningSelection(
                     input.head(), snapshot, bound, input.io(), publication, checkpoint);
             var selected = verified.selected();

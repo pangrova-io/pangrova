@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.catalog.postgresql.enums.WriteReceiptAdoption;
 import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -60,22 +61,20 @@ final class JdbcWriteReservedObjectRows {
         return i;
     }
 
-    enum Adoption { RECORD, OBSERVE }
-
     /** The original task issuance is the reservation: insert its real original ACK, never fake a post-PUT START. */
     static CatalogWriteObjectReservation.Recorded adopt(Connection c, CatalogWriteObjectReservation.Plan p,
-            UUID event, CatalogObjectMembership.ExactReceipt original, Adoption mode) throws SQLException {
+            UUID event, CatalogObjectMembership.ExactReceipt original, WriteReceiptAdoption mode) throws SQLException {
         return adopt(c, p, event, null, original, mode);
     }
 
     static CatalogWriteObjectReservation.Recorded adoptCdc(Connection c, CatalogWriteObjectReservation.Plan p,
-            UUID event, IcebergCdcSlotKind slot, CatalogObjectMembership.ExactReceipt original, Adoption mode)
-            throws SQLException {
+            UUID event, IcebergCdcSlotKind slot, CatalogObjectMembership.ExactReceipt original,
+            WriteReceiptAdoption mode) throws SQLException {
         return adopt(c, p, event, java.util.Objects.requireNonNull(slot).ordinal(), original, mode);
     }
 
     private static CatalogWriteObjectReservation.Recorded adopt(Connection c, CatalogWriteObjectReservation.Plan p,
-            UUID event, Integer ordinal, CatalogObjectMembership.ExactReceipt original, Adoption mode)
+            UUID event, Integer ordinal, CatalogObjectMembership.ExactReceipt original, WriteReceiptAdoption mode)
             throws SQLException {
         var receipt = original.toMembershipReceipt(p.scope());
         var s = new CatalogWriteObjectReservation(reservation(event, ordinal), p, receipt.uri(),
@@ -83,7 +82,7 @@ final class JdbcWriteReservedObjectRows {
         s.requireRevision(original.revision());
         var retained = retainedAdopted(c, s, event, ordinal, original);
         if (retained.isPresent()) return retained.orElseThrow();
-        if (mode != Adoption.RECORD) {
+        if (mode != WriteReceiptAdoption.RECORD) {
             throw new IllegalStateException("Original Worker adoption is missing from the committed batch");
         }
         try (var insert = c.prepareStatement("""

@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.task.stream;
 
-import org.pangrova.coordinator.streaming.EventWorkerCapacity;
+import org.pangrova.coordinator.streaming.enums.EventWorkerCapacity;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.types.value.TypedRow;
 

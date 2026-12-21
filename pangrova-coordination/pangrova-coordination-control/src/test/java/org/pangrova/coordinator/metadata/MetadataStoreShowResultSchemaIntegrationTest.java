@@ -9,7 +9,7 @@ import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
 import org.pangrova.coordinator.query.execution.dispatch.task.ShowIndexesTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.stream.ShowStreamsTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.stream.DescribeStreamTask;
-import org.pangrova.coordinator.streaming.EventWorkerCapacity;
+import org.pangrova.coordinator.streaming.enums.EventWorkerCapacity;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
