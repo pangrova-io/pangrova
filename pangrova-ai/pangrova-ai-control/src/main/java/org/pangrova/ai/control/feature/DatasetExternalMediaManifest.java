@@ -56,6 +56,11 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
         }
     }
 
+    @Override
+    public List<Member> members() {
+        return List.copyOf(members);
+    }
+
     /** Exact same Stage/provider authority for sharing a full-object proof within one publication only. */
     public record ProofTarget(UUID stageId, Instant stageRevision, String profileName, UUID profileIncarnation,
             long profileRevision, String path, ExactObjectRevision object, String objectSha256) {
@@ -132,6 +137,16 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
             if (bytes > MAX_TOTAL_PROOF_BYTES) {
                 throw new IllegalArgumentException("External Dataset media declarations exceed the proof work budget");
             }
+        }
+
+        @Override
+        public List<DeclaredMember> members() {
+            return List.copyOf(members);
+        }
+
+        @Override
+        public Map<String, UUID> managedPublications() {
+            return Map.copyOf(managedPublications);
         }
 
         /** Preserve the original empty-map wire form while strictly decoding any managed provenance. */
