@@ -34,7 +34,7 @@ use crate::{
     read::physical_file::METADATA_BUDGET,
     read::row_lineage::MAX_PARTITION_ROWS,
     schema::semantic_schema_v3::SemanticSchemaIdentityV3,
-    storage::binding::StorageContext,
+    storage::execution_context::StorageContext,
 };
 
 const MAX_BACKEND_BYTES: u64 = 128 * 1024 * 1024;

@@ -19,7 +19,7 @@ pub(crate) mod exact_version_range;
 
 #[cfg(feature = "native-read-abi")]
 #[cfg_attr(not(any(test, feature = "qualification")), allow(dead_code))]
-pub(crate) mod binding;
+pub(crate) mod execution_context;
 
 #[cfg(feature = "native-read-abi")]
 pub(crate) mod payload;

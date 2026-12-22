@@ -12,7 +12,7 @@ use crate::write::staged_writer::ModernStagedWriter;
 use crate::storage::payload::OwnedPayload;
 use crate::write::physical_write_plan::{file_receipt, fragment, PhysicalWritePlan, StageConfig};
 use crate::write::write_drain::LanceCWriteDrainEvidence;
-use crate::storage::binding::StorageContext;
+use crate::storage::execution_context::StorageContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {

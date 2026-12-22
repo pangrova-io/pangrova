@@ -19,7 +19,7 @@ use crate::{
     table::snapshot::{ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES},
     read::physical_file::METADATA_BUDGET,
     read::row_lineage::MAX_PARTITION_ROWS,
-    storage::binding::StorageContext,
+    storage::execution_context::StorageContext,
 };
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;

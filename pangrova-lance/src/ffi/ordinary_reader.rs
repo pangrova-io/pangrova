@@ -17,7 +17,7 @@ use crate::{
     ffi::storage::{scoped_storage, LanceCStorage},
     read::physical_file::{open_ordinary_file, read_projected},
     read::reader_output::{bounded_batch, next_nonempty, ReadProgress, MAX_BATCH_ROWS},
-    storage::binding::StorageContext,
+    storage::execution_context::StorageContext,
 };
 
 enum ReadSource {

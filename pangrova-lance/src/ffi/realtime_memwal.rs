@@ -17,7 +17,7 @@ use crate::{canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, Lance
     ffi::storage::{into_c_buffer, scoped_storage, LanceCBuffer, LanceCStorage},
     realtime::event_memwal::{event_table_schema, observe_admitted_event_store, observe_admitted_event_version,
         publish_admitted_events, OriginalFragmentExtent},
-    storage::binding::StorageContext, write::write_identity::parse_required_string};
+    storage::execution_context::StorageContext, write::write_identity::parse_required_string};
 
 const MAX_REFERENCE_BYTES: usize = 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;

@@ -3,7 +3,7 @@
 //! SDK representation changes do not create another storage policy.
 use std::{ptr, slice};
 
-use crate::{ffi::reader::ffi, storage::binding::StorageContext};
+use crate::{ffi::reader::ffi, storage::execution_context::StorageContext};
 
 pub use pangrova_native_filesystem::ffi::PangrovaFsBuffer as LanceCBuffer;
 

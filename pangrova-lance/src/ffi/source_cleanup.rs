@@ -13,7 +13,7 @@ use crate::ffi::dataset_writer::object_path;
 use crate::write::preparation::proof;
 use crate::ffi::reader::ffi;
 use crate::ffi::storage::{into_c_buffer, scoped_storage, LanceCBuffer, LanceCStorage};
-use crate::storage::binding::StorageContext;
+use crate::storage::execution_context::StorageContext;
 
 /// One admitted scoped S3 route plus its official single-attempt client.
 pub(crate) struct ScopedS3 {

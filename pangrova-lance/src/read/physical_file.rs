@@ -97,7 +97,7 @@ pub(crate) async fn open_exact_file(
 /// observation during this scan.
 #[cfg(feature = "native-read-abi")]
 pub(crate) async fn open_ordinary_file(
-    storage: &crate::storage::binding::StorageContext,
+    storage: &crate::storage::execution_context::StorageContext,
     uri: &str,
     expected_size: u64,
     scan: &crate::canonical::pangrova::protocol::v2::PhysicalFileScanDetail,
