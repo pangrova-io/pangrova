@@ -211,14 +211,45 @@ class TrainingDatasetDefinitionValidatorTest {
 
         var wrongDepth = schema.toBuilder().setStruct(schema.getStruct().toBuilder().setTypes(0, array)).build();
         assertThatThrownBy(() -> validator.verifyCompiled(definition, projection(wrongDepth, "ARRAY(ARRAY(BIGINT))")))
-                .hasMessageContaining("declared array differs");
+                .hasMessageContaining("declared nested column differs");
         assertThatThrownBy(() -> validator.verifyCompiled(definition, projection(schema, "ARRAY(ARRAY(VARCHAR))")))
-                .hasMessageContaining("declared array differs");
+                .hasMessageContaining("declared nested column differs");
     }
 
     @Test
-    void arraysRefuseFileUnverifiedStructAndExcessiveNestingBeforePlanning() {
-        for (String forbidden : List.of("ARRAY(FILE)", "ARRAY(FILE MANAGED)",
+    void arrayOfStructRequiresExactCompiledFieldNamesOrderAndPhysicalSchema() {
+        var nullable = io.substrait.proto.Type.Nullability.NULLABILITY_NULLABLE;
+        var required = io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED;
+        var timestamp = io.substrait.proto.Type.newBuilder().setI64(
+                io.substrait.proto.Type.I64.newBuilder().setNullability(required));
+        var confidence = io.substrait.proto.Type.newBuilder().setFp64(
+                io.substrait.proto.Type.FP64.newBuilder().setNullability(nullable));
+        var row = io.substrait.proto.Type.newBuilder().setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                .setNullability(nullable).addTypes(timestamp).addTypes(confidence));
+        var elements = io.substrait.proto.Type.newBuilder().setList(io.substrait.proto.Type.List.newBuilder()
+                .setNullability(nullable).setType(row));
+        var canonical = io.substrait.proto.NamedStruct.newBuilder()
+                .addAllNames(List.of("payload", "time_ns", "confidence"))
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder().setNullability(required).addTypes(elements))
+                .build();
+        var declared = "ARRAY(STRUCT(time_ns BIGINT, confidence DOUBLE))";
+        var definition = validator.validate(DEFINITION.replace("id,label", "payload")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "\"payload\":\"" + declared + "\""));
+        var physical = validator.verifyCompiled(definition, projection(canonical, declared));
+        assertThat(physical.sha256()).isEqualTo(Sha256Digests.sha256Hex(canonical.toByteArray()));
+
+        var renamed = canonical.toBuilder().setNames(2, "score").build();
+        assertThatThrownBy(() -> validator.verifyCompiled(definition, projection(renamed, declared)))
+                .hasMessageContaining("declared nested column differs");
+        assertThatThrownBy(() -> validator.verifyCompiled(definition,
+                projection(canonical, "ARRAY(STRUCT(confidence DOUBLE, time_ns BIGINT))")))
+                .hasMessageContaining("declared nested column differs");
+    }
+
+    @Test
+    void nestedTypesRefuseFileManagedBlobLookalikesAndExcessiveDepthBeforePlanning() {
+        for (String forbidden : List.of("ARRAY(FILE)", "ARRAY(FILE MANAGED)", "STRUCT(payload FILE)",
+                "STRUCT(a BIGINT, a DOUBLE)", "STRUCT(data VARBINARY, uri VARCHAR)",
                 "ARRAY(STRUCT(data VARBINARY, uri VARCHAR))", "ARRAY(VARCHAR(64))",
                 "ARRAY(".repeat(9) + "BIGINT" + ")".repeat(9))) {
             assertThatThrownBy(() -> validator.validate(DEFINITION.replace("VARCHAR", forbidden)))

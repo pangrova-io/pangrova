@@ -16,8 +16,6 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.planner.analysis.AuthorizedRelation;
-import org.pangrova.parser.api.ast.type.DataTypeSpec;
-import org.pangrova.parser.build.type.RawSqlTypeParser;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.types.enums.PangrovaType;
 
@@ -36,7 +34,6 @@ final class TrainingDatasetDefinitionValidator {
     private static final String DECLARED_PARTITION_FIELD = "original_retained_partition_sha256";
     private static final long MAX_RETENTION_EPOCH_MS = 253402300799999L;
     private static final int MAX_BYTES = 1024 * 1024;
-    private static final int MAX_ARRAY_DEPTH = 8;
     private static final ObjectMapper STRICT = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -268,8 +265,12 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("Training Dataset column declarations must have supported types");
             }
             String declared = field.getValue().textValue();
-            if (isArrayDeclaration(declared)) {
-                arrayShape(declared);
+            if (TrainingDatasetNestedProjection.declared(declared)) {
+                try {
+                    TrainingDatasetNestedProjection.verifyDeclaration(declared);
+                } catch (IllegalArgumentException invalidType) {
+                    throw invalid(invalidType.getMessage());
+                }
             } else if (!allowBlobRow || !MANAGED_BLOB_ROW.equals(declared)) {
                 scalarType(declared);
             }
@@ -339,66 +340,14 @@ final class TrainingDatasetDefinitionValidator {
             if (MANAGED_BLOB_ROW.equals(declaration) && definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
                     && definition.sources().size() == 1) {
                 requireManagedBlobRow(outputSchema, i);
-            } else if (isArrayDeclaration(declaration)) {
-                var array = arrayShape(declaration);
-                if (!array.equals(arrayShape(relation.outputTypeNames().get(i)))
-                        || !array.matches(outputSchema.getStruct().getTypes(i))) {
-                    throw invalid("Training Dataset declared array differs from compiled output: " + name);
+            } else if (TrainingDatasetNestedProjection.declared(declaration)) {
+                if (!TrainingDatasetNestedProjection.matches(declaration, relation.outputTypeNames().get(i),
+                        outputSchema, i)) {
+                    throw invalid("Training Dataset declared nested column differs from compiled output: " + name);
                 }
             } else if (scalarType(declaration) != scalarType(relation.outputTypeNames().get(i))) {
                 throw invalid("Training Dataset declared column differs from compiled output: " + name);
             }
-        }
-    }
-
-    private static boolean isArrayDeclaration(String text) {
-        return text.stripLeading().regionMatches(true, 0, "ARRAY", 0, "ARRAY".length());
-    }
-
-    private static ArrayShape arrayShape(String declaration) {
-        if (declaration.length() > 256
-                || declaration.chars().filter(value -> value == '(').count() > MAX_ARRAY_DEPTH) {
-            throw invalid("Training Dataset ARRAY exceeds its bounded declaration depth");
-        }
-        DataTypeSpec type;
-        try {
-            type = RawSqlTypeParser.parse(declaration);
-        } catch (IllegalArgumentException invalidType) {
-            throw invalid("Invalid Training Dataset ARRAY declaration");
-        }
-        int depth = 0;
-        while (type instanceof DataTypeSpec.ArrayType array) {
-            depth++;
-            type = array.elementType();
-        }
-        if (depth == 0 || !(type instanceof DataTypeSpec.PrimitiveType primitive)
-                || primitive.declaredLength().isPresent()) {
-            throw invalid("Training Dataset ARRAY requires an unparameterized scalar element");
-        }
-        return new ArrayShape(depth, scalarType(primitive.baseType().name()));
-    }
-
-    private record ArrayShape(int depth, PangrovaType leaf) {
-        private boolean matches(io.substrait.proto.Type type) {
-            for (int i = 0; i < depth; i++) {
-                if (!type.hasList()) return false;
-                type = type.getList().getType();
-            }
-            return switch (leaf) {
-                case BOOLEAN -> type.hasBool();
-                case TINYINT -> type.hasI8();
-                case SMALLINT -> type.hasI16();
-                case INTEGER -> type.hasI32();
-                case BIGINT -> type.hasI64();
-                case FLOAT -> type.hasFp32();
-                case DOUBLE -> type.hasFp64();
-                case VARCHAR -> type.hasString();
-                case VARBINARY -> type.hasBinary();
-                case DATE -> type.hasDate();
-                case TIME -> type.hasPrecisionTime();
-                case TIMESTAMP -> type.hasPrecisionTimestamp();
-                default -> false;
-            };
         }
     }
 
