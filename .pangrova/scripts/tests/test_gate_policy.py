@@ -1190,6 +1190,8 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('measure "$jar" candidate', job)
         self.assertIn('-foe true', job)
         self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
+        self.assertIn('sha256sum "jmh-base/$jar" "$jar"', job)
+        self.assertIn('--harnesses pangrova-testing/', job)
         self.assertIn('path: target/jmh/', job)
 
     def test_jmh_base_is_verified_against_the_real_merge_graph(self):

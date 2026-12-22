@@ -681,13 +681,16 @@ jobs:
               -f 2 -wi 2 -i 3 -t 1 -foe true -jvmArgsAppend '-Xms512m -Xmx512m' \
               -rf json -rff "target/jmh/$2.json"
           }
+          sha256sum "jmh-base/$jar" "$jar" > target/jmh/harness-sha256.txt
           measure "jmh-base/$jar" base
           measure "$jar" candidate
 
       - name: Check for regressions (>10% = fail)
         run: |
           bash pangrova-testing/pangrova-testing-benchmark/scripts/jmh-regression-check.sh \
-            target/jmh/candidate.json target/jmh/base.json 0.10
+            target/jmh/candidate.json target/jmh/base.json 0.10 \
+            --harnesses pangrova-testing/pangrova-testing-benchmark/target/pangrova-benchmarks.jar \
+                        jmh-base/pangrova-testing/pangrova-testing-benchmark/target/pangrova-benchmarks.jar
 
       - name: Upload JMH results
         if: always()
