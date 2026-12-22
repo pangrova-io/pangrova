@@ -36,7 +36,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
+          key: pangrova-v1-archives-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
 
       - name: Cache native dependency prefixes
         uses: actions/cache@v6
@@ -44,7 +44,7 @@ jobs:
           path: |
             ~/.pangrova/native-deps
             ~/.pangrova/velox/deps-install
-          key: pangrova-v1-deps-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-worker-native/patches/*') }}
+          key: pangrova-v1-deps-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-velox/patches/*') }}
 
       - name: Cache compiler results
         uses: actions/cache@v6
@@ -67,17 +67,17 @@ jobs:
         with:
           log: native-setup
           title: Native dependency setup failed
-          command: PANGROVA_NATIVE_BUILD_PHASE=dependencies bash -x pangrova-worker-native/bin/setup-native-build-env.sh
+          command: PANGROVA_NATIVE_BUILD_PHASE=dependencies bash -x pangrova-velox/bin/setup-native-build-env.sh
 
       - name: Verify the sanitizer dependency contract
-        run: ./pangrova-worker-native/bin/setup-native-asan-env.sh --check-tools
+        run: ./pangrova-velox/bin/setup-native-asan-env.sh --check-tools
 
       - name: Build instrumented Velox, Folly, Protobuf, Abseil, RE2, gRPC and Flight
         uses: ./.github/actions/run-native-step
         with:
           log: native-asan-setup
           title: Sanitizer dependency setup failed
-          command: PANGROVA_ASAN_CI_PRUNE_RELEASE=1 bash -x pangrova-worker-native/bin/setup-native-asan-env.sh
+          command: PANGROVA_ASAN_CI_PRUNE_RELEASE=1 bash -x pangrova-velox/bin/setup-native-asan-env.sh
 
       - name: Package same-run ASan dependency outputs
         run: bash .pangrova/scripts/linux-asan-stage.sh pack "$RUNNER_TEMP/asan-stage"
@@ -138,7 +138,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
+          key: pangrova-v1-archives-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
 
       - name: Cache native dependency prefixes
         if: inputs.name == 'ubsan'
@@ -147,7 +147,7 @@ jobs:
           path: |
             ~/.pangrova/native-deps
             ~/.pangrova/velox/deps-install
-          key: pangrova-v1-deps-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-worker-native/patches/*') }}
+          key: pangrova-v1-deps-ubuntu-24.04-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-velox/patches/*') }}
 
       - name: Cache compiler results
         uses: actions/cache@v6
@@ -168,7 +168,7 @@ jobs:
         with:
           log: native-setup
           title: Native setup failed
-          command: bash -x pangrova-worker-native/bin/setup-native-build-env.sh
+          command: bash -x pangrova-velox/bin/setup-native-build-env.sh
 
       - name: Download same-run ASan dependency outputs
         if: inputs.name == 'asan'
@@ -191,14 +191,14 @@ jobs:
         with:
           log: native-lance
           title: Lance FFI build failed
-          command: bash -x pangrova-worker-native/bin/build-lance-ffi.sh
+          command: bash -x pangrova-lance/bin/build-lance-ffi.sh
 
       - name: CMake configure (${{ inputs.preset }})
         uses: ./.github/actions/run-native-step
         with:
           log: native-sanitizer-configure
           title: CMake sanitizer configure failed
-          working-directory: pangrova-worker-native
+          working-directory: pangrova-velox
           command: |
             source ~/.pangrova/env.sh
             if [[ "${{ inputs.name }}" == "asan" ]]; then
@@ -223,7 +223,7 @@ jobs:
         with:
           log: native-sanitizer-build
           title: Sanitizer CMake build failed
-          working-directory: pangrova-worker-native
+          working-directory: pangrova-velox
           command: |
             cmake --build build-${{ inputs.name }}
 
@@ -232,7 +232,7 @@ jobs:
         with:
           log: native-sanitizer-tests
           title: Sanitizer tests failed
-          working-directory: pangrova-worker-native
+          working-directory: pangrova-velox
           command: |
             python3 bin/run-native-tests.py --build-dir build-${{ inputs.name }} \
               --prepared-java "$RUNNER_TEMP/native-java-fixture" \
@@ -244,6 +244,6 @@ jobs:
         with:
           name: native-fixture-${{ inputs.name }}
           path: |
-            pangrova-worker-native/build-${{ inputs.name }}/Testing/LanceFixture/*/*.log
+            pangrova-velox/build-${{ inputs.name }}/Testing/LanceFixture/*/*.log
             ${{ runner.temp }}/native-java-fixture/java-build.log
           retention-days: 7

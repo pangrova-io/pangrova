@@ -28,7 +28,7 @@ else
     NATIVE_LIB=""
     # The build redirects CMAKE_LIBRARY_OUTPUT_DIRECTORY into the SDK cohort, so
     # honour the configured output directory before falling back to the build root.
-    BUILD_DIR="${PANGROVA_NATIVE_BUILD_DIR:-${ROOT_DIR}/pangrova-worker-native/build}"
+    BUILD_DIR="${PANGROVA_NATIVE_BUILD_DIR:-${ROOT_DIR}/pangrova-velox/build}"
     LIB_DIR="${BUILD_DIR}"
     if [[ -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
         configured_dir="$(sed -n 's/^CMAKE_LIBRARY_OUTPUT_DIRECTORY:[A-Z]*=//p' "${BUILD_DIR}/CMakeCache.txt" | head -n 1)"

@@ -28,10 +28,10 @@ when the installed reader lacks the required coverage profile.
 
 | Component | Pinned version | Evidence |
 |---|---:|---|
-| Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 47 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
-| Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
-| Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
+| Rust Lance SDK | 15.0.0 | `pangrova-lance/Cargo.toml` (official registry cohort) |
+| Lance C ABI | 47 | `pangrova-lance/include/lance_c_ffi.h` |
+| Arrow Rust crates | 59.3.3 | `pangrova-lance/Cargo.toml` |
+| Object Store Rust crate | 0.14.2 | `pangrova-lance/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
 
 ### Production SDK and retired paths
@@ -172,8 +172,8 @@ Run in an isolated Python environment:
 ```sh
 python -m venv .lance-oracle
 . .lance-oracle/bin/activate
-python -m pip install -r pangrova-worker-native/lance-ffi/sdk-tests/requirements-blob-v2-oracle.txt
-python pangrova-worker-native/lance-ffi/sdk-tests/blob_v2_format_oracle.py
+python -m pip install -r pangrova-lance/sdk-tests/requirements-blob-v2-oracle.txt
+python pangrova-lance/sdk-tests/blob_v2_format_oracle.py
 ```
 
 The oracle exercises actual upstream SDK behavior:
@@ -329,21 +329,20 @@ coexist in one Cargo graph. The historical codec preserves the original FlatBuff
 table write order, defaults and dictionary IDs. Existing production fingerprint calls
 use that codec; the Native archive provenance also includes its source and manifest.
 
-Reproduce independent exact-wire and modern ABI checks with the pinned Rust toolchain:
+Reproduce the persisted V1 schema corpus and the modern Arrow C Data checks
+from the repository root with the pinned Rust toolchain:
 
 ```sh
-cd pangrova-worker-native/lance-ffi
-cargo test --locked --manifest-path schema-fence/Cargo.toml
-cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --no-default-features --features arrow-fence
+(
+  cd pangrova-lance
+  cargo test --locked --no-default-features --features qualification qualification::arrow_fence_v3_tests::
+)
 ```
 
-These three commands also run in the Native build before compilation. The first
-checks exact IPC bytes against official Arrow 53 for legacy-encodable types,
-nested schemas, and dictionary IDs. The second preserves the separately pinned
-Arrow 58.4.0 V2 oracle. The last uses the Arrow 59.3.3 array/schema/IPC cohort
-from the official Lance 15.0.0 release lock and checks both C Data ownership
-and the distinct V3 identity. Each modern graph has exactly one Arrow array
-engine; the historical V1 model remains schema-only.
+The qualification suite checks the V1 digests recorded with Arrow 53 against
+the current Arrow 59.3.3 cohort, along with the separate V3 identity and C
+Data ownership. It runs in the one Lance crate; no separate schema-fence
+Cargo manifest or older Arrow array engine is needed.
 
 The old codec is a compatibility contract, **not** a new Blob-v2 fingerprint.
 Modern semantic schema extensions and new types require an explicit versioned schema
@@ -420,16 +419,17 @@ publication, retention and reclamation continue under existing metadata authorit
 Run the isolated actual modern catalog proof before building the complete runtime:
 
 ```sh
-cd pangrova-worker-native/lance-ffi
-CARGO_BUILD_JOBS=1 cargo test --locked \
-  --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features catalog
+(
+  cd pangrova-lance
+  CARGO_BUILD_JOBS=1 cargo test --locked --features catalog
+)
 ```
 
 Then generate the existing independent fixture corpus and run the physical,
 lineage and schema fixture suites using their documented commands below.
 Re-run the existing schema/reader-output tests,
-`pangrova-worker-native/bin/build-lance-ffi.sh`,
-`pangrova-worker-native/test-tools/oss-range-qualification/run.sh`, and the
+`pangrova-lance/bin/build-lance-ffi.sh`,
+`pangrova-velox/test-tools/oss-range-qualification/run.sh`, and the
 Native platform/sanitizer and packaged Java integration jobs. Extend their
 fixture matrix before activation: S3 and OSS exact HEAD/GET with replacement,
 original PUT/completion acknowledgments, lost ACK and retry, finite metadata and
@@ -460,10 +460,11 @@ truncation or payload allocation, and preservation of response extensions.
 Run the independent Object Store and catalog SDK tests:
 
 ```sh
-cd pangrova-worker-native/lance-ffi
-cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml
-# Requires the pinned protoc and its well-known-type include directory.
-CARGO_BUILD_JOBS=1 cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features catalog
+(
+  cd pangrova-lance
+  cargo test --locked
+  CARGO_BUILD_JOBS=1 cargo test --locked --features catalog
+)
 ```
 
 The catalog feature uses the exact official Lance 15.0.0 table/file SDK, without
@@ -507,13 +508,13 @@ Use separate Python environments for the two releases:
 fixture_root="$(mktemp -d)"
 python -m venv /tmp/pangrova-lance-legacy
 /tmp/pangrova-lance-legacy/bin/pip install pylance==0.20.0 pyarrow==20.0.0 numpy==2.3.5
-/tmp/pangrova-lance-legacy/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py legacy "$fixture_root"
+/tmp/pangrova-lance-legacy/bin/python pangrova-lance/sdk-tests/modern-catalog/physical_fixtures.py legacy "$fixture_root"
 python -m venv /tmp/pangrova-lance-modern
-/tmp/pangrova-lance-modern/bin/pip install -r pangrova-worker-native/lance-ffi/sdk-tests/requirements-blob-v2-oracle.txt
-/tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py modern "$fixture_root"
+/tmp/pangrova-lance-modern/bin/pip install -r pangrova-lance/sdk-tests/requirements-blob-v2-oracle.txt
+/tmp/pangrova-lance-modern/bin/python pangrova-lance/sdk-tests/modern-catalog/physical_fixtures.py modern "$fixture_root"
 PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" CARGO_BUILD_JOBS=1 \
-  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features physical-fixtures
-/tmp/pangrova-lance-legacy/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py verify-reverse "$fixture_root"
+  cargo test --locked --manifest-path pangrova-lance/Cargo.toml --features physical-fixtures
+/tmp/pangrova-lance-legacy/bin/python pangrova-lance/sdk-tests/modern-catalog/physical_fixtures.py verify-reverse "$fixture_root"
 ```
 
 The modern fixture includes all six official physical descriptor kinds. Format
@@ -616,10 +617,10 @@ Use the same modern SDK environment from the physical file qualification:
 
 ```sh
 lineage_root="$(mktemp -d)"
-/tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/lineage_fixtures.py "$lineage_root"
+/tmp/pangrova-lance-modern/bin/python pangrova-lance/sdk-tests/modern-catalog/lineage_fixtures.py "$lineage_root"
 PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" \
 PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT="$lineage_root" CARGO_BUILD_JOBS=1 \
-  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features lineage-fixtures
+  cargo test --locked --manifest-path pangrova-lance/Cargo.toml --features lineage-fixtures
 ```
 
 The official SDK corpus includes V2.0 co-resident lineage, V2.1 separate
@@ -728,13 +729,13 @@ lineage fixture roots:
 ```sh
 schema_root="$(mktemp -d)"
 partition_root="$(mktemp -d)"
-/tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/schema_evolution_fixtures.py "$schema_root"
-/tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/partition_fixtures.py "$partition_root"
+/tmp/pangrova-lance-modern/bin/python pangrova-lance/sdk-tests/modern-catalog/schema_evolution_fixtures.py "$schema_root"
+/tmp/pangrova-lance-modern/bin/python pangrova-lance/sdk-tests/modern-catalog/partition_fixtures.py "$partition_root"
 PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" \
 PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT="$lineage_root" \
 PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT="$schema_root" \
 PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$partition_root" CARGO_BUILD_JOBS=1 \
-  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features schema-fixtures
+  cargo test --locked --manifest-path pangrova-lance/Cargo.toml --features schema-fixtures
 ```
 
 The corpus checks 21 real historical Python SDK snapshots plus the official
@@ -815,8 +816,9 @@ writer. They use fixed values and temporary object stores, so no generated binar
 | Unknown feature flags | `unknown_reader_feature_flags_are_rejected_before_dataset_open` | SDK open returns `NotSupported` before dataset access |
 
 The tests live in
-`pangrova-worker-native/lance-ffi/src/compatibility_tests.rs`. Managed rejection is centralized
-in `preparation::managed_data_objects`, which checks SDK index/Blob metadata and fragment
+the historical independent SDK qualification. Current official SDK fixtures
+are under `pangrova-lance/sdk-tests/modern-catalog/`. Managed rejection is centralized
+in `src/write/preparation.rs`, which checks SDK index/Blob metadata and fragment
 deletion/row-ID objects before publication.
 
 ## Reproduce the focused checks
@@ -828,7 +830,7 @@ export PROTOC=/path/to/protoc
 export PROTOC_INCLUDE=/path/to/protobuf/include
 export LANCE_CPU_THREADS=1
 cargo \
-  test --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml \
+  test --manifest-path pangrova-lance/Cargo.toml \
   --locked compatibility_tests -- --nocapture
 ```
 
@@ -873,7 +875,7 @@ fixture comes from PyLance 14.0.3 and PyArrow 20.0.0. From the repository root,
 verify the SDK's historical rows (7 for version 1 and 7, 9 for version 2) with:
 
 ```sh
-python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/external_observation_fixtures.py verify \
+python pangrova-lance/sdk-tests/modern-catalog/external_observation_fixtures.py verify \
   pangrova-testing/pangrova-testing-integration-tests/src/test/resources/lance/external-observations-14.json
 ```
 
@@ -1029,11 +1031,11 @@ first create the separate legacy and modern environments shown above.
 ```sh
 legacy_txn="$(mktemp -d)"
 modern_txn="$(mktemp -d)"
-/tmp/pangrova-lance-legacy/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/transaction_fixtures.py 0.20.0 "$legacy_txn"
-/tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/transaction_fixtures.py 14.0.3 "$modern_txn"
+/tmp/pangrova-lance-legacy/bin/python pangrova-lance/sdk-tests/modern-catalog/transaction_fixtures.py 0.20.0 "$legacy_txn"
+/tmp/pangrova-lance-modern/bin/python pangrova-lance/sdk-tests/modern-catalog/transaction_fixtures.py 14.0.3 "$modern_txn"
 PANGROVA_LANCE_TRANSACTION_LEGACY_FIXTURE_ROOT="$legacy_txn" \
   PANGROVA_LANCE_TRANSACTION_MODERN_FIXTURE_ROOT="$modern_txn" CARGO_BUILD_JOBS=1 \
-  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/Cargo.toml --features transaction-compatibility
+  cargo test --locked --manifest-path pangrova-lance/Cargo.toml --features transaction-compatibility
 ```
 
 A local test with the actual current Java SDK 0.39.0 demonstrates an important
@@ -1097,9 +1099,9 @@ Qualify the following as one replacement cohort:
 
 | Area | Required implementation and evidence |
 | --- | --- |
-| Dependency and provenance | Completed: `lance-ffi/Cargo.toml`, its lock and `rust-toolchain.toml` pin the official 15.0.0 family; the historical schema oracles stay isolated from the live array engine; `build-lance-ffi.sh` and `lance-ffi-provenance.py` seal and verify the production archive and its complete ABI surface. |
+| Dependency and provenance | Completed: `pangrova-lance/Cargo.toml`, its lock and `rust-toolchain.toml` pin the official 15.0.0 family; the historical schema oracles stay isolated from the live array engine; `build-lance-ffi.sh` and `lance-ffi-provenance.py` seal and verify the production archive and its complete ABI surface. |
 | Java and native ABI | Resolve the official 15.0.0 Java artifact, its published POM and package/API contract. Update the Lance connector and coordination-control test dependencies and all SDK fixture imports together. Qualify Java Arrow 20 mediation and Arrow C Data transfer/release on actual packages; do not mix Arrow Java versions in the product. If not compatible, keep only the official fixture process isolated. Build and verify the one archive/header through `FindLanceCFFI.cmake`, `lance_c_ffi.h`, `LanceBatchReader`, `LanceBatchWriter`, `LanceDatasetPublication`, `LancePhysicalBatchWriter` and `LanceStorageContext`; require the full Native library and JNI/Flight regression. |
-| Storage and publication | Reuse `modern_read.rs` and the exact Object Store adapter as the reader seam. Replace, rather than broaden, the old S3-specific `storage.rs`, `managed.rs`, `preparation.rs`, `cleanup.rs` and physical/dataset FFI paths with one qualified provider-neutral scope. The format SDK receives the existing filesystem authority, selected immutable versions and bounded readers; original reserved write acknowledgements and content checks flow to the existing write journal and V191 exact closure. No ambient credentials, parallel signer, current-key discovery, generic SDK cleanup, or independent SDK head publication. |
+| Storage and publication | Reuse `src/table/snapshot.rs` and the exact Object Store adapter as the reader seam. Replace, rather than broaden, the old S3-specific binding, managed write, preparation, cleanup and physical/dataset FFI paths with one qualified provider-neutral scope. The format SDK receives the existing filesystem authority, selected immutable versions and bounded readers; original reserved write acknowledgements and content checks flow to the existing write journal and V191 exact closure. No ambient credentials, parallel signer, current-key discovery, generic SDK cleanup, or independent SDK head publication. |
 | Stable identities and schema operations | The official commit must allocate row IDs from its selected manifest's high-water state; Worker preparation must not invent them. Admit only the exact manifest/transaction for the original current reservation, with complete object receipts, immutable field allocation, stable row lineage, deletion visibility and matching schema semantics. Qualify create/activation, append, update/delete/reinsert, compaction, schema-only add/drop/re-add without ID reuse, rename and retained reads after each operation. A conflicting attempt must prepare anew under a new authorized base, never accept an SDK-produced rebase as the old result. |
 | Release gate | Fetch the genuine same-version SDK artifacts, verify checksums and complete builds, repeat bounded local SDK tests, shared versioned S3 and OSS transport tests, PG ownership/replay tests, and same-revision packaged Native with local SDK S3/OSS read/write/retention/large-object fixtures; real cloud testing is separate. Keep all stable-row mutation, schema addition and Blob 2.2 publication gates closed until these pass. Once the single modern path qualifies, remove the unshipped legacy implementation and dependency overrides; no new parallel compatibility route. |
 
@@ -1112,7 +1114,7 @@ independent Rust regression with the repository-pinned toolchain. With that
 toolchain and Python 3.12 installed, run the same gate locally:
 
 ```sh
-bash pangrova-worker-native/bin/build-lance-ffi.sh
+bash pangrova-lance/bin/build-lance-ffi.sh
 ```
 
 Use a new isolated directory. The official x86 bitpacking crate requires

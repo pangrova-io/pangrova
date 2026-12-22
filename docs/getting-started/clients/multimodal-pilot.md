@@ -576,10 +576,10 @@ local wheelhouse), run the existing standalone oracle and physical fixture:
 ```bash
 python3 -m venv .lance-oracle
 . .lance-oracle/bin/activate
-python -m pip install -r pangrova-worker-native/lance-ffi/sdk-tests/requirements-blob-v2-oracle.txt
-python pangrova-worker-native/lance-ffi/sdk-tests/blob_v2_format_oracle.py
+python -m pip install -r pangrova-lance/sdk-tests/requirements-blob-v2-oracle.txt
+python pangrova-lance/sdk-tests/blob_v2_format_oracle.py
 fixture_root="$(mktemp -d)"
-python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py \
+python pangrova-lance/sdk-tests/modern-catalog/physical_fixtures.py \
   modern "$fixture_root"
 ```
 

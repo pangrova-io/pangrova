@@ -31,13 +31,13 @@ The root README is an introduction; development inventories belong here.
 | `pangrova-execution` | Task stage/purpose/deadline values and canonical execution binding |
 | `pangrova-parser` / `pangrova-planner` | Separate single-artifact domains containing their public contracts and ANTLR/Calcite implementations |
 | `pangrova-protocol` | Canonical wire contracts and build-time function-contract generators |
-| `pangrova-generation` | Durable generation jobs: core contracts/codecs/routing; PostgreSQL job/stage/exchange storage lives in `pangrova-persistence/pangrova-persistence-generation-postgresql` |
-| `pangrova-schema-migrations` | Resource-only canonical PostgreSQL migrations; runtime bootstrap and owner test fixtures consume the same version sequence |
-| `pangrova-query` | Query runtime services and profiling/audit orchestration; JDBC/in-memory durable state lives in `pangrova-persistence/pangrova-persistence-query-*` |
-| `pangrova-coordination` | Coordination API/Core plus the optional ZooKeeper provider; PostgreSQL and Memory persistence providers live under `pangrova-persistence/pangrova-persistence-coordination-*` |
+| `pangrova-generation` | Durable generation jobs: core contracts/codecs/routing; PostgreSQL job/stage/exchange storage lives in `pangrova-metastore/pangrova-metastore-generation-postgresql` |
+| `pangrova-metastore` | Control-plane store contracts/backends and the canonical PostgreSQL bootstrap resources in the `pangrova-metastore-migrations` submodule |
+| `pangrova-query` | Query runtime services and profiling/audit orchestration; JDBC/in-memory durable state lives in `pangrova-metastore/pangrova-metastore-query-*` |
+| `pangrova-coordination` | Coordination API/Core plus the optional ZooKeeper provider; PostgreSQL and Memory persistence providers live under `pangrova-metastore/pangrova-metastore-coordination-*` |
 | `pangrova-server` | Coordinator, Worker and standalone role assemblies, bootstrap and HTTP entry points |
 | `pangrova-worker` | Worker process, task lifecycle, transport and JNI native bridge |
-| `pangrova-worker-native` | C++20 execution, JNI, Velox adapters and Lance FFI |
+| `pangrova-velox` | C++20 execution, JNI, Velox adapters and Lance FFI |
 | `pangrova-native-bundle` | Platform-specific JNI library packaging |
 | `pangrova-connector` | Iceberg, Paimon and Lance connector modules |
 | `pangrova-metadata` | Metadata API/Core, catalog resolution, projection and synchronization |
@@ -46,14 +46,14 @@ The root README is an introduction; development inventories belong here.
 | `pangrova-semantic` | Semantic View identity, authorized creation, immutable definition validation, version listing and fenced publication. The PostgreSQL provider owns the active-version CAS and uses the Server-supplied data source |
 | `pangrova-ai` | Shared AI descriptors, governed control plane, and optional Worker-side AI runtime |
 | `pangrova-filesystem` | SDK-free Filesystem API and independent LOCAL/S3/OSS providers; backend capability limits are documented in the File architecture |
-| `pangrova-materialization` | Dynamic-table/materialized-view domain kernel; relational state stores live in `pangrova-persistence/pangrova-persistence-materialization-postgresql` |
+| `pangrova-materialization` | Dynamic-table/materialized-view domain kernel; relational state stores live in `pangrova-metastore/pangrova-metastore-materialization-postgresql` |
 | `pangrova-streaming` | CDC and streaming infrastructure: API, Core, format/writer providers and PostgreSQL persistence |
 | `pangrova-shuffle` | Exchange contracts and deployable shuffle service |
 | `pangrova-operations` | DDL/DML operation infrastructure |
 | `pangrova-scheduler` | Cluster admission, quota/resource placement, scheduling strategies and fair/load-balanced execution order |
 | `pangrova-security` / `pangrova-governance` | Authentication, authorization, classification, lineage and quality governance |
 | `pangrova-indexing` | API, codec, lifecycle, and built-in strategy artifacts; PostgreSQL persistence is owned by the corresponding persistence modules |
-| `pangrova-observability` | Observability contracts/no-op implementations, OpenTelemetry providers and adapters; Query audit ports live in `pangrova-persistence/pangrova-persistence-query-api` and stores in `pangrova-persistence/pangrova-persistence-query-*` |
+| `pangrova-observability` | Observability contracts/no-op implementations, OpenTelemetry providers and adapters; Query audit ports live in `pangrova-metastore/pangrova-metastore-query-api` and stores in `pangrova-metastore/pangrova-metastore-query-*` |
 | `pangrova-transport` / `pangrova-client` | Client result transport, REST, JDBC and CLI |
 | `pangrova-standalone` | Single-JVM Coordinator/Worker assembly |
 | `pangrova-testing` | Shared test infrastructure, E2E, benchmark, chaos and reference generator |
@@ -83,9 +83,9 @@ or `.gitkeep` files.
 |---|---|
 | Manage local processes | `bin/pangrova.sh` delegates to role-specific commands |
 | Verify the official Iceberg release | `.pangrova/scripts/verify-iceberg-release.sh` |
-| Build native dependencies, Lance, engine and JNI package | `pangrova-worker-native/bin/build-native.sh` |
-| Check native tools without installing packages | `pangrova-worker-native/bin/setup-native-build-env.sh --check-tools` |
-| Test native runtime | `python3 pangrova-worker-native/bin/run-native-tests.py` |
+| Build native dependencies, Lance, engine and JNI package | `pangrova-velox/bin/build-native.sh` |
+| Check native tools without installing packages | `pangrova-velox/bin/setup-native-build-env.sh --check-tools` |
+| Test native runtime | `python3 pangrova-velox/bin/run-native-tests.py` |
 | Validate instruction layout | `.pangrova/setup.sh --check` |
 | Validate website | `pnpm run typecheck` and `pnpm run build` in `website/` |
 | Generate TPC data | `python3 pangrova-testing/pangrova-testing-benchmark/scripts/generate_tpc_data.py --help` |

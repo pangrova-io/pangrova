@@ -19,10 +19,10 @@
     </properties>
 
     <dependencies>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-jdbc-support</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-support</artifactId></dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-schema-migrations</artifactId>
+            <artifactId>pangrova-metastore-migrations</artifactId>
             <scope>runtime</scope>
         </dependency>
         <dependency>

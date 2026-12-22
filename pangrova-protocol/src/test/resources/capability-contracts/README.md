@@ -498,10 +498,10 @@ The rebound bytes were checked against the actual exporter rather than against
 reasoning. Rebuilding every Native product from this checkout:
 
 ```bash
-./pangrova-worker-native/bin/build-lance-ffi.sh
-cmake --build pangrova-worker-native/build --target pangrova_native
-cmake --build pangrova-worker-native/build --target pangrova_function_export
-./pangrova-worker-native/build/pangrova_function_export --catalogue > /tmp/raw.bin
+./pangrova-lance/bin/build-lance-ffi.sh
+cmake --build pangrova-velox/build --target pangrova_native
+cmake --build pangrova-velox/build --target pangrova_function_export
+./pangrova-velox/build/pangrova_function_export --catalogue > /tmp/raw.bin
 ```
 
 * `cmp /tmp/raw.bin function-contracts/actual-native-catalogue.bin` reports no
@@ -544,7 +544,7 @@ image qualification.
 | --- | --- |
 | Source revision | `21b17fa2f41bee8eac1f0c11de0eca4a54f7930f` plus the uncommitted model-binding contract change shipped in this commit |
 | Platform | Darwin 22.6.0, arm64; clang from the pinned local LLVM toolchain |
-| Native build order | `build-lance-ffi.sh`, then `cmake --build pangrova-worker-native/build --parallel` (clean exit) |
+| Native build order | `build-lance-ffi.sh`, then `cmake --build pangrova-velox/build --parallel` (clean exit) |
 | `libpangrova_native.dylib` | 431782981 bytes, `9800f7a4399a9d8784c26ee9fb966ab8d045c4c18ed643eaa60650a14ea24d9e` (build output identical to the staged `pangrova-worker` test resource; both untracked) |
 | AI fixture | local image `sha256:ccbba01809d99ce1a7684cbecc4d776e7eb218fc0e43b18b9630130903d2a276`, real Flyway migrations |
 | Handshake | `NativeCapabilityHandshakeE2ETest` — 1 test, 0 failures, 0 errors, 0 skips, 18.82 s |
@@ -588,7 +588,7 @@ The same rebuild also re-ran the cache-disabled exporter so the *other* tracked
 fixture could be revalidated rather than assumed:
 
 ```bash
-./pangrova-worker-native/build/pangrova_function_export --catalogue > /tmp/raw.bin
+./pangrova-velox/build/pangrova_function_export --catalogue > /tmp/raw.bin
 cmp /tmp/raw.bin pangrova-protocol/src/test/resources/function-contracts/actual-native-catalogue.bin
 ```
 

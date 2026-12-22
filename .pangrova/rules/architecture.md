@@ -42,7 +42,7 @@ contract and state, and the recheck result.
 ## Durable State Budget
 
 The schema-migrations bundle owns the one reviewed
-[physical state catalog](../../pangrova-schema-migrations/src/main/resources/META-INF/pangrova/persistence-state.tsv).
+[physical state catalog](../../pangrova-metastore/pangrova-metastore-migrations/src/main/resources/META-INF/pangrova/persistence-state.tsv).
 It describes installed PostgreSQL relations, their business-domain owner and
 their disposition. It is architecture evidence, not a runtime registry or
 permission to drop historical state. The migration ledger, not this catalog,
@@ -104,8 +104,7 @@ package ownership. The table summarizes the responsibilities of each family.
 | `pangrova-file` | Governed file namespace, access and delegated Worker operations |
 | `pangrova-filesystem` | Blob/object transfer contracts and providers |
 | `pangrova-connector` | Connector API/SPI, plugin runtime, table-format providers |
-| `pangrova-persistence` | Domain storage ports and backends; caller-owned JDBC cooperation |
-| `pangrova-schema-migrations` | Resource-only canonical PostgreSQL migrations |
+| `pangrova-metastore` | Domain storage ports and backends, caller-owned JDBC cooperation, and the canonical PostgreSQL migration resource bundle |
 | `pangrova-cache` | Cache contracts and providers |
 | `pangrova-generation` | Durable generation values, canonical encoding, templates and publication routing |
 | `pangrova-materialization` | Dynamic Table / Materialized View lifecycle and refresh strategies |
@@ -143,7 +142,7 @@ or directly import the engine Batch and Types artifacts.
 
 ### Native Targets
 
-`pangrova-worker-native/src/` is grouped by CMake OBJECT target into one shared
+`pangrova-velox/src/` is grouped by CMake OBJECT target into one shared
 library. Includes are rooted at `src/`; tests mirror the layout under `test/`.
 Protocol sources are generated from `pangrova-protocol`.
 
@@ -156,7 +155,7 @@ Protocol sources are generated from `pangrova-protocol`.
 | `pangrova_native_index_objects` | `indexing/` | Bloom/hint pruning, BM25 and retrieval fusion |
 | `pangrova_native_vector_objects` | `vector/` | Distance functions and ANN indexes (HNSW, IVF-PQ, DiskANN) |
 | `pangrova_native_udf_objects` | `udf/` | Native UDF registry and JVM scalar callbacks |
-| `pangrova_native_lance_objects` | `lance/` | Lance batch reader/writer over `lance-ffi/` |
+| `pangrova_native_lance_objects` | `lance/` | Lance batch reader/writer over the `pangrova-lance/` C ABI |
 | `pangrova_native_spatial_objects` | `spatial/` | Spatial vector functions and their registration |
 
 ### Native Dependency Rules
@@ -220,7 +219,7 @@ Red lines:
   through an intermediate header.
 - No local include cycles and no new edges inside a cyclic component group; remove a
   resolved component edge from `check-native-includes.py` in the same change. Inspect edges
-  with `python3 .pangrova/scripts/check-native-includes.py pangrova-worker-native/src --components`.
+  with `python3 .pangrova/scripts/check-native-includes.py pangrova-velox/src --components`.
 - `engine/` reaches `capabilities/artifact/` or `indexing/` only through
   `ENGINE_CAPABILITY_SEAMS` in the same boundary check. These cover plan conversion
   and operators, runtime registration, index hint and file filters, and task-local
@@ -239,13 +238,13 @@ the source's `allowedImports` and the target's `exports`/`friendExports`.
   `persistence-api/jdbc/memory` artifacts or cross-domain aggregate stores.
 - Store ports live in `org.pangrova.persistence.<domain>.api`, backends in
   `org.pangrova.persistence.<domain>.<backend>`. JDBC cooperation lives in
-  `persistence-jdbc-api`: participants borrow the caller connection and never
+  `pangrova-metastore-jdbc-api`: participants borrow the caller connection and never
   commit, roll back or close it.
 - Providers never import Core, Metadata or process assembly. Core never constructs a
   backend statically or falls back to an in-memory store or permissive default.
 - A backend move preserves authority, lock order, transaction ownership, codec bytes
   and SQL; semantic changes need their own tests.
-- Schema DDL lives only in `pangrova-schema-migrations` (`db/migration` and the
+- Schema DDL lives only in `pangrova-metastore-migrations` (`db/migration` and the
   private Shuffle schema, each with its own Flyway history). Providers validate the
   schema and never issue DDL. Resource-only artifacts declare `resourceOnly` and
   `resourceRoots` and contain no Java.

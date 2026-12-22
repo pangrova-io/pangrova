@@ -34,7 +34,7 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-persistence-query-api</artifactId>
+            <artifactId>pangrova-metastore-query-api</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>

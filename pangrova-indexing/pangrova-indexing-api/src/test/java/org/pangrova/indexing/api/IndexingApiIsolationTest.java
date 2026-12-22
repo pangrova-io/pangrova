@@ -45,7 +45,7 @@ class IndexingApiIsolationTest {
         Path classes = Path.of(api.toURI());
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         for (String artifact : List.of("pangrova-spi", "pangrova-indexing-lifecycle", "pangrova-indexing-codec", "pangrova-indexing-strategies-builtin", "pangrova-indexing-planner-adapter",
-                "pangrova-persistence-generation-api", "pangrova-persistence-generation-postgresql", "pangrova-worker", "pangrova-planner", "pangrova-query")) {
+                "pangrova-metastore-generation-api", "pangrova-metastore-generation-postgresql", "pangrova-worker", "pangrova-planner", "pangrova-query")) {
             assertThat(classpath).doesNotContain(artifact);
             assertThat(java.util.Collections.list(getClass().getClassLoader().getResources(
                     "META-INF/maven/org.pangrova/" + artifact + "/pom.properties"))).isEmpty();

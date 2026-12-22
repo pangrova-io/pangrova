@@ -31,7 +31,7 @@ production prerequisites, start with [Deployment](../deployment/index.md).
 ```bash
 git clone https://github.com/pangrova-io/pangrova.git
 cd pangrova
-./pangrova-worker-native/bin/build-native.sh
+./pangrova-velox/bin/build-native.sh
 mvn clean package -DskipTests
 ```
 

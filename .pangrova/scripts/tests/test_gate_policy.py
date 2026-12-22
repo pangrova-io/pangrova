@@ -23,7 +23,7 @@ spec.loader.exec_module(scope)
 
 class PerformanceScopeTest(unittest.TestCase):
     def test_docs_and_unrelated_tests_do_not_trigger_performance(self):
-        paths = ['README.md', 'pangrova-worker-native/README.md',
+        paths = ['README.md', 'pangrova-velox/README.md',
                  'pangrova-worker/src/test/java/example/WorkerTest.java',
                  '.pangrova/scripts/tests/test_gate_policy.py']
         self.assertFalse(scope.needs_performance(paths))
@@ -33,7 +33,7 @@ class PerformanceScopeTest(unittest.TestCase):
                  'pangrova-worker/src/main/resources/worker.yml',
                  'pangrova-worker/src/main/resources/docs/template.md',
                  'pangrova-worker/src/main/java/org/pangrova/docs/DocRenderer.java',
-                 'pangrova-worker-native/test/ExampleTest.cpp',
+                 'pangrova-velox/test/ExampleTest.cpp',
                  'pangrova-client/pangrova-client-cli/pom.xml',
                  'pangrova-testing/pangrova-testing-benchmark/baseline/jmh.json',
                  'pangrova-testing/pangrova-testing-integration-tests/src/test/java/'
@@ -118,7 +118,7 @@ class GitGateTest(unittest.TestCase):
 
     def test_stacked_pr_uses_target_branch_merge_base_for_scope(self):
         self.git('checkout', '-qb', 'feature-base')
-        self.commit_file('pangrova-worker-native/src/example/Parent.cpp')
+        self.commit_file('pangrova-velox/src/example/Parent.cpp')
         parent = self.git('rev-parse', 'HEAD').strip()
         self.git('checkout', '-qb', 'feature-child')
         self.commit_file('docs/child.md')
@@ -291,7 +291,7 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('Free runner disk space', action)
         self.assertIn('libssl-dev', action)
         self.assertIn('zlib1g-dev', action)
-        bootstrap = (ROOT / 'pangrova-worker-native/bin/setup-native-build-env.sh').read_text()
+        bootstrap = (ROOT / 'pangrova-velox/bin/setup-native-build-env.sh').read_text()
         self.assertIn('/usr/include/openssl/ssl.h', bootstrap)
         self.assertIn('/usr/include/zlib.h', bootstrap)
         self.assertIn('PANGROVA_CMAKE_BIN', bootstrap)
@@ -303,7 +303,7 @@ class StructuralPolicyTest(unittest.TestCase):
         )
         self.assertLess(bootstrap.index('install_folly() {'),
                         bootstrap.index('install_velox_deps'))
-        asan = (ROOT / 'pangrova-worker-native/bin/setup-native-asan-env.sh').read_text()
+        asan = (ROOT / 'pangrova-velox/bin/setup-native-asan-env.sh').read_text()
         self.assertIn('PANGROVA_CMAKE_BIN', asan)
         self.assertIn('--check-tools', asan)
         self.assertIn('setup-native-asan-env.sh --check-tools',
@@ -348,7 +348,7 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('setup-native-asan-env.sh --check-tools', producer)
         self.assertIn('command: PANGROVA_ASAN_CI_PRUNE_RELEASE=1 bash -x', producer)
         self.assertIn('run-native-tests.py --build-dir build-${{ inputs.name }}', consumer)
-        bootstrap = (ROOT / 'pangrova-worker-native/bin/setup-native-build-env.sh').read_text()
+        bootstrap = (ROOT / 'pangrova-velox/bin/setup-native-build-env.sh').read_text()
         self.assertIn('dependencies|velox) build_velox ;;', bootstrap)
 
     def test_asan_stages_require_verified_same_run_dependencies(self):
@@ -378,18 +378,18 @@ class StructuralPolicyTest(unittest.TestCase):
         expected = {
             'Build canonical prerequisite packages': (
                 'macos-native-core', 'macOS Native prerequisite build failed',
-                'PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-worker-native/bin/setup-native-build-env.sh'),
+                'PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-velox/bin/setup-native-build-env.sh'),
             'Build Velox and Arrow Flight from verified prerequisites': (
                 'macos-native-sdk', 'macOS Native SDK build failed',
-                'SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-worker-native/bin/setup-native-build-env.sh'),
+                'SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-velox/bin/setup-native-build-env.sh'),
             'Setup native build environment': (
                 'native-setup', 'Native setup failed',
                 '# macOS already verified both outputs on this runner.\n'
                 'if [[ "$RUNNER_OS" == macOS ]]; then\nexport SKIP_DEPS=1 SKIP_VELOX=1\nfi\n'
-                'bash -x ./pangrova-worker-native/bin/setup-native-build-env.sh'),
+                'bash -x ./pangrova-velox/bin/setup-native-build-env.sh'),
             'Build required Lance C FFI': (
                 'native-lance', 'Lance FFI build failed',
-                'bash -x ./pangrova-worker-native/bin/build-lance-ffi.sh'),
+                'bash -x ./pangrova-lance/bin/build-lance-ffi.sh'),
             'CMake configure': (
                 'native-configure', 'CMake configure failed',
                 'source ~/.pangrova/env.sh\ncmake --preset dev-release'),
@@ -431,7 +431,7 @@ class StructuralPolicyTest(unittest.TestCase):
                 self.assertNotRegex(body, r'(?m)^\s*continue-on-error:')
         oss = diagnostics['Qualify pinned Native OSS SDK component']
         self.assertRegex(oss, r"(?m)^        if: runner.os == 'Linux'$")
-        self.assertIn('working-directory: pangrova-worker-native', oss)
+        self.assertIn('working-directory: pangrova-velox', oss)
         self.assertLess(platform.index('name: CMake configure'), platform.index(
             'name: Qualify pinned Native OSS SDK component'))
         self.assertLess(platform.index('name: Qualify pinned Native OSS SDK component'), platform.index(
@@ -445,7 +445,7 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertRegex(oss_upload, r"(?m)^        if: runner.os == 'Linux'$")
         self.assertNotRegex(oss_upload, r'(?m)^\s*continue-on-error:')
         self.assertIn('if-no-files-found: error', oss_upload)
-        self.assertIn('path: pangrova-worker-native/build/oss-range-qualification/artifact/', oss_upload)
+        self.assertIn('path: pangrova-velox/build/oss-range-qualification/artifact/', oss_upload)
         self.assertLess(platform.index('name: Upload classifier JAR'), platform.index(
             'name: Build independently linked Native OSS qualification'))
         linked = diagnostics['Build independently linked Native OSS qualification']
@@ -708,7 +708,7 @@ class RuntimeScopeTest(unittest.TestCase):
                 self.assertFalse(scope.needs_performance([path]))
 
     def test_native_checks_follow_native_inputs_and_java_boundary_owners(self):
-        for path in ['pangrova-worker-native/src/executor/Executor.cpp',
+        for path in ['pangrova-velox/src/executor/Executor.cpp',
                      'pangrova-worker/src/main/java/example/NativeRuntime.java',
                      'pangrova-protocol/src/main/proto/task.proto',
                      'pangrova-native-bundle/pom.xml', 'pom.xml',
@@ -882,9 +882,9 @@ class RuntimeScopeTest(unittest.TestCase):
             deps_key.replace('${{ fromJSON(inputs.platform).runner }}', runner),
             re.search(r'^\s+key: (.+)$', sanitizer_caches[
                 'Cache native dependency prefixes'], re.MULTILINE).group(1))
-        self.assertIn("hashFiles('pangrova-worker-native/dependency-versions.txt', "
+        self.assertIn("hashFiles('pangrova-velox/dependency-versions.txt', "
                       "'.github/actions/setup-native-build/action.yml', "
-                      "'pangrova-worker-native/patches/*')", deps_key)
+                      "'pangrova-velox/patches/*')", deps_key)
         self.assertNotIn('setup-native-build-env.sh', deps_key)
         for name in ('Cache dependency archives', 'Cache native dependency prefixes',
                      'Cache Velox build layer'):
@@ -892,8 +892,8 @@ class RuntimeScopeTest(unittest.TestCase):
         velox = native_caches['Cache Velox build layer']
         for path in ('_build/release/_deps', '_build/release/lib', 'CMakeCache.txt'):
             self.assertIn(path, velox)
-        self.assertIn("'pangrova-worker-native/patches/velox-*.patch'", velox)
-        self.assertNotIn("'pangrova-worker-native/patches/*'", velox)
+        self.assertIn("'pangrova-velox/patches/velox-*.patch'", velox)
+        self.assertNotIn("'pangrova-velox/patches/*'", velox)
         ccache = native_caches['Cache compiler results']
         self.assertIn('${{ github.sha }}', ccache)
         self.assertIn('restore-keys:', ccache)
@@ -979,8 +979,8 @@ class RuntimeScopeTest(unittest.TestCase):
     def test_trusted_native_warmup_tracks_cache_inputs_without_pr_writers(self):
         baseline = (WORKFLOWS / 'native-deps-baseline.yml').read_text()
         triggers = baseline.split('\npermissions:', 1)[0]
-        for path in ('pangrova-worker-native/dependency-versions.txt', 'pangrova-worker-native/patches/**',
-                     'pangrova-worker-native/bin/**', '.github/actions/setup-native-build/**',
+        for path in ('pangrova-velox/dependency-versions.txt', 'pangrova-velox/patches/**',
+                     'pangrova-velox/bin/**', '.github/actions/setup-native-build/**',
                      '.github/actions/setup-macos-native-cache/**', 'pangrova-protocol/tools/function-contracts/**',
                      'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json'):
             self.assertIn(f"      - '{path}'", triggers)
@@ -1035,7 +1035,7 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertNotIn('needs: [macos-native-core, macos-native-sdk]', native)
         self.assertNotIn('Download same-run prerequisite outputs', platform_workflow)
         self.assertNotIn('Download same-run prerequisite outputs', action)
-        self.assertIn('PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-worker-native/bin/setup-native-build-env.sh', action)
+        self.assertIn('PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-velox/bin/setup-native-build-env.sh', action)
         self.assertLess(action.index('Build canonical prerequisite packages'),
                         action.index('Save completed macOS prerequisite compiler results'))
         self.assertLess(action.index('macos-native-stage.sh pack core'),
@@ -1068,8 +1068,8 @@ class RuntimeScopeTest(unittest.TestCase):
                         native.index('Run native tests (GTest via CTest)'))
         self.assertIn('id: native-tests', native)
         self.assertIn("steps.native-tests.outcome == 'success'", native)
-        self.assertIn('test -s pangrova-worker-native/build/test-results.xml', native)
-        self.assertIn("!cancelled() && hashFiles('pangrova-worker-native/build/test-results.xml') != ''", native)
+        self.assertIn('test -s pangrova-velox/build/test-results.xml', native)
+        self.assertIn("!cancelled() && hashFiles('pangrova-velox/build/test-results.xml') != ''", native)
         self.assertIn('fail-on-error: true', native)
         self.assertNotIn('continue-on-error', native)
 
@@ -1111,14 +1111,14 @@ class RuntimeScopeTest(unittest.TestCase):
 
     def test_dependency_lock_matches_the_bootstrap(self):
         lock = {}
-        for line in (ROOT / 'pangrova-worker-native/dependency-versions.txt').read_text().splitlines():
+        for line in (ROOT / 'pangrova-velox/dependency-versions.txt').read_text().splitlines():
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
             key, value = line.split('=', 1)
             lock[key] = value
         self.assertIn('PANGROVA_DEPENDENCY_BUILD', lock)
-        bootstrap = (ROOT / 'pangrova-worker-native/bin/setup-native-build-env.sh').read_text()
+        bootstrap = (ROOT / 'pangrova-velox/bin/setup-native-build-env.sh').read_text()
         self.assertIn(f'VELOX_REF="${{VELOX_REF:-{lock["VELOX_REF"]}}}"', bootstrap)
         self.assertIn(f'xxHash/archive/refs/tags/v{lock["XXHASH_VERSION"]}.tar.gz',
                       bootstrap)
@@ -1152,7 +1152,7 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('name: macos-sdk-${{ fromJSON(inputs.platform).name }}', action)
         self.assertIn('macos-native-stage.sh restore-cached sdk', action)
         self.assertIn('macos-native-stage.sh verify-local sdk', action)
-        revision = ("tr -d '\\n' < pangrova-worker-native/dependency-versions.txt "
+        revision = ("tr -d '\\n' < pangrova-velox/dependency-versions.txt "
                     "| sha256sum | cut -c1-16")
         self.assertIn(revision, native)
         baseline = (ROOT / '.github/workflows/native-deps-baseline.yml').read_text()
@@ -1186,10 +1186,14 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('(cd jmh-base && mvn "${benchmark_args[@]}")', job)
         self.assertNotIn('-Dmaven.test.skip', job)
         self.assertIn('-am -DskipTests)', job)
-        self.assertIn('measure "jmh-base/$jar" base', job)
-        self.assertIn('measure "$jar" candidate', job)
+        self.assertIn('python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"', job)
+        self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', job)
+        self.assertIn('measure "$executables/base.jar" base', job)
+        self.assertIn('measure "$executables/candidate.jar" candidate', job)
         self.assertIn('-foe true', job)
         self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
+        self.assertIn('sha256sum "jmh-base/$jar" "$jar"', job)
+        self.assertIn('--harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar"', job)
         self.assertIn('path: target/jmh/', job)
 
     def test_jmh_base_is_verified_against_the_real_merge_graph(self):
@@ -1229,7 +1233,7 @@ class RuntimeScopeTest(unittest.TestCase):
 
     def test_docs_policy_website_and_gate_tools_use_lightweight_checks(self):
         paths = ['AGENTS.md', '.pangrova/rules/testing.md', '.pangrova/setup.sh',
-                 'docs/architecture/overview.md', 'pangrova-worker-native/README.md',
+                 'docs/architecture/overview.md', 'pangrova-velox/README.md',
                  'website/src/pages/index.tsx', 'website/pnpm-lock.yaml',
                  '.pangrova/scripts/check-spi-annotations.sh',
                  '.pangrova/scripts/tests/test_gate_policy.py',
@@ -1240,7 +1244,7 @@ class RuntimeScopeTest(unittest.TestCase):
                 self.assertFalse(scope.needs_performance([path]))
 
     def test_runtime_tests_resources_dependencies_and_unknown_inputs_are_conservative(self):
-        paths = ['pangrova-worker-native/test/ExampleTest.cpp',
+        paths = ['pangrova-velox/test/ExampleTest.cpp',
                  'pangrova-worker/src/main/resources/docs/template.md',
                  'pangrova-worker/src/test/resources/docs/fixture.md',
                  'pangrova-client/pangrova-client-cli/pom.xml',

@@ -3,7 +3,7 @@
 `pangrova-table` is a single artifact owning table identity, ownership, version
 observations, rename intent, control, policy binding, maintenance and statistics
 orchestration, and the policy authority read port. Persistence ports live in the
-`pangrova-persistence-table-*` artifacts; process assembly selects a backend.
+`pangrova-metastore-table-*` artifacts; process assembly selects a backend.
 
 The module uses Common and Connector API (for immutable table statistics). It does not depend
 on Persistence implementations, Metadata, Protocol, a database, an SDK or process assembly.

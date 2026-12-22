@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from zipfile import BadZipFile, ZipFile
 
 
 MODES = {"thrpt", "avgt", "sample", "ss"}
@@ -134,17 +135,44 @@ def threshold_value(text):
     return value
 
 
+def equivalent_harnesses(paths):
+    """Compare executable JAR contents and metadata, ignoring ZIP entry timestamps."""
+    with ZipFile(paths[0]) as left, ZipFile(paths[1]) as right:
+        entries = (left.infolist(), right.infolist())
+        names = [[entry.filename for entry in group] for group in entries]
+        if any(not group or len(group) != len(set(group)) for group in names):
+            raise ValueError("JMH harness JAR is empty or has ambiguous duplicate entries")
+        if names[0] != names[1] or left.comment != right.comment:
+            return False
+        fields = ("compress_type", "file_size", "CRC", "create_system", "create_version",
+                  "extract_version", "flag_bits", "volume", "internal_attr",
+                  "external_attr", "extra", "comment")
+        for first, second in zip(*entries):
+            if any(getattr(first, field) != getattr(second, field) for field in fields):
+                return False
+            with left.open(first) as before, right.open(second) as after:
+                while True:
+                    chunk = before.read(64 * 1024)
+                    if chunk != after.read(64 * 1024):
+                        return False
+                    if not chunk:
+                        break
+        return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current")
     parser.add_argument("baseline")
     parser.add_argument("threshold", nargs="?", type=threshold_value, default=Decimal("0.10"))
+    parser.add_argument("--harnesses", nargs=2, metavar=("CURRENT_JAR", "BASELINE_JAR"))
     args = parser.parse_args()
     try:
         baseline = load_measurements(args.baseline, "UNCALIBRATED_OR_INVALID_BASELINE")
         current = load_measurements(args.current, "INVALID_RESULTS")
         comparisons = compare(current, baseline, args.threshold)
-    except (ValueError, InvalidOperation) as error:
+        same_harness = equivalent_harnesses(args.harnesses) if args.harnesses else False
+    except (ValueError, InvalidOperation, OSError, RuntimeError, BadZipFile) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
     print(f"JMH point-estimate regression report; threshold={args.threshold * 100}%")
@@ -153,6 +181,14 @@ def main():
         print(f"{status} {name} params={dict(params)!r} mode={mode}: "
               f"{previous.score} -> {measured.score} {measured.unit} ({change:+.2f}%)")
     failed = sum(row[-1] for row in comparisons)
+    if same_harness:
+        unstable = sum(regressed or abs(change) > args.threshold * 100
+                       for _, _, _, change, regressed in comparisons)
+        if unstable:
+            print(f"MEASUREMENT_UNQUALIFIED: equivalent executable JARs produced out-of-band "
+                  f"measurements; compared={len(comparisons)}, unstable={unstable}, "
+                  f"directional_regressions={failed}", file=sys.stderr)
+            return 2
     print(f"{'FAILED' if failed else 'PASSED'}: compared={len(comparisons)}, regressed={failed}")
     return 1 if failed else 0
 

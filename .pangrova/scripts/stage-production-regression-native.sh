@@ -53,7 +53,7 @@ mkdir "$native_stage/extracted"
 )
 native_library="$native_stage/extracted/META-INF/native/linux/x86_64/libpangrova_native.so"
 [[ -f "$native_library" ]] || { echo "Production classifier has no canonical JNI" >&2; exit 1; }
-bash "$project_root/pangrova-worker-native/bin/package-native-lib.sh" --production \
+bash "$project_root/pangrova-velox/bin/package-native-lib.sh" --production \
     "$native_library" >&2
 native_sha="$(python3 "$project_root/deploy/docker/freeze-runtime.py" "$native_stage" true \
     "$(basename "$native_bundle")" META-INF/native/linux/x86_64/libpangrova_native.so "$native_library")"

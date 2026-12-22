@@ -68,9 +68,9 @@ tests for details.
 
 Persistence has moved out of Indexing Core into two real artifacts:
 
-- `pangrova-persistence-indexing-api`: existing storage ports, mappings,
+- `pangrova-metastore-indexing-api`: existing storage ports, mappings,
   generation manifests, publication requests, and event values.
-- `pangrova-persistence-indexing-postgresql`: existing descriptor, state,
+- `pangrova-metastore-indexing-postgresql`: existing descriptor, state,
   mapping, publication, queue, statistics, and GC SQL.
 
 Server explicitly passes the JDBC API's `CurrentTableAuthorization`, and the

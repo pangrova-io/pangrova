@@ -93,7 +93,7 @@ class ProtoToolchainCacheTest(unittest.TestCase):
         self.assertNotIn("prepare-proto-toolchain", lance)
         self.assertIn("VERIFIED_SHA: ${{ inputs.verified-sha }}", lance)
         self.assertLess(lance.index('test "$(git rev-parse HEAD)" = "$VERIFIED_SHA"'),
-                        lance.index('bash pangrova-worker-native/bin/build-lance-ffi.sh'))
+                        lance.index('bash pangrova-lance/bin/build-lance-ffi.sh'))
         self.assertNotIn("restore-keys:", ACTION.read_text())
         self.assertIn('"${MAVEN_BIN}" -C -q',
                       (ROOT / ".pangrova/scripts/proto-descriptor-diff.sh").read_text())

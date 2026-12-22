@@ -32,7 +32,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
+          fixture=pangrova-lance/sdk-tests/modern-catalog
           work="$RUNNER_TEMP/lance-ordinary-dataset"
           mkdir -p -- "$work"
           python3 -m venv "$work/pinned-python"
@@ -44,7 +44,7 @@ jobs:
           "$pinned" "$fixture/scalar_index_fixtures.py" "$work/official-scalar-index" | tee "$work/official-scalar-index.log"
           "$pinned" "$fixture/official_search_fixtures.py" "$work/official-search" | tee "$work/official-search.log"
           "$pinned" "$fixture/official_row_mutation_fixtures.py" "$work/official-row-mutation" | tee "$work/official-row-mutation.log"
-          src=pangrova-worker-native/src
+          src=pangrova-velox/src
           arrow_include="$("$pinned" -c 'import pyarrow; print(pyarrow.get_include())')"
           arrow_lib="$("$pinned" -c 'import pyarrow; print(pyarrow.get_library_dirs()[0])')"
           test -f "$arrow_lib/libarrow.so.2000"
@@ -60,7 +60,7 @@ jobs:
           "$pinned" "$fixture/native_managed_blob_stream.py" "$work/native-managed-media" \
             "$work/native-managed-blob-stream.so" | tee "$work/native-managed-media.log"
       - name: Verify repository-pinned Rust toolchain
-        working-directory: pangrova-worker-native/lance-ffi
+        working-directory: pangrova-lance
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
@@ -70,18 +70,18 @@ jobs:
           set -euo pipefail
           host="$(rustc -vV | sed -n 's/^host: //p')"
           test -n "$host"
-          bash pangrova-worker-native/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
-          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
+          bash pangrova-lance/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
+          archive="pangrova-lance/target/$host/release/liblance_c_ffi.a"
           test -f "$archive"
           test -f "$archive.provenance.json"
           # Prove the normal warm path against the same sealed archive, without running Cargo again.
-          bash pangrova-worker-native/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
+          bash pangrova-lance/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
       - name: Read real historical Datasets through the canonical ABI
         shell: bash
         run: |
           set -euo pipefail
-          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
-          crate=pangrova-worker-native/lance-ffi/Cargo.toml
+          fixture=pangrova-lance/sdk-tests/modern-catalog
+          crate=pangrova-lance/Cargo.toml
           work="$RUNNER_TEMP/lance-ordinary-dataset"
           mkdir -p -- "$work"
           python3 -m venv "$work/legacy-python"
@@ -91,133 +91,133 @@ jobs:
           export PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$work/physical"
           "$legacy" "$fixture/physical_fixtures.py" legacy "$PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT"
           host="$(rustc -vV | sed -n 's/^host: //p')"
-          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
-          link_flags="$(python3 pangrova-worker-native/bin/lance-ffi-provenance.py read-link-flags \
+          archive="pangrova-lance/target/$host/release/liblance_c_ffi.a"
+          link_flags="$(python3 pangrova-lance/bin/lance-ffi-provenance.py read-link-flags \
             --root "$GITHUB_WORKSPACE" --archive "$archive" \
-            --header pangrova-worker-native/lance-ffi/include/lance_c_ffi.h --target "$host")"
+            --header pangrova-lance/include/lance_c_ffi.h --target "$host")"
           printf '%s\n' "$link_flags" > "$work/native-static-libs.log"
           test -n "$link_flags"
           read -r -a native_libs <<< "$link_flags"
           arrow_include="$("$legacy" -c 'import pyarrow; print(pyarrow.get_include())')"
           "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
-            -I pangrova-worker-native/lance-ffi/include -I "$arrow_include" \
+            -I pangrova-lance/include -I pangrova-filesystem/pangrova-filesystem-native/include -I "$arrow_include" \
             "$fixture/modern_managed_abi_probe.cc" "$archive" "${native_libs[@]}" \
             -o "$work/modern-managed-abi-probe"
           "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
-            -I pangrova-worker-native/lance-ffi/include -I "$arrow_include" \
-            -I pangrova-worker-native/src "$fixture/modern_write_abi_probe.cc" \
-            pangrova-worker-native/src/engine/resource/FileContentIdentity.cpp \
+            -I pangrova-lance/include -I pangrova-filesystem/pangrova-filesystem-native/include -I "$arrow_include" \
+            -I pangrova-velox/src "$fixture/modern_write_abi_probe.cc" \
+            pangrova-velox/src/engine/resource/FileContentIdentity.cpp \
             "$archive" -lcrypto "${native_libs[@]}" \
             -o "$work/modern-write-abi-probe"
           export PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT="$work/managed-abi"
           mkdir -- "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            modern_managed_read::tests::ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses \
+            read::managed::tests::ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses \
             -- --exact --test-threads=1 2>&1 | tee "$work/ordinary-dataset-test.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/ordinary-dataset-test.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            realtime_event_memwal::tests::official_memwal_reopens_the_same_events_and_replay_does_not_rewrite \
+            realtime::event_memwal::tests::official_memwal_reopens_the_same_events_and_replay_does_not_rewrite \
             -- --exact --test-threads=1 2>&1 | tee "$work/realtime-memwal-durable-reopen.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/realtime-memwal-durable-reopen.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            modern_read::realtime_event_initialization::tests::official_empty_v1_initialization_freezes_and_independently_reopens_v2 \
+            table::snapshot::realtime_event_initialization::tests::official_empty_v1_initialization_freezes_and_independently_reopens_v2 \
             -- --exact --test-threads=1 2>&1 | tee "$work/realtime-memwal-initialization.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/realtime-memwal-initialization.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            realtime_event_initialization_ffi::tests::official_empty_v1_initialization_uses_joined_original_metadata_owners \
+            ffi::realtime_initialization::tests::official_empty_v1_initialization_uses_joined_original_metadata_owners \
             -- --exact --test-threads=1 2>&1 | tee "$work/realtime-memwal-joined-owners.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/realtime-memwal-joined-owners.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            exact_version_range::tests::released_modern_sdk_reads_actual_original_stat_and_large_bounded_range \
+            storage::exact_version_range::tests::released_modern_sdk_reads_actual_original_stat_and_large_bounded_range \
             -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-range.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-range.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            exact_version_range::tests::shared_filesystem_c_abi_reads_actual_original_from_retained_runtime \
+            storage::exact_version_range::tests::shared_filesystem_c_abi_reads_actual_original_from_retained_runtime \
             -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-abi.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-abi.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            exact_version_range::tests::ordinary_and_retained_publication_sources_use_one_neutral_filesystem_open \
+            storage::exact_version_range::tests::ordinary_and_retained_publication_sources_use_one_neutral_filesystem_open \
             -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-source.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-source.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            modern_artifact_storage_ffi::tests::shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt \
+            ffi::artifact_storage::tests::shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt \
             -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-artifact.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-artifact.log"
           PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
-              --features qualification modern_read::tests::exact_selected_sdk_scalar_count_consumes_real_index_receipts \
+              --features qualification table::snapshot::tests::exact_selected_sdk_scalar_count_consumes_real_index_receipts \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-scalar-index-query.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-scalar-index-query.log"
           PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
-              --features qualification modern_read::tests::exact_selected_sdk_stable_scalar_preserves_original_identity \
+              --features qualification table::snapshot::tests::exact_selected_sdk_stable_scalar_preserves_original_identity \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-stable-scalar-index.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-stable-scalar-index.log"
           PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
-              --features qualification modern_read::tests::official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate \
+              --features qualification table::snapshot::tests::official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-scalar-stage.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-scalar-stage.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            modern_read::ordinary_compaction::indexed_compaction_fixture::indexed_btree_rewrite_reopens_frozen_objects_without_original_writer_state \
+            table::snapshot::ordinary_compaction::indexed_compaction_fixture::indexed_btree_rewrite_reopens_frozen_objects_without_original_writer_state \
             -- --exact --test-threads=1 2>&1 | tee "$work/official-indexed-rewrite-stage.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-indexed-rewrite-stage.log"
           PANGROVA_LANCE_OFFICIAL_SEARCH_FIXTURE_ROOT="$work/official-search" \
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
-              --features qualification modern_read::tests::official_search_stages_reopen_original_vector_and_text_candidates \
+              --features qualification table::snapshot::tests::official_search_stages_reopen_original_vector_and_text_candidates \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-search-stage.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-search-stage.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
-              --features qualification modern_read::index_query::coverage_tests::reports_original_fragment_rows_for_disjoint_and_uncovered_segments \
+              --features qualification table::snapshot::index_query::coverage_tests::reports_original_fragment_rows_for_disjoint_and_uncovered_segments \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-index-coverage-facts.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-index-coverage-facts.log"
           PANGROVA_LANCE_OFFICIAL_SEARCH_FIXTURE_ROOT="$work/official-search" \
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
-              --features qualification modern_selected_read_ffi::tests::actual_host_official_index_c_abi_returns_original_ranked_values \
+              --features qualification ffi::selected_reader::tests::actual_host_official_index_c_abi_returns_original_ranked_values \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-search-selected-abi.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-search-selected-abi.log"
           PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
-              --features qualification modern_selected_read_ffi::tests::actual_host_scalar_index_c_abi_projects_original_stable_rows \
+              --features qualification ffi::selected_reader::tests::actual_host_scalar_index_c_abi_projects_original_stable_rows \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-stable-scalar-index-abi.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-stable-scalar-index-abi.log"
           for test in \
-            managed_blob_write::tests::actual_sdk_managed_blob_create_closes_candidate_and_reads_only_original_members \
-            managed_blob_lease_ffi::tests::original_mixed_media_arrow_stream_is_moved_into_one_readable_sealed_stage; do
+            blob::managed_write::tests::actual_sdk_managed_blob_create_closes_candidate_and_reads_only_original_members \
+            ffi::blob_stage_lease::tests::original_mixed_media_arrow_stream_is_moved_into_one_readable_sealed_stage; do
             log="$work/${test%%::*}.log"
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
               --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
           done
           for test in \
-            managed_blob_write::tests::original_blob_append_preserves_exact_parent_members_and_row_facts \
-            managed_blob_write::tests::official_sdk_exact_held_range_copies_large_blob_with_bounded_arrow_and_preserves_history \
-            managed_blob_write::tests::official_sdk_uploaded_blob_part_preserves_exact_append_history_with_bounded_batches; do
+            blob::managed_write::tests::original_blob_append_preserves_exact_parent_members_and_row_facts \
+            blob::managed_write::tests::official_sdk_exact_held_range_copies_large_blob_with_bounded_arrow_and_preserves_history \
+            blob::managed_write::tests::official_sdk_uploaded_blob_part_preserves_exact_append_history_with_bounded_batches; do
             log="$work/${test##*::}.log"
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
               --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
           done
           for test in \
-            modern_preparation::tests::prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar \
-            modern_preparation::tests::ordinary_create_row_delete_reopens_survivors_and_unchanged_parent \
-            modern_preparation::tests::ordinary_private_compaction_stages_exact_data_and_reopens_one_rewrite \
-            modern_preparation::tests::empty_ordinary_create_preserves_stable_allocation_for_first_append \
-            modern_dataset_stage::tests::creates_real_v22_candidates_with_stable_ids_empty_schema_and_nullable_evolution \
-            modern_snapshot_change::initial_ordinary_tests::official_v20_initial_candidate_reopens_original_two_file_transaction_cohort \
-            ordinary_file_skew_tests::official_skewed_variable_native_ordinals_preserve_values_and_history \
-            joined_owner::tests::ordinary_completed_command_joins_runtime_before_returning \
-            modern_dataset_write_ffi::tests::dataset_destroy_releases_joined_local_owner_without_remote_drain_proof \
-            modern_dataset_stage::tests::ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values; do
+            write::preparation::tests::prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar \
+            write::preparation::tests::ordinary_create_row_delete_reopens_survivors_and_unchanged_parent \
+            write::preparation::tests::ordinary_private_compaction_stages_exact_data_and_reopens_one_rewrite \
+            write::preparation::tests::empty_ordinary_create_preserves_stable_allocation_for_first_append \
+            qualification::dataset_stage::tests::creates_real_v22_candidates_with_stable_ids_empty_schema_and_nullable_evolution \
+            write::snapshot_change::initial_ordinary_tests::official_v20_initial_candidate_reopens_original_two_file_transaction_cohort \
+            qualification::ordinary_file_skew_tests::official_skewed_variable_native_ordinals_preserve_values_and_history \
+            storage::joined_owner::tests::ordinary_completed_command_joins_runtime_before_returning \
+            ffi::dataset_writer::tests::dataset_destroy_releases_joined_local_owner_without_remote_drain_proof \
+            qualification::dataset_stage::tests::ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values; do
             log="$work/${test##*::}.log"
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
               --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
@@ -228,14 +228,14 @@ jobs:
           export PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT="$work/physical-abi"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
-            modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
+            write::staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
             -- --exact --test-threads=1 2>&1 | tee "$work/full-graph-writer-fixture.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/full-graph-writer-fixture.log"
           "$work/modern-write-abi-probe" "$PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT" \
             | tee "$work/full-graph-writer-cpp.log"
           PANGROVA_LANCE_MODERN_WRITE_ABI_VERIFY=1 cargo test --locked --jobs 1 --target "$host" \
             --manifest-path "$crate" --features qualification \
-            modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
+            write::staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
             -- --exact --test-threads=1 2>&1 | tee "$work/full-graph-writer-reopen.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/full-graph-writer-reopen.log"
       - name: Qualify exact schema evolution ABI against isolated versioned storage
@@ -243,18 +243,18 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/lance-ordinary-dataset"
-          crate=pangrova-worker-native/lance-ffi/Cargo.toml
+          crate=pangrova-lance/Cargo.toml
           host="$(rustc -vV | sed -n 's/^host: //p')"
           test -n "$host"
-          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
-          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
+          fixture=pangrova-lance/sdk-tests/modern-catalog
+          archive="pangrova-lance/target/$host/release/liblance_c_ffi.a"
           test -f "$archive"
-          link_flags="$(python3 pangrova-worker-native/bin/lance-ffi-provenance.py read-link-flags \
+          link_flags="$(python3 pangrova-lance/bin/lance-ffi-provenance.py read-link-flags \
             --root "$GITHUB_WORKSPACE" --archive "$archive" \
-            --header pangrova-worker-native/lance-ffi/include/lance_c_ffi.h --target "$host")"
+            --header pangrova-lance/include/lance_c_ffi.h --target "$host")"
           test -n "$link_flags"
           read -r -a native_libs <<< "$link_flags"
-          "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I pangrova-worker-native/lance-ffi/include \
+          "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I pangrova-lance/include -I pangrova-filesystem/pangrova-filesystem-native/include \
             "$fixture/modern_schema_evolution_abi_probe.cc" "$archive" "${native_libs[@]}" \
             -o "$work/modern-schema-evolution-abi-probe"
           # Same versioned MinIO image and normalized entrypoint as the Java testkit.
@@ -284,7 +284,7 @@ jobs:
             --bucket "$bucket" --query Status --output text)" = Enabled
           export PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT="$work/schema-abi"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" --features qualification \
-            modern_schema_evolution_ffi::tests::official_schema_rename_drop_and_historical_reads_via_c_abi \
+            ffi::schema_evolution::tests::official_schema_rename_drop_and_historical_reads_via_c_abi \
             -- --exact --ignored --test-threads=1 2>&1 | tee "$work/schema-evolution-abi.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/schema-evolution-abi.log"
           "$work/modern-schema-evolution-abi-probe" "$PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT" \
@@ -302,7 +302,7 @@ jobs:
         with:
           name: lance-production-archive-receipt
           path: |
-            pangrova-worker-native/lance-ffi/target/*/release/liblance_c_ffi.a.provenance.json
+            pangrova-lance/target/*/release/liblance_c_ffi.a.provenance.json
             ${{ runner.temp }}/lance-ordinary-dataset/official-sequence.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-media.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index.log

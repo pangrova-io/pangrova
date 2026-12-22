@@ -44,7 +44,7 @@ class GenerationValueIsolationTest {
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         assertThat(classpath).isNotBlank();
         for (String artifact : List.of("pangrova-spi", "pangrova-generation-workflow", "pangrova-generation-codec",
-                "pangrova-persistence-generation-postgresql", "pangrova-coordination-control", "pangrova-worker")) {
+                "pangrova-metastore-generation-postgresql", "pangrova-coordination-control", "pangrova-worker")) {
             assertThat(classpath).doesNotContain(artifact);
             assertThat(java.util.Collections.list(loader.getResources(
                     "META-INF/maven/org.pangrova/" + artifact + "/pom.properties"))).isEmpty();

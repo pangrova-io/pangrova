@@ -201,10 +201,10 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
 
     def test_sdk_cache_key_tracks_dependencies_without_using_the_source_revision(self):
         workspace = self.temp / "workspace"
-        dependency = workspace / "pangrova-worker-native/dependency-versions.txt"
+        dependency = workspace / "pangrova-velox/dependency-versions.txt"
         dependency.parent.mkdir(parents=True)
         dependency.write_text("VELox=original\n")
-        boost = workspace / "pangrova-worker-native/bin/prepare-boost-source.sh"
+        boost = workspace / "pangrova-velox/bin/prepare-boost-source.sh"
         boost.parent.mkdir()
         boost.write_text("original boost recipe\n")
         prepare = workspace / ".github/actions/prepare-macos-native-sdk/action.yml"

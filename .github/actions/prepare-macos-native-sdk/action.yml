@@ -117,7 +117,7 @@ runs:
       uses: actions/cache@v6
       with:
         path: ~/.pangrova/velox/archive-cache
-        key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
+        key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
 
     - name: Build canonical prerequisite packages
       if: steps.cached-sdk.outputs.run == ''
@@ -125,7 +125,7 @@ runs:
       with:
         log: macos-native-core
         title: macOS Native prerequisite build failed
-        command: PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-worker-native/bin/setup-native-build-env.sh
+        command: PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-velox/bin/setup-native-build-env.sh
 
     - name: Save completed macOS prerequisite compiler results
       if: steps.cached-sdk.outputs.run == '' && steps.core-compiler-cache.outputs.cache-hit != 'true'
@@ -181,7 +181,7 @@ runs:
       with:
         log: macos-native-sdk
         title: macOS Native SDK build failed
-        command: SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-worker-native/bin/setup-native-build-env.sh
+        command: SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-velox/bin/setup-native-build-env.sh
 
     - name: Save completed macOS SDK compiler results
       if: steps.cached-sdk.outputs.run == '' && (steps.sdk-compiler-cache.outputs.cache-hit != 'true')

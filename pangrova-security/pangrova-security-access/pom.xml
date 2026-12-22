@@ -13,10 +13,10 @@
     </properties>
     <dependencies>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-codec</artifactId><scope>test</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-security-postgresql</artifactId><scope>test</scope></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-security-postgresql</artifactId><scope>test</scope></dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-persistence-jdbc-api</artifactId>
+            <artifactId>pangrova-metastore-jdbc-api</artifactId>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -49,7 +49,7 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-persistence-security-api</artifactId>
+            <artifactId>pangrova-metastore-security-api</artifactId>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>

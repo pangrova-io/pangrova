@@ -13,7 +13,7 @@
       "id": "index.build-claim-ownership",
       "doc": "docs/architecture/indexing.md",
       "tests": [
-        "pangrova-persistence/pangrova-persistence-indexing-postgresql/src/test/java/org/pangrova/persistence/indexing/postgresql/build/JdbcIndexBuildClaimOwnershipTest.java"
+        "pangrova-metastore/pangrova-metastore-indexing-postgresql/src/test/java/org/pangrova/persistence/indexing/postgresql/build/JdbcIndexBuildClaimOwnershipTest.java"
       ]
     },
     {
@@ -62,8 +62,8 @@
       "tests": [
         "pangrova-transport/pangrova-transport-client/src/test/java/org/pangrova/transport/client/FlightResultCursorTest.java",
         "pangrova-testing/pangrova-testing-integration-tests/src/test/java/org/pangrova/testing/integration/e2e/result/DetachedResultE2ETest.java",
-        "pangrova-worker-native/test/engine/result/ResultOwnershipStateTest.cpp",
-        "pangrova-worker-native/test/engine/result/ResultFlightStreamTest.cpp"
+        "pangrova-velox/test/engine/result/ResultOwnershipStateTest.cpp",
+        "pangrova-velox/test/engine/result/ResultFlightStreamTest.cpp"
       ]
     },
     {
