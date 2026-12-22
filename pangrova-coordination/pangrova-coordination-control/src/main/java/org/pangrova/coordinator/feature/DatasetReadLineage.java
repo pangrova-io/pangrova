@@ -1,6 +1,8 @@
 package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.protocol.v2.DataSplit;
@@ -52,6 +54,33 @@ final class DatasetReadLineage {
         // The logical Dataset manifest has no table-format connector. No physical object or URI
         // is part of this lineage; the original stored manifest is the exact read revision.
         bind(state, name.toString(), new SourceSnapshot(null, manifestSha256));
+    }
+
+    /** Records proved original media bytes without revealing member names or storage coordinates. */
+    static void bindExternalMedia(QueryStateMachine state, Key key, String manifestSha256, String rootSha256,
+            List<DatasetExternalMediaWindowBatch.SelectedPart> actual) {
+        var id = key.id();
+        var name = new QualifiedTableName(id.catalogName(), id.schemaName(), id.datasetName());
+        bind(state, name.toString(), new SourceSnapshot(null,
+                externalMediaIdentity(manifestSha256, rootSha256, actual)));
+    }
+
+    static String externalMediaIdentity(String manifestSha256, String rootSha256,
+            List<DatasetExternalMediaWindowBatch.SelectedPart> actual) {
+        Sha256Digests.requireSha256(manifestSha256, "external media lineage manifest");
+        Sha256Digests.requireSha256(rootSha256, "external media lineage root");
+        if (actual.isEmpty() || actual.size() > DatasetExternalMediaWindowBatch.MAX_WINDOWS) {
+            throw new IllegalArgumentException("External media lineage requires the actual bounded response");
+        }
+        var ranges = CanonicalJsonMapper.createArrayNode();
+        for (var selected : actual) {
+            var part = selected.part();
+            Sha256Digests.requireSha256(part.windowSha256(), "proved external media lineage slice");
+            ranges.addObject().put("member", selected.memberId()).put("offset", part.offset())
+                    .put("length", part.length()).put("sha256", part.windowSha256());
+        }
+        String selection = Sha256Digests.sha256Hex(CanonicalJsonMapper.writeValueAsStringUnchecked(ranges));
+        return "external-media-v1:" + manifestSha256 + ":" + rootSha256 + ":" + selection;
     }
 
     private static void bind(QueryStateMachine state, String logicalName, SourceSnapshot revision) {

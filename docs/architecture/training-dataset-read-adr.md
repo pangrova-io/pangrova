@@ -247,6 +247,13 @@ This is not a byte grant or a general quality report for failed candidates.
 A version without an original passing decision returns a missing response;
 an inaccessible, expired, or changed original Dataset does not return metadata.
 
+A successful ordinary external-media read records one source identity through
+the existing query lineage owner: its logical Dataset name, exact Dataset
+manifest, exact media root and a digest of the ordered proved slices. The
+lineage contains no raw bytes, client correlation IDs, raw member names or
+storage coordinates. It records what was actually read, not other declared
+members or an uncompleted candidate.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page

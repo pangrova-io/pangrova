@@ -1121,6 +1121,7 @@ public final class TrainingDatasetReadService {
                                     throw new IllegalStateException("External media Dataset execution has retired");
                                 }
                             });
+                    DatasetReadLineage.bindExternalMedia(state, key, manifestSha256, mediaRootSha256, parts);
                     return new ExternalMediaWindows(manifestSha256, mediaRootSha256, parts);
                 });
     }
