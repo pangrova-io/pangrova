@@ -38,7 +38,7 @@ The root README is an introduction; development inventories belong here.
 | `pangrova-server` | Coordinator, Worker and standalone role assemblies, bootstrap and HTTP entry points |
 | `pangrova-worker` | Worker process, task lifecycle, transport and JNI native bridge |
 | `pangrova-velox` | C++20 execution, JNI, Velox adapters and Lance FFI |
-| `pangrova-native-bundle` | Platform-specific JNI library packaging |
+| `pangrova-bundle` | Platform-specific JNI library packaging |
 | `pangrova-connector` | Iceberg, Paimon and Lance connector modules |
 | `pangrova-metadata` | Metadata API/Core, catalog resolution, projection and synchronization |
 | `pangrova-table` | Single artifact owning table control, observation, maintenance, statistics, and governance binding |

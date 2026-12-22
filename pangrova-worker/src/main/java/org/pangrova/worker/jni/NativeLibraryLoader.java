@@ -29,7 +29,7 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li>Local dev: {@code package-native-lib.sh} stages the canonical resource,
  *       then Maven copies it to {@code target/classes/META-INF/native/...}</li>
- *   <li>CI/production: pangrova-native-bundle classifier JAR on the classpath</li>
+ *   <li>CI/production: pangrova-bundle classifier JAR on the classpath</li>
  * </ul>
  *
  * <p>Thread safety: double-checked locking with volatile flag. Idempotent.</p>
@@ -141,7 +141,7 @@ public final class NativeLibraryLoader {
                     "Native library not found on classpath: " + resourcePath
                     + ". For local development, run pangrova-velox/bin/package-native-lib.sh"
                     + " before Maven copies the packaged resource."
-                    + " For production, ensure pangrova-native-bundle JAR is on the classpath.");
+                    + " For production, ensure pangrova-bundle JAR is on the classpath.");
         }
 
         try {

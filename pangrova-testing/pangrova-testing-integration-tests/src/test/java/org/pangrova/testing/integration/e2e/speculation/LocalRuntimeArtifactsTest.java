@@ -124,7 +124,7 @@ class LocalRuntimeArtifactsTest {
         Path nativeDirectory = Files.createDirectory(directory.resolve("native"));
         nativeLibrary = Files.write(nativeDirectory.resolve(libraryFile), NATIVE_BYTES);
         Files.writeString(nativeDirectory.resolve("CMakeCache.txt"), "CMAKE_BUILD_TYPE:STRING=Release\n");
-        bundle = libDirectory.resolve("pangrova-native-bundle-0.1.0-SNAPSHOT-"
+        bundle = libDirectory.resolve("pangrova-bundle-0.1.0-SNAPSHOT-"
                 + os + "-" + classifierArch + ".jar");
         cli = Files.createDirectory(directory.resolve("cli")).resolve("pangrova-client-cli-0.1.0-SNAPSHOT-exec.jar");
         thinCli = libDirectory.resolve("pangrova-client-cli-0.1.0-SNAPSHOT.jar");

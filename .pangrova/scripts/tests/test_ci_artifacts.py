@@ -21,11 +21,11 @@ def step(name):
 class ArtifactTest(unittest.TestCase):
     def test_only_matching_jni_reaches_the_maven_installer(self):
         script, install = step("Install classifier JAR to local Maven repo").split("mvn -B install:install-file")
-        self.assertIn("-DpomFile=pangrova-native-bundle/pom.xml", install)
+        self.assertIn("-DpomFile=pangrova-bundle/pom.xml", install)
         self.assertIn('-Dfile="${bundles[0]}"', install)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            bundles = root / "native-bundle-jar"
+            bundles = root / "pangrova-bundle-jar"
             bundles.mkdir()
             library = root / "libpangrova_native.so"
             library.write_bytes(b"original JNI")
@@ -35,7 +35,7 @@ class ArtifactTest(unittest.TestCase):
                                       env=dict(os.environ, NATIVE_LIB_DIR=directory)).returncode
 
             def package(version):
-                with zipfile.ZipFile(bundles / f"pangrova-native-bundle-{version}-linux-x86_64.jar", "w") as jar:
+                with zipfile.ZipFile(bundles / f"pangrova-bundle-{version}-linux-x86_64.jar", "w") as jar:
                     jar.writestr("META-INF/native/linux/x86_64/libpangrova_native.so", b"original JNI")
 
             self.assertNotEqual(verify(), 0)

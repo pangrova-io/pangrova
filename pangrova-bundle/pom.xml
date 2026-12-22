@@ -10,9 +10,9 @@
         <version>0.1.0-SNAPSHOT</version>
     </parent>
 
-    <artifactId>pangrova-native-bundle</artifactId>
+    <artifactId>pangrova-bundle</artifactId>
     <packaging>pom</packaging>
-    <name>Pangrova Native Bundle</name>
+    <name>Pangrova Bundle</name>
     <properties>
         <module.name>org.pangrova.worker.jni.bundle</module.name>
     </properties>
