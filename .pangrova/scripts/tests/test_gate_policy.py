@@ -174,12 +174,18 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('--base-ref "$BASE_SHA" --head-ref "$HEAD_SHA"', workflow)
         self.assertIn('--full >> "$GITHUB_OUTPUT"', workflow)
 
-    def test_only_pull_request_ci_cancels_an_in_progress_run(self):
+    def test_only_pull_request_and_main_push_ci_cancel_in_progress_runs(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         concurrency = workflow.split('\nconcurrency:\n', 1)[1].split('\n\n', 1)[0]
-        self.assertIn('group: ${{ github.workflow }}-${{ github.ref }}', concurrency)
-        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
-                      concurrency)
+        main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        namespace = "format('{0}-{1}', github.workflow, github.ref)"
+        latest_namespace = "format('{0}-{1}-latest', github.workflow, github.ref)"
+        entries = [line.strip() for line in concurrency.splitlines() if line.strip()
+                   and not line.lstrip().startswith('#')]
+        self.assertEqual([
+            'group: ' + '${{ ' + main_push + ' && ' + latest_namespace + ' || ' + namespace + ' }}',
+            "cancel-in-progress: " + "${{ github.event_name == 'pull_request' || (" + main_push + ") }}",
+        ], entries)
 
     def test_lightweight_module_checks_always_have_jdk_before_source_parsing(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
@@ -1354,7 +1360,16 @@ class WorkflowPolicyTest(unittest.TestCase):
         jobs = re.findall(r'^  ([a-z][a-z0-9-]*):$', body.split('\njobs:\n', 1)[1], re.MULTILINE)
         needs = re.search(r'needs: \[([^\]]+)\]', aggregate).group(1)
         self.assertCountEqual([name.strip() for name in needs.split(',')], jobs)
-        self.assertIn('if: always()', aggregate)
+        concurrency = body.split('\nconcurrency:\n', 1)[1].split('\nenv:\n', 1)[0]
+        main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        self.assertIn(main_push + " && format('{0}-{1}-latest', github.workflow, github.ref)", concurrency)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' || (" + main_push + ") }}",
+                      concurrency)
+        self.assertIn(
+            "if: ${{ always() && !(cancelled() && github.event_name == 'push' && "
+            "github.ref == 'refs/heads/main') }}",
+            aggregate,
+        )
         for name in jobs:
             with self.subTest(job=name):
                 self.assertNotEqual(self.result(runtime='true', performance='true', lance_sdk='true', website='true',
@@ -1368,6 +1383,11 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotEqual(self.result(runtime='true', native='false', lance_sdk='true').returncode, 0)
         self.assertNotEqual(self.result(runtime='true', pr=False, lance_sdk='false').returncode, 0)
         self.assertNotEqual(self.result(runtime='true', pr=False, performance='').returncode, 0)
+        self.assertEqual(self.result(runtime='true', pr=False).returncode, 0)
+        for result in ('failure', 'cancelled', 'skipped'):
+            with self.subTest(main_result=result):
+                self.assertNotEqual(self.result(runtime='true', pr=False,
+                                                overrides={'production-regression': result}).returncode, 0)
 
     def test_repository_gates_share_a_runner_and_remain_mandatory(self):
         lint = self.workflow.split('  lint:\n', 1)[1].split('  lance-sdk:\n', 1)[0]
