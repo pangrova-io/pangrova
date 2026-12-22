@@ -856,7 +856,11 @@ vector, including empty sources. V312 qualifies staging uniqueness by occurrence
 real locator domain, key and revision. The ordinary scalar member format and commitment do not change.
 The qualified external-media proof root stores up to 128 declared members in
 immutable PostgreSQL metadata pages of eight members, with a fixed 64 MiB
-total proof-work ceiling. The original Dataset transaction seals every page
+total proof-work ceiling. Several clips share a whole-object proof only
+within one publication, with the exact same immutable Stage, profile revision,
+path, version, content digest, and requested horizon. Each clip still checks
+its own range and current access. The 64 KiB read-window limit is independent.
+The original Dataset transaction seals every page
 before publication; reopening verifies ordinal, cardinality, the page byte
 checksum, and the unchanged canonical manifest root. Discovery returns one
 page at a time; continuation requests bind the original media root and page

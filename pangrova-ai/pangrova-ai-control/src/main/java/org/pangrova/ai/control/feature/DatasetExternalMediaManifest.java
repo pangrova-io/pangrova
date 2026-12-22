@@ -56,6 +56,12 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
         }
     }
 
+    /** Exact same Stage/provider authority for sharing a full-object proof within one publication only. */
+    public record ProofTarget(UUID stageId, Instant stageRevision, String profileName, UUID profileIncarnation,
+            long profileRevision, String path, ExactObjectRevision object, String objectSha256) {
+        @Override public String toString() { return "DatasetExternalMediaManifest.ProofTarget[identity=REDACTED]"; }
+    }
+
     /** Frozen Stage and immutable object facts that must match the independent Worker proof. */
     public record DeclaredMember(String memberId, UUID stageId, Instant stageRevision, String profileName,
             UUID profileIncarnation, long profileRevision, String path, ExactObjectRevision object,
@@ -73,6 +79,11 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
                     || length < 0 || offset > object.sizeBytes() || length > object.sizeBytes() - offset) {
                 throw new IllegalArgumentException("Invalid declared Stage media member");
             }
+        }
+
+        public ProofTarget proofTarget() {
+            return new ProofTarget(stageId, stageRevision, profileName, profileIncarnation, profileRevision, path,
+                    object, objectSha256);
         }
 
         public Member prove(ExactObjectRevision observed, String digest, Instant retainedUntil) {
@@ -102,12 +113,15 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
                 throw new IllegalArgumentException("External media requires a bounded nonempty member manifest");
             }
             var uniqueMembers = new HashSet<String>();
+            var verifiedTargets = new HashSet<ProofTarget>();
             long bytes = 0;
             for (var member : members) {
                 if (!uniqueMembers.add(member.memberId())) {
                     throw new IllegalArgumentException("Duplicate external Dataset member ID");
                 }
-                bytes = Math.addExact(bytes, member.object().sizeBytes());
+                if (verifiedTargets.add(member.proofTarget())) {
+                    bytes = Math.addExact(bytes, member.object().sizeBytes());
+                }
             }
             if (!uniqueMembers.containsAll(managedPublications.keySet())) {
                 throw new IllegalArgumentException("Managed copy claims must identify a declared media member");

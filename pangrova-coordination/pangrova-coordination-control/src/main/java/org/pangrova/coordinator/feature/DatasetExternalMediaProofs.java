@@ -8,6 +8,7 @@ import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Objects;
 
 /** Verifies every external member through the original Stage authorization and Worker I/O owner. */
@@ -56,13 +57,22 @@ public final class DatasetExternalMediaProofs {
             DatasetExternalMediaManifest.Declaration declaration,
             String definitionSha256, Instant retainThrough, Runnable requireOwner) {
         var confirmed = new ArrayList<DatasetExternalMediaManifest.Member>();
+        // A receipt is local to this authenticated publication and its one fixed horizon.
+        var originals = new HashMap<DatasetExternalMediaManifest.ProofTarget, StageObjectRetention.Proof>();
         for (var member : declaration.members()) {
             requireOwner.run();
             var scope = scope(member);
-            var challenge = new StageObjectRetention.Challenge(member.object(), member.objectSha256(),
-                    retainThrough.toEpochMilli());
-            var grant = fileAccess.stageRetentionProof(subject, tenant, scope, member.path(), challenge);
-            var proof = workers.requireRetention(grant, challenge);
+            var target = member.proofTarget();
+            var proof = originals.get(target);
+            if (proof == null) {
+                var challenge = new StageObjectRetention.Challenge(member.object(), member.objectSha256(),
+                        retainThrough.toEpochMilli());
+                var grant = fileAccess.stageRetentionProof(subject, tenant, scope, member.path(), challenge);
+                proof = workers.requireRetention(grant, challenge);
+                originals.put(target, proof);
+            }
+            // Revalidate after provider I/O and before admitting every independently selected clip.
+            fileAccess.requireCurrentRetentionStage(subject, tenant, scope);
             requireOwner.run();
             confirmed.add(member.prove(proof.challenge().revision(), proof.challenge().contentSha256(),
                     Instant.ofEpochMilli(proof.retainedUntilEpochMillis())));

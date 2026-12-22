@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.file.FileAuthorityTestFixture;
 import org.pangrova.file.access.FileGrantAudit;
@@ -45,6 +46,23 @@ class DatasetExternalMediaProofsTest {
             Map.of("tenant_id", TENANT), Instant.EPOCH);
 
     @Test
+    void proofWorkCountsUniqueOriginalAuthorizationScopesWithoutRaisingTheByteBound() {
+        var original = new ExactObjectRevision(StorageType.S3, "a".repeat(64), "stage/media.bin", "fixed-v1",
+                33L * 1024 * 1024);
+        var stage = UUID.randomUUID();
+        var profile = UUID.randomUUID();
+        var first = new DatasetExternalMediaManifest.DeclaredMember("before", stage, Instant.EPOCH,
+                "media", profile, 1, "media.bin", original, "b".repeat(64), 1, 5);
+        var same = new DatasetExternalMediaManifest.DeclaredMember("after", stage, Instant.EPOCH,
+                "media", profile, 1, "media.bin", original, "b".repeat(64), 9, 5);
+        var rotated = new DatasetExternalMediaManifest.DeclaredMember("after", stage, Instant.EPOCH,
+                "media", profile, 2, "media.bin", original, "b".repeat(64), 9, 5);
+        assertThat(new DatasetExternalMediaManifest.Declaration(List.of(first, same)).members()).hasSize(2);
+        assertThatThrownBy(() -> new DatasetExternalMediaManifest.Declaration(List.of(first, rotated)))
+                .hasMessageContaining("proof work budget");
+    }
+
+    @Test
     void currentAuthorityAndAdmittedIntervalAreEnforcedAtTheActualWorkerTransport() throws Exception {
         verifyExactWindow(FileAuthorityTestFixture.authority());
     }
@@ -80,10 +98,25 @@ class DatasetExternalMediaProofsTest {
                 exchange.getResponseBody().write(body);
             }
         });
+        var observedProofs = new AtomicInteger();
+        byte[] proofBody = JsonMapperFactory.create().writeValueAsBytes(
+                new StageObjectRetention.Proof(challenge, HORIZON.toEpochMilli()));
+        server.createContext("/v1/file-space/retention-proof", exchange -> {
+            try (exchange) {
+                if (!SECRET.equals(exchange.getRequestHeaders().getFirst("X-Internal-Auth"))) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                observedProofs.incrementAndGet();
+                exchange.sendResponseHeaders(200, proofBody.length);
+                exchange.getResponseBody().write(proofBody);
+            }
+        });
         server.start();
         try {
+            var privileges = new MediaStagePrivileges();
             var issuer = new FileSpaceAccessService(new MediaStageLookup(stage), profiles,
-                    new MediaStagePrivileges(), new FileSpaceAccessService.FileSpaceAccessContext("media",
+                    privileges, new FileSpaceAccessService.FileSpaceAccessContext("media",
                             Duration.ofMinutes(5), () -> 1_000_000L,
                             () -> List.of("http://127.0.0.1:" + server.getAddress().getPort()),
                             new FileGrantAudit(event -> {}), SECRET, authority));
@@ -103,6 +136,21 @@ class DatasetExternalMediaProofsTest {
                     .isInstanceOf(AccessDeniedException.class).hasMessageContaining("authorization revoked");
             assertThat(checks.get()).isEqualTo(2);
             assertThat(observed.get()).isEqualTo(2);
+
+            var secondClip = new DatasetExternalMediaManifest.DeclaredMember("next", declared.stageId(),
+                    declared.stageRevision(), declared.profileName(), declared.profileIncarnation(),
+                    declared.profileRevision(), declared.path(), object, declared.objectSha256(), 9, 2);
+            var both = new DatasetExternalMediaManifest.Declaration(List.of(secondClip, declared));
+            int checksBeforeProof = privileges.readProfileChecks.get();
+            var manifest = access.prove(CALLER, TENANT, both, "a".repeat(64), HORIZON, () -> {});
+            assertThat(manifest.members()).extracting(member -> member.offset()).containsExactly(10L, 9L);
+            assertThat(observedProofs.get()).isEqualTo(1);
+            assertThat(privileges.readProfileChecks.get() - checksBeforeProof).isEqualTo(3);
+
+            privileges.rejectAt = privileges.readProfileChecks.get() + 3;
+            assertThatThrownBy(() -> access.prove(CALLER, TENANT, both, "a".repeat(64), HORIZON, () -> {}))
+                    .isInstanceOf(AccessDeniedException.class).hasMessageContaining("capability revoked");
+            assertThat(observedProofs.get()).isEqualTo(2);
         } finally {
             server.stop(0);
         }
@@ -121,7 +169,14 @@ class DatasetExternalMediaProofsTest {
     }
 
     private static final class MediaStagePrivileges implements FileSpaceAccessControl, StorageProfileAccessControl {
-        @Override public void checkCanReadStorageProfile(UserIdentity user, String profileName) {}
+        final AtomicInteger readProfileChecks = new AtomicInteger();
+        int rejectAt = Integer.MAX_VALUE;
+
+        @Override public void checkCanReadStorageProfile(UserIdentity user, String profileName) {
+            if (readProfileChecks.incrementAndGet() >= rejectAt) {
+                throw new AccessDeniedException("Original storage capability revoked");
+            }
+        }
         @Override public void checkCanUseStage(UserIdentity user, String catalog, String schema, String name) {}
         @Override public void checkCanReadStage(UserIdentity user, String catalog, String schema, String name) {}
     }
