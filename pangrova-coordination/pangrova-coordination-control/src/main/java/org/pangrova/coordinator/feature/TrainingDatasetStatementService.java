@@ -779,7 +779,8 @@ public final class TrainingDatasetStatementService {
                     if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
                         throw invalid("Original external media authority changed before delivery");
                     }
-                });
+                }, new DatasetMediaRangeCache.Identity(key.id().tenantId(), caller.userIdentity().principal(),
+                        manifestSha256, mediaRootSha256));
     }
 
     private DatasetExternalMediaProofs requireExternalMediaRole() {

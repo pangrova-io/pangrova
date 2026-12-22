@@ -193,6 +193,16 @@ Each receipt has its request ID, absolute byte offset, length, SHA-256 and
 completion status. The SDK exposes no partial results if a header, byte
 extent, checksum or terminal receipt differs.
 
+Repeated explicit reads may reuse an exact original Worker window for up to
+30 seconds. Cache keys bind tenant, authenticated principal, frozen Dataset
+manifest and media root, Stage and storage profile revision, immutable
+object receipt, member, and exact interval. Every hit still obtains the
+original signed authorization and rechecks the current Stage and Dataset
+owner before delivery. The Coordinator limits charged payload and entry costs
+to 512 KiB per tenant and 4 MiB total; this is an accounting budget, not an
+assertion about total JVM allocations. A different root, subject, version,
+or interval misses. The cache does not discover or prefetch additional data.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page

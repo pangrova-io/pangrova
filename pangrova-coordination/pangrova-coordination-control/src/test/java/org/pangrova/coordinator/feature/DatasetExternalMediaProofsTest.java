@@ -141,17 +141,35 @@ class DatasetExternalMediaProofsTest {
             var head = new DatasetExternalMediaWindowBatch.Request("head", new StageObjectRetention.Window(12, 1));
             var outside = new DatasetExternalMediaWindowBatch.Request(
                     "outside", new StageObjectRetention.Window(9, 1));
+            var binaryRoot = new DatasetMediaRangeCache.Identity(
+                    TENANT, CALLER.principal(), "a".repeat(64), "b".repeat(64));
             assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
-                    List.of(head, outside), () -> {})).hasMessageContaining("admitted member interval");
+                    List.of(head, outside), () -> {}, binaryRoot)).hasMessageContaining("admitted member interval");
             assertThat(observed.get()).isEqualTo(2);
             var batch = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
-                    List.of(tail, head), () -> {});
+                    List.of(tail, head), () -> {}, binaryRoot);
             assertThat(batch).extracting(DatasetExternalMediaWindowBatch.Part::requestId)
                     .containsExactly("tail", "head");
             assertThat(batch.get(0).data()).containsExactly((byte) 2, (byte) 3);
             assertThat(batch.get(1).data()).containsExactly((byte) 1);
             assertThat(batch.get(0).windowSha256()).isEqualTo(Sha256Digests.sha256Hex(new byte[] {2, 3}));
             assertThat(observed.get()).isEqualTo(3);
+            int readChecksBeforeHit = privileges.readProfileChecks.get();
+            var permittedReplay = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+                    List.of(tail, head), () -> {}, binaryRoot);
+            assertThat(permittedReplay.get(0).data()).containsExactly((byte) 2, (byte) 3);
+            assertThat(observed.get()).isEqualTo(3);
+            assertThat(privileges.readProfileChecks.get()).isGreaterThan(readChecksBeforeHit);
+            privileges.rejectAt = privileges.readProfileChecks.get() + 1;
+            assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+                    List.of(tail, head), () -> {}, binaryRoot)).isInstanceOf(AccessDeniedException.class);
+            assertThat(observed.get()).isEqualTo(3);
+            privileges.rejectAt = Integer.MAX_VALUE;
+            var independentRoot = new DatasetMediaRangeCache.Identity(
+                    TENANT, CALLER.principal(), "a".repeat(64), "c".repeat(64));
+            assertThat(access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+                    List.of(tail, head), () -> {}, independentRoot)).hasSize(2);
+            assertThat(observed.get()).isEqualTo(4);
 
             var secondClip = new DatasetExternalMediaManifest.DeclaredMember("next", declared.stageId(),
                     declared.stageRevision(), declared.profileName(), declared.profileIncarnation(),
