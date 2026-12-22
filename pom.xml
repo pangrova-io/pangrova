@@ -184,14 +184,12 @@
     <dependencyManagement>
         <dependencies>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-api</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-materialization-api</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-postgresql</artifactId><version>${project.version}</version></dependency>
 
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-memory</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-redis</artifactId><version>${project.version}</version></dependency>            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metadata-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metadata-codec</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-catalog-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-workflow-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-workflow-postgresql</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-catalog-postgresql</artifactId><version>${project.version}</version></dependency>

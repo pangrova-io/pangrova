@@ -17,9 +17,10 @@ class CatalogPersistenceApiClasspathTest {
     void everyContractLinksOnItsMinimalClasspath() throws Exception {
         URL types = org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository.class.getProtectionDomain().getCodeSource().getLocation();
 
+        assertThat(org.pangrova.metadata.api.catalog.CatalogDescriptor.class
+                .getProtectionDomain().getCodeSource().getLocation()).isEqualTo(types);
         Path classes = Path.of(types.toURI());
         try (var loader = new URLClassLoader(new URL[]{types,
-                     org.pangrova.metadata.api.catalog.CatalogDescriptor.class.getProtectionDomain().getCodeSource().getLocation(),
                      org.pangrova.connector.api.plugin.ConnectorFactory.class.getProtectionDomain().getCodeSource().getLocation(),
                      org.pangrova.table.api.enums.OwnershipMode.class.getProtectionDomain().getCodeSource().getLocation(),
                      org.pangrova.common.api.annotation.Experimental.class.getProtectionDomain().getCodeSource().getLocation(),

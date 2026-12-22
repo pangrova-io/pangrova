@@ -355,7 +355,34 @@ class ModuleDependencyPropertyTest {
         String server = "pangrova-server-coordinator";
         assertThat(MODEL.imports(core).get("main")).doesNotContain(server);
         assertProductionClosureExcludes(core, Set.of(server));
-        assertThat(MODEL.mainPackages.get(server)).contains("org.pangrova.server.coordinator.recovery");
+        assertThat(MODEL.mainPackages(server)).contains("org.pangrova.server.coordinator.recovery");
+    }
+
+    @Test
+    void domainStorePortsStayPrivateToTheirExistingProductionOwners() {
+        assertMainPortConsumers("org.pangrova.persistence.materialization.api",
+                Set.of("pangrova-materialization-api", "pangrova-materialization-lifecycle",
+                        "pangrova-metastore-materialization-postgresql", "pangrova-coordination-control",
+                        "pangrova-server-coordinator"));
+        assertMainPortConsumers("org.pangrova.persistence.catalog.api",
+                Set.of("pangrova-metadata-api", "pangrova-metadata-catalog", "pangrova-coordination-control",
+                        "pangrova-metastore-catalog-postgresql", "pangrova-metastore-generation-postgresql",
+                        "pangrova-metastore-indexing-postgresql", "pangrova-metastore-workflow-api",
+                        "pangrova-metastore-workflow-postgresql", "pangrova-server-coordinator",
+                        "pangrova-testing-kit"));
+        assertProductionClosureExcludes("pangrova-materialization-api",
+                Set.of("pangrova-metastore-materialization-postgresql", "pangrova-materialization-lifecycle"));
+        assertProductionClosureExcludes("pangrova-metadata-api",
+                Set.of("pangrova-metastore-catalog-postgresql", "pangrova-metadata-catalog"));
+    }
+
+    private static void assertMainPortConsumers(String packagePrefix, Set<String> allowed) {
+        for (String artifact : MODEL.policies().keySet()) {
+            if (MODEL.importedTypes(artifact, "main").stream().anyMatch(type -> isUnder(type, packagePrefix))) {
+                assertThat(allowed).as("%s must not access the internal ports %s", artifact, packagePrefix)
+                        .contains(artifact);
+            }
+        }
     }
 
     @Test
