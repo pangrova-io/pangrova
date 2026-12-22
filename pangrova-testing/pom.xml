@@ -16,7 +16,7 @@
     <description>Testing parent for Pangrova: testkit fixtures, integration suites, fuzzer and benchmark leaves</description>
 
     <properties>
-        <commons-io.version>2.20.0</commons-io.version>
+        <commons-io.version>2.22.0</commons-io.version>
     </properties>
 
     <modules>
