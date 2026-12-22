@@ -50,6 +50,8 @@ jobs:
           packages = {package['id']: package for package in metadata['packages']}
           dependency, = [d for d in nodes[root]['deps'] if d['name'] == 'sha2']
           package = packages[dependency['pkg']]
+          direct = {d['name']: packages[d['pkg']]['version'] for d in nodes[root]['deps']}
+          assert direct['bytes'] == '1.12.2' and direct['serde_json'] == '1.0.157', direct
           assert package['version'] == '0.11.0', package
           assert package['source'] == 'registry+https://github.com/rust-lang/crates.io-index', package
           print(f"{package['name']} {package['version']} from {package['source']}")
