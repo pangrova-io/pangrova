@@ -114,6 +114,34 @@ drain, scale efficiency and baseline comparison, external object-store lifecycle
 seven-day shadow/canary, and signed release/sign-off evidence. This entry point
 does not replace or lower those release gates.
 
+## Matched multimodal FILE observation
+
+Run `pangrova-client/pangrova-client-python/acceptance/multimodal_file_read_benchmark.py`
+once with `--cache-observation initial` and once with `--cache-observation repeated`.
+Keep the immutable request roster, build, reader platform, parallelism, and range
+window the same. Keep each unmodified report separately. The observation label
+does not prove that the provider cache was cold or warm.
+
+Run the paired comparator using the same independently approved manifest and
+the p99 thresholds set before either run:
+
+```bash
+python3 pangrova-client/pangrova-client-python/acceptance/compare_multimodal_file_benchmarks.py \
+  --manifest /private/requests.json --initial /private/initial.json \
+  --repeated /private/repeated.json --initial-p99-ns 1000000000 \
+  --repeated-p99-ns 500000000 --report /private/new-comparison.json
+```
+
+These numeric limits illustrate the format only. The comparator verifies the
+original manifest digest, exact range roster and each request count for both
+observations; then it recomputes latency distributions and checks the declared
+limits. It rejects omitted, substituted, or mismatched cohorts without producing
+a passing report. A result named `passed-observed-file-cohort` is only paired FILE
+evidence. Package attestation, deployment topology, physically separate
+processes on multiple hosts, measured dataset scale and objective cache state
+must be qualified independently. This does not certify SQL/Flight, provider
+parity, 24/72-hour soak, fault recovery, rollback or production readiness.
+
 ## Independent-process feature evidence
 
 For a local role package, run the relevant client scenarios and record their

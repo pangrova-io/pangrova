@@ -23,12 +23,21 @@ _MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 _MAX_WINDOW_BYTES = 64 * 1024 * 1024
 
 
+def strict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Ambiguous duplicate FILE benchmark field")
+        result[key] = value
+    return result
+
+
 def _parse_requests(path):
     with path.open("rb") as source:
         raw = source.read(_MAX_MANIFEST_BYTES + 1)
     if len(raw) > _MAX_MANIFEST_BYTES:
         raise ValueError("Benchmark manifest exceeds 8 MiB")
-    items = json.loads(raw)
+    items = json.loads(raw, object_pairs_hook=strict_object)
     if type(items) is not list or not 1 <= len(items) <= _MAX_JOBS:
         raise ValueError("Benchmark requires 1 to 4096 approved exact byte intervals")
     samples = {}
@@ -80,6 +89,13 @@ def _read_expected(files, checkpoint, expected_digest, window_bytes, clock, canc
             "elapsed_ns": finished - started}
 
 
+def request_set_digest(jobs):
+    canonical_requests = json.dumps(
+        [[request_id, result.to_dict(), digest] for request_id, (result, digest) in jobs.items()],
+        sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical_requests).hexdigest()
+
+
 def _mc_latency(sample_stats, field):
     values = [sample[field] for sample in sample_stats]
     bars = quantiles(values, n=100, method="inclusive") if len(values) > 1 else [values[0]] * 99
@@ -126,11 +142,8 @@ def measure(jobs, factory, *, parallelism, window_bytes, cache_label, reference,
         raise ValueError("Invalid benchmark duration")
     bytes_read = sum(item["bytes"] for item in evidence)
     requests = sum(item["worker_requests"] for item in evidence)
-    canonical_requests = json.dumps(
-        [[request_id, result.to_dict(), digest] for request_id, (result, digest) in jobs.items()],
-        sort_keys=True, separators=(",", ":")).encode("utf-8")
     return {"contract": "current-version-file-verified-read-v1", "build_reference": reference,
-            "request_set_sha256": hashlib.sha256(canonical_requests).hexdigest(),
+            "request_set_sha256": request_set_digest(jobs),
             "client_platform": f"{platform.system()}-{platform.machine()}",
             "cache_observation": cache_label, "parallelism": parallelism, "window_bytes": window_bytes,
             "verified_samples": len(evidence), "verified_bytes": bytes_read, "elapsed_ns": elapsed_ns,
