@@ -945,6 +945,32 @@ and at most 32 fields per structure. Maps, FILE, vector and the managed-Blob
 lookalike are not admitted through the generic nested route. Deployments must
 qualify each connector and read strategy against their actual Arrow/Native path.
 
+### Stream a retained Dataset Blob across bounded Flight windows
+
+For an authorized single-source Lance Dataset with the retained Blob Flight
+capability, reopen the exact published manifest and use the source manifest
+commitment, original cell length and stable row ID from trusted release
+evidence. Each window obtains and closes its own authorized read.
+
+```python
+from pangrova.dataset_blob import iter_dataset_blob_range_flight
+
+for chunk in iter_dataset_blob_range_flight(
+    client, published_snapshot, "payload", stable_row_id,
+    start=first_offset, stop=last_offset,
+    expected_size_bytes=recorded_cell_size,
+    source_manifest_sha256=recorded_source_manifest,
+):
+    consume_exact_window(chunk.start, chunk.stop, chunk.data)
+```
+
+Offsets are half-open and each window is at most 64 KiB. No REST fallback or
+re-resolution of the current object is permitted. A revoked subsequent lease
+or a different source commitment stops the stream before that window is
+released. Bind application acknowledgements and an independently computed byte
+digest to your own durable outputs. This iterator does not make ordinary
+Stage media historical and does not acquire new retention holds.
+
 ### Read a batch of independently verified media slices
 
 When a reviewed sample manifest supplies the exact current FILE identity,

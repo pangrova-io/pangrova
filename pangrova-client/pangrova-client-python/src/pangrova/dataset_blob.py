@@ -1,8 +1,9 @@
-"""One bounded, immutable Blob window from a public retained Dataset snapshot."""
+"""Bounded Blob reads from a public retained Dataset snapshot."""
 from __future__ import annotations
 
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
+from collections.abc import Iterator
 from dataclasses import dataclass
 from re import fullmatch
 from typing import TYPE_CHECKING
@@ -66,6 +67,48 @@ def read_dataset_blob_window_flight(
     _check_expiry(expires)
     _remaining_timeout(deadline)
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetBlobRangeChunk:
+    """One half-open interval from a closed read of an explicitly identified Blob."""
+
+    start: int
+    stop: int
+    data: bytes
+
+
+def iter_dataset_blob_range_flight(
+    client: Client, manifest: SnapshotDatasetManifest, column: str, row_id: int, *,
+    start: int, stop: int, expected_size_bytes: int, source_manifest_sha256: str,
+    window_bytes: int = _MAX_WINDOW_BYTES, timeout: float | None = None,
+) -> Iterator[DatasetBlobRangeChunk]:
+    """Stream an exact retained Blob range through fresh Flight lease admissions.
+
+    Supply the original source manifest and cell size from trusted release
+    evidence. Every bounded request uses the same immutable Dataset and source
+    commitments and must reach its own terminal state before bytes are yielded.
+    The client never falls back to REST or the latest object. A later rejection
+    stops consumption; already yielded chunks are not a durable application ACK.
+    """
+    if (type(expected_size_bytes) is not int or not 0 < expected_size_bytes <= _MAX_JAVA_LONG
+            or type(start) is not int or type(stop) is not int or not 0 <= start < stop <= expected_size_bytes
+            or type(window_bytes) is not int or not 1 <= window_bytes <= _MAX_WINDOW_BYTES
+            or type(source_manifest_sha256) is not str or fullmatch("[0-9a-f]{64}", source_manifest_sha256) is None):
+        raise ValueError("Invalid exact retained Dataset Blob range or source identity")
+    deadline = _dataset_deadline(timeout)
+    _window_request(manifest, column, row_id, start, min(window_bytes, stop - start))
+    offset = start
+    while offset < stop:
+        next_offset = min(stop, offset + window_bytes)
+        cell = read_dataset_blob_window_flight(
+            client, manifest, column, row_id, offset=offset, length=next_offset - offset,
+            timeout=_remaining_timeout(deadline))
+        if (cell.source_manifest_sha256 != source_manifest_sha256 or cell.size_bytes != expected_size_bytes
+                or cell.data is None):
+            raise ProtocolError("Retained Dataset Blob source changed between exact range windows")
+        yield DatasetBlobRangeChunk(offset, next_offset, cell.data)
+        offset = next_offset
 
 
 def _window_request(manifest: SnapshotDatasetManifest, column: str, row_id: int,

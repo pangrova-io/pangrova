@@ -1,12 +1,14 @@
 """Public retained Blob reads on the actual SDK HTTP transport."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from pangrova import Client, PangrovaError, ProtocolError
 from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
-from pangrova.dataset_blob import (DatasetBlobCell, _decode_flight, read_dataset_blob_window,
+from pangrova.dataset_blob import (DatasetBlobCell, _decode_flight, iter_dataset_blob_range_flight,
+                                   read_dataset_blob_window,
                                    read_dataset_blob_window_flight)
 from pangrova.dataset_client import get_snapshot_dataset_manifest
 from test_client import CoordinatorFixture, coordinator
@@ -199,3 +201,86 @@ class DatasetBlobTest(unittest.TestCase):
                     "POST", "/v1/training-datasets/lake/training/samples/versions/7/blob-flight"))
                 self.assertEqual(fixture.requests[-1][:2], ("DELETE", "/v1/training-datasets/reads/fixture-blob"))
                 self.assertEqual([method for method, _, _, _ in fixture.requests].count("POST"), 1)
+
+
+    def test_real_exact_retained_range_closes_each_window_and_never_falls_back(self):
+        try:
+            import pyarrow as pa
+            import pyarrow.flight as flight
+        except ImportError:
+            self.skipTest("requires PyArrow Flight")
+
+        root = Path(__file__).resolve().parents[3]
+        tls_path = root / "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls"
+        cert, key = tls_path / "localhost-cert.pem", tls_path / "localhost-key.pem"
+        start, size = (1 << 32) - 1, (1 << 32) + 30
+        payload = b"abcdefgh"
+        owner = self
+        schema = pa.schema([
+            pa.field("manifest_sha256", pa.binary(), nullable=False),
+            pa.field("source_manifest_sha256", pa.binary(), nullable=False),
+            pa.field("size_bytes", pa.int64()), pa.field("data", pa.binary()),
+        ])
+        for scenario in ("complete", "changed-source", "revoked"):
+            with self.subTest(scenario=scenario):
+                window_tickets = {}
+
+                class RangeFlight(flight.FlightServerBase):
+                    def do_get(self, context, ticket):
+                        offset, count = window_tickets[ticket.ticket.decode()]
+                        digest = "c"*64 if scenario == "changed-source" and offset > start else owner.source
+                        data = payload[offset-start:offset-start+count]
+                        values = (bytes.fromhex(owner.manifest), bytes.fromhex(digest), size, data)
+                        arrays = [pa.array([item], type=field.type) for item, field in zip(values, schema)]
+                        return flight.RecordBatchStream(pa.Table.from_arrays(arrays, schema=schema))
+
+                server = RangeFlight("grpc+tls://127.0.0.1:0", tls_certificates=[(cert.read_bytes(), key.read_bytes())])
+                snapshot = self.snapshot()
+                fixture = CoordinatorFixture()
+                endpoints = {}
+                closed = []
+
+                def respond(method, path, body):
+                    if method == "POST":
+                        count = len(endpoints)
+                        if scenario == "revoked" and count:
+                            return 403, {"message": "original Dataset grant revoked"}
+                        read_id = f"blob-{count+1}"
+                        token = f"range-{count+1}"
+                        self.assertTrue(path.endswith("/blob-flight"))
+                        self.assertEqual(body["manifestSha256"], self.manifest)
+                        self.assertEqual(body["rowId"], 9)
+                        window_tickets[token] = (body["offset"], body["length"])
+                        endpoints[read_id] = {"host": "localhost", "port": server.port, "ticket": token,
+                                              "protocol": "grpc+tls"}
+                        return 200, {"readId": read_id, "manifestSha256": self.manifest,
+                                     "admissionDeadlineEpochMs": snapshot.retention_until_epoch_ms - 1000,
+                                     "resultEndpoint": endpoints[read_id]}
+                    if method == "DELETE":
+                        closed.append(path.rsplit("/", 1)[-1])
+                        return 204, None
+                    read_id = path.split("/")[-2]
+                    return 200, {"query_id": read_id, "state": "FINISHED", "drained": True, "version": 1,
+                                 "result_disposition": "STREAM", "result_endpoint": endpoints[read_id]}
+
+                fixture.override = respond
+                try:
+                    with coordinator(fixture, (str(cert), str(key))) as url, Client(
+                            url, ca_file=str(cert), flight_ca_file=str(cert)) as client:
+                        stream = iter_dataset_blob_range_flight(client, snapshot, "payload", 9, start=start,
+                                                               stop=start+len(payload), expected_size_bytes=size,
+                                                               source_manifest_sha256=self.source, window_bytes=3)
+                        first = next(stream)
+                        self.assertEqual((first.start, first.stop, first.data), (start, start+3, b"abc"))
+                        self.assertEqual(closed, ["blob-1"])
+                        if scenario == "complete":
+                            self.assertEqual(b"".join(chunk.data for chunk in stream), b"defgh")
+                            self.assertEqual(closed, ["blob-1", "blob-2", "blob-3"])
+                        else:
+                            with self.assertRaisesRegex(PangrovaError, "source changed|revoked"):
+                                next(stream)
+                            self.assertEqual(closed, ["blob-1", "blob-2"] if scenario == "changed-source"
+                                             else ["blob-1"])
+                finally:
+                    server.shutdown()
+                self.assertTrue(all(not path.endswith("/blob-window") for _, path, _, _ in fixture.requests))
