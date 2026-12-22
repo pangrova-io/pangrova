@@ -20,6 +20,9 @@ import org.pangrova.testing.testkit.constants.TestObservability;
 import org.pangrova.worker.jni.NativeRuntime;
 
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -85,7 +88,34 @@ class SourceFreeNativeWorkerFixtureIntegrationTest {
         runConstant("after-unconsumed");
     }
 
+    @Test
+    void namedNestedSamplesCrossActualNativeFlightWithoutLosingNullsOrEventTime() throws Exception {
+        runNative("nested-sample-results", """
+                SELECT ARRAY[
+                    STRUCT(time_ns => 1152921504606846979, confidence => CAST(NULL AS DOUBLE)),
+                    STRUCT(time_ns => 1152921504606846981, confidence => CAST(0 AS DOUBLE))
+                ] AS detections
+                """, rows -> {
+                    assertThat(rows).hasSize(1);
+                    assertThat(rows.get(0)).hasSize(1);
+                    List<?> detections = (List<?>) rows.get(0).get(0);
+                    assertThat(detections).hasSize(2);
+                    Map<?, ?> firstDetection = (Map<?, ?>) detections.get(0);
+                    Map<?, ?> secondDetection = (Map<?, ?>) detections.get(1);
+                    assertThat(firstDetection.get("time_ns")).isEqualTo(1152921504606846979L);
+                    // Arrow Java materializes NULL struct children without a map entry.
+                    assertThat(firstDetection.get("confidence")).isNull();
+                    assertThat(secondDetection.get("time_ns")).isEqualTo(1152921504606846981L);
+                    assertThat(secondDetection.get("confidence")).isEqualTo(0.0);
+                });
+    }
+
     private void runConstant(String queryId) throws Exception {
+        runNative(queryId, "SELECT 42", rows -> assertThat(rows).singleElement()
+                .satisfies(row -> assertThat(((Number) row.get(0)).intValue()).isEqualTo(42)));
+    }
+
+    private void runNative(String queryId, String sql, Consumer<List<List<Object>>> verify) throws Exception {
         try (var worker = new SourceFreeNativeWorkerFixture("w1", directory.resolve(queryId));
                 var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING)) {
             remote.setControlEpochSupplier(() -> 1L);
@@ -99,10 +129,9 @@ class SourceFreeNativeWorkerFixtureIntegrationTest {
                             new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.empty()), workers, tracker,
                             null, null, null, 30L)), null, null);
             worker.connect(dispatcher, tracker, workers);
-            var result = worker.execute(dispatcher, new QueryStateMachine(), "SELECT 42",
+            var result = worker.execute(dispatcher, new QueryStateMachine(), sql,
                     SourceFreeQueryFixture.session(queryId));
-            assertThat(worker.rows(result)).singleElement()
-                    .satisfies(row -> assertThat(((Number) row.get(0)).intValue()).isEqualTo(42));
+            verify.accept(worker.rows(result));
             var terminal = worker.reports().stream().filter(report -> report.state().equals("FINISHED"))
                     .findFirst().orElseThrow();
             TaskReport report = TaskReport.parseFrom(terminal.canonicalTaskReport());
