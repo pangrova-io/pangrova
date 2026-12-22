@@ -1008,7 +1008,6 @@ artifacts:
       pangrova-query: compile
       pangrova-scheduler-api: compile
       pangrova-scheduler-policy: compile
-      pangrova-scheduler-strategies-builtin: test
       pangrova-security-access: compile
       pangrova-security-api: compile
       pangrova-security-auth-oauth2: test
@@ -1149,7 +1148,6 @@ artifacts:
         - pangrova-query
         - pangrova-scheduler-api
         - pangrova-scheduler-policy
-        - pangrova-scheduler-strategies-builtin
         - pangrova-security-access
         - pangrova-security-api
         - pangrova-security-codec
@@ -3905,6 +3903,8 @@ artifacts:
       - org.pangrova.scheduler.admission
       - org.pangrova.scheduler.placement
       - org.pangrova.scheduler.speculation
+      - org.pangrova.scheduler.strategies.placement
+      - org.pangrova.scheduler.strategies.scoring
     pomDependencies:
       pangrova-common: compile
       pangrova-metastore-coordination-api: compile
@@ -3929,21 +3929,6 @@ artifacts:
       - org.pangrova.scheduler.admission
       - org.pangrova.scheduler.placement
       - org.pangrova.scheduler.speculation
-    providers:
-      {}
-  pangrova-scheduler-strategies-builtin:
-    path: pangrova-scheduler/pangrova-scheduler-strategies-builtin
-    mainPackages:
-      - org.pangrova.scheduler.strategies.placement
-      - org.pangrova.scheduler.strategies.scoring
-    pomDependencies:
-      pangrova-scheduler-api: compile
-    imports:
-      main:
-        - pangrova-scheduler-api
-      test:
-        - pangrova-scheduler-api
-    exportedPackages:
       - org.pangrova.scheduler.strategies.placement
     providers:
       "org.pangrova.scheduler.api.placement.WorkerSelectionStrategyFactory":
@@ -4379,7 +4364,6 @@ artifacts:
       pangrova-query: compile
       pangrova-scheduler-api: compile
       pangrova-scheduler-policy: compile
-      pangrova-scheduler-strategies-builtin: runtime
       pangrova-security-access: compile
       pangrova-security-api: compile
       pangrova-security-auth-builtin: runtime
@@ -4399,7 +4383,6 @@ artifacts:
       pangrova-streaming-formats-builtin: runtime
       pangrova-streaming-pipeline: compile
       pangrova-streaming-source-kafka: runtime
-      pangrova-streaming-worker: test
       pangrova-table: compile
       pangrova-testing-kit: test
       pangrova-transport-client: compile
@@ -4490,7 +4473,6 @@ artifacts:
         - pangrova-common
         - pangrova-config
         - pangrova-connector-api
-        - pangrova-connector-iceberg
         - pangrova-connector-lance
         - pangrova-connector-paimon
         - pangrova-connector-runtime
@@ -4542,7 +4524,6 @@ artifacts:
         - pangrova-query
         - pangrova-scheduler-api
         - pangrova-scheduler-policy
-        - pangrova-scheduler-strategies-builtin
         - pangrova-security-access
         - pangrova-security-api
         - pangrova-security-auth-builtin
@@ -4557,7 +4538,6 @@ artifacts:
         - pangrova-streaming-api
         - pangrova-streaming-formats-builtin
         - pangrova-streaming-pipeline
-        - pangrova-streaming-worker
         - pangrova-table
         - pangrova-testing-kit
         - pangrova-transport-client
@@ -4569,6 +4549,7 @@ artifacts:
       - org.pangrova.server.coordinator.assembly.materialization
       - org.pangrova.server.coordinator.assembly.security.audit
       - org.pangrova.server.coordinator.bootstrap
+      - org.pangrova.server.coordinator.bootstrap.enums
       - org.pangrova.server.coordinator.embedding
       - org.pangrova.server.coordinator.enums
       - org.pangrova.server.coordinator.http
@@ -4589,12 +4570,15 @@ artifacts:
     mainPackages:
       - org.pangrova.server.worker.bootstrap
       - org.pangrova.server.worker.embedding
+      - org.pangrova.streaming.worker
     pomDependencies:
       pangrova-ai-openai: runtime
       pangrova-ai-qwen: runtime
       pangrova-ai-worker: runtime
+      pangrova-batch: compile
       pangrova-common: compile
       pangrova-config: compile
+      pangrova-connector-api: compile
       pangrova-connector-iceberg: runtime
       pangrova-connector-lance: runtime
       pangrova-connector-paimon: runtime
@@ -4616,9 +4600,9 @@ artifacts:
       pangrova-streaming-formats-builtin: runtime
       pangrova-streaming-pipeline: compile
       pangrova-streaming-source-kafka: runtime
-      pangrova-streaming-worker: compile
       pangrova-testing-kit: test
       pangrova-transport-http: compile
+      pangrova-types: compile
       pangrova-worker: compile
     imports:
       main:
@@ -4633,13 +4617,14 @@ artifacts:
         - pangrova-security-secrets
         - pangrova-server-bootstrap
         - pangrova-shuffle-api
+        - pangrova-streaming-api
         - pangrova-streaming-pipeline
-        - pangrova-streaming-worker
         - pangrova-transport-http
         - pangrova-worker
       test:
         - pangrova-common
         - pangrova-config
+        - pangrova-connector-api
         - pangrova-filesystem-api
         - pangrova-protocol
         - pangrova-security-access
@@ -4652,6 +4637,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.server.worker.bootstrap
       - org.pangrova.server.worker.embedding
+      - org.pangrova.streaming.worker
     providers:
       {}
   pangrova-shuffle-api:
@@ -4968,37 +4954,6 @@ artifacts:
     providers:
       "org.pangrova.streaming.api.source.CdcSourceFactory":
         - org.pangrova.streaming.source.kafka.KafkaCdcSourceFactory
-  pangrova-streaming-worker:
-    path: pangrova-streaming/pangrova-streaming-worker
-    mainPackages:
-      - org.pangrova.streaming.worker
-    pomDependencies:
-      pangrova-batch: compile
-      pangrova-common: compile
-      pangrova-connector-api: compile
-      pangrova-protocol: compile
-      pangrova-streaming-api: compile
-      pangrova-streaming-pipeline: compile
-      pangrova-types: compile
-      pangrova-worker: compile
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-protocol
-        - pangrova-streaming-api
-        - pangrova-streaming-pipeline
-        - pangrova-worker
-      test:
-        - pangrova-common
-        - pangrova-connector-api
-        - pangrova-protocol
-        - pangrova-streaming-api
-        - pangrova-streaming-pipeline
-        - pangrova-worker
-    exportedPackages:
-      - org.pangrova.streaming.worker
-    providers:
-      {}
   pangrova-table:
     path: pangrova-table
     mainPackages:
@@ -5173,7 +5128,6 @@ artifacts:
       pangrova-query: compile
       pangrova-scheduler-api: test
       pangrova-scheduler-policy: compile
-      pangrova-scheduler-strategies-builtin: test
       pangrova-security-access: test
       pangrova-security-api: test
       pangrova-security-auth-builtin: test
@@ -5194,7 +5148,6 @@ artifacts:
       pangrova-streaming-api: test
       pangrova-streaming-pipeline: test
       pangrova-streaming-source-kafka: test
-      pangrova-streaming-worker: test
       pangrova-table: compile
       pangrova-testing-kit: compile
       pangrova-transport-client: test
@@ -5280,7 +5233,6 @@ artifacts:
         - pangrova-query
         - pangrova-scheduler-api
         - pangrova-scheduler-policy
-        - pangrova-scheduler-strategies-builtin
         - pangrova-security-access
         - pangrova-security-api
         - pangrova-security-auth-builtin
@@ -5300,7 +5252,6 @@ artifacts:
         - pangrova-shuffle-service
         - pangrova-streaming-api
         - pangrova-streaming-pipeline
-        - pangrova-streaming-worker
         - pangrova-table
         - pangrova-testing-kit
         - pangrova-transport-client

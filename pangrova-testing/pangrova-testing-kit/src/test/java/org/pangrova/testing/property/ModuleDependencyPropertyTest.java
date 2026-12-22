@@ -228,10 +228,8 @@ class ModuleDependencyPropertyTest {
     @Test
     void tableAndStreamingProductionClosuresKeepMaintenanceOwnershipSeparate() {
         assertProductionClosureExcludes("pangrova-table",
-                Set.of("pangrova-streaming-api", "pangrova-streaming-pipeline", "pangrova-streaming-worker"));
-        for (String artifact : List.of("pangrova-streaming-pipeline", "pangrova-streaming-worker")) {
-            assertProductionClosureExcludes(artifact, Set.of("pangrova-table"));
-        }
+                Set.of("pangrova-streaming-api", "pangrova-streaming-pipeline", "pangrova-server-worker"));
+        assertProductionClosureExcludes("pangrova-streaming-pipeline", Set.of("pangrova-table"));
     }
 
     @Test
@@ -326,9 +324,16 @@ class ModuleDependencyPropertyTest {
             assertStreamingBoundary(artifact, ordinaryForbidden);
         }
 
-        // The dedicated Worker adapter is intentionally allowed to consume Worker contracts.
-        assertStreamingBoundary("pangrova-streaming-worker", Set.of("pangrova-coordination-control",
-                "pangrova-server-coordinator", "pangrova-planner", "pangrova-metadata-catalog"));
+        String workerRole = "pangrova-server-worker";
+        String coordinatorRole = "pangrova-server-coordinator";
+        assertStreamingBoundary(workerRole, Set.of("pangrova-coordination-control",
+                coordinatorRole, "pangrova-planner", "pangrova-metadata-catalog"));
+        assertThat(MODEL.mainPackages(workerRole)).contains("org.pangrova.streaming.worker");
+        assertThat(MODEL.pomDependencies(coordinatorRole)).doesNotContainKey(workerRole);
+        assertThat(MODEL.importedTypes(coordinatorRole, "test")).noneMatch(type ->
+                isUnder(type, "org.pangrova.streaming.worker"));
+        assertThat(MODEL.pomDependencies("pangrova-testing-integration-tests"))
+                .containsEntry(workerRole, "test");
     }
 
     private static void assertStreamingBoundary(String artifact, Set<String> forbidden) {
@@ -337,6 +342,19 @@ class ModuleDependencyPropertyTest {
                 .as("Actual production source references for %s", artifact)
                 .isNotEmpty().doesNotContainAnyElementsOf(forbidden);
         assertProductionClosureExcludes(artifact, forbidden);
+    }
+
+    @Test
+    void defaultSchedulerProviderRemainsOnTheCoordinatorRoleOnly() {
+        String policy = "pangrova-scheduler-policy";
+        assertThat(MODEL.providers(policy))
+                .containsEntry("org.pangrova.scheduler.api.placement.WorkerSelectionStrategyFactory",
+                        List.of("org.pangrova.scheduler.strategies.placement.LoadBalancedStrategyFactory"));
+        assertThat(MODEL.pomDependencies("pangrova-server-coordinator")).containsEntry(policy, "compile");
+        for (String isolated : List.of("pangrova-worker", "pangrova-server-worker",
+                "pangrova-client-http", "pangrova-client-jdbc", "pangrova-connector-runtime")) {
+            assertProductionClosureExcludes(isolated, Set.of(policy));
+        }
     }
 
     @Test

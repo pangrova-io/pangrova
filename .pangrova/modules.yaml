@@ -164,11 +164,13 @@ artifacts:
   pangrova-scheduler-policy:
     path: pangrova-scheduler/pangrova-scheduler-policy
     moduleName: org.pangrova.scheduler.policy
-    packageRoots: [org.pangrova.scheduler.admission, org.pangrova.scheduler.placement, org.pangrova.scheduler.speculation]
-    exports: [org.pangrova.scheduler.admission, org.pangrova.scheduler.placement, org.pangrova.scheduler.speculation]
+    packageRoots: [org.pangrova.scheduler.admission, org.pangrova.scheduler.placement, org.pangrova.scheduler.speculation, org.pangrova.scheduler.strategies]
+    exports: [org.pangrova.scheduler.admission, org.pangrova.scheduler.placement, org.pangrova.scheduler.speculation, org.pangrova.scheduler.strategies]
     allowedImports: [pangrova-scheduler-api, pangrova-common, pangrova-config, pangrova-protocol, pangrova-query, pangrova-shuffle-exchange, pangrova-metastore-security-api, pangrova-security-api, pangrova-metastore-coordination-api]
-    forbiddenImports: [pangrova-scheduler-strategies-builtin, pangrova-metastore-generation-postgresql, pangrova-coordination-control, pangrova-worker, pangrova-metadata-catalog, pangrova-planner, pangrova-connector-runtime, pangrova-connector-iceberg, pangrova-connector-paimon, pangrova-connector-lance, pangrova-metastore-table-postgresql, pangrova-metastore-table-memory, pangrova-metastore-file-postgresql]
-    providers: {}
+    forbiddenImports: [pangrova-metastore-generation-postgresql, pangrova-coordination-control, pangrova-worker, pangrova-metadata-catalog, pangrova-planner, pangrova-connector-runtime, pangrova-connector-iceberg, pangrova-connector-paimon, pangrova-connector-lance, pangrova-metastore-table-postgresql, pangrova-metastore-table-memory, pangrova-metastore-file-postgresql]
+    providers:
+      org.pangrova.scheduler.api.placement.WorkerSelectionStrategyFactory:
+        - org.pangrova.scheduler.strategies.placement.LoadBalancedStrategyFactory
 
   pangrova-table:
     path: pangrova-table
@@ -176,7 +178,7 @@ artifacts:
     packageRoots: [org.pangrova.table.api, org.pangrova.table.config, org.pangrova.table.identity, org.pangrova.table.maintenance, org.pangrova.table.observation, org.pangrova.table.ownership, org.pangrova.table.policy, org.pangrova.table.registration, org.pangrova.table.rename, org.pangrova.table.statistics]
     exports: [org.pangrova.table.api, org.pangrova.table.config, org.pangrova.table.identity, org.pangrova.table.maintenance, org.pangrova.table.observation, org.pangrova.table.ownership, org.pangrova.table.policy, org.pangrova.table.registration, org.pangrova.table.rename, org.pangrova.table.statistics]
     allowedImports: [pangrova-common, pangrova-connector-api, pangrova-security-api]
-    forbiddenImports: [pangrova-metastore-generation-postgresql, pangrova-security-access, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-scheduler-policy, pangrova-metastore-table-postgresql, pangrova-metastore-table-memory, pangrova-metastore-file-postgresql, pangrova-streaming-pipeline, pangrova-streaming-worker]
+    forbiddenImports: [pangrova-metastore-generation-postgresql, pangrova-security-access, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-scheduler-policy, pangrova-metastore-table-postgresql, pangrova-metastore-table-memory, pangrova-metastore-file-postgresql, pangrova-streaming-pipeline]
     providers: {}
 
   pangrova-file:
@@ -503,15 +505,6 @@ artifacts:
       org.pangrova.streaming.api.source.CdcSourceFactory:
         - org.pangrova.streaming.source.kafka.KafkaCdcSourceFactory
 
-  pangrova-streaming-worker:
-    path: pangrova-streaming/pangrova-streaming-worker
-    moduleName: org.pangrova.streaming.worker
-    packageRoots: [org.pangrova.streaming.worker]
-    exports: [org.pangrova.streaming.worker]
-    allowedImports: [pangrova-worker, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-protocol, pangrova-common, pangrova-batch, pangrova-types, pangrova-connector-api, pangrova-observability-api]
-    forbiddenImports: [pangrova-coordination-control, pangrova-planner, pangrova-metadata-catalog, pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-metastore-streaming-postgresql]
-    providers: {}
-
   pangrova-streaming-formats-builtin:
     path: pangrova-streaming/pangrova-streaming-formats-builtin
     moduleName: org.pangrova.streaming.format
@@ -813,9 +806,9 @@ artifacts:
   pangrova-server-worker:
     path: pangrova-server/pangrova-server-worker
     moduleName: org.pangrova.server.worker
-    packageRoots: [org.pangrova.server.worker]
-    exports: [org.pangrova.server.worker]
-    allowedImports: [pangrova-server-bootstrap, pangrova-worker, pangrova-config, pangrova-observability-sdk, pangrova-shuffle-api, pangrova-security-access, pangrova-security-secrets, pangrova-protocol, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-streaming-worker, pangrova-common, pangrova-transport-http, pangrova-file, pangrova-filesystem-api, pangrova-generation-api]
+    packageRoots: [org.pangrova.server.worker, org.pangrova.streaming.worker]
+    exports: [org.pangrova.server.worker, org.pangrova.streaming.worker]
+    allowedImports: [pangrova-server-bootstrap, pangrova-worker, pangrova-config, pangrova-observability-sdk, pangrova-shuffle-api, pangrova-security-access, pangrova-security-secrets, pangrova-protocol, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-common, pangrova-transport-http, pangrova-file, pangrova-filesystem-api, pangrova-generation-api, pangrova-batch, pangrova-types, pangrova-connector-api]
     friendExports:
       pangrova-generation-api: [org.pangrova.generation.api.identity]
     forbiddenImports: [pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-coordination-control, pangrova-server-coordinator, pangrova-planner, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local, pangrova-connector-iceberg, pangrova-connector-paimon, pangrova-connector-lance]
@@ -878,19 +871,8 @@ artifacts:
     packageRoots: [org.pangrova.scheduler.api]
     exports: [org.pangrova.scheduler.api]
     allowedImports: [pangrova-common]
-    forbiddenImports: [pangrova-scheduler-strategies-builtin, pangrova-scheduler-policy, pangrova-protocol, pangrova-security-access, pangrova-metastore-generation-api, pangrova-metastore-generation-postgresql, pangrova-coordination-control, pangrova-worker]
+    forbiddenImports: [pangrova-scheduler-policy, pangrova-protocol, pangrova-security-access, pangrova-metastore-generation-api, pangrova-metastore-generation-postgresql, pangrova-coordination-control, pangrova-worker]
     providers: {}
-
-  pangrova-scheduler-strategies-builtin:
-    path: pangrova-scheduler/pangrova-scheduler-strategies-builtin
-    moduleName: org.pangrova.scheduler.strategies
-    packageRoots: [org.pangrova.scheduler.strategies]
-    exports: [org.pangrova.scheduler.strategies]
-    allowedImports: [pangrova-scheduler-api]
-    forbiddenImports: [pangrova-scheduler-policy, pangrova-protocol, pangrova-security-access, pangrova-coordination-control, pangrova-worker]
-    providers:
-      org.pangrova.scheduler.api.placement.WorkerSelectionStrategyFactory:
-        - org.pangrova.scheduler.strategies.placement.LoadBalancedStrategyFactory
 
   pangrova-connector-api:
     path: pangrova-connector/pangrova-connector-api

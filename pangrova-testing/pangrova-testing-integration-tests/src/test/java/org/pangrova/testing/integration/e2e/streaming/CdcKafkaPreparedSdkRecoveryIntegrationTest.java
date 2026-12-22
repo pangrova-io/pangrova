@@ -1,4 +1,4 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.testing.integration.e2e.streaming;
 
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewTopic;

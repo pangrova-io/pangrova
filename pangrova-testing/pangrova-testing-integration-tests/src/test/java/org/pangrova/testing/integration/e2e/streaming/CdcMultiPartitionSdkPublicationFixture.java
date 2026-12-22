@@ -1,5 +1,6 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.testing.integration.e2e.streaming;
 
+import org.pangrova.server.coordinator.bootstrap.CoordinatorCdcTestDriver;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -270,7 +271,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
             var quarantine = new JdbcWriteCommitQuarantineStore(context.db());
             var recovery = new WriteCommitRecoveryService(stores.writes(), new DefaultWriteCommitReconciler(
                     stores.writes(), name -> CATALOG.equals(name) ? context.coordinator() : null), quarantine);
-            var executor = new LocalCdcBatchExecutor(stores.writes(), authority, recovery, quarantine,
+            var executor = CoordinatorCdcTestDriver.localExecution(stores.writes(), authority, recovery, quarantine,
                     CdcRecordConverterRegistry.discover(CdcMultiPartitionSdkPublicationFixture.class.getClassLoader()));
             var admitted = new AtomicReference<WriteCommitEntry>();
             CdcWriteCommitCoordinator.Publisher publisher = intent -> {
@@ -301,7 +302,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
             assertThat(context.table().rows(selected))
                     .containsExactlyInAnyOrderElementsOf(context.profile().expectedRows());
             assertThat(stores.writes().isDeferredWorkAcknowledged(committed.commitFingerprint())).isTrue();
-            JournaledCdcRuntime.retireLocalCompletion(anchor, authority);
+            CoordinatorCdcTestDriver.retireLocalCompletion(anchor, authority);
             assertThat(stores.anchors().isQueryRetired(anchor.executionId())).isTrue();
             assertThat(committed.fragments()).hasSize(context.profile().expectedFragments());
         }

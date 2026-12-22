@@ -1,4 +1,4 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.testing.integration.e2e.streaming;
 
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;

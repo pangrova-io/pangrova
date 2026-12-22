@@ -1,5 +1,6 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.testing.integration.e2e.streaming;
 
+import org.pangrova.server.coordinator.bootstrap.CoordinatorCdcTestDriver;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -290,10 +291,10 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
             ha.bindExecutionAuthority(authority);
             ha.start("successor");
             assertThat(ha.isLeader("successor")).isTrue();
-            var runtime = new CdcPreparedRecoveryRuntime(ha, prepared);
+            var runtime = CoordinatorCdcTestDriver.preparedRecovery(ha, prepared);
             var first = claim(ha, original.executionId());
             reconcile.accept(ha, first);
-            assertThat(runtime.visit(first)).isEqualTo(CdcVisit.DEFERRED);
+            assertThat(runtime.apply(first)).isEqualTo(CdcVisit.DEFERRED);
             assertThat(anchors.isQueryRetired(original.executionId())).isFalse();
             assertThat(prepared.observe(original.executionId())).hasSize(1);
 
@@ -304,12 +305,12 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
             var next = claim(ha, original.executionId());
             var scheduler = Executors.newSingleThreadScheduledExecutor();
             var executor = Executors.newSingleThreadExecutor();
-            try (var poll = new RecoveredTaskDrainPoll(journal, event -> {
+            try (var poll = CoordinatorCdcTestDriver.recoveryDrain(journal, event -> {
                 throw new AssertionError("Retained joined Worker must not be dispatched again");
             }, ignored -> {
                 throw new AssertionError("CDC must not enter generic SQL retirement");
             }, executor, 25)) {
-                poll.installCdcRecovery(runtime::visit);
+                poll.installCdcRecovery(runtime);
                 poll.start(scheduler);
                 poll.track(List.of(next));
                 await().atMost(Duration.ofSeconds(5)).until(() -> anchors.isQueryRetired(original.executionId()));

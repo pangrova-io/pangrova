@@ -1,4 +1,4 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.testing.integration.e2e.streaming;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.admin.AdminClient;

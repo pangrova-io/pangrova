@@ -1,5 +1,6 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.testing.integration.e2e.streaming;
 
+import org.pangrova.server.coordinator.bootstrap.CoordinatorCdcTestDriver;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -89,10 +90,10 @@ class CdcLocalSuspensionSdkIntegrationTest extends ContainerTestBase {
                 CatalogState.ACTIVE, table.configuration(), "", Set.of(TENANT)).withStorageContract(table.storageContract());
         var catalog = new ConnectorCatalogHandle(descriptor, table.openConnector(CATALOG), table.storageContract());
         try {
-            var streaming = new StreamingBootstrap(db);
+            var streaming = CoordinatorCdcTestDriver.streaming(db);
             var properties = CdcKafkaPreparedSdkRecoveryIntegrationTest.produceMerge(kafka);
             String streamName = "suspend_" + UUID.randomUUID().toString().replace("-", "");
-            streaming.getDdlExecutor().create(new CreateStreamStatement(Identifier.of(streamName), false, "kafka",
+            streaming.ddlExecutor().create(new CreateStreamStatement(Identifier.of(streamName), false, "kafka",
                     properties, "canal-json", Identifier.of(CATALOG, "raw", "events"),
                     Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, "INSERT,UPDATE,DELETE")), TENANT, PRINCIPAL);
             var leases = new JdbcDistributedLease(db);
@@ -104,13 +105,13 @@ class CdcLocalSuspensionSdkIntegrationTest extends ContainerTestBase {
                 var original = feed.snapshot().get(streamName);
                 var context = new Context(db, table, catalog, streaming, feed, base);
                 execute(context, original, true);
-                streaming.getDdlExecutor().alter(new AlterStreamStatement(Identifier.of(streamName),
+                streaming.ddlExecutor().alter(new AlterStreamStatement(Identifier.of(streamName),
                         new AlterStreamAction.Resume()), TENANT);
                 await().atMost(Duration.ofSeconds(10)).until(() -> feed.snapshot().containsKey(streamName));
                 var resumed = feed.snapshot().get(streamName);
                 assertThat(resumed.checkpointId()).isEqualTo(original.checkpointId());
                 assertThat(resumed.epoch()).isEqualTo(original.epoch() + 2);
-                assertThat(JournaledCdcRuntime.sameStreamRevision(original, resumed)).isFalse();
+                assertThat(CoordinatorCdcTestDriver.sameStreamRevision(original, resumed)).isFalse();
                 execute(context, resumed, false);
             } finally {
                 leases.release(leader.leaseKey(), leader.holderId(), leader.epoch());
@@ -121,7 +122,7 @@ class CdcLocalSuspensionSdkIntegrationTest extends ContainerTestBase {
     }
 
     private record Context(PGSimpleDataSource db, CdcSdkTestTable table, ConnectorCatalogHandle catalog,
-            StreamingBootstrap streaming, JdbcRunningStreamFeed feed, long base) { }
+            CoordinatorCdcTestDriver.StreamingFixture streaming, JdbcRunningStreamFeed feed, long base) { }
 
     private static void execute(Context context, StreamState stream, boolean suspend) throws Exception {
         var anchors = new JdbcExecutionAnchorStore(context.db());
@@ -137,7 +138,7 @@ class CdcLocalSuspensionSdkIntegrationTest extends ContainerTestBase {
                     suspend ? reader.initialPositions(reader.partitions()) : Map.of());
             var observed = new CdcTaskPlanner.SourceOffsets(inventory);
             var ends = observed.endOffsets();
-            var session = StreamingBootstrap.sessionFor(stream);
+            var session = CoordinatorCdcTestDriver.sessionFor(stream);
             var write = allocate(context, stream, session);
             var anchor = anchors.tryAcquire("cdc-" + UUID.randomUUID(), COORDINATOR,
                     UUID.randomUUID().toString(), Duration.ofMinutes(5)).orElseThrow();
@@ -146,18 +147,18 @@ class CdcLocalSuspensionSdkIntegrationTest extends ContainerTestBase {
             var deliveries = new AtomicInteger();
             try (var authority = new CoordinatorExecutionAuthority(anchors, anchor.ownerId(),
                     anchor.ownerIncarnation(), Duration.ofMinutes(5))) {
-                var executor = new LocalCdcBatchExecutor(journal, authority, recovery, quarantine,
+                var executor = CoordinatorCdcTestDriver.localExecution(journal, authority, recovery, quarantine,
                         context.streaming().converterRegistry());
                 var completed = new AtomicReference<String>();
                 Runnable run = () -> executor.execute(stream, trace.observeCatalog(context.catalog()), session,
                         trace.observeSource(reader, () -> {
                             if (suspend && deliveries.incrementAndGet() == 2) suspend(context, stream);
                         }), write, plan, anchor,
-                        () -> !JournaledCdcRuntime.sameStreamRevision(stream,
+                        () -> !CoordinatorCdcTestDriver.sameStreamRevision(stream,
                                 context.feed().snapshot().get(stream.streamName())),
                         () -> assertThat(context.streaming().stateStore().loadState(stream.streamName()))
                                 .hasValueSatisfying(state -> assertThat(
-                                        JournaledCdcRuntime.sameStreamRevision(stream, state)).isTrue()),
+                                        CoordinatorCdcTestDriver.sameStreamRevision(stream, state)).isTrue()),
                         intent -> {
                             assertThat(suspend).isFalse();
                             assertThat(journal.getEntry(intent.queryId()).orElseThrow().state())
@@ -191,14 +192,14 @@ class CdcLocalSuspensionSdkIntegrationTest extends ContainerTestBase {
                 assertThat(context.table().rows(context.base())).containsExactlyInAnyOrder("1:x:4", "2:x:8");
                 assertThat(context.table().rows(snapshot)).containsExactly("1:q:9");
                 assertThat(journal.isDeferredWorkAcknowledged(completed.get())).isTrue();
-                JournaledCdcRuntime.retireLocalCompletion(anchor, authority);
+                CoordinatorCdcTestDriver.retireLocalCompletion(anchor, authority);
                 assertThat(anchors.isQueryRetired(anchor.executionId())).isTrue();
             }
         }
     }
 
     private static void suspend(Context context, StreamState state) {
-        context.streaming().getDdlExecutor().alter(new AlterStreamStatement(Identifier.of(state.streamName()),
+        context.streaming().ddlExecutor().alter(new AlterStreamStatement(Identifier.of(state.streamName()),
                 new AlterStreamAction.Suspend()), TENANT);
         await().atMost(Duration.ofSeconds(10)).until(() -> !context.feed().snapshot().containsKey(state.streamName()));
     }

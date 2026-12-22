@@ -10,6 +10,18 @@ import java.util.stream.IntStream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class LoadBalancedStrategyTest {
+
+    @Test
+    void policyArtifactInstallsTheSameSingleDefaultFactory() {
+        var providerTypes = java.util.ServiceLoader.load(
+                org.pangrova.scheduler.api.placement.WorkerSelectionStrategyFactory.class)
+                .stream().map(java.util.ServiceLoader.Provider::get)
+                .filter(factory -> factory.providerId().equals("load-balanced")).toList();
+        assertThat(providerTypes).singleElement().isInstanceOf(LoadBalancedStrategyFactory.class);
+        assertThat(providerTypes.get(0).apiVersion())
+                .isEqualTo(org.pangrova.scheduler.api.placement.WorkerSelectionStrategyFactory.API_VERSION);
+        assertThat(providerTypes.get(0).create()).isInstanceOf(LoadBalancedStrategy.class);
+    }
     @Test
     void rankingUsesCurrentRequestHeadroom() {
         var strategy = new LoadBalancedStrategyFactory().create();

@@ -1,5 +1,6 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.testing.integration.e2e.streaming;
 
+import org.pangrova.server.coordinator.bootstrap.CoordinatorCdcTestDriver;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -361,7 +362,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         var admitted = new AtomicReference<WriteCommitEntry>();
         try (var authority = new CoordinatorExecutionAuthority(anchors, anchor.ownerId(),
                 anchor.ownerIncarnation(), Duration.ofMinutes(5))) {
-            var executor = new LocalCdcBatchExecutor(writes, authority, recovery, quarantine, converters);
+            var executor = CoordinatorCdcTestDriver.localExecution(writes, authority, recovery, quarantine, converters);
             executor.execute(stream, trace.observeCatalog(catalog), session, trace.observeSource(source.reader()),
                     planned.write(), planned.tasks(), anchor, () -> false,
                     () -> assertThat(authority.backend().current(anchor.executionId())).contains(anchor),
@@ -392,7 +393,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
             assertThat(table.rows(base)).containsExactlyInAnyOrderElementsOf(BEFORE);
             assertThat(table.rows(selected)).containsExactlyInAnyOrderElementsOf(source.scenario().expectedRows());
             assertThat(writes.isDeferredWorkAcknowledged(committed.commitFingerprint())).isTrue();
-            JournaledCdcRuntime.retireLocalCompletion(anchor, authority);
+            CoordinatorCdcTestDriver.retireLocalCompletion(anchor, authority);
             assertThat(anchors.isQueryRetired(anchor.executionId())).isTrue();
         }
     }
