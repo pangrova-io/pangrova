@@ -79,7 +79,7 @@ PROTOBUF_JAVA_JAR="${MAVEN_REPOSITORY}/com/google/protobuf/protobuf-java/${PROTO
 
 fetch_maven_artifact() {
     local artifact="$1"
-    "${MAVEN_BIN}" -q \
+    "${MAVEN_BIN}" -C -q \
         -Dmaven.repo.local="${MAVEN_REPOSITORY}" \
         "org.apache.maven.plugins:maven-dependency-plugin:${MAVEN_DEPENDENCY_PLUGIN_VERSION}:get" \
         -Dtransitive=false \
@@ -301,11 +301,11 @@ else
     status=1
 fi
 
-if [[ -d "${ROOT_DIR}/pangrova-worker-native/proto" ]] && \
-   find "${ROOT_DIR}/pangrova-worker-native/proto" -type f \
-        -path "${ROOT_DIR}/pangrova-worker-native/proto/pangrova/*" \
+if [[ -d "${ROOT_DIR}/pangrova-velox/proto" ]] && \
+   find "${ROOT_DIR}/pangrova-velox/proto" -type f \
+        -path "${ROOT_DIR}/pangrova-velox/proto/pangrova/*" \
         -name '*.proto' -print -quit | grep -q .; then
-    echo "FAIL: Pangrova-owned boundary proto found under worker-native/proto." >&2
+    echo "FAIL: Pangrova-owned boundary proto found under pangrova-velox/proto." >&2
     status=1
 fi
 

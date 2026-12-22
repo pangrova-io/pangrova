@@ -1,6 +1,8 @@
 package org.pangrova.observability.sdk.metrics.otel;
 
 import java.util.List;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
@@ -8,11 +10,13 @@ import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import org.junit.jupiter.api.Test;
 import org.pangrova.observability.api.metrics.DoubleHistogram;
 import org.pangrova.observability.api.metrics.LongCounter;
+import org.pangrova.observability.api.metrics.MetricAttributes;
 import org.pangrova.observability.api.metrics.LongUpDownCounter;
 import org.pangrova.observability.api.metrics.ObservableDoubleGauge;
 import org.pangrova.observability.metrics.MetricsScope;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPublisher;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPuller;
+import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsSample;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,15 +59,19 @@ class GaugeLifecycleTest {
     }
 
     @Test
-    void nativePublisherStopUnregistersOnlyItsOwnFourGauges() {
+    void nativePublisherStopUnregistersOnlyItsOwnGauges() {
         var reader = InMemoryMetricReader.create();
         try (var sdk = SdkMeterProvider.builder().registerMetricReader(reader).build();
              var root = new MetricsScope(new OtelMetricsProvider(sdk.get("lifecycle")))) {
             root.createGauge("shared", "", "1", () -> 7.0);
             var pulls = new AtomicInteger();
-            var publisher = new NativeMetricsPublisher(new NativeMetricsPuller(timeout -> { pulls.incrementAndGet(); return new byte[0]; }), root);
+            var publisher = new NativeMetricsPublisher(new NativeMetricsPuller(() -> {
+                pulls.incrementAndGet();
+                var value = OptionalLong.of(1);
+                return new NativeMetricsSample(value, value, value, OptionalDouble.of(0), value, value);
+            }), root);
             publisher.pullAndPublish();
-            assertThat(reader.collectAllMetrics()).hasSize(5);
+            assertThat(reader.collectAllMetrics()).hasSize(12);
             publisher.stop();
             publisher.stop();
             publisher.pullAndPublish();
@@ -80,14 +88,19 @@ class GaugeLifecycleTest {
             var created = new AtomicInteger();
             MetricsProvider failing = new MetricsProvider() {
                 @Override public ObservableDoubleGauge createGauge(String n, String d, String u, Supplier<Double> s) {
-                    if (created.incrementAndGet() == 3) throw new IllegalStateException("third registration failed");
                     return delegate.createGauge(n, d, u, s);
+                }
+                @Override
+                public ObservableDoubleGauge createObservedGauge(String n, String d, String u,
+                        MetricAttributes attributes, Supplier<OptionalDouble> s) {
+                    if (created.incrementAndGet() == 3) throw new IllegalStateException("third registration failed");
+                    return delegate.createObservedGauge(n, d, u, attributes, s);
                 }
                 @Override public LongCounter createCounter(String n, String d, String u) { return delegate.createCounter(n, d, u); }
                 @Override public LongUpDownCounter createUpDownCounter(String n, String d, String u) { return delegate.createUpDownCounter(n, d, u); }
                 @Override public DoubleHistogram createHistogram(String n, String d, String u, List<Double> b) { return delegate.createHistogram(n, d, u, b); }
             };
-            assertThatThrownBy(() -> new NativeMetricsPublisher(new NativeMetricsPuller(timeout -> new byte[0]), failing))
+            assertThatThrownBy(() -> new NativeMetricsPublisher(new NativeMetricsPuller(() -> null), failing))
                     .isInstanceOf(IllegalStateException.class).hasMessage("third registration failed");
             assertThat(reader.collectAllMetrics()).isEmpty();
         }

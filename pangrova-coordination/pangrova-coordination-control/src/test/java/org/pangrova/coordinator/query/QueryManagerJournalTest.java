@@ -34,7 +34,10 @@ class QueryManagerJournalTest {
             String queryId = "q-\"\\\n";
             String tenant = "tenant-\"\\\n\r\t";
             var session = new org.pangrova.query.api.session.QuerySession(
-                    queryId, java.util.Map.of("exact_planning_setting", "unchanged"), null, tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    queryId, java.util.Map.of("exact_planning_setting", "unchanged"), null, tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var owner = new QueryJournalLifecycle(store.journal());
             owner.setOwner("session-issuer");
             var state = new QueryStateMachine();

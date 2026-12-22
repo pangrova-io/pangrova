@@ -56,6 +56,9 @@ public final class CoordinatorLifecycleAdmission {
         exited.complete(null);
     }
 
+    /** Whether startup configuration can still be accepted by the host's startup lock. */
+    public synchronized boolean canConfigureStartup() { return !startEntered && !stopping; }
+
     /** Returns admission state only; false does not prove dependent resources have exited. */
     public synchronized boolean isRunning() { return running; }
 

@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -34,6 +35,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * workers are excluded.
  */
 class DefaultWorkerSelectorMemoryFitTest {
+    @org.junit.jupiter.api.Test
+    void sdkHeapComesFromTheWriterBudgetAndKeepsTheOutputQueue() {
+        var limit = TaskMemoryGrant.serializedOutput(128L << 20).setCandidateBytes(80L << 20).build();
+        var writer = TaskMemoryGrant.forWrite(limit, 68L << 20, 256L << 20);
+        assertThat(writer.getJvmHeapBytes()).isEqualTo(68L << 20);
+        assertThat(writer.getNativeMemoryBytes()).isEqualTo(28L << 20);
+        assertThat(writer.getCandidateBytes()).isEqualTo(28L << 20);
+        assertThat(writer.getShuffleBufferBytes()).isEqualTo(32L << 20);
+        assertThat(TaskMemoryGrant.totalBytes(writer)).isEqualTo(TaskMemoryGrant.totalBytes(limit));
+        assertThat(TaskMemoryGrant.forWrite(writer, 68L << 20, 256L << 20)).isEqualTo(writer);
+        assertThatThrownBy(() -> TaskMemoryGrant.forWrite(limit, 96L << 20, 256L << 20))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
 
     private static final long MIN_TASK_MEMORY_BYTES = 64L * 1024 * 1024;
 
@@ -68,7 +83,41 @@ class DefaultWorkerSelectorMemoryFitTest {
         var selector = newSelector(wm);
         assertThat(selector.selectMatching(null, candidate -> !candidate.workerId().equals("incompatible"))
                 .workerId()).isEqualTo("compatible");
-        assertThatThrownBy(() -> selector.selectMatching(null, candidate -> candidate.workerId().equals("tiny-compatible")))
+        assertThatThrownBy(() -> selector.selectMatching(
+                null, candidate -> candidate.workerId().equals("tiny-compatible")))
+                .isInstanceOf(NoAvailableWorkerException.class);
+    }
+
+    @Test
+    void exactReadCohortUsesBothQualifiedSlotsWithoutBorrowingUnqualifiedCapacity() {
+        var manager = buildWorkerManager();
+        var first = worker("qualified-a", MIN_TASK_MEMORY_BYTES);
+        var second = worker("qualified-b", MIN_TASK_MEMORY_BYTES, null, false, 0, 0.7);
+        manager.registerWorker(first);
+        manager.registerWorker(second);
+        manager.registerWorker(worker("unqualified", MIN_TASK_MEMORY_BYTES * 16));
+        var selector = newSelector(manager).bindStagePlacement(null);
+        var qualified = java.util.Set.of(first.workerExecutionIdentity(), second.workerExecutionIdentity());
+        Predicate<WorkerInfo> contract = worker -> qualified.contains(worker.workerExecutionIdentity());
+        // The former path picked the same highest-ranked live Worker twice, before either issue.
+        assertThat(selector.selectMatching(null, contract).workerExecutionIdentity())
+                .isEqualTo(first.workerExecutionIdentity());
+        assertThat(selector.selectMatching(null, contract).workerExecutionIdentity())
+                .isEqualTo(first.workerExecutionIdentity());
+        Map<WorkerExecutionIdentity, Integer> assigned = new HashMap<>();
+        Map<WorkerExecutionIdentity, Double> work = new HashMap<>();
+        for (int partition = 0; partition < 2; partition++) {
+            var chosen = selector.selectMatchingCohortWorker(null, List.of(), List.of(), 1, work, assigned, contract);
+            assigned.merge(chosen.workerExecutionIdentity(), 1, Integer::sum);
+            work.merge(chosen.workerExecutionIdentity(), 1.0, Double::sum);
+        }
+        assertThat(assigned).containsOnlyKeys(first.workerExecutionIdentity(), second.workerExecutionIdentity());
+        assertThat(assigned.values()).containsExactlyInAnyOrder(1, 1);
+        assertThatThrownBy(() -> selector.selectMatchingCohortWorker(
+                null, List.of(), List.of(), 1, work, assigned, contract))
+                .isInstanceOf(NoAvailableWorkerException.class);
+        assertThatThrownBy(() -> selector.selectMatchingScanWorker(
+                null, List.of(), List.of(), 1, work, ignored -> false))
                 .isInstanceOf(NoAvailableWorkerException.class);
     }
 
@@ -328,7 +377,7 @@ class DefaultWorkerSelectorMemoryFitTest {
                 "tiny",
                 MIN_TASK_MEMORY_BYTES - 1,
                 new CacheCatalogSummary(
-                        List.of(path), 1, 1, 1, 0)));
+                        List.of(path))));
         wm.registerWorker(worker("fit", MIN_TASK_MEMORY_BYTES, null));
         CacheAffinityAssigner affinity = new CacheAffinityAssigner();
         affinity.updateTopology(wm.getActiveWorkers());
@@ -351,7 +400,7 @@ class DefaultWorkerSelectorMemoryFitTest {
         var manager = buildWorkerManager();
         String path = "/data/cached.parquet";
         var cached = worker("cached", MIN_TASK_MEMORY_BYTES,
-                new CacheCatalogSummary(List.of(path), 1, 1, 1, 0));
+                new CacheCatalogSummary(List.of(path)));
         manager.registerWorker(cached);
         manager.registerWorker(worker("idle", MIN_TASK_MEMORY_BYTES));
         var localActive = new AtomicInteger(1);
@@ -439,7 +488,60 @@ class DefaultWorkerSelectorMemoryFitTest {
         var selector = new DefaultWorkerSelector(recovered,
                 new TaskScheduler(new LoadBalancedStrategy(), tenant -> java.util.Optional.empty()),
                 null, new SpillBudget(0L));
-        assertThat(selector.selectForCdc("tenant").workerId()).isEqualTo("cdc-ready");
+        assertThat(selector.selectForCdc("tenant", MIN_TASK_MEMORY_BYTES).workerId()).isEqualTo("cdc-ready");
+    }
+
+    @Test
+    void fixedCdcGrantFollowsUnreservedWorkerCapacityBeforeIssuance() {
+        var manager = buildWorkerManager();
+        long bytes = 4 * MIN_TASK_MEMORY_BYTES;
+        manager.registerWorker(worker("general", bytes * 2));
+        manager.registerWorker(worker("cdc-small", bytes - 1, null, true));
+        manager.registerWorker(worker("cdc-ready", bytes, null, true));
+        var reserved = new java.util.concurrent.atomic.AtomicLong(1L);
+        var selector = new DefaultWorkerSelector(manager,
+                new TaskScheduler(new LoadBalancedStrategy(), tenant -> java.util.Optional.of("default")),
+                null, new SpillBudget(0L), null, ignored -> 0,
+                worker -> worker.workerId().equals("cdc-ready") ? reserved.get() : 0L);
+        assertThat(selector.eligibleCdcWorkers("tenant", bytes)).isZero();
+        assertThatThrownBy(() -> selector.selectForCdc("tenant", bytes))
+                .isInstanceOf(NoAvailableWorkerException.class);
+        reserved.set(0);
+        assertThat(selector.eligibleCdcWorkers("tenant", bytes)).isOne();
+        manager.registerWorker(worker("cdc-second", bytes, null, true));
+        assertThat(selector.eligibleCdcWorkers("tenant", bytes)).isEqualTo(2);
+        manager.removeWorker("cdc-second");
+        assertThat(selector.selectForCdc("tenant", bytes).workerId()).isEqualTo("cdc-ready");
+        reserved.set(bytes);
+        assertThat(selector.selectForCdc("tenant", 0).workerId()).isEqualTo("cdc-small");
+        assertThatThrownBy(() -> selector.selectForCdc("tenant", -1)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void eventMemoryPressureAndRecoveryAffectPreflightAndPlacementTogether() {
+        var manager = buildWorkerManager();
+        long bytes = 512L * 1024 * 1024;
+        var worker = worker("cdc", bytes, null, true);
+        manager.registerWorker(worker);
+        var identity = worker.workerExecutionIdentity();
+        var peer = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                worker.workerId(), identity.admissionDomainId(), identity.incarnationId());
+        var selector = new DefaultWorkerSelector(manager,
+                new TaskScheduler(new LoadBalancedStrategy(), tenant -> java.util.Optional.of(
+                        tenant.equals("tenant-a") ? "default" : "restricted")),
+                null, new SpillBudget(0L));
+        assertThat(selector.eligibleCdcWorkers("tenant-b", bytes)).isZero();
+        assertThat(selector.eligibleCdcWorkers("tenant-a", bytes)).isOne();
+        manager.onHeartbeat(peer, new WorkerManager.HeartbeatData(MemoryPressure.CRITICAL, 0, 0, bytes));
+        assertThat(selector.eligibleCdcWorkers("tenant-a", bytes)).isZero();
+        assertThatThrownBy(() -> selector.selectForCdc("tenant-a", bytes))
+                .isInstanceOf(NoAvailableWorkerException.class);
+        manager.onHeartbeat(peer, new WorkerManager.HeartbeatData(MemoryPressure.NONE, 0, 0, bytes - 1));
+        assertThat(selector.eligibleCdcWorkers("tenant-a", bytes)).isZero();
+        manager.onHeartbeat(peer, new WorkerManager.HeartbeatData(MemoryPressure.NONE, 0, 0, bytes));
+        assertThat(selector.eligibleCdcWorkers("tenant-a", bytes)).isOne();
+        assertThat(selector.selectForCdc("tenant-a", bytes).workerId()).isEqualTo("cdc");
+        assertThat(selector.eligibleCdcWorkers("tenant-b", bytes)).isZero();
     }
 
     @Test
@@ -448,7 +550,7 @@ class DefaultWorkerSelectorMemoryFitTest {
         manager.registerWorker(worker("general", 2 * MIN_TASK_MEMORY_BYTES));
         manager.registerWorker(worker("cdc-small", MIN_TASK_MEMORY_BYTES - 1, null, true));
 
-        assertThatThrownBy(() -> newSelector(manager).selectForCdc("tenant"))
+        assertThatThrownBy(() -> newSelector(manager).selectForCdc("tenant", MIN_TASK_MEMORY_BYTES))
                 .isInstanceOf(NoAvailableWorkerException.class)
                 .hasMessageContaining("CDC backend");
     }

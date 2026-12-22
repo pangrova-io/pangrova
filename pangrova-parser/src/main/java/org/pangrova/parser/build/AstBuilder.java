@@ -1,16 +1,17 @@
 package org.pangrova.parser.build;
 
-import org.pangrova.parser.api.enums.CteSearchOrder;
+import org.pangrova.parser.api.ast.query.enums.CteSearchOrder;
 import org.pangrova.parser.api.enums.SetOperatorType;
 import org.pangrova.parser.api.enums.SqlJoinType;
 import org.pangrova.parser.api.enums.TableFunctionType;
-import org.pangrova.parser.api.enums.TableSamplingMethod;
+import org.pangrova.parser.api.ast.table.enums.TableSamplingMethod;
 import org.pangrova.parser.api.enums.UnpivotNullHandling;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.api.enums.SqlDialect;
 import org.pangrova.parser.build.antlr.PangrovaSqlBaseVisitor;
 import org.pangrova.parser.build.antlr.PangrovaSqlParser;
 import org.pangrova.parser.api.ast.AllColumns;
+import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.pangrova.parser.api.ast.CreateCatalogStatement;
 import org.pangrova.parser.api.ast.CreateDynamicTableStatement;
 import org.pangrova.parser.api.ast.CreateMaterializedViewStatement;
@@ -34,7 +35,7 @@ import org.pangrova.parser.api.ast.SelectItem;
 import org.pangrova.parser.api.ast.SetQuery;
 import org.pangrova.parser.api.ast.ShowSchemasStatement;
 import org.pangrova.parser.api.ast.SortItem;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.SystemTableReference;
 import org.pangrova.parser.api.ast.TableFunctionRef;
@@ -69,6 +70,7 @@ import org.pangrova.parser.api.ast.statement.DropDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.DropCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DropMaterializedViewStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExternalTableStatement;
 import org.pangrova.parser.api.ast.statement.RefreshMaterializedViewStatement;
 import org.pangrova.parser.api.ast.statement.ShowMaterializedViewsStatement;
 import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
@@ -244,8 +246,8 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
         List<String> cycleColumns = ctx.columnNameList().identifier().stream()
                 .map(this::extractIdentifierText).toList();
         String cycleMarkColumn = extractIdentifierText(ctx.identifier().get(0));
-        LiteralValue cycleValue = (LiteralValue) visit(ctx.literal().get(0));
-        LiteralValue noCycleValue = (LiteralValue) visit(ctx.literal().get(1));
+        LiteralValue cycleValue = ((Literal) visit(ctx.literal().get(0))).value();
+        LiteralValue noCycleValue = ((Literal) visit(ctx.literal().get(1))).value();
         String pathColumn = extractIdentifierText(ctx.identifier().get(1));
         return new CteQuery.CycleClause(cycleColumns, cycleMarkColumn, cycleValue, noCycleValue, pathColumn);
     }
@@ -357,6 +359,16 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     }
     @Override public Statement visitCreateTableStatement(PangrovaSqlParser.CreateTableStatementContext ctx) {
         return withLocation((Statement) ddlDml.visit(ctx.createTable()), ctx);
+    }
+    @Override public Statement visitRegisterTableStatement(PangrovaSqlParser.RegisterTableStatementContext ctx) {
+        var registration = ctx.registerTable();
+        return withLocation(new ExternalTableStatement.Register(visitQualifiedName(registration.qualifiedName()),
+                AstDdlDmlBuilder.stripQuotes(registration.STRING_LITERAL().getText()),
+                Long.parseLong(registration.INTEGER_LITERAL().getText())), ctx);
+    }
+    @Override public Statement visitUnregisterTableStatement(PangrovaSqlParser.UnregisterTableStatementContext ctx) {
+        return withLocation(new ExternalTableStatement.Unregister(
+                visitQualifiedName(ctx.unregisterTable().qualifiedName())), ctx);
     }
     @Override public Statement visitDropTableStatement(PangrovaSqlParser.DropTableStatementContext ctx) {
         return withLocation((DropTableStatement) ddlDml.visitDropTable(ctx.dropTable()), ctx);
@@ -478,6 +490,35 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override public Statement visitMergeIntoStatement(PangrovaSqlParser.MergeIntoStatementContext ctx) {
         return withLocation((MergeStatement) dml.visitMergeInto(ctx.mergeInto()), ctx);
     }
+    @Override
+    public Statement visitCreateDataQualityRuleStatement(PangrovaSqlParser.CreateDataQualityRuleStatementContext ctx) {
+        var rule = ctx.createDataQualityRule();
+        return new org.pangrova.parser.api.ast.statement.DataQualityStatement.Create(
+                extractIdentifierText(rule.ruleName), visitQualifiedName(rule.qualifiedName()),
+                (Expression) visit(rule.expression()), extractIdentifierText(rule.severity),
+                Optional.ofNullable(rule.message).map(token -> stripQuotes(token.getText())),
+                Optional.ofNullable(rule.schedule).map(token -> stripQuotes(token.getText())));
+    }
+
+    @Override
+    public Statement visitDropDataQualityRuleStatement(PangrovaSqlParser.DropDataQualityRuleStatementContext ctx) {
+        var rule = ctx.dropDataQualityRule();
+        return new org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop(
+                extractIdentifierText(rule.ruleName), visitQualifiedName(rule.qualifiedName()));
+    }
+
+    @Override
+    public Statement visitShowDataQualityRulesStatement(PangrovaSqlParser.ShowDataQualityRulesStatementContext ctx) {
+        return new org.pangrova.parser.api.ast.statement.DataQualityStatement.Show(
+                visitQualifiedName(ctx.showDataQualityRules().qualifiedName()));
+    }
+
+    @Override
+    public Statement visitRunDataQualityCheckStatement(PangrovaSqlParser.RunDataQualityCheckStatementContext ctx) {
+        return new org.pangrova.parser.api.ast.statement.DataQualityStatement.Run(
+                visitQualifiedName(ctx.runDataQualityCheck().qualifiedName()));
+    }
+
     @Override public Statement visitCreateIndexStatement(PangrovaSqlParser.CreateIndexStatementContext ctx) {
         return (CreateIndexStatement) extDdl.visitCreateIndex(ctx.createIndex());
     }
@@ -910,7 +951,7 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
             }
         }
         var funcRef = buildTableFunctionRef(ctx.tableFunctionCall(), alias, columnAliases);
-        return TableRef.lateralTableFunction(funcRef);
+        return TableRef.tableFunction(funcRef, funcRef.functionType() != TableFunctionType.GENERATE_SERIES);
     }
     @Override
     public TableRef visitDirectGenerateSeriesRef(PangrovaSqlParser.DirectGenerateSeriesRefContext ctx) {
@@ -918,11 +959,11 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
                 ? Optional.empty() : Optional.of(extractIdentifierText(ctx.alias));
         List<String> columnAliases = ctx.columnNameList() == null ? List.of()
                 : ctx.columnNameList().identifier().stream().map(this::extractIdentifierText).toList();
-        return TableRef.lateralTableFunction(new TableFunctionRef(
+        return TableRef.tableFunction(new TableFunctionRef(
                 TableFunctionType.GENERATE_SERIES,
                 (Expression) visit(ctx.rangeStart), Optional.of((Expression) visit(ctx.rangeEnd)),
                 ctx.rangeStep == null ? Optional.empty() : Optional.of((Expression) visit(ctx.rangeStep)),
-                alias, columnAliases));
+                alias, columnAliases), false);
     }
     private TableFunctionRef buildTableFunctionRef(PangrovaSqlParser.TableFunctionCallContext funcCall,
                                                    Optional<String> alias, List<String> columnAliases) {
@@ -1155,6 +1196,9 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override public Literal visitDateLiteral(PangrovaSqlParser.DateLiteralContext ctx) {
         return expr.visitDateLiteral(ctx);
     }
+    @Override public Literal visitTimeLiteral(PangrovaSqlParser.TimeLiteralContext ctx) {
+        return expr.visitTimeLiteral(ctx);
+    }
     @Override public Literal visitUuidLiteral(PangrovaSqlParser.UuidLiteralContext ctx) {
         return expr.visitUuidLiteral(ctx);
     }
@@ -1176,6 +1220,10 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     }
     @Override public Expression visitSubstringFromForExpr(PangrovaSqlParser.SubstringFromForExprContext ctx) {
         return expr.visitSubstringFromForExpr(ctx);
+    }
+    @Override
+    public DataTypeSpec visitColumnType(PangrovaSqlParser.ColumnTypeContext ctx) {
+        return ddlDml.visitColumnType(ctx);
     }
     @Override
     public Identifier visitQualifiedName(PangrovaSqlParser.QualifiedNameContext ctx) {
@@ -1222,6 +1270,14 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
         }
         // Unquoted identifier or keyword: apply dialect case folding
         return dialect.foldIdentifier(ctx.getText());
+    }
+
+    /** Decodes an opaque CREATE CATALOG provider or option name without SQL case folding. */
+    String extractCreateCatalogToken(PangrovaSqlParser.IdentifierContext ctx) {
+        if (ctx.QUOTED_IDENTIFIER() != null || ctx.BACKTICK_IDENTIFIER() != null) {
+            return extractIdentifierText(ctx);
+        }
+        return ctx.getText();
     }
 
     static String stripQuotes(String s) {

@@ -26,6 +26,7 @@ import org.pangrova.planner.exchange.ExchangeInputLeafDetail;
 import org.pangrova.planner.extension.EnforceSingleRowRelDetail;
 import org.pangrova.planner.extension.UnnestRelDetail;
 import org.pangrova.planner.extension.GenerateSeriesRelDetail;
+import org.pangrova.planner.extension.LateralGenerateSeriesRelDetail;
 
 /**
  * Validates a Substrait {@link Plan} against the native engine's capability
@@ -128,6 +129,7 @@ public final class SubstraitPlanValidator {
                 && !(leaf.getDetail() instanceof ExchangeInputLeafDetail)
                 && !(leaf.getDetail() instanceof GenerateSeriesRelDetail))
                 || (rel instanceof ExtensionSingle single
+                        && !(single.getDetail() instanceof LateralGenerateSeriesRelDetail)
                         && !(single.getDetail() instanceof UnnestRelDetail)
                         && !(single.getDetail() instanceof EnforceSingleRowRelDetail));
         if (registryName == null || !registry.isRelSupported(registryName)

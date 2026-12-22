@@ -11,10 +11,11 @@ import org.pangrova.parser.api.enums.StatementType;
  *
  * @param name    the stage reference
  * @param path    stage-relative prefix, without leading or trailing slash
+ * @param directory true for the Stage root or an explicit trailing slash
  * @param pattern optional regular expression applied to the relative path
  */
 public record ListStageStatement(Identifier name, Optional<String> path,
-        Optional<String> pattern) implements Statement {
+        boolean directory, Optional<String> pattern) implements Statement {
 
     public ListStageStatement {
         path = path == null ? Optional.empty() : path;

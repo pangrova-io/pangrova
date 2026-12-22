@@ -153,8 +153,7 @@ public final class TaskTimingTracker {
         long durationMs = startTime != null
                 ? Duration.between(startTime, endTime).toMillis()
                 : 0L;
-        return new TaskDuration(taskId, durationMs, completed,
-                speculativeTaskIds.contains(taskId));
+        return new TaskDuration(taskId, durationMs, completed, speculativeTaskIds.contains(taskId), -1.0, -1L);
     }
 
     /**

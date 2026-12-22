@@ -12,7 +12,6 @@ public final class UnconfiguredQualityRuleExecutor implements QualityRuleExecuto
     @Override
     public QualityCheckResult execute(DataQualityRule rule) {
         Objects.requireNonNull(rule, "rule");
-        throw new GovernanceQueryException("", "Quality rule '" + rule.ruleName()
-                + "' was not evaluated: no authorized data-plane quality query runner is configured");
+        throw GovernanceQueryException.missingRunner();
     }
 }

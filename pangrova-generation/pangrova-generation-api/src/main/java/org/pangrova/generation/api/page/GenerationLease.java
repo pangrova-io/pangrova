@@ -85,6 +85,15 @@ public record GenerationLease(
         }
     }
 
+    /** The same attempt after its Coordinator has obtained a successful durable renewal. */
+    public GenerationLease withConfirmedExpiry(Instant expiry) {
+        if (expiry.isBefore(expiresAt)) {
+            throw new IllegalArgumentException("Confirmed expiry cannot shorten the existing lease");
+        }
+        return new GenerationLease(tenantId, jobId, pageId, stageId, partitionId, pageOrdinal, kind, splits,
+                dependencyPageIds, attemptId, fencingToken, leaseOwner, ownerEpoch, expiry, executionAnchor);
+    }
+
     public List<String> sourceObjectIds() {
         return splits.stream().map(GenerationSplit::dataObjectId).toList();
     }

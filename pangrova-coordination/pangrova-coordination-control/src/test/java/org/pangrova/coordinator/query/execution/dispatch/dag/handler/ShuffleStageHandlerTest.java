@@ -225,7 +225,7 @@ class ShuffleStageHandlerTest {
     private static long rangeStart(List<org.pangrova.protocol.v2.ExchangeInputBinding> inputs, String exchangeId) {
         var publication = inputs.stream().filter(input -> input.getExchangeId().equals(exchangeId))
                 .findFirst().orElseThrow().getExternal().getPublications(0);
-        assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.validPartitionPublication(publication)).isTrue();
+        assertThat(org.pangrova.protocol.catalog.CanonicalTaskRequests.validPartitionPublication(publication)).isTrue();
         if (!publication.hasStartSequence()) return -1;
         assertThat(publication.getLastSequence()).isEqualTo(publication.getStartSequence());
         int source = exchangeId.equals("left") ? 2 : 3;
@@ -345,7 +345,10 @@ class ShuffleStageHandlerTest {
             Stage stage, StageDAG dag, String queryId) {
         return new StageLifecycleEvent(stage, dag, queryId,
                 new org.pangrova.execution.authority.StageExecutionContext.Live(
-                        new org.pangrova.query.api.session.QuerySession(queryId, Map.of(), null, "tenant-test", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())));
+                        new org.pangrova.query.api.session.QuerySession(queryId, Map.of(), null, "tenant-test", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                                new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())));
     }
 
     private static StageDAG dag(Stage stage, StageEdge... edges) {

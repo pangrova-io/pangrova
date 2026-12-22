@@ -15,12 +15,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class BlobContractIsolationTest {
     @Test
     void actualApiClasspathAndMinimalLoaderContainNoSdkOrProvider() throws Exception {
-        List<String> unavailable = List.of("software.amazon.awssdk.services.s3.S3Client",
+        // Storage provider implementations and database drivers should not be on the classpath.
+        // Jackson is allowed as a transitive dependency via pangrova-common.
+        List<String> unavailableOnClasspath = List.of("software.amazon.awssdk.services.s3.S3Client",
                 "com.aliyun.sdk.service.oss2.OSSClient", "org.pangrova.filesystem.oss.blob.OssBlobStorage",
-                "com.fasterxml.jackson.databind.ObjectMapper", "org.postgresql.Driver",
+                "org.postgresql.Driver",
                 "org.pangrova.filesystem.s3.blob.S3BlobStorage",
                 "org.pangrova.filesystem.local.blob.FileSystemBlobStorage");
-        for (String name : unavailable) {
+        for (String name : unavailableOnClasspath) {
             assertThatThrownBy(() -> Class.forName(name)).isInstanceOf(ClassNotFoundException.class);
         }
         URL[] sources = {BlobStorage.class.getProtectionDomain().getCodeSource().getLocation(),
@@ -35,7 +37,13 @@ class BlobContractIsolationTest {
                 isolated.getRecordComponents();
                 isolated.getAnnotations();
             }
-            for (String name : unavailable) {
+            // The minimal loader should not have access to Jackson either.
+            List<String> unavailableInMinimalLoader = List.of("software.amazon.awssdk.services.s3.S3Client",
+                    "com.aliyun.sdk.service.oss2.OSSClient", "org.pangrova.filesystem.oss.blob.OssBlobStorage",
+                    "com.fasterxml.jackson.databind.ObjectMapper", "org.postgresql.Driver",
+                    "org.pangrova.filesystem.s3.blob.S3BlobStorage",
+                    "org.pangrova.filesystem.local.blob.FileSystemBlobStorage");
+            for (String name : unavailableInMinimalLoader) {
                 assertThatThrownBy(() -> loader.loadClass(name)).isInstanceOf(ClassNotFoundException.class);
             }
         }

@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
@@ -252,11 +253,12 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
     void cdcCheckpointPrefersPendingAndIsScopedToTheExactStreamGeneration() throws Exception {
         var source = new CdcSourceCommitIdentity("orders", "stream:orders-v1",
                 List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 0, 10)), Optional.empty(), Optional.empty(),
-                Optional.of(fixturePhysicalSource("orders-v1")));
-        initializePhysicalSource(source);
+                Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, source);
         var olderPending = pending("cdc-pending", 1_000L, source);
         var confirmed = pending("cdc-confirmed", 2_000L, source);
         journal.recordIntent(olderPending);
+        assertThat(journal.findCommittedCdcCheckpoint("tenant-a", "orders", "stream:orders-v1")).isEmpty();
         journal.recordIntent(confirmed);
         journal.markCommitted(confirmed.queryId());
         var reopened = new JdbcWriteCommitJournal(dataSource);
@@ -266,6 +268,11 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "stream:orders-v2")).isEmpty();
         assertThat(reopened.findCdcCheckpoint("tenant-b", "orders", "stream:orders-v1")).isEmpty();
 
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "stream:orders-v1"))
+                .contains(new CdcWriteCheckpoint(
+                        confirmed.queryId(), confirmed.commitFingerprint(), WriteCommitState.COMMITTED, source));
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "stream:orders-v2")).isEmpty();
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-b", "orders", "stream:orders-v1")).isEmpty();
         journal.markAborted(olderPending.queryId(), olderPending.commitFingerprint());
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "stream:orders-v1"))
                 .contains(new CdcWriteCheckpoint(
@@ -273,12 +280,133 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
     }
 
     @Test
+    void committedCdcHeadFollowsSerializedPublicationEvenWithTiesClockReversalAndReplay() throws Exception {
+        var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(
+                new CdcSourceCommitIdentity.OffsetRange("source", 0, 0, 1)), Optional.empty(), Optional.empty(),
+                Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, source);
+        var first = pending("z-first", 2000, source);
+        var second = pending("b-second", 2000, source);
+        var last = pending("a-last", 1000, source);
+        for (var intent : List.of(first, second, last)) journal.recordIntent(intent);
+        var publication = new NativeWriteFinalization(NativeWriteCommitOutcome.COMMITTED, 43, new byte[32]);
+        var executor = Executors.newSingleThreadExecutor();
+        try (var owner = dataSource.getConnection()) {
+            owner.setAutoCommit(false);
+            int holder;
+            try (var statement = owner.createStatement();
+                    var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+                assertThat(rows.next()).isTrue();
+                holder = rows.getInt(1);
+            }
+            JdbcWriteCommitJournal.commitPublication(owner, last, publication);
+            owner.rollback();
+            JdbcWriteCommitJournal.commitPublication(owner, first, publication);
+            var waiting = executor.submit(() -> {
+                try (var successor = dataSource.getConnection()) {
+                    successor.setAutoCommit(false);
+                    JdbcWriteCommitJournal.commitPublication(successor, second, publication);
+                    successor.commit();
+                }
+                return true;
+            });
+            await().atMost(Duration.ofSeconds(10)).until(() -> waitsFor(holder));
+            assertThat(journal.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1")).isEmpty();
+            owner.commit();
+            assertThat(waiting.get(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(journal.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1").orElseThrow().queryId())
+                    .isEqualTo(second.queryId());
+            JdbcWriteCommitJournal.commitPublication(owner, last, publication);
+            assertThat(journal.committedCdcRange("tenant-a", "orders", "orders-v1",
+                    Optional.empty(), last.queryId())).isEmpty();
+            owner.commit();
+            JdbcWriteCommitJournal.commitPublication(owner, first, publication);
+            owner.commit();
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+        var reopened = new JdbcWriteCommitJournal(dataSource);
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1").orElseThrow().queryId())
+                .isEqualTo(last.queryId());
+        assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v1"))
+                .isEqualTo(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1"));
+        assertThat(reopened.getEntry(last.queryId()).orElseThrow().timestampMs()).isEqualTo(1000);
+        assertThat(reopened.committedCdcRange("tenant-a", "orders", "orders-v1", Optional.empty(), last.queryId()))
+                .extracting(CdcWriteCheckpoint::queryId)
+                .containsExactly(first.queryId(), second.queryId(), last.queryId());
+        assertThat(reopened.committedCdcRange("tenant-a", "orders", "orders-v1",
+                Optional.of(second.queryId()), second.queryId())).extracting(CdcWriteCheckpoint::queryId)
+                .containsExactly(second.queryId());
+        assertThat(reopened.committedCdcRange("tenant-a", "orders", "orders-v1",
+                Optional.of(last.queryId()), first.queryId())).isEmpty();
+        assertThat(reopened.committedCdcRange("tenant-b", "orders", "orders-v1",
+                Optional.empty(), last.queryId())).isEmpty();
+        assertThat(reopened.committedCdcRange("tenant-a", "orders", "orders-v2",
+                Optional.empty(), last.queryId())).isEmpty();
+        try (var connection = dataSource.getConnection(); var update = connection.prepareStatement("""
+                UPDATE write_commit_receipts SET cdc_commit_ordinal=cdc_commit_ordinal+10 WHERE query_id=?
+                """)) {
+            update.setString(1, first.queryId());
+            assertThatThrownBy(update::executeUpdate).isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining("Write commit receipt is immutable");
+        }
+    }
+
+    @Test
+    void committedEventHeadIncludesControlsForVerificationWithoutMovingTheAckFrontier() throws Exception {
+        for (int i = 0; i < 5; i++) {
+            boolean data = i == 1 || i == 4;
+            var range = new CdcSourceCommitIdentity.OffsetRange("source", 0, i, i + 1);
+            var observed = new CdcCommitEventTimeEvidence("debezium-json", List.of(
+                    new CdcCommitEventTimeEvidence.RangeEvidence(range, 1, data ? 0 : 1, data ? 1 : 0,
+                            data ? 1 : 0, Optional.empty(), Optional.empty())));
+            var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(range), Optional.of(observed),
+                    Optional.empty(), Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
+            if (i == 0) ObservedCdcCheckpointFixture.initialize(dataSource, source);
+            var current = pending("b-" + i, 1000, source);
+            journal.recordIntent(current);
+            journal.markCommitted(current.queryId());
+            var head = journal.committedCdcEventHead("tenant-a", "orders", "orders-v1");
+            assertThat(journal.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1").orElseThrow().queryId())
+                    .isEqualTo(current.queryId());
+            if (i == 0) assertThat(head).isEmpty();
+            if (i == 3) {
+                assertThat(head).extracting(entry -> entry.queryId()).containsExactly("b-1", "b-2", "b-3");
+                assertThat(head).extracting(entry -> entry.provenEmptyEvents()).containsExactly(false, true, true);
+            }
+            if (i == 4) assertThat(head).extracting(entry -> entry.queryId()).containsExactly("b-4");
+        }
+        assertThat(journal.committedCdcEventHead("other", "orders", "orders-v1")).isEmpty();
+        assertThat(journal.committedCdcEventHead("tenant-a", "orders", "orders-v2")).isEmpty();
+    }
+
+    @Test
+    void committedCdcRangeRejectsOverBudgetInsteadOfTruncating() throws Exception {
+        for (int i = 0; i <= 64; i++) {
+            var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(
+                    new CdcSourceCommitIdentity.OffsetRange("source", 0, i, i + 1)),
+                    Optional.empty(), Optional.empty(), Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
+            if (i == 0) ObservedCdcCheckpointFixture.initialize(dataSource, source);
+            var current = pending("batch-" + i, 1000, source);
+            journal.recordIntent(current);
+            journal.markCommitted(current.queryId());
+        }
+        assertThatThrownBy(() -> journal.committedCdcRange("tenant-a", "orders", "orders-v1",
+                Optional.empty(), "batch-64")).isInstanceOf(IllegalArgumentException.class);
+        assertThat(journal.committedCdcRange("tenant-a", "orders", "orders-v1", Optional.of("batch-1"), "batch-64"))
+                .hasSize(64);
+        assertThat(journal.committedCdcRange("tenant-a", "orders", "orders-v1", Optional.of("absent"), "batch-64"))
+                .isEmpty();
+    }
+
+    @Test
     void compactCdcReceiptRestoresOnlyItsExactAttributedRangesAfterPurge() throws Exception {
         var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(
                 new CdcSourceCommitIdentity.OffsetRange("source", 1, 4, 8),
                 new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 3)), Optional.empty(), Optional.empty(),
-                Optional.of(fixturePhysicalSource("orders-v1")));
-        initializePhysicalSource(source);
+                Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, source);
         var intent = pending("cdc-compact", 1_000, source);
         journal.recordIntent(intent);
         journal.markCommitted(intent.queryId());
@@ -292,6 +420,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(reopened.getEntry(intent.queryId())).isEmpty();
         assertThat(reopened.getReceipt(intent.queryId()).orElseThrow().cdcSource()).isEqualTo(source);
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v1")).contains(expected);
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1")).contains(expected);
         assertThat(reopened.findCdcCheckpoint("other", "orders", "orders-v1")).isEmpty();
         assertThat(reopened.findCdcCheckpoint("tenant-a", "other", "orders-v1")).isEmpty();
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
@@ -301,8 +430,8 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
             assertThat(statement.executeUpdate()).isEqualTo(1);
         }
         var replacement = new CdcSourceCommitIdentity("orders", "orders-v2", source.ranges(),
-                Optional.empty(), Optional.empty(), Optional.of(fixturePhysicalSource("orders-v2")));
-        initializePhysicalSource(replacement);
+                Optional.empty(), Optional.empty(), Optional.of(ObservedCdcCheckpointFixture.source("orders-v2")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, replacement);
         var aborted = pending("cdc-aborted", 2_000, replacement);
         reopened.recordIntent(aborted);
         reopened.markAborted(aborted.queryId(), aborted.commitFingerprint());
@@ -311,7 +440,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(reopened.getEntry(intent.queryId())).isEmpty();
         var differentRange = new CdcSourceCommitIdentity("orders", "orders-v1",
                 List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 4)), Optional.empty(), Optional.empty(),
-                Optional.of(fixturePhysicalSource("orders-v1")));
+                Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
         assertThatThrownBy(() -> reopened.recordIntent(pending(intent.queryId(), 2_000, differentRange)))
                 .isInstanceOf(JournalWriteException.class).hasMessageContaining("Conflicting write commit intent");
     }
@@ -343,6 +472,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(upgraded.findCdcCheckpoint("tenant-a", "stream", "current")).contains(new CdcWriteCheckpoint(
                 retained.queryId(), retained.commitFingerprint(), WriteCommitState.COMMITTED, retained.cdcSource()));
         assertThat(upgraded.findCdcCheckpoint("tenant-a", "stream", "previous")).isEmpty();
+        assertThat(upgraded.findCommittedCdcCheckpoint("tenant-a", "stream", "current")).isEmpty();
         assertThat(upgraded.getReceipt(retired.queryId())).get().satisfies(receipt -> {
             assertThat(receipt.cdcWrite()).isTrue();
             assertThat(receipt.cdcSource()).isNull();
@@ -743,58 +873,6 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
             try (var result = query.executeQuery()) {
                 return result.next() && result.getBoolean(1);
             }
-        }
-    }
-
-    private static org.pangrova.common.cdc.CdcSourceIncarnation fixturePhysicalSource(String checkpoint) {
-        return new org.pangrova.common.cdc.CdcSourceIncarnation("kafka", "fixture-" + checkpoint);
-    }
-
-    /** This metadata module owns no streaming DAO dependency; use the actual original checkpoint rows. */
-    private void initializePhysicalSource(CdcSourceCommitIdentity source) throws java.sql.SQLException {
-        var physical = source.physicalSource().orElseThrow();
-        try (var connection = dataSource.getConnection()) {
-            connection.setAutoCommit(false);
-            try (var statement = connection.prepareStatement("""
-                    INSERT INTO ingestion_stream_state (stream_name, tenant_id, checkpoint_id, lifecycle_state,
-                        target_table, source_provider, source_properties, source_format, created_at, updated_at)
-                    VALUES (?, 'tenant-a', ?, 'RUNNING', 'iceberg.analytics.events', ?, '', 'debezium-json', now(), now())
-                    """)) {
-                statement.setString(1, source.streamId());
-                statement.setString(2, source.sourceEpoch());
-                statement.setString(3, physical.provider());
-                assertThat(statement.executeUpdate()).isEqualTo(1);
-            }
-            try (var statement = connection.prepareStatement("""
-                    UPDATE ingestion_stream_state SET source_incarnation=? WHERE stream_name=? AND checkpoint_id=?
-                    """)) {
-                statement.setString(1, physical.incarnation());
-                statement.setString(2, source.streamId());
-                statement.setString(3, source.sourceEpoch());
-                assertThat(statement.executeUpdate()).isEqualTo(1);
-            }
-            try (var statement = connection.prepareStatement("""
-                    INSERT INTO ingestion_stream_offsets
-                        (stream_name,topic,partition_id,committed_offset,updated_at,initial_position)
-                    VALUES (?,?,?,?,now(),jsonb_build_object(
-                        'checkpointId',?::text,'provider',?::text,'origin','EARLIEST',
-                        'beginOffset',?::bigint,'endOffset',?::bigint,'nextOffset',?::bigint))
-                    """)) {
-                for (var range : source.ranges()) {
-                    statement.setString(1, source.streamId());
-                    statement.setString(2, range.topic());
-                    statement.setInt(3, range.partition());
-                    statement.setLong(4, range.startOffset());
-                    statement.setString(5, source.sourceEpoch());
-                    statement.setString(6, physical.provider());
-                    statement.setLong(7, range.startOffset());
-                    statement.setLong(8, range.endOffset());
-                    statement.setLong(9, range.startOffset());
-                    statement.addBatch();
-                }
-                assertThat(statement.executeBatch()).containsOnly(1);
-            }
-            connection.commit();
         }
     }
 

@@ -152,7 +152,7 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
         var scope = IcebergReclusterScope.filter(table, revision(), expectedRevision);
         var declaration = requireDeclaration(table);
         return IcebergCompactionExecutor.stageRecluster(table, sortOrder(table, declaration), attemptId,
-                declaration.mode() == ClusteringMode.LINEAR ? declaration::linear : declaration::interleave,
+                rows -> declaration.arrange(table, rows),
                 requireActive, scope);
     }
 

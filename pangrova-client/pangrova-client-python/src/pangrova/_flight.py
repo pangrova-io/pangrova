@@ -123,7 +123,11 @@ class FlightBatchStream:
             if self._closed:
                 return
             self._closed = True
-            reader, eof = self._reader, self._eof
+            # A retained PyArrow reader can keep an exhausted RPC alive even
+            # after FlightClient.close(). Transfer ownership to this call only.
+            reader, client, eof = self._reader, self._client, self._eof
+            on_close = self._on_close
+            self._reader = self._client = self._on_close = None
         # Complete every cleanup step even when cancellation or connection
         # release itself fails; first failure remains the primary exception.
         primary = None
@@ -133,9 +137,9 @@ class FlightBatchStream:
         except BaseException as exc:
             primary = exc
         try:
-            _close_preserving(self._client.close, primary)
+            _close_preserving(client.close, primary)
         except BaseException as exc:
             primary = exc
-        _close_preserving(lambda: self._on_close(self), primary)
+        _close_preserving(lambda: on_close(self), primary)
         if primary is not None:
             raise primary

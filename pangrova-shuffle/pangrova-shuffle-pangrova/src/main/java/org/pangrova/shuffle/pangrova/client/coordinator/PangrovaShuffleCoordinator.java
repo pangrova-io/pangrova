@@ -16,6 +16,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.v2.shuffle.CleanupRequest;
 import org.pangrova.protocol.v2.shuffle.CleanupResponse;
 import org.pangrova.protocol.v2.shuffle.FinalizeShuffleRequest;
+import org.pangrova.protocol.v2.shuffle.ObserveFinalizedShuffleRequest;
 import org.pangrova.protocol.v2.shuffle.FinalizeShuffleResponse;
 import org.pangrova.protocol.v2.shuffle.RegisterShuffleRequest;
 import org.pangrova.protocol.v2.shuffle.RegisterShuffleResponse;
@@ -37,6 +38,7 @@ import org.pangrova.shuffle.api.coordinator.ShuffleLifecycleEvidence.Allocation;
 import org.pangrova.shuffle.api.descriptor.ShuffleProviderDescriptor;
 import org.pangrova.shuffle.api.capability.ShuffleCapabilityDescriptor;
 import org.pangrova.shuffle.api.coordinator.RecoverableShuffleControl;
+import org.pangrova.shuffle.api.coordinator.RecoveredShuffleRoutes;
 import org.pangrova.shuffle.api.coordinator.ShuffleLifecycleEvidence;
 import org.pangrova.shuffle.api.coordinator.ShuffleCoordinatorSession;
 import org.pangrova.shuffle.api.identity.ExchangeTaskAttempt;
@@ -87,6 +89,52 @@ public final class PangrovaShuffleCoordinator
             evidence.bind(executionId, sink);
             return null;
         });
+    }
+
+    @Override
+    public void releaseEvidence(String executionId, ShuffleLifecycleEvidence journal) {
+        evidence.remove(executionId, journal);
+    }
+
+    @Override
+    public ShuffleCommitReceipt observeFinalized(ShufflePublication original, ShuffleRegistration registration,
+            ShuffleLifecycleEvidence.Allocation allocation, ShuffleExecutionOwner previous,
+            ShuffleExecutionOwner current) {
+        return operations.execute(original.queryId(), () -> {
+            ensureOpen();
+            if (tlsConfig == null || !current.equals(ownerResolver.resolve(original.queryId()))
+                    || current.fencingToken() <= previous.fencingToken()) {
+                throw new SecurityException("Finalized Shuffle observation requires the current mTLS Coordinator");
+            }
+            if (!original.queryId().equals(registration.queryId()) || original.stageId() != registration.stageId()
+                    || original.generation() != registration.planEpoch()
+                    || !original.allocationId().equals(allocation.shuffleId())) {
+                throw new IllegalArgumentException("Original Shuffle observation differs from its exact registration");
+            }
+            var endpoint = PangrovaAllocationCodec.decode(allocation, registration.numPartitions());
+            if (!endpoints.contains(endpoint)) {
+                throw new IllegalStateException("Original Shuffle endpoint is not in the configured control topology");
+            }
+            var request = ObserveFinalizedShuffleRequest.newBuilder().setQueryId(original.queryId())
+                    .setShuffleId(original.allocationId()).setProducerStageId(original.stageId())
+                    .setPlanEpoch(original.generation()).setExpectedPartitions(registration.numPartitions())
+                    .setExpectedProducerPartitions(registration.expectedProducerCount())
+                    .setExpectedProducerSetChecksum(toProtocolChecksum(registration.expectedProducerSetChecksum()))
+                    .setOriginalOwner(toProtocol(previous)).setObservingOwner(toProtocol(current)).build();
+            var response = stubFor(endpoint).withDeadlineAfter(RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    .observeFinalizedShuffle(request);
+            return validateFinalization(original, registration, response);
+        });
+    }
+
+    @Override
+    public RecoveredShuffleRoutes originalReadRoutes(ShuffleLifecycleEvidence.Allocation allocation, int partitions) {
+        var routes = PangrovaAllocationCodec.routes(allocation, partitions);
+        if (tlsConfig == null || !endpoints.contains(routes.control()) || routes.control().tlsIdentity().isBlank()
+                || routes.data().stream().anyMatch(endpoint -> endpoint.tlsIdentity().isBlank())) {
+            throw new IllegalStateException("Original Shuffle routes do not match the configured mTLS topology");
+        }
+        return routes;
     }
 
     /** Drops only volatile failed-pass state; the durable allocation and external producer bytes remain intact. */
@@ -142,11 +190,19 @@ public final class PangrovaShuffleCoordinator
     private ShuffleHandle registerShuffleOwned(ShuffleRegistration registration) {
         QueryShuffleState state = requireStableState(registration.queryId());
         ShuffleExecutionOwner owner = state.owner;
+        var observer = evidence.find(registration.queryId());
         ShuffleHandle reused = reuseRegisteredShuffle(registration, state);
         if (reused != null) {
+            var current = state.stages.get(registration.stageId());
+            if (observer != current.registrationObserver()) {
+                if (observer != null) {
+                    observer.registered(registration, allocation(reused, registration), owner);
+                }
+                state.stages.put(registration.stageId(),
+                        new RegisteredShuffle(registration, reused, current.receipt(), observer));
+            }
             return reused;
         }
-        var observer = evidence.find(registration.queryId());
         var restored = observer == null ? java.util.Optional.<ShuffleLifecycleEvidence.Allocation>empty()
                 : observer.restoredAllocation(registration);
         // Verify persisted bytes before opening a channel. Only configured control services receive owner identity.
@@ -179,7 +235,7 @@ public final class PangrovaShuffleCoordinator
             observer.registered(registration, allocation, owner);
         }
         state.rememberCleanupAccess(handle.cleanupAccess());
-        state.stages.put(registration.stageId(), new RegisteredShuffle(registration, handle, null));
+        state.stages.put(registration.stageId(), new RegisteredShuffle(registration, handle, null, observer));
         LOG.info("event=shuffle_registered queryId={} stageId={} shuffleId={} "
                         + "endpointCount={}",
                 registration.queryId(), registration.stageId(),
@@ -219,7 +275,7 @@ public final class PangrovaShuffleCoordinator
                                 > System.currentTimeMillis()) {
                     ShuffleHandle refreshed = refreshDataAccess(existing.handle(), state.owner);
                     state.stages.put(registration.stageId(), new RegisteredShuffle(
-                            registration, refreshed, existing.receipt()));
+                            registration, refreshed, existing.receipt(), existing.registrationObserver()));
                     return refreshed;
                 }
             }
@@ -270,7 +326,8 @@ public final class PangrovaShuffleCoordinator
             observer.finalized(registration, allocation(handle, registration), state.owner, result,
                     response.toByteArray());
         }
-        state.stages.put(stageId, new RegisteredShuffle(registration, handle, result));
+        state.stages.put(stageId,
+                new RegisteredShuffle(registration, handle, result, registered.registrationObserver()));
         LOG.info("event=shuffle_finalized queryId={} stageId={} shuffleId={} "
                         + "producerCount={} partitions={} totalBytes={} totalRows={}",
                 queryId, stageId, handle.shuffleId(),
@@ -554,5 +611,6 @@ public final class PangrovaShuffleCoordinator
     private record RegisteredShuffle(
             ShuffleRegistration registration,
             ShuffleHandle handle,
-            ShuffleCommitReceipt receipt) {}
+            ShuffleCommitReceipt receipt,
+            ShuffleLifecycleEvidence registrationObserver) {}
 }

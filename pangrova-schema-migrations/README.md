@@ -469,3 +469,26 @@ ordinary-write-only; V246 does not enable object allocation, public COMPACT,
 physical collection, or a new logical commit journal. Actual maintenance
 slot lifecycle and distributed candidate publication require separate SDK and
 end-to-end qualification before public activation.
+
+V341 binds nullable schema preparation to its allocation. V342 and V343
+preserve the exact accepted parent for ordinary append and S3 overwrite.
+V344 records the registration tenant for table observation.
+
+V345 allows an event table CREATE to publish its accepted empty v1 and its
+MemWAL initialization v2 under the same execution ID. PostgreSQL derives the
+second phase from the recorded initialization intent and the exact accepted
+parent. Each execution retains one publication per phase. Ordinary writes
+remain limited to one publication.
+
+V346 verifies the signed index publication against the write-commit reservations
+used by the producer. Acceptance requires the independently observed seal,
+original index members and exact manifest and transaction versions. Other
+mutations retain the original output checks.
+
+V355 qualifies the V309 ordinary source-hold evidence lifecycle for a single
+qualified ordinary FULL target: selected physical identity before pin, first
+positive SDK acquisition, drain receipt in the original positive retirement
+transaction, and release only after that receipt plus a positive provider
+release observation. Legacy evidence contract 0 rows and unqualified ordinary
+source pins retain their existing behavior; historical V309 rows are not
+rewritten.

@@ -1,9 +1,10 @@
 package org.pangrova.worker.function;
 
-import org.pangrova.worker.enums.NativeFunctionType;
+import org.pangrova.worker.function.enums.NativeFunctionType;
 import org.pangrova.worker.exception.NativeRuntimeException;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.function.api.aggregate.AggregateFunction;
+import org.pangrova.function.api.runtime.FunctionCallbackCosts;
 import org.pangrova.function.api.runtime.FunctionCallbackScope;
 import org.pangrova.function.api.scalar.BatchableScalarFunction;
 import org.pangrova.function.api.metadata.FunctionMetadata;
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -163,7 +165,7 @@ class NativeFunctionCallbacksTest {
         });
 
         assertThatThrownBy(() -> bridge.evaluateBatch(
-                "bad_batch", new Object[][]{{"a"}, {"b"}}, callbackAuthority()))
+                "bad_batch", new Object[][]{{"a"}, {"b"}}, callbackAuthority(), new long[6]))
                 .isInstanceOf(NativeRuntimeException.class)
                 .hasMessageContaining("returned 1 results for 2 rows");
     }
@@ -204,7 +206,7 @@ class NativeFunctionCallbacksTest {
         var boundTenant = new AtomicReference<String>();
         bridge.setCallbackScope(new FunctionCallbackScope() {
             @Override
-            public <T> T call(byte[] canonicalExecutionContext, Supplier<T> callback) {
+            public <T> T call(byte[] canonicalExecutionContext, FunctionCallbackCosts costs, Supplier<T> callback) {
                 observedAuthority.set(canonicalExecutionContext);
                 boundTenant.set("tenant-a");
                 try {
@@ -228,11 +230,70 @@ class NativeFunctionCallbacksTest {
         });
 
         byte[] authority = callbackAuthority();
-        Object[] result = bridge.evaluateBatch("scoped_tenant", new Object[][]{{}}, authority);
+        long[] costs = new long[6];
+        Object[] result = bridge.evaluateBatch("scoped_tenant", new Object[][]{{}}, authority, costs);
+        assertThat(costs[0]).isZero();
+        assertThat(costs[2]).isNotNegative();
+        assertThat(costs[4]).isZero();
+        assertThat(costs[5]).isGreaterThanOrEqualTo(-1);
 
         assertThat(result).containsExactly("tenant-a");
         assertThat(observedAuthority.get()).isEqualTo(authority);
         assertThat(boundTenant.get()).isNull();
+    }
+
+    @Test
+    void callbackCostLayoutIsRequiredBeforeInvokingTheFunction() {
+        bridge.registerScalar(constantScalar("measured", "value"));
+        assertThatThrownBy(() -> bridge.evaluateBatch(
+                "measured", new Object[][]{{}}, callbackAuthority(), new long[5]))
+                .isInstanceOf(IllegalArgumentException.class);
+        long[] costs = new long[6];
+        assertThat(bridge.evaluateBatch("measured", new Object[][]{{}, {}}, callbackAuthority(), costs))
+                .containsExactly("value", "value");
+        assertThat(costs[0]).isZero();
+        assertThat(costs[4]).isZero();
+    }
+
+    @Test
+    void nativeBatchMetricsAreReplacedForEachCallAndCountOnlyAdmittedTransport() {
+        bridge.registerScalar(new BatchableScalarFunction() {
+            @Override
+            public FunctionMetadata getMetadata() {
+                return new FunctionMetadata("echo_batch", "VARCHAR", List.of("VARCHAR"));
+            }
+
+            @Override
+            public ColumnValue invoke(List<ColumnValue> arguments) {
+                return arguments.get(0);
+            }
+        });
+        var governed = new AtomicBoolean(true);
+        bridge.setCallbackScope(new FunctionCallbackScope() {
+            @Override
+            public <T> T call(byte[] authority, FunctionCallbackCosts costs, Supplier<T> callback) {
+                if (governed.getAndSet(false)) {
+                    costs.markGoverned();
+                    costs.recordTransport(23);
+                    costs.recordTransport(37);
+                }
+                return callback.get();
+            }
+        });
+        long[] costs = new long[6];
+        Object[][] rows = {{"你好"}, {"a\0b"}};
+        assertThat(bridge.evaluateBatch("echo_batch", rows, callbackAuthority(), costs))
+                .containsExactly("你好", "a\0b");
+        assertThat(costs[0]).isEqualTo(2);
+        assertThat(costs[4]).isEqualTo(60);
+        assertThat(bridge.evaluateBatch("echo_batch", rows, callbackAuthority(), costs))
+                .containsExactly("你好", "a\0b");
+        assertThat(costs[0]).isEqualTo(1);
+        assertThat(costs[1]).isNotNegative();
+        assertThat(costs[2]).isNotNegative();
+        assertThat(costs[3]).isNotNegative();
+        assertThat(costs[4]).isZero();
+        assertThat(costs[5]).isGreaterThanOrEqualTo(-1);
     }
 
     private static byte[] callbackAuthority() {
@@ -244,7 +305,7 @@ class NativeFunctionCallbacksTest {
                 .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
                         .setGrantId("grant").setCpuSlots(1).setNativeMemoryBytes(1048576))
                 .build();
-        return org.pangrova.protocol.task.CanonicalTaskRequests.callbackFor(request).toByteArray();
+        return org.pangrova.protocol.catalog.CanonicalTaskRequests.callbackFor(request).toByteArray();
     }
 
     // ---- Aggregate registration ----

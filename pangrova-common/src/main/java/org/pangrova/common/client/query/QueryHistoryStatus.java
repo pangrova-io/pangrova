@@ -9,7 +9,7 @@ public record QueryHistoryStatus(@JsonProperty("query_id") String queryId, Strin
 
     public QueryHistoryStatus {
         queryId = requireQueryId(queryId);
-        state = QueryStatusResponse.requireCanonicalState(state);
+        state = QueryStatusResponse.canonicalState(state).wireValue();
     }
 
     /** Validates one opaque query ID before using it as a URI path component. */

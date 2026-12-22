@@ -73,23 +73,22 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void blankExpression_throwsGovernanceQueryException() {
+    void blankExpressionIsRejectedBeforeRuleExecution() {
         assertThatThrownBy(() -> executor.execute(rule(3, "blank_rule", "   ")))
-                .isInstanceOf(GovernanceQueryException.class)
-                .hasMessageContaining("blank check expression");
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("checkExpression must not be blank");
         assertThat(runner.queries).isEmpty();
     }
 
     @Test
-    void queryRunnerFailure_returnsFailedResult() throws SQLException {
+    void queryRunnerFailurePropagatesWithTheOriginalSqlStateAndNoMeasurement() throws SQLException {
         executeSql("DROP TABLE schema.test_table");
-        var result = executor.execute(rule(4, "failing_query", "col > 0"));
-        assertThat(result.passed()).isFalse();
+        assertThatThrownBy(() -> executor.execute(rule(4, "failing_query", "col > 0")))
+                .isInstanceOf(GovernanceQueryException.class)
+                .satisfies(failure -> assertThat(failure.getCause()).isSameAs(runner.lastFailure));
         assertThat((Throwable) runner.lastFailure).isNotNull();
         assertThat(runner.lastFailure.getSQLState()).isEqualTo("42P01");
-        assertThat(result.errorMessage()).isEqualTo(runner.lastFailure.getMessage());
-        assertThat(result.totalRows()).isZero();
-        assertThat(result.failedRows()).isZero();
+        assertThat(runner.results).isEmpty();
         assertThat(runner.queries).hasSize(1);
     }
 
@@ -169,8 +168,9 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
                 "col > 0) THEN 1 END) FROM other --", "col > 0) FROM schema.test_table --",
                 "col > 0), TRUE --", "col > 0) AS alias --", "col > 0) UNION SELECT TRUE --",
                 "col > 0) WHERE TRUE --", "col > 0) LIMIT 1 --")) {
-            var result = executor.execute(rule(11, "malformed_check", expression));
-            assertThat(result.passed()).isFalse();
+            assertThatThrownBy(() -> executor.execute(rule(11, "malformed_check", expression)))
+                    .isInstanceOf(GovernanceQueryException.class);
+            assertThat(runner.results).isEmpty();
             assertThat(runner.queries).isEmpty();
         }
     }
@@ -201,7 +201,7 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
     }
 
     private static QualityReadRequest request(String expression, QualityQueryType type) {
-        return new QualityReadRequest("catalog", "schema", "test_table", TABLE_ID, expression, type);
+        return new QualityReadRequest("catalog", "schema", "test_table", TABLE_ID, expression, type, java.util.Map.of());
     }
 
     private static void executeSql(String sql) throws SQLException {
@@ -242,7 +242,8 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
                     if (!rows.next()) {
                         throw new IllegalStateException("Actual aggregate returned no result");
                     }
-                    result = new QualityQueryResult(rows.getLong("total_rows"), rows.getLong("failed_rows"), List.of());
+                    result = new QualityQueryResult(rows.getLong("total_rows"), rows.getLong("failed_rows"),
+                            List.of(), java.util.Map.of());
                     assertThat(rows.next()).isFalse();
                 } else {
                     List<List<String>> samples = new ArrayList<>();
@@ -253,7 +254,7 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
                         }
                         samples.add(row);
                     }
-                    result = new QualityQueryResult(samples.size(), samples.size(), samples);
+                    result = new QualityQueryResult(samples.size(), samples.size(), samples, java.util.Map.of());
                 }
                 results.add(result);
                 return result;

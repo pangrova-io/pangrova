@@ -117,10 +117,16 @@ message ModelCapabilityContract {
   // functions may share one physical representation, but admission and result
   // validation are bound to this model-specific contract.
   LogicalType output_type = 2;
-  // SHA-256 of the SQL-bindable execution configuration for this
+  // SHA-256 of the SQL-bindable deployment this Worker commits to serve this
   // model/capability pair. The digest includes the provider route, an opaque
-  // credential-reference digest, serving limits and operation-specific
-  // settings, but never credential material.
+  // credential-reference digest, the capability's serving contract and
+  // operation-specific settings, but never credential material.
+  //
+  // It is not a second copy of ModelAvailability.model.signature_sha256: the
+  // public signature deliberately omits the credential reference, so two
+  // deployments of one model behind different credentials share a signature
+  // while advertising different bindings. Inventory validation rejects a
+  // binding that equals the enclosing model signature.
   bytes binding_contract_sha256 = 3;
 }
 

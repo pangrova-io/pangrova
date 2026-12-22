@@ -145,7 +145,8 @@ public final class SourceFreeNativeWorkerFixture implements AutoCloseable {
         var admissionIncarnation = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
                 admissionDirectory.resolve(java.net.URLEncoder.encode(id, java.nio.charset.StandardCharsets.UTF_8)));
         admissionIncarnations.add(admissionIncarnation);
-        var tasks = new TaskManager(context, id, 0.0, admissionIncarnation);
+        var tasks = new TaskManager(context, id, admissionIncarnation,
+                org.pangrova.worker.task.TaskLifecycleMetrics.disabled());
         tasks.requireControlEpochHandshake();
         tasks.observeControlEpoch(1L);
         var http = new WorkerHttpServer(new WorkerHttpServer.WorkerHttpConfig(0, LOOPBACK_HOST, results.boundPort())
@@ -176,7 +177,7 @@ public final class SourceFreeNativeWorkerFixture implements AutoCloseable {
     /** Uses the actual producer-local signer to check the exact issued result authority. */
     public String resultTicket(org.pangrova.protocol.v2.TaskRequest request) {
         return java.util.Objects.requireNonNull(resultTickets).issue(
-                new org.pangrova.protocol.task.ValidatedTaskSubmission(
+                new org.pangrova.protocol.rest.task.ValidatedTaskSubmission(
                         org.pangrova.protocol.rest.task.SubmitTaskRequest.from(request)));
     }
 
@@ -186,10 +187,7 @@ public final class SourceFreeNativeWorkerFixture implements AutoCloseable {
 
     public WorkerInfo workerInfo(WorkerNode worker) {
         var advertisement = NativeCapabilityAdvertisement.load(NativeFunctionConfig.DISABLED);
-        return new WorkerInfo(worker.workerId(), LOOPBACK_HOST, worker.httpServer().getPort(), results.boundPort(), results.boundPort(),
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, MEMORY_BYTES,
-                Instant.now(), 1.0, null, 2, null, List.of(), null, advertisement.inventory(),
-                worker.taskManager().workerExecutionIdentity());
+        return new WorkerInfo(worker.workerId(), LOOPBACK_HOST, worker.httpServer().getPort(), results.boundPort(), results.boundPort(), HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, MEMORY_BYTES, Instant.now(), 1.0, null, 2, null, List.of(), null, advertisement.inventory(), 0, worker.taskManager().workerExecutionIdentity());
     }
 
     public QueryManager connectAsync(QueryDispatcher dispatcher, CoordinatorTaskTracker tracker, WorkerManager workers) {
@@ -215,7 +213,7 @@ public final class SourceFreeNativeWorkerFixture implements AutoCloseable {
     public void connect(QueryDispatcher dispatcher, CoordinatorTaskTracker tracker,
                         WorkerManager workers, QueryManager queries) {
         receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(queries, tracker, workers,
-                null, null, null, null, null, null, dispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                null, null, null, null, null, null, dispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         sink.set(report -> {
             if (!receiver.onTaskStatus(report)) {
                 throw new IllegalStateException("Real Worker report was rejected: " + report.taskId());

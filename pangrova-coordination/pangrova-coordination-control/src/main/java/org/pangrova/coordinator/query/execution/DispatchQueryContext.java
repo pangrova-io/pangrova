@@ -3,6 +3,7 @@ package org.pangrova.coordinator.query.execution;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.rerank.RerankerPlanNode;
 import org.pangrova.planner.retrieval.vector.VectorSearchNode;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 
 import java.util.List;
 import java.util.Map;
@@ -17,6 +18,7 @@ import java.util.Optional;
  * @param compiler          the SQL compiler for Substrait conversion
  * @param vectorSearchNode  rewritten vector search plan node (empty for non-vector queries)
  * @param rerankerPlan      reranker plan node for hybrid search reranking (empty for non-reranking queries)
+ * @param observedPolicies  original compilation facts, not a grant to dispatch or resume
  */
 public record DispatchQueryContext(
         Map<String, Long> snapshotOverrides,
@@ -25,7 +27,8 @@ public record DispatchQueryContext(
         List<String> preOptColumnNames,
         Optional<VectorSearchNode> vectorSearchNode,
         Optional<RerankerPlanNode> rerankerPlan,
-        Optional<DmlWriteContext> dmlWriteContext) {
+        Optional<DmlWriteContext> dmlWriteContext,
+        Map<String, PolicySnapshot> observedPolicies) {
 
     public DispatchQueryContext {
         snapshotOverrides = snapshotOverrides != null ? Map.copyOf(snapshotOverrides) : Map.of();
@@ -33,21 +36,17 @@ public record DispatchQueryContext(
         vectorSearchNode = vectorSearchNode != null ? vectorSearchNode : Optional.empty();
         rerankerPlan = rerankerPlan != null ? rerankerPlan : Optional.empty();
         dmlWriteContext = dmlWriteContext != null ? dmlWriteContext : Optional.empty();
+        observedPolicies = Map.copyOf(observedPolicies);
     }
 
-    public DispatchQueryContext(Map<String, Long> snapshotOverrides,
-                                String originalSql,
-                                SqlCompiler compiler) {
-        this(snapshotOverrides, originalSql, compiler, List.of(),
-                Optional.empty(), Optional.empty(), Optional.empty());
+    public DispatchQueryContext(Map<String, Long> snapshotOverrides, String originalSql, SqlCompiler compiler) {
+        this(snapshotOverrides, originalSql, compiler, List.of(), Map.of());
     }
 
-    public DispatchQueryContext(Map<String, Long> snapshotOverrides,
-                                String originalSql,
-                                SqlCompiler compiler,
-                                List<String> preOptColumnNames) {
+    public DispatchQueryContext(Map<String, Long> snapshotOverrides, String originalSql, SqlCompiler compiler,
+            List<String> preOptColumnNames, Map<String, PolicySnapshot> observedPolicies) {
         this(snapshotOverrides, originalSql, compiler, preOptColumnNames,
-                Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), observedPolicies);
     }
 
     /**
@@ -56,7 +55,7 @@ public record DispatchQueryContext(
     public DispatchQueryContext withVectorSearch(VectorSearchNode node) {
         return new DispatchQueryContext(snapshotOverrides, originalSql, compiler,
                 preOptColumnNames, Optional.of(node), rerankerPlan,
-                dmlWriteContext);
+                dmlWriteContext, observedPolicies);
     }
 
     /**
@@ -65,7 +64,7 @@ public record DispatchQueryContext(
     public DispatchQueryContext withRerankerPlan(RerankerPlanNode plan) {
         return new DispatchQueryContext(snapshotOverrides, originalSql, compiler,
                 preOptColumnNames, vectorSearchNode, Optional.of(plan),
-                dmlWriteContext);
+                dmlWriteContext, observedPolicies);
     }
 
     /**
@@ -74,6 +73,6 @@ public record DispatchQueryContext(
     public DispatchQueryContext withDmlWriteContext(DmlWriteContext ctx) {
         return new DispatchQueryContext(snapshotOverrides, originalSql, compiler,
                 preOptColumnNames, vectorSearchNode, rerankerPlan,
-                Optional.of(ctx));
+                Optional.of(ctx), observedPolicies);
     }
 }

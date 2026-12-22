@@ -15,6 +15,31 @@ snapshot after the verification grace period does not prove failure: the remote
 commit may still finish. UNKNOWN commits retain their staged files and must be
 reconciled before retrying; they are not reported as retryable transient errors.
 
+For managed Iceberg writes and compaction on versioned S3 or OSS, a lost
+PostgreSQL commit reply can be resolved for an individual object. The writer
+must already have the provider's original version ID. It reopens the same
+reservation under the current lease and permissions and requires an exact
+match before verifying the stored bytes. This check never repeats the upload
+or the receipt update. For a batch of elected Worker outputs, the catalog
+rechecks every original assignment and object version in one transaction,
+including both the data and position-delete slots of a CDC update. A missing
+provider version, an uncommitted receipt or a revoked grant stops this path. A verified object alone cannot prove catalog
+publication.
+
+### Exact Worker reads
+
+Worker compaction checks its local cancellation signal and deadline while
+reading the accepted header and group files. Issued writes check the original
+task deadline and interruption during parent metadata decoding. CDC uses its
+own task deadline and interruption checks. These checks also apply to buffered
+bytes after a seek. A provider call already in progress can take time to return.
+
+A range already charged to a delete-aware group or CDC task keeps its charge
+on cancellation. The reader discards its private buffer and closes the response.
+If the response cannot confirm release, the stream keeps its original lease
+and the storage provider cannot retire.
+
+Metadata scans use the full catalog, schema and metadata table name when assigning Native splits. Tables such as `$refs` and `$manifests` keep that identity through worker dispatch.
 
 ## Iceberg Connector
 
@@ -74,8 +99,18 @@ selected snapshot’s rows. Missing receipts or a changed managed table identity
 fail the query. This read path covers whole Parquet data files without delete
 files. This enrolled exact-version cohort exposes read-only capabilities.
 Ordinary SDK data and metadata mutations are not supported on it; incremental
-scans, index-assisted reads and system tables require separate support. A
-logical Dataset definition does not establish a retained dataset version.
+scans and index-assisted reads require separate support.
+
+For this managed S3 cohort, query `docs$snapshots`, `docs$history` or
+`docs$refs` to inspect the accepted metadata. The Worker opens the exact
+version of the complete Iceberg metadata JSON pinned by the catalog. The
+Coordinator verifies the table UUID, root and retained membership before
+issuing that read. Replacing the object at the same key cannot redirect it.
+A missing version or mismatched ownership fails the query. The grant covers
+only the selected metadata table. It does not authorize manifest reads for
+`docs$files` or `docs$manifests`.
+
+A logical Dataset definition does not establish a retained dataset version.
 Publishing a reference-backed Dataset from this cohort requires a
 receipt-backed hold, which is not yet available. Legacy SDK-tag retention for
 Dataset publication, scalar-index construction and materialization is not
@@ -86,6 +121,77 @@ This capability boundary does not qualify a concurrent first enrollment,
 migration of previously acquired holds, already-issued asynchronous writes,
 or physical reclamation.
 
+
+### Managed writes on versioned OSS
+
+Use a JDBC catalog with a canonical `oss://` warehouse and the catalog's
+`native.storage.oss.*` settings. The signed Iceberg writer must cover the
+authenticated tenant and this catalog revision. Create the namespace before
+issuing `CREATE TABLE`. Each subsequent `INSERT` must use the accepted
+parent and preserve the exact OSS versions of the data and metadata objects.
+A later upload to the same key cannot replace a retained object in that
+publication. Keep versioning enabled and retain the referenced versions.
+
+For a managed format version 2 table, run `COMPACT lake.db.docs` with
+Workers authorized for Iceberg compaction. The task reads the object
+versions recorded for the selected snapshot and publishes a replacement
+snapshot. Check the input and output file counts in the SQL result.
+Keep the input versions while any retained snapshot still references them.
+
+The signed writer grants no ordinary Worker scan or metadata-table access
+to the managed OSS warehouse. Reading a registered external OSS snapshot
+requires an independent registration, a separate read grant and its own
+immutable object inventory.
+
+### Automatic retirement of materialized outputs
+
+Automatic retirement of a published Iceberg materialization requires the
+original managed allocation and its single published snapshot. Another tag
+or branch protects the table even when it points at the same snapshot.
+Rolling back to the original snapshot leaves later files outside the
+allocation. The collector retains the table when it sees additional history,
+a different sequence number or separately attached statistics files. Keep
+the output namespace isolated from external writers during retirement.
+
+### Scalar index snapshots on managed S3 tables
+
+For a receipt-backed, delete-free Parquet snapshot, configure
+`indexing.base-path` as a dedicated directory below the same S3 warehouse.
+For example, use `s3://fixture-bucket/warehouse/indexes` with a warehouse
+at `s3://fixture-bucket/warehouse`. The catalog's scoped file service
+rejects local paths and paths outside the warehouse.
+
+A scalar build such as `CREATE INDEX idx_id ON lake.db.docs (id) USING HASH`
+uses the authenticated catalog session and the exact accepted file versions.
+The construction attempt holds the original publication fingerprint and
+physical table identity. It leaves the Iceberg metadata pointer unchanged.
+During automatic refresh, consecutive appends can reuse the original scalar
+artifacts when the SDK proves every parent link and every old file retains
+its exact version and digest. After `COMPACT`, a new build uses the rewritten files. The earlier attempt
+keeps its own hold until its readers drain and the index lifecycle authorizes
+release. Dropping one index does not expire the older table snapshot or
+release another build's hold.
+
+### Index snapshots on ordinary Iceberg tables
+
+An index build keeps its own Iceberg snapshot tag. After `COMPACT`, an
+index on the previous snapshot can still read that snapshot while a new
+generation binds to the rewritten files. Releasing the old generation
+allows a later `expire_snapshots` call to expire that snapshot if no other
+reference protects it.
+
+Keep the tags managed by Pangrova unchanged. For a managed pin the tag
+must identify the original snapshot and carry the full retention period
+set by Pangrova. Discovery, reuse, release and snapshot expiration reject a
+branch in place of that tag, a missing retention setting or a shortened
+lifetime. This mechanism applies to ordinary SDK tables only.
+
+For managed Iceberg on versioned OSS, set `indexing.base-path` to a dedicated
+prefix under the warehouse, for example `oss://my-bucket/warehouse/indexes`.
+A scalar HASH build reads the selected data files and records the original
+object versions of its index files. Keep these versions available across
+Coordinator restarts. A successful build alone does not establish that a
+particular query used the index.
 
 ### Catalog Types
 
@@ -263,11 +369,12 @@ last-update fields are NULL and `spec_id` is zero, matching the Iceberg SDK.
 The same base-table SELECT privilege and row/column policy protections apply to
 both metadata SQL forms.
 
-Equality-delete reads remain unsupported until cross-engine qualification passes.
-Split planning rejects them with the table, snapshot and delete-file identity,
-for both row projections and aggregates. Native split admission also rejects
-unqualified equality deletes and unknown delete types; they cannot silently skip
-filtering or enter the experimental equality reader through a direct split.
+Ordinary scans reject equality deletes unless an independently qualified
+reader covers the selected snapshot and every delete dependency. A registered
+external OSS snapshot can use the signed mixed-delete path for its exact
+data, position-delete and equality-delete versions. Registration alone does
+not grant that access. Unqualified projections and aggregates fail during
+planning. Native admission also rejects unqualified or unknown delete types.
 
 Iceberg v3 deletion-vector reads select the Puffin blob by its referenced data
 file and preserve 64-bit row positions. Native reads the header, fixed tail,

@@ -4,7 +4,6 @@ import org.pangrova.generation.api.enums.GenerationExchangeDistribution;
 
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
-import org.pangrova.generation.codec.execution.GenerationStageGraphCodec;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
 
 import org.junit.jupiter.api.Test;
@@ -17,6 +16,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class GenerationStageGraphTest {
+
+    @Test
+    void onlyOnePageInTheFirstAllocatedTerminalRepresentsThePublishedDataset() {
+        var first = stage(4, 2, GenerationPageKind.RELATIONAL_PARTITION, true);
+        var second = stage(7, 3, GenerationPageKind.RELATIONAL_PARTITION, true);
+        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
+                GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(second, first), List.of(), List.of());
+        assertThat(graph.isRepresentativeOutputPage(4, 0)).isTrue();
+        assertThat(graph.isRepresentativeOutputPage(4, 1)).isFalse();
+        assertThat(graph.isRepresentativeOutputPage(7, 0)).isFalse();
+    }
 
     @Test
     void graphRejectsMalformedDigestsAndCorrectlyHashedNoncanonicalEncoding() {
@@ -69,7 +79,17 @@ class GenerationStageGraphTest {
         assertThat(GenerationStageGraphCodec.decode(GenerationStageGraphCodec.encode(graph), GenerationStageGraphCodec.sha256(graph))).isEqualTo(graph);
         assertThat(graph.stages()).extracting(GenerationStageGraph.StagePlan::stageId).containsExactly(0, 5);
         assertThat(graph.requireStage(5).sourceKeys()).containsExactly("lake.raw.events", "lake.raw.accounts");
-        byte[] corrupt = GenerationStageGraphCodec.encode(graph); corrupt[0] ^= 1;
+        assertThat(new String(GenerationStageGraphCodec.encode(graph), java.nio.charset.StandardCharsets.UTF_8))
+                .doesNotContain("exactSourceReadBytesPerTask");
+        var configured = new GenerationStageGraph(graph.formatVersion(), graph.purpose(),
+                List.of(source.withExactSourceReadBytesPerTask(123_456), terminal), graph.exchanges(), List.of());
+        var configuredBytes = GenerationStageGraphCodec.encode(configured);
+        var restored = GenerationStageGraphCodec.decode(configuredBytes, GenerationStageGraphCodec.sha256(configured));
+        assertThat(restored.requireStage(5).exactSourceReadBytesPerTask()).isEqualTo(123_456);
+        assertThat(restored.requireStage(0).exactSourceReadBytesPerTask()).isZero();
+        assertThat(GenerationStageGraphCodec.sha256(restored)).isNotEqualTo(GenerationStageGraphCodec.sha256(graph));
+        byte[] corrupt = GenerationStageGraphCodec.encode(graph);
+        corrupt[0] ^= 1;
         assertThatThrownBy(() -> GenerationStageGraphCodec.decode(corrupt, GenerationStageGraphCodec.sha256(graph)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("checksum");
         assertThatThrownBy(() -> graph.requireStage(99)).isInstanceOf(IllegalArgumentException.class);

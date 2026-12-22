@@ -41,6 +41,7 @@ final class ShuffleWireRelay implements AutoCloseable {
     volatile boolean pauseReadOutput;
     volatile boolean pauseWriteResponse;
     volatile boolean truncateBeforeReadTerminal;
+    final AtomicBoolean unavailableBeforeNextReadTerminal = new AtomicBoolean();
     volatile boolean corruptWriteCoverage;
     private final Server server;
 
@@ -79,10 +80,15 @@ final class ShuffleWireRelay implements AutoCloseable {
             @Override public void onHeaders(Metadata headers) { downstream.sendHeaders(headers); }
             @Override public void onMessage(Response message) {
                 observe(responses, method, message);
-                if (truncateBeforeReadTerminal && message instanceof ReadBatchResponse frame && frame.hasTerminal()) {
-                    if (done.compareAndSet(false, true)) downstream.close(Status.OK, new Metadata());
-                    client.cancel("wire fault drops the actual terminal frame", null);
-                    return;
+                if (message instanceof ReadBatchResponse frame && frame.hasTerminal()) {
+                    boolean unavailable = frame.getTerminal().hasCertifiedStartSequence()
+                            && unavailableBeforeNextReadTerminal.compareAndSet(true, false);
+                    if (unavailable || truncateBeforeReadTerminal) {
+                        Status status = unavailable ? Status.UNAVAILABLE : Status.OK;
+                        if (done.compareAndSet(false, true)) downstream.close(status, new Metadata());
+                        client.cancel("wire fault drops the actual terminal frame", null);
+                        return;
+                    }
                 }
                 if (((pauseReadOutput && message instanceof ReadBatchResponse)
                         || (pauseWriteResponse && message instanceof WriteBatchResponse))

@@ -21,13 +21,6 @@ public record TypePromotion(
         String targetType,
         String columnName) {
 
-    /**
-     * Legacy constructor without columnName — defaults to empty string.
-     */
-    public TypePromotion(int fieldId, String sourceType, String targetType) {
-        this(fieldId, sourceType, targetType, "");
-    }
-
     public TypePromotion {
         if (sourceType == null || sourceType.isBlank()) {
             throw new IllegalArgumentException("sourceType must not be null or blank");

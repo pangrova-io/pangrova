@@ -6,6 +6,8 @@ import net.jqwik.api.Property;
 import net.jqwik.api.constraints.IntRange;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.execution.authority.StageExecutionContext;
+import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.execution.task.StageDispatchRecord;
 import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCanceller;
 import org.pangrova.coordinator.query.execution.dispatch.shuffle.UnavailableExternalShuffleLifecycle;
 import org.pangrova.coordinator.query.stage.StageDAG;
@@ -42,6 +44,30 @@ class DAGLifecycleCancellationTest {
 
             assertThat(outcomes).containsExactly(true, true);
             lifecycle.clearQuery(state.queryId());
+        }
+    }
+
+    @Test
+    void retiringComputeKeepsTheOriginalQueryTerminalObserversForTheResult() {
+        try (var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING)) {
+            var lifecycle = lifecycle(remote);
+            var compute = state();
+            lifecycle.registerQuery(compute.queryId(), compute.dag(), null);
+            lifecycle.registerLiveExecution(compute);
+            var outcomes = new CopyOnWriteArrayList<Boolean>();
+            lifecycle.onQueryTerminal(compute.queryId(), outcomes::add);
+
+            assertThat(lifecycle.retireRecoveredCompute(compute)).isTrue();
+            compute.completion().complete(null);
+            assertThat(lifecycle.liveExecution(compute.queryId())).isNull();
+            assertThat(outcomes).isEmpty();
+
+            var result = compute.dag().withStages(compute.queryId());
+            lifecycle.registerQuery(compute.queryId(), result, null);
+            assertThat(lifecycle.retireRecoveredCompute(compute)).isFalse();
+            lifecycle.completeDurable(compute.queryId(), result, new CompletableFuture<>());
+            assertThat(outcomes).containsExactly(true);
+            lifecycle.clearQuery(compute.queryId());
         }
     }
 
@@ -204,6 +230,45 @@ class DAGLifecycleCancellationTest {
             state.completion().completeExceptionally(failure);
             lifecycle.clearQuery(state.queryId());
             assertThatThrownBy(state.completion()::join).hasCause(failure);
+        }
+    }
+
+    @Test
+    void failedWorkerCancellationCannotKeepTheOriginalDagInstalled() {
+        try (var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING)) {
+            var cleanup = new IllegalStateException("First Worker cancel could not start");
+            var laterFailure = new IllegalStateException("Later Worker cancel could not start");
+            var attempted = new CopyOnWriteArrayList<String>();
+            var canceller = new DispatchCanceller(new CoordinatorTaskTracker(), (query, task, host, port) -> {
+                attempted.add(task);
+                if (task.equals("original-task")) throw cleanup;
+                if (task.equals("third-task")) throw laterFailure;
+            });
+            var lifecycle = new DAGLifecycleController(remote, canceller,
+                    UnavailableExternalShuffleLifecycle.INSTANCE, null, List.of());
+            var state = state();
+            lifecycle.registerQuery(state.queryId(), state.dag(), null);
+            var outcome = new CompletableFuture<Boolean>();
+            lifecycle.onQueryTerminal(state.queryId(), outcome::complete);
+            var retained = new StageDispatchRecord(0, new DispatchResult("localhost", "original-task", null),
+                    10000, 10001);
+            var surviving = new StageDispatchRecord(0, new DispatchResult("localhost", "second-task", null),
+                    10002, 10003);
+            var later = new StageDispatchRecord(0, new DispatchResult("localhost", "third-task", null),
+                    10004, 10005);
+            var original = new IllegalArgumentException("Could not restore original stage");
+            DurableDAGControl.completeFailure(state.completion(), original, () -> lifecycle.failDispatch(
+                    state.queryId(), state.dag(), state.cancelled(), List.of(retained, surviving, later)));
+            assertThatThrownBy(state.completion()::join).hasCause(original);
+            assertThat(original.getSuppressed()).containsExactly(cleanup);
+            assertThat(cleanup.getSuppressed()).containsExactly(laterFailure);
+            assertThat(attempted).containsExactly("original-task", "second-task", "third-task");
+            assertThat(outcome).isDone();
+            assertThat(outcome.join()).isFalse();
+            assertThat(lifecycle.owns(state.queryId(), state.dag())).isFalse();
+            var replacement = state();
+            lifecycle.registerQuery(state.queryId(), replacement.dag(), null);
+            assertThat(lifecycle.owns(state.queryId(), replacement.dag())).isTrue();
         }
     }
 

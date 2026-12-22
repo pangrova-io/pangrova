@@ -14,6 +14,7 @@ service ShuffleService {
   rpc CommitProducerAttempt(CommitProducerAttemptRequest)
       returns (CommitProducerAttemptResponse);
   rpc FinalizeShuffle(FinalizeShuffleRequest) returns (FinalizeShuffleResponse);
+  rpc ObserveFinalizedShuffle(ObserveFinalizedShuffleRequest) returns (FinalizeShuffleResponse);
   rpc ReadPartition(ReadPartitionRequest) returns (stream ReadBatchResponse);
   rpc Cleanup(CleanupRequest) returns (CleanupResponse);
   rpc RenewAccess(RenewAccessRequest) returns (RenewAccessResponse);
@@ -138,6 +139,20 @@ message FinalizeShuffleRequest {
   uint32 expected_producer_partitions = 4;
   pangrova.protocol.v2.Checksum expected_producer_set_checksum = 5;
   pangrova.protocol.v2.ShuffleAccessCapability access_capability = 6;
+}
+
+// Coordinator mTLS only. Observe sealed metadata without registering an allocation,
+// changing the owner, extending a lease, finalizing pending work, or minting a capability.
+message ObserveFinalizedShuffleRequest {
+  string query_id = 1;
+  string shuffle_id = 2;
+  int32 producer_stage_id = 3;
+  uint64 plan_epoch = 4;
+  uint32 expected_partitions = 5;
+  uint32 expected_producer_partitions = 6;
+  pangrova.protocol.v2.Checksum expected_producer_set_checksum = 7;
+  pangrova.protocol.v2.ExecutionOwnerIdentity original_owner = 8;
+  pangrova.protocol.v2.ExecutionOwnerIdentity observing_owner = 9;
 }
 
 message PartitionFinalizationSummary {

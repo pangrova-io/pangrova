@@ -5,6 +5,8 @@ import org.apache.iceberg.io.SeekableInputStream;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.filesystem.api.object.ExactObjectRangeWindow;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 
@@ -14,7 +16,7 @@ import java.util.Objects;
 
 /** Exact shared-filesystem historical range adapter; both private SDK views use the same stream contract. */
 final class IcebergExactInputFile implements InputFile {
-    static final int MAX_WINDOW_BYTES = 8 * 1024 * 1024;
+    static final int MAX_WINDOW_BYTES = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
     private static final int MAX_STREAMS = 256;
     private static final long MAX_TOTAL_WINDOW_BYTES = 64L * 1024 * 1024;
 
@@ -32,9 +34,11 @@ final class IcebergExactInputFile implements InputFile {
     private final ObjectStoreAccessor accessor;
     private final int windowBytes;
     private final LeaseSource leases;
+    private final Runnable readCheckpoint;
 
     IcebergExactInputFile(String path, String relative, ExactObjectRevision revision,
-            ObjectLocation location, ObjectStoreAccessor accessor, int windowBytes, LeaseSource leases) {
+            ObjectLocation location, ObjectStoreAccessor accessor, int windowBytes, LeaseSource leases,
+            Runnable readCheckpoint) {
         this.path = path;
         this.relative = relative;
         this.revision = revision;
@@ -42,6 +46,7 @@ final class IcebergExactInputFile implements InputFile {
         this.accessor = accessor;
         this.windowBytes = windowBytes;
         this.leases = leases;
+        this.readCheckpoint = Objects.requireNonNull(readCheckpoint);
     }
 
     interface Lease extends AutoCloseable {
@@ -50,13 +55,16 @@ final class IcebergExactInputFile implements InputFile {
 
     interface LeaseSource {
         Lease retainRead();
+        default void chargeRange(String uri, long bytes) throws IOException { }
     }
 
     @Override public long getLength() { return revision.sizeBytes(); }
     @Override public String location() { return path; }
 
     private void verify() {
+        readCheckpoint.run();
         var stat = accessor.statRevision(location, revision);
+        readCheckpoint.run();
         if (!relative.equals(stat.path()) || !revision.versionId().equals(stat.immutableVersionId())
                 || stat.size() != revision.sizeBytes()) {
             throw new IllegalStateException("Retained Iceberg object revision differs from its admission");
@@ -92,10 +100,12 @@ final class IcebergExactInputFile implements InputFile {
         private final ExactObjectRevision revision;
         private final Lease lease;
         private byte[] window;
+        private ExactObjectRangeWindow response;
         private long position;
         private long windowStart = -1;
         private int windowSize;
         private boolean closed;
+        private boolean released;
 
         private RetainedStream(ExactObjectRevision revision, Lease lease) {
             this.revision = revision;
@@ -112,24 +122,37 @@ final class IcebergExactInputFile implements InputFile {
         }
 
         private void ensureWindow() throws IOException {
-            if (containsPosition()) return;
-            int count = (int) Math.min(window.length, revision.sizeBytes() - position);
-            // A bounded window becomes readable only after the exact response
-            // and its transport close have both completed successfully.
-            try (var source = accessor.openRevisionRange(location, revision, position, count)) {
-                int offset = 0;
-                while (offset < count) {
-                    int read = source.read(window, offset, count - offset);
-                    if (read <= 0 || read > count - offset) throw new EOFException("Truncated Iceberg retained range");
-                    offset += read;
+            try {
+                // This is the local task stop/deadline check, not a remote
+                // authority lookup. It also applies to seeks within a filled window.
+                readCheckpoint.run();
+                if (containsPosition()) return;
+                int count = (int) Math.min(window.length, revision.sizeBytes() - position);
+                leases.chargeRange(path, count);
+                readCheckpoint.run();
+                response = ExactObjectRangeWindow.open(accessor, location, revision, position, count);
+                response.readFully(window, 0, count, readCheckpoint);
+                try {
+                    closeResponse();
+                } catch (IOException | RuntimeException | Error failure) {
+                    // Retain the original response and lease for an explicit close.
+                    closed = true;
+                    window = null;
+                    throw failure;
                 }
-                if (source.read() != -1) throw new IOException("Iceberg retained range exceeded its byte window");
+                readCheckpoint.run();
+                windowStart = position;
+                windowSize = count;
             } catch (IOException | RuntimeException | Error failure) {
-                close();
+                if (!closed) {
+                    try {
+                        close();
+                    } catch (IOException | RuntimeException | Error cleanup) {
+                        if (cleanup != failure) failure.addSuppressed(cleanup);
+                    }
+                }
                 throw failure;
             }
-            windowStart = position;
-            windowSize = count;
         }
 
         @Override
@@ -185,13 +208,21 @@ final class IcebergExactInputFile implements InputFile {
             return containsPosition() ? windowSize - (int) (position - windowStart) : 0;
         }
 
-        @Override
-        public synchronized void close() {
-            if (!closed) {
-                closed = true;
-                window = null;
-                lease.close();
+        private void closeResponse() throws IOException {
+            if (response != null) {
+                response.close();
+                response = null;
             }
+        }
+
+        @Override
+        public synchronized void close() throws IOException {
+            if (released) return;
+            closed = true;
+            window = null;
+            closeResponse();
+            lease.close();
+            released = true;
         }
     }
 }

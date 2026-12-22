@@ -242,7 +242,10 @@ class SelectRelationSdkIntegrationTest {
                 new RowLevelSecurityFilter(new EmptyRowPolicyStore()),
                 new ColumnMaskingProcessor(new InMemoryEnrichedColumnMaskStore()));
         var actor = new QuerySession(query.authority().queryId(), Map.of("catalog", "lake", "schema", "db"),
-                identity, "component-tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture())
+                identity, "component-tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withQueryAuthority(query.authority());
         var security = new SecurityPolicyApplier(new SqlCompiler(), new AccessControlEnforcer(authority),
                 new ColumnMaskApplier(authority), new RowFilterApplier(authority));

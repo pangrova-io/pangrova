@@ -5,7 +5,10 @@ description: "Open-addressing hash index for fast equality lookups"
 
 # HASH Index
 
-The JVM HASH artifact uses an open-addressing hash table for equality membership. It is not a constant-time SQL latency or direct-row access guarantee; the current Native hint path does not consume HASH.
+The builder stores key fingerprints in an open-addressing hash table.
+For an equality or `IN` predicate on strings, integers or booleans, a Worker
+can exclude a whole file when every requested fingerprint is absent.
+A match or collision keeps the file for ordinary SQL evaluation.
 
 ## When to Use
 
@@ -25,7 +28,7 @@ USING HASH;
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `hash.load_factor` | `0.7` | Hash table load factor target |
+| `hash.load_factor` | `0.7` | Load factor from 0.0625 through 1, inclusive. The initial 16 slots must admit at least one entry. |
 
 ## Query Behavior
 

@@ -20,9 +20,11 @@ import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSystemTable;
 import org.pangrova.connector.api.metadata.SnapshotReference;
 import org.pangrova.connector.api.enums.ConditionalBranchDropResult;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -102,6 +104,16 @@ class BranchTtlCleanupTaskLeaderGateTest {
     }
 
     @Test
+    void doesNotResolveMetadataUnderAnInvisibleCatalog() {
+        var metadata = createMetadata();
+        var registry = createCatalogRegistry(metadata, java.util.Set.of("other"));
+        cleanupTask = new BranchTtlCleanupTask(registry);
+        assertThat(cleanupTask.runCleanup().tablesScanned()).isZero();
+        assertThat(metadata.lookups).isZero();
+        assertThat(metadata.droppedBranches).isEmpty();
+    }
+
+    @Test
     @DisplayName("default constructor (no scanInterval) always runs cleanup")
     void defaultConstructor_alwaysRunsCleanup() {
         var metadata = createMetadata();
@@ -150,12 +162,20 @@ class BranchTtlCleanupTaskLeaderGateTest {
     }
 
     private static CatalogRegistry createCatalogRegistry(InMemoryMetadata metadata) {
+        return createCatalogRegistry(metadata, java.util.Set.of());
+    }
+
+    private static CatalogRegistry createCatalogRegistry(InMemoryMetadata metadata, java.util.Set<String> tenants) {
         Connector connector = new MetadataOnlyConnector(metadata);
         ConnectorHandleFactory chf = desc -> new ConnectorCatalogHandle(desc, connector);
-        var registry = new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments(), chf, null, null);
+        var registry = new CatalogRegistry(memoryTableStores(), new CatalogDeployments(), chf, null, null);
         registry.register(new CatalogDescriptor(
                 "test_catalog", CatalogType.CONNECTOR, "test",
-                CatalogState.ACTIVE, Map.of(), null, null));
+                CatalogState.ACTIVE, Map.of(), null, tenants));
+        for (var table : metadata.tables) {
+            registry.tableControl().registrations().registerCreated("test_catalog", table.schema(), table.table(),
+                    "owner", Optional.of(metadata.identity), Optional.empty()).orElseThrow();
+        }
         return registry;
     }
 
@@ -201,7 +221,16 @@ class BranchTtlCleanupTaskLeaderGateTest {
         }
 
         @Override
+        public Optional<TableIdentity> getTableIdentity(ConnectorSession session, ConnectorTableHandle handle) {
+            return Optional.of(identity);
+        }
+
+        private final TableIdentity identity = new TableIdentity("ICEBERG", "registered", "file:/managed", "schema");
+        private int lookups;
+
+        @Override
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
+            lookups++;
             return tables.stream()
                     .filter(t -> t.schema.equals(tableName.schema()) && t.table.equals(tableName.table()))
                     .findFirst()
@@ -215,8 +244,7 @@ class BranchTtlCleanupTaskLeaderGateTest {
             return tables.stream()
                     .filter(t -> t.schema.equals(h.schema()) && t.table.equals(h.table()))
                     .findFirst()
-                    .map(t -> new ConnectorTableMetadata(
-                            new SchemaTableName(t.schema, t.table), List.of(), t.properties))
+                    .map(t -> new ConnectorTableMetadata(new SchemaTableName(t.schema, t.table), List.of(), List.of(), t.properties))
                     .orElseThrow();
         }
 
@@ -243,6 +271,19 @@ class BranchTtlCleanupTaskLeaderGateTest {
                     .filter(t -> schemaName.isEmpty() || schemaName.get().equals(t.schema))
                     .map(t -> new SchemaTableName(t.schema, t.table))
                     .toList();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
 
         @Override
@@ -292,15 +333,19 @@ class BranchTtlCleanupTaskLeaderGateTest {
 
     private record TestTableHandle(String schema, String table) implements ConnectorTableHandle {}
 
-    private static final class EmptyCatalogDeployments implements CatalogDeploymentRepository {
+    private static final class CatalogDeployments implements CatalogDeploymentRepository {
         @Override
         public java.util.Optional<org.pangrova.metadata.api.catalog.CatalogDescriptor>
                 findCatalogDescriptorRevision(String name, String incarnationId, long revision) {
             throw new UnsupportedOperationException("This fixture does not store deployment history");
         }
 
-        @Override public void saveCatalogDescriptor(CatalogDescriptor d) {}
-        @Override public Optional<CatalogDescriptor> getCatalogDescriptor(String n) { return Optional.empty(); }
+        private CatalogDescriptor saved;
+
+        @Override public void saveCatalogDescriptor(CatalogDescriptor d) { saved = d; }
+        @Override public Optional<CatalogDescriptor> getCatalogDescriptor(String n) {
+            return Optional.ofNullable(saved).filter(value -> value.name().equals(n));
+        }
         @Override public boolean deleteCatalogDescriptor(CatalogDeploymentIdentity expected) { throw new UnsupportedOperationException("Read-only catalog fixture"); }
         @Override public List<CatalogDescriptor> listAllCatalogDescriptors() { return List.of(); }
 

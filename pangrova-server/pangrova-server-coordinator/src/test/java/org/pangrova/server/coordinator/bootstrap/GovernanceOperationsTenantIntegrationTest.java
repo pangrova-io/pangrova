@@ -340,7 +340,7 @@ class GovernanceOperationsTenantIntegrationTest extends org.pangrova.server.coor
                 ruleStore, new UnconfiguredQualityRuleExecutor(), alerter);
         CronScheduler scheduler = new CronScheduler(handler);
         return new GovernanceContext(new GovernanceDeps(
-                emitter, handler, null, scheduler, ruleStore, new org.pangrova.governance.runtime.classification.ColumnTagService(
+                emitter, handler, null, scheduler, new org.pangrova.governance.runtime.classification.ColumnTagService(
                         table -> tagTableIdentities.computeIfAbsent(table, ignored -> java.util.UUID.randomUUID()))));
     }
 

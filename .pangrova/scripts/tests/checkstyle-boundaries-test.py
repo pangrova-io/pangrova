@@ -3,18 +3,63 @@
 
 from copy import deepcopy
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ET.parse(ROOT / 'config/checkstyle/checkstyle.xml')
+SUPPRESSIONS = ROOT / 'config/checkstyle/suppressions.xml'
 POM = ET.parse(ROOT / 'pom.xml')
 NS = {'m': 'http://maven.apache.org/POM/4.0.0'}
 PROPERTIES = POM.find('m:properties', NS)
 PLUGIN_VERSION = PROPERTIES.find('m:maven-checkstyle-plugin.version', NS).text
 CHECKSTYLE_GOAL = f'org.apache.maven.plugins:maven-checkstyle-plugin:{PLUGIN_VERSION}:check'
 ENGINE_VERSION = PROPERTIES.find('m:checkstyle.version', NS).text
+
+# Exemptions that only ever match build output. They cannot be resolved against
+# tracked sources because generated code is never committed.
+BUILD_OUTPUT_PATTERNS = ('target/generated-sources', 'target/generated-test-sources', '.pb.java$')
+
+
+def tracked_java_sources():
+    listing = subprocess.run(['git', 'ls-files', '-z', '*.java'], cwd=ROOT,
+                             capture_output=True, text=True)
+    if listing.returncode == 0 and listing.stdout:
+        return [ROOT / name for name in listing.stdout.split('\0') if name]
+    return [path for path in ROOT.rglob('*.java') if 'target' not in path.parts
+            and '.git' not in path.parts]
+
+
+def check_suppression_ledger():
+    """Every declared exemption must still reach a real source and a configured check.
+
+    A files= pattern whose class was renamed or deleted stops suppressing anything while
+    still reading as an approved exception, and a check name missing from checkstyle.xml is
+    an invisible no-op. Both make the ledger claim coverage it no longer provides.
+    """
+    sources = tracked_java_sources()
+    declared = {module.get('name') for module in CONFIG.iter('module')}
+    declared |= {property_.get('value') for property_ in CONFIG.iter('property')
+                 if property_.get('name') == 'id'}
+    entries = [element for element in
+               ET.parse(SUPPRESSIONS).getroot().findall('suppress')
+               if element.get('files')]
+    assert entries, 'suppressions.xml declares no file-scoped exemptions'
+    for entry in entries:
+        pattern = entry.get('files')
+        checks = entry.get('checks', '')
+        unknown = [name for name in checks.split('|')
+                   if name and name != '.*' and name not in declared]
+        assert not unknown, f'checks={checks} is not configured in checkstyle.xml: {unknown}'
+        literal = pattern.replace('\\', '').replace('[', '').replace(']', '')
+        if any(marker in literal for marker in BUILD_OUTPUT_PATTERNS):
+            continue
+        matcher = re.compile(pattern)
+        assert any(matcher.search(str(path)) for path in sources), \
+            f'suppression pattern matches no tracked source: {pattern} (checks={checks})'
+    return len(entries)
 
 
 def method_source(name, length):
@@ -42,6 +87,7 @@ def nested_source(name, statement, depth):
 
 
 def main():
+    entries = check_suppression_ledger()
     checker = ET.Element('module', name='Checker')
     checker.append(deepcopy(CONFIG.find('./module[@name="FileLength"]')))
     walker = ET.SubElement(checker, 'module', name='TreeWalker')
@@ -178,6 +224,7 @@ def main():
         assert len(remaining) == sum(check in warnings for check in expected.values()), remaining
         assert all(error.get('severity') == 'warning' for error in remaining), remaining
         print('PASS: code boundaries and malformed Javadoc block; warnings-only build passes.')
+        print(f'PASS: {entries} file-scoped exemptions each reach a tracked source and a configured check.')
 
 
 if __name__ == '__main__':

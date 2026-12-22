@@ -26,8 +26,7 @@ class PangrovaWorkerMainTest {
         ClassLoader loader = PangrovaWorkerMain.class.getClassLoader();
         for (String absent : java.util.List.of(
                 "org.pangrova.operations.recovery.RecoveryPlaybook",
-                "org.pangrova.operations.scaling.AutoScalingController",
-                "org.pangrova.operations.upgrade.RollingUpgradeController")) {
+                "org.pangrova.operations.diagnostics.JvmDiagnostics")) {
             assertThatThrownBy(() -> Class.forName(absent, false, loader))
                     .as("Worker role must not carry Coordinator policy %s", absent)
                     .isInstanceOf(ClassNotFoundException.class);

@@ -24,7 +24,7 @@ import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
 import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
-import org.pangrova.indexing.api.data.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -111,7 +111,7 @@ class IndexSchemaMaintenanceIntegrationTest {
             var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null,
                     new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, true, 2), null));
             var providers = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
                     new IndexStorageManager(), serializer, new JdbcIndexBuildClaimRepository(dataSource),
                     new MetadataBackedGenerationChecker(indexes),
@@ -214,19 +214,19 @@ class IndexSchemaMaintenanceIntegrationTest {
                 fenced.indexId(), fenced.generation() + 1, target)).isEmpty();
         assertThat(indexes.beginIndexGeneration(fenced.indexId(), fenced.generation() + 1, target,
                 Instant.now(), fenced.updatedAt(), fenced.state(), fenced.generation())).isFalse();
-        assertThat(indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items", List.of("value"), false))
+        assertThat(indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items", target, List.of("value")))
                 .isEmpty();
     }
 
     private static void create(IndexDdlContext context) {
-        try (var executor = new IndexDdlExecutor(context, null, null)) {
+        try (var executor = new IndexDdlExecutor(context, null)) {
             executor.executeCreateIndex(new CreateIndexStatement(INDEX_NAME, SQL_TABLE,
                     List.of("value"), "BTREE", false, Map.of(), true), session());
         }
     }
 
     private static void rebuild(IndexDdlContext context) {
-        try (var executor = new IndexDdlExecutor(context, null, null)) {
+        try (var executor = new IndexDdlExecutor(context, null)) {
             executor.executeAlterIndex(new AlterIndexStatement(INDEX_NAME, SQL_TABLE), session());
         }
     }
@@ -234,7 +234,10 @@ class IndexSchemaMaintenanceIntegrationTest {
     private static QuerySession session() {
         return new QuerySession("schema-maintenance-query", Map.of(),
                 new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT,
-                Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static IndexDescriptor onlyIndex(JdbcIndexMetadataStore indexes) {

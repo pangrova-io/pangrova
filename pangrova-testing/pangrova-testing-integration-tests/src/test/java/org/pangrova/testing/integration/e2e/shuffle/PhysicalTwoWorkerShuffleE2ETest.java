@@ -915,7 +915,7 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                 assertThat(read.getFailedCalls()).isZero();
                 assertThat(profileReads).containsEntry(report.getAttempt().getTaskId(),
                         new ObjectReads(read.getRequestedBytes(), read.getReturnedBytes(), read.getPayloadCalls(),
-                                read.getMetadataCalls(), read.getFailedCalls(), 0, 0, 0));
+                                read.getMetadataCalls(), read.getFailedCalls(), 0, 0, 0, 0, 0));
                 assertThat(read.getS3SdkAttempts()).isZero();
                 assertThat(read.getS3SdkRetries()).isZero();
                 assertThat(read.getS3ResponseBodyBytes()).isZero();

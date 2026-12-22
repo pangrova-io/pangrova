@@ -229,7 +229,8 @@ class IcebergFileReadSelectorTest {
             assertThat(((RowType) partition.parameterizedType()).fields().stream().map(f -> f.name()))
                     .containsExactly("new_id", "id_bucket");
             var split = DataSplit.parseFrom(new IcebergFileTableSplit(
-                    selected, selected.manifests().get(0)).toDataSplit().toByteArray());
+                    "ice", selected, selected.manifests().get(0)).toDataSplit().toByteArray());
+            assertThat(split.getSourceId()).isEqualTo("ice." + selected.baseTable().schemaName() + "." + selected.tableName());
             var system = DataSplitProtoCodec.fileDetail(split).getSystemTable();
             assertThat(system.getIcebergChildSpecId()).isEqualTo(spec.specId());
             assertThat(system.getIcebergPartitionSpecsList()).hasSize(2);

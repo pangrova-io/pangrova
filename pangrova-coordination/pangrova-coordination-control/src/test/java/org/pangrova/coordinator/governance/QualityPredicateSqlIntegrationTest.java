@@ -61,12 +61,12 @@ class QualityPredicateSqlIntegrationTest extends ContainerTestBase {
                 long total = result.getLong("total_rows");
                 long failed = result.getLong("failed_rows");
                 assertThat(result.next()).isFalse();
-                return new QualityQueryResult(total, failed, List.of());
+                return new QualityQueryResult(total, failed, List.of(), java.util.Map.of());
             }
             while (result.next()) {
                 samples.add(List.of(String.valueOf(result.getObject(1)), String.valueOf(result.getObject(2))));
             }
-            return new QualityQueryResult(0, 0, samples);
+            return new QualityQueryResult(samples.size(), samples.size(), samples, java.util.Map.of());
         } catch (SQLException failure) {
             throw new GovernanceQueryException(sql, "Actual PostgreSQL quality query failed", failure);
         }

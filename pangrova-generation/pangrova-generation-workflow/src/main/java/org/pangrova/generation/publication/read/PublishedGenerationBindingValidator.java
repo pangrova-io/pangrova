@@ -6,9 +6,11 @@ import org.pangrova.generation.api.output.GenerationOutputRole;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.generation.codec.format.BuiltInGenerationOutputFormats;
+import org.pangrova.generation.codec.format.GenerationOutputWireCodec;
 import org.pangrova.generation.api.output.GenerationOutputFormat;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.ArtifactObject;
@@ -45,6 +47,12 @@ final class PublishedGenerationBindingValidator {
 
     static void validateWriteTemplate(
             GenerationManifest manifest, ArtifactWriteBinding output) {
+        if ((GenerationOutputTypeIds.TEXT_INDEX.equals(manifest.artifactType())
+                || GenerationOutputTypeIds.VECTOR_INDEX.equals(manifest.artifactType()))
+                && manifest.executionKind() != org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD) {
+            throw new IllegalArgumentException("Native index output requires the original background BUILD task");
+        }
+
         if (!writeIdentityMatches(manifest, output)
                 || !writeExecutionMatches(manifest, output)
                 || !dependenciesMatch(manifest, output)
@@ -279,31 +287,7 @@ final class PublishedGenerationBindingValidator {
     }
 
     static ArtifactObject toProtocolObject(GenerationOutput output) {
-        return ArtifactObject.newBuilder()
-                .setObjectId(output.objectId())
-                .setOpaqueUri(output.opaqueUri())
-                .setSizeBytes(output.sizeBytes())
-                .setChecksum(sha256(output.checksumSha256()))
-                .setEncryptionKeyRef(output.encryptionKeyRef())
-                .setS3VersionId(output.wireS3VersionId())
-                .setObjectRole(output.objectRole())
-                .setSourceObjectId(output.sourceObjectId())
-                .setRowCount(output.rowCount())
-                .setOrdinal(output.ordinal())
-                .setScope(protocolScope(output.scope()))
-                .build();
-    }
-
-    private static org.pangrova.protocol.v2.ArtifactObjectScope protocolScope(
-            GenerationOutputScope scope) {
-        return switch (scope) {
-            case SOURCE_OBJECT -> org.pangrova.protocol.v2.ArtifactObjectScope
-                    .ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT;
-            case WORK_UNIT -> org.pangrova.protocol.v2.ArtifactObjectScope
-                    .ARTIFACT_OBJECT_SCOPE_WORK_UNIT;
-            case GENERATION -> org.pangrova.protocol.v2.ArtifactObjectScope
-                    .ARTIFACT_OBJECT_SCOPE_GENERATION;
-        };
+        return GenerationOutputWireCodec.encode(output);
     }
 
     static Checksum sha256(String hexadecimal) {

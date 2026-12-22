@@ -21,6 +21,7 @@ import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService;
+import org.pangrova.coordinator.indexing.ddl.NativeIndexOutputFixture;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
@@ -114,8 +115,8 @@ class NativeHistoricalIndexBuildIntegrationTest {
             try {
                 var resolver = new ConnectorAccessorResolver(registry);
                 var service = new DurableIndexBuildService(jobs, indexes, registry,
-                        directory.resolve("artifacts").toUri().toString(),
-                        session -> resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> resolver.forSession(session).resolveSnapshotPinProvider(), NativeIndexOutputFixture::admit);
                 var session = historicalSession();
                 String jobId = service.submit(retained, TABLE, session, admittedAttempt);
                 assertThat(jobs.findJob(TENANT, jobId)).hasValueSatisfying(job -> {
@@ -191,8 +192,8 @@ class NativeHistoricalIndexBuildIntegrationTest {
             try {
                 var resolver = new ConnectorAccessorResolver(registry);
                 var service = new DurableIndexBuildService(jobs, indexes, registry,
-                        directory.resolve("artifacts").toUri().toString(),
-                        session -> resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> resolver.forSession(session).resolveSnapshotPinProvider(), NativeIndexOutputFixture::admit);
                 var session = historicalSession();
                 String jobId = service.submit(historical, TABLE, session, attempt);
                 assertThat(jobs.findJob(TENANT, jobId)).hasValueSatisfying(job -> {
@@ -261,7 +262,10 @@ class NativeHistoricalIndexBuildIntegrationTest {
     private static QuerySession historicalSession() {
         var user = new UserIdentity("builder", Set.of(), Map.of("tenant_id", TENANT), Instant.EPOCH);
         return new QuerySession("native-historical-query", Map.of(), user, TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static DataFile file(Table table, String label, String text) throws Exception {

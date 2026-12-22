@@ -7,7 +7,7 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.planner.metadata.catalog.PlanningReadBindingResolver;
-import org.pangrova.planner.metadata.catalog.PlanningIncrementalSelectors;
+import org.pangrova.planner.incrementalquery.PlanningIncrementalSelectors;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
@@ -101,6 +101,47 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
                     .hasStackTraceContaining("format identity");
             assertThat(registry.tableControl().findById(record.tableId()).orElseThrow().state())
                     .isEqualTo(org.pangrova.table.api.enums.TableControlState.QUARANTINED);
+        }
+    }
+
+    @Test
+    void admittedWriteDefinitionIsAvailableButCannotAuthorizeAReadAfterReplacement() throws Exception {
+        try (var fixture = new ReadBindingSdkFixture(warehouse)) {
+            String name = "write_target";
+            var original = fixture.create(name);
+            ReadBindingSdkFixture.write(original, 1);
+            var registry = fixture.bootstrap.catalogRegistry();
+            var identity = new QualifiedTableName("bound", "db", name);
+            var metadata = registry.getCatalog("bound").getMetadata(fixture.session);
+            var handle = metadata.getTableHandle(fixture.session, new SchemaTableName("db", name));
+            registry.tableControl().registrations().adopt("bound", "db", name, "reader",
+                    metadata.getTableIdentity(fixture.session, handle), metadata.observeVersion(fixture.session, handle));
+            var tracker = new org.pangrova.coordinator.task.CoordinatorTaskTracker();
+            var state = new org.pangrova.query.lifecycle.QueryStateMachine();
+            String query = fixture.context.queryId();
+            var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(query));
+            state.retainJournalOwnership();
+            try {
+                state.bindOriginalInputDefinition(new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
+                        query, "tenant", identity));
+                var session = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
+                        fixture.context.withQueryAuthority(authority));
+                var owner = new PlanningReadBindingResolver(registry, session);
+                var root = new MetadataSchemaBuilder(fixture.bootstrap.metadataService(), registry)
+                        .buildRootSchema(session, owner).plus();
+                var table = (MetadataResolvedTable) root.getSubSchema("bound").getSubSchema("db").getTable(name);
+                assertThat(table.getRowType(new JavaTypeFactoryImpl()).getFieldNames()).containsExactly("id");
+                assertThat(table.getStatistic().getRowCount()).isNull();
+                fixture.sdk.dropTable(Identifier.create("db", name), false);
+                ReadBindingSdkFixture.write(fixture.create(name), 2);
+                assertThatThrownBy(() -> table.unwrap(ConnectorReadSelection.class))
+                        .hasStackTraceContaining("format identity");
+            } finally {
+                state.tryTransition(org.pangrova.query.api.enums.QueryState.CANCELLED);
+                tracker.sealQueryIssuance(query);
+                authority.cleanupMetadata().requireSuccess();
+                tracker.retireQueryIssuance(query);
+            }
         }
     }
 
@@ -367,9 +408,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
             var second = new PlanningReadBindingResolver(fixture.bootstrap.catalogRegistry(), fixture.session)
                     .resolve("bound", "db", "conflict").orElseThrow();
             assertThat(first.snapshotId()).isNotEqualTo(second.snapshotId());
-            var sources = java.util.stream.Stream.of(first, second).map(binding -> new org.pangrova.planner.analysis.SplitSourceDescriptor(
-                    "bound", "db", "conflict", org.pangrova.connector.api.metadata.Constraint.EMPTY,
-                    binding.declaration().metadata().columns(), java.util.Optional.of(binding))).toList();
+            var sources = java.util.stream.Stream.of(first, second).map(binding -> new org.pangrova.planner.analysis.SplitSourceDescriptor(org.pangrova.planner.metadata.catalog.PlanningRelationAuthority.physical(new org.pangrova.connector.api.metadata.table.QualifiedTableName("bound", "db", "conflict")), org.pangrova.connector.api.metadata.Constraint.EMPTY, binding.declaration().metadata().columns(), java.util.Optional.of(binding))).toList();
             assertThatThrownBy(() -> org.pangrova.coordinator.query.execution.split.SplitFetcher.fetchRawConnectorSplits(
                     sources, fixture.bootstrap.catalogRegistry(), Map.of(), List.of("id"), fixture.context,
                     org.pangrova.connector.api.enums.FileGranularity.WHOLE_OBJECT))

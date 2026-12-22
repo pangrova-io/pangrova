@@ -28,6 +28,12 @@ public final class DeferredPolicyReader {
         this.current = Objects.requireNonNull(current, "current");
     }
 
+    /** Restore only durable subject facts through the original deferred security owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public static org.pangrova.security.api.identity.UserIdentity restorePrincipal(String principal, String tenant) {
+        return DeferredSubjectContext.fromPrincipal(principal, tenant);
+    }
+
     public PolicySnapshot observe(Connection connection, String principal, Set<String> roles,
                                   TablePermission permission) throws SQLException {
         return observe(connection, principal, roles, permission,
@@ -39,7 +45,7 @@ public final class DeferredPolicyReader {
             TablePermission permission, RowReader rows, MaskProjection projection) throws SQLException {
         // The principal is the persisted authenticated subject, not a maintenance identity.
         // Groups and ephemeral authentication attributes are deliberately not reconstructed.
-        var subject = DeferredSubjectContext.fromPrincipal(principal, null);
+        var subject = restorePrincipal(principal, null);
         var policies = rows.read();
         policies.stream().filter(policy -> policy.appliesTo(roles))
                 .forEach(policy -> DeferredSubjectContext.requireStable(subject, policy.filterExpression()));

@@ -4,23 +4,23 @@ updates:
     directory: "/website"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     groups:
       docusaurus:
         patterns:
           - "@docusaurus/*"
 
   - package-ecosystem: "cargo"
-    directory: "/pangrova-worker-native/lance-ffi"
+    directory: "/pangrova-lance"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
 
   - package-ecosystem: "maven"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     labels:
       - "dependencies"
     groups:
@@ -39,6 +39,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 0
     labels:
       - "dependencies"
       - "ci"

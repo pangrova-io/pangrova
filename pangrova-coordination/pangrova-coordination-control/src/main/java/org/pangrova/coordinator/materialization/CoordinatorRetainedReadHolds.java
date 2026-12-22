@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.domain.ReaderPin;
+import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldOutcome;
 import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.pangrova.connector.api.materialization.PinnedSource;
@@ -60,6 +62,7 @@ final class CoordinatorRetainedReadHolds {
                 RefreshKind.FULL, Optional.empty(), attempt.object().tenant().value());
         var deployment = RetainedCatalogDeployment.open(catalogs, member.getKey().catalog(), scope.tenant());
         var provider = provider(deployment, member.getKey());
+        MaterializationSourceReadAdmission.requireOriginalRetainedCtas(member.getKey(), member.getValue(), provider);
         var selected = provider.observeExactSnapshot(member.getKey(), scope.tenant(), member.getValue());
         var original = new MaterializationRetainedReadHolds(scope, List.of(
                 capture(scope, RetainedReadRole.TARGET, member.getKey(), member.getValue(), selected, deployment,
@@ -69,8 +72,48 @@ final class CoordinatorRetainedReadHolds {
                 RetainedReadRole.TARGET)));
     }
 
+    /** Atomically reserves the original input vector and the protected logical publication before any SDK tags. */
+    MaterializationRetainedReadHolds.Acquired acquireOriginalInterval(RefreshAttempt attempt, ExecutionAnchor anchor,
+            Generation base, PublishedMaterializationBaseRead published, ReaderPin reader) {
+        if (attempt.state() != AttemptState.BUILDING || !attempt.baseGeneration().equals(Optional.of(base.id()))
+                || !attempt.object().equals(base.object()) || !attempt.incarnation().equals(base.incarnation())
+                || attempt.definitionRevision() != base.definitionRevision()
+                || !attempt.requesting().equals(attempt.definer())
+                || !anchor.executionId().equals(attempt.fence().executionAnchor())
+                || (attempt.refreshKind() != RefreshKind.INCREMENTAL_APPEND_ONLY
+                        && attempt.refreshKind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE)
+                || attempt.sourceVector().snapshots().size() != 1
+                || !base.sourceVector().snapshots().keySet().equals(attempt.sourceVector().snapshots().keySet())) {
+            throw MaterializationException.fenceRejected("Original retained interval requires its issued base");
+        }
+        var scope = new Scope(attempt.id(), new Owner(anchor.executionId(), anchor.ownerId(),
+                anchor.ownerIncarnation(), anchor.fencingToken()), attempt.fence().controlEpoch(),
+                attempt.refreshKind(), Optional.of(new MaterializationRetainedReadHolds.Base(
+                        base.id(), base.producingAttempt())), attempt.object().tenant().value());
+        var target = attempt.sourceVector().snapshots().entrySet().iterator().next();
+        var source = target.getKey();
+        var before = base.sourceVector().snapshotOf(source).orElseThrow();
+        var deployment = RetainedCatalogDeployment.open(catalogs, source.catalog(), scope.tenant());
+        var provider = provider(deployment, source);
+        MaterializationSourceReadAdmission.requireOriginalRetainedCtas(source, target.getValue(), provider);
+        MaterializationSourceReadAdmission.requireOriginalRetainedCtas(source, before, provider);
+        var set = new MaterializationRetainedReadHolds(scope, List.of(
+                capture(scope, RetainedReadRole.TARGET, source, target.getValue(),
+                        provider.observeExactSnapshot(source, scope.tenant(), target.getValue()), deployment, provider),
+                capture(scope, RetainedReadRole.BEFORE, source, before,
+                        provider.observeExactSnapshot(source, scope.tenant(), before), deployment, provider),
+                capture(scope, RetainedReadRole.BASE_PHYSICAL, published.source(), published.token(),
+                        published.read())));
+        var reserved = store.reserveInterval(set, reader);
+        var acquired = new MaterializationRetainedReadHolds.Acquired(reserved,
+                scope.roles().stream().map(role -> acquire(scope, role)).toList());
+        reserved.requireExecutionInput(attempt, acquired.heldSources());
+        return acquired;
+    }
+
     private static Selection capture(Scope scope, RetainedReadRole role, SourceRef source, SourceSnapshotRef expected,
             ConnectorReadSelection selected, RetainedCatalogDeployment deployment, SourceProvider provider) {
+        MaterializationSourceReadAdmission.requireOriginalReadContract(source, provider);
         if (!provider.recognizesExactReadToken(expected)) {
             throw new IllegalArgumentException("Retained reads cannot reinterpret legacy snapshot tokens");
         }
@@ -107,6 +150,7 @@ final class CoordinatorRetainedReadHolds {
         var deployment = RetainedCatalogDeployment.open(catalogs, selected.source().catalog(), scope.tenant())
                 .requireExpected(selected.identity().catalogSha256());
         var provider = provider(deployment, selected.source());
+        MaterializationSourceReadAdmission.requireOriginalReadContract(selected.source(), provider);
         if (!provider.recognizesExactReadToken(selected.snapshot())) {
             throw new IllegalStateException("Durable retained read cannot be resolved by its original connector");
         }

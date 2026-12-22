@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 
 import java.util.Arrays;
 import java.util.Map;
@@ -63,7 +64,6 @@ final class LanceReadSelection {
     }
 
     static TableVersionToken version(LanceTableHandle table) {
-        return TableVersionToken.of(
-                "LANCE", table.tableId(), Long.toString(table.version()), Long.toString(table.revision()));
+        return LanceCompactionAuthority.version(table.tableId(), table.version(), table.revision());
     }
 }

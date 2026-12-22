@@ -83,7 +83,7 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
                  var ownership = new HighAvailabilityCoordinationService(new JdbcDistributedLease(dataSource),
                         new HighAvailabilityCoordinationService.CoordinationConfig(60_000, 20_000), processAuthority.backend());
                  var bootstrap = new NativeDatasetControlBootstrap("credential", queryRef::get, ownershipRef::get, dataSource,
-                         ModelAuthorityFixtures.models())) {
+                         ModelAuthorityFixtures.models(), ignored -> "fixture")) {
                 ownership.bindExecutionAuthority(processAuthority);
                 NativeDatasetControlPlane plane = bootstrap.forCatalog(catalog).orElseThrow();
                 assertThatThrownBy(() -> plane.schemaFingerprint(session, COLUMNS))
@@ -155,7 +155,7 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
                  var ownership = new HighAvailabilityCoordinationService(new JdbcDistributedLease(dataSource),
                         new HighAvailabilityCoordinationService.CoordinationConfig(60_000, 20_000), processAuthority.backend());
                  var bootstrap = new NativeDatasetControlBootstrap("credential", queryRef::get, ownershipRef::get, dataSource,
-                         ModelAuthorityFixtures.models())) {
+                         ModelAuthorityFixtures.models(), ignored -> "fixture")) {
                 ownership.bindExecutionAuthority(processAuthority); queries.start(); queryRef.set(queries);
                 ownership.start(anchor.ownerId()); ownershipRef.set(ownership);
                 assertThat(ownership.acquireQueryOwnership(anchor.executionId(), anchor.ownerId())).isTrue();
@@ -259,6 +259,9 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
     private static ConnectorSession session(LanceManagedSourceTestExecution execution) {
         var intent = execution.intent();
         return SessionContextConverter.toConnectorSession(new QuerySession(intent.queryId(),
-                Map.of("user", intent.principal(), "catalog", intent.catalogName()), null, intent.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                Map.of("user", intent.principal(), "catalog", intent.catalogName()), null, intent.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
     }
 }

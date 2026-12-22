@@ -106,9 +106,7 @@ public class PluginClassLoader extends URLClassLoader {
     }
 
     private boolean isSpiPackage(String name) {
-        int nested = name.indexOf('$');
-        String topLevel = nested >= 0 ? name.substring(0, nested) : name;
-        return SharedPackagePolicy.SPI_TYPES.contains(topLevel) || belongsTo(name, SharedPackagePolicy.SPI_PACKAGES);
+        return SharedPackagePolicy.isSpiType(name);
     }
 
     private boolean isSharedPackage(String name) {

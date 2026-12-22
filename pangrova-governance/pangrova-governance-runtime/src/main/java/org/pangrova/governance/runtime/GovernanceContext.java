@@ -6,7 +6,6 @@ import org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy;
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.governance.runtime.quality.GovernanceStatementHandler;
 import org.pangrova.governance.runtime.quality.CronScheduler;
-import org.pangrova.governance.api.quality.QualityRuleStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -23,7 +22,6 @@ public class GovernanceContext implements AutoCloseable {
     private final TagBasedSecurityPolicy securityPolicy;
     private final ColumnTagService columnTagService;
     private final CronScheduler cronScheduler;
-    private final QualityRuleStore ruleStore;
 
     /** Primary constructor accepting a dependencies parameter object. */
     public GovernanceContext(GovernanceDeps deps) {
@@ -31,7 +29,6 @@ public class GovernanceContext implements AutoCloseable {
         this.statementHandler = deps.statementHandler();
         this.securityPolicy = deps.securityPolicy();
         this.cronScheduler = deps.cronScheduler();
-        this.ruleStore = deps.ruleStore();
         this.columnTagService = java.util.Objects.requireNonNull(deps.columnTagService(), "columnTagService");
     }
 
@@ -51,10 +48,18 @@ public class GovernanceContext implements AutoCloseable {
             columnTagService.addListener(securityPolicy);
             LOG.info("action=tag_listener_registered listener=TagBasedSecurityPolicy");
         }
-        var rules = scheduleQualityRules ? ruleStore.getAllEnabledRules() : java.util.List.<
-                org.pangrova.governance.api.quality.DataQualityRule>of();
-        rules.forEach(cronScheduler::scheduleRule);
-        LOG.info("action=governance_initialized rulesScheduled={}", rules.size());
+        if (scheduleQualityRules) {
+            schedulePersistedRules();
+        } else {
+            LOG.info("action=governance_initialized rulesScheduled=0");
+        }
+    }
+
+    /** Schedules persisted rules after the query-owned quality executor is installed. */
+    public int schedulePersistedRules() {
+        int count = statementHandler.scheduleEnabledRules(cronScheduler);
+        LOG.info("action=quality_rules_scheduled count={}", count);
+        return count;
     }
 
     public LineageEventEmitter lineageEmitter() { return lineageEmitter; }

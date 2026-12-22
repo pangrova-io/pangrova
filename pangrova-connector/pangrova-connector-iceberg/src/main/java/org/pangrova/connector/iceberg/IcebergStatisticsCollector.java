@@ -11,6 +11,8 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.puffin.Puffin;
 import org.apache.iceberg.puffin.PuffinReader;
 import org.apache.iceberg.puffin.StandardBlobTypes;
+import org.apache.iceberg.types.Comparators;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.Pair;
 import org.slf4j.Logger;
@@ -107,9 +109,8 @@ final class IcebergStatisticsCollector {
      */
     private static AggregatedManifestStats aggregateFromManifests(
             Snapshot snapshot, Table icebergTable, Schema schema) throws Exception {
-        Map<Integer, Long> nullCounts = new HashMap<>();
-        Map<Integer, Comparable<?>> lowerBounds = new HashMap<>();
-        Map<Integer, Comparable<?>> upperBounds = new HashMap<>();
+        Map<Integer, FieldMetrics> fields = new HashMap<>();
+        long nonEmptyFiles = 0;
 
         var specs = icebergTable.specs();
         for (org.apache.iceberg.ManifestFile manifest : snapshot.dataManifests(icebergTable.io())) {
@@ -117,12 +118,15 @@ final class IcebergStatisticsCollector {
             try (org.apache.iceberg.ManifestReader<org.apache.iceberg.DataFile> reader =
                          org.apache.iceberg.ManifestFiles.read(manifest, icebergTable.io(), specs)) {
                 for (org.apache.iceberg.DataFile dataFile : reader) {
-                    aggregateNullCounts(nullCounts, dataFile);
-                    aggregateBounds(lowerBounds, upperBounds, dataFile, schema);
+                    if (dataFile.recordCount() == 0) continue;
+                    nonEmptyFiles++;
+                    aggregateNullCounts(fields, dataFile);
+                    mergeBoundsMap(fields, dataFile.lowerBounds(), schema, true);
+                    mergeBoundsMap(fields, dataFile.upperBounds(), schema, false);
                 }
             }
         }
-        return new AggregatedManifestStats(nullCounts, lowerBounds, upperBounds);
+        return new AggregatedManifestStats(fields, nonEmptyFiles);
     }
 
     /**
@@ -135,9 +139,13 @@ final class IcebergStatisticsCollector {
             Map<Integer, Long> puffinNdv) {
         for (Types.NestedField field : schema.columns()) {
             int fieldId = field.fieldId();
-            long nullCount = agg.nullCounts().getOrDefault(fieldId, -1L);
-            Comparable<?> min = agg.lowerBounds().get(fieldId);
-            Comparable<?> max = agg.upperBounds().get(fieldId);
+            var metrics = agg.fields().get(fieldId);
+            long nullCount = metrics != null && metrics.nullFiles == agg.nonEmptyFiles()
+                    ? metrics.nullCount : -1L;
+            Comparable<?> min = metrics != null && metrics.lowerFiles == agg.nonEmptyFiles()
+                    ? neutralBound(metrics.lower) : null;
+            Comparable<?> max = metrics != null && metrics.upperFiles == agg.nonEmptyFiles()
+                    ? neutralBound(metrics.upper) : null;
             long ndv = puffinNdv.getOrDefault(fieldId, -1L);
             // File bytes divided by file/column count are not per-row value bytes.
             // The SDK metadata does not prove an uncompressed average value size.
@@ -302,64 +310,82 @@ final class IcebergStatisticsCollector {
         return Math.round(retainedEntries / thetaFraction);
     }
 
-    private static void aggregateNullCounts(Map<Integer, Long> nullCounts,
-                                            org.apache.iceberg.DataFile dataFile) {
-        Map<Integer, Long> fileNulls = dataFile.nullValueCounts();
-        if (fileNulls == null) {
-            return;
-        }
-        for (var entry : fileNulls.entrySet()) {
-            nullCounts.merge(entry.getKey(), entry.getValue(), Math::addExact);
+    private static void aggregateNullCounts(Map<Integer, FieldMetrics> fields,
+                                            org.apache.iceberg.DataFile file) {
+        var counts = file.nullValueCounts();
+        if (counts == null) return;
+        for (var entry : counts.entrySet()) {
+            long count = entry.getValue();
+            if (count < 0) continue;
+            var metrics = fields.computeIfAbsent(entry.getKey(), ignored -> new FieldMetrics());
+            metrics.nullCount = Math.addExact(metrics.nullCount, count);
+            metrics.nullFiles++;
+            // A measured all-null field has no value bounds. That is complete
+            // evidence, unlike an ordinary file that omitted column metrics.
+            if (count == file.recordCount()) {
+                if (file.lowerBounds() == null || !file.lowerBounds().containsKey(entry.getKey())) {
+                    metrics.lowerFiles++;
+                }
+                if (file.upperBounds() == null || !file.upperBounds().containsKey(entry.getKey())) {
+                    metrics.upperFiles++;
+                }
+            }
         }
     }
 
-    private static void aggregateBounds(Map<Integer, Comparable<?>> lowerBounds,
-                                        Map<Integer, Comparable<?>> upperBounds,
-                                        org.apache.iceberg.DataFile dataFile,
-                                        Schema schema) {
-        mergeBoundsMap(lowerBounds, dataFile.lowerBounds(), schema, true);
-        mergeBoundsMap(upperBounds, dataFile.upperBounds(), schema, false);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void mergeBoundsMap(Map<Integer, Comparable<?>> target,
-                                       Map<Integer, java.nio.ByteBuffer> raw,
-                                       Schema schema, boolean keepSmaller) {
-        if (raw == null) {
-            return;
-        }
+    private static void mergeBoundsMap(Map<Integer, FieldMetrics> fields,
+            Map<Integer, ByteBuffer> raw, Schema schema, boolean keepSmaller) {
+        if (raw == null) return;
         for (var entry : raw.entrySet()) {
-            int fieldId = entry.getKey();
-            Types.NestedField field = schema.findField(fieldId);
-            if (field == null) {
-                continue;
-            }
+            Types.NestedField field = schema.findField(entry.getKey());
+            if (field == null || !field.type().isPrimitiveType()) continue;
             try {
-                Comparable<Object> value = (Comparable<Object>) org.apache.iceberg.types.Conversions
-                        .fromByteBuffer(field.type(), entry.getValue());
-                target.merge(fieldId, value, (a, b) -> compareBounds(
-                        (Comparable<Object>) a, (Comparable<Object>) b, keepSmaller));
-            } catch (RuntimeException ignored) {
-                // Retain existing bound if types are incomparable or conversion fails
+                Object value = Conversions.fromByteBuffer(field.type(), entry.getValue());
+                if (value == null) continue;
+                var comparator = Comparators.<Object>forType(field.type().asPrimitiveType());
+                var metrics = fields.computeIfAbsent(entry.getKey(), ignored -> new FieldMetrics());
+                if (keepSmaller) {
+                    if (metrics.lower == null || comparator.compare(value, metrics.lower) < 0) {
+                        metrics.lower = value;
+                    }
+                    metrics.lowerFiles++;
+                } else {
+                    if (metrics.upper == null || comparator.compare(value, metrics.upper) > 0) {
+                        metrics.upper = value;
+                    }
+                    metrics.upperFiles++;
+                }
+            } catch (RuntimeException unavailable) {
+                // An unavailable typed bound contributes no coverage. Other files
+                // must not turn a partial bound into a complete table bound.
             }
         }
     }
 
-    private static Comparable<?> compareBounds(Comparable<Object> a, Comparable<Object> b,
-                                                boolean keepSmaller) {
-        try {
-            int cmp = a.compareTo(b);
-            return keepSmaller ? (cmp <= 0 ? a : b) : (cmp >= 0 ? a : b);
-        } catch (ClassCastException e) {
-            return a;
+    private static Comparable<?> neutralBound(Object value) {
+        if (value instanceof CharSequence text) return text.toString();
+        if (value instanceof ByteBuffer bytes) {
+            var copy = ByteBuffer.allocate(bytes.remaining());
+            copy.put(bytes.duplicate()).flip();
+            return copy.asReadOnlyBuffer();
         }
+        // Do not return format-owned SDK classes through the neutral statistics SPI.
+        return value instanceof Comparable<?> comparable && value.getClass().getClassLoader() == null
+                ? comparable : null;
+    }
+
+    private static final class FieldMetrics {
+        private long nullCount;
+        private long nullFiles;
+        private Object lower;
+        private long lowerFiles;
+        private Object upper;
+        private long upperFiles;
     }
 
     /**
-     * Intermediate aggregation result from manifest file scanning.
+     * Per-field evidence coverage across the complete selected manifest inventory,
+     * without visiting every schema field for every data file.
      */
-    private record AggregatedManifestStats(
-            Map<Integer, Long> nullCounts,
-            Map<Integer, Comparable<?>> lowerBounds,
-            Map<Integer, Comparable<?>> upperBounds) {}
+    private record AggregatedManifestStats(Map<Integer, FieldMetrics> fields, long nonEmptyFiles) {}
 }

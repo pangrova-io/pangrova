@@ -13,7 +13,7 @@
  */
 package org.pangrova.worker.task;
 
-import org.pangrova.worker.enums.TaskState;
+import org.pangrova.worker.task.state.TaskStateTransitions;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,30 +73,17 @@ final class TaskDrainExecutor {
         beginDraining();
         Set<String> pending = new HashSet<>();
         for (TaskInfo info : tasks.values()) {
-            if (!isTerminal(info.getState())) pending.add(info.taskId());
+            if (!TaskStateTransitions.isTerminal(info.getState())) pending.add(info.taskId());
         }
         LOG.info("event=task_manager_draining count={} timeoutSeconds={}", pending.size(), timeoutSeconds);
         if (pending.isEmpty()) return;
         awaitTerminalTasks(pending, timeoutSeconds);
-        int forceCancelled = forceCancelNonTerminal();
-        if (forceCancelled > 0) {
-            LOG.warn("event=drain_force_cancelled count={}", forceCancelled);
+        var forced = cancelNonTerminal();
+        if (forced.requested() > 0) {
+            LOG.warn("event=drain_force_cancelled count={}", forced.requested());
         }
+        if (forced.failure() != null) throw forced.failure();
         LOG.info("event=task_manager_drained");
-    }
-
-    private static boolean isTerminal(TaskState state) {
-        return state == TaskState.FINISHED
-                || state == TaskState.FAILED
-                || state == TaskState.CANCELLED;
-    }
-
-    private static boolean isActive(TaskState state) {
-        return state == TaskState.RECEIVED
-                || state == TaskState.INITIALIZING
-                || state == TaskState.RUNNING
-                || state == TaskState.FINISHING
-                || state == TaskState.CANCELLING;
     }
 
     private void awaitTerminalTasks(Set<String> pending, int timeoutSeconds) {
@@ -105,7 +92,7 @@ final class TaskDrainExecutor {
             while (true) {
                 pending.removeIf(id -> {
                     TaskInfo info = tasks.get(id);
-                    return info == null || isTerminal(info.getState());
+                    return info == null || TaskStateTransitions.isTerminal(info.getState());
                 });
                 if (pending.isEmpty()) return;
                 long remaining = deadline - System.nanoTime();
@@ -124,29 +111,48 @@ final class TaskDrainExecutor {
         }
     }
 
-    private int forceCancelNonTerminal() {
-        int forceCancelled = 0;
-        for (TaskInfo info : tasks.values()) {
-            if (!isTerminal(info.getState())) {
+    private CancellationSweep cancelNonTerminal() {
+        int requested = 0;
+        RuntimeException failure = null;
+        for (var entry : tasks.entries()) {
+            var info = entry.getValue();
+            if (tasks.get(entry.getKey()) != info || TaskStateTransitions.isTerminal(info.getState())) continue;
+            try {
                 cancelTask.accept(info.taskId());
-                forceCancelled++;
+                requested++;
+            } catch (RuntimeException rejected) {
+                // Leave the original failed owner registered for ordinary join/retry.
+                failure = append(failure, rejected);
             }
         }
-        return forceCancelled;
+        return new CancellationSweep(requested, failure);
     }
 
+    private record CancellationSweep(int requested, RuntimeException failure) {}
+
     int cancelAllRunningTasks() {
-        int cancelled = 0;
-        for (var entry : tasks.entries()) {
-            if (isActive(entry.getValue().getState())) {
-                cancelTask.accept(entry.getKey());
-                cancelled++;
-            }
+        var cancellation = cancelNonTerminal();
+        RuntimeException failure = cancellation.failure();
+        int released = 0;
+        try {
+            released = releaseTerminalExecutorsCount();
+        } catch (RuntimeException rejected) {
+            failure = append(failure, rejected);
         }
-        int released = releaseTerminalExecutorsCount();
-        cleanupTerminalTasks(Duration.ZERO);
-        LOG.info("event=cancel_all_running_tasks cancelled={} released={}", cancelled, released);
-        return cancelled + released;
+        try {
+            cleanupTerminalTasks(Duration.ZERO);
+        } catch (RuntimeException rejected) {
+            failure = append(failure, rejected);
+        }
+        if (failure != null) throw failure;
+        LOG.info("event=cancel_all_running_tasks cancelled={} released={}", cancellation.requested(), released);
+        return cancellation.requested() + released;
+    }
+
+    private static RuntimeException append(RuntimeException primary, RuntimeException next) {
+        if (primary == null) return next;
+        if (primary != next) primary.addSuppressed(next);
+        return primary;
     }
 
     private int releaseTerminalExecutorsCount() {
@@ -154,7 +160,7 @@ final class TaskDrainExecutor {
         Throwable failure = null;
         if (lifecycleManager != null) {
             for (var entry : tasks.entries()) {
-                if (isTerminal(entry.getValue().getState())) {
+                if (TaskStateTransitions.isTerminal(entry.getValue().getState())) {
                     try {
                         lifecycleManager.releaseFinishedTaskExecutor(entry.getValue());
                         released++;
@@ -219,12 +225,20 @@ final class TaskDrainExecutor {
         if (lifecycleManager != null) {
             lifecycleManager.releaseFinishedTaskExecutor(info);
         } else if (info.executorHandle() != 0
-                || info.allocatedMemory() != 0
-                || info.allocatedBufferMemory() != 0
-                || info.taskMemoryPool() != null) {
+                || info.memoryAccount().reservedJvmHeap() != 0
+                || info.allocatedBufferMemory() != 0) {
             throw new IllegalStateException(
                     "Terminal task owns resources without a release authority");
         }
+    }
+
+    Runnable scheduleControlCleanup(long deadlineEpochMs, Runnable cleanup) {
+        var scheduler = cleanupExecutor;
+        if (draining || scheduler == null) throw new IllegalStateException("No active Worker cleanup owner");
+        long delay = Math.max(0, deadlineEpochMs - System.currentTimeMillis());
+        var timer = scheduler.scheduleWithFixedDelay(cleanup, delay, TimeUnit.SECONDS.toMillis(1),
+                TimeUnit.MILLISECONDS);
+        return () -> timer.cancel(false);
     }
 
     void startPeriodicCleanup(

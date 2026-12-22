@@ -17,9 +17,10 @@ import org.pangrova.generation.execution.validation.GenerationDispatchProtocolVa
 import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.protocol.generation.PublishedGenerationBindingChecksum;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactBinding;
+import org.pangrova.generation.codec.format.GenerationOutputWireCodec;
 import org.pangrova.protocol.v2.ArtifactObject;
-import org.pangrova.protocol.v2.ArtifactObjectScope;
 import org.pangrova.protocol.v2.ArtifactWorkKind;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -28,6 +29,7 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExecutionPolicy;
 import org.pangrova.protocol.v2.FallbackPolicy;
 import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.TabularOutputCohort;
 import org.pangrova.protocol.v2.OperatorResourceRequirement;
 import org.pangrova.protocol.v2.RetryClass;
 import org.pangrova.protocol.v2.ResultColumnLogicalType;
@@ -95,7 +97,7 @@ public final class GenerationPartitionBinder {
             throw new IllegalArgumentException("claimed page differs from its persisted stage contract");
         }
         var templates = frozen.requireStage(stage, spec.stageGraph().modelSnapshots());
-        var splits = GenerationDispatchProtocolValidator.parseSplits(job, lease.splits());
+        var splits = GenerationDispatchProtocolValidator.parseSplits(job, lease.splits(), stage.sourceKeys());
         var materialized = PublishedGenerationBindingResolver.materializePrepared(templates,
                 splits, prepared.publications());
         List<OperatorBinding> bindings = bindAttempt(job, spec, lease, now,
@@ -145,6 +147,9 @@ public final class GenerationPartitionBinder {
                 .clearExpectedSourceObjectIds()
                 .addAllExpectedSourceObjectIds(lease.kind() == GenerationPageKind.RELATIONAL_PARTITION
                         ? List.of() : lease.sourceObjectIds())
+                .setIncludeTabularArrowSchemaIpc(output.getTabularOutputCohort()
+                        == TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
+                        && spec.stageGraph().isRepresentativeOutputPage(lease.stageId(), lease.partitionId()))
                 .setPublicationFencingToken(lease.fencingToken())
                 .setIdempotencyKey(idempotencyKey)
                 .setWorkUnitId(lease.pageId())
@@ -215,9 +220,20 @@ public final class GenerationPartitionBinder {
         inputs.stream()
                 .sorted(Comparator.comparing(GenerationOutput::sourceObjectId)
                         .thenComparingInt(GenerationOutput::ordinal))
-                .map(GenerationPartitionBinder::toProtocolObject)
+                .map(input -> exactDependencyObject(output, input))
                 .forEach(builder::addSplitObjects);
         return PublishedGenerationBindingChecksum.sign(builder.build());
+    }
+
+    private static ArtifactObject exactDependencyObject(ArtifactWriteBinding output, GenerationOutput input) {
+        var object = GenerationOutputWireCodec.encode(input);
+        if (!output.hasStorageAuthority()
+                || !output.getStagingUri().equals(output.getStorageAuthority().getRootUri())
+                || ArtifactStorageAuthorityContract
+                        .requireQualifiedTypedRevision(output.getStorageAuthority(), object).isEmpty()) {
+            throw new IllegalStateException("Index dependency must match the original immutable storage authority");
+        }
+        return object;
     }
 
     private static ArtifactBinding.Builder dependencyBindingBuilder(
@@ -270,7 +286,7 @@ public final class GenerationPartitionBinder {
         inputs.stream()
                 .sorted(Comparator.comparing(GenerationOutput::sourceObjectId)
                         .thenComparingInt(GenerationOutput::ordinal))
-                .map(GenerationPartitionBinder::toProtocolObject)
+                .map(GenerationOutputWireCodec::encode)
                 .map(ArtifactObject::toByteArray)
                 .forEach(bytes -> updateDigest(digest, bytes));
         return HexFormat.of().formatHex(digest.digest());
@@ -279,30 +295,6 @@ public final class GenerationPartitionBinder {
     private static void updateDigest(MessageDigest digest, byte[] bytes) {
         digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
         digest.update(bytes);
-    }
-
-    private static ArtifactObject toProtocolObject(GenerationOutput output) {
-        return ArtifactObject.newBuilder()
-                .setObjectId(output.objectId())
-                .setOpaqueUri(output.opaqueUri())
-                .setSizeBytes(output.sizeBytes())
-                .setChecksum(checksumFromHex(output.checksumSha256()))
-                .setEncryptionKeyRef(output.encryptionKeyRef())
-                .setS3VersionId(output.wireS3VersionId())
-                .setObjectRole(output.objectRole())
-                .setSourceObjectId(output.sourceObjectId())
-                .setRowCount(output.rowCount())
-                .setOrdinal(output.ordinal())
-                .setScope(protocolScope(output.scope()))
-                .build();
-    }
-
-    private static ArtifactObjectScope protocolScope(GenerationOutputScope scope) {
-        return switch (scope) {
-            case SOURCE_OBJECT -> ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT;
-            case WORK_UNIT -> ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT;
-            case GENERATION -> ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_GENERATION;
-        };
     }
 
     private static Checksum checksumFromHex(String hexadecimal) {

@@ -1,0 +1,277 @@
+diff --git a/velox/expression/SimpleFunctionRegistry.h b/velox/expression/SimpleFunctionRegistry.h
+index 77a3acb..dcc6536 100644
+--- a/velox/expression/SimpleFunctionRegistry.h
++++ b/velox/expression/SimpleFunctionRegistry.h
+@@ -19,0 +20,2 @@
++#include <map>
++#include "velox/expression/FunctionRegistryMutation.h"
+@@ -48,0 +51,4 @@ struct FunctionEntry {
++  std::shared_ptr<const Metadata> metadataSnapshot() const {
++    return metadata_;
++  }
++
+@@ -58,3 +64,8 @@ struct FunctionEntry {
+-using SignatureMap = std::unordered_map<
+-    FunctionSignature,
+-    std::vector<std::unique_ptr<const FunctionEntry>>>;
++struct SimpleFunctionSignatureLess {
++  bool operator()(const FunctionSignature& left, const FunctionSignature& right) const;
++};
++
++// Both runtime selection and registry snapshots traverse the same cross-platform
++// logical buckets. A bucket retains its existing physical implementation order.
++using SignatureMap = std::map<FunctionSignature,
++    std::vector<std::shared_ptr<const FunctionEntry>>, SimpleFunctionSignatureLess>;
+@@ -62,0 +74,3 @@ using FunctionMap = std::unordered_map<std::string, SignatureMap>;
++// The actual physical matcher used by both live and owned entry binding.
++bool simpleFunctionPhysicalTypeMatches(const TypePtr& type, const TypePtr& physicalType);
++
+@@ -108,3 +122 @@ class SimpleFunctionRegistry {
+-  void clearRegistry() {
+-    registeredFunctions_.withWLock([&](auto& map) { map.clear(); });
+-  }
++  void clearRegistry();
+@@ -120,0 +133,10 @@ class SimpleFunctionRegistry {
++  /// Owns immutable metadata for each actual implementation beyond the lock.
++  /// Does not expose factories or change runtime resolver selection.
++  std::vector<std::shared_ptr<const Metadata>> getFunctionMetadataSnapshot(
++      const std::string& name) const;
++
++  /// Actual entries in live resolver traversal order. Owns both metadata
++  /// and factories even after a future live registry overwrite or clear.
++  std::unordered_map<std::string,
++      std::vector<std::shared_ptr<const FunctionEntry>>> entriesSnapshot() const;
++
+@@ -124 +146 @@ class SimpleFunctionRegistry {
+-        const FunctionEntry& functionEntry,
++        std::shared_ptr<const FunctionEntry> functionEntry,
+@@ -126 +148 @@ class SimpleFunctionRegistry {
+-        : functionEntry_(functionEntry), type_(type) {}
++        : functionEntry_(std::move(functionEntry)), type_(type) {}
+@@ -129 +151 @@ class SimpleFunctionRegistry {
+-      return functionEntry_.createFunction();
++      return functionEntry_->createFunction();
+@@ -137 +159 @@ class SimpleFunctionRegistry {
+-      return functionEntry_.getMetadata().helpMessage(name);
++      return functionEntry_->getMetadata().helpMessage(name);
+@@ -141 +163 @@ class SimpleFunctionRegistry {
+-      return functionEntry_.getMetadata().toDebugString();
++      return functionEntry_->getMetadata().toDebugString();
+@@ -147,2 +169,2 @@ class SimpleFunctionRegistry {
+-          functionEntry_.getMetadata().isDeterministic(),
+-          functionEntry_.getMetadata().defaultNullBehavior(),
++          functionEntry_->getMetadata().isDeterministic(),
++          functionEntry_->getMetadata().defaultNullBehavior(),
+@@ -150 +172 @@ class SimpleFunctionRegistry {
+-          functionEntry_.getMetadata().owner()};
++          functionEntry_->getMetadata().owner()};
+@@ -154 +176 @@ class SimpleFunctionRegistry {
+-    const FunctionEntry& functionEntry_;
++    const std::shared_ptr<const FunctionEntry> functionEntry_;
+diff --git a/velox/expression/SimpleFunctionRegistry.cpp b/velox/expression/SimpleFunctionRegistry.cpp
+index 2fa36c3..753b370 100644
+--- a/velox/expression/SimpleFunctionRegistry.cpp
++++ b/velox/expression/SimpleFunctionRegistry.cpp
+@@ -17,0 +18,3 @@
++#include <algorithm>
++#include <compare>
++#include <tuple>
+@@ -35,0 +39,61 @@ SimpleFunctionRegistry& mutableSimpleFunctions() {
++namespace {
++
++std::strong_ordering compareTypeSignature(
++    const TypeSignature& left, const TypeSignature& right);
++
++std::strong_ordering compareTypeSignatures(
++    const std::vector<TypeSignature>& left,
++    const std::vector<TypeSignature>& right) {
++  return std::lexicographical_compare_three_way(
++      left.begin(), left.end(), right.begin(), right.end(), compareTypeSignature);
++}
++
++std::strong_ordering compareTypeSignature(
++    const TypeSignature& left, const TypeSignature& right) {
++  const auto first = std::forward_as_tuple(std::string_view(left.baseName()),
++                                left.rowFieldName(),
++                                left.variableArity()) <=>
++      std::forward_as_tuple(std::string_view(right.baseName()),
++                 right.rowFieldName(),
++                 right.variableArity());
++  return first != 0 ? first
++                    : compareTypeSignatures(left.parameters(), right.parameters());
++}
++
++using VariableKey = std::tuple<std::string_view, std::string_view,
++    std::string_view, unsigned, bool, bool, bool>;
++
++std::vector<VariableKey> variableKeys(const FunctionSignature& signature) {
++  std::vector<VariableKey> keys;
++  keys.reserve(signature.variables().size());
++  for (const auto& [name, variable] : signature.variables()) {
++    const auto typed = variable.isTypeParameter();
++    const auto kind = typed ? 0u : variable.isIntegerParameter() ? 1u : 2u;
++    keys.emplace_back(name, variable.name(), variable.constraint(), kind,
++        typed && variable.knownTypesOnly(), typed && variable.orderableTypesOnly(),
++        typed && variable.comparableTypesOnly());
++  }
++  std::sort(keys.begin(), keys.end());
++  return keys;
++}
++
++} // namespace
++
++bool SimpleFunctionSignatureLess::operator()(
++    const FunctionSignature& left, const FunctionSignature& right) const {
++  if (auto order = compareTypeSignatures(left.argumentTypes(), right.argumentTypes());
++      order != 0) {
++    return order < 0;
++  }
++  if (auto order = compareTypeSignature(left.returnType(), right.returnType());
++      order != 0) {
++    return order < 0;
++  }
++  if (left.variableArity() != right.variableArity()) {
++    return left.variableArity() < right.variableArity();
++  }
++  // The comparator's equivalence must be exactly Velox signature equality.
++  // In particular the constant-argument bits are not part of that identity.
++  return variableKeys(left) < variableKeys(right);
++}
++
+@@ -42,10 +106,22 @@ bool SimpleFunctionRegistry::registerFunctionInternal(
+-  return registeredFunctions_.withWLock([&](auto& map) {
+-    SignatureMap& signatureMap = map[sanitizedName];
+-    auto& functions = signatureMap[*metadata->signature()];
+-
+-    for (auto it = functions.begin(); it != functions.end(); ++it) {
+-      const auto& otherMetadata = (*it)->getMetadata();
+-
+-      if (metadata->physicalSignatureEquals(otherMetadata)) {
+-        if (!overwrite) {
+-          return false;
++  const auto incoming = std::make_shared<const FunctionEntry>(metadata, factory);
++  std::shared_ptr<const FunctionEntry> retired;
++  bool registered;
++  {
++    std::lock_guard mutation(functionRegistryMutationMutex());
++    registered = registeredFunctions_.withWLock([&](auto& map) {
++      SignatureMap& signatureMap = map[sanitizedName];
++      auto& functions = signatureMap[*metadata->signature()];
++
++      for (size_t ordinal = 0; ordinal < functions.size(); ++ordinal) {
++        const auto& otherMetadata = functions[ordinal]->getMetadata();
++
++        if (metadata->physicalSignatureEquals(otherMetadata)) {
++          if (!overwrite) {
++            return false;
++          }
++          // Reserve before replacing an existing factory. Allocation failure
++          // leaves its entry intact and incoming retains the new factory.
++          functions.reserve(functions.size() + 1);
++          retired = std::move(functions[ordinal]);
++          functions.erase(functions.begin() + ordinal);
++          break;
+@@ -53,3 +128,0 @@ bool SimpleFunctionRegistry::registerFunctionInternal(
+-        functions.erase(it);
+-        break;
+-      }
+@@ -57,7 +130,7 @@ bool SimpleFunctionRegistry::registerFunctionInternal(
+-      // Make sure default-null-behavior and deterministic properties are the
+-      // same for all implementations of a given logical signature.
+-      VELOX_USER_CHECK_EQ(
+-          metadata->defaultNullBehavior(), otherMetadata.defaultNullBehavior());
+-      VELOX_USER_CHECK_EQ(
+-          metadata->isDeterministic(), otherMetadata.isDeterministic());
+-    }
++        // All physical implementations of one logical signature share these
++        // actual metadata properties, just as the stock registrar requires.
++        VELOX_USER_CHECK_EQ(
++            metadata->defaultNullBehavior(), otherMetadata.defaultNullBehavior());
++        VELOX_USER_CHECK_EQ(
++            metadata->isDeterministic(), otherMetadata.isDeterministic());
++      }
+@@ -65,4 +138,5 @@ bool SimpleFunctionRegistry::registerFunctionInternal(
+-    functions.emplace_back(
+-        std::make_unique<const FunctionEntry>(metadata, factory));
+-    return true;
+-  });
++      functions.emplace_back(incoming);
++      return true;
++    });
++  }
++  return registered;
+@@ -73 +147,13 @@ void SimpleFunctionRegistry::removeFunction(const std::string& name) {
+-  registeredFunctions_.withWLock([&](auto& map) { map.erase(sanitizedName); });
++  FunctionMap::node_type retired;
++  {
++    std::lock_guard mutation(functionRegistryMutationMutex());
++    registeredFunctions_.withWLock([&](auto& map) { retired = map.extract(sanitizedName); });
++  }
++}
++
++void SimpleFunctionRegistry::clearRegistry() {
++  FunctionMap retired;
++  {
++    std::lock_guard mutation(functionRegistryMutationMutex());
++    registeredFunctions_.withWLock([&](auto& map) { retired.swap(map); });
++  }
+@@ -147 +233,15 @@ SimpleFunctionRegistry::getFunctionSignaturesAndMetadata(
+-namespace {
++std::vector<std::shared_ptr<const Metadata>>
++SimpleFunctionRegistry::getFunctionMetadataSnapshot(
++    const std::string& name) const {
++  std::vector<std::shared_ptr<const Metadata>> result;
++  registeredFunctions_.withRLock([&](const auto& map) {
++    if (const auto* signatures = getSignatureMap(name, map)) {
++      for (const auto& entry : *signatures) {
++        for (const auto& implementation : entry.second) {
++          result.push_back(implementation->metadataSnapshot());
++        }
++      }
++    }
++  });
++  return result;
++}
+@@ -150 +250 @@ namespace {
+-bool physicalTypeMatches(const TypePtr& type, const TypePtr& physicalType) {
++bool simpleFunctionPhysicalTypeMatches(const TypePtr& type, const TypePtr& physicalType) {
+@@ -164 +264 @@ bool physicalTypeMatches(const TypePtr& type, const TypePtr& physicalType) {
+-    if (!physicalTypeMatches(type->childAt(i), physicalType->childAt(i))) {
++    if (!simpleFunctionPhysicalTypeMatches(type->childAt(i), physicalType->childAt(i))) {
+@@ -172,2 +271,0 @@ bool physicalTypeMatches(const TypePtr& type, const TypePtr& physicalType) {
+-} // namespace
+-
+@@ -180 +278 @@ SimpleFunctionRegistry::resolveFunction(
+-  using Candidate = std::pair<const FunctionEntry*, TypePtr>;
++  using Candidate = std::pair<std::shared_ptr<const FunctionEntry>, TypePtr>;
+@@ -215 +313 @@ SimpleFunctionRegistry::resolveFunction(
+-              if (!physicalTypeMatches(argType, m.argPhysicalTypes()[i])) {
++              if (!simpleFunctionPhysicalTypeMatches(argType, m.argPhysicalTypes()[i])) {
+@@ -228 +326 @@ SimpleFunctionRegistry::resolveFunction(
+-            if (physicalTypeMatches(resultType, m.resultPhysicalType())) {
++            if (simpleFunctionPhysicalTypeMatches(resultType, m.resultPhysicalType())) {
+@@ -235 +333 @@ SimpleFunctionRegistry::resolveFunction(
+-                    std::make_pair(currentCandidate.get(), resultType));
++                    std::make_pair(currentCandidate, resultType));
+@@ -240 +338 @@ SimpleFunctionRegistry::resolveFunction(
+-                    std::make_pair(currentCandidate.get(), resultType));
++                    std::make_pair(currentCandidate, resultType));
+@@ -268 +366 @@ SimpleFunctionRegistry::resolveFunction(
+-            *(selectedCandidate->first), selectedCandidate->second))
++            selectedCandidate->first, selectedCandidate->second))
+@@ -271,0 +370,15 @@ SimpleFunctionRegistry::resolveFunction(
++std::unordered_map<std::string, std::vector<std::shared_ptr<const FunctionEntry>>>
++SimpleFunctionRegistry::entriesSnapshot() const {
++  return registeredFunctions_.withRLock([](const auto& map) {
++    std::unordered_map<std::string,
++        std::vector<std::shared_ptr<const FunctionEntry>>> result;
++    for (const auto& [name, signatures] : map) {
++      auto& entries = result[name];
++      for (const auto& [signature, implementations] : signatures) {
++        entries.insert(entries.end(), implementations.begin(), implementations.end());
++      }
++    }
++    return result;
++  });
++}
++

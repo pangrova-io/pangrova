@@ -17,22 +17,24 @@ final class IcebergFormatVersions {
 
     private IcebergFormatVersions() {}
 
-    /** Selects v3 for new nanosecond schemas without changing an existing table. */
+    /** Selects v3 for new nanosecond or default declarations, never changing an existing table. */
     static Map<String, String> creationProperties(Schema schema, Map<String, String> properties) {
         Map<String, String> result = IcebergSchemaBuilder.extractIcebergTableProperties(properties);
-        if (!containsNanoTimestamp(schema.asStruct())) {
+        boolean defaults = schema.columns().stream().anyMatch(field -> field.writeDefault() != null);
+        if (!defaults && !containsNanoTimestamp(schema.asStruct())) {
             return result;
         }
         String version = result.get("format-version");
         if (version != null) {
             if (Integer.parseInt(version) < 3) {
-                throw new IllegalArgumentException("TIMESTAMP_NS requires Iceberg format-version >= 3");
+                throw new IllegalArgumentException((defaults ? "Column DEFAULT" : "TIMESTAMP_NS")
+                        + " requires Iceberg format-version >= 3");
             }
             return result;
         }
-        Map<String, String> nanoProperties = new LinkedHashMap<>(result);
-        nanoProperties.put("format-version", "3");
-        return Map.copyOf(nanoProperties);
+        Map<String, String> v3Properties = new LinkedHashMap<>(result);
+        v3Properties.put("format-version", "3");
+        return Map.copyOf(v3Properties);
     }
 
     private static boolean containsNanoTimestamp(Type type) {

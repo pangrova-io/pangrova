@@ -167,14 +167,7 @@ class WorkerHealthPropertyTest {
         deadIds.forEach(id -> {
             HealthState state = manager.evaluateHealth(id, now);
             // Re-register with DEAD state so removeDeadWorkers can find them
-            manager.registerWorker(new WorkerInfo(
-                    id, "localhost", 8080, 9090, 0,
-                    state, MemoryPressure.NONE,
-                    0.5, 0, 1024L * 1024 * 1024,
-                    now.minusSeconds(120), 1.0, null, 2,
-                    null, List.of(), null,
-                    org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id)));
+            manager.registerWorker(new WorkerInfo(id, "localhost", 8080, 9090, 0, state, MemoryPressure.NONE, 0.5, 0, 1024L * 1024 * 1024, now.minusSeconds(120), 1.0, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id)));
         });
 
         manager.removeDeadWorkers();

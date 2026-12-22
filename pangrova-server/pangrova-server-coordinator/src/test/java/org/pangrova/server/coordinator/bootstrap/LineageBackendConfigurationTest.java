@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+// behaviour: lineage.backend-selection
+
 import org.pangrova.governance.api.enums.LineageDeliveryMode;
 
 import org.junit.jupiter.api.Test;

@@ -69,24 +69,25 @@ class JdbcQualityResultIdentityIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void actualWriteGatePreservesBothConfigurationFailureResults() throws Exception {
+    void actualWriteGateRejectsBothFailuresWithoutFabricatedMeasuredResults() throws Exception {
         DataSource dataSource = SharedPostgresContainer.migratedDataSource("quality_result_gate");
         var store = new JdbcQualityRuleStore(dataSource);
         var time = Instant.parse("2026-01-01T00:00:00Z");
         store.saveRule(new org.pangrova.governance.api.quality.DataQualityRule(1, "invalid-config",
-                "catalog", "schema", "orders", "", Severity.ERROR, "invalid", true, null, time, time,
+                "catalog", "schema", "orders", "amount > 0", Severity.ERROR, "invalid", true, null, time, time,
                 new org.pangrova.governance.api.quality.QualityExecutionIdentity("quality-owner", "quality-tenant"), null));
         var gate = new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(store,
                 new org.pangrova.metadata.governance.TestQualityRuleExecutor());
-        assertThat(gate.validate("catalog", "schema", "orders").allowed()).isFalse();
-        assertThat(gate.validate("catalog", "schema", "orders").allowed()).isFalse();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.allowsWrite("quality-tenant", "catalog", "schema", "orders"))
+                    .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
+                    .hasMessageContaining("was not evaluated");
+        }
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement();
-                var rows = statement.executeQuery("SELECT count(*),count(DISTINCT result_id),bool_and(NOT passed) "
-                        + "FROM quality_check_results WHERE rule_id=1 AND rule_name='invalid-config'")) {
+                var rows = statement.executeQuery("SELECT count(*) FROM quality_check_results "
+                        + "WHERE rule_id=1 AND rule_name='invalid-config'")) {
             assertThat(rows.next()).isTrue();
-            assertThat(rows.getInt(1)).isEqualTo(2);
-            assertThat(rows.getInt(2)).isEqualTo(2);
-            assertThat(rows.getBoolean(3)).isTrue();
+            assertThat(rows.getInt(1)).isZero();
         }
     }
 

@@ -1,5 +1,20 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.coordinator.indexing.ddl.OfficialIndexPublicationExecutor;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource;
+import org.pangrova.query.lifecycle.QueryDispatchOutcome;
+
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+
+import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
+
+import org.pangrova.coordinator.query.statement.IcebergWorkerStageOperations;
+import org.pangrova.coordinator.query.statement.LanceWorkerStageOperations;
+
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority;
 
 import org.pangrova.common.lifecycle.ResourceCloser;
@@ -50,6 +65,7 @@ import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.server.coordinator.bootstrap.query.audit.QueryAuditServices;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
+import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.protocol.transport.TransportServerLifecycle;
@@ -59,6 +75,15 @@ import org.slf4j.LoggerFactory;
 
 /** Bootstraps the query subsystem via modular configuration. */
 final class QueryBootstrap {
+
+    private org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceiptPorts =
+            new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts();
+
+    /** Binds the late Native exact read-receipt authority before execution wiring starts. */
+    void setNativeReadReceiptPorts(
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
+        this.nativeReadReceiptPorts = java.util.Objects.requireNonNull(ports, "ports must not be null");
+    }
 
     private static final Logger LOG = LoggerFactory.getLogger(QueryBootstrap.class);
     private static final long EXECUTOR_DRAIN_TIMEOUT_MILLIS = 5_000;
@@ -77,6 +102,34 @@ final class QueryBootstrap {
     private final org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores;
     private final CurrentModelAuthority modelAuthority;
     private final java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority;
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole blobFlightRole;
+
+    void configureBlobFlight(org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole verified) {
+        if (blobFlightRole != null || trainingDatasetReads != null) {
+            throw new IllegalStateException("Blob Flight must be bound before Dataset query startup");
+        }
+        blobFlightRole = java.util.Objects.requireNonNull(verified);
+    }
+
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole ossBlobRestRole;
+
+    void configureOssBlobRest(org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole role) {
+        if (ossBlobRestRole != null || trainingDatasetReads != null) {
+            throw new IllegalStateException("Public OSS Blob must bind before Dataset query startup");
+        }
+        ossBlobRestRole = java.util.Objects.requireNonNull(role);
+    }
+
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole ossBlobFlightRole;
+
+    void configureOssBlobFlight(org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole role) {
+        if (ossBlobRestRole == null || ossBlobFlightRole != null || trainingDatasetReads != null) {
+            throw new IllegalStateException("OSS Blob Flight must bind its own evidence before Dataset query startup");
+        }
+        ossBlobFlightRole = java.util.Objects.requireNonNull(role);
+    }
+
+    private final CoordinatorQueryReleasePolicies releasePolicies;
     private final PostgresGenerationStores artifactStores;
 
     private WorkerManager workerManager;
@@ -103,22 +156,290 @@ final class QueryBootstrap {
     private SpeculativeTaskLauncher speculativeTaskLauncher;
     private org.pangrova.scheduler.speculation.SpeculativeExecutionScheduler speculationScheduler;
     private RemoteTaskDispatcher remoteTaskDispatcher;
+    private RetainedStageFileRuns retainedStageFileRuns;
+    private RetainedStageFileQueryRead retainedStageFileQueryRead;
     private TaskScheduler taskScheduler;
     private org.pangrova.persistence.generation.api.job.GenerationJobStore artifactBuildStore;
     private org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             generatedValueMaterialization;
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
-    private org.pangrova.coordinator.generation.DurableGenerationDispatcher
+    private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+
+    void configureNativeIndexOutput(CoordinatorNativeIndexOutputDeployment installed) {
+        if (nativeIndexOutput != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Native index output placement must be configured once before dispatch");
+        }
+        nativeIndexOutput = java.util.Objects.requireNonNull(installed);
+    }
+
+    private volatile org.pangrova.coordinator.generation.DurableGenerationDispatcher
             artifactBuildDispatcher;
+
+    org.pangrova.coordinator.generation.GenerationMultipartEndpoint generationMultipart() {
+        return new org.pangrova.coordinator.generation.GenerationMultipartEndpoint((peer, attempt) -> {
+            var dispatcher = artifactBuildDispatcher;
+            return dispatcher == null ? java.util.Optional.empty() : dispatcher.multipartControl(peer, attempt);
+        });
+    }
     private org.pangrova.coordinator.materialization.MaterializationMaintenance
             materializationMaintenance;
-    private org.pangrova.observability.sdk.metrics.CoordinatorMetrics coordinatorMetrics;
     private QueryDispatcher queryDispatcher;
+    private java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites =
+            java.util.Optional.empty();
+
+    void setOriginalSdkWrites(
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> runtime) {
+        originalSdkWrites = java.util.Objects.requireNonNull(runtime);
+    }
+
     private org.pangrova.persistence.query.api.state.QueryStateJournal stateJournal;
     private SqlSessionStore sqlSessions;
     private CoordinatorSpeculativeTaskRegistry speculativeTaskRegistry;
     private QueryExecutionBootstrap queryExecutionBootstrap;
+    private PaimonWorkerStageOperations paimonStageOperations;
+    private boolean compactionStageOperationsClosed;
+    private IcebergWorkerStageOperations icebergStageOperations;
+    private LanceWorkerStageOperations lanceStageOperations;
+
+    synchronized PaimonWorkerStageOperations paimonStageOperations(
+            PaimonAuthoritativeCatalogFactory factory) {
+        if (compactionStageOperationsClosed || metadataDataSource == null || stateJournal == null) {
+            throw new IllegalStateException("Qualified compaction stage control is unavailable");
+        }
+        if (paimonStageOperations == null) {
+            paimonStageOperations = new PaimonWorkerStageOperations(
+                    new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
+                            metadataDataSource),
+                    factory::stageAccess);
+        }
+        return paimonStageOperations;
+    }
+
+    private synchronized void closeCompactionStageOperations() {
+        compactionStageOperationsClosed = true;
+        if (paimonStageOperations != null) paimonStageOperations.close();
+        if (icebergStageOperations != null) icebergStageOperations.close();
+        if (lanceStageOperations != null) lanceStageOperations.close();
+    }
+
+    private org.pangrova.coordinator.query.statement.WorkerCompactionRunHost workerCompactionHost;
+    private CoordinatorCompactionDeployment.StageControlLifetime compactionStageTransport;
+    private boolean workerCompactionClosed;
+    private java.util.concurrent.ScheduledFuture<?> workerCompactionExpiryPoll;
+
+    private WorkerCompactionRecoveryRuntime compactionRecovery;
+
+    /** Supplies the initialized Coordinator owners to the explicitly qualified Lance deployment. */
+    synchronized LanceRecordedCompactionDeployment.Runtime lanceCompactionRuntime(
+            org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess inventory,
+            LanceCompactionPlanningArtifact.GrantSource grants) {
+        requireWorkerCompactionAvailable();
+        return new LanceRecordedCompactionDeployment.Runtime(
+                java.util.Objects.requireNonNull(inventory), stateJournal, queryDispatcher.taskDispatcher(),
+                queryDispatcher.workerSelector(), workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
+                this::originalLanceCompactionOwner, java.util.Objects.requireNonNull(grants));
+    }
+
+    private org.pangrova.execution.api.ownership.ExecutionAnchor originalLanceCompactionOwner(
+            org.pangrova.protocol.catalog.CompactionPlanningRequest request) {
+        var execution = request.run().runId().toString();
+        var owner = coordinationService.requireExecutionAnchor(execution);
+        if (!coordinationService.validateDurableExecutionToken(execution, owner.fencingToken())) {
+            throw new IllegalStateException("The original Lance compaction execution is no longer owned");
+        }
+        return owner;
+    }
+
+    LanceCompactionPlanningArtifact.GrantSource originalLanceFinalizationGrants(
+            LanceCompactionFinalizationBudget budget) {
+        return request -> budget.bind(request, originalLanceCompactionOwner(request),
+                coordinationService.getCurrentEpoch());
+    }
+
+    /** Route exact old maintenance anchors before HA can classify them as ordinary SQL. */
+    synchronized void prepareQualifiedCompactionRecovery(CoordinatorCompactionDeployment deployment,
+            java.util.Optional<PaimonAuthoritativeCatalogFactory> factory) {
+        if (compactionRecovery != null || recoveredTaskDrains == null || metadataDataSource == null
+                || coordinationService == null || moduleBootstrap == null
+                || moduleBootstrap.getDistributedLease() == null) {
+            throw new IllegalStateException("Qualified compaction recovery composition is unavailable");
+        }
+        var catalogs = metadataBootstrap.catalogRegistry();
+        var paimon = new PaimonCompactionRecoveryRuntime(coordinationService,
+                moduleBootstrap.getDistributedLease(), catalogs.tableMaintenance(), catalogs.tableControl(),
+                new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement(
+                        metadataDataSource), factory, deployment);
+        compactionRecovery = new WorkerCompactionRecoveryRuntime(coordinationService,
+                new org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionRecoveryRetirement(
+                        metadataDataSource), paimon);
+        recoveredTaskDrains.installCompactionRecovery(compactionRecovery);
+    }
+
+    synchronized void installRetainedStageFileRead(CoordinatorRetainedStageFileDeployment deployment,
+            NativeDatasetControlBootstrap catalogs) {
+        requireWorkerCompactionAvailable();
+        if (retainedStageFileRuns != null || remoteTaskDispatcher == null) {
+            throw new IllegalStateException("Retained FILE query owner already installed or unavailable");
+        }
+        var runs = new RetainedStageFileRuns(deployment.maxConcurrent());
+        var issuer = new org.pangrova.coordinator.file.importing.RetainedStageFileIssuer(
+                event -> stateJournal.appendTaskIssuancesSync(java.util.List.of(event)), java.time.Clock.systemUTC());
+        retainedStageFileQueryRead = new RetainedStageFileQueryRead(issuer, deployment.worker(), runs,
+                workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
+                queryDispatcher, remoteTaskDispatcher);
+        nativeReadReceiptPorts.bindRetainedFileWriter(deployment.worker(),
+                coordinationService::requireExecutionAnchor, catalogs::catalogAuthority);
+        retainedStageFileRuns = runs;
+    }
+
+    synchronized RetainedStageFileQueryRead requireRetainedStageFileQueryRead() {
+        if (retainedStageFileQueryRead == null || compactionStageTransport == null) {
+            throw new UnsupportedOperationException("No independently installed retained FILE query owner");
+        }
+        return retainedStageFileQueryRead;
+    }
+
+    /** The transport and Worker route become live before any public query or maintenance entry. */
+    synchronized void startQualifiedCompaction(CoordinatorCompactionDeployment deployment,
+            java.util.Optional<PaimonAuthoritativeCatalogFactory> factory,
+            java.util.Optional<IcebergCompactionCatalogs> iceberg, NativeDatasetControlBootstrap lance) {
+        requireWorkerCompactionAvailable();
+        config.requireAuthenticatedTenancy();
+        var roles = new java.util.HashMap<Class<?>, java.util.function.Supplier<?>>();
+        if (stageImports != null) {
+            stageImports.frozenReadRuns().ifPresent(runs -> roles.put(FrozenStageReadRuns.class, () -> runs));
+        }
+        if (retainedStageFileRuns != null) roles.put(RetainedStageFileRuns.class, () -> retainedStageFileRuns);
+        deployment.lancePlanning().ifPresent(runs -> roles.put(LanceRecordedPlanningRuns.class, () -> runs));
+        factory.ifPresent(paimon -> roles.put(PaimonWorkerStageOperations.class,
+                () -> paimonStageOperations(paimon)));
+        if (iceberg.isPresent()) {
+            var operations = iceberg.orElseThrow().operations(new IssuedCompactionStages(
+                    new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
+                            metadataDataSource)));
+            icebergStageOperations = operations;
+            roles.put(IcebergWorkerStageOperations.class, () -> operations);
+        }
+        if (lance != null) {
+            // Exposed only if the independent StageControlFactory explicitly selects the authenticated endpoint.
+            lanceStageOperations = new LanceWorkerStageOperations(
+                    new IssuedCompactionStages(
+                            new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
+                                    metadataDataSource)),
+                    (original, tenant) -> lance.catalogAuthority(original));
+            roles.put(LanceWorkerStageOperations.class,
+                    () -> lanceStageOperations);
+        }
+        compactionStageTransport = java.util.Objects.requireNonNull(
+                deployment.stageControl().start(new CoordinatorStageServices(roles)), "qualified stage transport");
+        // Retain the opened owner if host installation fails. Bootstrap rollback joins
+        // it before stage operations, catalog or persistence can be closed.
+        var policy = iceberg.map(catalogs -> catalogs.policy(deployment.policy(),
+                java.util.Optional.of(metadataDataSource))).orElse(deployment.policy());
+        var grants = iceberg.map(catalogs -> catalogs.grants(deployment.grants())).orElse(deployment.grants());
+        grants = new PaimonMowPlacement(deployment.paimonMow()).grants(grants);
+        grants = new PaimonDynamicHashPlacement(deployment.paimonDynamicHash()).grants(grants);
+        grants = new PaimonLookupMorPlacement(deployment.paimonLookupMor()).grants(grants);
+        installWorkerCompaction(policy, grants, deployment.maxActiveRuns(),
+                deployment.leaseTtl());
+        if (compactionRecovery != null) compactionRecovery.enable();
+    }
+
+    /**
+     * Installs the actual JDBC-backed Worker route only after the deployment has positively
+     * qualified format resources and Worker grants. SQL and the existing scheduled maintenance
+     * use one host and one report receiver; no separate local execution path is registered.
+     */
+    private void requireWorkerCompactionAvailable() {
+        if (workerCompactionClosed || workerCompactionHost != null || compactionStageTransport != null
+                || metadataDataSource == null || coordinationService == null
+                || moduleBootstrap == null || moduleBootstrap.getDistributedLease() == null
+                || taskStatusReceiver == null || queryExecutionBootstrap == null || terminalCleanupExecutor == null
+                || !(stateJournal instanceof RecoveredTaskDrainJournal)) {
+            throw new IllegalStateException("Qualified distributed compaction composition is unavailable");
+        }
+    }
+
+    private void installWorkerCompaction(
+            org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Policy deployment,
+            org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
+            int maxActiveRuns, java.time.Duration leaseTtl) {
+        var drains = (RecoveredTaskDrainJournal) stateJournal;
+        var coordinator = new org.pangrova.coordinator.query.statement.WorkerCompactionCoordinator(
+                queryDispatcher.taskDispatcher(), stateJournal, drains,
+                new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
+                        metadataDataSource),
+                new org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority(
+                        metadataDataSource),
+                taskTracker, taskStatusReceiver, queryDispatcher.workerSelector(), grants,
+                coordinationService::getCurrentEpoch, java.time.Clock.systemUTC());
+        var authorities = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Authorities(
+                coordinationService, moduleBootstrap.getDistributedLease(),
+                metadataBootstrap.catalogRegistry().tableMaintenance(), config.coordinatorId());
+        var host = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost(
+                coordinator, authorities, deployment, java.time.Clock.systemUTC(),
+                leaseTtl, maxActiveRuns);
+        // Both manual and scheduled execution already share this owner. There is only
+        // one publication point, including a query-only role with no scheduled maintenance.
+        long interval = Math.max(1, Math.min(config.workerHealthCheckIntervalMs(), leaseTtl.toMillis() / 3));
+        var expiryInFlight = new java.util.concurrent.atomic.AtomicBoolean();
+        var expiry = schedulerExecutor().scheduleWithFixedDelay(() -> {
+            if (!expiryInFlight.compareAndSet(false, true)) return;
+            try {
+                terminalCleanupExecutor.execute(() -> {
+                    try {
+                        host.expireIdleRuns();
+                    } catch (RuntimeException failure) {
+                        LOG.warn("event=worker_compaction_expiry_reconcile_failed", failure);
+                    } finally {
+                        expiryInFlight.set(false);
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                expiryInFlight.set(false);
+                LOG.warn("event=worker_compaction_expiry_schedule_failed", rejected);
+            }
+        }, interval, interval, java.util.concurrent.TimeUnit.MILLISECONDS);
+        try {
+            moduleBootstrap.installWorkerCompaction(host);
+        } catch (RuntimeException failure) {
+            expiry.cancel(false);
+            try {
+                host.close();
+            } catch (RuntimeException cleanup) {
+                if (cleanup != failure) failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+        workerCompactionHost = host;
+        workerCompactionExpiryPoll = expiry;
+    }
+
+    private void closeWorkerCompaction() {
+        org.pangrova.coordinator.query.statement.WorkerCompactionRunHost host;
+        synchronized (this) {
+            workerCompactionClosed = true;
+            if (compactionRecovery != null) compactionRecovery.seal();
+            if (workerCompactionExpiryPoll != null) workerCompactionExpiryPoll.cancel(false);
+            host = workerCompactionHost;
+        }
+        if (host != null) host.closeAndDrain(EXECUTOR_DRAIN_TIMEOUT_MILLIS);
+    }
+
+    private void closeCompactionStageTransport() {
+        CoordinatorCompactionDeployment.StageControlLifetime transport;
+        synchronized (this) {
+            transport = compactionStageTransport;
+        }
+        if (transport != null) {
+            transport.close();
+            synchronized (this) {
+                compactionStageTransport = null;
+            }
+        }
+    }
+
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
     private java.util.concurrent.ScheduledFuture<?> trainingReadPoll;
     private StageImportRuntime stageImports;
@@ -161,6 +482,23 @@ final class QueryBootstrap {
                    org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
                    CurrentModelAuthority modelAuthority,
                    java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
+        this(config, tracingProvider, metricsProvider, accessControl, metadataBootstrap, moduleBootstrap,
+                metadataDataSource, streamingBootstrap, coordinationService, secretResolver, dataCatalogStores,
+                modelAuthority, paimonSourceAuthority, CoordinatorQueryReleasePolicies.unavailable());
+    }
+
+    // Original immutable startup owner; no late enrollment through SQL or Worker traffic.
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    QueryBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
+                   MetricsProvider metricsProvider, AccessControl accessControl,
+                   MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap,
+                   javax.sql.DataSource metadataDataSource, StreamingBootstrap streamingBootstrap,
+                   HighAvailabilityCoordinationService coordinationService,
+                   org.pangrova.security.api.secret.SecretResolver secretResolver,
+                   org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
+                   CurrentModelAuthority modelAuthority,
+                   java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority,
+                   CoordinatorQueryReleasePolicies releasePolicies) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.metricsProvider = metricsProvider;
@@ -182,6 +520,7 @@ final class QueryBootstrap {
         this.dataCatalogStores = dataCatalogStores;
         this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
         this.paimonSourceAuthority = java.util.Objects.requireNonNull(paimonSourceAuthority, "paimonSourceAuthority");
+        this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
         artifactStores = new PostgresGenerationStores(modelAuthority, CoordinatorTableWriteAuthority.create());
     }
 
@@ -193,7 +532,7 @@ final class QueryBootstrap {
         CoordinatorPreflightChecks.validateJdbcConnection(metadataDataSource);
         var runtimeFactory = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
-                queryAuditServices.auditService()));
+                queryAuditServices.auditService(), queryAuditServices.operatorStatsRegistry()));
         WorkerRegistry workerRegistry = runtimeFactory.createWorkerRegistry();
         workerManager = new WorkerManager(
                 config.workerSuspectThresholdMs(), config.workerDeadThresholdMs(), workerRegistry,
@@ -219,7 +558,9 @@ final class QueryBootstrap {
                 ? new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker() : null;
         org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases =
                 createReaderPinLeases();
-        SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases, accessControl)
+        var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
+        SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
+                accessControl, skipRatios, indexMetadataStore(moduleBootstrap), createNativeMaterializationCommits())
                 .buildSqlCompiler();
         taskScheduler = QueryPlacementFactory.create(
                 moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());
@@ -231,14 +572,16 @@ final class QueryBootstrap {
         auditEmitter = runtimeFactory.createAuditEmitter();
         stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
-                moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService));
-        wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog), catalog);
+                moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService),
+                releasePolicies.exactStage(), secretResolver);
+        wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
                 java.util.Optional.ofNullable(readerPinLeases)
                         .map(org.pangrova.coordinator.materialization.QueryReaderPinLifecycle::new), sqlSessions);
         queryManager = queryManagerResult.queryManager();
         asyncSubmitExecutor = queryManagerResult.asyncExecutor();
+        queryDispatcher.setRealtimeCreateCompletionExecutor(asyncSubmitExecutor);
         submitDeadlines = queryManagerResult.submitDeadlines();
         durableRecovery.installShuffleCleanup(queryManager, queryDispatcher);
         taskStatusReceiver = buildTaskStatusReceiver();
@@ -246,12 +589,21 @@ final class QueryBootstrap {
             stageImports.start(queryManager, stateJournal, writeCommitJournal,
                     remoteTaskDispatcher);
         }
+        if (releasePolicies.retainedRealtimeHistory().isPresent()
+                && (queryExecutionBootstrap.trainingDatasetService() == null || moduleBootstrap == null
+                    || moduleBootstrap.getTenantResolver() == null || writeCommitJournal == null)) {
+            throw new IllegalStateException("Retained event history requires its original Dataset and journal owners");
+        }
         if (queryExecutionBootstrap.trainingDatasetService() != null && moduleBootstrap != null
                 && moduleBootstrap.getTenantResolver() != null) {
             trainingDatasetReads = new org.pangrova.coordinator.feature.TrainingDatasetReadService(
                     queryExecutionBootstrap.trainingDatasetService(), queryManager, queryDispatcher, taskTracker,
                     stateJournal::appendTaskIssuancesSync,
-                    java.time.Duration.ofSeconds(config.effectiveTaskTimeoutSeconds()), java.time.Clock.systemUTC());
+                    java.time.Duration.ofSeconds(config.effectiveTaskTimeoutSeconds()), java.time.Clock.systemUTC(),
+                    releasePolicies.retainedRealtimeHistory(), executionId -> writeCommitJournal == null
+                            ? java.util.Optional.empty() : writeCommitJournal.getReceipt(executionId),
+                    java.util.Optional.ofNullable(blobFlightRole), java.util.Optional.ofNullable(ossBlobRestRole),
+                    java.util.Optional.ofNullable(ossBlobFlightRole));
         }
         startTimeoutScheduler();
         terminalCleanupExecutor = ManagedExecutorFactory.newBoundedThreadPool(
@@ -262,6 +614,12 @@ final class QueryBootstrap {
             recoveredTaskDrains = new RecoveredTaskDrainPoll(drainJournal, remoteTaskDispatcher::recoverTaskDrain,
                     this::releaseDrainedRecovery, shuffleCleanupExecutor, config.workerHealthCheckIntervalMs(),
                     trainingDatasetReads == null ? ignored -> { } : trainingDatasetReads::recoveredDrained);
+            if (metadataDataSource != null && coordinationService != null) {
+                var cdcRecovery = new CdcPreparedRecoveryRuntime(coordinationService,
+                        new org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore(
+                                metadataDataSource));
+                recoveredTaskDrains.installCdcRecovery(cdcRecovery::visit);
+            }
         }
         if (readerPinLeases != null) {
             readerPinRenewalExecutor = ManagedExecutorFactory.newBoundedThreadPool(
@@ -272,11 +630,21 @@ final class QueryBootstrap {
                 java.time.Duration.ofSeconds(config.queryRetentionSeconds()),
                 java.time.Duration.ofSeconds(config.queryCleanupIntervalSeconds()));
         startSpeculationScheduler();
-        selfIntelligence = new SelfIntelligenceBootstrap(
-                moduleBootstrap, schedulerExecutor(), embeddingModelRegistry);
-        selfIntelligence.initialize(queryExecutionBootstrap);
+        selfIntelligence = new SelfIntelligenceBootstrap(moduleBootstrap, schedulerExecutor());
+        selfIntelligence.initialize();
         selfIntelligence.wireIntoQueryDispatcher(queryDispatcher);
         runtimeFactory.configureTenantAdmission(queryManager, workerManager);
+        if (moduleBootstrap != null) {
+            var tls = config.shuffleTlsConfig();
+            var resultSecurity = tls == null
+                    ? org.pangrova.transport.client.security.ResultTransportSecurity.systemTrust(false)
+                    : new org.pangrova.transport.client.security.ResultTransportSecurity(
+                            true, tls.rootCa(), tls.certificateChain(), tls.privateKey());
+            moduleBootstrap.installQualityQueryRunner(queryManager, moduleBootstrap.getTenantResolver(),
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
+                    resultSecurity, java.time.Duration.ofSeconds(config.queryTimeoutSeconds()),
+                    catalog == null ? null : catalog.tableGovernance());
+        }
         durableRecovery.startObservedStaging(catalog);
         LOG.info("event=query_bootstrap_complete speculation={} embedding={}",
                 config.speculationEnabled(),
@@ -299,9 +667,11 @@ final class QueryBootstrap {
                         config, moduleBootstrap, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
                         dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
-                        paimonSourceAuthority));
+                        paimonSourceAuthority, releasePolicies),
+                java.util.Optional.ofNullable(ossBlobRestRole));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
-        var generatedValueReads = materializationFactory.createGeneratedValueReads();
+        var generatedValueReads = materializationFactory.createGeneratedValueReads(
+                this::validateArtifactSnapshot, catalog);
         var publishedReads = artifactBuildStore == null ? null
                 : new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
                         artifactBuildStore);
@@ -316,7 +686,12 @@ final class QueryBootstrap {
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,
                 featureViewService, materializationFactory.createTrainingDataset(catalog), embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
-        if (stageImports != null) queryExecutionBootstrap.setStageImportWrites(stageImports.writeAdmission());
+        queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
+        queryExecutionBootstrap.setOriginalSdkWrites(originalSdkWrites);
+        if (stageImports != null) {
+            var writes = stageImports.writeAdmission();
+            if (writes != null) queryExecutionBootstrap.setStageImportWrites(writes);
+        }
         queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
                         controlPlaneResultService,
@@ -324,7 +699,7 @@ final class QueryBootstrap {
         this.remoteTaskDispatcher = queryExecutionBootstrap.remoteTaskDispatcher();
         if (stateJournal != null) {
             taskTracker.addExecutionDrainListener(actual -> {
-                var receipt = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+                var receipt = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                         .compactExecutionDrainReceipt(actual);
                 var attempt = receipt.getAttempt();
                 var owner = attempt.getExecutionOwner();
@@ -340,22 +715,32 @@ final class QueryBootstrap {
                     new CoordinatorSpeculativeWorkerInventory(workerManager),
                     speculativeTaskRegistry);
             speculativeTaskLauncher.setCancelRetrier(
-                    new CoordinatorSpeculativeAttemptCanceller(
-                            queryDispatcher.cancelRetrier()));
+                    new CoordinatorSpeculativeAttemptCanceller(queryDispatcher::cancelExactTask));
             taskTracker.addExecutionDrainListener(speculativeTaskLauncher::executionDrained);
         }
     }
 
+    /** The write role owns the indexing bootstrap; a query-only role owns the read bootstrap. */
+    static org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore indexMetadataStore(
+            ModuleIntegrationBootstrap moduleBootstrap) {
+        if (moduleBootstrap == null) return null;
+        var indexing = moduleBootstrap.getIndexingBootstrap();
+        if (indexing != null) return indexing.getMetadataStore();
+        var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
+        return queryIndexing == null ? null : queryIndexing.getMetadataStore();
+    }
+
     static IndexAwareSplitFetcher createIndexedReads(ModuleIntegrationBootstrap moduleBootstrap,
-            CatalogRegistry catalog) {
+            CatalogRegistry catalog,
+            org.pangrova.coordinator.indexing.IndexSkipRatioRecorder skipRatioRecorder) {
         if (moduleBootstrap == null) return null;
         var indexing = moduleBootstrap.getIndexingBootstrap();
         if (indexing != null) {
             return new IndexAwareSplitFetcher(catalog, indexing.getSplitFilter(),
-                    indexing.getMetadataStore());
+                    indexing.getMetadataStore(), skipRatioRecorder);
         }
         var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
-        return queryIndexing == null ? null : queryIndexing.createSplitFetcher(catalog);
+        return queryIndexing == null ? null : queryIndexing.createSplitFetcher(catalog, skipRatioRecorder);
     }
 
     void shutdown() {
@@ -369,6 +754,9 @@ final class QueryBootstrap {
 
     private void drainSubmissions() {
         sealAdmission();
+        closeWorkerCompaction();
+        closeCompactionStageTransport();
+        closeCompactionStageOperations();
         if (stageImportPoll != null) stageImportPoll.cancel(false);
         if (stageImports != null) stageImports.close();
         if (trainingReadPoll != null) trainingReadPoll.cancel(false);
@@ -376,6 +764,7 @@ final class QueryBootstrap {
         if (trainingPublicationPoll != null) trainingPublicationPoll.cancel(false);
         if (trainingRetentionPoll != null) trainingRetentionPoll.close();
         if (selfIntelligence != null) selfIntelligence.stopScheduling();
+        if (queryDispatcher != null) queryDispatcher.stopRealtimeCreateCompletions();
         if (asyncSubmitExecutor != null) {
             org.pangrova.common.concurrency.ExecutorDrain.shutdownAndAwait(
                     asyncSubmitExecutor, EXECUTOR_DRAIN_TIMEOUT_MILLIS);
@@ -467,11 +856,17 @@ final class QueryBootstrap {
                         artifactStores.stages(
                                 metadataDataSource),
                         artifactStores.exchanges(metadataDataSource),
-                        queryDispatcher.dagEngine(), this::validateArtifactSnapshot),
+                        artifactStores.multipart(metadataDataSource),
+                        queryDispatcher.dagEngine(), this::validateArtifactSnapshot,
+                        this::prepareArtifactReadReceipts, this::terminalExportInventory, this::computeExportInventory),
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                         config.artifactDispatchLease(), config.artifactDispatchRetryDelay(),
                         config.artifactDispatchMaxInFlight()),
                 new OtelExecutionTraceContextFactory());
+        if (nativeIndexOutput != null) {
+            artifactBuildDispatcher.installNativeIndexWorkers(
+                    nativeIndexOutput.geometry().tenant(), nativeIndexOutput.enrolledWriters());
+        }
         artifactPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
             try {
                 artifactBuildDispatcher.pollOnce();
@@ -497,6 +892,27 @@ final class QueryBootstrap {
                 config.coordinatorId(), config.artifactDispatchMaxInFlight());
     }
 
+    private java.util.List<org.pangrova.protocol.v2.DataSplit> prepareArtifactReadReceipts(
+            org.pangrova.generation.api.job.GenerationJob job,
+            java.util.List<org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
+                    .ReadCandidate> candidates) {
+        var training = queryExecutionBootstrap.trainingDatasetService();
+        if (training == null) {
+            throw new IllegalStateException("Retained materialization has no existing Dataset lifecycle");
+        }
+        return training.prepareExportReadReceiptCandidates(job, candidates, nativeReadReceiptPorts);
+    }
+
+    private java.util.Optional<String> terminalExportInventory(org.pangrova.generation.api.job.GenerationJob job) {
+        var training = queryExecutionBootstrap.trainingDatasetService();
+        return training == null ? java.util.Optional.empty() : training.terminalExportInventory(job);
+    }
+
+    private java.util.Optional<String> computeExportInventory(org.pangrova.generation.api.job.GenerationJob job) {
+        var training = queryExecutionBootstrap.trainingDatasetService();
+        return training == null ? java.util.Optional.empty() : training.computeExportInventory(job);
+    }
+
     private void validateArtifactSnapshot(org.pangrova.generation.api.job.GenerationJob job) {
         if (GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())
                 && job.artifactId().startsWith("training-dataset/")) {
@@ -518,8 +934,9 @@ final class QueryBootstrap {
             return;
         }
         if (GenerationOutputTypeIds.VECTOR_INDEX.equals(job.artifactType())
-                || GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType())) {
-            throw new IllegalStateException("Native index artifact has no snapshot lifecycle owner");
+                || GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType())
+                || GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(job.artifactType())) {
+            throw new IllegalStateException("Native artifact has no snapshot lifecycle owner");
         }
     }
 
@@ -533,9 +950,11 @@ final class QueryBootstrap {
         }
         var kernels = queryExecutionBootstrap.materializationKernels();
         var store = new org.pangrova.coordinator.materialization.CoordinatorPhysicalGenerationStore(
-                kernels.catalogs(), new OtelExecutionTraceContextFactory());
+                kernels.catalogs(), new OtelExecutionTraceContextFactory(), kernels.commits());
         var recovery = new org.pangrova.coordinator.materialization.NativeCommitRecovery(
-                metadataDataSource, store, kernels.catalogs());
+                kernels.commits(), store, kernels.catalogs());
+        var maintenanceSettings = org.pangrova.coordinator.materialization.MaterializationMaintenance.Settings
+                .defaults(config.coordinatorId());
         materializationMaintenance =
                 new org.pangrova.coordinator.materialization.MaterializationMaintenance(
                         kernels, service, config.coordinatorId(), queryManager,
@@ -545,10 +964,10 @@ final class QueryBootstrap {
                                         org.pangrova.common.concurrency.ManagedExecutorFactory
                                                 .newSingleThreadExecutor("materialization-control"),
                                         org.pangrova.common.concurrency.ManagedExecutorFactory
-                                                .newSingleThreadExecutor("materialization-refresh"),
-                                        org.pangrova.coordinator.materialization
-                                                .MaterializationMaintenance.Settings.defaults(
-                                                        config.coordinatorId())),
+                                                .newBoundedThreadPool("materialization-refresh",
+                                                        maintenanceSettings.schedulesPerTick(),
+                                                        maintenanceSettings.schedulesPerTick()),
+                                        maintenanceSettings),
                                                                 new OtelExecutionTraceContextFactory());
         materializationMaintenance.start();
     }
@@ -580,6 +999,13 @@ final class QueryBootstrap {
         return repository == null ? null
                 : org.pangrova.materialization.usecase.ReaderPinLeases.forActiveQueries(
                         repository, java.time.Instant::now);
+    }
+
+    private org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits
+            createNativeMaterializationCommits() {
+        return metadataDataSource == null ? null
+                : new org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits(
+                        metadataDataSource);
     }
 
     private void startTimeoutScheduler() {
@@ -630,11 +1056,12 @@ final class QueryBootstrap {
         writeCommitJournal = WriteCommitComponentFactory.createJournal(metadataDataSource);
         writeCommitRecoveryService = WriteCommitComponentFactory.createRecoveryService(
                 writeCommitJournal, catalog,
-                WriteCommitComponentFactory.createQuarantineStore(metadataDataSource));
+                WriteCommitComponentFactory.createQuarantineStore(metadataDataSource), originalSdkWrites);
         TaskStatusReceiver receiver = createTaskStatusReceiver(
                 catalog, engine, writeCommitJournal);
+        originalSdkWrites.ifPresent(receiver::setOriginalSdkWrites);
         if (moduleBootstrap != null && moduleBootstrap.getWriteQualityGate() != null) {
-            receiver.setWriteQualityGate(moduleBootstrap.getWriteQualityGate());
+            receiver.setWriteQualityGateWithInput(moduleBootstrap.getWriteQualityGate());
         }
         org.pangrova.coordinator.query.task.write.WriteCommitFencer fencer =
                 WriteCommitComponentFactory.createFencer(coordinationService);
@@ -645,8 +1072,15 @@ final class QueryBootstrap {
     }
 
     JournaledCdcRuntime.WorkerDispatch cdcWorkerDispatch(HighAvailabilityCoordinationService service) {
+        return cdcWorkerDispatch(service, java.util.Optional.empty());
+    }
+
+    JournaledCdcRuntime.WorkerDispatch cdcWorkerDispatch(HighAvailabilityCoordinationService service,
+            java.util.Optional<IcebergOriginalSdkWriteRuntime> originalIceberg) {
         return new JournaledCdcRuntime.WorkerDispatch(service, queryDispatcher.taskDispatcher(),
-                queryDispatcher.workerSelector(), taskTracker, taskStatusReceiver, stateJournal);
+                queryDispatcher.workerSelector(), taskTracker, taskStatusReceiver, stateJournal,
+                new org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore(
+                        metadataDataSource)::record, originalIceberg);
     }
 
     private boolean releaseDrainedRecovery(org.pangrova.execution.api.ownership.ExecutionAnchor claim) {
@@ -663,6 +1097,48 @@ final class QueryBootstrap {
             throw new IllegalStateException("Durable recovery requires the shared task journal");
         }
         return journal.observedRecoveryExecutions(executions);
+    }
+
+    java.util.Set<String> observedCompactionRecoveries(
+            java.util.List<org.pangrova.execution.api.ownership.ExecutionAnchor> claims,
+            java.util.Set<String> eligible) {
+        var recovery = compactionRecovery;
+        if (recovery == null) return java.util.Set.of();
+        return claims.stream().filter(claim -> eligible.contains(claim.executionId()) && recovery.owns(claim))
+                .map(org.pangrova.execution.api.ownership.ExecutionAnchor::executionId)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    /** Must be called only by the qualified continuation composition before the ordinary recovery owner starts. */
+    synchronized void installOrdinaryQueryContinuation(RecoveredTaskDrainPoll.OrdinaryReadContinuation runtime) {
+        if (recoveredTaskDrains == null || queryManager == null
+                || config.shuffleMode() != org.pangrova.config.enums.ShuffleMode.REMOTE) {
+            throw new IllegalStateException("Ordinary query continuation requires governed remote Shuffle recovery");
+        }
+        recoveredTaskDrains.installOrdinaryContinuation(runtime);
+        queryManager.bindOrdinaryRetryObserver(recoveredTaskDrains::offerOrdinaryRetry);
+    }
+
+    /** Explicit assembly for a deployment that qualified the governed remote result continuation. */
+    synchronized void installOrdinaryQueryContinuation(CoordinatorOriginalResultRelease release,
+            java.util.Optional<CoordinatorOriginalAdaptiveRelease> adaptive) {
+        if (!(stateJournal instanceof org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal journal)
+                || metadataBootstrap == null || queryExecutionBootstrap == null) {
+            throw new IllegalStateException("Original result continuation requires the existing durable query owner");
+        }
+        var runtime = new OriginalReadContinuationRuntime(queryManager, queryDispatcher, durableRecovery, journal,
+                metadataBootstrap.catalogRegistry(), queryExecutionBootstrap.originalResultRecoveryProvider(), release,
+                adaptive, submitDeadlines, asyncSubmitExecutor);
+        taskTracker.addExecutionDrainListener(actual -> {
+            var compact = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
+                    .compactExecutionDrainReceipt(actual);
+            var attempt = compact.getAttempt();
+            var owner = attempt.getExecutionOwner();
+            journal.retainJoinedResultExit(attempt.getQueryOrJobId(), attempt.getTaskId(), owner.getOwnerIncarnation(),
+                    owner.getFencingToken(), org.pangrova.common.crypto.Sha256Digests.sha256Hex(attempt.toByteArray()),
+                    compact.toByteArray());
+        });
+        installOrdinaryQueryContinuation(runtime);
     }
 
     void trackRecoveredTaskDrains(java.util.List<org.pangrova.execution.api.ownership.ExecutionAnchor> claims) {
@@ -715,7 +1191,7 @@ final class QueryBootstrap {
         if (metricsProvider == null) {
             return;
         }
-        coordinatorMetrics = new org.pangrova.observability.sdk.metrics.CoordinatorMetrics(
+        new org.pangrova.observability.sdk.metrics.CoordinatorMetrics(
                 metricsProvider, () -> (double) workerManager.getActiveWorkers().size());
         LOG.info("event=coordinator_metrics_initialized");
     }
@@ -731,11 +1207,255 @@ final class QueryBootstrap {
         return sqlSessions == null ? null : new SqlSessionResource(sqlSessions, moduleBootstrap.getTenantResolver());
     }
 
-    org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource() {
+    AccessControl accessControl() { return accessControl; }
+
+    org.pangrova.security.tenant.TenantResolver tenantResolver() {
+        return moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver();
+    }
+
+    org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource() {
+        return moduleBootstrap == null ? null : moduleBootstrap.getLineageResource();
+    }
+
+    org.pangrova.protocol.http.TaskFileCustodyReply proveOriginalRetainedBlobResult(
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            org.pangrova.protocol.http.TaskFileCustodyRequest proof,
+            org.pangrova.protocol.v2.TaskRequest retained) {
+        if (trainingDatasetReads == null || (blobFlightRole == null && ossBlobFlightRole == null)) {
+            throw new IllegalStateException("Original retained Blob query owner is not installed");
+        }
+        return trainingDatasetReads.proveOriginalRetainedBlobResult(peer, proof, retained);
+    }
+
+    org.pangrova.protocol.http.TaskFileCustodyReply proveOriginalHistoryRead(
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            org.pangrova.protocol.http.TaskFileCustodyRequest proof,
+            org.pangrova.protocol.v2.TaskRequest retained) {
+        if (trainingDatasetReads == null) {
+            throw new IllegalStateException("Original retained history query owner is not installed");
+        }
+        return trainingDatasetReads.proveOriginalHistoryRead(peer, proof, retained);
+    }
+
+    java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedHistoryAccess>
+            retainedRealtimeHistory() {
+        return trainingDatasetReads == null ? java.util.Optional.empty() : trainingDatasetReads.retainedHistoryAccess();
+    }
+
+    java.util.concurrent.CompletionStage<org.pangrova.query.api.submission.QuerySubmissionResult>
+            submitOfficialRankedRead(TrustedOfficialRankedRead request, QuerySession caller) {
+        String queryId = java.util.UUID.randomUUID().toString();
+        return queryManager.submitAdmittedRead(queryId, "READ ORIGINAL OFFICIAL INDEX", caller,
+                (state, session) -> queryDispatcher.startOfficialRankedRead(state, request.sourceSelect(),
+                        session, request.table(), request.selected(), request.accepted(), request.intent()));
+    }
+
+    java.util.concurrent.CompletionStage<org.pangrova.query.api.submission.QuerySubmissionResult>
+            submitRetainedStageFileInsert(String queryId, String sql, QuerySession caller,
+                    org.pangrova.connector.api.metadata.table.QualifiedTableName target,
+                    org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits,
+                    TrustedRetainedFileInsertSource source, NativeDatasetControlBootstrap catalogOwner) {
+        requireRetainedStageFileQueryRead();
+        var statement = new org.pangrova.parser.syntax.AntlrSqlParser().parse(sql);
+        return queryManager.submitAdmittedWrite(queryId, sql, caller.withQueryId(queryId), (state, session) -> {
+            if (!state.hasJournalOwnership() || state.journalGrant() == null
+                    || !queryId.equals(state.journalGrant().executionId())) {
+                throw new IllegalStateException("Retained FILE INSERT lacks its original admitted write grant");
+            }
+            var input = new org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission(
+                    queryId, session.tenantId(), target, limits);
+            return queryDispatcher.startRetainedFileInsert(state, statement, session, input,
+                    authorized -> selectRetainedFile(authorized, source, catalogOwner));
+        });
+    }
+
+    private org.pangrova.coordinator.query.execution.dispatch.RetainedStageFileInsert selectRetainedFile(
+            org.pangrova.query.api.session.QuerySession admitted, TrustedRetainedFileInsertSource source,
+            NativeDatasetControlBootstrap catalogOwner) {
+        try (var operation = admitted.queryAuthority().orElseThrow().enterOperation()) {
+            var anchor = coordinationService.requireExecutionAnchor(admitted.queryId());
+            var table = source.table();
+            var name = new org.pangrova.connector.api.metadata.table.SchemaTableName(table.schema(), table.table());
+            var connector = org.pangrova.coordinator.query.session.SessionContextConverter
+                    .toConnectorSession(admitted, table.catalog(), table.schema());
+            var metadata = metadataBootstrap.catalogRegistry().queryCatalog(table.catalog(), connector).metadata();
+            var selection = metadata.bindRead(connector, metadata.getTableHandle(connector, name)
+                    .withTimeTravelSnapshot(Long.toString(source.version())));
+            var snapshot = metadata.retainedPublication(connector, selection).orElseThrow();
+            if (snapshot.version() != source.version() || !snapshot.membershipId().equals(source.membershipId())
+                    || !snapshot.tenant().equals(admitted.tenantId())) {
+                throw new IllegalArgumentException("Retained FILE differs from the selected accepted publication");
+            }
+            var key = new org.pangrova.connector.api.metadata.SourceTableKey(admitted.tenantId(), name);
+            var file = source.file();
+            var row = new org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Selection(
+                    key, snapshot, anchor, source.field(), file.publicationId(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(file.uri()), file.object().checksum(),
+                    file.object().size(), file.mimeType());
+            return new org.pangrova.coordinator.query.execution.dispatch.RetainedStageFileInsert(
+                    table, selection, row, file, source.destinationColumn(),
+                    catalogOwner.catalogAuthority(snapshot.deployment()));
+        }
+    }
+
+    java.util.concurrent.CompletionStage<byte[]> submitRetainedStageFile(
+            TrustedRetainedStageFileRequest request, QuerySession caller, NativeDatasetControlBootstrap catalogOwner) {
+        var read = requireRetainedStageFileQueryRead();
+        String queryId = java.util.UUID.randomUUID().toString();
+        var result = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+        return queryManager.submitAdmittedRead(queryId, "READ ORIGINAL RETAINED STAGE FILE", caller,
+                (state, session) -> {
+                    if (!state.hasJournalOwnership() || state.journalGrant() == null
+                            || !queryId.equals(state.journalGrant().executionId())
+                            || !state.tryTransition(QueryState.PLANNING)) {
+                        throw new IllegalStateException("Retained FILE lacks its original admitted query grant");
+                    }
+                    var anchor = coordinationService.requireExecutionAnchor(queryId);
+                    var source = request.snapshot();
+                    var table = request.table();
+                    var file = request.file();
+                    var name = new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                            table.schema(), table.table());
+                    var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), name);
+                    var selected = new org.pangrova.protocol.catalog.StageFileSnapshotAuthority.Selection(
+                            key, source, anchor, request.field(), file.publicationId(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(file.uri()), file.object().checksum(),
+                            file.object().size(), file.mimeType());
+                    var authority = catalogOwner.catalogAuthority(source.deployment());
+                    result.set(read.read(session, table, request.selection(), authority, selected, file,
+                            request.offset(), request.bytes()).content());
+                    state.markNoResult();
+                    state.toFinisher().run();
+                    return java.util.concurrent.CompletableFuture.completedFuture(QueryDispatchOutcome.none());
+                }).thenApply(status -> {
+                    if (!queryId.equals(status.queryId()) || status.state() != QueryState.FINISHED
+                            || status.resultDisposition() != ResultDisposition.NONE) {
+                        throw new IllegalStateException("Original retained FILE read did not finish");
+                    }
+                    return java.util.Objects.requireNonNull(result.get(), "Missing original retained FILE window");
+                });
+    }
+
+    java.util.concurrent.CompletionStage<SourceSnapshot> publishOfficialIndex(
+            OfficialIndexPublicationExecutor.Request request,
+            QuerySession caller) {
+        var publication = new OfficialIndexPublicationExecutor(
+                metadataBootstrap.catalogRegistry(), accessControl);
+        return submitOfficialIndexPublication("PUBLISH ORIGINAL OFFICIAL INDEX", caller,
+                session -> publication.publish(session, request));
+    }
+
+    java.util.concurrent.CompletionStage<SourceSnapshot> publishScalarIndex(
+            OfficialIndexPublicationExecutor.ScalarRequest request, QuerySession caller) {
+        var publication = new OfficialIndexPublicationExecutor(
+                metadataBootstrap.catalogRegistry(), accessControl);
+        return submitOfficialIndexPublication("PUBLISH ORIGINAL SCALAR INDEX", caller,
+                session -> publication.publishScalar(session, request));
+    }
+
+    private java.util.concurrent.CompletionStage<SourceSnapshot> submitOfficialIndexPublication(
+            String label, QuerySession caller, java.util.function.Function<QuerySession, SourceSnapshot> publication) {
+        String queryId = java.util.UUID.randomUUID().toString();
+        var result = new java.util.concurrent.atomic.AtomicReference<SourceSnapshot>();
+        return queryManager.submitAdmittedWrite(queryId, label, caller,
+                (state, session) -> {
+                    if (!state.hasJournalOwnership() || state.journalGrant() == null
+                            || !queryId.equals(state.journalGrant().executionId())
+                            || !state.tryTransition(QueryState.PLANNING)) {
+                        throw new IllegalStateException("Official index publication lacks its original query grant");
+                    }
+                    result.set(publication.apply(session));
+                    state.markNoResult();
+                    state.toFinisher().run();
+                    return java.util.concurrent.CompletableFuture.completedFuture(
+                            QueryDispatchOutcome.none());
+                }).thenApply(status -> {
+                    if (!queryId.equals(status.queryId())
+                            || status.state() != QueryState.FINISHED
+                            || status.resultDisposition() != ResultDisposition.NONE) {
+                        throw new IllegalStateException("Original official index query did not finish");
+                    }
+                    return java.util.Objects.requireNonNull(result.get(), "Missing original index publication");
+                });
+    }
+
+    java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedPartitionEnrollment>
+            retainedSelectedOssDataset() {
+        if (trainingDatasetReads == null || releasePolicies.selectedOssPartition().isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(trainingDatasetReads.retainedPartitionEnrollment());
+    }
+
+    record DatasetQualificationServices(
+            org.pangrova.coordinator.feature.TrainingDatasetStatementService statements,
+            org.pangrova.coordinator.feature.TrainingDatasetReadService reads) { }
+
+    /** Package-private embedding seam, not a route or a feature flag. */
+    DatasetQualificationServices datasetQualificationServices() {
+        return new DatasetQualificationServices(java.util.Objects.requireNonNull(
+                queryExecutionBootstrap.trainingDatasetService()),
+                java.util.Objects.requireNonNull(trainingDatasetReads));
+    }
+
+    private java.util.List<TrainingDatasetsResource.HistorySource> retainedHistorySources(
+            QuerySession session, String stream,
+            java.util.Optional<TrainingDatasetsResource.HistoryInterval> interval) {
+        return retainedHistorySelection(session, stream, (table, epoch) -> {
+            var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
+            var selected = history.committedBatches(session, table, stream, epoch, () -> interval
+                    .map(bounds -> writeCommitJournal.committedCdcRange(session.tenantId(), stream, epoch,
+                            bounds.first(), bounds.last()))
+                    .orElseGet(() -> writeCommitJournal.committedCdcEventHead(session.tenantId(), stream, epoch)));
+            return java.util.Optional.of(selected.stream()
+                    .map(batch -> historySource(stream, table, batch)).toList());
+        }).orElseGet(java.util.List::of);
+    }
+
+    private java.util.Optional<TrainingDatasetsResource.HistoryProgress> retainedHistoryProgress(
+            QuerySession session, String stream) {
+        return retainedHistorySelection(session, stream, (table, epoch) -> {
+            var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
+            return history.committedProgress(session, table, stream, epoch,
+                            () -> writeCommitJournal.committedCdcEventProgress(session.tenantId(), stream, epoch))
+                    .map(progress -> new TrainingDatasetsResource.HistoryProgress(
+                            historySource(stream, table, progress.batch()), progress));
+        });
+    }
+
+    private static TrainingDatasetsResource.HistorySource historySource(String stream,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+            org.pangrova.coordinator.feature.TrainingDatasetReadService.CommittedBatch batch) {
+        return new TrainingDatasetsResource.HistorySource(stream, table.catalog(), table.schema(),
+                table.table(), batch.baseSnapshotId(), batch.executionId());
+    }
+
+    /** Resolve and recheck the exact tenant, stream incarnation and target around every authorized journal read. */
+    private <T> java.util.Optional<T> retainedHistorySelection(QuerySession session, String stream,
+            java.util.function.BiFunction<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    String, java.util.Optional<T>> lookup) {
+        if (streamingBootstrap == null || writeCommitJournal == null) return java.util.Optional.empty();
+        var described = streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
+                .filter(state -> state.targetKind() == org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE);
+        if (described.isEmpty()) return java.util.Optional.empty();
+        var state = described.orElseThrow();
+        var table = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(
+                java.util.List.of(state.targetTable().split("\\.")));
+        var epoch = state.checkpointId();
+        var selected = lookup.apply(table, epoch);
+        if (streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
+                .filter(current -> current.targetKind() == state.targetKind()
+                        && epoch.equals(current.checkpointId()) && state.targetTable().equals(current.targetTable()))
+                .isEmpty()) return java.util.Optional.empty();
+        return selected;
+    }
+
+    TrainingDatasetsResource trainingDatasetsResource() {
         if (trainingDatasetReads == null) return null;
-        return new org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource(
+        return new TrainingDatasetsResource(
                 trainingDatasetReads, moduleBootstrap.getTenantResolver(), new OtelExecutionTraceContextFactory(),
-                java.time.Clock.systemUTC());
+                java.time.Clock.systemUTC(), config.physicalDatasetQualificationEnabled(),
+                this::retainedHistorySources, this::retainedHistoryProgress);
     }
 
     org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource() {
@@ -746,6 +1466,13 @@ final class QueryBootstrap {
         return stageImports == null ? null : stageImports.privateResource();
     }
 
+    StageImportRuntime exactStage(TrustedExactStageRelease owner) {
+        if (stageImports == null || releasePolicies.exactStage().filter(installed -> installed == owner).isEmpty()) {
+            throw new IllegalStateException("Exact FILE preparation requires the original deployment owner");
+        }
+        return stageImports;
+    }
+
     void recoverStageImport(org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
         // Missing configuration must retain the exact old parent rather than retire it as an ordinary SQL orphan.
         if (stageImports != null) stageImports.recover(anchor);
@@ -753,9 +1480,19 @@ final class QueryBootstrap {
 
     QueryManager queryManager() { return queryManager; }
     QueryAuditServices queryAuditServices() { return queryAuditServices; }
-    org.pangrova.observability.sdk.metrics.CoordinatorMetrics coordinatorMetrics() { return coordinatorMetrics; }
     TaskStatusReceiver taskStatusReceiver() { return taskStatusReceiver; }
     CoordinatorTaskTracker taskTracker() { return taskTracker; }
+
+    ExternalIcebergIssuedReadVerifier externalIcebergVerifier(
+            org.pangrova.protocol.catalog.IcebergMixedReadQualification role, ExternalTableMetadataControl external) {
+        if (!(stateJournal instanceof org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal journal)) {
+            throw new IllegalStateException("External Iceberg reads require the original PostgreSQL query journal");
+        }
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(
+                metadataDataSource);
+        return new ExternalIcebergIssuedReadVerifier(journal, anchors, taskTracker, workerManager::getActiveWorkers,
+                coordinationService::getCurrentEpoch, role, metadataBootstrap.catalogRegistry(), external);
+    }
     CircuitBreakerPolicy circuitBreaker() { return circuitBreaker; }
     /** Exposed for lifecycle tests; this server only carries control-plane statements. */
     TransportServerLifecycle coordinatorTransportServer() { return controlPlaneResultServer; }

@@ -28,7 +28,7 @@ else
     NATIVE_LIB=""
     # The build redirects CMAKE_LIBRARY_OUTPUT_DIRECTORY into the SDK cohort, so
     # honour the configured output directory before falling back to the build root.
-    BUILD_DIR="${PANGROVA_NATIVE_BUILD_DIR:-${ROOT_DIR}/pangrova-worker-native/build}"
+    BUILD_DIR="${PANGROVA_NATIVE_BUILD_DIR:-${ROOT_DIR}/pangrova-velox/build}"
     LIB_DIR="${BUILD_DIR}"
     if [[ -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
         configured_dir="$(sed -n 's/^CMAKE_LIBRARY_OUTPUT_DIRECTORY:[A-Z]*=//p' "${BUILD_DIR}/CMakeCache.txt" | head -n 1)"
@@ -63,33 +63,8 @@ EXPECTED="${TMP_DIR}/expected"
 ACTUAL_JAVA="${TMP_DIR}/actual-java"
 EXPORTED="${TMP_DIR}/exported"
 
-# Strip comments before parsing so documentation containing the word "native"
-# cannot create a false declaration. Pangrova currently has no overloaded JNI
-# methods; fail if one is introduced because overloaded names require a signature
-# suffix and should be generated with javac -h instead of guessed here.
-while IFS= read -r java_file; do
-    perl -0777 -e '
-        my $source = do { local $/; <> };
-        $source =~ s{/\*.*?\*/}{}gs;
-        $source =~ s{//[^\n]*}{}g;
-        my ($package) = $source =~ /\bpackage\s+([A-Za-z0-9_.]+)\s*;/;
-        my ($class) = $source =~ /\bpublic\s+(?:final\s+)?class\s+([A-Za-z0-9_]+)/;
-        exit 0 unless defined $package && defined $class;
-        my %count;
-        while ($source =~ /\bnative\s+[A-Za-z0-9_.$<>?\[\]]+\s+([A-Za-z0-9_]+)\s*\(/g) {
-            $count{$1}++;
-        }
-        for my $method (sort keys %count) {
-            die "overloaded JNI method requires javac -h: $package.$class.$method\n"
-                if $count{$method} > 1;
-            my $owner = "$package.$class";
-            $owner =~ s/_/_1/g;
-            $owner =~ s/\./_/g;
-            (my $encoded_method = $method) =~ s/_/_1/g;
-            print "Java_${owner}_${encoded_method}\n";
-        }
-    ' "${java_file}"
-done < <(find "${JAVA_ROOTS[@]}" -type f -name '*.java' -print | sort) \
+# Use the same Java declarations (including non-public owners) as the source gate.
+python3 "${SCRIPT_DIR}/check-jni-declaration-symmetry.py" --print-packaged-short-symbols \
     | sort -u > "${EXPECTED}"
 
 case "$(uname -s)" in

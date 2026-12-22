@@ -4,7 +4,7 @@ import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.refresh.RefreshStrategy;
 import org.pangrova.materialization.api.refresh.RefreshStrategyFactory;
 
-/** Candidate factory; not listed in the production service descriptor. */
+/** Production factory for the qualified Iceberg affected-key refresh path. */
 public final class AffectedKeyRefreshStrategyFactory implements RefreshStrategyFactory {
     @Override
     public int apiVersion() {

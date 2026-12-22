@@ -22,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * shuffle buffers, sort buffers managed in Java). Native operator spill
  * (HashBuild, HashAgg, OrderBy, Window) is handled entirely by Velox
  * SharedArbitrator — see {@code VeloxMemoryGovernor} and
- * {@code VeloxTaskRunner} in pangrova-worker-native.</p>
+ * {@code VeloxTaskRunner} in pangrova-velox.</p>
  *
  * <p>Java candidates own their buffers and spill directories. This manager
  * inspects the configured local volume and invokes each owner synchronously.

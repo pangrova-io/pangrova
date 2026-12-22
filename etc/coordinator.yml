@@ -82,6 +82,8 @@ coordinator:
     # are cancelled and the client receives a timeout error.
     # Increase for analytical workloads with large scans.
     timeout: "10m"
+    adaptive:
+      enabled: true
 
     # Maximum number of queries executing concurrently.
     max-concurrent: 200
@@ -151,9 +153,6 @@ indexing:
   eval:
     parallelism: 8
     timeout-ms: 5000
-    circuit-failure-threshold: 5
-    circuit-open-seconds: 60
-    include-stale: true
   gc:
     interval-minutes: 60
     grace-period-minutes: 1440

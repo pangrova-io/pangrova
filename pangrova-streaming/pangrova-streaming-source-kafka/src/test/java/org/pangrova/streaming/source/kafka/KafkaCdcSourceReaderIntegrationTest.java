@@ -2,6 +2,7 @@ package org.pangrova.streaming.source.kafka;
 
 import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcTraversedPosition;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
@@ -11,6 +12,8 @@ import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.TopicExistsException;
+import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.pangrova.common.exception.SourceUnavailableException;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -33,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -133,13 +137,33 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
         producer = null;
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
             admin.deleteTopics(List.of(topic)).all().get(30, TimeUnit.SECONDS);
-            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
-            while (admin.listTopics().names().get(10, TimeUnit.SECONDS).contains(topic)) {
+            long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+            while (true) {
+                try {
+                    admin.describeTopics(List.of(topic)).all().get(10, TimeUnit.SECONDS);
+                } catch (ExecutionException absent) {
+                    if (absent.getCause() instanceof UnknownTopicOrPartitionException) {
+                        break;
+                    }
+                    throw absent;
+                }
                 if (System.nanoTime() >= deadline) {
                     throw new AssertionError("Deleted fixture topic is still described by its broker");
                 }
             }
-            admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1))).all().get(30, TimeUnit.SECONDS);
+            // The controller releases a deleted topic name asynchronously after the brokers stop
+            // describing it, so the recreate only succeeds once the name itself is free again.
+            while (true) {
+                try {
+                    admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1))).all().get(30, TimeUnit.SECONDS);
+                    break;
+                } catch (ExecutionException notYetReleased) {
+                    if (!(notYetReleased.getCause() instanceof TopicExistsException)
+                            || System.nanoTime() >= deadline) {
+                        throw notYetReleased;
+                    }
+                }
+            }
         }
         var after = observeInventory();
         assertThat(after.partitions()).isEqualTo(before.partitions());
@@ -164,6 +188,35 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
                 "bootstrap.servers", KAFKA.getBootstrapServers(), "topic", topic,
                 "group.id", groupId, "auto.offset.reset", "earliest"))) {
             return dataReader.exactInventory().orElseThrow();
+        }
+    }
+
+    @Test
+    void realBrokerDeliversLargeRecordsWithinBytePagesWithoutLosingTheTail() throws Exception {
+        var budget = new CdcBufferBudget(96 * 1024L, 128 * 1024L);
+        byte[] payload = "normal-feature-record".repeat(3000).getBytes(StandardCharsets.UTF_8);
+        for (int index = 0; index < 3; index++) {
+            producer.send(new ProducerRecord<>(topic, 0, new byte[]{(byte) index}, payload))
+                    .get(30, TimeUnit.SECONDS);
+        }
+        var partition = new TopicPartitionOffset(topic, 0);
+        try (var bounded = new KafkaCdcSourceFactory().open("bounded-checkpoint", Map.of(
+                "bootstrap.servers", KAFKA.getBootstrapServers(), "topic", topic,
+                "group.id", groupId + "-bounded", "auto.offset.reset", "earliest"), budget)) {
+            bounded.seekToOffsets(Map.of(partition, 0L));
+            var received = new ArrayList<Long>();
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (received.size() < 3 && System.nanoTime() < deadline) {
+                var page = bounded.pollBatch(10, budget.payloadBytes(), Duration.ofSeconds(1));
+                assertThat(page.stream().mapToLong(SourceRecord::payloadBytes).sum()).isLessThanOrEqualTo(
+                        budget.payloadBytes());
+                for (var record : page) {
+                    assertThat(record.value()).isEqualTo(payload);
+                    received.add(record.offset());
+                }
+                bounded.traversedPositions(List.of(partition));
+            }
+            assertThat(received).containsExactly(0L, 1L, 2L);
         }
     }
 
@@ -264,12 +317,13 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void actualReadCommittedAbortedTailAdvancesPositionWithoutVisibleRecords() throws Exception {
+    void defaultReaderExcludesOpenTransactionsAndTraversesAbortedTail() throws Exception {
         Map<String, Object> transactional = Map.of(
                 ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
                 ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName(),
                 ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName(),
                 ProducerConfig.TRANSACTIONAL_ID_CONFIG, "cdc-abort-" + UUID.randomUUID());
+        var key = new TopicPartitionOffset(topic, 0);
         try (var transaction = new KafkaProducer<byte[], byte[]>(transactional)) {
             transaction.initTransactions();
             transaction.beginTransaction();
@@ -277,12 +331,10 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
                 transaction.send(new ProducerRecord<>(topic, 0, null, new byte[]{(byte) i}))
                         .get(30, TimeUnit.SECONDS);
             }
+            // Acknowledged writes are not yet a usable checkpoint while their transaction is open.
+            assertThat(reader.endOffsets(List.of(key)).get(key)).isZero();
             transaction.abortTransaction();
         }
-        reader.close();
-        reader = new KafkaCdcSourceReader(KAFKA.getBootstrapServers(), topic, groupId,
-                Map.of("auto.offset.reset", "earliest", "isolation.level", "read_committed"));
-        var key = new TopicPartitionOffset(topic, 0);
         long end = reader.endOffsets(List.of(key)).get(key);
         assertThat(end).isGreaterThan(0L);
         reader.seekToOffsets(Map.of(key, 0L));
@@ -330,6 +382,34 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
         assertThat(pollAtLeast(1, 10)).singleElement()
                 .satisfies(record -> assertThat(record.partition()).isEqualTo(1));
         assertThat(reader.pollBatch(10, Duration.ofSeconds(1))).isEmpty();
+    }
+
+    @Test
+    void pausedCompletedPartitionKeepsItsAssignmentWithoutConsumingTheNextPollBudget() throws Exception {
+        for (int offset = 0; offset < 32; offset++) {
+            producer.send(new ProducerRecord<>(topic, 0, null, new byte[]{(byte) offset}))
+                    .get(30, TimeUnit.SECONDS);
+        }
+        var first = new TopicPartitionOffset(topic, 0);
+        var second = new TopicPartitionOffset(topic, 1);
+        reader.seekToOffsets(Map.of(first, 0L, second, 0L));
+        assertThat(pollAtLeast(1, 1)).singleElement().satisfies(record -> {
+            assertThat(record.partition()).isZero();
+            assertThat(record.offset()).isZero();
+        });
+        reader.pauseCompletedPartitions(List.of(first));
+        producer.send(new ProducerRecord<>(topic, 1, null, new byte[]{1})).get(30, TimeUnit.SECONDS);
+        assertThat(pollAtLeast(1, 1)).singleElement().satisfies(record -> {
+            assertThat(record.partition()).isEqualTo(1);
+            assertThat(record.offset()).isZero();
+        });
+        assertThat(reader.endOffsets(List.of(first, second)))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(first, 32L, second, 1L));
+        reader.seekToOffsets(Map.of(first, 1L, second, 1L));
+        assertThat(pollAtLeast(1, 1)).singleElement().satisfies(record -> {
+            assertThat(record.partition()).isZero();
+            assertThat(record.offset()).isEqualTo(1);
+        });
     }
 
     @Test

@@ -4,6 +4,7 @@ import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.indexing.api.evaluation.CatalogIndexEvaluation;
+import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectScope;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
@@ -31,7 +32,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.function.Function;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -47,7 +53,6 @@ public final class IndexSplitFilter implements AutoCloseable {
     private static final int EXECUTOR_SHUTDOWN_SECONDS = 30;
 
     private static final Logger LOG = LoggerFactory.getLogger(IndexSplitFilter.class);
-    private static final int PARALLEL_THRESHOLD = 100;
     /** Skip L1 when L0 already pruned this fraction of splits. */
     private static final double L0_PRUNE_SKIP_THRESHOLD = 0.95;
     /** Skip an index hint when its file mapping coverage is below this fraction. */
@@ -69,7 +74,8 @@ public final class IndexSplitFilter implements AutoCloseable {
         this.metadataStore = Objects.requireNonNull(metadataStore);
         this.evalConfig = Objects.requireNonNull(evalConfig);
         this.evalPool = evalConfig.evalParallelism() > 0
-                ? ManagedExecutorFactory.newFixedThreadPool("index-eval", evalConfig.evalParallelism())
+                ? ManagedExecutorFactory.newBoundedThreadPool("index-eval", evalConfig.evalParallelism(),
+                        evalConfig.evalParallelism())
                 : null;
     }
 
@@ -99,15 +105,22 @@ public final class IndexSplitFilter implements AutoCloseable {
                 .distinct().toList();
         long metadataStart = System.nanoTime();
         Map<String, IndexFileSelection> selections = new HashMap<>();
+        var deployment = IndexSplitSourceProof.originalCatalog(splits);
         for (IndexHint hint : indexHints) {
+            var index = hint.descriptor();
+            var scope = deployment.filter(catalog -> catalogName.equals(catalog.getCatalogName())
+                    && index.catalogName().equals(catalog.getCatalogName()))
+                    .map(catalog -> new ObjectScope(index.tenantId(), index.catalogName(), index.schemaName(),
+                            catalog.getCatalogIncarnationId(), catalog.getCatalogRevision()));
             var selection = new IndexFileSelection(
-                    hint.generation(), querySnapshotToken, sourceIdentity, hint.indexType());
+                    hint.generation(), querySnapshotToken, sourceIdentity, hint.indexType(), scope);
             var previous = selections.putIfAbsent(hint.indexId(), selection);
             if (previous != null && !previous.equals(selection)) {
                 throw new IllegalArgumentException("Conflicting generation selections for " + hint.indexId());
             }
         }
-        var indexFileMappings = metadataStore.batchGetIndexArtifacts(selections, dataFilePaths);
+        var indexFileMappings = selectedArtifacts(selections, metadataStore.batchGetIndexArtifacts(
+                selections, dataFilePaths));
         if (evalConfig.evalMetrics() != null) {
             evalConfig.evalMetrics().recordMetadataBatchLatency(
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - metadataStart));
@@ -124,9 +137,9 @@ public final class IndexSplitFilter implements AutoCloseable {
         if (effectiveHints.isEmpty()) {
             return splits;
         }
-        // Resolve NativeIndexEvaluator and capabilities ONCE
-        NativeIndexEvaluator nativeEvaluator = resolveNativeEvaluator(
-                catalogName, accessorResolver);
+        // Path-only L1 readers have no authority to open a versioned artifact.
+        NativeIndexEvaluator nativeEvaluator = deployment.isPresent() ? null
+                : resolveNativeEvaluator(catalogName, accessorResolver);
         List<NativeIndexCapability> nativeCapabilities = nativeEvaluator != null
                 ? resolveNativeCapabilities(catalogName, accessorResolver)
                 : List.of();
@@ -136,7 +149,7 @@ public final class IndexSplitFilter implements AutoCloseable {
                 indexFileMappings, querySnapshotToken,
                 fileStatistics, limitK, null);
 
-        boolean parallel = shouldParallelize(splits.size(), effectiveHints.size(), nativeEvaluator, fileStatistics);
+        boolean parallel = shouldParallelize(nativeEvaluator);
 
         long evalStart = System.currentTimeMillis();
         List<ConnectorSplit> result = parallel
@@ -150,23 +163,39 @@ public final class IndexSplitFilter implements AutoCloseable {
             long evalDuration = System.currentTimeMillis() - evalStart;
             int skipped = splits.size() - result.size();
             evalConfig.evalMetrics().recordFilterCall(evalDuration, splits.size(), skipped);
-            if (parallel) {
-                evalConfig.evalMetrics().recordParallelTaskCount(splits.size());
-            }
         }
 
         return result;
     }
 
-    private boolean shouldParallelize(int splitCount, int hintCount,
-            NativeIndexEvaluator evaluator, Map<String, List<FileColumnStatistics>> fileStatistics) {
-        // Ordinary dispatch with no qualified L0/L1 evidence only frames
-        // already-admitted L2 hints in memory. Do not enqueue one future per
-        // split for that work; actual L1 evaluation and explicit zero-wait
-        // timeout keep the existing pool path.
-        boolean hintsOnly = evaluator == null && evalConfig.evalTimeoutMs() > 0
-                && (fileStatistics == null || fileStatistics.isEmpty());
-        return evalPool != null && !hintsOnly && (long) splitCount * hintCount > PARALLEL_THRESHOLD;
+    private static Map<String, Map<String, IndexFileMapping>> selectedArtifacts(
+            Map<String, IndexFileSelection> selections, Map<String, Map<String, IndexFileMapping>> artifacts) {
+        var selected = new HashMap<String, Map<String, IndexFileMapping>>();
+        selections.forEach((id, selection) -> {
+            var files = new HashMap<String, IndexFileMapping>();
+            artifacts.getOrDefault(id, Map.of()).forEach((path, mapping) -> {
+                if (!mapping.indexId().equals(id) || !mapping.dataFilePath().equals(path)
+                        || mapping.generation() != selection.generation()) return;
+                if (mapping.originalRevision().isPresent()) {
+                    var deployment = selection.objectScope();
+                    if (deployment.isEmpty()
+                            || !deployment.orElseThrow().incarnation().equals(mapping.catalogIncarnation())
+                            || deployment.orElseThrow().revision() != mapping.catalogRevision()) return;
+                } else if (selection.objectScope().isPresent()
+                        || mapping.indexFilePath().contains("://") && !mapping.indexFilePath().startsWith("file://")) {
+                    return;
+                }
+                files.put(path, mapping);
+            });
+            if (!files.isEmpty()) selected.put(id, Map.copyOf(files));
+        });
+        return Map.copyOf(selected);
+    }
+
+    private boolean shouldParallelize(NativeIndexEvaluator evaluator) {
+        // Pure L2 hint framing stays on the caller. All actual L1 IO uses the
+        // bounded queue when enabled, including small queries.
+        return evalPool != null && (evaluator != null || evalConfig.evalTimeoutMs() == 0);
     }
 
     private boolean qualifiesSource(List<ConnectorSplit> splits, List<IndexHint> hints,
@@ -267,7 +296,8 @@ public final class IndexSplitFilter implements AutoCloseable {
         if (shouldSkipL1Eval(l0Result.pruneCount, splits.size())) {
             return List.copyOf(l0Result.survivors);
         }
-        return runL1Phase(l0Result.survivors, indexHints, ctx);
+        return evaluateBounded(l0Result.survivors, split ->
+                evaluateAndWrapSplit(split, split.indexPruningFilePaths(), indexHints, ctx));
     }
 
     private record L0PhaseResult(List<ConnectorSplit> survivors, int pruneCount) {}
@@ -277,6 +307,7 @@ public final class IndexSplitFilter implements AutoCloseable {
         List<ConnectorSplit> survivors = new ArrayList<>(splits.size());
         int pruneCount = 0;
         for (ConnectorSplit split : splits) {
+            IndexEvaluationFailures.checkInterrupted();
             List<String> filePaths = split.indexPruningFilePaths();
             if (filePaths.isEmpty() || !tryL0PruneAllFiles(filePaths, indexHints, ctx)) {
                 survivors.add(split);
@@ -287,48 +318,173 @@ public final class IndexSplitFilter implements AutoCloseable {
         return new L0PhaseResult(survivors, pruneCount);
     }
 
-    private List<ConnectorSplit> runL1Phase(List<ConnectorSplit> survivors, List<IndexHint> indexHints,
-                                            SplitEvalContext ctx) {
-        List<CompletableFuture<ConnectorSplit>> futures = survivors.stream()
-                .map(split -> CompletableFuture.supplyAsync(
-                        () -> evaluateAndWrapSplit(split, split.indexPruningFilePaths(),
-                                indexHints, ctx), evalPool))
-                .toList();
-        return collectL1Results(survivors, futures);
+    /**
+     * Own at most one window of tasks and one L1 deadline per filter call.
+     * Queue overload, timeout and ordinary IO failure retain original splits;
+     * terminal failures discard the complete evaluation result.
+     */
+    List<ConnectorSplit> evaluateBounded(List<ConnectorSplit> survivors,
+            Function<ConnectorSplit, ConnectorSplit> evaluator) {
+        var deadline = EvaluationDeadline.start(evalConfig.evalTimeoutMs());
+        int window = evalConfig.evalParallelism();
+        if (evalPool == null) {
+            throw new IllegalStateException("Bounded index evaluation requires an executor");
+        }
+        List<ConnectorSplit> result = new ArrayList<>(survivors.size());
+        int submitted = 0;
+        int next = 0;
+        try {
+            while (next < survivors.size() && deadline.remainingNanos() > 0) {
+                IndexEvaluationFailures.checkInterrupted();
+                int first = next;
+                List<OwnedEvaluation> tasks = new ArrayList<>(Math.min(window, survivors.size() - next));
+                try {
+                    while (tasks.size() < window && next < survivors.size()
+                            && deadline.remainingNanos() > 0) {
+                        IndexEvaluationFailures.checkInterrupted();
+                        ConnectorSplit split = survivors.get(next);
+                        OwnedEvaluation task = new OwnedEvaluation(() -> evaluator.apply(split));
+                        try {
+                            evalPool.execute(task);
+                        } catch (RejectedExecutionException overloaded) {
+                            // No pending work from this task: keep the remaining
+                            // splits instead of amplifying shared pool pressure.
+                            break;
+                        }
+                        tasks.add(task);
+                        submitted++;
+                        next++;
+                    }
+                    result.addAll(collectWindow(survivors.subList(first, next), tasks, deadline));
+                } finally {
+                    cancelAndDrain(tasks);
+                }
+                if (tasks.size() < window) {
+                    break;
+                }
+            }
+            IndexEvaluationFailures.checkInterrupted();
+            result.addAll(survivors.subList(next, survivors.size()));
+            return List.copyOf(result);
+        } finally {
+            if (evalConfig.evalMetrics() != null && submitted > 0) {
+                evalConfig.evalMetrics().recordParallelTaskCount(submitted);
+            }
+        }
+    }
+
+    private record EvaluationDeadline(long started, long budget) {
+        static EvaluationDeadline start(long timeoutMs) {
+            return new EvaluationDeadline(System.nanoTime(), TimeUnit.MILLISECONDS.toNanos(timeoutMs));
+        }
+
+        long remainingNanos() {
+            return Math.max(0, budget - (System.nanoTime() - started));
+        }
+    }
+
+    private void cancelAndDrain(List<OwnedEvaluation> tasks) {
+        // FutureTask.cancel(true) interrupts the actual executor thread.
+        // A cancelled Future alone is NOT positive evidence that connector
+        // IO stopped. Drain before returning the caller's source ownership.
+        tasks.forEach(task -> {
+            task.cancel(true);
+            if (evalPool instanceof ThreadPoolExecutor executor) {
+                executor.remove(task);
+            }
+        });
+        tasks.forEach(OwnedEvaluation::awaitDrain);
+    }
+
+    private static final class OwnedEvaluation extends FutureTask<ConnectorSplit> {
+        private boolean running;
+
+        OwnedEvaluation(java.util.concurrent.Callable<ConnectorSplit> callable) {
+            super(callable);
+        }
+
+        @Override
+        public void run() {
+            synchronized (this) {
+                if (isCancelled()) {
+                    return;
+                }
+                running = true;
+            }
+            try {
+                super.run();
+            } finally {
+                synchronized (this) {
+                    running = false;
+                    notifyAll();
+                }
+            }
+        }
+
+        synchronized void awaitDrain() {
+            boolean interrupted = false;
+            try {
+                while (running) {
+                    try {
+                        wait();
+                    } catch (InterruptedException cancelled) {
+                        interrupted = true;
+                    }
+                }
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
     }
 
     List<ConnectorSplit> collectL1Results(List<ConnectorSplit> survivors,
-                                                  List<CompletableFuture<ConnectorSplit>> futures) {
-        List<ConnectorSplit> result = new ArrayList<>(survivors.size());
+            List<? extends Future<ConnectorSplit>> futures) {
+        var deadline = EvaluationDeadline.start(evalConfig.evalTimeoutMs());
         try {
-            for (int i = 0; i < survivors.size(); i++) {
-                ConnectorSplit evaluated = awaitFuture(futures.get(i), survivors.get(i), i);
-                if (evaluated != null) {
-                    result.add(evaluated);
-                }
-            }
-            return List.copyOf(result);
-        } catch (RuntimeException failure) {
+            return List.copyOf(collectWindow(survivors, futures, deadline));
+        } catch (RuntimeException | Error failure) {
             futures.forEach(future -> future.cancel(true));
             throw failure;
         }
     }
 
-    ConnectorSplit awaitFuture(CompletableFuture<ConnectorSplit> future,
-                                       ConnectorSplit fallback, int index) {
+    private List<ConnectorSplit> collectWindow(List<ConnectorSplit> survivors,
+            List<? extends Future<ConnectorSplit>> futures, EvaluationDeadline deadline) {
+        List<ConnectorSplit> result = new ArrayList<>(survivors.size());
+        for (int i = 0; i < futures.size(); i++) {
+            ConnectorSplit evaluated = awaitFuture(futures.get(i), survivors.get(i), i,
+                    deadline.remainingNanos());
+            if (evaluated != null) {
+                result.add(evaluated);
+            }
+        }
+        return result;
+    }
+
+    ConnectorSplit awaitFuture(Future<ConnectorSplit> future, ConnectorSplit fallback, int index) {
+        return awaitFuture(future, fallback, index, TimeUnit.MILLISECONDS.toNanos(evalConfig.evalTimeoutMs()));
+    }
+
+    private ConnectorSplit awaitFuture(Future<ConnectorSplit> future, ConnectorSplit fallback,
+            int index, long waitNanos) {
         try {
             IndexEvaluationFailures.checkInterrupted();
-            return future.get(evalConfig.evalTimeoutMs(), TimeUnit.MILLISECONDS);
+            return future.get(waitNanos, TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
             future.cancel(true);
             IndexEvaluationFailures.checkInterrupted();
             if (evalConfig.evalMetrics() != null) {
                 evalConfig.evalMetrics().recordTimeout();
             }
-            LOG.warn("event=index_eval_timeout splitIndex={} timeoutMs={}", index, evalConfig.evalTimeoutMs());
+            LOG.debug("event=index_eval_timeout splitIndex={} timeoutMs={}", index, evalConfig.evalTimeoutMs());
             return fallback;
         } catch (Exception e) {
             IndexEvaluationFailures.propagateIfTerminal(e);
+            if (e instanceof ExecutionException && e.getCause() instanceof Error fatal) {
+                throw fatal;
+            }
             LOG.warn("event=index_eval_parallel_failed error={}", e.getMessage());
             return fallback;
         }
@@ -465,7 +621,8 @@ public final class IndexSplitFilter implements AutoCloseable {
         }
         return new IndexEvalHint(hint.indexId(), hint.indexType(),
                 hint.predicate(), mapping.indexFilePath(), mapping.generation(),
-                mapping.indexSizeBytes(), mapping.checksum());
+                mapping.indexSizeBytes(), mapping.checksum(), mapping.originalRevision(),
+                mapping.catalogIncarnation(), mapping.catalogRevision());
     }
 
     static boolean hasNativeBTreeContract(IndexHint hint) {

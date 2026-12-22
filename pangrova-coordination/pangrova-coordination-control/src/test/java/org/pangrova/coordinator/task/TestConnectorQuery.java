@@ -28,7 +28,10 @@ public final class TestConnectorQuery {
         authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
         var options = new java.util.HashMap<>(properties);
         options.put("user", user);
-        session = new QuerySession(queryId, options, null, tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()).withQueryAuthority(authority);
+        session = new QuerySession(queryId, options, null, tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(authority);
     }
 
     /** Returns the same actual authority used by all session copies. */

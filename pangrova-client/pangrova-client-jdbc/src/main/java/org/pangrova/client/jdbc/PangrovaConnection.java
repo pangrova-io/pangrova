@@ -1,5 +1,12 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.client.http.DatasetClient;
+import org.pangrova.client.http.FileClient;
+import org.pangrova.client.http.FileTransportConfig;
+import org.pangrova.client.http.QueryDiagnosticsClient;
+import org.pangrova.client.http.QueryExecution;
+import org.pangrova.common.client.query.SubmitQueryResponse;
+import org.pangrova.client.http.StageImportClient;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.common.client.query.SqlSessionOpenRequest;
 import org.pangrova.common.client.query.SqlSessionRevisionResponse;
@@ -34,10 +41,12 @@ import java.util.concurrent.Executor;
 
 /**
  * JDBC Connection wrapping an {@link PangrovaRestClient}.
- * Pangrova is read-mostly; autoCommit is a no-op.
+ * Pangrova has no explicit transactions: every statement is its own submission,
+ * so auto-commit is always on and the transaction methods reject rather than no-op.
  */
 public final class PangrovaConnection implements Connection {
 
+    private static final int MAX_ROUTE_LENGTH = 4096;
     private static final Logger LOG = LoggerFactory.getLogger(PangrovaConnection.class);
 
     private final PangrovaRestClient restClient;
@@ -73,6 +82,72 @@ public final class PangrovaConnection implements Connection {
             replacement.put(property, value);
         }
         sessionDefaults = Map.copyOf(replacement);
+    }
+
+    /** Resolve a published Blob by stable row ID. An empty optional denotes SQL NULL. */
+    public java.util.Optional<PangrovaMediaRef> mediaRef(String catalog, String schema, String table, String column,
+            long version, long rowId) throws SQLException {
+        checkOpen();
+        return PangrovaMediaRef.resolve(this, catalog, schema, table, column, version, rowId);
+    }
+
+    /** Stream native catalog relations with this connection's credentials and Flight transport. */
+    public org.pangrova.client.http.CatalogMetadataClient catalogMetadata() throws SQLException {
+        checkOpen();
+        return restClient.catalogMetadata();
+    }
+
+    /** Observe task profiles and history under this connection's credentials without claiming a result. */
+    public QueryDiagnosticsClient queryDiagnostics() throws SQLException {
+        checkOpen();
+        return restClient.queryDiagnostics();
+    }
+
+    /** Reattach a signed submission using this connection's configured ingress and credentials. */
+    public QueryExecution resumeQuery(SubmitQueryResponse receipt) throws SQLException {
+        checkOpen();
+        if (receipt == null || receipt.ownerEndpoint() == null || receipt.ownerEndpoint().routeTicket() == null
+                || receipt.ownerEndpoint().routeTicket().isEmpty()
+                || receipt.ownerEndpoint().routeTicket().length() > MAX_ROUTE_LENGTH
+                || !receipt.ownerEndpoint().routeTicket().chars().allMatch(c -> c >= '!' && c <= '~')) {
+            throw new SQLException("A signed query owner receipt is required", "22023");
+        }
+        try {
+            if (!UUID.fromString(receipt.queryId()).toString().equals(receipt.queryId())) {
+                throw new SQLException("A canonical query identity is required", "22023");
+            }
+            return restClient.resumeQuery(receipt);
+        } catch (IllegalArgumentException invalid) {
+            throw new SQLException("Invalid query owner receipt", "22023");
+        }
+    }
+
+    /** Borrow the Dataset API, including native Arrow streams, under this connection's credentials. */
+    public DatasetClient trainingDatasets() throws SQLException {
+        checkOpen();
+        return restClient.trainingDatasets();
+    }
+
+    /** Borrow the Stage import API under this connection's credentials. */
+    public StageImportClient stageImports() throws SQLException {
+        checkOpen();
+        return restClient.stageImports();
+    }
+
+    /** Open a FILE scope using explicit Worker origins. Closing the connection retires remaining scopes. */
+    public synchronized FileClient files(FileTransportConfig config) throws SQLException {
+        checkOpen();
+        return restClient.files(config);
+    }
+
+    /** Discover the current Coordinator's build and supported REST API range. */
+    public org.pangrova.common.client.metadata.ServerInfo serverInfo() throws SQLException {
+        checkOpen();
+        try {
+            return restClient.serverInfo();
+        } catch (org.pangrova.common.client.exception.PangrovaClientException failure) {
+            throw JdbcExceptions.toSqlException(failure);
+        }
     }
 
     /** Opens a durable SQL session independently of this JDBC connection's lifetime. */
@@ -224,7 +299,8 @@ public final class PangrovaConnection implements Connection {
     @Override
     public void commit() throws SQLException {
         checkOpen();
-        LOG.debug("commit() called — Pangrova uses auto-commit semantics, no-op");
+        throw new SQLFeatureNotSupportedException(
+                "Pangrova does not support explicit transactions; commit() is unavailable in auto-commit mode");
     }
 
     @Override
@@ -406,20 +482,48 @@ public final class PangrovaConnection implements Connection {
     }
 
     @Override
-    public void setClientInfo(String name, String value) throws SQLClientInfoException {}
+    public synchronized void setClientInfo(String name, String value) throws SQLClientInfoException {
+        if (name == null) throw new SQLClientInfoException("Client info name must not be null", Map.of());
+        try {
+            checkOpen();
+        } catch (SQLException e) {
+            throw new SQLClientInfoException("Connection is closed", Map.of());
+        }
+        setSessionDefault(name, value);
+    }
 
     @Override
-    public void setClientInfo(Properties properties) throws SQLClientInfoException {}
+    public synchronized void setClientInfo(Properties properties) throws SQLClientInfoException {
+        try {
+            checkOpen();
+        } catch (SQLException e) {
+            throw new SQLClientInfoException("Connection is closed", Map.of());
+        }
+        if (properties == null) return;
+        for (var entry : properties.entrySet()) {
+            setSessionDefault(String.valueOf(entry.getKey()),
+                    entry.getValue() == null ? null : String.valueOf(entry.getValue()));
+        }
+    }
 
     @Override
-    public String getClientInfo(String name) { return null; }
+    public synchronized String getClientInfo(String name) throws SQLException {
+        checkOpen();
+        return sessionDefaults.get(name);
+    }
 
     @Override
-    public Properties getClientInfo() { return new Properties(); }
+    public synchronized Properties getClientInfo() throws SQLException {
+        checkOpen();
+        var result = new Properties();
+        sessionDefaults.forEach(result::setProperty);
+        return result;
+    }
 
     @Override
-    public Array createArrayOf(String typeName, Object[] elements) throws SQLException {
-        throw new SQLFeatureNotSupportedException("createArrayOf not supported");
+    public synchronized Array createArrayOf(String typeName, Object[] elements) throws SQLException {
+        checkOpen();
+        return JdbcArrayParameter.createArray(typeName, elements);
     }
 
     @Override

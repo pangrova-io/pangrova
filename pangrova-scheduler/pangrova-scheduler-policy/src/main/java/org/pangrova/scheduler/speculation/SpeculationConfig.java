@@ -58,23 +58,6 @@ public record SpeculationConfig(
         queryTypeThresholds = Map.copyOf(queryTypeThresholds);
     }
 
-    /** Preserves the peer-based policy for existing callers. */
-    public SpeculationConfig(boolean enabled, long detectionIntervalMs,
-            boolean progressRateEnabled, boolean dataSkewEnabled,
-            double dataSkewMultiplier, Map<String, Double> queryTypeThresholds,
-            double defaultMedianMultiplier) {
-        this(enabled, detectionIntervalMs, progressRateEnabled, dataSkewEnabled,
-                dataSkewMultiplier, queryTypeThresholds, defaultMedianMultiplier, 0L);
-    }
-
-    /**
-     * Backward-compatible constructor for existing callers.
-     */
-    public SpeculationConfig(boolean enabled, long detectionIntervalMs) {
-        this(enabled, detectionIntervalMs, true, true,
-                DEFAULT_DATA_SKEW_MULTIPLIER, Map.of(), DEFAULT_MEDIAN_MULTIPLIER, 0L);
-    }
-
     /**
      * Returns the median multiplier for the given query type, falling back to the default.
      */

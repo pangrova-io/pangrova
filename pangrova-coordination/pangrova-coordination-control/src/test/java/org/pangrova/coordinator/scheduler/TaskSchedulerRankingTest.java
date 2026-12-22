@@ -41,13 +41,6 @@ class TaskSchedulerRankingTest {
 
     private static WorkerInfo worker(String id, String resourcePoolId,
                                      double cpuUtilization, double performanceScore) {
-        return new WorkerInfo(
-                id, "host-" + id, 8080, 9090, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                cpuUtilization, 0, 8L * 1024 * 1024 * 1024,
-                Instant.now(), performanceScore, resourcePoolId, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
+        return new WorkerInfo(id, "host-" + id, 8080, 9090, 0, HealthState.ACTIVE, MemoryPressure.NONE, cpuUtilization, 0, 8L * 1024 * 1024 * 1024, Instant.now(), performanceScore, resourcePoolId, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id));
     }
 }

@@ -17,6 +17,18 @@ class EmbeddedWorkerTest {
     }
 
     @Test
+    void tenantBudgetReachesTheWorkerBootstrap() {
+        var settings = PangrovaConfiguration.fromYaml(Map.of(
+                "worker.native.cache.enabled", "true",
+                "worker.native.cache.artifact-path", "/cache/artifacts",
+                "worker.native.cache.artifact-bytes", "4096",
+                "worker.native.cache.artifact-tenant-bytes", "1024"));
+        var cache = EmbeddedWorker.buildConfig(settings, 18080).cacheConfig();
+        assertThat(cache.artifactCacheBytes()).isEqualTo(4096);
+        assertThat(cache.artifactTenantBytes()).isEqualTo(1024);
+    }
+
+    @Test
     void standalonePreservesConfiguredShuffleCacheFunctionAndCopyTransport() {
         var settings = PangrovaConfiguration.fromYaml(Map.of(
                 "worker.shuffle.mode", "REMOTE",

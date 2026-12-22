@@ -1,7 +1,7 @@
 package org.pangrova.batch.codec;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.batch.api.enums.BatchFormat;
+import org.pangrova.batch.api.page.enums.BatchFormat;
 import org.pangrova.batch.api.page.NativePage;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.types.value.ColumnValue;

@@ -117,6 +117,7 @@ class AiRerankScoreFunctionTest {
                 .setExecutionPolicy(ExecutionPolicy.newBuilder().setIdempotencyKey("query:stage:partition:rerank"))
                 .setModel(ModelBinding.newBuilder().setModel(VersionedRef.newBuilder().setId("reranker")
                         .setVersion("v1").setSignatureSha256(ByteString.copyFrom(MODEL_SIGNATURE)))
+                        .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32)))
                         .setOutputType(LogicalType.newBuilder().setCanonicalSql("DOUBLE").setSubstraitType(
                                 Type.newBuilder().setFp64(Type.FP64.newBuilder()
                                         .setNullability(Type.Nullability.NULLABILITY_NULLABLE))))

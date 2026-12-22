@@ -21,7 +21,7 @@ contains only token environment-variable names. Keep the plan, credentials and
 raw evidence outside the checkout.
 
 Create a version-1 plan (see the
-[example plan](../../pangrova-testing/pangrova-testing-benchmark/examples/production-acceptance-plan.json)).
+[example plan](https://github.com/pangrova-io/pangrova/blob/50cf8369dac150df3ab8854aee54213847f2775c/pangrova-testing/pangrova-testing-benchmark/examples/production-acceptance-plan.json)).
 Replace every placeholder, including immutable image identities and exact 40-digit
 source revisions, with the actual pinned release receipt and run inventory.
 Thresholds in the example are illustrative inputs, not calibrated release SLOs.
@@ -113,3 +113,39 @@ physical inventory, SQL tenant isolation, write commit uniqueness and physical
 drain, scale efficiency and baseline comparison, external object-store lifecycle,
 seven-day shadow/canary, and signed release/sign-off evidence. This entry point
 does not replace or lower those release gates.
+
+## Independent-process feature evidence
+
+For a local role package, run the relevant client scenarios and record their
+Surefire reports against the same runtime manifest and Native library used to
+launch the processes. Use a new output file for each capture.
+
+```sh
+python3.12 .pangrova/scripts/record-feature-acceptance.py --origin local \
+  --reports pangrova-testing/pangrova-testing-integration-tests/target/surefire-reports \
+  --manifest "$stage/runtime.sha256" --native-library "$native" --output local-features.json
+```
+
+Each mapped row names the client assertion and its storage environment.
+A successful observation requires the selected test method, its report digest
+and distinct CLI, Coordinator and two Worker processes that recorded matching
+manifest and Native library hashes. An OSS wire fixture exercises the real SDK
+against a local service. A public cloud account requires a separate run.
+Absent methods, skipped tests, mismatched runtimes and failed assertions have
+separate outcomes. The report records digests and process IDs and omits raw logs.
+
+Run each OSS suite in its own JVM with the OSS reader linked. The
+managed Iceberg and Paimon suites check the original object versions with
+the format SDKs. The Iceberg suite also checks the compaction receipt
+and reopens the input snapshot. The external registration suites exercise
+separate read grants for Iceberg, Lance and Paimon. Keep their results
+separate from managed warehouse scan qualification.
+
+For a GitHub Actions image capture, pass `--origin image` and
+`--provenance "$stage/image-provenance.properties"`. Run the tests with
+`-Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image"`. The capture
+checks the checkout revision and the expected production image ID in
+`PANGROVA_E2E_IMAGE_ID`. For a separately linked OSS artifact use `--origin linked`
+and `--linked-artifact "$linked"` with the parent image provenance and the
+`-linked` run suffix. That row
+identifies the linked Native library and its parent image separately.

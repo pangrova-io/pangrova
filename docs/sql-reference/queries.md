@@ -561,7 +561,9 @@ PIVOT (aggregate_function(value_column)
 -- Pivot order amounts by status
 SELECT user_id, completed, pending, cancelled
 FROM prod.analytics.orders
-PIVOT (SUM(amount) FOR status IN ('completed', 'pending', 'cancelled'))
+PIVOT (SUM(amount) FOR status IN ('completed' AS completed,
+                                'pending' AS pending,
+                                'cancelled' AS cancelled))
 AS pivoted;
 ```
 

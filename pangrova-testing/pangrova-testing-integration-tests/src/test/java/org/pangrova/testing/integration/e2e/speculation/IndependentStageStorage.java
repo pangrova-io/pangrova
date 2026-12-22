@@ -6,28 +6,39 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.UUID;
 
 import javax.net.ssl.TrustManagerFactory;
 
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.s3.blob.S3BlobStorage;
+import org.pangrova.filesystem.s3.blob.S3BlobStorageSettingsParser;
 import org.pangrova.testing.testkit.MinioContainer;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.MountableFile;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.http.apache5.Apache5HttpClient;
+import software.amazon.awssdk.http.apache5.ProxyConfiguration;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
-import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
+import software.amazon.awssdk.services.s3.model.S3Exception;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real, owned versioned HTTPS MinIO and a scoped truststore for separate production JVMs. */
 final class IndependentStageStorage implements AutoCloseable {
@@ -46,13 +57,22 @@ final class IndependentStageStorage implements AutoCloseable {
     private S3Client objects;
     private URI endpoint;
     private String backend;
+    private FrozenStageS3Route exact;
 
     IndependentStageStorage() throws Exception {
+        this(false);
+    }
+
+    static IndependentStageStorage frozenStage() throws Exception {
+        return new IndependentStageStorage(true);
+    }
+
+    private IndependentStageStorage(boolean frozen) throws Exception {
         directory = Files.createTempDirectory("pangrova-stage-storage-");
         certificate = directory.resolve("minio.pem");
         truststore = directory.resolve("minio.p12");
         try {
-            start();
+            start(frozen);
         } catch (Exception | Error failure) {
             try {
                 close();
@@ -63,10 +83,16 @@ final class IndependentStageStorage implements AutoCloseable {
         }
     }
 
-    private void start() throws Exception {
-        try (var input = getClass().getResourceAsStream("/shuffle-fixture/tls/localhost-cert.pem")) {
-            if (input == null) throw new IOException("Missing TLS certificate fixture");
-            Files.copy(input, certificate);
+    private void start(boolean frozen) throws Exception {
+        // Trust an issuer, not a self-signed server leaf. The JVM and the scoped
+        // Native exact-version reader both verify this same HTTPS endpoint.
+        Path server = directory.resolve("server.pem");
+        Path keyFile = directory.resolve("server-key.pem");
+        try (var authority = new TestTlsAuthority(directory)) {
+            var identity = authority.issue("minio", "localhost", false);
+            Files.copy(authority.root(), certificate);
+            Files.copy(identity.certificateChain(), server);
+            Files.copy(identity.privateKey(), keyFile);
         }
         var store = KeyStore.getInstance("PKCS12");
         store.load(null, null);
@@ -81,10 +107,8 @@ final class IndependentStageStorage implements AutoCloseable {
         minio = MinioContainer.create().withExposedPorts(9000)
                 .withEnv("MINIO_ROOT_USER", ACCESS).withEnv("MINIO_ROOT_PASSWORD", secret)
                 .withEnv("MINIO_KMS_SECRET_KEY", "stage-pilot:" + randomKey())
-                .withCopyFileToContainer(MountableFile.forClasspathResource(
-                        "shuffle-fixture/tls/localhost-cert.pem", 0644), "/certs/public.crt")
-                .withCopyFileToContainer(MountableFile.forClasspathResource(
-                        "shuffle-fixture/tls/localhost-key.pem", 0600), "/certs/private.key")
+                .withCopyFileToContainer(MountableFile.forHostPath(server, 0644), "/certs/public.crt")
+                .withCopyFileToContainer(MountableFile.forHostPath(keyFile, 0600), "/certs/private.key")
                 .withCommand("server", "--certs-dir", "/certs", "/data");
         minio.start();
         if (!List.of("localhost", "127.0.0.1", "::1").contains(minio.getHost())) {
@@ -92,7 +116,7 @@ final class IndependentStageStorage implements AutoCloseable {
         }
         endpoint = URI.create("https://localhost:" + minio.getMappedPort(9000));
         objects = S3Client.builder().region(Region.US_EAST_1).endpointOverride(endpoint)
-                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(ACCESS, secret)))
+                .credentialsProvider(credentials())
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
                 .httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(managers::getTrustManagers))
                 .build();
@@ -105,11 +129,79 @@ final class IndependentStageStorage implements AutoCloseable {
                 throw new IllegalStateException("Fixture bucket did not enable immutable object versions");
             }
         }
-        var settings = new S3BlobStorage.Settings(managed, "us-east-1", endpoint, PREFIX,
-                new S3BlobStorage.Encryption(ServerSideEncryption.AES256, ""), "", true);
-        try (var storage = new S3BlobStorage(objects, settings)) {
-            backend = storage.backendIdentitySha256();
+        if (frozen) {
+            exact = new FrozenStageS3Route(directory, endpoint, managed, PREFIX);
+            trust("stage-owner", directory.resolve("stage-owner.pem"));
+            backend = checkedBackendIdentity();
+        } else {
+            var settings = S3BlobStorageSettingsParser.parse(workerProperties(directory));
+            try (var storage = new S3BlobStorage(objects, settings)) {
+                backend = storage.backendIdentitySha256();
+            }
         }
+    }
+
+    private String checkedBackendIdentity() throws Exception {
+        var config = new HashMap<>(workerProperties(directory));
+        var settings = S3BlobStorageSettingsParser.parse(config);
+        // The direct MinIO client is only an independent observer of the frozen managed objects.
+        try (var observer = new S3BlobStorage(objects, settings)) {
+            assertThatThrownBy(observer::backendIdentitySha256)
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("client endpoint differs");
+        }
+        var installed = BlobStorageFactory.select(config, ServiceLoader.load(BlobStorageFactory.class));
+        assertThat(installed.exactManagedLocation(config)).isPresent();
+        config.put("file.storage.s3.endpoint", endpoint.toString());
+        assertThat(installed.exactManagedLocation(config)).as("custom route with owner").isEmpty();
+        config.put("file.storage.s3.endpoint", FrozenStageS3Route.ENDPOINT.toString());
+        config.remove("file.storage.s3.expected-bucket-owner");
+        assertThat(installed.exactManagedLocation(config)).as("standard route without owner").isEmpty();
+
+        var store = KeyStore.getInstance("PKCS12");
+        try (var input = Files.newInputStream(truststore)) {
+            store.load(input, trustPassword.toCharArray());
+        }
+        var managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        managers.init(store);
+        var proxy = ProxyConfiguration.builder().endpoint(exact.proxy()).nonProxyHosts(Set.of())
+                .useEnvironmentVariableValues(false).useSystemPropertyValues(false).build();
+        try (var client = S3Client.builder().region(Region.US_EAST_1).endpointOverride(FrozenStageS3Route.ENDPOINT)
+                .credentialsProvider(credentials()).serviceConfiguration(S3Configuration.builder()
+                        .pathStyleAccessEnabled(true).build())
+                .httpClientBuilder(Apache5HttpClient.builder().proxyConfiguration(proxy)
+                        .tlsTrustManagersProvider(managers::getTrustManagers)).build();
+                var storage = new S3BlobStorage(client, settings)) {
+            assertThat(client.getBucketVersioning(request -> request.bucket(managed)
+                    .expectedBucketOwner(FrozenStageS3Route.OWNER)).status()).isEqualTo(BucketVersioningStatus.ENABLED);
+            assertThatThrownBy(() -> client.getBucketVersioning(request -> request.bucket(managed)))
+                    .isInstanceOfSatisfying(S3Exception.class,
+                            failure -> assertThat(failure.statusCode()).isEqualTo(403));
+            assertThatThrownBy(() -> client.getBucketVersioning(request -> request.bucket(managed)
+                    .expectedBucketOwner("123456789013")))
+                    .isInstanceOfSatisfying(S3Exception.class,
+                            failure -> assertThat(failure.statusCode()).isEqualTo(403));
+            return storage.backendIdentitySha256();
+        }
+    }
+
+    void requireOriginalTraffic() {
+        exact.requireOriginalTraffic();
+    }
+
+    void allowRetirement(String key, String version) {
+        exact.allowRetirement(key, version);
+    }
+
+    void requireExactTraffic() {
+        exact.requireRetirementTraffic();
+    }
+
+    org.pangrova.testing.testkit.security.TestJvmTrustStore trustSdkInIsolatedJvm() {
+        return org.pangrova.testing.testkit.security.TestJvmTrustStore.install(truststore, trustPassword);
+    }
+
+    StaticCredentialsProvider credentials() {
+        return StaticCredentialsProvider.create(AwsBasicCredentials.create(ACCESS, secret));
     }
 
     String backendSha256() { return backend; }
@@ -121,9 +213,29 @@ final class IndependentStageStorage implements AutoCloseable {
                 "us-east-1", Map.of(), Map.of("path-style-access", "true"));
     }
 
+    void trustCoordinator(Path root) throws Exception {
+        trust("coordinator-ca", root);
+    }
+
+    private void trust(String alias, Path root) throws Exception {
+        var store = KeyStore.getInstance("PKCS12");
+        try (var input = Files.newInputStream(truststore)) {
+            store.load(input, trustPassword.toCharArray());
+        }
+        try (var input = Files.newInputStream(root)) {
+            store.setCertificateEntry(alias, CertificateFactory.getInstance("X.509")
+                    .generateCertificate(input));
+        }
+        try (var output = Files.newOutputStream(truststore)) {
+            store.store(output, trustPassword.toCharArray());
+        }
+    }
+
     List<String> jvmOptions() {
-        return List.of("-Djavax.net.ssl.trustStore=" + truststore,
-                "-Djavax.net.ssl.trustStoreType=PKCS12", "-Djavax.net.ssl.trustStorePassword=" + trustPassword);
+        var options = new ArrayList<>(List.of("-Djavax.net.ssl.trustStore=" + truststore,
+                "-Djavax.net.ssl.trustStoreType=PKCS12", "-Djavax.net.ssl.trustStorePassword=" + trustPassword));
+        if (exact != null) options.addAll(exact.options());
+        return List.copyOf(options);
     }
 
     void configureEnvironment(Map<String, String> environment) {
@@ -136,12 +248,17 @@ final class IndependentStageStorage implements AutoCloseable {
     }
 
     Map<String, String> workerProperties(Path staging) {
-        return Map.ofEntries(Map.entry("file.storage-backend", "s3"),
+        var config = new HashMap<>(Map.ofEntries(Map.entry("file.storage-backend", "s3"),
                 Map.entry("file.storage-staging-root", staging.toString()),
                 Map.entry("file.capability-secret-reference", "env://PANGROVA_E2E_FILE_CAPABILITY_KEY"),
                 Map.entry("file.storage.s3.bucket", managed), Map.entry("file.storage.s3.region", "us-east-1"),
                 Map.entry("file.storage.s3.endpoint", endpoint.toString()), Map.entry("file.storage.s3.prefix", PREFIX),
-                Map.entry("file.storage.s3.sse", "AES256"), Map.entry("file.storage.s3.path-style-access", "true"));
+                Map.entry("file.storage.s3.sse", "AES256"), Map.entry("file.storage.s3.path-style-access", "true")));
+        if (exact != null) {
+            config.put("file.storage.s3.endpoint", FrozenStageS3Route.ENDPOINT.toString());
+            config.put("file.storage.s3.expected-bucket-owner", FrozenStageS3Route.OWNER);
+        }
+        return Map.copyOf(config);
     }
 
     S3Client objects() { return objects; }
@@ -157,7 +274,8 @@ final class IndependentStageStorage implements AutoCloseable {
     @Override
     public void close() throws Exception {
         try (AutoCloseable container = () -> { if (minio != null) minio.stop(); };
-                AutoCloseable sdk = () -> { if (objects != null) objects.close(); }) {
+                AutoCloseable sdk = () -> { if (objects != null) objects.close(); };
+                var route = exact) {
             // The entire disposable MinIO volume is owned by this fixture; never delete external keys.
         } finally {
             try (var paths = Files.walk(directory)) {

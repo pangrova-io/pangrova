@@ -99,6 +99,20 @@ public final class SourcePinSweeper {
                 failed += attemptPins.size();
             }
         }
+        var ordinary = repository.ordinarySourceHoldEvidence();
+        if (ordinary.isPresent()) {
+            for (var pending : ordinary.orElseThrow().pendingReleases(attemptLimit)) {
+                examined++;
+                try {
+                    sourcePinning.unpin(pending.selection().intended());
+                    ordinary.orElseThrow().confirmRelease(pending,
+                            sourcePinning.observeOrdinaryRelease(pending.selection()));
+                    released++;
+                } catch (RuntimeException releaseFailure) {
+                    failed++;
+                }
+            }
+        }
         return new SweepReport(examined, released, failed);
     }
 

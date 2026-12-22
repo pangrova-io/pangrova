@@ -144,8 +144,16 @@ public final class QueryTerminalCleanup {
         if (admitted && context.state().getState() != QueryState.FINISHED) {
             executionCleanup.cancelDispatchedTasks(context.queryId());
         }
-        boolean ready = admitted ? executionCleanup.tryCleanupQuery(context.queryId(), context.state().journalGrant())
-                : executionCleanup.tryCleanupUnadmittedQuery(context.queryId());
+        var joined = context.state().joinedResultCleanup();
+        boolean ready;
+        if (admitted && joined.isPresent()) {
+            ready = executionCleanup.tryCleanupUnadmittedQuery(context.queryId())
+                    && joined.orElseThrow().getAsBoolean();
+        } else if (admitted) {
+            ready = executionCleanup.tryCleanupQuery(context.queryId(), context.state().journalGrant());
+        } else {
+            ready = executionCleanup.tryCleanupUnadmittedQuery(context.queryId());
+        }
         if (ready) physicalRelease.accept(context);
         return ready;
     }

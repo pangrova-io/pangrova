@@ -115,7 +115,7 @@ class CdcRecordConverterRegistryTest {
     void incompatibleFormatRejectsAdmissionBeforeAnyDecoderIsCreated() {
         Supplier<CdcRecordConverter> unexpected = () -> { throw new AssertionError("Decoder created"); };
         assertThatThrownBy(() -> CdcRecordConverterRegistry.fromFactories(
-                List.of(factory("valid", unexpected), factory("future", 2, unexpected))))
+                List.of(factory("valid", unexpected), factory("future", CdcFormatFactory.API_VERSION + 1, unexpected))))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Incompatible CDC format factory: future");
     }
 

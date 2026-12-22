@@ -4,19 +4,18 @@ import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
-import org.apache.paimon.Snapshot;
+import org.apache.paimon.tag.Tag;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.SnapshotNotExistException;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 /** Persists each index attempt's snapshot hold as a Paimon tag without an expiry time. */
@@ -59,7 +58,9 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
         }
         FileStoreTable observed = load(schemaName, tableName);
         requireObservedOwner(observed, expected);
-        requireExact(taggedSnapshot(observed, tag), snapshotId, tag);
+        if (!exactTagExists(observed, owner, snapshotToken, snapshotId)) {
+            throw new IllegalStateException("Paimon index pin was not acknowledged");
+        }
     }
 
     private static void requireObservedOwner(FileStoreTable table, PhysicalSourceOwner expected) {
@@ -75,7 +76,7 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
         FileStoreTable table = load(schemaName, tableName);
         long snapshotId = snapshotId(snapshotToken);
         if (exactTagExists(table, owner, snapshotToken, snapshotId)) {
-            table.deleteTag(tag(owner, snapshotToken));
+            PaimonBranchTagOperations.deleteAndConfirm(table, tag(owner, snapshotToken));
         }
     }
 
@@ -92,7 +93,10 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
 
     @Override
     public List<String> getPinnedSnapshots(String catalogName, String schemaName, String tableName) {
-        return snapshotTokens(schemaName, tableName).stream().distinct().toList();
+        var tags = load(schemaName, tableName).tagManager();
+        return tags.tagNames(name -> name.startsWith(SnapshotPinTags.PREFIX)).stream()
+                .mapToLong(name -> checkedTarget(name, tags.getOrThrow(name)))
+                .sorted().distinct().mapToObj(Long::toString).toList();
     }
 
     @Override
@@ -101,43 +105,39 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
         FileStoreTable table = load(schemaName, tableName);
         List<SnapshotPinReference> result = new ArrayList<>();
         String prefix = SnapshotPinTags.indexPrefix(indexId);
-        for (var entry : table.tagManager().tags().entrySet()) {
-            for (String tag : entry.getValue()) {
-                if (!tag.startsWith(prefix)) {
-                    continue;
-                }
-                SnapshotPinTags.DecodedSnapshotPin decoded = SnapshotPinTags.decode(tag, indexId);
-                if (decoded != null) {
-                    requireExact(entry.getKey().id(), snapshotId(decoded.snapshotToken()), tag);
-                    result.add(new SnapshotPinReference(decoded.snapshotToken(),
-                            new SnapshotPinOwner(indexId, decoded.generation(), decoded.attemptId())));
-                    continue;
-                }
+        var tags = table.tagManager();
+        for (String tag : tags.tagNames(name -> name.startsWith(prefix))) {
+            var decoded = SnapshotPinTags.decode(tag, indexId);
+            if (decoded == null) {
                 throw new IllegalStateException("Unqualified snapshot pin tag requires reconciliation: " + indexId);
             }
+            requireExact(tags.getOrThrow(tag), snapshotId(decoded.snapshotToken()), tag);
+            result.add(new SnapshotPinReference(decoded.snapshotToken(),
+                    new SnapshotPinOwner(indexId, decoded.generation(), decoded.attemptId())));
         }
-        return result.stream().distinct().toList();
+        return result.stream().distinct().sorted(java.util.Comparator.comparingLong(
+                reference -> snapshotId(reference.snapshotToken()))).toList();
     }
 
-    private List<String> snapshotTokens(String schemaName, String tableName) {
-        FileStoreTable table = load(schemaName, tableName);
-        List<String> result = new ArrayList<>();
-        for (var entry : table.tagManager().tags().entrySet()) {
-            for (String tag : entry.getValue()) {
-                if (!tag.startsWith(SnapshotPinTags.PREFIX)) {
-                    continue;
-                }
-                SnapshotPinTags.DecodedSnapshotPin decoded = SnapshotPinTags.decodeAny(tag);
-                if (decoded != null) {
-                    requireExact(entry.getKey().id(), snapshotId(decoded.snapshotToken()), tag);
-                    result.add(decoded.snapshotToken());
-                    continue;
-                }
-                // Unknown names cannot authorize detach; retain the actual SDK snapshot.
-                result.add(Long.toString(entry.getKey().id()));
-            }
+    /** Inspect the SDK tag itself: TagManager.tags() strips retention when it groups by snapshot. */
+    static void requirePermanentOwners(FileStoreTable table) {
+        var tags = table.tagManager();
+        for (String name : tags.tagNames(tag -> SnapshotPinTags.reservedReference(tag)
+                || PaimonRetainedPublicationTag.publicationTag(tag))) {
+            Tag actual = tags.getOrThrow(name);
+            requirePermanent(actual);
+            SnapshotPinTags.requireMaterializationTarget(name, actual.id());
+            checkedTarget(name, actual);
         }
-        return List.copyOf(result);
+    }
+
+    private static long checkedTarget(String name, Tag actual) {
+        var decoded = SnapshotPinTags.decodeAny(name);
+        if (decoded != null) {
+            requireExact(actual, snapshotId(decoded.snapshotToken()), name);
+        }
+        // Unknown names cannot authorize detach; retain the actual SDK snapshot.
+        return actual.id();
     }
 
     private FileStoreTable load(String schemaName, String tableName) {
@@ -150,23 +150,6 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
         } catch (Catalog.TableNotExistException missing) {
             throw new IllegalStateException("Paimon table no longer exists for snapshot pinning", missing);
         }
-    }
-
-    private static Long taggedSnapshot(FileStoreTable table, String tagName) {
-        return taggedSnapshot(table.tagManager().tags(), tagName);
-    }
-
-    private static Long taggedSnapshot(Map<Snapshot, List<String>> tags, String tagName) {
-        Long result = null;
-        for (var entry : tags.entrySet()) {
-            if (entry.getValue().contains(tagName)) {
-                if (result != null) {
-                    throw new IllegalStateException("Paimon tag resolves to multiple snapshots: " + tagName);
-                }
-                result = entry.getKey().id();
-            }
-        }
-        return result;
     }
 
     private static long snapshotId(String snapshotToken) {
@@ -184,11 +167,16 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
     private static boolean exactTagExists(FileStoreTable table, SnapshotPinOwner owner,
             String token, long snapshotId) {
         String name = tag(owner, token);
-        Long actual = taggedSnapshot(table, name);
-        if (actual == null) {
+        var tags = table.tagManager();
+        var matching = tags.tagNames(name::equalsIgnoreCase);
+        if (matching.isEmpty() && tags.get(name).isEmpty()) {
             return false;
         }
-        requireExact(actual, snapshotId, name);
+        // A path lookup alone could resolve a differently cased owner on a local filesystem.
+        if (!matching.equals(List.of(name))) {
+            throw new IllegalStateException("Ambiguous Paimon snapshot pin name");
+        }
+        requireExact(tags.getOrThrow(name), snapshotId, name);
         return true;
     }
 
@@ -196,9 +184,16 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
         return SnapshotPinTags.forSnapshot(owner.indexId(), owner.generation(), owner.attemptId(), snapshotToken);
     }
 
-    private static void requireExact(Long actual, long expected, String tag) {
-        if (actual == null || actual != expected) {
+    private static void requireExact(Tag actual, long expected, String tag) {
+        requirePermanent(actual);
+        if (actual.id() != expected) {
             throw new IllegalStateException("Paimon index pin " + tag + " differs from its snapshot");
+        }
+    }
+
+    private static void requirePermanent(Tag tag) {
+        if (tag.getTagTimeRetained() != null) {
+            throw new IllegalStateException("Paimon snapshot owner tag has finite retention");
         }
     }
 }

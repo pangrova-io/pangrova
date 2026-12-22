@@ -210,13 +210,13 @@
     },
     {
       "id":"pangrova.table.generate_series",
-      "version":"1.0.0",
+      "version":"2.0.0",
       "kind":"TABLE",
       "placement":"NATIVE",
       "implementation":"GenerateSeriesOperator",
-      "argumentLayout":{"names":["start","stop","step"],"minArguments":2,"maxArguments":3,"types":["BIGINT"],"standalone":"CONSTANT_ONLY","lateral":"UNSUPPORTED"},
+      "argumentLayout":{"names":["start","stop","step"],"minArguments":2,"maxArguments":3,"types":["INTEGER","BIGINT"],"standalone":"CONSTANT_ONLY","lateral":"CONSTANT_OR_INPUT_FIELD"},
       "options":[],
-      "output":{"authority":"TABLE_FUNCTION_DETAIL_OUTPUT_SCHEMA","columns":[{"name":"val","type":"BIGINT"}]},
+      "output":{"authority":"TABLE_FUNCTION_DETAIL_OUTPUT_SCHEMA","replicate":"INPUT_PREFIX","columns":[{"name":"val","type":"BIGINT"}]},
       "deterministic":true,
       "retry":"IDEMPOTENT"
     }

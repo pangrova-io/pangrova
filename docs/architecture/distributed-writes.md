@@ -428,11 +428,15 @@ is metadata-only and is not authorization to delete referenced files. See
 
 ### Write Transaction Journal
 
+<!-- behaviour: write.commit-journal-idempotency -->
+
 Before the first `finishDistributedWrite()` call, the coordinator persists a complete redo record.
 The record binds the execution ID, authenticated tenant, catalog/table, write mode, original base
 snapshot, exact canonical v2 Worker write binding, and an order-independent digest of all worker fragments. The SHA-256 fingerprint is the
 idempotency key used by both the first attempt and every replay; a query ID cannot be reused with
 a different fingerprint.
+
+<!-- behaviour: write.table-identity-fence -->
 
 Recovery is scoped to execution IDs claimed through the durable execution-anchor store. The
 recovering owner revalidates its fence before catalog reconciliation and before changing journal
@@ -580,6 +584,8 @@ source and catalog history. The migration never substitutes a stream ID for a to
 
 ### Worker CDC Publication and Recovery
 
+<!-- behaviour: streaming.cdc-offset-acknowledgement -->
+
 The durable write intent now binds tenant, stream ID, source ownership epoch, exact
 topic/partition offset ranges, target table UUID, base snapshot, and canonical output
 binding, and derives a distinct CDC contract fingerprint from that identity. Migration
@@ -620,14 +626,19 @@ inventory, and the task planner derives bounded ranges from committed offsets pl
 ends while retaining the end offsets that may be acknowledged only after publication. A
 dedicated CDC terminal-report registry updates task state without entering SQL/DML completion,
 and the intent factory binds collected fragments plus the CDC source into the PENDING journal
-record. Paimon preserves `UPDATE_BEFORE`/`UPDATE_AFTER` row kinds in one MERGE
-commit fragment. Iceberg stages CDC mutations for bounded unpartitioned v2
-Parquet tables. The ordered range sink resolves visible row positions against
+record. Paimon preserves `UPDATE_BEFORE`/`UPDATE_AFTER` row kinds in one ordered
+source range and one SDK MERGE fragment. It requires a single source partition
+for mutation ordering; multiple polls of the range use one writer because
+separate writers based on the same snapshot cannot establish repeated-key
+order. Multi-partition MERGE remains unqualified. Iceberg stages CDC mutations for bounded unpartitioned or
+stable identity-partitioned v2 Parquet tables, including exact fixed-scale decimal, microsecond temporal
+and byte images. FIXED data columns remain distinct from the unqualified FIXED partition manifests in the
+pinned SDK. The ordered range sink resolves visible row positions against
 the exact base, folds changes to earlier rows from the range, and returns one
 typed fragment. The Coordinator atomically publishes the position deletes and
 after-images under the existing catalog CAS and source-fingerprint fences.
 A live acceptance test drives real Kafka records through two independent
-Worker CDC backends into one Paimon merge. It injects failure before one backend reports a
+Worker CDC backends into one Paimon INSERT publication for distinct keys. It injects failure before one backend reports a
 terminal state and verifies that the attempt leaves both publication and offsets unchanged.
 The retry publishes once and acknowledges only after publication. Independent
 process tests also exercise Iceberg and Paimon recovery before Worker staging,

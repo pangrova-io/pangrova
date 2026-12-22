@@ -5,7 +5,7 @@ import org.pangrova.indexing.api.evaluation.CatalogIndexEvaluation;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.index.ColumnValueReader;
-import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
+import org.pangrova.connector.api.metadata.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.NativeIndexCapability;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
@@ -21,7 +21,7 @@ import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.descriptor.IndexTypeCompatibility;
 import org.pangrova.indexing.api.exception.ScalarIndexValueContractException;
 
-import java.util.Locale;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -41,12 +41,19 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
 
     private final CatalogRegistry catalogRegistry;
     private final ConnectorSession session;
+    private final Optional<ScalarObjectStorage> objects;
 
     public ConnectorAccessorResolver(CatalogRegistry catalogRegistry) {
-        this(catalogRegistry, null);
+        this(catalogRegistry, Optional.empty());
     }
 
-    private ConnectorAccessorResolver(CatalogRegistry catalogRegistry, ConnectorSession session) {
+    public ConnectorAccessorResolver(CatalogRegistry catalogRegistry, Optional<ScalarObjectStorage> objects) {
+        this(catalogRegistry, objects, null);
+    }
+
+    private ConnectorAccessorResolver(CatalogRegistry catalogRegistry, Optional<ScalarObjectStorage> objects,
+            ConnectorSession session) {
+        this.objects = java.util.Objects.requireNonNull(objects);
         this.catalogRegistry = catalogRegistry;
         this.session = session;
     }
@@ -66,7 +73,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Index connector access requires an authenticated tenant and resolved catalog/schema");
         }
-        return new ConnectorAccessorResolver(catalogRegistry, new ScopedSession(
+        return new ConnectorAccessorResolver(catalogRegistry, objects, new ScopedSession(
                 authenticatedSession.getUser(), authenticatedSession.getCatalog(), authenticatedSession.getSchema(),
                 Map.copyOf(authenticatedSession.getProperties()), authenticatedSession.getQueryAuthority()));
     }
@@ -80,7 +87,15 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
      */
     public FileSystemAccessor resolve(String catalogName) {
         ConnectorMetadata metadata = getMetadata(catalogName);
-        Optional<ConnectorIndexCapabilities> support = metadata.getIndexSupport();
+        if (objects.isPresent()) {
+            var tenant = session.getProperties().get("tenant_id");
+            var descriptor = catalogRegistry.requireVisibleDescriptor(catalogName, tenant);
+            if (!descriptor.equals(catalogRegistry.getCatalog(catalogName).getDescriptor())) {
+                throw new IllegalStateException("Index storage deployment changed");
+            }
+            return objects.orElseThrow().resolve(descriptor, tenant, session.getSchema().orElseThrow());
+        }
+        Optional<ConnectorIndexCapabilities> support = metadata.getScopedIndexSupport(session);
         if (support.isPresent()) {
             return support.get().getFileSystemAccessor()
                     .orElseThrow(() -> new IllegalArgumentException(
@@ -161,7 +176,8 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     /** Unsupported inventory is distinct from a proven empty selected inventory. */
     public Optional<List<DataFileInfo>> findSelectedScalarFiles(String catalogName, ConnectorReadSelection source) {
         ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
-        return metadata.getIndexSupport().flatMap(support -> support.selectedScalarFiles(source)).map(files -> {
+        var support = metadata.getScopedIndexSupport(session);
+        return support.flatMap(index -> index.selectedScalarFiles(source)).map(files -> {
             if (files.stream().map(SnapshotDataFile::path).distinct().count() != files.size()) {
                 throw new IllegalStateException("Duplicate file in selected scalar inventory");
             }
@@ -175,7 +191,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
             String catalogName, ConnectorReadSelection source) {
         if (source.physicalOwner().isEmpty()) return Optional.empty();
         ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
-        return metadata.getIndexSupport().flatMap(support -> support.validateSelectedSourceOwner(source))
+        return metadata.getScopedIndexSupport(session).flatMap(support -> support.validateSelectedSourceOwner(source))
                 .filter(source.physicalOwner().orElseThrow()::equals);
     }
 
@@ -185,7 +201,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
         ConnectorMetadata metadata = getMetadata(catalogName, target.declaration().metadata().table().schema());
         var retained = retainedFiles.stream().map(file -> new SnapshotDataFile(
                 file.filePath(), file.rowCount(), file.sizeBytes(), file.format())).toList();
-        return metadata.getIndexSupport()
+        return metadata.getScopedIndexSupport(session)
                 .map(support -> support.canReuseScalarMappingValues(prior, target, retained)).orElse(false);
     }
 
@@ -194,7 +210,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
             ConnectorReadSelection target, List<DataFileInfo> priorFiles, List<DataFileInfo> targetFiles,
             List<DataFileInfo> retainedFiles) {
         ConnectorMetadata metadata = getMetadata(catalogName, target.declaration().metadata().table().schema());
-        return metadata.getIndexSupport()
+        return metadata.getScopedIndexSupport(session)
                 .map(support -> support.canReuseScalarMappingValues(prior, target,
                         snapshotFiles(priorFiles), snapshotFiles(targetFiles), snapshotFiles(retainedFiles)))
                 .orElse(false);
@@ -203,7 +219,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     /** Unknown row visibility semantics do not enter destructive delta planning. */
     public boolean hasVisibilityIndependentScalarValues(String catalogName, ConnectorReadSelection source) {
         ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
-        return metadata.getIndexSupport()
+        return metadata.getScopedIndexSupport(session)
                 .map(support -> support.hasVisibilityIndependentScalarValues(source)).orElse(false);
     }
 
@@ -212,7 +228,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
             ConnectorReadSelection target, List<DataFileInfo> priorFiles, List<DataFileInfo> targetFiles,
             List<DataFileInfo> retainedFiles) {
         ConnectorMetadata metadata = getMetadata(catalogName, target.declaration().metadata().table().schema());
-        return metadata.getIndexSupport()
+        return metadata.getScopedIndexSupport(session)
                 .map(support -> support.canReuseScalarMappingValuesAfterDelete(prior, target,
                         snapshotFiles(priorFiles), snapshotFiles(targetFiles), snapshotFiles(retainedFiles)))
                 .orElse(false);
@@ -229,7 +245,8 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
         ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
         List<SnapshotDataFile> requested = files.stream().map(file -> new SnapshotDataFile(
                 file.filePath(), file.rowCount(), file.sizeBytes(), file.format())).toList();
-        return metadata.getIndexSupport().flatMap(support -> support.getColumnValueReader(source, requested))
+        return metadata.getScopedIndexSupport(session)
+                .flatMap(support -> support.getColumnValueReader(source, requested))
                 .orElseThrow(() -> new IllegalStateException(
                         "Catalog '" + catalogName + "' does not provide a snapshot-scoped ColumnValueReader"));
     }
@@ -251,7 +268,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     @Override
     public NativeIndexEvaluator resolveNativeIndexEvaluator(String catalogName) {
         ConnectorMetadata metadata = getMetadata(catalogName);
-        Optional<ConnectorIndexCapabilities> support = metadata.getIndexSupport();
+        Optional<ConnectorIndexCapabilities> support = metadata.getScopedIndexSupport(session);
         if (support.isPresent()) {
             return support.get().getNativeIndexEvaluator().orElse(null);
         }
@@ -267,40 +284,11 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     @Override
     public List<NativeIndexCapability> resolveNativeCapabilities(String catalogName) {
         ConnectorMetadata metadata = getMetadata(catalogName);
-        Optional<ConnectorIndexCapabilities> support = metadata.getIndexSupport();
+        Optional<ConnectorIndexCapabilities> support = metadata.getScopedIndexSupport(session);
         if (support.isPresent()) {
             return support.get().nativeIndexCapabilities();
         }
         return metadata.nativeIndexCapabilities();
-    }
-
-    /**
-     * Lists current data files for the given table via the connector.
-     *
-     * @param catalogName catalog name
-     * @param schemaName  schema name
-     * @param tableName   table name
-     * @return list of data file paths; empty if connector does not support listing
-     */
-    public List<String> listDataFiles(String catalogName, String schemaName, String tableName) {
-        ConnectorMetadata metadata = getMetadata(catalogName, schemaName);
-        Optional<ConnectorIndexCapabilities> support = metadata.getIndexSupport();
-        if (support.isPresent()) {
-            return support.get().listDataFiles(catalogName, schemaName, tableName);
-        }
-        return metadata.listDataFiles(catalogName, schemaName, tableName);
-    }
-
-    /**
-     * Registers a commit listener with the connector for the given catalog.
-     *
-     * @param catalogName catalog name
-     * @param listener    the commit listener to register
-     */
-    public void registerCommitListener(
-            String catalogName,
-            org.pangrova.connector.api.index.CommitListener listener) {
-        catalogRegistry.registerCommitListener(catalogName, listener);
     }
 
     /** Resolves current metadata and identity under the exact authorized connector scope. */
@@ -335,7 +323,7 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     public org.pangrova.connector.api.index.SnapshotAwareMetadata resolveSnapshotAwareMetadata(
             String catalogName, String schemaName, String tableName) {
         ConnectorMetadata metadata = getMetadata(catalogName, schemaName);
-        Optional<ConnectorIndexCapabilities> support = metadata.getIndexSupport();
+        Optional<ConnectorIndexCapabilities> support = metadata.getScopedIndexSupport(session);
         if (support.isPresent()) {
             return support.get().getSnapshotAwareMetadata(schemaName, tableName).orElse(null);
         }
@@ -348,14 +336,28 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
      * @param catalogName catalog name
      * @param schemaName  schema name
      * @param tableName   table name
+     * @param snapshotId exact snapshot authorized by the commit event
      * @param dataFilePaths data file paths to collect statistics for
      * @return per-file statistics; empty list if connector does not support statistics
      */
     public List<org.pangrova.connector.api.index.statistics.DataFileStatistics> resolveFileStatistics(
             String catalogName, String schemaName, String tableName,
-            List<String> dataFilePaths) {
+            String snapshotId, List<String> dataFilePaths) {
         ConnectorMetadata metadata = getMetadata(catalogName, schemaName);
-        return metadata.getFileStatistics(catalogName, schemaName, tableName, dataFilePaths);
+        if (snapshotId == null || snapshotId.isBlank()) {
+            throw new IllegalArgumentException("File statistics require a commit snapshot");
+        }
+        // Connectors may observe a newer head while processing a delayed event. Missing
+        // metrics are allowed, but evidence from a different read must never replace this batch.
+        var paths = List.copyOf(dataFilePaths);
+        var remaining = new HashSet<>(paths);
+        var statistics = List.copyOf(metadata.getFileStatistics(catalogName, schemaName, tableName, snapshotId, paths));
+        for (var file : statistics) {
+            if (!snapshotId.equals(file.snapshotId()) || !remaining.remove(file.dataFilePath())) {
+                throw new IllegalStateException("File statistics do not match the commit snapshot and unique paths");
+            }
+        }
+        return statistics;
     }
 
     /**
@@ -364,66 +366,10 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
      *
      * @return the snapshot pin provider, or null
      */
-    public org.pangrova.connector.api.index.SnapshotPinProvider resolveSnapshotPinProvider() {
+    public org.pangrova.connector.api.metadata.SnapshotPinProvider resolveSnapshotPinProvider() {
         requireScope();
-        return getMetadata(session.getCatalog().orElseThrow()).getIndexSupport()
+        return getMetadata(session.getCatalog().orElseThrow()).getScopedIndexSupport(session)
                 .flatMap(ConnectorIndexCapabilities::getSnapshotPinProvider).orElse(null);
-    }
-
-    /**
-     * Resolves real DataFileInfo with row counts and sizes from connector metadata.
-     * Replaces the pattern of creating DataFileInfo with zeros for unknown row counts.
-     *
-     * @param catalogName   catalog name
-     * @param schemaName    schema name
-     * @param tableName     table name
-     * @param dataFilePaths data file paths to resolve
-     * @return list of DataFileInfo with real row counts where available
-     */
-    public java.util.List<org.pangrova.indexing.build.DataFileInfo> resolveDataFileInfos(
-            String catalogName, String schemaName, String tableName,
-            List<String> dataFilePaths) {
-        java.util.List<org.pangrova.connector.api.index.statistics.DataFileStatistics> stats =
-                resolveFileStatistics(catalogName, schemaName, tableName, dataFilePaths);
-        java.util.Map<String, org.pangrova.connector.api.index.statistics.DataFileStatistics> statsMap =
-                new java.util.HashMap<>();
-        for (org.pangrova.connector.api.index.statistics.DataFileStatistics s : stats) {
-            statsMap.put(s.dataFilePath(), s);
-        }
-        java.util.List<org.pangrova.indexing.build.DataFileInfo> result = new java.util.ArrayList<>();
-        for (String path : dataFilePaths) {
-            org.pangrova.connector.api.index.statistics.DataFileStatistics s = statsMap.get(path);
-            if (s != null) {
-                result.add(new org.pangrova.indexing.build.DataFileInfo(
-                        path, s.rowCount(), s.fileSizeBytes(), detectFormat(path)));
-            } else {
-                result.add(new org.pangrova.indexing.build.DataFileInfo(path, 0, 0, detectFormat(path)));
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Combines {@link #listDataFiles} and {@link #resolveDataFileInfos}.
-     * Lists all current data files for a table, then resolves their metadata.
-     */
-    public java.util.List<org.pangrova.indexing.build.DataFileInfo> listDataFilesDetailed(
-            String catalogName, String schemaName, String tableName) {
-        List<String> files = listDataFiles(catalogName, schemaName, tableName);
-        if (files.isEmpty()) {
-            return java.util.List.of();
-        }
-        return resolveDataFileInfos(catalogName, schemaName, tableName, files);
-    }
-
-    /** Detects file format from path extension. */
-    private static String detectFormat(String path) {
-        if (path == null) return "unknown";
-        String lower = path.toLowerCase(Locale.ROOT);
-        if (lower.endsWith(".parquet")) return "parquet";
-        if (lower.endsWith(".orc")) return "orc";
-        if (lower.endsWith(".avro")) return "avro";
-        return "unknown";
     }
 
     private ConnectorMetadata getMetadata(String catalogName) {

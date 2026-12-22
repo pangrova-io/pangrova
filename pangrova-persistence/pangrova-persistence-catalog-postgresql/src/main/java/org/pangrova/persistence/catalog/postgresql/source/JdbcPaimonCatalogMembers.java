@@ -4,9 +4,11 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.HexFormat;
 import java.util.Iterator;
+import java.util.NoSuchElementException;
 
 /** Ordered, batched exact-version persistence. No bucket names, storage credentials, SDK or network I/O. */
 final class JdbcPaimonCatalogMembers {
@@ -19,6 +21,91 @@ final class JdbcPaimonCatalogMembers {
         var retained = CatalogObjectMembership.retained(proposal.scope(), bounded(rows)).digest(proposal.scope());
         if (!proposal.membershipDigest().equals(retained)) {
             throw new IllegalArgumentException("Retained Paimon membership differs from the sealed SDK closure");
+        }
+    }
+
+    /**
+     * Independently reopens a durable sealed membership in bounded JDBC pages.
+     * Only the exact stored count, ordered rows and canonical digest confirm it.
+     */
+    static void verifyStored(Connection connection, PaimonCatalogProposal proposal, long expectedCount)
+            throws SQLException {
+        if (connection.getAutoCommit() || expectedCount <= 0 || expectedCount > MAX_MEMBERS) {
+            throw new IllegalArgumentException("Paimon membership confirmation requires a bounded transaction");
+        }
+        if (sealedCount(connection, proposal) != expectedCount) {
+            throw new IllegalStateException("Stored Paimon membership count differs from its original closure");
+        }
+        var scope = proposal.scope();
+        CatalogObjectMembership stored;
+        try (var read = connection.prepareStatement("""
+                SELECT ordinal,uri,object_version,bytes,sha256 FROM paimon_catalog_members
+                WHERE fingerprint=? ORDER BY ordinal LIMIT ?
+                """, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+            read.setString(1, proposal.fingerprint());
+            read.setInt(2, MAX_MEMBERS + 1);
+            read.setFetchSize(BATCH);
+            try (var rows = read.executeQuery()) {
+                stored = CatalogObjectMembership.retained(scope, bounded(new StoredRows(rows, scope)));
+            }
+        }
+        if (stored.objectCount(scope) != expectedCount || !proposal.membershipDigest().equals(stored.digest(scope))) {
+            throw new IllegalStateException("Stored Paimon membership differs from its exact sealed closure");
+        }
+    }
+
+    static long sealedCount(Connection connection, PaimonCatalogProposal proposal) throws SQLException {
+        try (var seal = connection.prepareStatement(
+                "SELECT member_count FROM paimon_catalog_membership_seals WHERE fingerprint=?")) {
+            seal.setString(1, proposal.fingerprint());
+            try (var rows = seal.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Original Paimon membership is not sealed");
+                long count = rows.getLong(1);
+                if (count <= 0 || count > MAX_MEMBERS) {
+                    throw new IllegalStateException("Stored Paimon membership exceeds its admitted bounds");
+                }
+                return count;
+            }
+        }
+    }
+
+    private static final class StoredRows implements Iterator<CatalogObjectMembership.Receipt> {
+        private final ResultSet rows;
+        private final CatalogObjectMembership.Scope scope;
+        private long ordinal;
+        private boolean loaded;
+        private boolean available;
+
+        StoredRows(ResultSet rows, CatalogObjectMembership.Scope scope) {
+            this.rows = rows;
+            this.scope = scope;
+        }
+
+        @Override public boolean hasNext() {
+            if (!loaded) {
+                try {
+                    available = rows.next();
+                    loaded = true;
+                } catch (SQLException failure) {
+                    throw new IllegalStateException("Cannot stream retained Paimon membership", failure);
+                }
+            }
+            return available;
+        }
+
+        @Override public CatalogObjectMembership.Receipt next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            loaded = false;
+            try {
+                if (rows.getLong("ordinal") != ordinal++) {
+                    throw new IllegalStateException("Stored Paimon membership has a discontinuous ordinal");
+                }
+                return new CatalogObjectMembership.Receipt(scope.namespaceId(), rows.getString("uri"),
+                        rows.getString("object_version"), rows.getLong("bytes"),
+                        HexFormat.of().formatHex(rows.getBytes("sha256")));
+            } catch (SQLException failure) {
+                throw new IllegalStateException("Cannot read retained Paimon membership", failure);
+            }
         }
     }
 

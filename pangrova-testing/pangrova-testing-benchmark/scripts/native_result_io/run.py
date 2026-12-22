@@ -18,7 +18,7 @@ def main():
     args = parser.parse_args()
     import pyarrow
     here = Path(__file__).resolve().parent
-    native = here.parents[3] / "pangrova-worker-native"
+    native = here.parents[3] / "pangrova-velox"
     libraries = [Path(d) for d in pyarrow.get_library_dirs()]
     if sys.platform != "linux":
         parser.error("This qualification runner requires Linux shared Arrow and Flight libraries.")

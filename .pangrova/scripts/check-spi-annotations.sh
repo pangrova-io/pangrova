@@ -22,7 +22,6 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BASELINE_FILE="${ROOT_DIR}/.pangrova/scripts/.spi-annotation-baseline.txt"
 
 # Contract roots are every artifact declared in .pangrova/modules.yaml whose
 # artifactId ends in -api. Adding a contract artifact to the manifest
@@ -48,82 +47,71 @@ if [[ ${#CONTRACT_ROOTS[@]} -eq 0 ]]; then
     exit 2
 fi
 
-TMPDIR=$(mktemp -d)
-trap 'rm -rf "${TMPDIR}"' EXIT
+# Derive both the baseline diff and the summary from a single scan.
+exec python3 - "$ROOT_DIR" "${CONTRACT_ROOTS[@]}" <<'PY'
+import os
+from pathlib import Path
+import re
+import sys
 
-CURRENT_FILE="${TMPDIR}/current.txt"
-BASELINE_SORTED="${TMPDIR}/baseline.txt"
+root = Path(sys.argv[1])
+baseline_file = Path('.pangrova/scripts/.spi-annotation-baseline.txt')
+declaration = re.compile(r'^public (?:interface|abstract class) .*', re.MULTILINE)
+annotation = re.compile(r'@(?:Stable|Experimental|Internal)\b')
 
-# Build current unannotated set.
-: > "${CURRENT_FILE}"
-while IFS= read -r -d '' file; do
-    case "${file}" in
-        */annotation/*) continue ;;
-    esac
 
-    if ! grep -qE '^public (interface|abstract class) ' "${file}"; then
-        continue
-    fi
+def scan_error(error):
+    raise error
 
-    decl_line=$(grep -nE '^public (interface|abstract class) ' "${file}" | head -1 | cut -d: -f1)
-    [[ -z "${decl_line}" ]] && continue
 
-    header=$(sed -n "1,${decl_line}p" "${file}")
-    if ! grep -qE '@(Stable|Experimental|Internal)\b' <<< "${header}"; then
-        echo "${file#${ROOT_DIR}/}" >> "${CURRENT_FILE}"
-    fi
-done < <(find "${CONTRACT_ROOTS[@]}" -type f -name '*.java' -print0)
+current = set()
+annotated_count = 0
+for contract_root in sys.argv[2:]:
+    for directory, children, files in os.walk(contract_root, onerror=scan_error):
+        if 'annotation' in children:
+            children.remove('annotation')
+        for name in files:
+            if not name.endswith('.java'):
+                continue
+            path = Path(directory) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            source = path.read_text(encoding='utf-8')
+            match = declaration.search(source)
+            if not match:
+                continue
+            # Keep the file-wide count, but require the marker by the end
+            # of the first public declaration line for baseline admission.
+            marker = annotation.search(source)
+            if marker:
+                annotated_count += 1
+            if not marker or marker.start() >= match.end():
+                current.add(path.relative_to(root).as_posix())
 
-sort -u "${CURRENT_FILE}" -o "${CURRENT_FILE}"
+baseline = set()
+if (root / baseline_file).is_file():
+    lines = (root / baseline_file).read_text(encoding='utf-8').splitlines()
+    baseline = {line for line in lines if line.strip() and not line.startswith('#')}
 
-# Load baseline (strip blank lines / comments).
-if [[ -f "${BASELINE_FILE}" ]]; then
-    { grep -vE '^(#|[[:space:]]*$)' "${BASELINE_FILE}" || true; } | sort -u > "${BASELINE_SORTED}"
-else
-    : > "${BASELINE_SORTED}"
-fi
+new = sorted(current - baseline)
+stale = sorted(baseline - current)
+if new:
+    print(f'FAIL: {len(new)} NEW unannotated public SPI type(s):', file=sys.stderr)
+    for path in new:
+        print(f'  - {path}', file=sys.stderr)
+    print('\nAnnotate with one of:', file=sys.stderr)
+    print('  @Stable(since = "<version>")   public contract, no breaking changes within major', file=sys.stderr)
+    print('  @Experimental                    unstable; may change in minor releases', file=sys.stderr)
+    print('  @Internal                        not part of public API', file=sys.stderr)
+if stale:
+    print(f'FAIL: {len(stale)} baseline entry(ies) are stale (now annotated or deleted).', file=sys.stderr)
+    print(f'Remove these lines from {baseline_file}:', file=sys.stderr)
+    for path in stale:
+        print(f'  - {path}', file=sys.stderr)
+if new or stale:
+    sys.exit(1)
 
-# NEW offenders: in current, not in baseline.
-NEW_OFFENDERS=$(comm -23 "${CURRENT_FILE}" "${BASELINE_SORTED}" || true)
-# STALE baseline: in baseline, not in current.
-STALE_BASELINE=$(comm -13 "${CURRENT_FILE}" "${BASELINE_SORTED}" || true)
-
-status=0
-
-if [[ -n "${NEW_OFFENDERS}" ]]; then
-    new_count=$(echo "${NEW_OFFENDERS}" | wc -l | tr -d ' ')
-    echo "FAIL: ${new_count} NEW unannotated public SPI type(s):" >&2
-    echo "${NEW_OFFENDERS}" | sed 's/^/  - /' >&2
-    echo "" >&2
-    echo "Annotate with one of:" >&2
-    echo "  @Stable(since = \"<version>\")   public contract, no breaking changes within major" >&2
-    echo "  @Experimental                    unstable; may change in minor releases" >&2
-    echo "  @Internal                        not part of public API" >&2
-    status=1
-fi
-
-if [[ -n "${STALE_BASELINE}" ]]; then
-    stale_count=$(echo "${STALE_BASELINE}" | wc -l | tr -d ' ')
-    echo "FAIL: ${stale_count} baseline entry(ies) are stale (now annotated or deleted)." >&2
-    echo "Remove these lines from ${BASELINE_FILE#${ROOT_DIR}/}:" >&2
-    echo "${STALE_BASELINE}" | sed 's/^/  - /' >&2
-    status=1
-fi
-
-if [[ ${status} -eq 0 ]]; then
-    annotated_count=0
-    while IFS= read -r -d '' file; do
-        case "${file}" in */annotation/*) continue ;; esac
-        if grep -qE '@(Stable|Experimental|Internal)\b' "${file}" \
-           && grep -qE '^public (interface|abstract class) ' "${file}"; then
-            annotated_count=$((annotated_count + 1))
-        fi
-    done < <(find "${CONTRACT_ROOTS[@]}" -type f -name '*.java' -print0)
-
-    baseline_count=$(wc -l < "${BASELINE_SORTED}" | tr -d ' ')
-    echo "OK: SPI annotation gate passed."
-    echo "  Annotated public types: ${annotated_count}"
-    echo "  Baseline (pre-existing gap): ${baseline_count}"
-fi
-
-exit ${status}
+print('OK: SPI annotation gate passed.')
+print(f'  Annotated public types: {annotated_count}')
+print(f'  Baseline (pre-existing gap): {len(baseline)}')
+PY

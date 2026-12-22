@@ -80,7 +80,7 @@ final class TableControlDdlOperations {
         var identity = metadata.getTableIdentity(session, handle);
         var version = metadata.observeVersion(session, handle);
         TableControlRecord record = catalogRegistry.tableControl().registrations().adopt(
-                ref.catalog(), ref.schema(), ref.table(), owner, identity, version);
+                ref.catalog(), ref.schema(), ref.table(), owner, identity, version, context.tenantId());
         applyMaintenancePolicy(record, stmt.properties(), owner);
         var emitter = audit;
         if (emitter != null) {

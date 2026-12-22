@@ -4,11 +4,14 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.indexing.api.pruning.IndexHint;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.IcebergReadMode;
 import org.pangrova.protocol.v2.PaimonReadMode;
 
 import java.util.List;
+import java.util.Optional;
 
 /** Proves that file-level index evaluation concerns one exact selected table snapshot. */
 @Internal
@@ -25,6 +28,22 @@ public final class IndexSplitSourceProof {
         }
         return splits.stream().allMatch(split -> split.indexPruningFilePaths().isEmpty()
                 || matches(split, selectedSource, selectedSnapshot));
+    }
+
+    /** Remote artifacts may only be selected for the same exact managed source deployment. */
+    static Optional<CatalogExecutionBinding> originalCatalog(List<ConnectorSplit> splits) {
+        CatalogExecutionBinding selected = null;
+        for (var split : splits) {
+            var paths = split.indexPruningFilePaths();
+            if (paths.isEmpty()) continue;
+            var data = CanonicalConnectorSplit.from(split);
+            if (!paths.equals(ExactSourceReadContract.indexPruningFilePaths(data))
+                    || selected != null && !selected.equals(data.getCatalog())) {
+                return Optional.empty();
+            }
+            selected = data.getCatalog();
+        }
+        return Optional.ofNullable(selected);
     }
 
     private static String sourceId(IndexHint hint) {

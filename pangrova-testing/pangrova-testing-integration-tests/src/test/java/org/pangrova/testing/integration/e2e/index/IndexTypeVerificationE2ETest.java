@@ -308,10 +308,15 @@ class IndexTypeVerificationE2ETest extends NativeIndexE2ETestBase {
         @Test
         @DisplayName("data skipping: substring predicate returns only matching rows")
         void dataSkipping() {
+            var baseline = sqlRunner.execute("SELECT * FROM " + fqn + " WHERE name LIKE '%lic%'");
             sqlRunner.executeDdl("CREATE INDEX idx_ngram ON " + fqn
                     + "(name) USING NGRAM_BLOOM_FILTER");
-            List<TypedRow> rows = sqlRunner.execute(
-                    "SELECT * FROM " + fqn + " WHERE name LIKE '%lic%'");
+            IndexReadiness.awaitReady(sqlRunner, fqn, "idx_ngram");
+            var scan = executeNativeScan("SELECT * FROM " + fqn + " WHERE name LIKE '%lic%'");
+            assertThat(scan.evaluated()).isGreaterThanOrEqualTo(4);
+            assertThat(scan.skipped()).isGreaterThanOrEqualTo(3);
+            List<TypedRow> rows = scan.rows();
+            assertThat(rows).containsExactlyInAnyOrderElementsOf(baseline);
             assertThat(rows).isNotEmpty();
             assertThat(rows).allMatch(r ->
                     r.getRaw("name").toString().contains("lic"));
@@ -329,6 +334,26 @@ class IndexTypeVerificationE2ETest extends NativeIndexE2ETestBase {
     // -----------------------------------------------------------------------
     // BITMAP
     // -----------------------------------------------------------------------
+
+    @Test
+    void nativeMembershipSkipsOverlappingFilesWithBitmapAndHash() {
+        for (var type : List.of("BITMAP", "HASH")) {
+            String table = CATALOG + "." + SCHEMA + ".membership_" + System.nanoTime();
+            sqlRunner.executeDdl("CREATE TABLE " + table + " (word VARCHAR)");
+            for (var value : List.of("lion", "owl", "tiger", "cat")) {
+                sqlRunner.execute("INSERT INTO " + table + " VALUES ('ant'), ('" + value + "'), ('zebra')");
+            }
+            var query = "SELECT word FROM " + table + " WHERE word = 'lion'";
+            var baseline = sqlRunner.execute(query);
+            assertThat(baseline).hasSize(1);
+            sqlRunner.executeDdl("CREATE INDEX idx_membership ON " + table + " (word) USING " + type);
+            IndexReadiness.awaitReady(sqlRunner, table, "idx_membership");
+            var scan = executeNativeScan(query);
+            assertThat(scan.rows()).containsExactlyElementsOf(baseline);
+            assertThat(scan.evaluated()).as(type).isGreaterThanOrEqualTo(4);
+            assertThat(scan.skipped()).as(type).isGreaterThanOrEqualTo(3);
+        }
+    }
 
     @Nested
     @DisplayName("BITMAP")

@@ -77,7 +77,10 @@ class DdlDmlSkipLoggingTest {
     void statementDispatcherNull_emitsDebugLogOnExecute() {
         QueryStateMachine sm = new QueryStateMachine();
         QuerySession session = new QuerySession(
-                "q-ddl-skip", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "q-ddl-skip", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         // Execute a SELECT — tryExecuteDdlDml is called first, finds statementDispatcher==null,
         // logs the skip, then falls through to normal query dispatch.

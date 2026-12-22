@@ -1,5 +1,6 @@
 package org.pangrova.file.worker;
 
+import org.pangrova.common.net.BoundedHttpBodySubscriber;
 import org.pangrova.file.api.access.FileUrlClient;
 import org.pangrova.file.api.access.FileDeletionClient;
 import org.pangrova.file.api.access.FileListingClient;
@@ -20,6 +21,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 
@@ -33,6 +35,7 @@ import org.pangrova.filesystem.api.object.FileStat;
 public final class WorkerFileClient implements FileListingClient, FileDeletionClient,
         FileUrlClient {
 
+    private static final int MAX_LIST_BYTES = 16 * 1024 * 1024;
     private static final int MAX_METADATA_BYTES = 64 * 1024;
     private static final int HTTP_OK = 200;
     private static final int HTTP_NO_CONTENT = 204;
@@ -68,15 +71,11 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
         }
         try {
-            var response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
-            try (var stream = response.body()) {
-                if (response.statusCode() != HTTP_OK) throw headFailed();
-                byte[] bytes = stream.readNBytes(MAX_METADATA_BYTES + 1);
-                if (bytes.length > MAX_METADATA_BYTES) throw headFailed();
-                var stat = mapper.readValue(bytes, FileStat.class);
-                if (stat == null || !grant.path().equals(stat.path())) throw headFailed();
-                return stat;
-            }
+            var response = exchange(builder.build(), MAX_METADATA_BYTES);
+            if (response.statusCode() != HTTP_OK) throw headFailed();
+            var stat = mapper.readValue(response.body(), FileStat.class);
+            if (stat == null || !grant.path().equals(stat.path())) throw headFailed();
+            return stat;
         } catch (IOException | IllegalArgumentException failure) {
             throw headFailed();
         } catch (InterruptedException failure) {
@@ -90,9 +89,19 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
                 "Worker Stage metadata receipt unavailable");
     }
 
-    /** Lists one page under the grant's path prefix. */
+    /** An exact Stage selection is a signed HEAD and cannot enumerate a directory. */
     @Override
     public FileListing list(FileAccessGrant grant, String pageToken) {
+        if ("head".equals(grant.operation())) {
+            if (pageToken != null || grant.path().isBlank()) {
+                throw new IllegalArgumentException("Expected one exact Stage key without a cursor");
+            }
+            FileListing result = page(grant, null, 1, "/lookup");
+            if (result.hasMore() || result.files().stream().anyMatch(file -> !file.path().equals(grant.path()))) {
+                throw invalidListing();
+            }
+            return result;
+        }
         return list(grant, pageToken, DEFAULT_LIST_PAGE_SIZE);
     }
 
@@ -100,7 +109,15 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
     public FileListing list(FileAccessGrant grant, String pageToken,
             int pageSize) {
         Objects.requireNonNull(grant, "grant must not be null");
-        URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/list");
+        if (!"list".equals(grant.operation()) || pageSize <= 0 || pageSize > DEFAULT_LIST_PAGE_SIZE) {
+            throw new IllegalArgumentException("Expected a listing grant and a bounded page size");
+        }
+        return page(grant, pageToken, pageSize, "/list");
+    }
+
+    private FileListing page(FileAccessGrant grant, String pageToken, int pageSize, String endpoint) {
+        FileListing.requireToken(pageToken);
+        URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space" + endpoint);
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
@@ -112,14 +129,13 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
         }
         try {
-            HttpResponse<byte[]> response = httpClient.send(builder.build(),
-                    HttpResponse.BodyHandlers.ofByteArray());
+            var response = exchange(builder.build(), MAX_LIST_BYTES);
             if (response.statusCode() != HTTP_OK) {
                 throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                         "Worker listing failed with HTTP " + response.statusCode()
                                 + " at " + grant.workerUrl());
             }
-            return mapper.readValue(response.body(), FileListing.class);
+            return listing(response.body(), grant.path(), pageToken, pageSize);
         } catch (IOException failure) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                     "Worker listing failed at " + grant.workerUrl() + ": "
@@ -131,9 +147,35 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
         }
     }
 
-    /** Deletes the grant's object, optionally pinned to an observed provider version. */
+    private FileListing listing(byte[] body, String prefix, String previous, int pageSize) throws IOException {
+        var tree = mapper.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                .readTree(body);
+        if (tree == null || !tree.path("files").isArray() || tree.path("files").size() > pageSize
+                || !tree.has("nextPageToken")) throw invalidListing();
+        var cursor = tree.get("nextPageToken");
+        if (!cursor.isNull() && (!cursor.isTextual() || cursor.textValue().equals(previous))) throw invalidListing();
+        var paths = new java.util.HashSet<String>();
+        for (var file : tree.path("files")) {
+            String path = file.path("path").textValue();
+            if (path == null || !paths.add(path) || !file.path("size").isIntegralNumber()
+                    || !file.path("size").canConvertToLong()
+                    || (!prefix.isEmpty() && !path.equals(prefix) && !path.startsWith(prefix + "/"))) {
+                throw invalidListing();
+            }
+            org.pangrova.file.api.directory.DirectoryRefresh.validatePath(path);
+        }
+        return mapper.treeToValue(tree, FileListing.class);
+    }
+
+    private static PangrovaException invalidListing() {
+        return new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
+                "Worker page does not prove a complete listing within the granted scope");
+    }
+
+    /** Deletes the grant's object under its original listing condition. */
     @Override
-    public void delete(FileAccessGrant grant, String expectedVersion) {
+    public void delete(FileAccessGrant grant, FileDeleteCondition condition) {
         Objects.requireNonNull(grant, "grant must not be null");
         URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/object?descriptor="
                 + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
@@ -143,13 +185,12 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
                 .header("Accept", "application/json")
                 .timeout(TIMEOUT)
                 .method("DELETE", HttpRequest.BodyPublishers.ofByteArray(
-                        body(new DeleteRequest(expectedVersion))));
+                        body(Objects.requireNonNull(condition, "condition"))));
         if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
             builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
         }
         try {
-            HttpResponse<byte[]> response = httpClient.send(builder.build(),
-                    HttpResponse.BodyHandlers.ofByteArray());
+            var response = exchange(builder.build(), MAX_METADATA_BYTES);
             if (response.statusCode() != HTTP_NO_CONTENT
                     && response.statusCode() != HTTP_OK) {
                 throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
@@ -184,8 +225,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
         }
         try {
-            HttpResponse<byte[]> response = httpClient.send(builder.build(),
-                    HttpResponse.BodyHandlers.ofByteArray());
+            var response = exchange(builder.build(), MAX_METADATA_BYTES);
             if (response.statusCode() != HTTP_OK) {
                 throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                         "Worker presign failed with HTTP " + response.statusCode()
@@ -216,6 +256,19 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
         }
     }
 
+    private HttpResponse<byte[]> exchange(HttpRequest request, int limit) throws IOException, InterruptedException {
+        var pending = httpClient.sendAsync(request, ignored -> new BoundedHttpBodySubscriber(limit));
+        try {
+            return pending.get(TIMEOUT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException timeout) {
+            throw new IOException("Worker control response exceeded its deadline", timeout);
+        } catch (java.util.concurrent.ExecutionException failure) {
+            throw new IOException("Worker control response failed", failure.getCause());
+        } finally {
+            if (!pending.isDone()) pending.cancel(true);
+        }
+    }
+
     private byte[] body(Object request) {
         try {
             return mapper.writeValueAsBytes(request);
@@ -235,10 +288,6 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
     /** Wire shape; field names must match the Worker {@code ListRequest} record. */
     private record ListRequest(String descriptor, String signature, String pageToken,
             int pageSize) {
-    }
-
-    /** Wire shape; field names must match the Worker {@code DeleteRequest} record. */
-    private record DeleteRequest(String expectedVersion) {
     }
 
     /** Wire shape; field names must match the Worker {@code PresignRequest} record. */

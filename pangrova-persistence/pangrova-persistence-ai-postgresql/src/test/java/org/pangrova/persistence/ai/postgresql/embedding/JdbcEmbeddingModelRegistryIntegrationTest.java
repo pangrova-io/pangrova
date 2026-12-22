@@ -13,7 +13,6 @@
  */
 package org.pangrova.persistence.ai.postgresql.embedding;
 
-import org.pangrova.ai.control.exception.DimensionMismatchException;
 import org.pangrova.ai.control.embedding.EmbeddingModelAlterTarget;
 import org.pangrova.ai.control.exception.EmbeddingRegistryAccessDeniedException;
 import org.pangrova.ai.control.embedding.EmbeddingModelRevision;
@@ -23,12 +22,15 @@ import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.ai.control.embedding.ModelUpdateRequest;
 import org.pangrova.ai.control.exception.VersionConflictException;
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
+import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.security.api.policy.Role;
 import org.pangrova.security.api.policy.UserRoleAssignment;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import javax.sql.DataSource;
@@ -43,8 +45,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -53,8 +55,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class JdbcEmbeddingModelRegistryIntegrationTest extends ContainerTestBase {
 
-    private static final String ADMIN_GROUP = "pangrova_admin";
-    private static final String USAGE_GROUP = "pangrova_usage";
+    private static final String ADMIN_ROLE = "pangrova_admin";
+    private static final String USAGE_ROLE = "pangrova_usage";
+    private static PrivilegeGrant modelGrant(String role, Privilege privilege, String modelName) {
+        return PrivilegeGrant.of(role, privilege, "MODEL", modelName, null, null, null);
+    }
+
     private static final UserIdentity ADMIN =
             new UserIdentity("admin", Set.of("idp-admin-group"), Map.of(), Instant.now());
     private static final UserIdentity USER =
@@ -65,16 +71,22 @@ class JdbcEmbeddingModelRegistryIntegrationTest extends ContainerTestBase {
     private JdbcEmbeddingModelRegistry registry;
     private DataSource dataSource;
     private JdbcRoleStore roles;
+    private JdbcGrantStore grants;
 
     @BeforeEach
     void setUp() throws Exception {
         dataSource = MigratedPostgres.create();
         roles = new JdbcRoleStore(dataSource);
-        roles.createRole(Role.of(ADMIN_GROUP));
-        roles.createRole(Role.of(USAGE_GROUP));
-        roles.grantRoleToUser(UserRoleAssignment.of(ADMIN.principal(), ADMIN_GROUP));
-        roles.grantRoleToUser(UserRoleAssignment.of(USER.principal(), USAGE_GROUP));
-        registry = new JdbcEmbeddingModelRegistry(dataSource, ADMIN_GROUP, USAGE_GROUP);
+        roles.createRole(Role.of(ADMIN_ROLE));
+        roles.createRole(Role.of(USAGE_ROLE));
+        roles.grantRoleToUser(UserRoleAssignment.of(ADMIN.principal(), ADMIN_ROLE));
+        roles.grantRoleToUser(UserRoleAssignment.of(USER.principal(), USAGE_ROLE));
+        // The same GRANT a SQL administrator would issue; no per-model role column exists.
+        grants = new JdbcGrantStore(dataSource);
+        grants.addGrant(modelGrant(ADMIN_ROLE, Privilege.MANAGE_MODEL, "*"));
+        grants.addGrant(modelGrant(ADMIN_ROLE, Privilege.USAGE_MODEL, "*"));
+        grants.addGrant(modelGrant(USAGE_ROLE, Privilege.USAGE_MODEL, "*"));
+        registry = new JdbcEmbeddingModelRegistry(dataSource);
         registry.validateSchema();
     }
 
@@ -93,11 +105,11 @@ class JdbcEmbeddingModelRegistryIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void canonicalMigrationRetainsHistoricalRowsWithoutInventingRoleAuthority() throws Exception {
+    void canonicalMigrationRetainsHistoricalRowsWithoutInventingModelAuthority() throws Exception {
         dataSource = org.pangrova.testing.testkit.postgres.SharedPostgres.isolatedDataSource();
         org.flywaydb.core.Flyway.configure().dataSource(dataSource).locations("classpath:db/migration")
                 .target("10").load().migrate();
-        var unmigrated = new JdbcEmbeddingModelRegistry(dataSource, ADMIN_GROUP, USAGE_GROUP);
+        var unmigrated = new JdbcEmbeddingModelRegistry(dataSource);
         assertThrows(IllegalStateException.class, unmigrated::validateSchema);
         try (var connection = dataSource.getConnection();
              var statement = connection.createStatement()) {
@@ -109,30 +121,28 @@ class JdbcEmbeddingModelRegistryIntegrationTest extends ContainerTestBase {
         org.flywaydb.core.Flyway.configure().dataSource(dataSource)
                 .locations("classpath:db/migration").load().migrate();
         roles = new JdbcRoleStore(dataSource);
-        roles.createRole(Role.of(ADMIN_GROUP));
-        roles.grantRoleToUser(UserRoleAssignment.of(ADMIN.principal(), ADMIN_GROUP));
-        registry = new JdbcEmbeddingModelRegistry(dataSource, ADMIN_GROUP, USAGE_GROUP);
+        roles.createRole(Role.of(ADMIN_ROLE));
+        roles.grantRoleToUser(UserRoleAssignment.of(ADMIN.principal(), ADMIN_ROLE));
+        registry = new JdbcEmbeddingModelRegistry(dataSource);
         registry.validateSchema();
         assertThrows(EmbeddingRegistryAccessDeniedException.class, () -> registry.find("existing-model", ADMIN));
         try (var connection = dataSource.getConnection();
              var statement = connection.createStatement();
              var rows = statement.executeQuery(
-                     "SELECT deployment_version,deployment_signature_sha256,incarnation_id,admin_role,usage_role,version "
+                     "SELECT deployment_version,deployment_signature_sha256,incarnation_id,version "
                              + "FROM pangrova_embedding_models WHERE model_name='existing-model'")) {
             assertTrue(rows.next());
             assertEquals("", rows.getString(1));
             assertEquals("", rows.getString(2));
             assertNotNull(rows.getString(3));
-            assertNull(rows.getString(4));
-            assertNull(rows.getString(5));
-            assertEquals(3, rows.getInt(6));
+            assertEquals(3, rows.getInt(4));
         }
     }
 
     @Test
     void schemaValidationDoesNotCreateOrUpgradeAnUnmigratedTable() throws Exception {
         var empty = org.pangrova.testing.testkit.postgres.SharedPostgres.isolatedDataSource();
-        var uninitialized = new JdbcEmbeddingModelRegistry(empty, ADMIN_GROUP, USAGE_GROUP);
+        var uninitialized = new JdbcEmbeddingModelRegistry(empty);
         assertThrows(IllegalStateException.class, uninitialized::validateSchema);
         try (var connection = empty.getConnection(); var statement = connection.createStatement();
              var rows = statement.executeQuery("SELECT to_regclass('pangrova_embedding_models')")) {
@@ -148,25 +158,28 @@ class JdbcEmbeddingModelRegistryIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void findDecidesAuthorityBeforePresenceSoItCannotEnumerateRegisteredNames() {
+        registry.create(boundModel("registered", 128), ADMIN);
+        // Both calls fail identically: an unprivileged caller cannot tell a registered name from an
+        // absent one, which is what the in-memory registry and the mutation paths already guarantee.
+        assertThrows(EmbeddingRegistryAccessDeniedException.class, () -> registry.find("registered", ANON));
+        assertThrows(EmbeddingRegistryAccessDeniedException.class, () -> registry.find("absent", ANON));
+    }
+
+    @Test
     void roleStoreDeletionAndRecreationCannotRestoreModelAdministration() throws Exception {
         registry.create(boundModel("m", 128), ADMIN);
-        assertTrue(roles.dropRole(ADMIN_GROUP));
-        assertTrue(roles.createRole(Role.of(ADMIN_GROUP)));
-        roles.grantRoleToUser(UserRoleAssignment.of(ADMIN.principal(), ADMIN_GROUP));
+        assertTrue(roles.dropRole(ADMIN_ROLE));
+        assertTrue(roles.createRole(Role.of(ADMIN_ROLE)));
+        roles.grantRoleToUser(UserRoleAssignment.of(ADMIN.principal(), ADMIN_ROLE));
         assertThrows(EmbeddingRegistryAccessDeniedException.class, () -> registry.prepareAlter("m", ADMIN));
         assertThrows(EmbeddingRegistryAccessDeniedException.class, () -> registry.find("m", ADMIN));
         assertTrue(registry.find("m", USER).isPresent());
-        assertModelRoles(null, USAGE_GROUP);
-    }
-
-    private void assertModelRoles(String adminRole, String usageRole) throws Exception {
-        try (var connection = dataSource.getConnection(); var statement = connection.createStatement();
-             var rows = statement.executeQuery(
-                     "SELECT admin_role,usage_role FROM pangrova_embedding_models WHERE model_name='m'")) {
-            assertTrue(rows.next());
-            assertEquals(adminRole, rows.getString(1));
-            assertEquals(usageRole, rows.getString(2));
-        }
+        // Dropping a role withdraws its grants, and recreating the same name cannot restore them:
+        // the durable grant rows, not the membership, are the authority.
+        assertTrue(grants.listGrantsForRoles(Set.of(ADMIN_ROLE)).isEmpty());
+        grants.addGrant(modelGrant(ADMIN_ROLE, Privilege.MANAGE_MODEL, "m"));
+        assertFalse(grants.listGrantsForRoles(Set.of(ADMIN_ROLE)).isEmpty());
     }
 
     @Test
@@ -204,7 +217,7 @@ class JdbcEmbeddingModelRegistryIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void createRequiresAdminGroup() {
+    void createRequiresTheManageModelGrant() {
         assertThrows(EmbeddingRegistryAccessDeniedException.class,
                 () -> registry.create(model("m", 128), USER));
         assertThrows(EmbeddingRegistryAccessDeniedException.class,
@@ -289,8 +302,7 @@ class JdbcEmbeddingModelRegistryIntegrationTest extends ContainerTestBase {
                 () -> registry.drop("m", false, ADMIN));
         assertEquals("AI-0007", failure.getErrorCode().getCode());
 
-        JdbcEmbeddingModelRegistry restarted = new JdbcEmbeddingModelRegistry(
-                dataSource, ADMIN_GROUP, USAGE_GROUP);
+        JdbcEmbeddingModelRegistry restarted = new JdbcEmbeddingModelRegistry(dataSource);
         restarted.validateSchema();
         assertTrue(restarted.find("m", USER).isPresent());
     }
@@ -338,25 +350,6 @@ class JdbcEmbeddingModelRegistryIntegrationTest extends ContainerTestBase {
         registry.create(model("m1", 128), ADMIN);
         List<EmbeddingModelDescriptor> all = registry.listAll(ANON);
         assertTrue(all.isEmpty());
-    }
-
-    @Test
-    void validateDimensionPassesForMatchingDimension() {
-        registry.create(model("m", 768), ADMIN);
-        assertDoesNotThrow(() -> registry.validateDimension("m", 768));
-    }
-
-    @Test
-    void validateDimensionThrowsForMismatch() {
-        registry.create(model("m", 768), ADMIN);
-        assertThrows(DimensionMismatchException.class,
-                () -> registry.validateDimension("m", 384));
-    }
-
-    @Test
-    void validateDimensionThrowsForUnknownModel() {
-        assertThrows(ModelNotFoundException.class,
-                () -> registry.validateDimension("unknown", 128));
     }
 
     private static EmbeddingModelDescriptor model(String name, int dimension) {

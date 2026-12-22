@@ -55,7 +55,7 @@ class DdlVectorPrecisionChainTest {
         assertThat(plan.preOptimizationColumnNames()).containsExactly("result");
         assertThat(columns).singleElement().satisfies(column -> assertThat(column.name()).isEqualTo("result"));
         var copiedStatement = new CreateTableStatement(ctas.tableName(), columns, ctas.ifNotExists(),
-                List.of(), List.of(), Optional.empty(), Map.of());
+                List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
         var copied = TableDeclarationCompiler.compile(new SchemaTableName("default", "copied"), copiedStatement);
         assertThat(copied.typedColumns().get(0).parameterizedType()).isEqualTo(new VectorType(3, element));
         schema.add("copied", new MetadataResolvedTable(copied));

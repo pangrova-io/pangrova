@@ -5,7 +5,11 @@ import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAncho
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -55,6 +59,45 @@ class QueryOwnershipRegistryRenewalTest {
         assertThat(registry.localAnchor("stolen")).isEmpty();
         registry.releaseLocallyDrainedQuery(anchor, Optional.empty());
         assertThat(store.localDrain).isEqualTo(anchor);
+    }
+
+    @Test
+    void renewedOriginalLeaseRemainsCurrentPastTheInitiallyAdoptedDeadline() {
+        var clock = new AdjustableClock();
+        var store = new InMemoryExecutionAnchorStore(clock);
+        var duration = Duration.ofSeconds(30);
+        var registry = new QueryOwnershipRegistry(10, duration, store);
+        assertThat(registry.acquire("query", OWNER, INCARNATION)).isTrue();
+        var initial = registry.localAnchor("query").orElseThrow();
+
+        clock.advance(Duration.ofSeconds(20));
+        assertThat(registry.renewOwned(OWNER, INCARNATION)).isTrue();
+        clock.advance(Duration.ofSeconds(15));
+        var renewed = registry.localAnchor("query").orElseThrow();
+        assertThat(initial.expiresAt()).isBefore(clock.instant());
+        assertThat(renewed.expiresAt()).isAfter(clock.instant());
+        assertThat(renewed.ownerId()).isEqualTo(initial.ownerId());
+        assertThat(renewed.ownerIncarnation()).isEqualTo(initial.ownerIncarnation());
+        assertThat(renewed.fencingToken()).isEqualTo(initial.fencingToken());
+        assertThat(registry.isDurablyCurrent("query", initial.fencingToken())).isTrue();
+
+        clock.advance(duration);
+        assertThat(registry.isDurablyCurrent("query", initial.fencingToken())).isFalse();
+        var replacement = store.tryAcquire("query", "new-owner", "new-incarnation", duration).orElseThrow();
+        assertThat(replacement.fencingToken()).isGreaterThan(initial.fencingToken());
+        assertThat(registry.isDurablyCurrent("query", initial.fencingToken())).isFalse();
+    }
+
+    private static final class AdjustableClock extends Clock {
+        private Instant now = Instant.parse("2026-09-07T00:00:00Z");
+
+        private void advance(Duration duration) { now = now.plus(duration); }
+
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+
+        @Override public Clock withZone(ZoneId zone) { return Clock.fixed(now, zone); }
+
+        @Override public Instant instant() { return now; }
     }
 
     @Test

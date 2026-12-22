@@ -22,6 +22,7 @@ import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -49,6 +50,93 @@ class CliQueryJobTest {
     private static final String SQL = "SELECT 1";
     private static final String RESULT_TICKET = "fixture-result-ticket";
     private static final String LONG_VALUE = "warehouse".repeat(20);
+
+    @Test
+    void historyMergeAcceptsOnceAndReopensTheExactPrivateReceipt(@TempDir Path directory) throws Exception {
+        var request = directory.resolve("enrollment.json");
+        var receipt = directory.resolve("merge.json");
+        var history = new org.pangrova.client.http.DatasetClient.RetainedHistory(
+                new org.pangrova.common.client.dataset.DatasetVersionId("events", "raw", "orders", 1),
+                "a".repeat(64), List.of("id"), "b".repeat(64), Long.MAX_VALUE, 2);
+        var enrollment = JsonMapperFactory.create().valueToTree(history);
+        String[] options = {"--dataset-history-request", request.toString(), "--idempotency-key", "merge-fixture"};
+        try (var fixture = new Fixture(receipt)) {
+            fixture.enableResult(ResultMode.NO_RESULT);
+            Files.writeString(request, enrollment.toString());
+            var submitted = process(fixture, directory, receipt, "submit-history-merge", options);
+            assertThat(submitted.exit()).as(submitted.stderr()).isZero();
+            assertThat(json(submitted.stdout()).get("query_id").textValue()).isEqualTo(QUERY_ID);
+            assertThat(submitted.stdout() + submitted.stderr()).doesNotContain(ROUTE_TICKET, "merge-fixture", TOKEN);
+            var privateReceipt = Files.readString(receipt);
+            assertThat(json(privateReceipt).has("sql_sha256")).isFalse();
+            assertThat(QueryJobReceipt.readEvidence(privateReceipt).historyMerge()).isTrue();
+            assertThatThrownBy(() -> QueryJobReceipt.readEvidence(privateReceipt.replace(ROUTE_TICKET, "")))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(consume(fixture, directory, receipt, directory.resolve("unused.arrow"), "5s").exit())
+                    .isNotZero();
+            assertThat(Files.getPosixFilePermissions(receipt))
+                    .isEqualTo(PosixFilePermissions.fromString("rw-------"));
+            assertThat(process(fixture, directory, receipt, "submit-history-merge", options).exit()).isNotZero();
+            Files.delete(request);
+            var observed = process(fixture, directory, receipt, "status");
+            var drained = process(fixture, directory, receipt, "await", "--query-job-target", "drained",
+                    "--query-job-timeout", "5s");
+            assertThat(observed.exit()).as(observed.stderr()).isZero();
+            assertThat(drained.exit()).as(drained.stderr()).isZero();
+            assertThat(json(drained.stdout()).get("drained").booleanValue()).isTrue();
+            assertThat(json(drained.stdout()).get("state").textValue()).isEqualTo("FINISHED");
+            assertThat(observed.stdout() + drained.stdout()).doesNotContain(ROUTE_TICKET, "merge-fixture", TOKEN);
+            assertThat(Files.readString(receipt)).isEqualTo(privateReceipt);
+            assertThat(fixture.submitCalls).hasValue(1);
+            assertThat(fixture.observations).hasSize(2);
+        }
+    }
+
+    @Test
+    void rejectedHistoryMergeRetainsTheUnknownMarkerAndNeverReplays(@TempDir Path directory) throws Exception {
+        var request = directory.resolve("enrollment.json");
+        var receipt = directory.resolve("merge.json");
+        String[] options = {"--dataset-history-request", request.toString(), "--idempotency-key", "merge-fixture"};
+        var history = new org.pangrova.client.http.DatasetClient.RetainedHistory(
+                new org.pangrova.common.client.dataset.DatasetVersionId("events", "raw", "orders", 1),
+                "a".repeat(64), List.of("id"), "b".repeat(64), Long.MAX_VALUE, 2);
+        var enrollment = JsonMapperFactory.create().valueToTree(history);
+        try (var fixture = new Fixture(receipt)) {
+            Files.writeString(request, ((com.fasterxml.jackson.databind.node.ObjectNode) enrollment.deepCopy())
+                    .put("baseSnapshotId", 3).toString());
+            assertThat(process(fixture, directory, receipt, "submit-history-merge", options).exit()).isNotZero();
+            assertThat(receipt).doesNotExist();
+            assertThat(fixture.submitCalls).hasValue(0);
+            Files.writeString(request, enrollment.toString());
+            fixture.submitFailure = true;
+            var failed = process(fixture, directory, receipt, "submit-history-merge", options);
+            assertThat(failed.exit()).isNotZero();
+            assertThat(failed.stdout() + failed.stderr()).doesNotContain(ROUTE_TICKET, "merge-fixture", TOKEN);
+            assertThat(json(Files.readString(receipt)).get("phase").textValue()).isEqualTo("SUBMISSION_UNCONFIRMED");
+            assertThat(process(fixture, directory, receipt, "status").exit()).isNotZero();
+            assertThat(process(fixture, directory, receipt, "submit-history-merge", options).exit()).isNotZero();
+            assertThat(fixture.submitCalls).hasValue(1);
+            assertThat(fixture.observations).isEmpty();
+        }
+    }
+
+    @Test
+    void jobIntentAndRequestUseBoundValuesOnlyAfterSuccessfulValidation(@TempDir Path directory)
+            throws Exception {
+        Path template = Files.writeString(directory.resolve("template.sql"), "SELECT ?");
+        Path values = Files.writeString(directory.resolve("values.json"), "[]");
+        Path receipt = directory.resolve("job.json");
+        try (var fixture = new Fixture(receipt)) {
+            String[] options = {"--file", template.toString(), "--parameters-file", values.toString()};
+            assertThat(process(fixture, directory, receipt, "submit", options).exit()).isNotZero();
+            assertThat(receipt).doesNotExist();
+            Files.writeString(values, "[1]");
+            var submitted = process(fixture, directory, receipt, "submit", options);
+            assertThat(submitted.exit()).as(submitted.stderr()).isZero();
+            assertThat(json(Files.readString(receipt)).get("sql_sha256").textValue())
+                    .isEqualTo(Sha256Digests.sha256Hex(SQL));
+        }
+    }
 
     @Test
     void crossProcessSubmitObservationCancelAndDrainRetainTheSameOwnerReceipt(@TempDir Path directory)
@@ -103,11 +191,13 @@ class CliQueryJobTest {
         try (var fixture = new Fixture(receipt)) {
             fixture.selected = true;
             var submitted = process(fixture, directory, receipt, "submit", "--file", sql.toString(),
-                    "--catalog", "lake", "--schema", "raw", "--sql-session-id", SESSION_ID,
+                    "--catalog", "lake", "--schema", "raw", "--session-property", "locale=zh-CN",
+                    "--sql-session-id", SESSION_ID,
                     "--sql-session-revision", "3", "--idempotency-key", "retained-selected-key");
             assertThat(submitted.exit()).as(submitted.stderr()).isZero();
             var repeat = process(fixture, directory, receipt, "submit", "--file", sql.toString(),
-                    "--catalog", "lake", "--schema", "raw", "--sql-session-id", SESSION_ID,
+                    "--catalog", "lake", "--schema", "raw", "--session-property", "locale=zh-CN",
+                    "--sql-session-id", SESSION_ID,
                     "--sql-session-revision", "3", "--idempotency-key", "retained-selected-key");
             assertThat(repeat.exit()).isNotZero();
             assertThat(repeat.stdout()).isEmpty();
@@ -232,6 +322,40 @@ class CliQueryJobTest {
             // Existing status controls still use the exact accepted submission after consumption.
             assertThat(process(fixture, directory, receipt, "status").exit()).isZero();
             assertThat(noDrafts(directory)).isTrue();
+        }
+    }
+
+    @Test
+    void detachedJobUsesExplicitFlightMutualTlsOnlyForConsumption(@TempDir Path directory) throws Exception {
+        var receipt = directory.resolve("job.json");
+        var output = directory.resolve("result.arrow");
+        try (var authority = new TestTlsAuthority(directory); var fixture = new Fixture(receipt)) {
+            var client = authority.issue("job-consumer", "client", false);
+            fixture.enableMutualTlsResult(authority);
+            var accepted = process(fixture, directory, receipt, "submit", "--file", sql(directory).toString());
+            assertThat(accepted.exit()).as(accepted.stderr()).isZero();
+            var ca = authority.root().toString();
+            var chain = client.certificateChain().toString();
+            var key = client.privateKey().toString();
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(arguments(fixture, receipt, "status",
+                    "--result-tls-root-ca", ca))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(arguments(fixture, receipt, "consume",
+                    "--query-job-output", output.toString(), "--query-job-timeout", "10s",
+                    "--result-tls-root-ca", ca, "--result-tls-certificate-chain", chain)))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("supplied together");
+            assertThat(fixture.resultCalls).hasValue(0);
+            var consumed = process(fixture, directory, receipt, "consume",
+                    "--query-job-output", output.toString(), "--query-job-timeout", "10s",
+                    "--result-tls-root-ca", ca, "--result-tls-certificate-chain", chain,
+                    "--result-tls-private-key", key);
+            assertThat(consumed.exit()).as(consumed.stderr()).isZero();
+            assertThat(consumed.stdout()).doesNotContain(ROUTE_TICKET, RESULT_TICKET, TOKEN, key);
+            assertThat(json(consumed.stdout()).path("drained").booleanValue()).isTrue();
+            assertThat(Files.readString(receipt)).doesNotContain(key, chain, ca);
+            assertThat(fixture.submitCalls).hasValue(1);
+            assertThat(fixture.resultCalls).hasValue(1);
+            assertThat(fixture.claimObserved).isTrue();
+            assertActualIpc(output, false);
         }
     }
 
@@ -410,6 +534,7 @@ class CliQueryJobTest {
         private volatile ResultMode resultMode = ResultMode.CONTROL_ONLY;
         private RootAllocator allocator;
         private FlightServer flight;
+        private volatile boolean mutualTls;
         private final AtomicInteger resultCalls = new AtomicInteger();
         private volatile boolean streamCompleted;
         private volatile boolean actualDrained;
@@ -419,6 +544,8 @@ class CliQueryJobTest {
             this.receipt = receipt;
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/v1/query/submit", this::submit);
+            server.createContext("/v1/training-datasets/events/raw/orders/versions/1/retained-history/merge-base",
+                    this::merge);
             server.createContext("/v1/query/" + QUERY_ID + "/state", this::state);
             server.createContext("/v1/query/" + QUERY_ID + "/cancel", this::cancel);
             server.start();
@@ -436,9 +563,39 @@ class CliQueryJobTest {
                     new ResultProducer()).build().start();
         }
 
+        void enableMutualTlsResult(TestTlsAuthority authority) throws Exception {
+            var identity = authority.issueForMappedEndpoint("job-producer", "localhost",
+                    java.net.InetAddress.getByName("127.0.0.1"));
+            allocator = new RootAllocator(32L * 1024 * 1024);
+            flight = FlightServer.builder(allocator, Location.forGrpcTls("127.0.0.1", 0), new ResultProducer())
+                    .useTls(identity.certificateChain().toFile(), identity.privateKey().toFile())
+                    .useMTlsClientVerification(authority.root().toFile()).build();
+            flight.start();
+            mutualTls = true;
+            resultMode = ResultMode.STREAM;
+        }
+
         SubmitQueryResponse submission() {
             return new SubmitQueryResponse(QUERY_ID, "QUEUED", ResultDisposition.PENDING, null, List.of(),
                     new QueryOwnerEndpoint("owner", "incarnation", "localhost", port(), ROUTE_TICKET));
+        }
+
+        private void merge(HttpExchange exchange) throws IOException {
+            submitCalls.incrementAndGet();
+            assertThat(exchange.getRequestMethod()).isEqualTo("POST");
+            assertThat(exchange.getRequestHeaders().getFirst("Authorization")).isEqualTo("Bearer " + TOKEN);
+            assertThat(exchange.getRequestHeaders().getFirst("Idempotency-Key")).isEqualTo("merge-fixture");
+            assertThat(exchange.getRequestHeaders().getFirst("Prefer")).isEqualTo("respond-async");
+            assertThat(json(Files.readString(receipt)).get("phase").textValue()).isEqualTo("SUBMISSION_UNCONFIRMED");
+            JsonNode body = JsonMapperFactory.reader().readTree(exchange.getRequestBody());
+            assertThat(body.size()).isOne();
+            assertThat(body.get("manifestSha256").textValue()).isEqualTo("a".repeat(64));
+            if (submitFailure) {
+                reply(exchange, 503, Map.of("error_code", "FIXTURE_UNAVAILABLE", "message", ROUTE_TICKET));
+            } else {
+                exchange.getResponseHeaders().set("Preference-Applied", "respond-async");
+                reply(exchange, 202, submission());
+            }
         }
 
         private void submit(HttpExchange exchange) throws IOException {
@@ -455,6 +612,7 @@ class CliQueryJobTest {
                 assertThat(body.at("/sql_session/revision").longValue()).isEqualTo(3L);
                 assertThat(body.at("/session_properties/catalog").textValue()).isEqualTo("lake");
                 assertThat(body.at("/session_properties/schema").textValue()).isEqualTo("raw");
+                assertThat(body.at("/session_properties/locale").textValue()).isEqualTo("zh-CN");
                 assertThat(exchange.getRequestHeaders().getFirst("Idempotency-Key")).isEqualTo("retained-selected-key");
             } else {
                 assertThat(UUID.fromString(key).toString()).isEqualTo(key);
@@ -504,7 +662,7 @@ class CliQueryJobTest {
             }
             reply(exchange, 200, Map.of("query_id", QUERY_ID, "state", streamCompleted ? "FINISHED" : "RUNNING",
                     "result_disposition", "STREAM", "result_endpoint",
-                    new ResultEndpoint("127.0.0.1", flight.getPort(), RESULT_TICKET, "grpc"),
+                    new ResultEndpoint("127.0.0.1", flight.getPort(), RESULT_TICKET, mutualTls ? "grpc+tls" : "grpc"),
                     "version", actualDrained ? 3 : streamCompleted ? 2 : 1, "drained", actualDrained));
         }
 
@@ -579,12 +737,10 @@ class CliQueryJobTest {
         @Override
         public void close() throws Exception {
             server.stop(0);
-            if (flight != null) {
-                try {
-                    flight.close();
-                } finally {
-                    allocator.close();
-                }
+            try {
+                if (flight != null) flight.close();
+            } finally {
+                if (allocator != null) allocator.close();
             }
         }
     }

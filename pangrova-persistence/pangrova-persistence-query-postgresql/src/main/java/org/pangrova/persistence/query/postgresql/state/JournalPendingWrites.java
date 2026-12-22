@@ -280,6 +280,7 @@ final class JournalPendingWrites {
         final QueryStateEvent query;
         final TaskStateEvent task;
         final ExecutionAnchor admissionGrant;
+        final org.pangrova.persistence.query.api.state.QueryStateJournal.MaintenanceAdmissionTerm maintenance;
         private final JournalEventKey key;
         @GuardedBy("owner")
         private CompletableFuture<Void> attempt = new CompletableFuture<>();
@@ -292,10 +293,16 @@ final class JournalPendingWrites {
         }
 
         Write(JournalPendingWrites owner, QueryStateEvent event, ExecutionAnchor admissionGrant) {
+            this(owner, event, admissionGrant, null);
+        }
+
+        Write(JournalPendingWrites owner, QueryStateEvent event, ExecutionAnchor admissionGrant,
+                org.pangrova.persistence.query.api.state.QueryStateJournal.MaintenanceAdmissionTerm maintenance) {
             this.owner = Objects.requireNonNull(owner, "owner");
             query = Objects.requireNonNull(event);
             task = null;
             this.admissionGrant = admissionGrant;
+            this.maintenance = maintenance;
             key = new JournalEventKey(true, event.context().eventId());
         }
         Write(JournalPendingWrites owner, TaskStateEvent event) {
@@ -304,6 +311,7 @@ final class JournalPendingWrites {
             task = Objects.requireNonNull(event);
             org.pangrova.persistence.query.api.state.QueryStateJournal.requireOrdinaryTaskEvent(event);
             admissionGrant = null;
+            maintenance = null;
             key = new JournalEventKey(false, event.context().eventId());
         }
         JournalEventContext context() { return query != null ? query.context() : task.context(); }
@@ -314,7 +322,8 @@ final class JournalPendingWrites {
         String queryId() { return query != null ? query.queryId() : task.queryId(); }
         boolean sameEvent(Write other) {
             return Objects.equals(query, other.query) && Objects.equals(task, other.task)
-                    && Objects.equals(admissionGrant, other.admissionGrant);
+                    && Objects.equals(admissionGrant, other.admissionGrant)
+                    && Objects.equals(maintenance, other.maintenance);
         }
     }
 

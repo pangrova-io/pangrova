@@ -20,7 +20,7 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.protocol.http.TaskRuntimeFilterDelivery;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
-import org.pangrova.protocol.task.TaskRuntimeFilterWire;
+import org.pangrova.protocol.catalog.TaskRuntimeFilterWire;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.OperatorStats;
 import org.pangrova.protocol.v2.TaskAttemptId;

@@ -104,7 +104,10 @@ class DAGDispatchEngineStageRetryTest {
         StageDAG dag = StageDAG.create(List.of(stage), List.of(node), Map.of(), List.of());
         return new StageLifecycleEvent(stage, dag, queryId,
                 new org.pangrova.execution.authority.StageExecutionContext.Live(
-                        new org.pangrova.query.api.session.QuerySession(queryId, Map.of(), null, "tenant-test", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())));
+                        new org.pangrova.query.api.session.QuerySession(queryId, Map.of(), null, "tenant-test", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                                new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())));
     }
 
     private static void transitionToFailed(Stage stage, QueryFailure error) {

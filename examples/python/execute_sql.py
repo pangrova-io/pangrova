@@ -27,18 +27,15 @@ def execute(client, sql_file: Path, output: Path | None, receipt: Path | None):
     with ExitStack() as resources:
         target = resources.enter_context(output.open("xb")) if output is not None else None
         query = resources.enter_context(client.submit(sql))
-        with query.batches() as batches:
-            if target is not None and batches.schema is not None:
-                import pyarrow.ipc as ipc
-                with ipc.new_stream(target, batches.schema) as writer:
-                    for batch in batches:
-                        writer.write_batch(batch)
-            else:
+        if target is not None:
+            query.export_arrow_ipc(target)
+        else:
+            with query.batches() as batches:
                 for batch in batches:
                     print(batch)
-            terminal = batches.terminal_status
-            if terminal is None or terminal.state != "FINISHED":
-                raise RuntimeError("Query did not finish")
+                terminal = batches.terminal_status
+                if terminal is None or terminal.state != "FINISHED":
+                    raise RuntimeError("Query did not finish")
         if target is not None:
             target.flush()
             os.fsync(target.fileno())

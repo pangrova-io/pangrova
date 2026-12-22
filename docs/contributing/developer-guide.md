@@ -17,7 +17,9 @@ before changing an owner, API, or execution boundary.
 | Work | Environment |
 |---|---|
 | Documentation | Node.js 22, pnpm 10 and Git |
-| Java | JDK 17, Maven 3.9+, Python 3.10+; JDK 21 for Checkstyle |
+| Java | JDK 17, Maven 3.9+; JDK 21 for Checkstyle |
+| Repository verification scripts | Python 3.11+ |
+| Python client and standalone function-contract generation | Python 3.10+ |
 | Native | Supported Linux/macOS, C++20 compiler, CMake, Ninja, Rust/Cargo |
 | Integration/E2E | Real dependency services, Docker for containers, matching Native and fixture artifacts |
 
@@ -47,24 +49,74 @@ Iceberg source build is required.
 For a Native or execution-boundary change:
 
 ```bash
-./pangrova-worker-native/bin/setup-native-build-env.sh --check-tools
+./pangrova-velox/bin/setup-native-build-env.sh --check-tools
 .pangrova/scripts/verify-iceberg-release.sh
-./pangrova-worker-native/bin/build-native.sh
+./pangrova-velox/bin/build-native.sh
 mvn -q -DskipTests install
-python3 pangrova-worker-native/bin/run-native-tests.py
+python3 pangrova-velox/bin/run-native-tests.py
 mvn -q test
 ```
+
+When updating an existing checkout that used `pangrova-worker-native`, start
+the Native build again under `pangrova-velox` (or use a fresh Git worktree).
+Do not move an old CMake build tree into the new directory: generated files
+can contain absolute paths to the previous source tree. Old local build
+and dependency directories are excluded from the Docker build context and
+can be left in place or moved out of the checkout after stopping the build.
+No migration step deletes local data or shared dependency caches.
+
+For a standalone Lance SDK build, use `./pangrova-lance/bin/build-lance-ffi.sh`
+from the repository root. This produces one sealed archive at
+`pangrova-lance/target/<target>/release/liblance_c_ffi.a`; the pinned Rust
+toolchain, lockfile, Lance C header and SDK fixtures live in `pangrova-lance/`.
+The format-neutral transport crate and its C header are owned by
+`pangrova-filesystem/pangrova-filesystem-native/`. They are built into the same
+archive rather than linked as a second Rust library. CMake imports both headers
+and verifies the archive receipt; Java SPI, JNI and the Velox execution bridge
+retain their existing entry points.
+
+Do not point `LANCE_FFI_PREFIX` at an old archive: the seal includes the source
+layout, both headers and the canonical protocol inputs.
+
+Within `pangrova-lance`, use the C header `include/lance_c_ffi.h` as the external
+entry point and `src/ffi/` for its implementation. Start in `src/table/snapshot.rs`
+for an immutable read session. Its index, maintenance and mutation submodules
+stay attached to the same session so its ownership checks remain private.
+Use `src/read/` for scans and Arrow output, `src/write/` for staging and candidate
+preparation, and `src/blob/` for media contracts and ownership. Format-neutral
+provider transport stays in the independent Native filesystem module; the
+Lance-specific adapters are in `src/storage/`. Production behavior belongs
+under these domains; SDK-only fixtures live in `sdk-tests/` and are admitted by
+the separate qualification module.
 
 Both Maven and Native function-contract generators require Python 3.10+. Ensure
 `python3` on `PATH` selects that interpreter, including test subprocesses. Set
 `-Dpangrova.function-contract.python=/absolute/path/to/python3` for Maven,
 `PANGROVA_FUNCTION_CONTRACT_PYTHON` for Native bootstrap, or
 `Python3_EXECUTABLE` for CMake when necessary. The Lance FFI archive is verified
-against its pinned source, protocol, header and dependency provenance.
+against its pinned source, protocol, header and dependency provenance. Verification
+reads the symbol table of the entire archive. The pinned Rust toolchain installs
+`llvm-tools-preview` to inspect its own bitcode with the matching `llvm-nm`. A host verifying a prebuilt archive can supply a compatible
+`llvm-nm` or `nm` on its executable path. An unreadable member fails verification.
 Rebuild it when inputs change, rather than reusing an incompatible archive.
 Build the `pangrova_lance_fixture_tool` target for the Lance SDK tests;
 set `-Dpangrova.lance.fixture.tool` if using a separate build directory.
+On macOS, CMake checks that standalone Clang can link the C++ memory resource
+used by the Worker artifact cache. If the system library lacks that symbol, the
+build verifies and links the libc++ installed with the selected compiler.
+
 For process startup follow the [configured standalone quickstart](../getting-started/quickstart.md).
+
+The Velox source changes live in `pangrova-velox/patches/velox-runtime.json`
+and its ordered patch files. The manifest pins the upstream commit and records
+ownership, prerequisites, tests and removal conditions. QueryConfig declarations
+serve both exchange and function binding. Edit each source in its owning patch.
+Update the part digest and the manifest and combined SHA-256 values in
+`dependency-versions.txt` together. The regular, ASan and Docker builds assemble
+the same bytes in the build directory. To check the series before building, run
+`python3 pangrova-velox/bin/materialize-velox-patch.py /tmp/velox-review.patch`.
+When patch bytes or generator inputs change, rebuild the archive and verify
+its linked identity with `CanonicalFunctionProvenanceTest.py`.
 
 ### 1.3 Matching AddressSanitizer Dependencies
 
@@ -84,9 +136,9 @@ sanitizer dependencies and explicitly select them. Run from the repository root:
 
 ```bash
 source "$HOME/.pangrova/env.sh"
-./pangrova-worker-native/bin/setup-native-asan-env.sh
+./pangrova-velox/bin/setup-native-asan-env.sh
 source "$HOME/.pangrova/asan-env.sh"
-cmake --preset dev-asan -S pangrova-worker-native \
+cmake --preset dev-asan -S pangrova-velox \
   -DPANGROVA_DEPS_PREFIX="$PANGROVA_DEPS_PREFIX" \
   -DCMAKE_PREFIX_PATH="$PANGROVA_DEPS_PREFIX" \
   -DVELOX_BUILD_DIR="$VELOX_BUILD_DIR" \
@@ -95,8 +147,8 @@ cmake --preset dev-asan -S pangrova-worker-native \
   -Dre2_DIR="$re2_DIR" -DgRPC_DIR="$gRPC_DIR" \
   -DProtobuf_DIR="$Protobuf_DIR" -Dabsl_DIR="$absl_DIR" \
   -DPANGROVA_ASAN_PROTOBUF_LIB="$PANGROVA_ASAN_PROTOBUF_LIB"
-cmake --build pangrova-worker-native/build-asan --parallel 2
-ctest --test-dir pangrova-worker-native/build-asan --output-on-failure
+cmake --build pangrova-velox/build-asan --parallel 2
+ctest --test-dir pangrova-velox/build-asan --output-on-failure
 ```
 
 The bootstrap reconfigures and incrementally builds the actual pinned sources;

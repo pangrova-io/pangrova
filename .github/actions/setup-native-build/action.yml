@@ -1,7 +1,7 @@
 name: Set up native build environment
 description: >-
   Install and verify the toolchain contracted by
-  pangrova-worker-native/bin/setup-native-build-env.sh. Keeps CI and the
+  pangrova-velox/bin/setup-native-build-env.sh. Keeps CI and the
   bootstrap script from drifting: the final step runs the script's own
   --check-tools verification, so a missing tool fails the job immediately with
   the exact name instead of midway through the Velox build.
@@ -90,7 +90,7 @@ runs:
         fi
         "${apt[@]}" install -y --no-install-recommends \
           build-essential gcc-13 g++-13 cmake ninja-build autoconf automake libtool \
-          pkg-config curl ca-certificates xz-utils unzip zip patch patchelf ripgrep \
+          pkg-config curl ca-certificates xz-utils unzip zip patch patchelf \
           libssl-dev zlib1g-dev libgflags-dev ccache lld
         echo "CC=gcc-13" >> "$GITHUB_ENV"
         echo "CXX=g++-13" >> "$GITHUB_ENV"
@@ -129,7 +129,6 @@ runs:
           echo "ERROR: Homebrew Flex executable and FlexLexer.h are required at $flex_prefix" >&2
           exit 1
         }
-        ensure_tool ripgrep rg
 
         select_llvm() {
           local formula candidate version
@@ -191,21 +190,13 @@ runs:
           ~/.rustup
           ~/.cargo/registry
           ~/.cargo/git
-        key: pangrova-rust-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust-cache-key || hashFiles('pangrova-worker-native/lance-ffi/rust-toolchain.toml', 'pangrova-worker-native/lance-ffi/Cargo.lock') }}
+        key: pangrova-rust-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rust-cache-key || hashFiles('pangrova-lance/rust-toolchain.toml', 'pangrova-lance/Cargo.lock') }}
         restore-keys: |
           pangrova-rust-${{ runner.os }}-${{ runner.arch }}-
 
-    # Raw owned SDK inputs are architecture independent and verified again
-    # by prepare-lance-sdk.sh; they are not Cargo registry artifacts.
-    - name: Cache verified owned Lance SDK archives
-      uses: actions/cache@v4
-      with:
-        path: ~/.pangrova/lance-sdk-archives
-        key: pangrova-owned-lance-archives-v1-${{ runner.os }}-${{ hashFiles('pangrova-worker-native/bin/prepare-lance-sdk.sh') }}
-
     - name: Install the toolchain pinned by rust-toolchain.toml
       shell: bash
-      working-directory: pangrova-worker-native/lance-ffi
+      working-directory: pangrova-lance
       run: |
         export PATH="$HOME/.cargo/bin:$PATH"
         # Keep the manifest as the only toolchain/target authority, retry
@@ -228,7 +219,7 @@ runs:
 
     - name: Verify the native toolchain contract
       shell: bash
-      run: ./pangrova-worker-native/bin/setup-native-build-env.sh --check-tools
+      run: ./pangrova-velox/bin/setup-native-build-env.sh --check-tools
 
     - name: Verify Linux system C++ ABI
       if: runner.os == 'Linux'
@@ -248,7 +239,7 @@ runs:
       shell: bash
       run: |
         build_dir="$RUNNER_TEMP/pangrova-macos-sdk-check"
-        cmake -S pangrova-worker-native/cmake/dependency-checks/macos-sdk \
+        cmake -S pangrova-velox/cmake/dependency-checks/macos-sdk \
           -B "$build_dir" -G Ninja \
           -DCMAKE_CXX_COMPILER="$PANGROVA_LLVM_PREFIX/bin/clang++" \
           -DBISON_EXECUTABLE="$(brew --prefix bison)/bin/bison" \

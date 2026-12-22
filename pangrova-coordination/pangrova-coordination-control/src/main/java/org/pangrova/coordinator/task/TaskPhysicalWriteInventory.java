@@ -5,11 +5,13 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.LanceOrdinaryFilePlan;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.ManagedSourceReadSet;
 
 import java.util.HexFormat;
@@ -35,15 +37,16 @@ public final class TaskPhysicalWriteInventory {
         return new PhysicalWriteIssuance(original.tenant(), original.format(), deployment.catalog(),
                 deployment.incarnation(), deployment.revision(), original.qualifiedTable(),
                 original.outputHandleSha256(), original.baseSnapshot(), original.executionId(), original.generation(),
-                original.uri(), original.allocationSha256());
+                original.uri(), original.allocationSha256(),
+                original.uris().size() == 1 ? List.of() : original.uris());
     }
 
     private static void requireOriginalAttempt(TaskRequest request, TaskAdmissionSealRequest seal,
             OriginalSdkWriteIssuance original) {
-        var output = request.getExecutionOptions().getWrite().getOutputBinding();
+        var output = originalBinding(request, original);
         var attempt = seal.getAttempt();
         var owner = attempt.getExecutionOwner();
-        if (request.getTaskKind() != TaskKind.TASK_KIND_WRITE || !output.hasConnector()
+        if (!output.hasConnector()
                 || !attempt.hasWorkerExecutionIdentity() || !original.matchesCanonicalSeal(seal.toByteArray())
                 || !original.matchesOriginalOwner(owner.getOwnerId(), owner.getOwnerIncarnation(),
                         owner.getFencingToken())
@@ -56,8 +59,7 @@ public final class TaskPhysicalWriteInventory {
 
     private static void requireOriginalOutput(TaskRequest request, TaskAdmissionSealRequest seal,
             OriginalSdkWriteIssuance original) {
-        var write = request.getExecutionOptions().getWrite();
-        var connector = write.getOutputBinding().getConnector();
+        var connector = originalBinding(request, original).getConnector();
         var catalog = connector.getCatalog();
         var deployment = original.deployment();
         var encoded = connector.getOutputHandle();
@@ -68,7 +70,8 @@ public final class TaskPhysicalWriteInventory {
                 || !deployment.catalog().equals(catalog.getCatalogName())
                 || !deployment.incarnation().equals(catalog.getCatalogIncarnationId())
                 || deployment.revision() != catalog.getCatalogRevision()
-                || !write.getTargetTable().equals(deployment.catalog() + "." + original.qualifiedTable())
+                || (request.getTaskKind() == TaskKind.TASK_KIND_WRITE && !request.getExecutionOptions().getWrite()
+                        .getTargetTable().equals(deployment.catalog() + "." + original.qualifiedTable()))
                 || !checksum.equals(encoded.getPayloadChecksum())
                 || !Sha256Digests.equalSha256(original.outputHandleSha256(), digest)
                 || !Sha256Digests.equalSha256(original.generation(), generation)) {
@@ -76,14 +79,32 @@ public final class TaskPhysicalWriteInventory {
         }
     }
 
+    private static org.pangrova.protocol.v2.WriteOutputBinding originalBinding(TaskRequest request,
+            OriginalSdkWriteIssuance original) {
+        if (request.getTaskKind() != original.originalTaskKind()) {
+            throw new IllegalArgumentException("SDK allocation differs from its original execution kind");
+        }
+        if (request.getTaskKind() == TaskKind.TASK_KIND_WRITE) {
+            return request.getExecutionOptions().getWrite().getOutputBinding();
+        }
+        if (request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST) {
+            var source = request.getCdcIngest();
+            original.requireCdcSource(source);
+            return source.getWrite();
+        }
+        throw new IllegalArgumentException("SDK allocation differs from its exact issued task");
+    }
+
     /** Exact authoritative write-parent root; existing ordinary Lance read memberships are preserved. */
     public static ManagedSourceReadSet projectSdkReadRoots(TaskRequest request, OriginalSdkWriteAdmission admission,
             ManagedSourceReadSet ordinary) {
-        if (!(admission instanceof OriginalSdkWriteAdmission.Paimon paimon)
-                || paimon.selection().parent().isEmpty()) return ordinary;
-        var selected = paimon.selection();
+        org.pangrova.protocol.catalog.PaimonAppendSelection selected = null;
+        if (admission instanceof OriginalSdkWriteAdmission.PaimonAppend paimon) {
+            selected = paimon.selection();
+        }
+        if (selected == null || selected.parent().isEmpty()) return ordinary;
         var parent = selected.parent().orElseThrow();
-        var root = selected.root();
+        var root = parent.root();
         var deployment = root.deployment();
         String attempt = Sha256Digests.sha256Hex(request.getAttempt().toByteArray());
         if (ordinary != null && (!attempt.equals(ordinary.attemptSha256())
@@ -94,13 +115,33 @@ public final class TaskPhysicalWriteInventory {
                 deployment.revision(), root.tenant(), root.tableUuid(), root.branch(), root.schema(), root.table(),
                 root.scope().tableRoot(), root.scope().namespaceId(), root.schemaId(), root.schemaFingerprint(),
                 parent.revision(), parent.snapshot(), parent.fingerprint(), parent.requestSha256(),
-                parent.membershipSha256(), parent.memberCount(), selected.seed().objectUri(), selected.seed().sha256());
+                parent.membershipSha256(), parent.memberCount(),
+                selected.parentSchemaUri(), selected.parentSeedSha256());
         return new ManagedSourceReadSet(attempt, ordinary == null ? List.of() : ordinary.memberships(),
                 List.of(member));
     }
 
     static PhysicalWriteIssuance projectNative(TaskRequest request) {
+        if (request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST && request.getCdcIngest().hasRealtimeOutput()) {
+            return org.pangrova.protocol.catalog.RealtimeEventTaskContract.inventory(request);
+        }
         var write = request.getExecutionOptions().getWrite();
+        if (write.getOutputBinding().hasLance() && write.getOutputBinding().getLance().hasOrdinaryFile()) {
+            return LanceOrdinaryFilePlan.inventory(request);
+        }
+        if (write.getOutputBinding().hasLance() && write.getOutputBinding().getLance().hasOriginalInputTask()) {
+            var issued = OriginalArrowInputTaskPlan.require(request);
+            var lance = write.getOutputBinding().getLance();
+            var catalog = lance.getCatalog();
+            var hex = HexFormat.of();
+            return new PhysicalWriteIssuance(request.getSecurity().getTenantId(), catalog.getConnectorProvider(),
+                    catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision(),
+                    write.getTargetTable(), hex.formatHex(lance.getOutputHandle().getPayloadChecksum()
+                            .getDigest().toByteArray()), lance.getExpectedReadVersion(), lance.getWriteId(),
+                    lance.getGeneration(), issued.getObjectUris(0),
+                    hex.formatHex(ProtocolChecksums.sha256(issued.toByteArray()).getDigest().toByteArray()),
+                    issued.getObjectUrisCount() == 1 ? List.of() : issued.getObjectUrisList());
+        }
         if (!write.getOutputBinding().hasPhysical()) return null;
         var allocation = write.getOutputBinding().getPhysical();
         if (allocation.getFilesCount() != 1 || !allocation.getFiles(0).getTaskAttempt().equals(request.getAttempt())) {

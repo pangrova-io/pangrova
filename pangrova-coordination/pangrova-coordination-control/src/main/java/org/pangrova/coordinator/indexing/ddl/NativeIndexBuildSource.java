@@ -69,15 +69,17 @@ final class NativeIndexBuildSource {
             throw validation("Current Native source owner is unavailable");
         }
         metadata.validateReadBinding(session, selected);
-        requireReplacementSource(requireSourceProof(metadata, selected), previous);
+        requireReplacementSource(requireSourceProof(metadata, session, selected), previous);
     }
 
     /** The same exact physical owner captured in the read must survive connector revalidation. */
-    static NativeSourceIdentity requireSourceProof(ConnectorMetadata metadata, ConnectorReadSelection selected) {
+    static NativeSourceIdentity requireSourceProof(ConnectorMetadata metadata, ConnectorSession session,
+            ConnectorReadSelection selected) {
         var expected = selected.physicalOwner().orElseThrow(() ->
                 new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
                         "Native selected source has no physical owner evidence"));
-        var owner = metadata.getIndexSupport().flatMap(support -> support.validateSelectedSourceOwner(selected))
+        var owner = metadata.getScopedIndexSupport(session)
+                .flatMap(support -> support.validateSelectedSourceOwner(selected))
                 .filter(expected::equals).orElseThrow(() ->
                         new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
                                 "Native selected physical owner cannot be revalidated"));

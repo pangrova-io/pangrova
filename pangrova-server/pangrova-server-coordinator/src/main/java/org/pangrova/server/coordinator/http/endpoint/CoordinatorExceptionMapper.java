@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestErrors;
+
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
@@ -11,7 +13,10 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.exception.UnregisteredWorkerException;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.common.client.error.ErrorDetail;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
+import org.pangrova.persistence.catalog.api.exception.LanceSnapshotConflictException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
@@ -59,9 +64,6 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
 
     @Override
     public Response toResponse(Exception exception) {
-        int status = resolveHttpStatus(exception);
-        String errorCode = resolveErrorCode(exception, status);
-        String errorType = resolveErrorType(status);
         // JSON decoding fails before the resource method runs. Jackson can include
         // offending source text in an exception, which may contain the bearer nonce.
         boolean privateCopyRequest = requestUri != null
@@ -69,6 +71,22 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
                         || requestUri.getPath().startsWith("v1/internal/stage-import-source/"));
         String message = privateCopyRequest
                 ? "Private source request rejected" : resolveMessage(exception);
+        String path = requestUri == null ? null : requestUri.getPath();
+
+        if (CatalogRestErrors.isCatalogPath(path)) {
+            CatalogRestErrors.Failure failure = CatalogRestErrors.failure(exception, message);
+            logException(failure.status(), "REST_CATALOG", message, exception);
+            Response.ResponseBuilder catalogResponse = exception instanceof WebApplicationException webException
+                    ? Response.fromResponse(webException.getResponse()) : Response.status(failure.status());
+            return catalogResponse.header("Content-Length", null).header("Content-Encoding", null)
+                    .type(MediaType.APPLICATION_JSON_TYPE)
+                    .entity(CatalogRestErrors.body(failure))
+                    .build();
+        }
+
+        int status = resolveHttpStatus(exception);
+        String errorCode = resolveErrorCode(exception, status);
+        String errorType = resolveErrorType(status);
 
         if (privateCopyRequest) {
             LOG.warn("Private source request rejected: status={} errorCode={}", status, errorCode);
@@ -79,9 +97,8 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
         ErrorDetail detail = new ErrorDetail(errorCode, errorType, message);
         Response.ResponseBuilder response = exception instanceof WebApplicationException webException
                 ? Response.fromResponse(webException.getResponse()) : Response.status(status);
-        if (exception instanceof SqlSessionException || (requestUri != null
-                && (requestUri.getPath().equals(SQL_SESSION_PATH)
-                        || requestUri.getPath().startsWith(SQL_SESSION_PATH + "/")))) {
+        if (exception instanceof SqlSessionException || (path != null
+                && (path.equals(SQL_SESSION_PATH) || path.startsWith(SQL_SESSION_PATH + "/")))) {
             response.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
         }
         // The JSON error replaces the original entity; retain protocol headers such as Allow,
@@ -100,6 +117,7 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
                     jakarta.ws.rs.ForbiddenException.class, HTTP_STATUS_FORBIDDEN,
                     UnregisteredWorkerException.class, HTTP_STATUS_CONFLICT,
                     IdempotencyConflictException.class, HTTP_STATUS_CONFLICT,
+                    LanceSnapshotConflictException.class, HTTP_STATUS_CONFLICT,
                     NoAvailableWorkerException.class, HTTP_STATUS_SERVICE_UNAVAILABLE
             );
 
@@ -109,7 +127,10 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
         }
         if (exception instanceof PangrovaException failure) {
             Integer domainStatus = switch (failure.getErrorCode()) {
-                case METADATA_FILE_SPACE_NOT_FOUND, FILE_OBJECT_NOT_FOUND -> HTTP_STATUS_NOT_FOUND;
+                case METADATA_FILE_SPACE_NOT_FOUND, FILE_OBJECT_NOT_FOUND, CONNECTOR_SCHEMA_NOT_FOUND ->
+                    HTTP_STATUS_NOT_FOUND;
+                case METADATA_CATALOG_ACCESS_DENIED -> HTTP_STATUS_FORBIDDEN;
+                case CONNECTOR_SCHEMA_ALREADY_EXISTS, CONNECTOR_SCHEMA_NOT_EMPTY -> HTTP_STATUS_CONFLICT;
                 case FILE_PATH_INVALID, PARSER_SYNTAX_ERROR, PARSER_UNSUPPORTED_FEATURE -> HTTP_STATUS_BAD_REQUEST;
                 case FILE_STORAGE_UNAVAILABLE, FILE_STORAGE_NOT_CONFIGURED, COORDINATOR_QUERY_REJECTED ->
                     HTTP_STATUS_SERVICE_UNAVAILABLE;
@@ -149,22 +170,34 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
             return pangrovaEx.getErrorCode().getCode();
         }
         if (exception instanceof SqlSessionException failure) {
-            return "SQL_SESSION_" + failure.reason().name();
+            return sessionErrorCode(failure.reason()).name();
         }
         return switch (status) {
-            case HTTP_STATUS_BAD_REQUEST -> "BAD_REQUEST";
-            case HTTP_STATUS_UNAUTHORIZED -> "AUTHENTICATION_REQUIRED";
-            case HTTP_STATUS_FORBIDDEN -> "ACCESS_DENIED";
-            case HTTP_STATUS_METHOD_NOT_ALLOWED -> "METHOD_NOT_ALLOWED";
-            case HTTP_STATUS_NOT_ACCEPTABLE -> "NOT_ACCEPTABLE";
-            case HTTP_STATUS_PAYLOAD_TOO_LARGE -> "PAYLOAD_TOO_LARGE";
-            case HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE -> "UNSUPPORTED_MEDIA_TYPE";
-            case HTTP_STATUS_TOO_MANY_REQUESTS -> "RATE_LIMITED";
-            case HTTP_STATUS_SERVICE_UNAVAILABLE -> "SERVICE_UNAVAILABLE";
-            case HTTP_STATUS_NOT_FOUND -> "NOT_FOUND";
-            case HTTP_STATUS_CONFLICT -> "CONFLICT";
+            case HTTP_STATUS_BAD_REQUEST -> PangrovaErrorCode.REST_BAD_REQUEST.name();
+            case HTTP_STATUS_UNAUTHORIZED -> PangrovaErrorCode.REST_AUTHENTICATION_REQUIRED.name();
+            case HTTP_STATUS_FORBIDDEN -> PangrovaErrorCode.REST_ACCESS_DENIED.name();
+            case HTTP_STATUS_METHOD_NOT_ALLOWED -> PangrovaErrorCode.REST_METHOD_NOT_ALLOWED.name();
+            case HTTP_STATUS_NOT_ACCEPTABLE -> PangrovaErrorCode.REST_NOT_ACCEPTABLE.name();
+            case HTTP_STATUS_PAYLOAD_TOO_LARGE -> PangrovaErrorCode.REST_PAYLOAD_TOO_LARGE.name();
+            case HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE -> PangrovaErrorCode.REST_UNSUPPORTED_MEDIA_TYPE.name();
+            case HTTP_STATUS_TOO_MANY_REQUESTS -> PangrovaErrorCode.REST_RATE_LIMITED.name();
+            case HTTP_STATUS_SERVICE_UNAVAILABLE -> PangrovaErrorCode.REST_SERVICE_UNAVAILABLE.name();
+            case HTTP_STATUS_NOT_FOUND -> PangrovaErrorCode.REST_NOT_FOUND.name();
+            case HTTP_STATUS_CONFLICT -> PangrovaErrorCode.REST_CONFLICT.name();
             default -> status >= HTTP_STATUS_BAD_REQUEST && status < HTTP_STATUS_INTERNAL_ERROR
-                    ? "BAD_REQUEST" : "INTERNAL_ERROR";
+                    ? PangrovaErrorCode.REST_BAD_REQUEST.name() : PangrovaErrorCode.REST_INTERNAL_ERROR.name();
+        };
+    }
+
+    private static PangrovaErrorCode sessionErrorCode(SqlSessionFailureReason reason) {
+        return switch (reason) {
+            case UNAVAILABLE -> PangrovaErrorCode.SESSION_UNAVAILABLE;
+            case REVISION_CONFLICT -> PangrovaErrorCode.SESSION_REVISION_CONFLICT;
+            case MUTATION_CONFLICT -> PangrovaErrorCode.SESSION_MUTATION_CONFLICT;
+            case REVISION_LIMIT -> PangrovaErrorCode.SESSION_REVISION_LIMIT;
+            case OPEN_CONFLICT -> PangrovaErrorCode.SESSION_OPEN_CONFLICT;
+            case ACTIVE_QUOTA -> PangrovaErrorCode.SESSION_ACTIVE_QUOTA;
+            case RECEIPT_EXPIRED -> PangrovaErrorCode.SESSION_RECEIPT_EXPIRED;
         };
     }
 

@@ -17,6 +17,12 @@ class CompiledScanSchemasTest {
     void preservesExactSchemaBytesForEveryNestedSource() {
         var read = source("id");
         var plan = Plan.newBuilder().addRelations(root(read)).addRelations(root(read)).build();
+        var occurrences = CompiledScanSchemas.occurrences(plan.toByteArray());
+        assertThat(occurrences).extracting(CompiledScanSchemas.ReadOccurrence::ordinal).containsExactly(0, 1);
+        assertThat(occurrences).extracting(CompiledScanSchemas.ReadOccurrence::sourceId)
+                .containsExactly("catalog.schema.orders", "catalog.schema.orders");
+        assertThat(occurrences).extracting(CompiledScanSchemas.ReadOccurrence::read)
+                .containsExactly(read.getRead(), read.getRead());
         assertThat(CompiledScanSchemas.extract(plan.toByteArray()))
                 .containsOnlyKeys("catalog.schema.orders")
                 .hasEntrySatisfying("catalog.schema.orders",

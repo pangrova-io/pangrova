@@ -1,23 +1,15 @@
 package org.pangrova.client.cli;
 
 import org.pangrova.common.enums.StageImportState;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.pangrova.client.http.StageImportClient;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.common.client.stage.StageImportSourcePage;
 import org.pangrova.common.client.stage.StageImportStatus;
 import org.pangrova.common.file.StageSourceSelection;
-import org.pangrova.common.json.JsonMapperFactory;
 
-import java.io.FilterInputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -112,21 +104,7 @@ sealed interface StageImportCommand {
     }
 
     private static StageImportRequest readRequest(Path file) {
-        try {
-            if (!Files.isRegularFile(file) || Files.size(file) > MAX_REQUEST_BYTES) {
-                throw new IllegalArgumentException("Stage import requires a bounded regular JSON request file");
-            }
-            try (var input = new BoundedRequestInput(Files.newInputStream(file), MAX_REQUEST_BYTES)) {
-                var reader = JsonMapperFactory.create().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                        .readerFor(StageImportRequest.class).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-                StageImportRequest request = reader.readValue(input);
-                if (request == null) throw new IllegalArgumentException("Stage import request is absent");
-                return request;
-            }
-        } catch (IOException | IllegalArgumentException failure) {
-            // Never echo file content or opaque source version identifiers in a decoding diagnostic.
-            throw new IllegalArgumentException("Invalid canonical Stage import request file");
-        }
+        return BoundedRequestInput.parse(file, MAX_REQUEST_BYTES, StageImportRequest.class, "Stage import");
     }
 
     record Submit(StageImportRequest request) implements StageImportCommand {
@@ -155,40 +133,6 @@ sealed interface StageImportCommand {
             if (status.state() != StageImportState.PUBLISHED) {
                 throw new IllegalStateException("Stage import ended in " + status.state());
             }
-        }
-    }
-
-    /** Bounds the actual read even if a request file grows after the initial size check. */
-    final class BoundedRequestInput extends FilterInputStream {
-        private long remaining;
-
-        BoundedRequestInput(InputStream input, long remaining) {
-            super(input);
-            this.remaining = remaining;
-        }
-
-        @Override public int read() throws IOException {
-            int value = in.read();
-            if (value >= 0) {
-                if (remaining == 0) throw new IOException("Stage request byte limit exceeded");
-                remaining--;
-            }
-            return value;
-        }
-
-        @Override public int read(byte[] bytes, int offset, int length) throws IOException {
-            Objects.checkFromIndexSize(offset, length, bytes.length);
-            if (length == 0) return 0;
-            if (remaining == 0) return read();
-            int count = in.read(bytes, offset, (int) Math.min(length, remaining));
-            if (count > 0) remaining -= count;
-            return count;
-        }
-
-        @Override public long skip(long count) throws IOException {
-            long skipped = in.skip(Math.max(0, Math.min(count, remaining)));
-            remaining -= skipped;
-            return skipped;
         }
     }
 }

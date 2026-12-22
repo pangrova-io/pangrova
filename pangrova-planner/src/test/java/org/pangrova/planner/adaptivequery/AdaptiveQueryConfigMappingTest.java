@@ -20,7 +20,7 @@ class AdaptiveQueryConfigMappingTest {
                 128L * 1024 * 1024,
                 3.0,
                 64L * 1024 * 1024,
-                4);
+                4, 10L * 1024 * 1024);
         assertTrue(config.enabled());
         assertEquals(128L * 1024 * 1024, config.targetPartitionBytes());
         assertEquals(3.0, config.skewPartitionThresholdRatio());
@@ -31,7 +31,7 @@ class AdaptiveQueryConfigMappingTest {
     @Test
     void enabledOnlyUsesDefaults() {
         // Simulates: aqe.enabled=true (no other fields specified)
-        AdaptiveQueryConfig config = new AdaptiveQueryConfig(true);
+        AdaptiveQueryConfig config = new AdaptiveQueryConfig(true, 256L * 1024 * 1024, 5.0, 256L * 1024 * 1024, 2, 10L * 1024 * 1024);
         assertTrue(config.enabled());
         assertEquals(256L * 1024 * 1024, config.targetPartitionBytes());
         assertEquals(5.0, config.skewPartitionThresholdRatio());
@@ -50,18 +50,18 @@ class AdaptiveQueryConfigMappingTest {
     @Test
     void invalidTargetPartitionBytesRejected() {
         assertThrows(IllegalArgumentException.class, () ->
-                new AdaptiveQueryConfig(true, 0, 5.0, 256L * 1024 * 1024, 2));
+                new AdaptiveQueryConfig(true, 0, 5.0, 256L * 1024 * 1024, 2, 10L * 1024 * 1024));
     }
 
     @Test
     void invalidSkewThresholdRatioRejected() {
         assertThrows(IllegalArgumentException.class, () ->
-                new AdaptiveQueryConfig(true, 256L * 1024 * 1024, 0.0, 256L * 1024 * 1024, 2));
+                new AdaptiveQueryConfig(true, 256L * 1024 * 1024, 0.0, 256L * 1024 * 1024, 2, 10L * 1024 * 1024));
     }
 
     @Test
     void invalidMinPartitionsRejected() {
         assertThrows(IllegalArgumentException.class, () ->
-                new AdaptiveQueryConfig(true, 256L * 1024 * 1024, 5.0, 256L * 1024 * 1024, 0));
+                new AdaptiveQueryConfig(true, 256L * 1024 * 1024, 5.0, 256L * 1024 * 1024, 0, 10L * 1024 * 1024));
     }
 }

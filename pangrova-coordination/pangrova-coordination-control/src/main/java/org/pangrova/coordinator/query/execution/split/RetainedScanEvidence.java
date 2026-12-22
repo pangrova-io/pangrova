@@ -2,6 +2,8 @@ package org.pangrova.coordinator.query.execution.split;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
@@ -25,6 +27,45 @@ public final class RetainedScanEvidence {
         if (!fence.planSha256().equals(Sha256Digests.sha256Hex(plan.serializeValidated(compiler)))) {
             throw new IllegalStateException("Immutable snapshot read plan or selected source changed");
         }
+    }
+
+    /**
+     * Captures the exact read bindings of the already protected ordinary SELECT.
+     * The resolver must observe current catalog authority for the authenticated tenant.
+     * This evidence describes a query; it neither pins sources nor grants execution.
+     */
+    public static SnapshotReadFence captureQueryInput(PlannedQuery protectedQuery, SqlCompiler compiler,
+            Function<SplitSourceDescriptor, String> currentCatalogFingerprint) {
+        if (protectedQuery.dmlWriteTarget().isPresent()) {
+            throw new IllegalArgumentException("Recovery capture requires an ordinary read");
+        }
+        var sources = captureSources(protectedQuery.splitSources(), currentCatalogFingerprint);
+        return SnapshotReadFence.forSources(sources,
+                Sha256Digests.sha256Hex(protectedQuery.serializeValidated(compiler)));
+    }
+
+    static Map<String, RetainedReadSelection> captureSources(List<SplitSourceDescriptor> scans,
+            Function<SplitSourceDescriptor, String> currentCatalogFingerprint) {
+        var sources = new java.util.HashMap<String, RetainedReadSelection>();
+        for (var scan : scans) {
+            var binding = scan.readBinding().orElseThrow(() ->
+                    new IllegalStateException("Original query has no exact read binding"));
+            var physical = binding.declaration().metadata().table();
+            if (binding.state() != ReadSnapshotState.SNAPSHOT
+                    || binding.declaration().declarationEvidence() != TableDeclarationEvidence.EXACT
+                    || binding.schemaIdentity().isEmpty() || binding.physicalOwner().isEmpty()
+                    || binding.handle().incrementalRange().isPresent()
+                    || scan.relationAuthority().relation().metadataKind().isPresent()
+                    || !scan.schemaName().equals(physical.schema()) || !scan.tableName().equals(physical.table())) {
+                throw new IllegalStateException("Original query source is not an exact complete snapshot");
+            }
+            var source = new RetainedReadSelection(binding.snapshotId().orElseThrow(), binding.sourceIdentity(),
+                    currentCatalogFingerprint.apply(scan));
+            if (sources.putIfAbsent(name(scan), source) != null) {
+                throw new IllegalStateException("Duplicate scan in original query source set");
+            }
+        }
+        return Map.copyOf(sources);
     }
 
     /** Captures only the actual protected INSERT read input, against its retained typed members. */

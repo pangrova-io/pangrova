@@ -2,7 +2,7 @@ package org.pangrova.worker.result;
 
 import org.pangrova.common.crypto.Sha256Digests;
 
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ResultReadGrant;
 import org.pangrova.protocol.v2.ResultReadScope;
 

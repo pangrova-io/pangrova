@@ -15,6 +15,7 @@ import java.util.Optional;
 import javax.sql.DataSource;
 
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.api.quality.DataQualityRule;
@@ -44,6 +45,12 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
 
     // ── SQL Constants ────────────────────────────────────────────────
 
+    private static final String SQL_CREATE_RULE =
+            "INSERT INTO quality_rules (rule_id, rule_name, catalog_name, schema_name, "
+                    + "table_name, check_expression, severity, message, enabled, schedule, "
+                    + "created_at, updated_at, execution_principal, execution_tenant, table_id) "
+                    + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+
     private static final String SQL_MERGE_RULE =
             "INSERT INTO quality_rules (rule_id, rule_name, catalog_name, schema_name, "
                     + "table_name, check_expression, severity, message, enabled, schedule, "
@@ -69,14 +76,16 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
             "SELECT * FROM quality_rules WHERE enabled = TRUE";
 
     private static final String SQL_DELETE_RULE =
-            "DELETE FROM quality_rules WHERE rule_id = ?";
+            "DELETE FROM quality_rules WHERE rule_id=? AND table_id IS NOT DISTINCT FROM ? "
+                    + "AND rule_name=? AND execution_principal=? AND execution_tenant=? AND updated_at=?";
 
     private static final String SQL_INSERT_RESULT =
             "INSERT INTO quality_check_results (result_id, rule_id, rule_name, table_name, "
                     + "severity, check_time, passed, total_rows, failed_rows, "
-                    + "execution_time_ms, error_message, table_id) "
+                    + "execution_time_ms, error_message, table_id, rule_definition, rule_sha256, "
+                    + "source_snapshots, includes_append) "
                     + "VALUES (COALESCE(NULLIF(?,0),nextval(pg_get_serial_sequence("
-                    + "'quality_check_results','result_id'))),?,?,?,?,?,?,?,?,?,?,?)";
+                    + "'quality_check_results','result_id'))),?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?)";
 
     // ── Fields ───────────────────────────────────────────────────────
 
@@ -90,12 +99,21 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
 
     @Override
     public void saveRule(DataQualityRule rule) {
+        writeRule(rule, SQL_MERGE_RULE);
+    }
+
+    @Override
+    public void createRule(DataQualityRule rule) {
+        writeRule(rule, SQL_CREATE_RULE);
+    }
+
+    private void writeRule(DataQualityRule rule, String sql) {
         Objects.requireNonNull(rule, "rule must not be null");
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
                 requireRuleOwner(connection, rule);
-                try (var statement = connection.prepareStatement(SQL_MERGE_RULE)) {
+                try (var statement = connection.prepareStatement(sql)) {
                     bindRule(statement, rule);
                     if (statement.executeUpdate() != 1) throw changedOwner();
                 }
@@ -187,6 +205,40 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
     }
 
     @Override
+    public long schedulingHorizon() {
+        try (var connection = dataSource.getConnection();
+                var statement = connection.prepareStatement(
+                        "SELECT rule_id FROM quality_rules ORDER BY rule_id DESC LIMIT 1");
+                var rows = statement.executeQuery()) {
+            return rows.next() ? rows.getLong(1) : 0L;
+        } catch (SQLException failure) {
+            throw new QualityRuleStoreException("Failed to read the quality scheduling horizon", failure);
+        }
+    }
+
+    @Override
+    public SchedulePage schedulingPage(long after, long through, int limit) {
+        if (after < 0 || through <= after || limit <= 0 || limit > MAX_SCHEDULE_PAGE) {
+            throw new IllegalArgumentException("Invalid quality scheduling page range");
+        }
+        try (var connection = dataSource.getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT * FROM quality_rules WHERE rule_id > ? AND rule_id <= ?
+                        ORDER BY rule_id LIMIT ?
+                        """)) {
+            statement.setLong(1, after);
+            statement.setLong(2, through);
+            statement.setInt(3, limit);
+            var rules = collectRules(statement);
+            var ids = rules.stream().map(DataQualityRule::ruleId).toList();
+            long visited = rules.size() == limit ? ids.get(ids.size() - 1) : through;
+            return new SchedulePage(visited, ids, rules);
+        } catch (SQLException failure) {
+            throw new QualityRuleStoreException("Failed to read the bounded quality scheduling page", failure);
+        }
+    }
+
+    @Override
     public void saveResult(QualityCheckResult result) {
         Objects.requireNonNull(result, "result must not be null");
         try (Connection conn = dataSource.getConnection()) {
@@ -199,16 +251,19 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
         }
     }
 
-    /**
-     * Deletes a quality rule by its ID.
-     *
-     * @param ruleId the rule identifier
-     * @return {@code true} if a rule was deleted, {@code false} if no rule existed
-     */
-    public boolean deleteRule(long ruleId) {
+    /** The rule identity and previously measured results outlive the active definition. */
+    @Override
+    public boolean deleteRule(DataQualityRule selected) {
+        var owner = Objects.requireNonNull(selected.executionIdentity(), "executionIdentity");
+        long ruleId = selected.ruleId();
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(SQL_DELETE_RULE)) {
             ps.setLong(1, ruleId);
+            ps.setObject(2, selected.tableId());
+            ps.setString(3, selected.ruleName());
+            ps.setString(4, owner.principal());
+            ps.setString(5, owner.tenantId());
+            ps.setTimestamp(6, Timestamp.from(selected.updatedAt()));
             int deleted = ps.executeUpdate();
             if (deleted > 0) {
                 LOG.info("event=quality_rule_deleted ruleId={}", ruleId);
@@ -229,6 +284,10 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
     private static final int RULE_TENANT_PARAM = 14;
     private static final int RULE_TABLE_ID_PARAM = 15;
     private static final int RESULT_TABLE_ID_PARAM = 12;
+    private static final int RESULT_DEFINITION_PARAM = 13;
+    private static final int RESULT_DIGEST_PARAM = 14;
+    private static final int RESULT_SOURCES_PARAM = 15;
+    private static final int RESULT_APPEND_PARAM = 16;
 
     private static List<DataQualityRule> collectRules(PreparedStatement ps) throws SQLException {
         try (ResultSet rs = ps.executeQuery()) {
@@ -286,6 +345,12 @@ public final class JdbcQualityRuleStore implements IdentityQualityRuleStore {
         ps.setLong(10, result.executionTimeMs());
         ps.setString(RESULT_ERROR_MESSAGE_PARAM, result.errorMessage());
         ps.setObject(RESULT_TABLE_ID_PARAM, result.tableId());
+        var measurement = result.measurement();
+        ps.setString(RESULT_DEFINITION_PARAM, measurement == null ? null : measurement.definition());
+        ps.setString(RESULT_DIGEST_PARAM, measurement == null ? null : measurement.definitionSha256());
+        ps.setString(RESULT_SOURCES_PARAM, measurement == null ? null
+                : CanonicalJsonMapper.writeValueAsStringUnchecked(measurement.sources()));
+        ps.setObject(RESULT_APPEND_PARAM, measurement == null ? null : measurement.includesAppend());
     }
 
     static DataQualityRule mapRule(ResultSet rs) throws SQLException {

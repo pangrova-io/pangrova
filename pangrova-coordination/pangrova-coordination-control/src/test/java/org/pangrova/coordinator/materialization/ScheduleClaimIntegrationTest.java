@@ -15,6 +15,13 @@ class ScheduleClaimIntegrationTest extends ContainerTestBase {
         AffectedKeyInsertReadFenceIntegrationTest.exercise(MigratedPostgres.create(), warehouse, Optional.of(true),
                 MaterializationRuntimeQualification.SCHEDULE_CLAIM);
     }
+
+    @Test
+    void publishedCommandSurvivesAnOrdinaryCallbackAcknowledgementFailure() throws Exception {
+        AffectedKeyInsertReadFenceIntegrationTest.exercise(MigratedPostgres.create(), warehouse, Optional.of(true),
+                MaterializationRuntimeQualification.SCHEDULE_CALLBACK_FAILURE);
+    }
+
     @Test
     void recoveredPublicationReclaimsTheOriginalDueCommandWithoutReexecution() throws Exception {
         AffectedKeyInsertReadFenceIntegrationTest.exercise(MigratedPostgres.create(), warehouse, Optional.of(true),

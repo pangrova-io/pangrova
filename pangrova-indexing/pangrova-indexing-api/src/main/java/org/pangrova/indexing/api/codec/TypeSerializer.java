@@ -26,6 +26,16 @@ public interface TypeSerializer<T extends IndexData> {
     byte[] serialize(T data);
 
     /**
+     * Prepares an immutable and validated payload before acquiring artifact storage ownership.
+     * Streaming implementations can avoid constructing the complete serialized payload.
+     * The default retains the owned-byte behavior for existing codecs.
+     */
+    default PreparedIndexPayload prepare(T data) {
+        byte[] payload = serialize(data);
+        return new PreparedIndexPayload(payload.length, out -> out.write(payload));
+    }
+
+    /**
      * Deserializes the type-specific payload back to an IndexData instance.
      */
     T deserialize(byte[] payload);

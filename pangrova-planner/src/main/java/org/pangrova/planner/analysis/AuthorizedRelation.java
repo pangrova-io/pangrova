@@ -54,6 +54,20 @@ public record AuthorizedRelation(
         return copySchemas(sourceSchemas);
     }
 
+    /** Returns immutable membership without cloning every serialized schema just to inspect its keys. */
+    public Set<String> sourceSchemaNames() {
+        return sourceSchemas.keySet();
+    }
+
+    /** Returns an isolated copy of exactly one authorized schema, never its sibling schemas. */
+    public byte[] requireSourceSchema(String qualifiedName) {
+        var schema = sourceSchemas.get(qualifiedName);
+        if (schema == null) {
+            throw new IllegalArgumentException("Missing authorized source schema: " + qualifiedName);
+        }
+        return schema.clone();
+    }
+
     /** Exact, canonical SELECT obligations for deferred work derived from this protected compilation. */
     public List<TablePermission> requireReadPermissions() {
         Map<String, TablePermission> permissions = new TreeMap<>();

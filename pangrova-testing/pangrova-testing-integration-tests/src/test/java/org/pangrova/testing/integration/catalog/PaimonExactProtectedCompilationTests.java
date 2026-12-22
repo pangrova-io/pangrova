@@ -99,7 +99,10 @@ final class PaimonExactProtectedCompilationTests {
                     source.table(), "region <> 'retained-region'", List.of("writer"), true, 1, null));
             var actor = new QuerySession("exact-retained-compilation", Map.of("catalog", source.catalog(),
                     "schema", source.schema()), new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH),
-                    "tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                    "tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var metadata = new IcebergMetadata(sdk, ICEBERG.catalog());
             var iceSession = SessionContextConverter.toConnectorSession(actor, ICEBERG.catalog(), ICEBERG.schema());
             var handle = metadata.getTableHandle(iceSession, new SchemaTableName(ICEBERG.schema(), ICEBERG.table()));

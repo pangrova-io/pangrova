@@ -13,9 +13,9 @@ class SelfIntelligenceBootstrapSchedulingTest {
     void schedulesOnlyWorkloadAdviceAndStopsItDuringShutdown() {
         var scheduler = new ScheduledThreadPoolExecutor(1);
         scheduler.setRemoveOnCancelPolicy(true);
-        var bootstrap = new SelfIntelligenceBootstrap(null, scheduler, null);
+        var bootstrap = new SelfIntelligenceBootstrap(null, scheduler);
         try {
-            bootstrap.initialize(null);
+            bootstrap.initialize();
             assertThat(scheduler.getQueue()).hasSize(1);
             bootstrap.stopScheduling();
             assertThat(scheduler.getQueue()).isEmpty();

@@ -1,0 +1,81 @@
+diff --git a/velox/core/PlanNode.h b/velox/core/PlanNode.h
+index 4a1ba15..2585c36 100644
+--- a/velox/core/PlanNode.h
++++ b/velox/core/PlanNode.h
+@@ -3858 +3858,2 @@ class NestedLoopJoinNode : public PlanNode {
+-      RowTypePtr outputType);
++      RowTypePtr outputType,
++      bool nullAwareMarker = false);
+@@ -3872,0 +3874 @@ class NestedLoopJoinNode : public PlanNode {
++      nullAwareMarker_ = other.nullAwareMarker();
+@@ -3889,0 +3892,5 @@ class NestedLoopJoinNode : public PlanNode {
++    Builder& nullAwareMarker(bool enabled) {
++      nullAwareMarker_ = enabled;
++      return *this;
++    }
++
+@@ -3925 +3932,2 @@ class NestedLoopJoinNode : public PlanNode {
+-          outputType_.value());
++          outputType_.value(),
++          nullAwareMarker_);
+@@ -3930,0 +3939 @@ class NestedLoopJoinNode : public PlanNode {
++    bool nullAwareMarker_ = false;
+@@ -3959,0 +3969,5 @@ class NestedLoopJoinNode : public PlanNode {
++  // MARK reduces TRUE > UNKNOWN > FALSE; ordinary SEMI/ANTI remains two-valued.
++  bool nullAwareMarker() const {
++    return nullAwareMarker_;
++  }
++
+@@ -3973,0 +3988 @@ class NestedLoopJoinNode : public PlanNode {
++  const bool nullAwareMarker_;
+diff --git a/velox/core/PlanNode.cpp b/velox/core/PlanNode.cpp
+index ac39919..be770ab 100644
+--- a/velox/core/PlanNode.cpp
++++ b/velox/core/PlanNode.cpp
+@@ -2007 +2007,2 @@ NestedLoopJoinNode::NestedLoopJoinNode(
+-    RowTypePtr outputType)
++    RowTypePtr outputType,
++    bool nullAwareMarker)
+@@ -2009,0 +2011 @@ NestedLoopJoinNode::NestedLoopJoinNode(
++      nullAwareMarker_(nullAwareMarker),
+@@ -2017,0 +2020,4 @@ NestedLoopJoinNode::NestedLoopJoinNode(
++  VELOX_USER_CHECK(
++      !nullAwareMarker_ || isLeftSemiProjectJoin(joinType_),
++      "Null-aware marker requires a left semi project join");
++
+@@ -2075,0 +2082 @@ folly::dynamic NestedLoopJoinNode::serialize() const {
++  obj["nullAwareMarker"] = nullAwareMarker_;
+@@ -2109 +2116,2 @@ PlanNodePtr NestedLoopJoinNode::create(
+-      outputType);
++      outputType,
++      obj["nullAwareMarker"].asBool());
+diff --git a/velox/exec/NestedLoopJoinProbe.h b/velox/exec/NestedLoopJoinProbe.h
+index cbec6cc..6821971 100644
+--- a/velox/exec/NestedLoopJoinProbe.h
++++ b/velox/exec/NestedLoopJoinProbe.h
+@@ -287,0 +288 @@ class NestedLoopJoinProbe : public Operator {
++  const bool nullAwareMarker_;
+@@ -340,0 +342,2 @@ class NestedLoopJoinProbe : public Operator {
++  // Persists across build vectors; cleared only when advancing the probe row.
++  bool probeRowHasUnknown_{false};
+diff --git a/velox/exec/NestedLoopJoinProbe.cpp b/velox/exec/NestedLoopJoinProbe.cpp
+index 868e808..de710ca 100644
+--- a/velox/exec/NestedLoopJoinProbe.cpp
++++ b/velox/exec/NestedLoopJoinProbe.cpp
+@@ -61,0 +62 @@ NestedLoopJoinProbe::NestedLoopJoinProbe(
++      nullAwareMarker_(joinNode->nullAwareMarker()),
+@@ -314,0 +316 @@ bool NestedLoopJoinProbe::advanceProbe() {
++    probeRowHasUnknown_ = false;
+@@ -385,0 +388,3 @@ bool NestedLoopJoinProbe::addToOutput() {
++        if (nullAwareMarker_ && decodedFilterResult_.isNullAt(i)) {
++          probeRowHasUnknown_ = true;
++        }
+@@ -667,3 +672,5 @@ void NestedLoopJoinProbe::addProbeMismatchRow() {
+-    output_->childAt(outputType_->size() - 1)
+-        ->asFlatVector<bool>()
+-        ->set(numOutputRows_, false);
++    auto* marker = output_->childAt(outputType_->size() - 1)->asFlatVector<bool>();
++    marker->set(numOutputRows_, false);
++    if (nullAwareMarker_ && probeRowHasUnknown_) {
++      marker->setNull(numOutputRows_, true);
++    }

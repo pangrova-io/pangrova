@@ -19,7 +19,7 @@ import jakarta.ws.rs.core.UriInfo;
 import org.pangrova.observability.sdk.tracing.otel.OtelTracingProvider;
 import org.pangrova.observability.sdk.tracing.http.TracingHttpFilter;
 import org.pangrova.observability.api.tracing.Span;
-import org.pangrova.observability.api.enums.SpanKind;
+import org.pangrova.observability.api.tracing.enums.SpanKind;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;

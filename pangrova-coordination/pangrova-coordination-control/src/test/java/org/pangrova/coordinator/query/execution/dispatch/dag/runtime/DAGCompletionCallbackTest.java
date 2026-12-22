@@ -83,7 +83,7 @@ class DAGCompletionCallbackTest {
                 null, // speculativeStageHandler
                 PipelineConfig.DISABLED,
                 org.pangrova.coordinator.query.execution.dispatch.shuffle.UnavailableExternalShuffleLifecycle.INSTANCE,
-                null, null);
+                null, null, new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts(), new org.pangrova.coordinator.query.audit.QueryLineageCapture());
         DAGDispatchEngine engine = new DAGDispatchEngine(deps, List.of(), null, null, null);
 
         // clearQuery should not throw even when no DAG is registered

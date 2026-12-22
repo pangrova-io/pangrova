@@ -30,6 +30,13 @@ public interface GenerationStageExecutionStore {
     /** Resolves the current job and immutable exchange evidence under the same authority boundary. */
     PreparedExecution prepareExecution(GenerationJobKey key, ExecutionAnchor anchor);
 
+    /**
+     * Rechecks a graph pass's authorization denial under the original execution owner. Only a still
+     * denied, uncompleted relational graph may be cancelled. A restored grant or advanced job returns
+     * false. An obsolete owner cannot change the job or any of its pages.
+     */
+    boolean cancelRevokedExecution(GenerationJobKey key, ExecutionAnchor anchor, Instant now);
+
     /** Commits the original producer winner before the ordinary DAG observes a terminal task. */
     boolean completeProducer(ProducerCompletion completion);
 

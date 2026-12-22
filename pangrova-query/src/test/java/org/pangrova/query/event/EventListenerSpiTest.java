@@ -3,7 +3,6 @@ package org.pangrova.query.event;
 import org.pangrova.query.api.event.QueryCompletedEvent;
 import org.pangrova.query.api.event.QueryCreatedEvent;
 import org.pangrova.query.api.event.QueryStatistics;
-import org.pangrova.query.api.event.SplitCompletedEvent;
 import org.pangrova.query.api.event.QueryEventListener;
 
 import org.pangrova.query.api.enums.QueryState;
@@ -37,15 +36,10 @@ class EventListenerSpiTest {
                         QueryState.FINISHED, 100, 200,
                         QueryStatistics.wallTimeOnly(100), Optional.empty())))
                 .doesNotThrowAnyException();
-
-        assertThatCode(() -> listener.splitCompleted(
-                new SplitCompletedEvent("q1", "stage-0", "split-0", "iceberg",
-                        100, 200, 1000, 4096, Optional.empty())))
-                .doesNotThrowAnyException();
     }
 
     @Test
-    void customListenerReceivesAllEvents() {
+    void customListenerReceivesLifecycleEvents() {
         List<String> events = new ArrayList<>();
 
         QueryEventListener listener = new QueryEventListener() {
@@ -58,59 +52,34 @@ class EventListenerSpiTest {
             public void queryCompleted(QueryCompletedEvent event) {
                 events.add("completed:" + event.queryId());
             }
-
-            @Override
-            public void splitCompleted(SplitCompletedEvent event) {
-                events.add("split:" + event.splitId());
-            }
         };
 
         listener.queryCreated(
                 new QueryCreatedEvent("q1", "SELECT 1", "admin", 1000));
-        listener.splitCompleted(
-                new SplitCompletedEvent("q1", "s0", "sp1", "iceberg",
-                        1000, 1050, 500, 2048, Optional.empty()));
         listener.queryCompleted(
                 new QueryCompletedEvent("q1", "SELECT 1", "admin",
                         QueryState.FINISHED, 1000, 1100,
-                        new QueryStatistics(100, 50, 500, 2048), Optional.empty()));
+                        new QueryStatistics(100L, 50L, 500L, 2048L), Optional.empty()));
 
-        assertThat(events).containsExactly("created:q1", "split:sp1", "completed:q1");
-    }
-
-    // ── SplitCompletedEvent ──
-
-    @Test
-    void splitCompletedEventSucceeded() {
-        SplitCompletedEvent event = new SplitCompletedEvent(
-                "q1", "stage-0", "split-0", "iceberg",
-                1000, 1050, 500, 4096, Optional.empty());
-
-        assertThat(event.succeeded()).isTrue();
-        assertThat(event.durationMillis()).isEqualTo(50);
-        assertThat(event.processedRows()).isEqualTo(500);
-        assertThat(event.processedBytes()).isEqualTo(4096);
+        assertThat(events).containsExactly("created:q1", "completed:q1");
     }
 
     @Test
-    void splitCompletedEventFailed() {
-        SplitCompletedEvent event = new SplitCompletedEvent(
-                "q1", "stage-0", "split-0", "iceberg",
-                1000, 1200, 0, 0, Optional.of("Connection reset"));
+    void wallTimeOnlyLeavesEveryOtherCounterAbsent() {
+        QueryStatistics stats = QueryStatistics.wallTimeOnly(75L);
 
-        assertThat(event.succeeded()).isFalse();
-        assertThat(event.failureMessage()).contains("Connection reset");
-        assertThat(event.durationMillis()).isEqualTo(200);
+        assertThat(stats.wallTimeMillis()).isEqualTo(75L);
+        assertThat(stats.cpuTimeMillis()).isNull();
+        assertThat(stats.totalRows()).isNull();
+        assertThat(stats.totalBytes()).isNull();
     }
 
     @Test
-    void splitCompletedEventNullFailureDefaultsToEmpty() {
-        SplitCompletedEvent event = new SplitCompletedEvent(
-                "q1", "stage-0", "split-0", null,
-                0, 0, 0, 0, null);
+    void committedRowsAreCarriedWithoutClaimingCpuOrBytes() {
+        QueryStatistics stats = QueryStatistics.coordinatorFacts(90L, null, 12L);
 
-        assertThat(event.failureMessage()).isEmpty();
-        assertThat(event.catalogName()).isEmpty();
-        assertThat(event.succeeded()).isTrue();
+        assertThat(stats.totalRows()).isEqualTo(12L);
+        assertThat(stats.cpuTimeMillis()).isNull();
+        assertThat(stats.totalBytes()).isNull();
     }
 }

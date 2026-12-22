@@ -3,6 +3,8 @@ package org.pangrova.client.jdbc;
 import org.pangrova.common.client.metadata.MetadataNamePattern;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.client.http.CatalogMetadataClient;
+import org.pangrova.transport.client.schema.CanonicalTypeDeclarations;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.client.http.CatalogMetadataCursor;
 import org.pangrova.client.http.QueryObservation;
 import org.pangrova.common.client.exception.PangrovaClientException;
@@ -16,8 +18,9 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
-import java.util.regex.Pattern;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.Comparator;
 import java.util.function.Consumer;
 
@@ -50,15 +53,36 @@ final class MetadataResultSets {
     private static final int MAX_METADATA_ROWS = 4096;
     private static final long MAX_METADATA_BYTES = 16L * 1024 * 1024;
     private static final String LIMIT_CODE = "JDBC_METADATA_LIMIT";
-    private static final Pattern TYPE_PARAMETERS =
-            Pattern.compile("^[A-Za-z]+\\s*\\(\\s*(\\d+)(?:\\s*,\\s*(\\d+))?\\s*\\)$");
     private static final Comparator<MetadataTableIdentifier> TABLE_ORDER =
             Comparator.comparing((MetadataTableIdentifier table) -> table.namespace().get(0))
                     .thenComparing(MetadataResultSets::schemaOf).thenComparing(MetadataTableIdentifier::name);
-    /** Precision reported for the BIGINT type in getTypeInfo(). */
-    private static final int BIGINT_PRECISION = 19;
-    /** Precision reported for the DOUBLE type in getTypeInfo(). */
-    private static final int DOUBLE_PRECISION = 15;
+    private static final List<String> TYPE_INFO_NAMES = List.of(
+            "TYPE_NAME", "DATA_TYPE", "PRECISION", "LITERAL_PREFIX", "LITERAL_SUFFIX", "CREATE_PARAMS",
+            "NULLABLE", "CASE_SENSITIVE", "SEARCHABLE", "UNSIGNED_ATTRIBUTE", "FIXED_PREC_SCALE",
+            "AUTO_INCREMENT", "LOCAL_TYPE_NAME", "MINIMUM_SCALE", "MAXIMUM_SCALE", "SQL_DATA_TYPE",
+            "SQL_DATETIME_SUB", "NUM_PREC_RADIX");
+    private static final List<Integer> TYPE_INFO_TYPES = List.of(
+            Types.VARCHAR, Types.INTEGER, Types.INTEGER, Types.VARCHAR, Types.VARCHAR, Types.VARCHAR,
+            Types.SMALLINT, Types.BOOLEAN, Types.SMALLINT, Types.BOOLEAN, Types.BOOLEAN, Types.BOOLEAN,
+            Types.VARCHAR, Types.SMALLINT, Types.SMALLINT, Types.SMALLINT, Types.SMALLINT, Types.SMALLINT);
+
+    /** Widest value a column of this JDBC code may hold, for the codes whose domain the engine fixes. */
+    private static final Map<Integer, Integer> FIXED_PRECISION = Map.of(
+            Types.TINYINT, 3, Types.SMALLINT, 5, Types.INTEGER, 10, Types.BIGINT, 19,
+            Types.REAL, 7, Types.DOUBLE, 15, Types.BOOLEAN, 1);
+
+    /** JDBC codes whose values are exact, so a client may plan an arithmetic-safe column. */
+    private static final Set<Integer> EXACT_NUMERIC_CODES = Set.of(
+            Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT, Types.DECIMAL);
+
+    /** JDBC codes whose text is quoted in SQL, which is what getTypeInfo reports as a literal delimiter. */
+    private static final Set<Integer> QUOTED_CODES = Set.of(
+            Types.VARCHAR, Types.CHAR, Types.BINARY, Types.VARBINARY);
+
+    /** The declaration parameter a client must supply when it creates a column of the published type. */
+    private static final Map<String, String> CREATE_PARAMS = Map.of(
+            "DECIMAL", "precision, scale", "VARCHAR", "length", "CHAR", "length",
+            "VARBINARY", "length", "BINARY", "length", "VECTOR", "dimension");
 
     private MetadataResultSets() {}
 
@@ -141,40 +165,52 @@ final class MetadataResultSets {
 
     /** Builds the getTypeInfo() result set describing common SQL types. */
     static ResultSet typeInfo() {
-        List<String> columnNames = List.of(
-                "TYPE_NAME", "DATA_TYPE", "PRECISION", "LITERAL_PREFIX", "LITERAL_SUFFIX",
-                "CREATE_PARAMS", "NULLABLE", "CASE_SENSITIVE", "SEARCHABLE",
-                "UNSIGNED_ATTRIBUTE", "FIXED_PREC_SCALE", "AUTO_INCREMENT",
-                "LOCAL_TYPE_NAME", "MINIMUM_SCALE", "MAXIMUM_SCALE",
-                "SQL_DATA_TYPE", "SQL_DATETIME_SUB", "NUM_PREC_RADIX"
-        );
-        List<Integer> columnTypes = List.of(
-                Types.VARCHAR, Types.INTEGER, Types.INTEGER, Types.VARCHAR, Types.VARCHAR,
-                Types.VARCHAR, Types.SMALLINT, Types.BOOLEAN, Types.SMALLINT,
-                Types.BOOLEAN, Types.BOOLEAN, Types.BOOLEAN,
-                Types.VARCHAR, Types.SMALLINT, Types.SMALLINT,
-                Types.SMALLINT, Types.SMALLINT, Types.SMALLINT
-        );
-        List<Object[]> rows = new ArrayList<>();
+        var rows = new ArrayList<Object[]>();
+        for (ColumnDescriptor column : CanonicalTypeDeclarations.published()) {
+            rows.add(typeInfoRow(column));
+        }
+        return new StaticResultSet(TYPE_INFO_NAMES, TYPE_INFO_TYPES, rows);
+    }
 
-        // Add common SQL types
-        rows.add(new Object[]{"VARCHAR", Types.VARCHAR, 0, "'", "'", null,
-                DatabaseMetaData.typeNullable, true, DatabaseMetaData.typeSearchable,
-                false, false, false, "VARCHAR", 0, 0, 0, 0, 10});
-        rows.add(new Object[]{"INTEGER", Types.INTEGER, 10, null, null, null,
-                DatabaseMetaData.typeNullable, false, DatabaseMetaData.typeSearchable,
-                true, false, false, "INTEGER", 0, 0, 0, 0, 10});
-        rows.add(new Object[]{"BIGINT", Types.BIGINT, BIGINT_PRECISION, null, null, null,
-                DatabaseMetaData.typeNullable, false, DatabaseMetaData.typeSearchable,
-                true, false, false, "BIGINT", 0, 0, 0, 0, 10});
-        rows.add(new Object[]{"DOUBLE", Types.DOUBLE, DOUBLE_PRECISION, null, null, null,
-                DatabaseMetaData.typeNullable, false, DatabaseMetaData.typeSearchable,
-                false, false, false, "DOUBLE", 0, 0, 0, 0, 10});
-        rows.add(new Object[]{"BOOLEAN", Types.BOOLEAN, 1, null, null, null,
-                DatabaseMetaData.typeNullable, false, DatabaseMetaData.typeSearchable,
-                false, false, false, "BOOLEAN", 0, 0, 0, 0, 10});
+    /**
+     * One {@code getTypeInfo()} row derived from a published declaration.
+     *
+     * <p>The list a driver advertises must be the list of types the engine actually publishes, so it is read
+     * from that vocabulary instead of a hand-kept set. The attributes below are JDBC presentation, and each is
+     * stated for the whole type family rather than per column: precision and scale that depend on a column's
+     * declaration stay in {@code getColumns()}.</p>
+     */
+    private static Object[] typeInfoRow(ColumnDescriptor column) {
+        int sqlType = column.sqlType();
+        boolean quoted = QUOTED_CODES.contains(sqlType);
+        boolean exact = EXACT_NUMERIC_CODES.contains(sqlType);
+        boolean floating = sqlType == Types.REAL || sqlType == Types.DOUBLE;
+        String name = column.sqlTypeName();
+        String createParams = CREATE_PARAMS.get(name.substring(0, parenIndex(name)));
+        int scale = column.scale();
+        return new Object[]{name, sqlType, typeInfoPrecision(column),
+                quoted ? "'" : null, quoted ? "'" : null, createParams,
+                DatabaseMetaData.typeNullable, quoted, DatabaseMetaData.typeSearchable,
+                exact || floating ? false : null, exact, false, name,
+                scale, scale, 0, 0, radixOrZero(sqlType)};
+    }
 
-        return new StaticResultSet(columnNames, columnTypes, rows);
+    private static int typeInfoPrecision(ColumnDescriptor column) {
+        int declared = column.precision();
+        if (declared > 0) {
+            return declared;
+        }
+        return FIXED_PRECISION.getOrDefault(column.sqlType(), 0);
+    }
+
+    private static int radixOrZero(int sqlType) {
+        Integer radix = numericRadix(sqlType);
+        return radix == null ? 0 : radix;
+    }
+
+    private static int parenIndex(String name) {
+        int index = name.indexOf('(');
+        return index < 0 ? name.length() : index;
     }
 
     /** Builds an empty result set with the given column layout. */
@@ -230,12 +266,12 @@ final class MetadataResultSets {
 
     private static void addColumnRow(BoundedRows<Object[]> rows, MetadataTableIdentifier table,
             CatalogMetadataClient.ColumnDescription column, int ordinal) {
-        int sqlType = mapToSqlType(column.dataType());
-        // Native DESCRIBE reports name and type, but no nullability or default value.
+        ColumnDescriptor type = describe(column.columnName(), column.dataType());
+        // Native DESCRIBE reports name and declared type, but no nullability or default value.
         addRow(rows, new Object[]{
                 table.namespace().get(0), schemaOf(table), table.name(), column.columnName(),
-                sqlType, column.dataType(), columnSize(column.dataType(), sqlType), null,
-                decimalDigits(column.dataType(), sqlType), numericRadix(sqlType),
+                type.sqlType(), type.sqlTypeName(), columnSize(type), null,
+                decimalDigits(type), numericRadix(type.sqlType()),
                 DatabaseMetaData.columnNullableUnknown, null, null, null, null, null,
                 ordinal, "", null, null, null, null, "", ""
         });
@@ -295,57 +331,38 @@ final class MetadataResultSets {
         }
     }
 
-    private static int mapToSqlType(String pangrovaType) {
-        String base = pangrovaType.trim().toUpperCase(Locale.ROOT).split("[<(]", 2)[0].trim();
-        return switch (base) {
-            case "BIGINT", "LONG", "I64" -> Types.BIGINT;
-            case "SMALLINT", "I16" -> Types.SMALLINT;
-            case "TINYINT", "I8" -> Types.TINYINT;
-            case "INTEGER", "INT", "I32" -> Types.INTEGER;
-            case "FLOAT", "FLOAT32", "REAL" -> Types.FLOAT;
-            case "DOUBLE", "FLOAT64" -> Types.DOUBLE;
-            case "DECIMAL", "NUMERIC" -> Types.DECIMAL;
-            case "BOOL", "BOOLEAN" -> Types.BOOLEAN;
-            case "DATE" -> Types.DATE;
-            case "TIME" -> Types.TIME;
-            case "TIMESTAMP", "TIMESTAMP_NS" -> Types.TIMESTAMP;
-            case "TIMESTAMP_TZ", "TIMESTAMPTZ" -> Types.TIMESTAMP_WITH_TIMEZONE;
-            case "BINARY", "BYTES", "FIXED" -> Types.BINARY;
-            case "VARBINARY" -> Types.VARBINARY;
-            case "VARCHAR", "STRING", "TEXT" -> Types.VARCHAR;
-            case "CHAR" -> Types.CHAR;
-            case "ARRAY", "LIST", "VECTOR" -> Types.ARRAY;
-            case "ROW", "STRUCT" -> Types.STRUCT;
-            default -> Types.OTHER;
-        };
-    }
-
-    private static Integer columnSize(String declared, int type) {
-        var parameters = TYPE_PARAMETERS.matcher(declared);
-        if ((type == Types.DECIMAL || type == Types.VARCHAR || type == Types.CHAR) && parameters.matches()) {
-            return Integer.valueOf(parameters.group(1));
+    /**
+     * Resolves a declared column type through the same authority that reads a result schema.
+     *
+     * <p>Text the engine declares but this driver has no JDBC code for keeps its published name and reports
+     * {@link Types#OTHER}; the previous table mapped unknown words to the nearest JDBC code, which told a
+     * client a column was a type the engine never publishes.</p>
+     */
+    private static ColumnDescriptor describe(String columnName, String declaration) {
+        try {
+            return CanonicalTypeDeclarations.describe(columnName, declaration);
+        } catch (IllegalArgumentException undeclared) {
+            return new ColumnDescriptor(columnName, Types.OTHER, declaration, 0, 0, true,
+                    Optional.empty(), Optional.empty());
         }
-        return switch (type) {
-            case Types.TINYINT -> 3;
-            case Types.SMALLINT -> 5;
-            case Types.INTEGER -> 10;
-            case Types.BIGINT -> BIGINT_PRECISION;
-            case Types.BOOLEAN -> 1;
-            default -> null;
-        };
     }
 
-    private static Integer decimalDigits(String declared, int type) {
-        if (type != Types.DECIMAL) return null;
-        var parameters = TYPE_PARAMETERS.matcher(declared);
-        return parameters.matches() && parameters.group(2) != null ? Integer.valueOf(parameters.group(2)) : null;
+    private static Integer columnSize(ColumnDescriptor column) {
+        int declared = column.precision();
+        if (declared > 0) {
+            return declared;
+        }
+        return FIXED_PRECISION.get(column.sqlType());
     }
 
-    private static Integer numericRadix(int type) {
-        return switch (type) {
-            case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT, Types.DECIMAL -> 10;
-            case Types.FLOAT, Types.DOUBLE -> 2;
-            default -> null;
-        };
+    private static Integer decimalDigits(ColumnDescriptor column) {
+        return column.scale() > 0 ? column.scale() : null;
+    }
+
+    private static Integer numericRadix(int sqlType) {
+        if (EXACT_NUMERIC_CODES.contains(sqlType)) {
+            return 10;
+        }
+        return sqlType == Types.REAL || sqlType == Types.DOUBLE ? 2 : null;
     }
 }

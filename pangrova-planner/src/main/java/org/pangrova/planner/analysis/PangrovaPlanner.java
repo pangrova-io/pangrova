@@ -5,11 +5,15 @@ import org.pangrova.parser.syntax.TimeTravelSqlClauses.Analysis;
 import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.planner.cost.CostModelConfig;
+import org.pangrova.planner.cost.IndexCostFactor;
 import org.pangrova.planner.type.PlannerTypeFactory;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.sql.SqlInsert;
+import org.apache.calcite.sql.SqlMerge;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
@@ -94,7 +98,6 @@ public final class PangrovaPlanner {
     public PangrovaPlanner(CalciteSchema rootSchema, List<String> defaultSchemaPath,
                          PlannerContext deps) {
         this.parserFactory = new PangrovaParserFactory(
-                new org.pangrova.parser.syntax.AntlrSqlParser(),
                 org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder.metadataRelationDeclarations(rootSchema,
                         List.copyOf(defaultSchemaPath)));
         this.recursiveCteExpander = new RecursiveCteExpander(this.parserFactory);
@@ -103,8 +106,11 @@ public final class PangrovaPlanner {
                 typeFactory, rootSchema, defaultSchemaPath);
         var hepProgram = PlannerComponentFactory.buildHepProgram();
         this.statisticsCollector = deps.statisticsCollector();
+        IndexCostFactor indexCostFactor = deps.indexAvailabilityProvider() != null
+                ? new IndexCostFactor(deps.indexAvailabilityProvider()) : null;
         this.costEstimator = deps.statisticsCollector() != null
-                ? new StatisticsBasedCostEstimator(deps.statisticsCollector())
+                ? new StatisticsBasedCostEstimator(deps.statisticsCollector(),
+                        deps.indexStatisticsProvider(), indexCostFactor)
                 : null;
         var mvCatalog = deps.materializedViewCatalog();
         this.materializedViewRewritePass = new MaterializedViewRewritePass(
@@ -122,14 +128,15 @@ public final class PangrovaPlanner {
                         dynamicTableAstRewriter);
         this.versionPinner = deps.metadataVersionProvider() != null
                 ? new CrossCatalogVersionPinner(deps.metadataVersionProvider()) : null;
-        // CBO disabled by default: Calcite RelDecorrelator hits internal assertion
-        // errors (allLessThan) on correlated subqueries under CBO. Enable via
-        // explicit CboConfig once the Calcite decorator issue is resolved.
+        // Production supplies CboConfig.DEFAULT through SqlCompilerFactory; this fallback only
+        // covers planners built without dependencies. Decorrelation runs through
+        // PlannerDecorrelator, which catches Throwable and skips instead of propagating assertions.
         var cboConfig = deps.cboConfig() != null ? deps.cboConfig() : org.pangrova.planner.cost.CboConfig.DISABLED;
         var selectedCostModel = deps.costModelConfig() != null ? deps.costModelConfig() : CostModelConfig.SSD_DEFAULT;
         this.costModelConfig = selectedCostModel;
         this.cboEnabled = cboConfig.enabled();
-        var optimizationContext = new OptimizationContext(cboConfig, selectedCostModel, this.costEstimator);
+        var optimizationContext = new OptimizationContext(
+                cboConfig, selectedCostModel, this.costEstimator, indexCostFactor);
         this.optimizationRunner = new PlanOptimizationRunner(
                 List.of(
                         new HepOptimizationPass(hepProgram),
@@ -446,7 +453,23 @@ public final class PangrovaPlanner {
                     new PlannerViewExpander(parserFactory, catalogReader, cluster, operatorTable),
                     validator, catalogReader, cluster,
                     StandardConvertletTable.INSTANCE,
-                    PlannerViewExpander.converterConfig());
+                    PlannerViewExpander.converterConfig()) {
+                @Override
+                protected RelNode convertColumnList(SqlInsert call, RelNode source) {
+                    var mapped = super.convertColumnList(call, source);
+                    // Calcite's MERGE inlines two INSERT projects. When column mapping is
+                    // an identity (or a rename), the builder elides the outer project.
+                    // Restore it so a derived USING project is never inlined a second time.
+                    if (validated instanceof SqlMerge merge && merge.getInsertCall() == call
+                            && source instanceof LogicalProject values && values.getInput() instanceof LogicalProject
+                            && mapped instanceof LogicalProject result && result.getInput() == values.getInput()) {
+                        var type = mapped.getRowType();
+                        return LogicalProject.create(mapped, List.of(), cluster.getRexBuilder().identityProjects(type),
+                                type);
+                    }
+                    return mapped;
+                }
+            };
             var root = converter.convertQuery(validated, false, true);
             // Calcite keeps ORDER BY expressions in the relational output until RelRoot projects visible fields.
             RelNode rel = SqlKind.QUERY.contains(root.kind) ? root.project() : root.rel;
@@ -463,34 +486,6 @@ public final class PangrovaPlanner {
                     PangrovaErrorCode.PLANNER_OPTIMIZATION_FAILURE,
                     "Conversion failed: " + e.getMessage(), e);
         }
-    }
-
-    /**
-     * Re-optimizes an existing plan fragment using the current statistics state.
-     * Called by the coordinator's AQE callback after runtime statistics have been
-     * fed into the {@link StatisticsCollector} via {@code recordRuntimeFeedback}.
-     *
-     * <p>Re-runs the full optimization pipeline on the given plan. Failures
-     * stop compilation before a new fragment is dispatched.</p>
-     *
-     * @param plan the existing plan fragment to re-optimize
-     * @return the re-optimized plan
-     */
-    public RelNode reoptimize(RelNode plan) {
-        return optimizationRunner.reoptimize(plan, null);
-    }
-
-    /**
-     * Re-optimizes a plan fragment with an optional join strategy hint (F-PLANNER-05).
-     * When {@code joinStrategyHint} is {@code BROADCAST_HASH_JOIN}, configures a low
-     * broadcast threshold so that {@code BroadcastJoinRule} wins during optimization.
-     *
-     * @param plan the existing plan fragment to re-optimize
-     * @param joinStrategyHint optional join strategy hint from AQE, or null
-     * @return the re-optimized plan
-     */
-    public RelNode reoptimize(RelNode plan, org.pangrova.planner.api.enums.JoinStrategy joinStrategyHint) {
-        return optimizationRunner.reoptimize(plan, joinStrategyHint);
     }
 
     private SqlValidator buildValidator() {

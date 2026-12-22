@@ -14,6 +14,8 @@ final class RestHttpClientOwner implements AutoCloseable {
     private final HttpClient client;
     private final ExecutorService executor;
     @GuardedBy("this")
+    private final java.util.Set<FileClient> files = new java.util.HashSet<>();
+    @GuardedBy("this")
     private boolean sealed;
     @GuardedBy("this")
     private int requests;
@@ -54,10 +56,41 @@ final class RestHttpClientOwner implements AutoCloseable {
 
     HttpClient client() { return client; }
 
-    synchronized void seal() { sealed = true; }
+    synchronized FileClient openFiles(FileTransportConfig config, FileCoordinatorTransport transport) {
+        requireOpen();
+        var child = new FileClient(config, transport, this);
+        files.add(child);
+        return child;
+    }
+
+    synchronized void release(FileClient child) {
+        files.remove(child);
+    }
+
+    void seal() {
+        java.util.List<FileClient> children;
+        synchronized (this) {
+            sealed = true;
+            children = java.util.List.copyOf(files);
+        }
+        RuntimeException failure = null;
+        for (var child : children) {
+            try {
+                child.close();
+            } catch (RuntimeException cleanup) {
+                if (failure == null) failure = cleanup;
+                else failure.addSuppressed(cleanup);
+            }
+        }
+        if (failure != null) throw failure;
+    }
+
+    private void requireOpen() {
+        if (sealed) throw new IllegalStateException("HTTP client admission is closed");
+    }
 
     synchronized RequestOperation enter() {
-        if (sealed) throw new IllegalStateException("HTTP client admission is closed");
+        requireOpen();
         var operation = new RequestOperation();
         requests = Math.incrementExact(requests);
         return operation;
@@ -84,8 +117,8 @@ final class RestHttpClientOwner implements AutoCloseable {
     }
 
     @Override public void close() {
+        seal();
         synchronized (this) {
-            sealed = true;
             if (requests != 0) {
                 throw new IllegalStateException("HTTP requests are still owned; retry close after they exit");
             }

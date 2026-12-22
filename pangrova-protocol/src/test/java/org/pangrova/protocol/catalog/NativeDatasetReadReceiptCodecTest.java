@@ -33,6 +33,29 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class NativeDatasetReadReceiptCodecTest {
     @Test
+    void blobFieldRequiresSingletonInventoryFromExactAcceptedVersion() {
+        var intent = Sha256Digests.sha256Hex("intent");
+        var source = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 2),
+                "tenant", "table", 1, "s3://bucket/db/t", 3, "_pangrova/prepared/" + intent + ".manifest",
+                new byte[32], new byte[32], 8, "V2", intent, 1, Sha256Digests.sha256Hex("route"));
+        var inventory = org.pangrova.protocol.v2.LanceBlobStageInventory.newBuilder()
+                .setPublicationIntentSha256(com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(intent)))
+                .setPhysicalSchemaSha256(com.google.protobuf.ByteString.copyFrom(source.schemaSha256()))
+                .addBlobFieldIds(0).setRows(3).setVersion(3);
+        assertThat(LanceBlobStageEvidence.acceptedField(source, inventory.build().toByteArray()))
+                .isEqualTo(new LanceBlobStageEvidence.AcceptedField(0, 3));
+        for (var bad : List.of(inventory.clone().setVersion(2), inventory.clone().addBlobFieldIds(1),
+                inventory.clone().clearPhysicalSchemaSha256(), inventory.clone().clearPublicationIntentSha256())) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    LanceBlobStageEvidence.acceptedField(source, bad.build().toByteArray()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                new NativeDatasetReadReceiptPort.BlobWindow("payload", 0, Long.MAX_VALUE, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void canonicalPartitionCarriesOnlyOriginalSelectedReceiptAndSeparateCompleteSeal() throws Exception {
         String route = Sha256Digests.sha256Hex("route");
         String root = "s3://bucket/db/t";
@@ -130,11 +153,79 @@ class NativeDatasetReadReceiptCodecTest {
                         .setScanPartition(ScanPartitionDetail.newBuilder().setAcceptedSnapshot(
                                 AcceptedSourceSnapshotRef.newBuilder().setVersion(3)))).build();
         var physical = NativeDatasetReadPlanCodec.physicalProjection(plan);
+        var compute = org.pangrova.protocol.v2.TaskRequest.newBuilder()
+                .setTaskKind(org.pangrova.protocol.v2.TaskKind.TASK_KIND_SHUFFLE_WRITE)
+                .setSubstraitPlan(plan.toByteString()).setDeadlineEpochMs(1000);
+        compute.getAttemptBuilder().setAttemptId(0).setFencingToken(1).setControlEpoch(1)
+                .getExecutionOwnerBuilder().setOwnerId("coordinator").setOwnerIncarnation("process").setFencingToken(1);
+        compute.getResourceGrantBuilder().setObjectStoreReadBytes(65536).setNativeMemoryBytes(65536);
+        compute.getExecutionOptionsBuilder().getShuffleBuilder().setPartitionCount(1)
+                .getExecutionBindingBuilder().setExecutionOwner(compute.getAttempt().getExecutionOwner());
+        assertThat(NativeDatasetReadPlanCodec.retainedExportProjection(compute.build()).requireSplit(split))
+                .containsExactlyElementsOf(physical.requireSplit(split));
+        compute.getAttemptBuilder().setAttemptId(-1);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> NativeDatasetReadPlanCodec.retainedExportProjection(compute.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        compute.getAttemptBuilder().setAttemptId(0).clearFencingToken();
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> NativeDatasetReadPlanCodec.retainedExportProjection(compute.build()))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThat(physical.requireSplit(split)).containsExactly("payload", "predicate", "$pangrova$row_position");
+        var emitted = plan.toBuilder();
+        var scan = emitted.getRelationsBuilder(0).getRootBuilder().getInputBuilder()
+                .getProjectBuilder().getInputBuilder().getReadBuilder();
+        scan.getCommonBuilder().getEmitBuilder().addOutputMapping(1).addOutputMapping(0);
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(emitted.build()).requireSplit(split))
+                .containsExactly("payload", "predicate", "$pangrova$row_position");
+        scan.getBaseSchemaBuilder().setNames(3, "revision").setNames(4, "origin");
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(emitted.build()).requireSplit(split))
+                .containsExactly("predicate", "payload");
+        scan.getCommonBuilder().getEmitBuilder().setOutputMapping(0, 0);
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(emitted.build()).requireSplit(split))
+                .containsExactly("payload", "predicate", "revision", "origin");
+        scan.getCommonBuilder().getEmitBuilder().setOutputMapping(0, 1);
+        scan.getFilterBuilder().getLiteralBuilder().setBoolean(true);
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(emitted.build()).requireSplit(split))
+                .containsExactly("payload", "predicate", "revision", "origin");
         // A second partition reuses the same frozen stage projection.
         var second = split.toBuilder().setFileDetail(split.getFileDetail().toBuilder()
                 .setScanPartition(split.getFileDetail().getScanPartition().toBuilder().setPartitionId(9))).build();
         assertThat(physical.requireSplit(second)).containsExactly("payload", "predicate", "$pangrova$row_position");
+    }
+
+    @Test
+    void ordinaryExchangeConsumerUsesOnlyItsOwnNamedSourceProjection() {
+        var i64 = io.substrait.proto.Type.newBuilder().setI64(io.substrait.proto.Type.I64.newBuilder()
+                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)).build();
+        var schema = io.substrait.proto.NamedStruct.newBuilder()
+                .addAllNames(List.of("id", "payload"))
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder().addTypes(i64).addTypes(i64));
+        var read = io.substrait.proto.Rel.newBuilder().setRead(io.substrait.proto.ReadRel.newBuilder()
+                .setBaseSchema(schema).setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
+                        .addAllNames(List.of("lake", "data", "table")))).build();
+        var exchanged = io.substrait.proto.NamedStruct.newBuilder().addNames("upstream")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder().addTypes(i64));
+        var detail = org.pangrova.protocol.v2.RelationDetailEnvelope.newBuilder().setSchemaVersion(1)
+                .setExchangeInput(org.pangrova.protocol.v2.ExchangeInputDetail.newBuilder()
+                        .setPlanNodeId("exchange-input").setExchangeId("stage-0").setUpstreamStageId(0)
+                        .setDownstreamStageId(1).setPartitionCount(1).setOutputSchema(exchanged)).build();
+        var exchange = io.substrait.proto.Rel.newBuilder().setExtensionLeaf(
+                io.substrait.proto.ExtensionLeafRel.newBuilder().setDetail(com.google.protobuf.Any.pack(detail)));
+        var root = io.substrait.proto.Rel.newBuilder().setCross(
+                io.substrait.proto.CrossRel.newBuilder().setLeft(read).setRight(exchange));
+        var plan = io.substrait.proto.Plan.newBuilder()
+                .setVersion(org.pangrova.protocol.substrait.SubstraitProtocolVersion.build())
+                .addRelations(io.substrait.proto.PlanRel.newBuilder().setRoot(io.substrait.proto.RelRoot.newBuilder()
+                        .setInput(root).addAllNames(List.of("id", "payload", "upstream")))).build();
+        var split = org.pangrova.protocol.v2.DataSplit.newBuilder().setConnectorId("lance")
+                .setSourceId("lake.data.table").setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake"))
+                .setFileDetail(org.pangrova.protocol.v2.FileSplitDetail.newBuilder()
+                        .setFileFormat(org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_LANCE)
+                        .setScanPartition(ScanPartitionDetail.newBuilder().setAcceptedSnapshot(
+                                AcceptedSourceSnapshotRef.newBuilder().setVersion(3)))).build();
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(plan).requireSplit(split))
+                .containsExactly("id", "payload");
     }
 
     private static ScanPartitionDetail manifestPlan(AcceptedSourceSnapshot snapshot, ScanPartitionDetail partition,

@@ -47,7 +47,10 @@ class TrainingDatasetSnapshotReadPreparationIntegrationTest {
             var metadata = new IcebergMetadata(sdk, "lake");
             var caller = new QuerySession("public-reference", Map.of(),
                     new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", Optional.empty(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var session = SessionContextConverter.toConnectorSession(caller, "lake", "raw");
             var source = DatasetRetainedSourceAuthorityIntegrationTest.createSource(sdk, metadata, session, "a");
             var manager = new IcebergSplitManager("lake", sdk, new IcebergExpressionToSubstrait(), metadata);

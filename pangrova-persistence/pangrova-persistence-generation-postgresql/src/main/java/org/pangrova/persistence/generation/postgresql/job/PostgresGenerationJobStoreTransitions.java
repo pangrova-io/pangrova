@@ -319,9 +319,8 @@ abstract class PostgresGenerationJobStoreTransitions extends PostgresGenerationJ
         return true;
     }
 
-    protected static void failExhaustedPage(
-            Connection connection, PageRow page, Instant now) throws SQLException {
-        String reason = "artifact work page exhausted its retry budget";
+    protected static void failLockedPage(
+            Connection connection, PageRow page, String reason, Instant now) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE artifact_build_pages SET state='FAILED', lease_owner=NULL, "
                         + "lease_expires_at=NULL, failure_reason=?, updated_at=? "

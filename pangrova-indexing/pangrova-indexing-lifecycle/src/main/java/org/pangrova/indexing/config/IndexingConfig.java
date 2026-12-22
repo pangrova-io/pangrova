@@ -35,7 +35,6 @@ public record IndexingConfig(
     public long cacheSizeBytes() { return runtime.cache().cacheSizeBytes(); }
     public int evalParallelism() { return runtime.eval().parallelism(); }
     public long evalTimeoutMs() { return runtime.eval().evalTimeoutMs(); }
-    public boolean includeStale() { return runtime.eval().includeStale(); }
     public int gcIntervalMinutes() { return lifecycle.gc().gcIntervalMinutes(); }
     public int gcGracePeriodMinutes() { return lifecycle.gc().gcGracePeriodMinutes(); }
     public boolean commitListenerEnabled() { return lifecycle.commitListener().enabled(); }

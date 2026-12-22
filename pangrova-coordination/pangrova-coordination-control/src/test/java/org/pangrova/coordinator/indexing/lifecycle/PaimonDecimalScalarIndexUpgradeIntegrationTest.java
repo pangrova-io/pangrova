@@ -151,7 +151,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
                     Map.of(), "", Set.of(TENANT)));
             var resolver = new ConnectorAccessorResolver(registry);
             var providers = new IndexEngineRegistry(STRATEGIES);
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config(true), providers,
                     new IndexStorageManager(), serializer, new JdbcIndexBuildClaimRepository(dataSource),
                     new MetadataBackedGenerationChecker(indexes),
@@ -232,7 +232,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
             var resolver = new ConnectorAccessorResolver(registry);
             var config = config(true);
             var providers = new IndexEngineRegistry(STRATEGIES);
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
                     new IndexStorageManager(), serializer, new JdbcIndexBuildClaimRepository(dataSource),
                     new MetadataBackedGenerationChecker(indexes),
@@ -267,8 +267,8 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
                 .resolveSnapshotPinProvider();
         var priorPins = pins.getSnapshotPinsForIndex("cat", "db", "items", LEGACY);
         assertThat(priorPins).isNotEmpty();
-        assertThat(selectable(indexes, "amount")).isEmpty();
-        assertThat(selectable(indexes, "day")).isEmpty();
+        assertThat(selectable(indexes, snapshot, "amount")).isEmpty();
+        assertThat(selectable(indexes, snapshot, "day")).isEmpty();
 
         try (var disabled = checker(fixture, false)) {
             disabled.checkAll();
@@ -281,7 +281,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
         assertThat(indexes.findActiveIndexGeneration(LEGACY)).contains(old);
         try (var enabled = checker(fixture, true)) {
             enabled.checkAll();
-            assertThat(selectable(indexes, "amount")).isEmpty();
+            assertThat(selectable(indexes, snapshot, "amount")).isEmpty();
             var parked = indexes.findIndex(TEMPORAL).orElseThrow();
             assertThat(parked.state()).isEqualTo(IndexState.STALE);
             assertThat(parked.staleReason()).isEqualTo(IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
@@ -289,15 +289,15 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
             enabled.checkAll();
             assertThat(indexes.findIndex(TEMPORAL)).contains(parked);
         }
-        try (var ddl = new IndexDdlExecutor(fixture.ddl(), null, null)) {
+        try (var ddl = new IndexDdlExecutor(fixture.ddl(), null)) {
             ddl.executeAlterIndex(new AlterIndexStatement(LEGACY, SQL_TABLE), session());
         }
-        assertThat(selectable(indexes, "amount")).containsExactly(LEGACY);
-        assertThat(selectable(indexes, "day")).isEmpty();
+        assertThat(selectable(indexes, snapshot, "amount")).containsExactly(LEGACY);
+        assertThat(selectable(indexes, snapshot, "day")).isEmpty();
         verifyIndex(fixture, LEGACY, snapshot, 1, Map.of(first.path(), INITIAL));
         assertThat(indexes.getIndexFileMappings(LEGACY)).contains(oldMapping);
         assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", LEGACY)).containsAll(priorPins);
-        try (var ddl = new IndexDdlExecutor(fixture.ddl(), null, null)) {
+        try (var ddl = new IndexDdlExecutor(fixture.ddl(), null)) {
             assertThatThrownBy(() -> ddl.executeCreateIndex(
                     new CreateIndexStatement("bad-date", SQL_TABLE, List.of("day"),
                             "BLOOM_FILTER", false, Map.of(), true), session()))
@@ -308,7 +308,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
     }
 
     private static void createQualified(IndexDdlContext context) {
-        try (var ddl = new IndexDdlExecutor(context, null, null)) {
+        try (var ddl = new IndexDdlExecutor(context, null)) {
             for (IndexType type : List.of(IndexType.BTREE, IndexType.HASH, IndexType.BITMAP)) {
                 ddl.executeCreateIndex(new CreateIndexStatement(type.name(), SQL_TABLE,
                         List.of("amount"), type.name(), false, Map.of(), true), session());
@@ -319,7 +319,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
     private void verifyAppend(Fixture fixture, Catalog catalog, PaimonSnapshotAwareMetadata metadata,
                               String snapshot, SnapshotDataFile first) throws Exception {
         var indexes = fixture.indexes();
-        var qualified = selectable(indexes, "amount");
+        var qualified = selectable(indexes, snapshot, "amount");
         assertThat(qualified).hasSize(4);
         Map<String, String> priorPaths = new java.util.HashMap<>();
         for (String id : qualified) {
@@ -467,14 +467,17 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
                         new InMemoryDistributedLease(), "decimal-checker")), null);
     }
 
-    private static List<String> selectable(JdbcIndexMetadataStore indexes, String column) {
-        return indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items", List.of(column), false)
-                .stream().map(IndexDescriptor::indexId).toList();
+    private static List<String> selectable(JdbcIndexMetadataStore indexes, String snapshot, String column) {
+        return indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items", snapshot, List.of(column))
+                .stream().map(candidate -> candidate.descriptor().indexId()).toList();
     }
 
     private static QuerySession session() {
         return new QuerySession("decimal-index", Map.of(), new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH),
-                TENANT, Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                TENANT, Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static void write(Catalog catalog, long firstId, List<BigDecimal> values) throws Exception {

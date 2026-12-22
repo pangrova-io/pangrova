@@ -35,8 +35,8 @@ UUID currently found at its name is not a supported migration.
 These ownership checks do not qualify actual data evaluation or candidate-write
 validation. Production bootstrap rejects attempted checks without an authorized
 data-plane query runner; definition validity cannot produce a passing result.
-Supplying the Native runner and validating the actual write candidate remain open
-implementation requirements.
+The Native runner reads committed data. The write gate can also check the
+literal append inputs described in the write validation section below.
 
 ## Quality read contract and execution identity
 
@@ -46,14 +46,31 @@ operation must assign that subject before re-enabling them. The store persists
 replacement identities across restarts. An identity is not an authorization grant:
 the execution adapter must recheck current privileges and policies.
 
-`QualityReadRequest` carries catalog, schema, table, stable table UUID, predicate and COUNTS/SAMPLES
-separately. The integration-test fixture `QualityReadSql`
-uses Pangrova's production grammar and constructs an SQL AST from the parsed
+`SHOW DATA QUALITY RULES` and `RUN DATA QUALITY CHECK` select only rules owned
+by the current principal in the active tenant. The authorized catalog, schema,
+table name and stable table UUID must match each selected rule. Before each
+manual check the coordinator repeats authorization and reloads that rule by ID.
+A changed target, owner or definition stops the statement before that rule runs.
+Results of earlier completed checks remain in the audit history.
+
+`QualityReadRequest` carries catalog, schema, table, stable table UUID, predicate,
+result shape and any source revisions for a sample read. When the count finds
+violations, the coordinator obtains the source revisions from the completed
+query's dispatched splits. The sample query requests those exact revisions
+through normal planning and authorization. It verifies its own dispatched
+revisions and the bounded number of samples before saving a result. Missing,
+ambiguous or nonnumeric revisions reject the check. A concurrent append cannot
+change the rows sampled for the previous count.
+
+`QualityReadSql` uses Pangrova's production grammar and constructs an SQL AST from the parsed
 expression and exact identifier components. It rejects added statements, outer
 query clauses and unbound parameters, preserves read subqueries, and treats keywords
-inside literals as data. Sample SQL uses the engine's LIMIT syntax. A FALSE or NULL
-predicate is a violation; result shape is explicit rather than inferred from
-sample column names. PostgreSQL oracle tests are not Native pipeline acceptance.
+inside literals as data. Saved predicates retain the grouping of operands
+under `NOT` and `IS NULL`. For example, `NOT (id <= 0 OR id = 99)` rejects
+a row containing 99 during both admission and a later manual check.
+A FALSE or NULL result is a violation. Sample SQL uses the engine's LIMIT
+syntax and specifies the columns explicitly. PostgreSQL validates the
+predicate separately from the Native execution tests.
 
 Legacy cron callbacks reload their own rule by ID, skip disabled or deleted rules,
 and record failed evaluations as FAILED. A leader Boolean gates admission but
@@ -179,6 +196,32 @@ public class LineageEventEmitter {
 }
 ```
 
+### 3.2.1 Source revision identity
+
+<!-- behaviour: lineage.source-revision-identity -->
+
+The terminal query lineage carries the exact source revision each input dataset was read
+from, as `SourceSnapshot(connectorId, identity)` on the lineage dataset:
+
+* **Authority.** The dispatched wire split is the only authority for what a stage actually
+  read. `DAGDispatchEngine` reports `DataSplit.source_snapshot` for every planned split, and
+  the lineage owner joins those observations to the captured logical sources by qualified
+  source id (including dynamic-table renames captured at plan time).
+* **One revision per source.** A query reads one revision per source, so a second distinct
+  revision for the same source is rejected instead of being reconciled.
+* **Connector-scoped identity.** The identity is whatever the connector pinned: an Iceberg or
+  Paimon snapshot id, a Lance dataset version, or the exact metadata location a system read
+  selected.
+* **Query-lifetime ledger.** Observations are held for exactly as long as the query that produced
+  them: the ledger is created with the captured plan lineage and released when the terminal audit
+  fact is emitted. Nothing in it is time-expired or shed under load, so a query that runs for hours
+  publishes every revision it read. A registry-size warning marks a query that never reached its
+  terminal release as the lifecycle bug it is, and a revision that no captured input can name is
+  reported as a join miss rather than dropped.
+* **Emission.** The OpenLineage backend publishes it as the dataset `version` facet on both
+  input and output datasets. Metadata maintenance publishes the expired snapshot through the
+  same structured field instead of embedding it in the operation text.
+
 ### 3.3 Lineage Query API
 
 
@@ -229,14 +272,42 @@ SELECT * FROM system.lineage.path(
 
 
 
-> **Parser status:** `GovernanceStatementHandler` and the underlying quality-rule
-> services are implemented, but `CREATE/SHOW/RUN DATA QUALITY` AST nodes are not
-> present in the parser and are not wired into SQL statement dispatch. The syntax
-> below is therefore target design rather than an available SQL surface.
+> **SQL commands** include `CREATE DATA QUALITY RULE`, `DROP DATA QUALITY RULE`,
+> `SHOW DATA QUALITY RULES ON` and `RUN DATA QUALITY CHECK ON` in the ordinary
+> Coordinator statement dispatcher. Governance requires the durable metadata
+> datasource. Every command requires current active tenant membership and SELECT
+> permission. CREATE and DROP also require ALTER TABLE. SHOW, RUN and DROP
+> apply only to rules owned by the caller's principal and tenant. Rule names
+> are unique within each tenant and stable table UUID. A duplicate cannot
+> overwrite an existing rule. A schedule must be a valid five-field UNIX
+> cron expression. Predicates are row-level scalar expressions; aggregates and
+> windows are rejected before persistence. Unbound parameters cannot be persisted.
 >
-> The production coordinator uses `UnconfiguredQualityRuleExecutor`. An attempted evaluation fails and records its captured table UUID. Connecting the SQL executor requires a data-plane runner that authenticates the persisted principal and tenant and checks current access to every relation in the expression. The PostgreSQL oracle exercises SQL generation in tests.
+> Rule definitions fail closed at construction: a non-positive rule ID, blank
+> name/catalog/schema/table/expression, or missing severity is rejected before
+> persistence, scheduling or query admission.
 >
-> `CronScheduler` invokes the governance handler from a leader-gated callback. The handler reloads the rule by ID before evaluating it. Scheduled checks use the same configured executor as the write gate.
+> The production coordinator installs `CoordinatorQualityQueryRunner` behind
+> `SqlQualityRuleExecutor` once the ordinary query runtime and tenant authority
+> exist. Each rule re-validates its stable table UUID against the live ACTIVE
+> control record, then runs through normal query admission with the persisted
+> principal and tenant, the active tenant membership check, current access
+> controls and Worker execution; counts and samples arrive from the result
+> stream. The runner consumes the admitted endpoint as soon as it is ready,
+> including while the query is RUNNING, because Worker OUTPUT cannot finish before
+> its reader consumes the stream. After closing that stream, it requires the same
+> query to finish successfully and retire its original physical ownership within
+> the original deadline before a subsequent check can acquire tenant capacity.
+> Late failure or cancellation rejects evaluation instead of returning counts.
+> Before installation the fail-closed executor rejects evaluation and
+> retains the captured table UUID. RUN, the write gate and the cron scheduler
+> use the installed runner. Execution failure propagates rather than fabricating
+> zero counts: RUN fails, writes are rejected regardless of rule severity, and
+> scheduled failures are recorded by the existing governance audit trail.
+> Measured WARNING/INFO violations remain non-blocking. Actual Worker/client acceptance must be recorded
+> separately from parser or dispatch tests.
+>
+> `CronScheduler` invokes the governance handler from a leader-gated callback. The handler reloads the rule by ID before evaluating it. Persisted rule schedules are armed only after the query-owned runner is installed, so a restart never dispatches a scheduled check through the fail-closed placeholder; scheduled checks use the same configured executor as the write gate.
 
 ```sql
 -- Create a quality rule
@@ -246,41 +317,42 @@ CHECK (amount > 0)
 SEVERITY ERROR
 MESSAGE 'Order amount must be positive';
 
-CREATE DATA QUALITY RULE customer_email_format
-ON TABLE iceberg.crm.customers
-CHECK (email RLIKE '^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$')
-SEVERITY WARNING
-MESSAGE 'Invalid email format';
-
-CREATE DATA QUALITY RULE order_customer_exists
-ON TABLE iceberg.sales.orders
-CHECK (customer_id IN (SELECT id FROM iceberg.crm.customers))
+CREATE DATA QUALITY RULE order_customer_present
+ON iceberg.sales.orders
+CHECK (customer_id IS NOT NULL)
 SEVERITY ERROR
-MESSAGE 'Customer does not exist';
-
--- Completeness rule
-CREATE DATA QUALITY RULE orders_completeness
-ON TABLE iceberg.sales.orders
-CHECK (
-    COUNT(*) > 0 AND
-    COUNT(CASE WHEN order_id IS NULL THEN 1 END) = 0 AND
-    COUNT(CASE WHEN customer_id IS NULL THEN 1 END) = 0
-)
-SEVERITY ERROR;
-
--- Freshness rule
-CREATE DATA QUALITY RULE orders_freshness
-ON TABLE iceberg.sales.orders
-CHECK (MAX(updated_at) > CURRENT_TIMESTAMP - INTERVAL '1' HOUR)
-SEVERITY WARNING
-MESSAGE 'Orders data is stale';
+MESSAGE 'Customer ID is required'
+SCHEDULE '*/5 * * * *';
 
 -- View rules
 SHOW DATA QUALITY RULES ON iceberg.sales.orders;
 
 -- Manually run checks
 RUN DATA QUALITY CHECK ON iceberg.sales.orders;
+
+-- Remove the scheduled rule and keep its recorded measurements
+DROP DATA QUALITY RULE order_customer_present ON iceberg.sales.orders;
 ```
+
+DROP returns the removed definition. It checks the table UUID, owner, tenant,
+rule ID, name and revision before deleting the active definition. A missing
+rule and a rule owned by someone else produce the same error. New checks
+stop and any previously started check can finish recording its results.
+Creating the same name again assigns a new rule ID.
+
+RUN also returns two VARCHAR columns. `rule_sha256` identifies the executed
+definition, including its owner, stable table UUID and timestamps. `source_version`
+is the numeric target revision observed by the completed count query, including
+when the count finds no violations. A nonnumeric metadata location stays private
+and this column is NULL. Sampling requires the same source revisions.
+
+An explicitly empty table has no numeric snapshot before its first insert.
+The count must return zero rows evaluated and no samples. The authorized plan
+must bind the same single physical target as empty, and completed lineage
+must identify that target without any dispatched revision. Only then can
+the runner record an empty source map and a NULL version. A missing revision
+on an ordinary scan still rejects the check. The first literal insert remains
+subject to the candidate check.
 
 ### 4.3 Quality Rule Storage
 
@@ -290,6 +362,23 @@ single owner of the store, while metadata decorates it with the stable
 table-identity projection (`org.pangrova.metadata.governance`). V53 converges the old
 CDC-prefixed tables into this authority. Rule definitions may be updated;
 execution results append history. During Coordinator assembly, the PostgreSQL provider checks that the canonical rule, identity and result relations resolve before exposing the store. The check reads no rows and creates no schema objects.
+
+V382 records each measured SQL result with its exact UTF-8 JSON
+`rule_definition`, `rule_sha256`, the complete `source_snapshots` map from the
+read and an `includes_append` flag. A true flag includes the additional verified
+literal input in the counts. The version still describes the committed read.
+A delayed result keeps its captured definition even if DROP completes first.
+The database checks the digest and identifiers and rejects updates to versioned
+rows. Results without SQL evidence carry NULL in all four fields. Restrict access
+to this audit table because it contains predicates, principal names and physical
+source identities. RUN only returns measurements authorized for its caller.
+
+V363 scopes rule-name uniqueness to the stable table UUID and execution tenant.
+Two tenants sharing a table can each define a rule named `positive`. Within
+one tenant the name is reserved across principals because the write gate
+enforces that tenant's rules together. A duplicate creation fails without
+changing the original predicate, owner, or history. SHOW and manual RUN remain
+private to the creating principal in that tenant.
 
 A producer's `resultId=0` requests a new database-issued identity, including
 across processes and store restarts. Existing explicit result IDs are preserved;
@@ -326,7 +415,12 @@ CREATE TABLE IF NOT EXISTS quality_check_results (
     total_rows         BIGINT        NOT NULL DEFAULT 0,
     failed_rows        BIGINT        NOT NULL DEFAULT 0,
     execution_time_ms  BIGINT        NOT NULL DEFAULT 0,
-    error_message      TEXT
+    error_message      TEXT,
+    table_id           UUID,
+    rule_definition    TEXT,
+    rule_sha256        TEXT,
+    source_snapshots   JSONB,
+    includes_append    BOOLEAN
 );
 ```
 
@@ -339,39 +433,102 @@ and its complete SQL/CDC chain remain in the acceptance inventory.
 `RuleBasedWriteQualityGate` on the distributed write path
 (`pangrova.governance.write-quality-gate.enabled`, default `true`). Before a
 write records its durable commit intent and calls the connector, the gate
-evaluates every enabled rule for the target table:
+uses the effective tenant bound to the write intent. It evaluates all enabled
+rules owned by that tenant on the target table, including rules created by
+another principal in the same tenant. Rules from other tenants sharing the
+table cannot block the write or receive results from it. A missing tenant
+rejects the write even if the table has no rules.
 
 - An `ERROR`-severity failure fails the query with error code
   `GOVERNANCE-0002`; the catalog is never asked to commit, and no durable write
-  intent is recorded.
-- `WARNING` and `INFO` failures are recorded but do not block.
+  intent is recorded. Writers receive a generic rejection. The rule name,
+  predicate, row counts, samples and execution diagnostics stay out of the
+  write response even when the writer belongs to the rule owner's tenant.
+- Measured `WARNING` and `INFO` violations are recorded but do not block.
 - A gate that cannot evaluate its rules (store unavailable, no recoverable
-  target table) also blocks: the write is never admitted on missing evidence.
-- Every rule result is appended to `quality_check_results`, giving a durable
-  record of the decision.
+  target table, runner failure) rejects the write regardless of severity.
+- Measured rule results are appended to `quality_check_results`. An execution
+  error propagates without creating a result containing fabricated zero counts.
 
-The gate uses the coordinator's configured `QualityRuleExecutor`. Bootstrap
-currently wires `UnconfiguredQualityRuleExecutor`, which rejects every attempted
+The gate uses the coordinator's configured `QualityRuleExecutor`. After query
+bootstrap installs `CoordinatorQualityQueryRunner`, the executor evaluates the
+rule through ordinary query admission with the persisted principal and tenant
+and the current tenant membership; before that installation point it rejects
 evaluation with an explicit missing-runner error. A nonblank expression is never
-evidence that table data passed a rule. The handler and write gate append the
-failed result with its captured table UUID; an enabled `ERROR` rule blocks the
-write before durable commit intent or connector publication. Tables with no
-enabled rules continue through the gate, and `WARNING`/`INFO` keep their documented
-nonblocking severity while recording failure.
+evidence that table data passed a rule. The handler and write gate append measured
+results with their captured table UUIDs; a measured `ERROR` violation blocks the
+write before durable commit intent or connector publication. An executor failure
+rejects evaluation without manufacturing row counts, even for `WARNING`/`INFO`.
+Tables with no enabled rules continue through the gate.
 
-The pre-commit callback currently receives only catalog, schema and table name.
-The connector has yet to publish the attempt's files. A second SELECT through
-ordinary query admission sees committed rows and competes with its waiting parent
-write for capacity. Evaluating a candidate requires its exact attempt, pinned inputs
-and readable post-image. Neither SQL-text construction nor an administrative JDBC
-connection supplies them.
+The pre-commit callback receives the tenant, catalog, schema and table name.
+The connector has yet to publish the attempt's files. The installed runner
+executes a SELECT against the target table through ordinary query admission;
+that read observes committed rows. With V362 installed, a manual check or write
+holds its tenant slot while a single quality read uses that reservation. The
+coordinator revalidates membership and the parent grant. PostgreSQL binds a
+fresh child execution to the exact live owner, incarnation, fencing token and
+tenant. The count and sample reads retire in sequence. A second child, a
+nested child, or a stale parent cannot acquire this reservation. An interrupted
+parent retains the charge until recovery can retire it after the reader drains.
+Scheduled checks acquire their own capacity under the maintenance term.
 
-Scheduled checks have a separate requirement. A persisted principal and tenant must
-be resolved against current access at evaluation time. A runner must bind the rule's
-table UUID, authorize all subqueries and return counts and samples from the same
-authorized snapshot. The production SQL resource admits authenticated user requests.
-It exposes no scheduler grant for reconstructing the stored subject. Both triggers
-therefore record unavailable evaluations through the same explicit rejection today.
+When the committed read passes, the write gate also checks a provable literal
+append. An eligible INSERT has one elected connector PageSink task, one closed
+output manifest and a source-free literal input. The coordinator verifies the
+registered plan digest, execution owner, tenant, principal, target, allocation
+and the Native terminal receipt for the exact fragment in the pending write.
+The verified output handle supplies the column order. Values come from the
+issued plan, never the submitted SQL text or a reported task counter.
+
+The gate accepts typed literal rows, ordinal projections and `UNION ALL`
+over literal branches with matching physical types. It counts duplicates.
+Every branch must qualify in the same elected task. An unverified branch or
+a deduplicating union leaves the entire append outside the candidate count.
+The gate allows signed integer widening and decimal precision widening at the same
+scale. The plan limit is 1 MiB and nesting is limited to 32 levels.
+All branches share a budget of 65,536 cells for input, projections and output. Projected strings have a combined limit of 1,048,576
+UTF-16 code units, including repeated fields.
+
+| Output type | Candidate checks |
+|---|---|
+| TINYINT, SMALLINT, INTEGER, BIGINT | Signed comparisons and literal membership |
+| DECIMAL | Exact comparisons and membership at the same scale, without floating-point conversion |
+| BOOLEAN | Boolean expressions, equality, membership and `IS [NOT] TRUE`, `FALSE` or `UNKNOWN` |
+| VARCHAR | Column equality and inequality against a string literal or another VARCHAR column |
+
+Use `IS NULL` and `IS NOT NULL` on any supported column. Use `IN` or `NOT IN`
+with same-type literal lists that may include NULL. Combine supported
+predicates with `AND`, `OR` and `NOT`. The gate checks the entire predicate
+before evaluating any row, up to 32 levels and 128 terms.
+Each comparison, test, logical operator and membership list item costs one term.
+
+SQL UNKNOWN propagates through negation. For example, `id NOT IN (1, NULL)`
+is UNKNOWN for 2, while `id IS NULL OR id > 0` passes for a NULL id.
+Only a final TRUE passes, matching the committed read's `IS NOT TRUE` failure
+count. A failing `ERROR` check stops the entire append before the journal
+records an intent. Candidate values never enter the sample query.
+
+Write-time diagnostics in `quality_check_results.error_message` begin with
+a scope marker even for passing checks. Read `passed` for the outcome.
+The coordinator records the same scope in `write_quality_measured` by query ID.
+
+| Scope | Rows counted |
+|---|---|
+| `COMMITTED_AND_APPEND` | Authorized committed rows plus all rows of the verified append |
+| `COMMITTED_ONLY` | Committed rows only. Candidate values were not evaluated |
+
+An existing committed violation retains the committed counts and samples.
+Multiple write tasks, scans, generated columns, implicit type conversions,
+unsupported or over-budget predicates and other write modes also use `COMMITTED_ONLY`.
+A missing or inconsistent receipt for an eligible append rejects evaluation.
+A passing append check covers the observed rows and the append input. It does
+not certify other concurrent commits or a future table snapshot.
+
+Scheduled checks use the same installed runner and reload the rule by ID before
+evaluating it. The runner reauthorizes the persisted principal's tenant mapping
+and relies on ordinary query admission and execution for relation access control
+and the Worker result snapshot.
 
 The governance evaluator checks each returned rule ID, table UUID, table name,
 rule name, severity and row counts against the captured rule. A provider cannot

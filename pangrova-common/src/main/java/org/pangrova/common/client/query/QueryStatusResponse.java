@@ -1,5 +1,6 @@
 package org.pangrova.common.client.query;
 
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.enums.ResultDisposition;
@@ -38,8 +39,9 @@ public record QueryStatusResponse(
         if (queryId == null || queryId.isBlank()) {
             throw new IllegalArgumentException("queryId must not be null or blank");
         }
-        state = requireCanonicalState(state);
-        if (branchSelection != null && (!"FINISHED".equals(state) || resultDisposition != ResultDisposition.NONE)) {
+        QueryLifecycleState lifecycle = canonicalState(state);
+        if (branchSelection != null && (lifecycle != QueryLifecycleState.FINISHED
+                || resultDisposition != ResultDisposition.NONE)) {
             throw new IllegalArgumentException("Branch selection requires successful resultless completion");
         }
         if (resultDisposition == null) {
@@ -49,14 +51,15 @@ public record QueryStatusResponse(
         } else {
             resultDisposition.validateEndpoint(resultEndpoint);
             boolean recovered = version == null && Boolean.TRUE.equals(drained);
-            if ((recovered && (!isTerminalState(state) || resultEndpoint != null
+            if ((recovered && (!lifecycle.terminal() || resultEndpoint != null
                             || resultDisposition == ResultDisposition.PENDING
-                            || (error != null && !"FAILED".equals(state))))
-                    || (resultDisposition == ResultDisposition.UNAVAILABLE && (!recovered || !"FINISHED".equals(state)))
+                            || (error != null && lifecycle != QueryLifecycleState.FAILED)))
+                    || (resultDisposition == ResultDisposition.UNAVAILABLE
+                            && (!recovered || lifecycle != QueryLifecycleState.FINISHED))
                     || (version == null && Boolean.FALSE.equals(drained))) {
                 throw new IllegalArgumentException("Recovered status requires a drained terminal outcome");
             }
-            if (resultDisposition == ResultDisposition.PENDING && isTerminalState(state)) {
+            if (resultDisposition == ResultDisposition.PENDING && lifecycle.terminal()) {
                 throw new IllegalArgumentException("PENDING must not survive terminal completion");
             }
         }
@@ -103,18 +106,25 @@ public record QueryStatusResponse(
         return disposition;
     }
 
-    static String requireCanonicalState(String state) {
+    /**
+     * The lifecycle state a reported value denotes, refusing one outside the contract.
+     *
+     * @throws IllegalArgumentException when the value is absent, blank, or unknown
+     */
+    static QueryLifecycleState canonicalState(String state) {
         if (state == null || state.isBlank()) {
             throw new IllegalArgumentException("state must not be null or blank");
         }
-        return switch (state) {
-            case "QUEUED", "PLANNING", "SCHEDULING", "RUNNING", "FINISHING",
-                    "FINISHED", "FAILED", "CANCELLED" -> state;
-            default -> throw new IllegalArgumentException("Unknown query state: " + state);
-        };
+        return QueryLifecycleState.find(state)
+                .orElseThrow(() -> new IllegalArgumentException("Unknown query state: " + state));
+    }
+
+    /** The canonical state, so a client switches on the contract instead of a spelling. */
+    public QueryLifecycleState lifecycleState() {
+        return canonicalState(state);
     }
 
     static boolean isTerminalState(String state) {
-        return "FINISHED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state);
+        return canonicalState(state).terminal();
     }
 }

@@ -8,6 +8,7 @@ import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.planner.generation.GenerationPlan;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
+import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
 import org.pangrova.protocol.v2.NamedValue;
 
 import java.time.Instant;
@@ -21,7 +22,8 @@ final class GeneratedValueBuildRequests {
     record Identity(String tenant, String sourceId, String artifactId, String generation,
                     String jobId, String stagingUri, String snapshot) {}
 
-    static ArtifactWriteBinding output(GenerationPlan plan, Identity identity, List<NamedValue> properties) {
+    static ArtifactWriteBinding output(GenerationPlan plan, Identity identity, List<NamedValue> properties,
+            GenerationDependencySet dependencies) {
         return ArtifactWriteBinding.newBuilder()
                 .setArtifactId(identity.artifactId())
                 .setArtifactType(GenerationOutputTypeIds.GENERATED_COLUMN_VALUES)
@@ -34,21 +36,22 @@ final class GeneratedValueBuildRequests {
                 .setRowLocator(plan.rowLocator())
                 .setExecutionKind(org.pangrova.protocol.v2.ArtifactExecutionKind
                         .ARTIFACT_EXECUTION_KIND_BUILD)
-                .addDependencies(org.pangrova.protocol.v2.ArtifactDependency.newBuilder()
-                        .setKind("SOURCE_SNAPSHOT")
-                        .setId(identity.sourceId())
-                        .setVersion(identity.snapshot()))
+                .addAllDependencies(dependencies.dependencies().stream().map(dependency ->
+                        org.pangrova.protocol.v2.ArtifactDependency.newBuilder()
+                                .setKind(dependency.kind()).setId(dependency.id())
+                                .setVersion(dependency.version()).build()).toList())
                 .setDependencySetChecksum(org.pangrova.protocol.v2.Checksum.newBuilder()
                         .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(com.google.protobuf.ByteString.copyFrom(
-                                HexFormat.of().parseHex(GenerationDependencySet.sourceSnapshot(
-                                        identity.sourceId(), identity.snapshot()).sha256()))))
-                .setEmptyPartitionPolicy(org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy
-                        .ARTIFACT_EMPTY_PARTITION_POLICY_FORBID)
+                                HexFormat.of().parseHex(dependencies.sha256()))))
+                .setEmptyPartitionPolicy(GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT.equals(identity.snapshot())
+                        ? ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS
+                        : ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_FORBID)
                 .build();
     }
 
-    static GenerationJob job(GenerationPlan plan, Identity identity, int pageCount, Instant now) {
+    static GenerationJob job(GenerationPlan plan, Identity identity, int pageCount, Instant now,
+            GenerationDependencySet dependencies) {
         return new GenerationJob(
                 identity.tenant(),
                 identity.jobId(),
@@ -58,8 +61,9 @@ final class GeneratedValueBuildRequests {
                 identity.sourceId(),
                 identity.snapshot(),
                 GenerationExecutionKind.BUILD,
-                GenerationDependencySet.sourceSnapshot(identity.sourceId(), identity.snapshot()),
-                GenerationEmptyPartitionPolicy.FORBID,
+                dependencies,
+                GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT.equals(identity.snapshot())
+                        ? GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS : GenerationEmptyPartitionPolicy.FORBID,
                 identity.stagingUri(),
                 plan.format().getFormatId(),
                 plan.format().getMajorVersion(),

@@ -11,7 +11,7 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
@@ -98,7 +98,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
                 connector);
         registry = new GeneratedBuildTestConnectors.FixedCatalogRegistry(catalog);
         service = new DurableIndexBuildService(store, indexes, registry,
-                "s3://warehouse/indexes", session -> pins);
+                NativeIndexOutputFixture.ROOT, session -> pins, NativeIndexOutputFixture::admit);
     }
 
     @Test
@@ -114,7 +114,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
             assertThat(job.sourceSnapshot()).isEqualTo(SNAPSHOT);
             assertThat(job.state()).isEqualTo(GenerationJobState.QUEUED);
             assertThat(job.expectedPages()).isEqualTo(3);
-            assertThat(job.stagingUri()).isEqualTo("s3://warehouse/indexes/v2/tenants/"
+            assertThat(job.stagingUri()).isEqualTo("s3://warehouse/managed/publications/indexes/v2/tenants/"
                     + "e4548529bf3c179e0915782b2b7701a3/artifacts/index-1/attempt-"
                     + initialAttempt + "/generation-0");
             assertThat(job.idempotencyKey()).isEqualTo(jobId
@@ -145,9 +145,9 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
                 emptyConnector);
         var emptyService = new DurableIndexBuildService(store, indexes,
                 new GeneratedBuildTestConnectors.FixedCatalogRegistry(catalog),
-                "s3://warehouse/indexes", session -> {
+                NativeIndexOutputFixture.ROOT, session -> {
                     throw new AssertionError("empty snapshot invoked connector pin provider");
-                });
+                }, NativeIndexOutputFixture::admit);
 
         String jobId = emptyService.submit(descriptor(snapshot), TABLE, session(), initialAttempt);
         var job = store.findJob(TENANT, jobId).orElseThrow();
@@ -210,15 +210,18 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
                 opaqueConnector);
         var opaqueService = new DurableIndexBuildService(store, indexes,
                 new GeneratedBuildTestConnectors.FixedCatalogRegistry(catalog),
-                "s3://warehouse/indexes", session -> pins);
+                NativeIndexOutputFixture.ROOT, session -> pins, NativeIndexOutputFixture::admit);
 
         assertThatThrownBy(() -> opaqueService.submit(descriptor(snapshot), TABLE, session(), initialAttempt))
                 .hasMessageContaining("exact selected source snapshot and schema");
 
-        assertThat(pins.tokens).containsExactly(snapshot);
+        // The selected source is proven before any durable pin is taken, so an opaque snapshot never pins.
+        assertThat(pins.tokens).isEmpty();
         assertThat(opaqueConnector.enumerations()).isZero();
         assertThat(store.findJob(TENANT, jobId(descriptor(snapshot)))).isEmpty();
-        assertThat(store.findSnapshotPin(TENANT, pins.owner.id())).hasValueSatisfying(intent -> {
+        assertThat(store.findSnapshotPin(TENANT,
+                new SnapshotPinOwner("index-1", 0, attempt(descriptor(snapshot))).id()))
+                .hasValueSatisfying(intent -> {
             assertThat(intent.sourceSnapshot()).isEqualTo(snapshot);
             assertThat(intent.state()).isEqualTo(SnapshotPinState.INTENDED);
             assertThat(intent.jobId()).isNull();
@@ -241,7 +244,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
                 TENANT, "legacy-job", "index-1", GenerationOutputTypeIds.TEXT_INDEX, "0",
                 "lake.sales.documents", SNAPSHOT, GenerationExecutionKind.BUILD,
                 GenerationDependencySet.sourceSnapshot("lake.sales.documents", SNAPSHOT),
-                GenerationEmptyPartitionPolicy.FORBID, "s3://warehouse/indexes/legacy-job",
+                GenerationEmptyPartitionPolicy.FORBID, "s3://warehouse/managed/publications/indexes/legacy-job",
                 "pangrova.bm25.segment", 1, 0, "a".repeat(64), "writer-a", "",
                 "legacy-job", 1, 0, GenerationJobState.QUEUED, 0, NOW, NOW, NOW);
         store.createJob(job, spec, List.of(page));
@@ -439,8 +442,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
         try (var coordinator = new IndexBuildCoordinator(new IndexBuildContext(
                 new IndexingConfig("native-attempt-fence", false, null, null), null, null, null), null);
              var executor = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)),
-                     null, null)) {
+                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)), null)) {
             executor.recordBuildFailure(first, firstAttempt, new IllegalStateException("late submission failure"));
         }
         assertThat(indexes.isIndexGenerationSnapshotBuildable("index-1", 1, SNAPSHOT, secondStarted)).isTrue();
@@ -477,8 +479,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
         try (var coordinator = new IndexBuildCoordinator(new IndexBuildContext(
                 new IndexingConfig("native-attempt-initial", false, null, null), null, null, null), null);
              var executor = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)),
-                     null, null)) {
+                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)), null)) {
             executor.recordBuildFailure(descriptor, capturedAttempt, new IllegalStateException("initial failed"));
         }
         assertThat(indexes.findIndex(descriptor.indexId())).hasValueSatisfying(failed -> {
@@ -608,7 +609,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
                 TENANT, jobId, "index-1", GenerationOutputTypeIds.TEXT_INDEX, "0",
                 "lake.sales.documents", snapshot, GenerationExecutionKind.BUILD,
                 GenerationDependencySet.sourceSnapshot("lake.sales.documents", snapshot),
-                emptyPartitionPolicy, "s3://warehouse/indexes/" + jobId,
+                emptyPartitionPolicy, "s3://warehouse/managed/publications/indexes/" + jobId,
                 "pangrova.bm25.segment", 1, 0, "a".repeat(64), "writer-a", "",
                 jobId, 0, 0, state, 0, NOW, NOW, NOW);
     }
@@ -640,7 +641,10 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
     private static QuerySession session() {
         var user = new UserIdentity("alice", Set.of(), Map.of("tenant_id", TENANT), Instant.EPOCH);
         return new QuerySession("native-snapshot-query", Map.of(), user, TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static final class RecordingPinProvider implements SnapshotPinProvider {

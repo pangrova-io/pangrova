@@ -13,6 +13,13 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 public record CdcWriteCheckpoint(
         String queryId, String commitFingerprint, WriteCommitState state, CdcSourceCommitIdentity cdcSource) {
 
+    /** Only original decoded-envelope evidence can prove a committed interval has no event rows. */
+    public boolean provenEmptyEvents() {
+        return state == WriteCommitState.COMMITTED && cdcSource.physicalSource().isPresent()
+                && cdcSource.eventTimeEvidence().filter(evidence ->
+                        evidence.ranges().stream().allMatch(range -> range.decodedEnvelopes() == 0)).isPresent();
+    }
+
     public CdcWriteCheckpoint {
         requireText(queryId, "queryId");
         requireText(commitFingerprint, "commitFingerprint");

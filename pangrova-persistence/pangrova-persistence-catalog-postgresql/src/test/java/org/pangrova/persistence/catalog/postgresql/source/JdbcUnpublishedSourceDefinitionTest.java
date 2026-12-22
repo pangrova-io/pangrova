@@ -11,6 +11,7 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelS
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -71,6 +72,36 @@ class JdbcUnpublishedSourceDefinitionTest {
         assertThat(authority.load(key).orElseThrow().revision()).isEqualTo(3);
         assertThatThrownBy(() -> authority.replaceUnpublishedDefinition(state(key, 3, 1, (byte) 3),
                         state(key, 4, 1, (byte) 4))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void ordinaryExecutionCannotReserveASecondVersionOrClaimTheInitializationPhase() throws Exception {
+        var source = MigratedPostgres.create();
+        try (var connection = source.getConnection(); var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,catalog_incarnation,
+                    catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
+                    base_version,state,manifest_relative_path,published_version,schema_sha256,
+                    intent_owner_id,intent_owner_incarnation,intent_owner_token,realtime_initialization)
+                VALUES(?,'ordinary','catalog','original',1,'tenant','db','events','table-id',
+                    's3://bucket/table.lance',1,1,?,'PREPARING','candidate',?,sha256('schema'::bytea),'owner','inc',1,?)
+                """); var update = connection.createStatement()) {
+            insert.setString(1, "a".repeat(64));
+            insert.setLong(2, 0);
+            insert.setLong(3, 1);
+            insert.setBoolean(4, false);
+            assertThat(insert.executeUpdate()).isOne();
+            insert.setString(1, "b".repeat(64));
+            insert.setLong(2, 1);
+            insert.setLong(3, 2);
+            assertThatThrownBy(insert::executeUpdate).isInstanceOfSatisfying(SQLException.class,
+                    error -> assertThat(error.getSQLState()).isEqualTo("23505"));
+            insert.setBoolean(4, true);
+            assertThatThrownBy(insert::executeUpdate).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("Publication phase cannot be supplied");
+            assertThatThrownBy(() -> update.executeUpdate("UPDATE managed_source_publications "
+                    + "SET realtime_initialization=true WHERE execution_id='ordinary'"))
+                    .isInstanceOf(SQLException.class).hasMessageContaining("original execution phase are immutable");
+        }
     }
 
     private static SourceTableState state(SourceTableKey key, long revision, long version, byte value) {

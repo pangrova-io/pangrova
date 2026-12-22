@@ -26,10 +26,11 @@ public interface FunctionCallbackScope {
      *
      * @param canonicalExecutionContext the canonical callback authority bytes;
      *                                  may be empty for functions without capability context
+     * @param costs measurements for this callback only
      * @param callback the evaluation to run
      * @param <T> the callback result type
      * @return the callback result
      * @throws RuntimeException if the authority is invalid or the callback fails
      */
-    <T> T call(byte[] canonicalExecutionContext, Supplier<T> callback);
+    <T> T call(byte[] canonicalExecutionContext, FunctionCallbackCosts costs, Supplier<T> callback);
 }

@@ -62,7 +62,7 @@ class PermissionCheckerAuthorizationTest {
         var selectOnly = accessControl(grant(Privilege.SELECT, "secured", "source_schema", "docs"));
         var alter = accessControl(grant(Privilege.ALTER, "secured", "source_schema", "docs"));
         for (String sql : new String[]{"COMPACT docs", "VACUUM docs", "OPTIMIZE docs",
-                "CALL secured.compact('source_schema.docs')"}) {
+                "CALL secured.compact('source_schema.docs')", "CALL secured.compaction_status('source_schema.docs')"}) {
             var statement = new AntlrSqlParser().parse(sql);
             assertThatThrownBy(() -> PermissionChecker.check(statement, SESSION, selectOnly))
                     .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("ALTER");
@@ -306,7 +306,10 @@ class PermissionCheckerAuthorizationTest {
     private static QuerySession session(String catalog, String schema) {
         var authenticated = StatementTestSessions.context();
         return new QuerySession(authenticated.queryId(), Map.of("catalog", catalog, "schema", schema),
-                authenticated.userIdentity(), authenticated.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                authenticated.userIdentity(), authenticated.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static PrivilegeGrant grant(Privilege privilege, String catalog, String schema, String table) {

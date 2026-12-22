@@ -15,7 +15,6 @@ import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthorit
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
 import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
 import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
 import org.pangrova.query.api.session.QuerySession;
@@ -107,7 +106,10 @@ class PaimonPrivateDeploymentUseIntegrationTest {
                 .hasMessageContaining("not found");
         var actor = new UserIdentity("alice", Set.of(), Map.of(), Instant.now());
         var session = new QuerySession("describe-private", Map.of(), actor, "tenant", Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var describe = new ShowDescribeExecutor(registry);
         assertThatThrownBy(() -> describe.describeCatalog(declaration.name(), session))
                 .hasMessageContaining("not found");
@@ -184,8 +186,10 @@ class PaimonPrivateDeploymentUseIntegrationTest {
         ClassLoader loader = PaimonPrivateDeploymentUseIntegrationTest.class.getClassLoader();
         var serving = new PluginConnectorHandleFactory(loader, LITERAL_ONLY, descriptor -> Optional.empty());
         try {
-            var authority = withAuthority ? PaimonAuthoritativeCatalogFactory.discover(db, LITERAL_ONLY,
-                    new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()), loader, stores.control())
+            var authority = withAuthority ? PaimonAuthoritativeCatalogFactory.create(db, LITERAL_ONLY,
+                    new JdbcCurrentModelAuthority(),
+                    serving.bundledService("paimon", org.pangrova.protocol.catalog.PaimonCatalogFormat.class),
+                    stores.control())
                     : Optional.<PaimonAuthoritativeCatalogFactory>empty();
             var metadata = MetadataBootstrap.initialize(stores, new PostgresCatalogDeploymentRepository(db),
                     new PostgresTableProjectionRepository(db), new PostgresMetadataProjectionTransactions(db),

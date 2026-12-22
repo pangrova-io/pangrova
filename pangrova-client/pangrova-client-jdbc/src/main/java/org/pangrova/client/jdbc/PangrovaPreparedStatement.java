@@ -7,6 +7,7 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.math.BigDecimal;
 import java.net.URL;
+import java.nio.channels.WritableByteChannel;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.Clob;
@@ -47,6 +48,10 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     private final int parameterCount;
     private final Map<Integer, Object> parameters = new TreeMap<>();
 
+    /** The target type and width a caller declared for a parameter, which a bound value cannot express. */
+    private final Map<Integer, Integer> declaredTypes = new TreeMap<>();
+    private final Map<Integer, Integer> declaredWidths = new TreeMap<>();
+
     PangrovaPreparedStatement(PangrovaConnection connection, String sql) {
         this.connection = connection;
         this.delegate = new PangrovaStatement(connection);
@@ -65,6 +70,20 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
             String idempotencyKey) throws SQLException {
         checkOpen();
         return delegate.executeBoundSessionQuery(originalSql, parameters, this, selection, overrides, idempotencyKey);
+    }
+
+    /** Streams this bound query to a caller-owned IPC draft, confirmed only on successful return. */
+    public long exportArrowIpc(WritableByteChannel output) throws SQLException {
+        checkOpen();
+        return delegate.exportBoundArrowIpc(originalSql, parameters, output);
+    }
+
+    /** Streams this bound query with an explicit durable SQL session selection. */
+    public long exportSessionArrowIpc(SqlSessionSelection selection, Map<String, String> overrides,
+            String idempotencyKey, WritableByteChannel output) throws SQLException {
+        checkOpen();
+        return delegate.exportBoundSessionArrowIpc(
+                originalSql, parameters, selection, overrides, idempotencyKey, output);
     }
 
     /** The exact accepted receipt of the latest execution, if received. */
@@ -102,10 +121,14 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     public void clearParameters() throws SQLException {
         checkOpen();
         parameters.clear();
+        declaredTypes.clear();
+        declaredWidths.clear();
     }
 
     @Override
     public void setNull(int parameterIndex, int sqlType) throws SQLException {
+        JdbcTargetType.normalize(null, sqlType);
+        declare(parameterIndex, sqlType, 0);
         bind(parameterIndex, null);
     }
 
@@ -176,12 +199,16 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType) throws SQLException {
-        bind(parameterIndex, x);
+        Object normalized = JdbcTargetType.normalize(x, targetSqlType);
+        declare(parameterIndex, targetSqlType, 0);
+        bind(parameterIndex, normalized);
     }
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
-        bind(parameterIndex, x);
+        Object normalized = JdbcTargetType.normalize(x, targetSqlType);
+        declare(parameterIndex, targetSqlType, scaleOrLength);
+        bind(parameterIndex, normalized);
     }
 
     @Override
@@ -199,13 +226,15 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     @Override
     public ParameterMetaData getParameterMetaData() throws SQLException {
         checkOpen();
-        return new PangrovaParameterMetaData(parameterCount);
+        return new PangrovaParameterMetaData(parameterCount, parameters, declaredTypes, declaredWidths);
     }
 
     @Override
     public void close() throws SQLException {
         delegate.close();
         parameters.clear();
+        declaredTypes.clear();
+        declaredWidths.clear();
         connection.statementClosed(this);
     }
 
@@ -234,7 +263,7 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setBytes(int parameterIndex, byte[] x) throws SQLException {
-        throw new SQLFeatureNotSupportedException("setBytes not supported");
+        bind(parameterIndex, x);
     }
 
     @Override
@@ -275,7 +304,7 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setArray(int parameterIndex, Array x) throws SQLException {
-        throw new SQLFeatureNotSupportedException("setArray not supported");
+        bind(parameterIndex, x);
     }
 
     @Override
@@ -295,6 +324,7 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setNull(int parameterIndex, int sqlType, String typeName) throws SQLException {
+        declare(parameterIndex, sqlType, 0);
         bind(parameterIndex, null);
     }
 
@@ -472,13 +502,22 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
         }
     }
 
+    /** Records the type a caller declared, which parameter metadata reports for a SQL null. */
+    private void declare(int parameterIndex, int sqlType, int width) {
+        declaredTypes.put(parameterIndex, sqlType);
+        if (width > 0) {
+            declaredWidths.put(parameterIndex, width);
+        }
+    }
+
     private void bind(int parameterIndex, Object value) throws SQLException {
         checkOpen();
         if (parameterIndex < 1 || parameterIndex > parameterCount) {
             throw new SQLException("Parameter index out of range: " + parameterIndex
                     + " (parameter count: " + parameterCount + ")", "07009");
         }
-        parameters.put(parameterIndex, value);
+        Object bound = value instanceof Array array ? JdbcArrayParameter.capture(array) : value;
+        parameters.put(parameterIndex, bound instanceof byte[] bytes ? bytes.clone() : bound);
     }
 
     private static SQLFeatureNotSupportedException unsupported() {

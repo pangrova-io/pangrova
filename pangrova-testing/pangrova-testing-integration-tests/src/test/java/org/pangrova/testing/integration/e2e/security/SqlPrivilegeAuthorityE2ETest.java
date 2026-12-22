@@ -45,6 +45,8 @@ class SqlPrivilegeAuthorityE2ETest extends SqlE2ETestBase {
         dataSetup.createTestTable(CATALOG, SCHEMA, table, "id BIGINT, value BIGINT");
         try {
             sqlRunner.execute("INSERT INTO " + qualified + " VALUES (1, 10), (2, 20)");
+            long sourceSnapshot = sqlRunner.execute("SELECT snapshot_id FROM " + qualified + "$snapshots")
+                    .get(0).getLong("snapshot_id");
             roles.createRole(Role.of(adminRole));
             roles.createRole(Role.of(readRole));
             roles.grantRoleToUser(UserRoleAssignment.of(principal, adminRole));
@@ -95,6 +97,17 @@ class SqlPrivilegeAuthorityE2ETest extends SqlE2ETestBase {
             roles.revokeRoleFromUser(principal, adminRole);
             assertThat(sqlRunner.executeExpectingError(query).message()).contains("lacks SELECT");
             assertThat(grants.listGrantsForRoles(Set.of(readRole))).isEmpty();
+            String copy = qualified + "_copy";
+            grants.addGrant(PrivilegeGrant.of(readRole, Privilege.CREATE_TABLE, "TABLE",
+                    CATALOG, SCHEMA, table + "_copy", null));
+            assertThat(sqlRunner.executeExpectingError("CREATE TABLE " + copy + " AS SELECT id FROM "
+                    + qualified + " FOR VERSION AS OF " + sourceSnapshot).message()).contains("lacks SELECT");
+            // A denied source must leave the authorized target name available.
+            sqlRunner.executeDdl("CREATE TABLE " + copy + " (id BIGINT)");
+            roles.grantRoleToUser(UserRoleAssignment.of(principal, adminRole));
+            sqlRunner.executeDdl("DROP TABLE " + copy);
+            roles.revokeRoleFromUser(principal, adminRole);
+
             var unconfirmed = sqlRunner.execute("SHOW PRIVILEGE MUTATION '" + UUID.randomUUID() + "'").get(0);
             assertThat(unconfirmed.getString("status")).isEqualTo("UNCONFIRMED");
             assertThat(unconfirmed.getRaw("changed_grants")).isNull();

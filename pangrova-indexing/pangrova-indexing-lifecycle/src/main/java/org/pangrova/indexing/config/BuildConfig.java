@@ -7,15 +7,12 @@ package org.pangrova.indexing.config;
  * @param parallelism            max concurrent file builds per index (default 4)
  * @param batchFlushSize         metadata batch flush threshold (default 500)
  * @param maxConcurrentPerTenant per-tenant max concurrent build tasks (default 2)
+ * @param maxPendingBuilds       max deferred builds retained while dispatch is at capacity (default 64)
  */
-public record BuildConfig(int threadPoolSize, int parallelism, int batchFlushSize, int maxConcurrentPerTenant) {
+public record BuildConfig(int threadPoolSize, int parallelism, int batchFlushSize,
+        int maxConcurrentPerTenant, int maxPendingBuilds) {
 
-    public static final BuildConfig DEFAULT = new BuildConfig(4, 4, 500, 2);
-
-    /** Backward-compatible constructor without per-tenant limit. */
-    public BuildConfig(int threadPoolSize, int parallelism, int batchFlushSize) {
-        this(threadPoolSize, parallelism, batchFlushSize, 2);
-    }
+    public static final BuildConfig DEFAULT = new BuildConfig(4, 4, 500, 2, 64);
 
     public BuildConfig {
         if (threadPoolSize < 1) {
@@ -29,6 +26,9 @@ public record BuildConfig(int threadPoolSize, int parallelism, int batchFlushSiz
         }
         if (maxConcurrentPerTenant < 1) {
             throw new IllegalArgumentException("maxConcurrentPerTenant must be >= 1, got " + maxConcurrentPerTenant);
+        }
+        if (maxPendingBuilds < 1) {
+            throw new IllegalArgumentException("maxPendingBuilds must be >= 1, got " + maxPendingBuilds);
         }
     }
 }

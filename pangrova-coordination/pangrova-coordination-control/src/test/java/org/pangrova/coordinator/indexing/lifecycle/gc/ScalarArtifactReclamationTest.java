@@ -27,7 +27,7 @@ import org.pangrova.indexing.config.LifecycleConfig;
 import org.pangrova.indexing.config.RuntimeConfig;
 import org.pangrova.indexing.storage.IndexStorageLayout;
 import org.pangrova.indexing.storage.IndexStorageManager;
-import org.pangrova.indexing.storage.LocalFileSystemAccessor;
+import org.pangrova.testing.testkit.LocalFileSystemAccessor;
 import org.pangrova.indexing.strategies.hash.provider.HashStrategyProvider;
 import org.pangrova.indexing.strategies.hash.serializer.HashSerializer;
 import org.pangrova.indexing.strategy.IndexEngineRegistry;
@@ -53,10 +53,10 @@ class ScalarArtifactReclamationTest extends ContainerTestBase {
         var store = new JdbcIndexMetadataStore(source, TableWriteAuthorityFixture.create()::requireCurrent);
         var claims = new JdbcIndexBuildClaimRepository(source);
         var config = new IndexingConfig(root.toString(), true,
-                new RuntimeConfig(new BuildConfig(1, 1, 1), null, null),
+                new RuntimeConfig(new BuildConfig(1, 1, 1, 2, 64), null, null),
                 new LifecycleConfig(new GcConfig(1, 0), null, null));
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
-                .register(IndexType.HASH, new HashSerializer()).build());
+                .register(IndexType.HASH, new HashSerializer()).build(), true);
         var fs = new LocalFileSystemAccessor();
         Instant start = Instant.now().minusSeconds(10);
         var descriptor = new IndexDescriptor("scalar-reclaim", "idx", "lake", "raw", "events", List.of("value"),
@@ -93,13 +93,15 @@ class ScalarArtifactReclamationTest extends ContainerTestBase {
         Path unrelated = Files.writeString(root.resolve("unrelated"), "preserve");
         try (var gc = new IndexGarbageCollector(new IndexGcContext(store, storage,
                 ignored -> { throw new IllegalStateException("storage unavailable"); }, config, null), null)) {
-            assertThat(gc.runGc().orphanedCount()).isZero();
+            assertThat(gc.runGc().scalarArtifactsReclaimed()).isZero();
             assertThat(store.hasScalarArtifactIntents(descriptor.indexId())).isTrue();
             assertThat(artifact).exists();
         }
         try (var gc = new IndexGarbageCollector(new IndexGcContext(store, storage,
                 ignored -> fs, config, null), null)) {
-            assertThat(gc.runGc().orphanedCount()).isEqualTo(1);
+            GcResult result = gc.runGc();
+            assertThat(result.scalarArtifactsReclaimed()).isEqualTo(1);
+            assertThat(result.orphanedCount()).isZero();
             assertThat(artifact).doesNotExist();
             assertThat(unrelated).exists();
             assertThat(store.hasScalarArtifactIntents(descriptor.indexId())).isFalse();

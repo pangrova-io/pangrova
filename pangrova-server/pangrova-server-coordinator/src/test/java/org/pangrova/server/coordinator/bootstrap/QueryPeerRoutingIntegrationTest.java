@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.QueryStatusResponse;
@@ -185,6 +186,45 @@ class QueryPeerRoutingIntegrationTest extends ContainerTestBase {
         assertThat(submit(http, ingressPort, "peer-observe", alice)).isEqualTo(receipt);
         assertReadBudget(http, owner, ingressPort, alice, receipt);
         assertUnauthorizedRoutes(http, ingressPort, alice, bob, receipt);
+        assertLocalQueryVisibility(http, owner.getHttpPort(), receipt.queryId(), alice, bob);
+    }
+
+    private static void assertLocalQueryVisibility(HttpClient http, int port, String queryId, String alice, String bob)
+            throws Exception {
+        String listPath = "/v1/query-status?pageSize=1";
+        String detailPath = "/v1/query-status/" + queryId;
+        String stagesPath = detailPath + "/stages";
+        var page = readLocalStatus(http, port, listPath, alice);
+        assertThat(page.path("totalCount").asInt(-1)).isEqualTo(1);
+        assertThat(page.hasNonNull("nextPageToken")).isFalse();
+        assertThat(page.path("queries").size()).isEqualTo(1);
+        assertThat(page.at("/queries/0/queryId").asText()).isEqualTo(queryId);
+        assertThat(page.at("/queries/0/state").asText()).isEqualTo("FINISHED");
+
+        var detail = readLocalStatus(http, port, detailPath, alice);
+        assertThat(detail.path("queryId").asText()).isEqualTo(queryId);
+        assertThat(detail.path("state").asText()).isEqualTo("FINISHED");
+        assertThat(detail.path("terminal").asBoolean()).isTrue();
+        var stages = readLocalStatus(http, port, stagesPath, alice);
+        assertThat(stages.path("queryId").asText()).isEqualTo(queryId);
+        assertThat(stages.path("queryState").asText()).isEqualTo("FINISHED");
+        assertThat(stages.path("stages").isArray()).isTrue();
+        assertThat(stages.path("stages").size()).isEqualTo(detail.path("stageCount").asInt(-1));
+
+        var hidden = readLocalStatus(http, port, listPath, bob);
+        assertThat(hidden.path("totalCount").asInt(-1)).isZero();
+        assertThat(hidden.hasNonNull("nextPageToken")).isFalse();
+        assertThat(hidden.path("queries").isArray()).isTrue();
+        assertThat(hidden.path("queries").size()).isZero();
+        assertThat(read(http, port, detailPath, bob, null).statusCode()).isEqualTo(404);
+        assertThat(read(http, port, stagesPath, bob, null).statusCode()).isEqualTo(404);
+    }
+
+    private static JsonNode readLocalStatus(HttpClient http, int port, String path, String authorization)
+            throws Exception {
+        var response = read(http, port, path, authorization, null);
+        assertThat(response.statusCode()).as("%s: %s", path, response.body()).isEqualTo(200);
+        return JsonMapperFactory.shared().readTree(response.body());
     }
 
     private static void assertReadBudget(HttpClient http, CoordinatorBootstrap owner, int ingressPort,

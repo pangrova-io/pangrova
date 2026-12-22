@@ -2,7 +2,7 @@ package org.pangrova.worker.execution;
 
 import com.google.protobuf.UnknownFieldSet;
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.execution.AiTaskLifecycle;
 import org.pangrova.protocol.v2.ExecutionCallbackContext;
 import org.pangrova.protocol.v2.OperatorBinding;
@@ -119,7 +119,7 @@ class NativeCreationRecoveryContractTest {
             var independent = (TrackingLifecycle) WorkerCallbackProviders.taskLifecycle(loader);
             var request = ActualNativeTaskFixture.valuesTaskRequest(false);
             var owner = new NativeCreationOwners().prepare(request, installed);
-            installed.registerTask(org.pangrova.protocol.task.CanonicalTaskRequests.callbackFor(request),
+            installed.registerTask(org.pangrova.protocol.catalog.CanonicalTaskRequests.callbackFor(request),
                     request.getOperatorBindingsList());
             owner.aiRegistered = true;
             NativeCreationOwners.cleanupCallbacks(owner, null);

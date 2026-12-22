@@ -1,5 +1,7 @@
 package org.pangrova.filesystem.oss.blob;
 
+import org.pangrova.filesystem.oss.client.OssStorageSettings;
+
 import java.net.URI;
 import java.time.Duration;
 import java.util.Map;
@@ -12,11 +14,11 @@ public final class OssBlobStorageSettingsParser {
     private OssBlobStorageSettingsParser() {}
 
     /** Returns validated OSS settings from the Worker function configuration. */
-    public static OssBlobStorage.Settings parse(Map<String, String> config) {
-        return new OssBlobStorage.Settings(required(config, "bucket"), required(config, "region"),
+    public static OssStorageSettings parse(Map<String, String> config) {
+        return new OssStorageSettings(required(config, "bucket"), required(config, "region"),
                 URI.create(required(config, "endpoint")),
                 config.getOrDefault("file.storage.oss.prefix", "pangrova/ai-files"),
-                new OssBlobStorage.Encryption(required(config, "sse"), config.get("file.storage.oss.kms-key-id")),
+                new OssStorageSettings.Encryption(required(config, "sse"), config.get("file.storage.oss.kms-key-id")),
                 bool(config.getOrDefault("file.storage.oss.path-style-access", "false")),
                 timeout(config, "connect-timeout-ms", CONNECT_TIMEOUT_MILLIS),
                 timeout(config, "read-timeout-ms", READ_TIMEOUT_MILLIS));

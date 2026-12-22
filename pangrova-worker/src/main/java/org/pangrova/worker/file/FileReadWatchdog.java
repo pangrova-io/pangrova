@@ -28,7 +28,9 @@ final class FileReadWatchdog implements AutoCloseable {
     private final CompletableFuture<Void> closeComplete = new CompletableFuture<>();
 
     FileReadWatchdog() {
-        this(ManagedExecutorFactory.newSingleThreadScheduledExecutor("file-read-expiry"));
+        // A provider may block while closing an expired stream. Keep one expiry lane
+        // per admitted read so its cleanup cannot delay unrelated read deadlines.
+        this(ManagedExecutorFactory.newScheduledThreadPool("file-read-expiry", DEFAULT_MAX_READS));
     }
 
     /** Takes ownership of the supplied scheduler, including its shutdown. */

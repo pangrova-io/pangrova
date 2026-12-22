@@ -126,6 +126,7 @@ public final class FeatureViewStatementService {
                 actor.user(), id.catalogName(), id.schemaName(), id.viewName());
         FeatureViewVersion version = requireVersion(id, statement.version());
         authorizeSource(actor.user(), source(version));
+        requirePersistedDefinition(validator.validate(version.definitionJson()), version);
         return store.publishFeatureView(
                 id, statement.version(), statement.expectedPublicationEpoch(),
                 actor.user().principal(), clock.instant())
@@ -146,14 +147,29 @@ public final class FeatureViewStatementService {
         authorizeSource(actor.user(), source(version));
         var definition = validator.validate(version.definitionJson());
         requirePersistedDefinition(definition, version);
-        var compiled = sourceCompiler.compile(definition.sourceQuery(),
-                sourceSession(session, definition.sourceTable()));
-        validator.validateCompiledSource(definition, compiled);
-        var source = source(version);
-        return exportService.submit(
-                version, statement.sourceSnapshot(),
-                SessionContextConverter.toConnectorSession(session, source.catalog(), source.schema()),
-                actor.user().principal(), compiled);
+        var source = definition.sourceTable();
+        var key = org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.tableKey(
+                source.catalog(), source.schema(), source.table());
+        var selected = sourceSession(session, source).withSourceSnapshots(
+                java.util.Map.of(key, snapshotId(statement.sourceSnapshot())));
+        return exportService.submit(version, statement.sourceSnapshot(),
+                SessionContextConverter.toConnectorSession(selected, source.catalog(), source.schema()),
+                actor.user().principal(), read -> {
+                    var compiled = sourceCompiler.compile(definition.sourceQuery(), selected,
+                            java.util.Map.of(source, read), java.util.Map.of());
+                    validator.validateCompiledSource(definition, compiled);
+                    return compiled;
+                });
+    }
+
+    private static long snapshotId(String token) {
+        try {
+            long id = Long.parseLong(token);
+            if (id > 0 && Long.toString(id).equals(token)) return id;
+        } catch (NumberFormatException invalidToken) {
+            throw invalid("Feature View requires a positive snapshot id");
+        }
+        throw invalid("Feature View requires a canonical positive snapshot id");
     }
 
     private static void requirePersistedDefinition(

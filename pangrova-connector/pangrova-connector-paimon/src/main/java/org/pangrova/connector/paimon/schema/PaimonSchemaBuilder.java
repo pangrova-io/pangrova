@@ -38,8 +38,12 @@ public final class PaimonSchemaBuilder {
     /**
      * Converts a column to Paimon DataType, using the parameterized type when available
      * (e.g. DECIMAL precision/scale) and falling back to the enum-based mapper.
+     *
+     * @param col the complete column declaration
+     * @param properties the selected format properties
+     * @return the SDK type for CREATE and ALTER
      */
-    private static org.apache.paimon.types.DataType toPaimonTypeWithParameterized(
+    public static org.apache.paimon.types.DataType toPaimonTypeWithParameterized(
             ConnectorTableMetadata.Column col, Map<String, String> properties) {
         if (col.parameterizedType() != null && usesDeclaredParameters(col.type())) {
             return PaimonDeclaredTypes.toPaimonType(col.parameterizedType(),

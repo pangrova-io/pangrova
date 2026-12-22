@@ -10,13 +10,15 @@ import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
+import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.query.lifecycle.QueryRegistry;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.common.client.error.ErrorDetail;
 
-import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -28,7 +30,7 @@ import java.util.Map;
  *
  * <p>Endpoints:</p>
  * <ul>
- *   <li>{@code GET /v1/query-status} — paginated list of all queries</li>
+ *   <li>{@code GET /v1/query-status} — paginated list of the caller's local queries</li>
  *   <li>{@code GET /v1/query-status/{queryId}} — detailed status for a single query</li>
  *   <li>{@code GET /v1/query-status/{queryId}/stages} — stage-level breakdown</li>
  * </ul>
@@ -37,7 +39,6 @@ import java.util.Map;
 @Produces(MediaType.APPLICATION_JSON)
 public final class QueryStatusResource {
 
-    private static final int DEFAULT_PAGE_SIZE = 50;
     private static final int MAX_PAGE_SIZE = 200;
 
     private final QueryManager queryManager;
@@ -52,34 +53,39 @@ public final class QueryStatusResource {
      * @param pageToken zero-based page offset
      * @param pageSize  number of results per page (default 50, max 200)
      * @param stateFilter optional state filter (e.g. "RUNNING", "FINISHED", "FAILED")
+     * @param requestContext supplies the submitting principal
      */
     @GET
     public Response listQueries(
             @QueryParam("pageToken") @DefaultValue("0") int pageToken,
             @QueryParam("pageSize") @DefaultValue("50") int pageSize,
-            @QueryParam("state") String stateFilter) {
+            @QueryParam("state") String stateFilter,
+            @Context ContainerRequestContext requestContext) {
 
+        if (pageToken < 0 || pageToken > QueryRegistry.MAX_PAGE_OFFSET) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(new ErrorDetail("BAD_REQUEST", null,
+                            "pageToken must be between 0 and " + QueryRegistry.MAX_PAGE_OFFSET))
+                    .build();
+        }
         int effectivePageSize = Math.max(1, Math.min(pageSize, MAX_PAGE_SIZE));
-        int offset = Math.max(0, pageToken);
+        String requestedState = stateFilter == null || stateFilter.isBlank() ? null : stateFilter;
 
-        Map<String, QueryStateMachine> allQueries = queryManager.getStateMachines();
+        String principal = AuthenticationFilter.queryPrincipal(requestContext);
+        var page = queryManager.pageStateMachines(
+                state -> state.isOwnedBy(principal)
+                        && (requestedState == null || state.getState().name().equalsIgnoreCase(requestedState)),
+                pageToken, effectivePageSize);
 
-        List<QueryInfo> filtered = allQueries.entrySet().stream()
-                .filter(entry -> stateFilter == null || stateFilter.isBlank()
-                        || entry.getValue().getState().name().equalsIgnoreCase(stateFilter))
-                .sorted(Comparator.<Map.Entry<String, QueryStateMachine>, Instant>comparing(
-                        entry -> entry.getValue().getCreatedAt()).reversed())
+        List<QueryInfo> queries = page.entries().stream()
                 .map(entry -> toQueryInfo(entry.getKey(), entry.getValue()))
                 .toList();
 
-        int totalCount = filtered.size();
-        int fromIndex = Math.min(offset, totalCount);
-        int toIndex = Math.min(fromIndex + effectivePageSize, totalCount);
-        List<QueryInfo> page = filtered.subList(fromIndex, toIndex);
+        int totalCount = page.totalMatches();
+        int nextOffset = pageToken + queries.size();
+        String nextPageToken = nextOffset < totalCount ? String.valueOf(nextOffset) : null;
 
-        String nextPageToken = toIndex < totalCount ? String.valueOf(toIndex) : null;
-
-        var result = new QueryListResponse(page, totalCount, nextPageToken);
+        var result = new QueryListResponse(queries, totalCount, nextPageToken);
         return Response.ok(result).build();
     }
 
@@ -88,13 +94,11 @@ public final class QueryStatusResource {
      */
     @GET
     @Path("/{queryId}")
-    public Response getQueryDetail(@PathParam("queryId") String queryId) {
+    public Response getQueryDetail(@PathParam("queryId") String queryId,
+            @Context ContainerRequestContext requestContext) {
         QueryStateMachine sm = queryManager.getStateMachine(queryId);
-        if (sm == null) {
-            return Response.status(Response.Status.NOT_FOUND)
-                    .entity(new ErrorDetail("NOT_FOUND", null,
-                            "Query not found: " + queryId))
-                    .build();
+        if (sm == null || !sm.isOwnedBy(AuthenticationFilter.queryPrincipal(requestContext))) {
+            return notFound();
         }
 
         QueryDetail detail = toQueryDetail(queryId, sm);
@@ -106,13 +110,11 @@ public final class QueryStatusResource {
      */
     @GET
     @Path("/{queryId}/stages")
-    public Response getQueryStages(@PathParam("queryId") String queryId) {
+    public Response getQueryStages(@PathParam("queryId") String queryId,
+            @Context ContainerRequestContext requestContext) {
         QueryStateMachine sm = queryManager.getStateMachine(queryId);
-        if (sm == null) {
-            return Response.status(Response.Status.NOT_FOUND)
-                    .entity(new ErrorDetail("NOT_FOUND", null,
-                            "Query not found: " + queryId))
-                    .build();
+        if (sm == null || !sm.isOwnedBy(AuthenticationFilter.queryPrincipal(requestContext))) {
+            return notFound();
         }
 
         Map<String, StageState> stageStates = sm.getStageStates();
@@ -126,6 +128,12 @@ public final class QueryStatusResource {
     }
 
     // --- DTO construction ---
+
+    private static Response notFound() {
+        return Response.status(Response.Status.NOT_FOUND)
+                .entity(new ErrorDetail("NOT_FOUND", null, "Query not found"))
+                .build();
+    }
 
     private static QueryInfo toQueryInfo(String queryId, QueryStateMachine sm) {
         return new QueryInfo(

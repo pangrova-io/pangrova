@@ -1,7 +1,7 @@
 package org.pangrova.testing.integration.e2e.tpch;
 
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.testing.testkit.ResultValidator;
+import org.pangrova.testing.testkit.result.ResultValidator;
 
 import java.util.List;
 import java.util.Set;

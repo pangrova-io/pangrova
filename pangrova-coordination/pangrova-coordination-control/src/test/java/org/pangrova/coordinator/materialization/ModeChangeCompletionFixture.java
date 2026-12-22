@@ -55,7 +55,10 @@ final class ModeChangeCompletionFixture {
         try {
             var actor = new QuerySession(lifetime.authority().queryId(), previous.actor().sessionProperties(),
                     previous.actor().userIdentity(), previous.actor().tenantId(), Optional.empty(),
-                    previous.actor().traceContext()).withQueryAuthority(lifetime.authority())
+                    previous.actor().traceContext(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(lifetime.authority())
                     .withInternalMaterializationExecution();
             var fixture = new AffectedKeyInsertReadFenceIntegrationTest.Fixture(previous.db(), previous.sdk(),
                     previous.registry(), previous.metadata(), actor);

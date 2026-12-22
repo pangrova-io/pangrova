@@ -13,6 +13,7 @@
  */
 package org.pangrova.planner.analysis;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.planner.exchange.DistributedAggregateSignature;
 import org.pangrova.planner.exchange.DecimalAggregateExchange;
 import org.pangrova.planner.exchange.StageAggregate;
@@ -41,7 +42,7 @@ import org.apache.calcite.rel.logical.LogicalCorrelate;
 import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
-import org.apache.calcite.rel.logical.LogicalTableFunctionScan;
+import org.pangrova.planner.extension.GenerateSeriesRelDetail;
 import org.apache.calcite.rel.logical.LogicalTableScan;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexLiteral;
@@ -59,6 +60,9 @@ import org.pangrova.planner.cost.join.PangrovaBroadcastJoin;
 import org.pangrova.planner.cost.join.BroadcastJoinConfig;
 import org.pangrova.planner.cost.join.HashJoinConfig;
 import org.pangrova.planner.cost.join.PangrovaHashJoin;
+import org.pangrova.connector.api.enums.MergeMutationMode;
+import org.pangrova.planner.substrait.MergeMutationLowering;
+import org.apache.calcite.rel.logical.LogicalTableModify;
 import org.pangrova.planner.metadata.PlanTable;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import io.substrait.proto.AggregationPhase;
@@ -78,7 +82,7 @@ import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
-import static org.pangrova.protocol.task.CanonicalTaskRequests.MAX_BUILD_KEY_COLUMNS;
+import static org.pangrova.protocol.catalog.CanonicalTaskRequests.MAX_BUILD_KEY_COLUMNS;
 
 /**
  * Splits a physical plan into self-contained producer and consumer fragments.
@@ -132,6 +136,28 @@ final class PlanFragmenter {
                 checkNotNull(terminalPurpose, "terminalPurpose must not be null"), catalogueSource, driverEstimate,
                 supportsBroadcastExchange);
         return context.fragment(root, needsRetrievalReducer);
+    }
+
+    static RelNode isolateWriteInputs(RelNode root) {
+        if (!(root instanceof TableModify modify)
+                || (modify.getOperation() != TableModify.Operation.INSERT
+                        && modify.getOperation() != TableModify.Operation.MERGE)
+                || !FragmentContext.containsDirectTableScan(modify.getInput())) {
+            return root;
+        }
+        if (FragmentContext.containsCorrelatedExecution(root)) {
+            throw new IllegalArgumentException("A file-only writer cannot own a correlated source scan");
+        }
+        // A first publication has no stable row IDs yet. Its file grant still
+        // cannot read the source of an insert-only MERGE.
+        if (modify.getOperation() == TableModify.Operation.MERGE
+                && PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS
+                && !PlanTable.requiresStableRowIdentity(modify) && !PlanTable.usesStableRowUpdate(modify)) {
+            return FragmentContext.gatherMergeInputs(modify);
+        }
+        if (modify.getOperation() != TableModify.Operation.INSERT) return root;
+        var input = FragmentContext.enforceDistribution(modify.getInput(), PangrovaDistribution.SINGLETON);
+        return modify.copy(modify.getTraitSet(), List.of(input));
     }
 
     static ShuffleType toShuffleType(RelDistribution.Type distributionType) {
@@ -196,10 +222,13 @@ final class PlanFragmenter {
             // A correlated subtree cannot be split before its outer-row
             // binding has been turned into an ordinary join condition.
             boolean correlatedExecution = containsCorrelatedExecution(root);
+            if (correlatedExecution && root instanceof TableModify modify && PlanTable.usesStableRowUpdate(modify)) {
+                throw new IllegalArgumentException("Stable row updates cannot own correlated source reads");
+            }
             liveRead = !correlatedExecution && !(root instanceof TableModify) && !needsRetrievalReducer
                     && terminalPurpose == StageTerminalPurpose.QUERY_RESULT;
             if (!correlatedExecution) {
-                root = enforceGlobalOperators(root, true);
+                root = isolateMutationReads(enforceGlobalOperators(root, true));
             }
             // A TableModify emits rows for one fenced WRITE task, even though
             // Calcite describes its logical result as a single row count. An
@@ -218,13 +247,60 @@ final class PlanFragmenter {
             return build();
         }
 
+        // Published source revisions need a READ task with its own provider lease.
+        // Keep the authorized predicates on the producer, and gather the complete
+        // rows before the single fenced writer evaluates the merge actions.
+        private static RelNode isolateMutationReads(RelNode root) {
+            if (!(root instanceof TableModify modify)) return root;
+            if (PlanTable.usesStableRowUpdate(modify)) {
+                return org.pangrova.planner.substrait.StableRowMutation.stage((LogicalTableModify) modify,
+                        source -> enforceDistribution(source, PangrovaDistribution.SINGLETON));
+            }
+            RelNode input = modify.getInput();
+            if (modify.getOperation() == TableModify.Operation.DELETE
+                    && PlanTable.deleteMutationMode(modify).selectsMatches()) {
+                // The DELETE converter discards Calcite's outer projection.
+                input = input instanceof LogicalProject project
+                        ? project.copy(project.getTraitSet(), List.of(
+                                enforceDistribution(project.getInput(), PangrovaDistribution.SINGLETON)))
+                        : enforceDistribution(input, PangrovaDistribution.SINGLETON);
+            } else if (modify.getOperation() == TableModify.Operation.MERGE
+                    && (PlanTable.mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS
+                            || PlanTable.requiresStableRowIdentity(modify))) {
+                var isolated = gatherMergeInputs(modify);
+                // An insert-only MERGE retains its native anti join. Its writer can read
+                // the exchange streams, but its output lease cannot read either table.
+                if (PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS) return isolated;
+                // Lower before allocating exchange IDs. Every branch consumes its own
+                // immutable source and target streams, including key relocation.
+                return MergeMutationLowering.stage((LogicalTableModify) isolated);
+            } else {
+                return root;
+            }
+            return modify.copy(modify.getTraitSet(), List.of(input));
+        }
+
+        private static RelNode gatherMergeInputs(TableModify modify) {
+            var project = PlanTable.originalMergeProjection(modify);
+            var join = (LogicalJoin) project.getInput();
+            var gathered = join.copy(join.getTraitSet(), List.of(
+                    enforceDistribution(join.getLeft(), PangrovaDistribution.SINGLETON),
+                    enforceDistribution(join.getRight(), PangrovaDistribution.SINGLETON)));
+            var projected = project.copy(project.getTraitSet(), List.of(gathered));
+            return modify.copy(modify.getTraitSet(), List.of(projected));
+        }
+
+        private static boolean isLateralSeries(LogicalCorrelate correlate) {
+            return GenerateSeriesRelDetail.invocation(correlate.getRight()).isPresent();
+        }
+
         private static boolean containsCorrelatedExecution(RelNode node) {
             if (node instanceof LogicalCorrelate correlate) {
                 RelNode right = correlate.getRight();
                 boolean nativeUnnest = right instanceof Uncollect
                         || right instanceof LogicalProject project
                                 && project.getInput() instanceof Uncollect;
-                if (!correlate.getRequiredColumns().isEmpty() && !nativeUnnest) {
+                if (!correlate.getRequiredColumns().isEmpty() && !nativeUnnest && !isLateralSeries(correlate)) {
                     return true;
                 }
                 while (right instanceof LogicalProject project) {
@@ -645,11 +721,7 @@ final class PlanFragmenter {
                 return false;
             }
             if (node.getInputs().isEmpty()) {
-                return node instanceof Values
-                        || node instanceof LogicalTableFunctionScan scan
-                                && scan.getCall() instanceof RexCall call
-                                && call.getOperator().getName().equalsIgnoreCase("GENERATE_SERIES")
-                                && scan.getInputs().isEmpty();
+                return node instanceof Values || GenerateSeriesRelDetail.invocation(node).isPresent();
             }
             return node.getInputs().stream()
                     .allMatch(FragmentContext::hasOnlyLocalSourceLeaves);
@@ -657,6 +729,10 @@ final class PlanFragmenter {
 
         /** A local source in a mixed stage also runs once, while exchange inputs are separate stages. */
         private static boolean containsDirectLocalSourceLeaf(RelNode node) {
+            // Correlated series is a unary operator. Only its input owns splits.
+            if (node instanceof LogicalCorrelate correlate && isLateralSeries(correlate)) {
+                return containsDirectLocalSourceLeaf(correlate.getLeft());
+            }
             if (exchangeBoundary(node) != null) {
                 return false;
             }
@@ -918,9 +994,10 @@ final class PlanFragmenter {
             return selectedRead(scan)
                     .filter(read -> read.snapshotId().isPresent() && read.handle().incrementalRange().isEmpty())
                     .flatMap(read -> read.schemaIdentity()
-                            .filter(schema -> switch (schema.tableIdentity().format()) {
-                                case "ICEBERG", "PAIMON" -> true;
-                                default -> false;
+                            .filter(schema -> {
+                                String format = schema.tableIdentity().format();
+                                return ConnectorFormat.ICEBERG.formatName().equals(format)
+                                        || ConnectorFormat.PAIMON.formatName().equals(format);
                             })
                             .stream().flatMap(schema -> schema.fields().stream())
                             .filter(field -> field.name().equals(name))

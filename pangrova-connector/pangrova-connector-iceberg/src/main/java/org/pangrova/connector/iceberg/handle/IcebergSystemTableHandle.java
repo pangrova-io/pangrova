@@ -2,6 +2,7 @@ package org.pangrova.connector.iceberg.handle;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalInt;
 
 import org.pangrova.connector.iceberg.enums.IcebergSystemTableKind;
@@ -19,12 +20,15 @@ public record IcebergSystemTableHandle(
         IcebergSystemTableKind kind,
         String tableUuid,
         String metadataLocation,
-        long metadataLength) implements ConnectorTableHandle {
+        long metadataLength,
+        Optional<String> acceptedMembership) implements ConnectorTableHandle {
 
 
     public IcebergSystemTableHandle {
         Objects.requireNonNull(baseTable, "baseTable");
         Objects.requireNonNull(kind, "kind");
+        acceptedMembership.ifPresent(digest ->
+                org.pangrova.common.crypto.Sha256Digests.requireSha256(digest, "Iceberg metadata membership"));
         if (tableUuid == null || tableUuid.isBlank()) {
             throw new IllegalArgumentException("Iceberg metadata base UUID is required");
         }
@@ -38,6 +42,11 @@ public record IcebergSystemTableHandle(
 
     public String tableName() {
         return baseTable.tableName() + "$" + kind.suffix();
+    }
+
+    public String sourceIdentity() {
+        return acceptedMembership.map(digest -> "iceberg-json:" + digest + ":" + kind.suffix())
+                .orElse(metadataLocation);
     }
 
     /** Exact public metadata schema, shared by catalog validation and split read. */

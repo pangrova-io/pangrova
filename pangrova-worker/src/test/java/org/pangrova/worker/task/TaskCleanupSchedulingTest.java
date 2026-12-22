@@ -15,7 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TaskCleanupSchedulingTest {
     @Test
     void resultDrainReleasesExactOwnerAndCancelsItsDeadline() throws Exception {
-        var tasks = new WorkerTaskRegistry(2);
+        var tasks = new WorkerTaskRegistry(2, TaskLifecycleMetrics.disabled());
         var task = finishedTask("consumed");
         tasks.register(task);
         var timer = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
@@ -44,7 +44,7 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void anUnclaimedResultStillHasAnExactDeadlineWithoutScanning() throws Exception {
-        var tasks = new WorkerTaskRegistry(2);
+        var tasks = new WorkerTaskRegistry(2, TaskLifecycleMetrics.disabled());
         var task = finishedTask("expires");
         tasks.register(task);
         var timer = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
@@ -69,9 +69,9 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void retentionEvictsOnlyTerminalOwnerAndIsIdempotent() {
-        var tasks = new WorkerTaskRegistry(256);
+        var tasks = new WorkerTaskRegistry(256, TaskLifecycleMetrics.disabled());
         var terminal = finishedTask("terminal");
-        var running = new TaskInfo("running", "other-query", null, Instant.now().minusSeconds(3600));
+        var running = new TaskInfo("running", org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request("running", "other-query", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8)), Instant.now().minusSeconds(3600));
         running.compareAndSetState(TaskState.RECEIVED, TaskState.RUNNING);
         tasks.register(terminal);
         tasks.register(running);
@@ -87,7 +87,7 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void failedReleaseRemainsOwnedWhileOtherTasksCanBeCleaned() {
-        var tasks = new WorkerTaskRegistry(256);
+        var tasks = new WorkerTaskRegistry(256, TaskLifecycleMetrics.disabled());
         var failed = finishedTask("failed-release");
         var other = finishedTask("other-release");
         tasks.register(failed);
@@ -105,9 +105,9 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void concurrentReplacementIsNeverRemovedWithRetiredAttempt() {
-        var tasks = new WorkerTaskRegistry(256);
+        var tasks = new WorkerTaskRegistry(256, TaskLifecycleMetrics.disabled());
         var old = finishedTask("attempt-key");
-        var replacement = new TaskInfo("attempt-key", "other-query", null, Instant.now());
+        var replacement = new TaskInfo("attempt-key", org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request("attempt-key", "other-query", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8)), Instant.now());
         tasks.register(old);
         assertThat(TaskCleanupScheduler.cleanupTerminalTasks(tasks, Duration.ZERO,
                 task -> {
@@ -119,7 +119,7 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void simultaneousAdmissionsRespectCapacityAndFailedRollbacksRemainReachable() throws Exception {
-        var tasks = new WorkerTaskRegistry(1);
+        var tasks = new WorkerTaskRegistry(1, TaskLifecycleMetrics.disabled());
         var ready = new CountDownLatch(2);
         var start = new CountDownLatch(1);
         var pool = Executors.newFixedThreadPool(2);
@@ -161,9 +161,9 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void drainRechecksTheExactTasksAndRejectsPublicationAfterItsSnapshot() throws Exception {
-        var tasks = new WorkerTaskRegistry(2);
-        var first = new TaskInfo("first", "query", null, Instant.now());
-        var second = new TaskInfo("second", "query", null, Instant.now());
+        var tasks = new WorkerTaskRegistry(2, TaskLifecycleMetrics.disabled());
+        var first = new TaskInfo("first", org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request("first", "query", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8)), Instant.now());
+        var second = new TaskInfo("second", org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request("second", "query", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8)), Instant.now());
         tasks.register(first);
         tasks.register(second);
         var forced = new java.util.concurrent.ConcurrentLinkedQueue<String>();
@@ -189,8 +189,106 @@ class TaskCleanupSchedulingTest {
         }
     }
 
+    @Test
+    void ordinaryCancellationFailureRetainsTheOwnerButDoesNotStopOtherLocalCleanup() {
+        var tasks = new WorkerTaskRegistry(3, TaskLifecycleMetrics.disabled());
+        var first = receivedTask("cancel-first");
+        var second = receivedTask("cancel-second");
+        var terminal = finishedTask("terminal");
+        tasks.register(first);
+        tasks.register(second);
+        tasks.register(terminal);
+        var cancellations = new java.util.ArrayList<String>();
+        var cleanup = new java.util.concurrent.atomic.AtomicInteger();
+        terminal.retainCleanupRetry(cleanup::incrementAndGet);
+        var primary = new IllegalStateException("First local cancellation failure");
+        var secondary = new IllegalStateException("Second local cancellation failure");
+        var drain = new TaskDrainExecutor(tasks, null, id -> {
+            cancellations.add(id);
+            throw cancellations.size() == 1 ? primary : secondary;
+        });
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(drain::cancelAllRunningTasks).isSameAs(primary);
+        assertThat(primary.getSuppressed()).containsExactly(secondary);
+        assertThat(cancellations).containsExactlyInAnyOrder(first.taskId(), second.taskId());
+        assertThat(cleanup).hasValue(1);
+        assertThat(tasks.get(terminal.taskId())).isNull();
+        assertThat(tasks.get(first.taskId())).isSameAs(first);
+        assertThat(tasks.get(second.taskId())).isSameAs(second);
+        assertThat(first.getState()).isEqualTo(TaskState.RECEIVED);
+        assertThat(second.getState()).isEqualTo(TaskState.RECEIVED);
+    }
+
+    @Test
+    void shutdownAttemptsEveryRetainedCleanupAndRetriesOnlyUnresolvedOwners() {
+        var manager = TaskManager.forHttpWiringOnly();
+        var called = new java.util.ArrayList<String>();
+        var initial = new IllegalStateException("first retained owner blocked");
+        var later = new IllegalStateException("second retained owner blocked");
+        try (manager) {
+            for (var id : java.util.List.of("left", "middle", "right")) {
+                var info = receivedTask(id);
+                info.retainCleanupRetry(() -> {
+                    called.add(info.taskId());
+                    if (called.size() == 1) throw initial;
+                    if (called.size() == 2) throw later;
+                    manager.tasks.remove(info);
+                });
+                manager.tasks.retainForCleanup(info);
+            }
+            org.assertj.core.api.Assertions.assertThatThrownBy(manager::close).isSameAs(initial);
+            assertThat(initial.getSuppressed()).containsExactly(later);
+            assertThat(called).containsExactlyInAnyOrder("left", "middle", "right");
+            assertThat(manager.tasks.get(called.get(2))).isNull();
+            assertThat(manager.tasks.values()).hasSize(2);
+        }
+        assertThat(called.subList(3, called.size())).containsExactlyInAnyOrder(called.get(0), called.get(1));
+        assertThat(manager.tasks.values()).isEmpty();
+    }
+
+    @Test
+    void taskSetupCannotJoinItsOwnExecutorOrDeclareAnEarlyShutdown() throws Exception {
+        try (var manager = TaskManager.forHttpWiringOnly()) {
+            var rejected = new java.util.concurrent.CompletableFuture<Throwable>();
+            try (var body = manager.admitTaskBody()) {
+                body.reserve(1);
+                manager.scheduleTaskSetup(body, () -> rejected.complete(
+                        org.assertj.core.api.Assertions.catchThrowable(manager::close)));
+            }
+            assertThat(rejected.get(5, TimeUnit.SECONDS)).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("cannot join its own owner");
+            assertThat(manager.taskAdmissions.acceptingAdmissions()).isFalse();
+        }
+    }
+
+    @Test
+    void shutdownDrainAttemptsEachOriginalTaskBeforeReportingTheFirstCancellationFailure() {
+        var tasks = new WorkerTaskRegistry(2, TaskLifecycleMetrics.disabled());
+        var first = receivedTask("drain-first");
+        var second = receivedTask("drain-second");
+        tasks.register(first);
+        tasks.register(second);
+        var cancellations = new java.util.ArrayList<String>();
+        var original = new IllegalStateException("Original owner did not confirm cancellation");
+        var drain = new TaskDrainExecutor(tasks, null, id -> {
+            cancellations.add(id);
+            if (cancellations.size() == 1) throw original;
+        });
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> drain.drainAndWait(0)).isSameAs(original);
+        assertThat(cancellations).containsExactlyInAnyOrder(first.taskId(), second.taskId());
+        assertThat(tasks.get(first.taskId())).isSameAs(first);
+        assertThat(tasks.get(second.taskId())).isSameAs(second);
+    }
+
+    private static TaskInfo receivedTask(String id) {
+        var request = org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request(
+                id, "query", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, new byte[]{1});
+        return new TaskInfo(id, request, Instant.now());
+    }
+
     private static TaskInfo finishedTask(String id) {
-        var info = new TaskInfo(id, "query", null, Instant.now());
+        var info = new TaskInfo(id, org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request(id, "query", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8)), Instant.now());
         assertThat(info.compareAndSetState(TaskState.RECEIVED, TaskState.RUNNING)).isTrue();
         assertThat(info.compareAndSetState(TaskState.RUNNING, TaskState.FINISHED)).isTrue();
         return info;

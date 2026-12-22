@@ -146,4 +146,30 @@ the bound is insufficient, the task reports an error rather than returning a
 short or silently substituted result. Size this bound for the workload and
 verify Recall and latency on the intended data distribution.
 
+## Checking vector recall
+
+For a versioned S3 index, deploy the signed index output and read roles. Give
+the reader access to the exact object versions in the index prefix. Before
+measuring recall, confirm that the query uses the published generation and
+that its source snapshot matches the baseline scan.
+
+To reproduce the small correctness check, use 1,000 stored 16-dimensional
+FLOAT32 vectors, L2 distance and `search_list_size = 1000`. Read the coordinates
+back over JDBC. Use four midpoints between distinct rows as queries, discarding
+queries with a tie across ranks 20 and 21. For each query, compute the exact
+top 20 independently from the returned coordinates. Divide the count of shared
+row IDs by 20 and compare each result with the recall threshold on the issued
+Worker task. Repeat with the predicate applied to the baseline population.
+
+To compare HNSW and IVF-PQ, build one generation at a time against the same
+snapshot. For the 1,000-row check, use ten batches of 100 rows. Set
+`ef_search` to 100 for HNSW. For IVF-PQ, use four coarse clusters, four probes,
+eight sub-vectors and eight bits per code. Check the issued algorithm,
+generation, snapshot and manifest digest for each query. Verify distances
+against the original FLOAT32 coordinates after rescoring. After dropping
+each index, repeat a query and check that the exact scan returns all 20
+expected IDs without an index binding.
+
+A larger corpus or a lower exploration budget needs its own measurement.
+
 **See Also:** [Vector Search](../sql-reference/functions/vector-search.md) for the full query-side guide, [Vector Functions](../sql-reference/functions/vector.md), [Indexing Architecture](../architecture/indexing.md) for the design

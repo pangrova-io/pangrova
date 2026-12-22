@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 
@@ -91,6 +92,21 @@ final class IcebergRetainedSnapshotClosure {
      */
     static Evidence verify(Selection expected, IcebergOriginalFileIO io) throws IOException {
         return verify(expected, io, ignored -> {}, ignored -> {});
+    }
+
+    /** A bounded external read-only roster must contain exactly the objects named by the selected snapshot. */
+    static Evidence verifyExactRoster(Selection expected, IcebergOriginalFileIO io, Set<String> originalUris)
+            throws IOException {
+        var remaining = new HashSet<>(Set.copyOf(originalUris));
+        var evidence = verify(expected, io, member -> {
+            if (!remaining.remove(member.uri())) {
+                throw new IllegalArgumentException("Unexpected or duplicate member in external Iceberg read roster");
+            }
+        }, ignored -> {});
+        if (!remaining.isEmpty()) {
+            throw new IllegalArgumentException("External Iceberg read roster includes unreferenced members");
+        }
+        return evidence;
     }
 
     /** The same SDK traversal, with bounded caller-owned logical selection and live-leaf evidence. */

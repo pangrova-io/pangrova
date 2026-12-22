@@ -8,6 +8,7 @@ import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.source.SourceWinnerWireShape;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.PrepareDistributedWriteResult;
@@ -49,6 +50,7 @@ public final class SourcePreparationReceipt {
                 .anyMatch(object -> !object.getUnknownFields().asMap().isEmpty())) {
             throw new IllegalArgumentException("Unknown source object page fields");
         }
+        page.getObjectsList().forEach(SourceWinnerWireShape::requireLegacy);
         requireSha256(page.getSha256());
         var objects = new SourceObjectPage(page.getPageIndex(), page.getAfterPath(),
                 page.getObjectsList().stream().map(object -> new SourceObjectPage.ObjectReference(

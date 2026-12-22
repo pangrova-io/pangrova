@@ -68,4 +68,24 @@ class QueryStateMachineAuditTest {
     void suppliedUnknownPrincipalIsNotRewrittenAsAnAnonymousIdentity() {
         assertThat(new QueryStateMachine(true, (String) null).getAuditPrincipal()).isNull();
     }
+
+    @Test
+    void queuedTimeIsMeasuredOnceAndAbsentBeforeExecution() throws Exception {
+        var state = new QueryStateMachine();
+        assertThat(state.queuedTimeMs())
+                .as("a query that never reached RUNNING has no waited interval to report")
+                .isNull();
+
+        Thread.sleep(5);
+        assertThat(state.tryTransition(QueryState.PLANNING)).isTrue();
+        assertThat(state.tryTransition(QueryState.SCHEDULING)).isTrue();
+        assertThat(state.tryTransition(QueryState.RUNNING)).isTrue();
+        Long waited = state.queuedTimeMs();
+        assertThat(waited).isNotNull();
+        assertThat(waited).isGreaterThanOrEqualTo(5L);
+
+        state.tryTransition(QueryState.FINISHING);
+        state.tryTransition(QueryState.FINISHED);
+        assertThat(state.queuedTimeMs()).isEqualTo(waited);
+    }
 }

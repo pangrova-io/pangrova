@@ -179,8 +179,24 @@ class RetrievalTopKPlanBinderTest {
         BoundExecutionPlan bound = RetrievalTopKPlanBinder.bindExecution(
                 bm25Plan().toByteArray(), List.of(binding), "query-bm25-stage-0");
 
-        Rel root = Plan.parseFrom(bound.planBytes()).getRelations(0)
-                .getRoot().getInput();
+        var plan = Plan.parseFrom(bound.planBytes());
+        FullTextRetrievalMarkers.requireResolved(bound.planBytes());
+        assertThat(plan.getExtensionsList()).containsExactly(bm25Plan().getExtensions(1));
+        var stale = plan.toBuilder().addExtensions(bm25Plan().getExtensions(0)).build();
+        assertThatThrownBy(() -> FullTextRetrievalMarkers.requireResolved(stale.toByteArray()))
+                .hasMessageContaining("Unresolved full-text retrieval marker declaration");
+        // The same anchor can also appear outside the bound Sort/Fetch. It must fail
+        // before declaration removal, even though the primary retrieval is complete.
+        var original = bm25Plan().getRelations(0).getRoot().getInput();
+        var remaining = original.getFetch().getInput().getSort().getInput();
+        var extraRoot = bm25Plan().getRelations(0).toBuilder();
+        extraRoot.getRootBuilder().setInput(remaining);
+        var unresolved = bm25Plan().toBuilder().addRelations(extraRoot).build();
+        assertThatThrownBy(() -> RetrievalTopKPlanBinder.bindExecution(
+                unresolved.toByteArray(), List.of(binding), "query-bm25-stage-0"))
+                .hasMessageContaining("Unresolved full-text retrieval marker");
+
+        Rel root = plan.getRelations(0).getRoot().getInput();
         Rel input = root.getExtensionSingle().getInput();
         assertThat(input.hasProject()).isTrue();
         assertThat(input.getProject().getExpressions(1).hasCast()).isTrue();

@@ -18,21 +18,35 @@ public final class HttpClientFactory {
 
     /** Creates a ManagedHttpClient with the given configuration. */
     public static ManagedHttpClient create(HttpClientConfig config) {
+        return create(config, null);
+    }
+
+    /** Explicit per-service TLS trust, retaining the same direct internal transport and managed owner. */
+    public static ManagedHttpClient create(HttpClientConfig config, javax.net.ssl.SSLContext tls) {
         int poolSize = Math.min(config.maxConnections(), Runtime.getRuntime().availableProcessors());
         String threadPrefix = config.name() + "-http-client";
         AtomicInteger counter = new AtomicInteger(0);
+        // The transport owns its lazy executor threads, not the thread that first
+        // submits a request or the independently managed connector's SDK scope.
+        ClassLoader owner = Thread.currentThread().getContextClassLoader();
         ExecutorService executor = Executors.newFixedThreadPool(poolSize, r -> {
             Thread t = new Thread(r, threadPrefix + "-" + counter.getAndIncrement());
+            t.setContextClassLoader(owner);
             t.setDaemon(true);
             return t;
         });
-        HttpClient client = HttpClient.newBuilder()
+        var builder = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(config.connectTimeout())
                 .executor(executor)
-                .proxy(ProxySelector.of(null))
-                .build();
-        return new ManagedHttpClient(client, executor);
+                .proxy(ProxySelector.of(null));
+        try {
+            if (tls != null) builder.sslContext(tls);
+            return new ManagedHttpClient(builder.build(), executor);
+        } catch (RuntimeException | Error failure) {
+            executor.shutdown();
+            throw failure;
+        }
     }
 
     /** Creates a ManagedHttpClient with default configuration (64 connections, 5s connect, 30s request). */

@@ -9,7 +9,6 @@ import org.pangrova.query.api.enums.StageState;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 
-
 import com.google.protobuf.CodedOutputStream;
 import io.substrait.proto.ExchangeRel;
 import io.substrait.proto.NamedStruct;
@@ -93,7 +92,11 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
@@ -347,9 +350,9 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         var leased = stages.preparePartitions(claims, prepared -> prepared.lease());
         assertThat(leased).extracting(GenerationLease::partitionId)
                 .containsExactlyElementsOf(claims.stream().map(GenerationStageExecutionStore.PartitionClaim::partitionId).toList());
-        assertThat(leased).allSatisfy(lease -> {
-            assertThat(lease.attemptId()).isZero();
-            assertThat(lease.executionAnchor()).isEqualTo(owner);
+        assertThat(leased).allSatisfy(claimedLease -> {
+            assertThat(claimedLease.attemptId()).isZero();
+            assertThat(claimedLease.executionAnchor()).isEqualTo(owner);
         });
         assertThat(exchangeReads().combined() - exchangeBefore).as("locked exchange evidence reads").isOne();
         assertThat(executionRouteReads() - authorityBefore).as("execution authority reads").isOne();
@@ -410,6 +413,13 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         assertThat(executionRouteReads() - before).as("authority reads for the whole cohort").isOne();
         assertThat(prepared).extracting(value -> value.lease().partitionId())
                 .containsExactlyElementsOf(java.util.stream.IntStream.range(0, window).boxed().toList());
+        assertThat(prepared).allSatisfy(value -> {
+            var grant = value.request().taskRequest().getResourceGrant();
+            assertThat(grant.getShuffleBufferBytes()).isPositive();
+            assertThat(grant.getNativeMemoryBytes()).isPositive();
+            assertThat(grant.getNativeMemoryBytes() + grant.getShuffleBufferBytes())
+                    .isEqualTo(placementSpec.maxMemoryBytes());
+        });
         var workersByPartition = new java.util.ArrayList<String>();
         workersByPartition.add(preferred.workerId());
         workersByPartition.addAll(java.util.Collections.nCopies(window - 1, alternate.workerId()));
@@ -537,7 +547,7 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         })).isSameAs(failure);
 
         assertThat(stages.preparePartitions(claims.subList(0, 3), prepared -> prepared.lease()))
-                .hasSize(3).allSatisfy(lease -> assertThat(lease.attemptId()).isZero());
+                .hasSize(3).allSatisfy(claimedLease -> assertThat(claimedLease.attemptId()).isZero());
     }
 
     @Test
@@ -631,6 +641,73 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
                 return rows.getLong(1);
             }
         }
+    }
+
+    @Test
+    void aRevokedGraphCancelsOnlyUnfinishedWorkAndKeepsOriginalEvidence() throws Exception {
+        byte[] winner = originalWire(request);
+        assertThat(receiver.onTaskStatus(status(request, winner))).isTrue();
+        var original = stages.prepareExecution(KEY, anchor).exchanges().get(0).registration();
+        var revoked = revokeSourceSelect();
+
+        assertThat(stages.cancelRevokedExecution(KEY, anchor, Instant.now())).isTrue();
+        assertThat(stages.cancelRevokedExecution(KEY, anchor, Instant.now())).isFalse();
+        var job = builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow();
+        assertThat(job.state()).isEqualTo(GenerationJobState.CANCELLED);
+        assertThat(job.completedPages()).isOne();
+        assertStoredReport(winner);
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                SELECT p.state, j.failure_reason FROM artifact_build_jobs j
+                JOIN artifact_build_pages p USING (tenant_id, job_id)
+                WHERE j.tenant_id=? AND j.job_id=? AND p.page_id='terminal-0'
+                """)) {
+            statement.setString(1, KEY.tenantId());
+            statement.setString(2, KEY.jobId());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("CANCELLED");
+                assertThat(rows.getString(2)).isNotBlank();
+            }
+        }
+        new JdbcGrantStore(dataSource).addGrant(revoked);
+        var exchanges = ModelAuthorityFixtures.artifacts().exchanges(dataSource);
+        assertThat(exchanges.load(KEY, GenerationExecutionOwner.from(anchor)).get(0).registration())
+                .isEqualTo(original);
+    }
+
+    @Test
+    void aRegrantBeforeSettlementPreservesTheCurrentIssuedAttempt() throws Exception {
+        var revoked = revokeSourceSelect();
+        new JdbcGrantStore(dataSource).addGrant(revoked);
+        assertThat(stages.cancelRevokedExecution(KEY, anchor, Instant.now())).isFalse();
+        assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state())
+                .isEqualTo(GenerationJobState.RUNNING);
+        assertThat(receiver.onTaskStatus(status(request, originalWire(request)))).isTrue();
+        assertThat(committedAtStageFinish).isTrue();
+    }
+
+    @Test
+    void aLateDenialCannotCancelAfterAnExactOwnerTransfer() {
+        revokeSourceSelect();
+        var replacement = executions.takeOwnership(KEY.tenantId(), KEY.jobId(), "replacement-coordinator", 9);
+        assertThatThrownBy(() -> stages.cancelRevokedExecution(KEY, anchor, Instant.now()))
+                .isInstanceOf(GenerationExecutionOwnerLostException.class);
+        assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state())
+                .isEqualTo(GenerationJobState.RUNNING);
+        assertThat(stages.cancelRevokedExecution(KEY, replacement, Instant.now())).isTrue();
+        assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state())
+                .isEqualTo(GenerationJobState.CANCELLED);
+    }
+
+    private PrivilegeGrant revokeSourceSelect() {
+        var grants = new JdbcGrantStore(dataSource);
+        var grant = grants.listGrantsForRoles(Set.of("artifact_builder")).stream()
+                .filter(permission -> permission.privilege() == Privilege.SELECT
+                        && permission.coversTable("lake", "raw", "items")).findFirst().orElseThrow();
+        assertThat(grants.revokeGrant(grant.id())).isTrue();
+        assertThatThrownBy(() -> stages.prepareExecution(KEY, anchor))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        return grant;
     }
 
     @Test
@@ -775,9 +852,14 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         return new DurableStageRuntime(stages.prepareExecution(key, current), new DurableStageRuntime.Dependencies(
                 stages, workers,
                 new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.empty()), () -> 9, Duration.ofMinutes(2),
+                (task, issued) -> { throw new AssertionError("Winner replay must not issue a Worker"); },
                 (task, acknowledgement) -> { throw new AssertionError("Winner replay must not dispatch a Worker"); },
                 ModelAuthorityFixtures.artifacts().exchanges(dataSource),
-                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(), tracker::placementLoad));
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(), tracker::placementLoad,
+                new org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation(
+                        ignored -> {}, java.time.Clock.systemUTC(), (job, candidates) -> {
+                            throw new AssertionError("This fixture has no retained receipt candidates");
+                        })));
     }
 
     private void registerTask(SubmitTaskRequest submitted) {
