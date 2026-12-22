@@ -329,21 +329,20 @@ coexist in one Cargo graph. The historical codec preserves the original FlatBuff
 table write order, defaults and dictionary IDs. Existing production fingerprint calls
 use that codec; the Native archive provenance also includes its source and manifest.
 
-Reproduce independent exact-wire and modern ABI checks with the pinned Rust toolchain:
+Reproduce the persisted V1 schema corpus and the modern Arrow C Data checks
+from the repository root with the pinned Rust toolchain:
 
 ```sh
-cd pangrova-lance
-cargo test --locked --manifest-path schema-fence/Cargo.toml
-cargo test --locked --manifest-path pangrova-lance/Cargo.toml --no-default-features --features arrow-fence
+(
+  cd pangrova-lance
+  cargo test --locked --no-default-features --features qualification arrow_fence_v3_tests::
+)
 ```
 
-These three commands also run in the Native build before compilation. The first
-checks exact IPC bytes against official Arrow 53 for legacy-encodable types,
-nested schemas, and dictionary IDs. The second preserves the separately pinned
-Arrow 58.4.0 V2 oracle. The last uses the Arrow 59.3.3 array/schema/IPC cohort
-from the official Lance 15.0.0 release lock and checks both C Data ownership
-and the distinct V3 identity. Each modern graph has exactly one Arrow array
-engine; the historical V1 model remains schema-only.
+The qualification suite checks the V1 digests recorded with Arrow 53 against
+the current Arrow 59.3.3 cohort, along with the separate V3 identity and C
+Data ownership. It runs in the one Lance crate; no separate schema-fence
+Cargo manifest or older Arrow array engine is needed.
 
 The old codec is a compatibility contract, **not** a new Blob-v2 fingerprint.
 Modern semantic schema extensions and new types require an explicit versioned schema
@@ -420,9 +419,10 @@ publication, retention and reclamation continue under existing metadata authorit
 Run the isolated actual modern catalog proof before building the complete runtime:
 
 ```sh
-cd pangrova-lance
-CARGO_BUILD_JOBS=1 cargo test --locked \
-  --manifest-path pangrova-lance/Cargo.toml --features catalog
+(
+  cd pangrova-lance
+  CARGO_BUILD_JOBS=1 cargo test --locked --features catalog
+)
 ```
 
 Then generate the existing independent fixture corpus and run the physical,
@@ -460,10 +460,11 @@ truncation or payload allocation, and preservation of response extensions.
 Run the independent Object Store and catalog SDK tests:
 
 ```sh
-cd pangrova-lance
-cargo test --locked --manifest-path pangrova-lance/Cargo.toml
-# Requires the pinned protoc and its well-known-type include directory.
-CARGO_BUILD_JOBS=1 cargo test --locked --manifest-path pangrova-lance/Cargo.toml --features catalog
+(
+  cd pangrova-lance
+  cargo test --locked
+  CARGO_BUILD_JOBS=1 cargo test --locked --features catalog
+)
 ```
 
 The catalog feature uses the exact official Lance 15.0.0 table/file SDK, without

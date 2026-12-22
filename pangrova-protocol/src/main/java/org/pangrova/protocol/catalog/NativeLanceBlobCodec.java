@@ -33,7 +33,7 @@ public final class NativeLanceBlobCodec {
     public static final int MAX_RANGE_BYTES = 4 * 1024 * 1024;
     /** Original private retained media envelope; not a public whole-object limit. */
     public static final long MAX_RETAINED_INPUT_BYTES = 64L * 1024 * 1024 - 64 * 1024;
-    // Mirror of the Native joined-read admission bound in lance-ffi/src/modern_blob_ffi.rs. Raising one
+    // Mirror of the Native joined-read admission bound in pangrova-lance/src/modern_blob_ffi.rs. Raising one
     // side without the other admits a cell here that the Worker can only reject after its round trip.
     public static final int MAX_DESCRIPTOR_OBJECTS = 3;
 

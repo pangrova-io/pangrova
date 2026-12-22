@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -98,6 +100,26 @@ class LanceCiScopeTest(unittest.TestCase):
                 for gate in ("lance_sdk", "runtime", "native", "python_sdk"):
                     self.assertEqual(outputs[gate], "true", gate)
                 self.assertEqual(len(json.loads(outputs["native_matrix"])), 3)
+
+    def test_linked_probes_can_find_project_headers_from_ci_search_roots(self):
+        workflow = WORKFLOW.read_text()
+        fixture = ROOT / "pangrova-lance/sdk-tests/modern-catalog"
+        compiler = '"${CXX:-c++}"'
+        for probe in ("modern_managed_abi_probe.cc", "modern_write_abi_probe.cc",
+                      "modern_schema_evolution_abi_probe.cc"):
+            with self.subTest(probe=probe):
+                before = workflow.split(f'"$fixture/{probe}"', 1)[0]
+                self.assertLess(len(before), len(workflow), f"missing linked CI probe {probe}")
+                command = shlex.split(before.rsplit(compiler, 1)[1].replace(chr(92) + "\n", " "))
+                roots = [fixture]
+                for index, arg in enumerate(command[:-1]):
+                    if arg == "-I" and not command[index + 1].startswith("$"):
+                        roots.append(ROOT / command[index + 1])
+                includes = re.findall(r'^#include "([^"]+)"', (fixture / probe).read_text(), re.MULTILINE)
+                self.assertIn("lance_c_ffi.h", includes)
+                for name in includes:
+                    self.assertTrue(any((root / name).is_file() for root in roots),
+                                    f"{probe}: CI cannot resolve project header {name}")
 
     def test_only_reusable_call_and_matching_verified_checkout_can_run_the_probes(self):
         workflow = WORKFLOW.read_text()
