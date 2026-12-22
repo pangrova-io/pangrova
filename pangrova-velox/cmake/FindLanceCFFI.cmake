@@ -2,7 +2,7 @@
 # FindLanceCFFI.cmake — Require the pinned Lance Rust C ABI artifact.
 #
 # There is intentionally one artifact per build:
-#   * repository builds consume lance-ffi/target/<host>/release; or
+#   * repository builds consume pangrova-lance/target/<host>/release; or
 #   * packaged builds set LANCE_FFI_PREFIX to an install tree with lib/include.
 #
 # Debug archives, Cargo's unqualified target/release directory, and ambient
@@ -10,7 +10,7 @@
 # Lance implementation than the one its headers describe.
 # ==============================================================================
 
-set(_LANCE_FFI_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lance-ffi")
+set(_LANCE_FFI_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pangrova-lance")
 
 if(APPLE AND (CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64" OR
               CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64"))
@@ -33,25 +33,32 @@ if(LANCE_FFI_PREFIX)
   set(_LANCE_C_FFI_LIB_PATH
     "${LANCE_FFI_PREFIX}/lib/liblance_c_ffi.a")
   set(_LANCE_C_FFI_INCLUDE_PATH "${LANCE_FFI_PREFIX}/include")
+  set(_LANCE_FS_INCLUDE_PATH "${_LANCE_C_FFI_INCLUDE_PATH}")
 else()
   set(_LANCE_C_FFI_LIB_PATH
     "${_LANCE_FFI_SOURCE_DIR}/target/${_LANCE_TARGET}/release/liblance_c_ffi.a")
   set(_LANCE_C_FFI_INCLUDE_PATH "${_LANCE_FFI_SOURCE_DIR}/include")
+  set(_LANCE_FS_INCLUDE_PATH
+    "${CMAKE_CURRENT_SOURCE_DIR}/../pangrova-filesystem/pangrova-filesystem-native/include")
 endif()
 
 if(NOT EXISTS "${_LANCE_C_FFI_LIB_PATH}")
   message(FATAL_ERROR
     "Required pinned Lance C FFI Release archive is missing: ${_LANCE_C_FFI_LIB_PATH}. "
-    "Run pangrova-velox/bin/build-lance-ffi.sh before configuring CMake.")
+    "Run pangrova-lance/bin/build-lance-ffi.sh before configuring CMake.")
 endif()
 if(NOT EXISTS "${_LANCE_C_FFI_INCLUDE_PATH}/lance_c_ffi.h")
   message(FATAL_ERROR
     "Required Lance C FFI header is missing: ${_LANCE_C_FFI_INCLUDE_PATH}/lance_c_ffi.h")
 endif()
 
+if(NOT EXISTS "${_LANCE_FS_INCLUDE_PATH}/pangrova_fs_ffi.h")
+  message(FATAL_ERROR "Required Native filesystem C FFI header is missing: ${_LANCE_FS_INCLUDE_PATH}/pangrova_fs_ffi.h")
+endif()
+
 find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
 set(_LANCE_PROVENANCE_COMMAND
-  "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/bin/lance-ffi-provenance.py" verify
+  "${Python3_EXECUTABLE}" "${_LANCE_FFI_SOURCE_DIR}/bin/lance-ffi-provenance.py" verify
   --root "${CMAKE_CURRENT_SOURCE_DIR}/.."
   --archive "${_LANCE_C_FFI_LIB_PATH}"
   --header "${_LANCE_C_FFI_INCLUDE_PATH}/lance_c_ffi.h"
@@ -70,7 +77,7 @@ add_library(lance_c_ffi STATIC IMPORTED)
 add_dependencies(lance_c_ffi lance_c_ffi_provenance)
 set_target_properties(lance_c_ffi PROPERTIES
   IMPORTED_LOCATION "${_LANCE_C_FFI_LIB_PATH}"
-  INTERFACE_INCLUDE_DIRECTORIES "${_LANCE_C_FFI_INCLUDE_PATH}"
+  INTERFACE_INCLUDE_DIRECTORIES "${_LANCE_C_FFI_INCLUDE_PATH};${_LANCE_FS_INCLUDE_PATH}"
 )
 
 # Rust static libraries require these platform libraries at the final link.

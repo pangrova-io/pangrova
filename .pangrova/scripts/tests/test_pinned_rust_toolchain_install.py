@@ -11,7 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / ".github/actions/setup-native-build/install-pinned-rust-toolchain.py"
-MANIFEST = ROOT / "pangrova-velox/lance-ffi/rust-toolchain.toml"
+MANIFEST = ROOT / "pangrova-lance/rust-toolchain.toml"
 PIN = tomllib.loads(MANIFEST.read_text())["toolchain"]
 CHANNEL = PIN["channel"]
 TARGETS = PIN["targets"]

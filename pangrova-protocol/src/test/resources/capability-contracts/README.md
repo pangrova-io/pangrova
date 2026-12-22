@@ -498,7 +498,7 @@ The rebound bytes were checked against the actual exporter rather than against
 reasoning. Rebuilding every Native product from this checkout:
 
 ```bash
-./pangrova-velox/bin/build-lance-ffi.sh
+./pangrova-lance/bin/build-lance-ffi.sh
 cmake --build pangrova-velox/build --target pangrova_native
 cmake --build pangrova-velox/build --target pangrova_function_export
 ./pangrova-velox/build/pangrova_function_export --catalogue > /tmp/raw.bin

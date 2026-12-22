@@ -63,8 +63,8 @@ def needs_website(paths):
 def needs_lance_sdk(paths):
     """Keep the official SDK and ABI probes on their production and gate inputs."""
     for name in paths:
-        if name.startswith(("pangrova-velox/lance-ffi/",
-                            "pangrova-velox/filesystem-transport/",
+        if name.startswith(("pangrova-lance/",
+                            "pangrova-filesystem/pangrova-filesystem-native/",
                             "pangrova-protocol/src/main/proto/",
                             "pangrova-protocol/src/main/proto-imports/",
                             ".pangrova/scripts/proto-descriptors/",
@@ -74,8 +74,6 @@ def needs_lance_sdk(paths):
                     "pangrova-velox/src/lance/LanceOrdinaryFileStage.h",
                     "pangrova-velox/src/engine/columnar/FixedVectorArrayProjection.h",
                     "pangrova-velox/src/engine/memory/ArrowBufferOwnership.h",
-                    "pangrova-velox/bin/build-lance-ffi.sh",
-                    "pangrova-velox/bin/lance-ffi-provenance.py",
                     ".pangrova/scripts/proto-descriptor-diff.sh",
                     ".pangrova/scripts/ProtoDescriptorManifest.java",
                     ".github/actions/setup-native-build/install-pinned-rust-toolchain.py",
@@ -143,7 +141,8 @@ def needs_native_checks(paths):
             continue
         if name.endswith(('/ActualNativeCatalogue.java', '/ActualNativeCatalogueTest.java')):
             return True
-        if name.startswith(('pangrova-worker/', 'pangrova-velox/',
+        if name.startswith(('pangrova-worker/', 'pangrova-velox/', 'pangrova-lance/',
+                            'pangrova-filesystem/pangrova-filesystem-native/',
                             'pangrova-native-bundle/', 'pangrova-protocol/')):
             return True
         # Other Java leaves do not own JNI. Production-image E2E still verifies

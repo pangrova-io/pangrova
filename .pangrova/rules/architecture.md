@@ -156,7 +156,7 @@ Protocol sources are generated from `pangrova-protocol`.
 | `pangrova_native_index_objects` | `indexing/` | Bloom/hint pruning, BM25 and retrieval fusion |
 | `pangrova_native_vector_objects` | `vector/` | Distance functions and ANN indexes (HNSW, IVF-PQ, DiskANN) |
 | `pangrova_native_udf_objects` | `udf/` | Native UDF registry and JVM scalar callbacks |
-| `pangrova_native_lance_objects` | `lance/` | Lance batch reader/writer over `lance-ffi/` |
+| `pangrova_native_lance_objects` | `lance/` | Lance batch reader/writer over the `pangrova-lance/` C ABI |
 | `pangrova_native_spatial_objects` | `spatial/` | Spatial vector functions and their registration |
 
 ### Native Dependency Rules

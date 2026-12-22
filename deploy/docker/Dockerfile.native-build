@@ -175,19 +175,17 @@ ENV RUSTUP_TOOLCHAIN=1.98.1
 # The FFI seal must inspect bitcode with llvm-nm from this exact compiler.
 RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update --component llvm-tools-preview
 WORKDIR /workspace/pangrova-velox
-COPY pangrova-velox/bin/build-lance-ffi.sh /workspace/pangrova-velox/bin/build-lance-ffi.sh
-COPY pangrova-velox/bin/lance-ffi-provenance.py /workspace/pangrova-velox/bin/
-COPY pangrova-velox/lance-ffi/ /workspace/pangrova-velox/lance-ffi/
-COPY pangrova-velox/filesystem-transport/ /workspace/pangrova-velox/filesystem-transport/
+COPY pangrova-lance/ /workspace/pangrova-lance/
+COPY pangrova-filesystem/pangrova-filesystem-native/ /workspace/pangrova-filesystem/pangrova-filesystem-native/
 COPY pangrova-protocol/src/main/proto/ /workspace/pangrova-protocol/src/main/proto/
 COPY pangrova-protocol/src/main/proto-imports/ /workspace/pangrova-protocol/src/main/proto-imports/
 COPY .pangrova/scripts/proto-descriptors/ /workspace/.pangrova/scripts/proto-descriptors/
 RUN awk -F '"' '/^channel = / { if ($2 == ENVIRON["RUSTUP_TOOLCHAIN"]) found=1 } END { exit !found }' \
-    lance-ffi/rust-toolchain.toml
+    /workspace/pangrova-lance/rust-toolchain.toml
 RUN bash -c 'source /opt/pangrova-production/env.sh \
     && export PROTOC="$PANGROVA_DEPS_PREFIX/bin/protoc" \
     && export PROTOC_INCLUDE="$PANGROVA_DEPS_PREFIX/include" \
-    && ./bin/build-lance-ffi.sh'
+    && /workspace/pangrova-lance/bin/build-lance-ffi.sh'
 COPY deploy/docker/build-static-curl.sh /workspace/build-static-curl.sh
 RUN bash /workspace/build-static-curl.sh
 COPY deploy/docker/build-static-libunwind.sh /workspace/build-static-libunwind.sh

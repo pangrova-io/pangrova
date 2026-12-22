@@ -74,6 +74,22 @@ class DockerNativeBootstrapTest(unittest.TestCase):
             self.assertNotIn(f"{module}/**", rules)
             self.assertFalse(any(line.startswith(f"!{module}/") for line in rules))
 
+    def test_native_and_release_contexts_stage_both_rust_source_owners(self):
+        release = (ROOT / "deploy/docker/Dockerfile").read_text()
+        rust_owners = ("pangrova-lance", "pangrova-filesystem/pangrova-filesystem-native")
+        for source in rust_owners:
+            with self.subTest(source=source):
+                native_copy = f"COPY {source}/ /workspace/{source}/"
+                self.assertIn(native_copy, self.instructions)
+                self.assertLess(self.instructions.index(native_copy),
+                                next(index for index, line in enumerate(self.instructions)
+                                     if line.startswith("RUN ") and "build-lance-ffi.sh" in line))
+                self.assertIn(f"COPY {source}/ /expected/{source}/", release.splitlines())
+        verifier = (ROOT / "deploy/docker/verify-native-source.sh").read_text()
+        for path in ("pangrova-lance/include", "pangrova-lance/Cargo.lock",
+                     "pangrova-filesystem/pangrova-filesystem-native/include"):
+            self.assertIn(path, verifier)
+
     def test_copy_source_patterns_require_an_existing_match(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

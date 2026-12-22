@@ -34,7 +34,7 @@ catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "de
 
 [dependencies]
 object_store = { version = "=0.14.2", features = ["aws"], optional = true }
-pangrova-native-filesystem = { path = "../filesystem-transport", optional = true }
+pangrova-native-filesystem = { path = "../pangrova-filesystem/pangrova-filesystem-native", optional = true }
 bytes = { version = "1", optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"], optional = true }

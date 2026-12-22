@@ -7,6 +7,7 @@ case "$(uname -s)" in Linux) ;; *) echo "Linux is required (ru_maxrss units and 
 mkdir -p "$cache"
 cache=$(cd -- "$cache" && pwd)
 worker=$(cd -- "$here/../.." && pwd)
+root="$(cd -- "$worker/.." && pwd)"
 # Exercise the production shared owner without SDK or protobuf dependencies.
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \
     "$here/lease_open.cc" "$worker/src/engine/resource/TaskObjectReadBudget.cpp" \
@@ -119,11 +120,14 @@ if [[ -n "${PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS:-}" ]]; then
         echo "Joined-owner link arguments require an absolute output path" >&2
         exit 2
     fi
-    "${CXX:-c++}" "${cxx_flags[@]}" -I"$worker/lance-ffi/include" \
+    "${CXX:-c++}" "${cxx_flags[@]}" -I"$root/pangrova-lance/include" \
+        -I"$root/pangrova-filesystem/pangrova-filesystem-native/include" \
         -c "$here/joined_owner.cc" -o "$generated/joined_owner.o"
-    "${CXX:-c++}" "${cxx_flags[@]}" -I"$worker/lance-ffi/include" \
+    "${CXX:-c++}" "${cxx_flags[@]}" -I"$root/pangrova-lance/include" \
+        -I"$root/pangrova-filesystem/pangrova-filesystem-native/include" \
         -c "$here/selected_owner.cc" -o "$generated/selected_owner.o"
-    "${CXX:-c++}" "${cxx_flags[@]}" -I"$worker/lance-ffi/include" \
+    "${CXX:-c++}" "${cxx_flags[@]}" -I"$root/pangrova-lance/include" \
+        -I"$root/pangrova-filesystem/pangrova-filesystem-native/include" \
         -c "$worker/src/engine/resource/s3/S3ScopedVersionReader.cpp" -o "$generated/selected_s3_reader.o"
     archive="$cache/libpangrova_joined_owner_fixture.a"
     "${AR:-ar}" rcs "$generated/libpangrova_joined_owner_fixture.a" \

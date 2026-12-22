@@ -1056,10 +1056,10 @@ def system_panorama() -> None:
     pband(body, MX, ly + 6, CWD, 136, "NON-MAVEN COMPONENTS", "#0F172A", "#F8FAFC")
     ptile(body, MX + 8, ly + 52, 620, 76, "pangrova-velox (CMake)",
           ["9 OBJECT targets → one shared library", "tests mirror the layout under test/"], "#0F172A", tsize=14, lh=17)
-    ptile(body, 700, ly + 52, 620, 76, "lance-ffi (Rust staticlib)",
+    ptile(body, 700, ly + 52, 620, 76, "pangrova-lance (Rust staticlib)",
           ["lance-c-ffi C ABI consumed by C++", "sdk-tests/modern-catalog = qualification only"], TEAL, tsize=14, lh=17)
-    ptile(body, 1392, ly + 52, 600, 76, "filesystem-transport (Rust)",
-          ["second native crate in the same tree", "staged into the Worker by package-native-lib.sh"], TEAL, tsize=14, lh=17)
+    ptile(body, 1392, ly + 52, 600, 76, "pangrova-filesystem-native (Rust)",
+          ["Format-neutral filesystem crate", "Linked into the same sealed Rust archive"], TEAL, tsize=14, lh=17)
     y = ly + 162
 
     # ---- 3. lifecycle --------------------------------------------------------
@@ -1122,7 +1122,7 @@ def system_panorama() -> None:
         ("indexing/", "bloom/hint pruning, BM25, retrieval fusion"),
         ("vector/", "distance fns, HNSW · IVF-PQ · DiskANN"),
         ("udf/", "native UDF registry, JVM scalar callbacks"),
-        ("lance/", "Lance batch reader/writer over lance-ffi"),
+        ("lance/", "Lance batch reader/writer over the pangrova-lance C ABI"),
         ("spatial/", "spatial functions (absent from the rules table)"),
     ]
     ty2 = y + 62
