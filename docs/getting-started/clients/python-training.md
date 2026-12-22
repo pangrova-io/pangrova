@@ -923,6 +923,42 @@ readback and a SQLite application receipt/checkpoint transaction. A fresh
 reader following a committed shard opens only the remaining Dataset range.
 This is not a deployed Native Worker or a distributed training benchmark.
 
+
+### Read a batch of independently verified media slices
+
+When a reviewed sample manifest supplies the exact current FILE identity,
+half-open byte offsets and SHA-256 of each slice, use the public Python
+client to validate a small batch before decoding it. Compute the expected
+hash from the original slice at ingestion, not from the read being verified.
+
+```python
+from pangrova.files import FileVersion, VerifiedFileRangeRequest
+
+# recorded_members is a verified manifest page. Each file value is a
+# FileVersion.to_dict() receipt saved at intake, not freshly resolved metadata.
+requests = [
+    VerifiedFileRangeRequest(
+        member["sample_id"],
+        FileVersion.from_dict(member["file"]),
+        member["start"],
+        member["stop"],
+        member["slice_sha256"],
+    )
+    for member in recorded_members
+]
+for result in files.iter_verified_ranges(requests, byte_budget=4 * 1024 * 1024):
+    consume_sample_slice(result.request.request_id, result.data)
+```
+
+The client rejects duplicate IDs and oversized batches before obtaining any
+Worker grant. A batch may contain at most 256 intervals and 8 MiB total;
+a caller may choose a lower limit. Every slice uses its own authorized,
+version-conditional request and is delivered only after its length and hash
+match. An authorization, identity, truncation or digest failure stops at
+that slice. The method does not commit progress, cache, or fetch past versions
+of ordinary Stage objects. Commit samples only after application processing;
+use the existing retained Dataset Blob path when historical media is required.
+
 ## Ray Data from an ordered materialized range
 
 The external example `examples/python/ray_dataset.py` builds a Ray Data

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+from itertools import islice
 from operator import index
 import re
 from typing import BinaryIO
@@ -32,6 +33,7 @@ _MAX_PARTS = 10_000
 _MAX_CONTROL_BYTES = 4 * 1024 * 1024
 _MAX_SINGLE_PUT_BYTES = 5 * 1024 * 1024 * 1024
 _MAX_CHECKPOINT_RANGE_BYTES = 64 * 1024 * 1024
+_MAX_VERIFIED_RANGE_REQUESTS = 256
 _MAX_I64 = (1 << 63) - 1
 
 
@@ -211,6 +213,35 @@ class FileVersion:
         if self.etag is None or self.etag.startswith('W/"'):
             return None
         return self.etag if self.etag.startswith('"') else '"' + self.etag + '"'
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedFileRangeRequest:
+    """One exact current-version byte interval with an independently known digest."""
+
+    request_id: str
+    version: FileVersion
+    start: int
+    stop: int
+    sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.request_id) is not str or not bounded_identity_text(self.request_id):
+            raise ValueError("A bounded FILE range request ID is required")
+        if (not isinstance(self.version, FileVersion)
+                or type(self.start) is not int or type(self.stop) is not int
+                or not 0 <= self.start < self.stop <= self.version.size):
+            raise ValueError("Invalid nonempty half-open FILE range")
+        if type(self.sha256) is not str or re.fullmatch("[0-9a-f]{64}", self.sha256) is None:
+            raise ValueError("A canonical lowercase SHA-256 digest is required")
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedFileRange:
+    """A completed result, verified against its request before any bytes are exposed."""
+
+    request: VerifiedFileRangeRequest
+    data: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -644,6 +675,40 @@ class FileClient:
                 yield stream
             finally:
                 stream.close()
+
+    def iter_verified_ranges(self, requests: Iterable[VerifiedFileRangeRequest], *,
+                             byte_budget: int = _MAX_CHUNK_BYTES) -> Iterator[VerifiedFileRange]:
+        """Read a bounded batch with no unverified payload delivery.
+
+        Preflight every request before I/O. Each result has its own fresh FILE
+        authorization and exact conditional GET; no ranges are coalesced across
+        requests. Results are streamed in request order, one bounded interval
+        at a time. A fault stops iteration without retry, substituting the
+        current version, or yielding that interval. Earlier completed results
+        remain valid; application progress must be committed by the caller.
+        """
+        if type(byte_budget) is not int or not 1 <= byte_budget <= _MAX_CHUNK_BYTES:
+            raise ValueError("FILE batch byte budget must be between 1 byte and 8 MiB")
+        batch = tuple(islice(iter(requests), _MAX_VERIFIED_RANGE_REQUESTS + 1))
+        if not 1 <= len(batch) <= _MAX_VERIFIED_RANGE_REQUESTS:
+            raise ValueError("FILE batch requires between 1 and 256 ranges")
+        if any(not isinstance(request, VerifiedFileRangeRequest) for request in batch):
+            raise ValueError("FILE batch requires verified range requests")
+        if len({request.request_id for request in batch}) != len(batch):
+            raise ValueError("FILE range request IDs must be unique")
+        if sum(request.stop - request.start for request in batch) > byte_budget:
+            raise ValueError("FILE batch exceeds its exact byte budget")
+
+        for request in batch:
+            digest = hashlib.sha256()
+            payload = bytearray()
+            with self.open_range(request.version, start=request.start, stop=request.stop) as chunks:
+                for chunk in chunks:
+                    digest.update(chunk)
+                    payload.extend(chunk)
+            if len(payload) != request.stop - request.start or digest.hexdigest() != request.sha256:
+                raise ProtocolError("FILE byte range did not match its expected digest and length")
+            yield VerifiedFileRange(request, bytes(payload))
 
     @contextmanager
     def open_checkpoint(self, checkpoint: FileRangeCheckpoint, *,

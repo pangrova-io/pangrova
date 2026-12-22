@@ -10,7 +10,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from pangrova import Client, ProtocolError, RequestError
-from pangrova.files import FileClient, FileLocation, FileRangeCheckpoint, FileSpace, FileVersion
+from pangrova.files import FileClient, FileLocation, FileRangeCheckpoint, FileSpace, FileVersion, VerifiedFileRangeRequest
 from test_client import CoordinatorFixture, coordinator
 
 
@@ -222,6 +222,77 @@ class FileClientTest(unittest.TestCase):
                 files.presign(location, read=True, ttl_seconds=30)
             self.assertTrue(files.stage_url(location).startswith(origin))
             self.assertEqual(len(fixture.requests), 2)
+
+    def test_verified_batch_preserves_exact_order_and_crosses_four_gib(self):
+        boundary = 1 << 32
+        fixture = FileFixture(boundary + 21)
+        with fixture.worker() as origin:
+            coord = fixture.coord(origin)
+            with coordinator(coord) as url, Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True, chunk_bytes=3)
+                version = FileVersion(self.location, fixture.version, fixture.size, fixture.etag)
+                digest = hashlib.sha256(b"x" * 5).hexdigest()
+                requests = [VerifiedFileRangeRequest("frame-1", version, boundary - 2, boundary + 3, digest),
+                            VerifiedFileRangeRequest("frame-2", version, boundary + 3, boundary + 8, digest)]
+                results = list(files.iter_verified_ranges(iter(requests), byte_budget=10))
+                self.assertEqual([result.request for result in results], requests)
+                self.assertEqual([result.data for result in results], [b"xxxxx", b"xxxxx"])
+                self.assertEqual([r[3]["operation"] for r in coord.requests], ["read", "read"])
+                self.assertEqual([r[2]["Range"] for r in fixture.requests],
+                                 [f"bytes={boundary-2}-{boundary+2}", f"bytes={boundary+3}-{boundary+7}"])
+
+    def test_verified_batch_rejects_bad_manifest_and_budget_before_network(self):
+        fixture = FileFixture(16)
+        with fixture.worker() as origin:
+            coord = fixture.coord(origin)
+            with coordinator(coord) as url, Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                version = FileVersion(self.location, fixture.version, fixture.size, fixture.etag)
+                request = VerifiedFileRangeRequest("a", version, 0, 5, "0" * 64)
+                for requests, budget in (([request, request], 20), ([request], 4), ([], 1),
+                                         ([request] * 257, 2048), ([request], True)):
+                    with self.assertRaises(ValueError):
+                        list(files.iter_verified_ranges(requests, byte_budget=budget))
+                self.assertEqual(coord.requests, [])
+                self.assertEqual(fixture.requests, [])
+
+    def test_verified_batch_stops_at_digest_or_provider_failure_without_substitution(self):
+        fixture = FileFixture(16)
+        with fixture.worker() as origin:
+            coord = fixture.coord(origin)
+            with coordinator(coord) as url, Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                version = FileVersion(self.location, fixture.version, fixture.size, fixture.etag)
+                valid = VerifiedFileRangeRequest("a", version, 0, 3, hashlib.sha256(b"xxx").hexdigest())
+                wrong = VerifiedFileRangeRequest("b", version, 3, 6, "0" * 64)
+                later = VerifiedFileRangeRequest("c", version, 6, 9, valid.sha256)
+                results = files.iter_verified_ranges([valid, wrong, later])
+                self.assertEqual(next(results).data, b"xxx")
+                with self.assertRaisesRegex(ProtocolError, "digest and length"):
+                    next(results)
+                self.assertEqual(len(fixture.requests), 2)
+
+                fixture.version = "overwritten"
+                with self.assertRaises(RequestError):
+                    next(files.iter_verified_ranges([valid]))
+                self.assertEqual(len(fixture.requests), 3)
+                self.assertIn("version=provider-version-42", fixture.requests[-1][1])
+
+    def test_cancelled_verified_batch_does_not_authorize_later_ranges(self):
+        fixture = FileFixture(16)
+        with fixture.worker() as origin:
+            coord = fixture.coord(origin)
+            with coordinator(coord) as url, Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                version = FileVersion(self.location, fixture.version, fixture.size, fixture.etag)
+                digest = hashlib.sha256(b"x").hexdigest()
+                first = VerifiedFileRangeRequest("first", version, 0, 1, digest)
+                second = VerifiedFileRangeRequest("cancelled", version, 1, 2, digest)
+                results = files.iter_verified_ranges([first, second])
+                self.assertEqual(next(results).data, b"x")
+                results.close()
+                self.assertEqual(len(coord.requests), 1)
+                self.assertEqual(len(fixture.requests), 1)
 
     def test_large_file_range_stream_is_bounded_and_no_auth_forwarded(self):
         fixture = FileFixture(96 * 1024 * 1024)
