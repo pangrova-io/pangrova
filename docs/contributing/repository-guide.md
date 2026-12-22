@@ -165,4 +165,4 @@ Use `git status --short` and `git ls-files -ci --exclude-standard` before publis
 ignore rules do not remove content already committed to history.
 
 README and the website navigation share `website/static/img/logo-transparent.png`.
-The architecture PNG is rendered from `website/static/img/architecture-overview.svg`.
+Update the shared architecture diagram at `website/static/img/architecture-overview.svg`.

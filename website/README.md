@@ -25,8 +25,8 @@ index resolves in both GitHub Pages and `pnpm serve` under `/pangrova/`.
 Broken routes, Markdown targets and anchors fail the build. `docs-publication.json` is the explicit published source allowlist and editorial inventory. Each page has one audience and purpose; `sidebars.ts` owns navigation. The build rejects any unregistered, unsupported, draft, or unlisted file under `docs/`, with one explicit non-published exception for the existing recovery measurement tool. Keep transient engineering evidence and unpublished working notes outside tracked repository files and the public source root. Run `pnpm run check:docs` before the full build. See [the documentation guide](../docs/contributing/documentation.md) for the required semantic review checklist.
 
 `static/img/` is the shared image source for this site and the root README. The
-root README embeds `static/img/architecture-overview.png`; its editable source is
-`static/img/architecture-overview.svg`. Retain `static/.nojekyll`, which is a
+root README and the documentation embed the editable
+`static/img/architecture-overview.svg` directly. Retain `static/.nojekyll`, which is a
 GitHub Pages deployment marker.
 
 The official site is https://pangrova-io.github.io/pangrova/, deployed by

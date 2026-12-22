@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1560" viewBox="0 0 2400 1560" role="img" aria-labelledby="archTitle archDesc">
   <title id="archTitle">Pangrova architecture overview</title>
-  <desc id="archDesc">Layered architecture: clients, streaming ingestion, and AI applications connect over HTTP to a Java Coordinator that parses, plans, authorizes, admits, and schedules work. Durable control state lives in PostgreSQL with optional ZooKeeper. Workers execute through JNI in C++/Velox, exchange data over Arrow Flight, and read and write Iceberg, Paimon, and Lance tables through the Connector SPI. Security, governance, observability, and cache are cross-cutting services.</desc>
+  <desc id="archDesc">JDBC, REST, CLI, and the Python SDK use the Coordinator for query control. C++ and Velox Workers execute queries, exchange Arrow batches, and stream results over Arrow Flight. PostgreSQL backs the Metastore; ZooKeeper is optional for coordination. Connector SPI and storage providers access lakehouse data. Python Dataset readers are a development cohort: PyTorch consumes Arrow batches externally, and Hugging Face Datasets can consume explicit Parquet exports. A Rust client is planned.</desc>
 
   <defs>
     <pattern id="dotgrid" width="28" height="28" patternUnits="userSpaceOnUse">
@@ -70,7 +70,7 @@
   <rect x="70" y="52" width="56" height="56" rx="14" fill="#1E1B4B" stroke="#8B5CF6" stroke-width="2"/>
   <text x="98" y="92" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif" font-size="32" font-weight="800" fill="#A78BFA">P</text>
   <text class="title" x="146" y="88">Pangrova Architecture</text>
-  <text class="subtitle" x="148" y="118">Distributed SQL for open lakehouses · planning, execution, storage, and governance</text>
+  <text class="subtitle" x="148" y="118">The Open Multimodal Data Foundation for Analytics and AI</text>
 
   <!-- Legend -->
   <g transform="translate(1420,62)">
@@ -91,22 +91,26 @@
 
   <!-- Clients -->
   <g filter="url(#shadow)">
-    <rect x="70" y="180" width="420" height="200" rx="18" fill="#101B30" stroke="#27406B" stroke-width="1.5"/>
+    <rect x="70" y="180" width="420" height="228" rx="18" fill="#101B30" stroke="#27406B" stroke-width="1.5"/>
   </g>
   <rect x="92" y="204" width="44" height="44" rx="11" fill="#12294A" stroke="#3B82F6"/>
   <rect x="102" y="216" width="24" height="18" rx="3" fill="none" stroke="#60A5FA" stroke-width="2"/>
   <path d="M108 238 h12" stroke="#60A5FA" stroke-width="2" stroke-linecap="round"/>
   <text class="card-title" x="152" y="234">Clients</text>
-  <text class="card-sub" x="94" y="272">SQL and application entry points</text>
+  <text class="card-sub" x="94" y="272">Current SQL and application entry points</text>
   <g>
-    <rect x="94" y="292" width="112" height="40" rx="10" fill="#12294A" stroke="#2D4E7F"/>
-    <text class="chip" x="150" y="318" text-anchor="middle">JDBC</text>
-    <rect x="216" y="292" width="128" height="40" rx="10" fill="#12294A" stroke="#2D4E7F"/>
-    <text class="chip" x="280" y="318" text-anchor="middle">REST API</text>
-    <rect x="354" y="292" width="112" height="40" rx="10" fill="#12294A" stroke="#2D4E7F"/>
-    <text class="chip" x="410" y="318" text-anchor="middle">CLI</text>
+    <rect x="94" y="292" width="70" height="40" rx="10" fill="#12294A" stroke="#2D4E7F"/>
+    <text class="chip" x="129" y="318" text-anchor="middle">JDBC</text>
+    <rect x="173" y="292" width="101" height="40" rx="10" fill="#12294A" stroke="#2D4E7F"/>
+    <text class="chip" x="223" y="318" text-anchor="middle">REST API</text>
+    <rect x="283" y="292" width="59" height="40" rx="10" fill="#12294A" stroke="#2D4E7F"/>
+    <text class="chip" x="312" y="318" text-anchor="middle">CLI</text>
+    <rect x="351" y="292" width="115" height="40" rx="10" fill="#12294A" stroke="#2D4E7F"/>
+    <text class="chip" x="408" y="318" text-anchor="middle">Python SDK</text>
   </g>
-  <text class="t-sm" x="94" y="360">HTTP submit · status · cancel · result stream</text>
+  <text class="t-sm" x="94" y="360">HTTP: submit · status · cancel</text>
+  <text class="t-sm" x="94" y="383">Arrow Flight: streaming results</text>
+  <text class="t-sm" x="457" y="383" text-anchor="end" fill="#C4B5FD">Planned: Rust client</text>
 
   <!-- Streaming -->
   <g filter="url(#shadow)">
@@ -144,6 +148,15 @@
   </g>
   <text class="t-sm" x="94" y="880">Embeddings · rerank · governed provider calls</text>
   <text class="t-sm" x="94" y="906">Vector and full-text indexes · retrieval plans</text>
+
+  <!-- Training stays outside Pangrova. Dashed styling denotes a development path. -->
+  <rect x="70" y="994" width="420" height="224" rx="18" fill="#111A30" stroke="#A78BFA" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <text class="card-title" x="94" y="1034">External training data</text>
+  <text class="card-sub" x="94" y="1068">Python Dataset reader · development cohort</text>
+  <text class="t" x="94" y="1100">Versioned reads over Arrow Flight</text>
+  <text class="t" x="94" y="1130">PyTorch: external Arrow consumption example</text>
+  <text class="t" x="94" y="1160">Hugging Face: explicit Parquet interchange</text>
+  <text class="t-sm" x="94" y="1190">Trainers, batching, and model state stay external.</text>
 
   <!-- ================= CENTER: COORDINATOR ================= -->
 
@@ -205,8 +218,8 @@
   <g filter="url(#shadow)">
     <rect x="560" y="700" width="440" height="250" rx="18" fill="#0C1A26" stroke="#155E75" stroke-width="1.5"/>
   </g>
-  <text class="card-title" x="588" y="740">Control state</text>
-  <text class="card-sub" x="588" y="770">Durable coordination metadata</text>
+  <text class="card-title" x="588" y="740">Metastore &amp; coordination</text>
+  <text class="card-sub" x="588" y="770">Durable control metadata · not lakehouse data</text>
   <g>
     <rect x="586" y="790" width="388" height="48" rx="10" fill="#0B2230" stroke="#1E5F74"/>
     <text class="chip" x="604" y="820">PostgreSQL</text>
@@ -369,9 +382,10 @@
   <polyline points="1462,1345 1508,1345 1508,800 1532,800" fill="none" stroke="#FBBF24" stroke-width="2.6" stroke-dasharray="8 6" marker-end="url(#arrowAmber)"/>
   <text class="label label-amber" x="1494" y="1080" transform="rotate(-90 1494 1080)" text-anchor="middle" style="font-size:14px">file access</text>
 
-  <!-- Results route: output worker -> clients -->
-  <polyline points="1251,1396 1251,1470 250,1470 250,960" fill="none" stroke="#FBBF24" stroke-width="2.6" stroke-dasharray="8 6" marker-end="url(#arrowAmber)"/>
-  <text class="label label-amber" x="750" y="1498">Arrow Flight results from the output worker</text>
+  <!-- Results route: output worker -> clients, with external Dataset consumer branch -->
+  <polyline points="1251,1396 1251,1470 46,1470 46,351 68,351" fill="none" stroke="#FBBF24" stroke-width="2.6" stroke-dasharray="8 6" marker-end="url(#arrowAmber)"/>
+  <polyline points="46,1088 68,1088" fill="none" stroke="#FBBF24" stroke-width="2.6" stroke-dasharray="8 6" marker-end="url(#arrowAmber)"/>
+  <text class="label label-amber" x="688" y="1498">Arrow Flight: SQL results and eligible Dataset reads</text>
 
   <!-- Cross-cutting link -->
   <polyline points="1532,1000 1518,1000 1518,1100 1480,1100" fill="none" stroke="#94A3B8" stroke-width="2" stroke-dasharray="3 6" marker-end="url(#arrowSlate)"/>
