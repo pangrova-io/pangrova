@@ -14,7 +14,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 /** References an already published original input and an immutable proved derived-media output roster. */
-record DatasetExternalMediaDerivation(Input original, String programVersion, String programSha256,
+record DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
         String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers) {
     record Input(String catalog, String schema, String dataset, long version, String manifestSha256,
             String mediaRootSha256) {
@@ -60,7 +60,7 @@ record DatasetExternalMediaDerivation(Input original, String programVersion, Str
 
     static DatasetExternalMediaDerivation read(JsonNode node, DatasetExternalMediaManifest.Declaration declaration) {
         try {
-            if (node == null || !node.isObject() || node.size() != 7
+            if (node == null || !node.isObject() || node.size() != 8
                     || !node.path("outputMembers").isObject()
                     || node.path("outputMembers").size() != declaration.members().size()) {
                 throw new IllegalArgumentException("Derived output does not cover its declaration");
@@ -85,6 +85,17 @@ record DatasetExternalMediaDerivation(Input original, String programVersion, Str
             throw invalid("Derived media input must be a different already published Dataset version");
         }
         return inputKey;
+    }
+
+    java.util.Optional<Key> requirePredecessor(Key target) {
+        if (supersedes == null) {
+            return java.util.Optional.empty();
+        }
+        var prior = supersedes.key(target.id().tenantId());
+        if (!prior.id().equals(target.id()) || prior.version() >= target.version()) {
+            throw invalid("Media revision predecessor must be an earlier version of the same logical Dataset");
+        }
+        return java.util.Optional.of(prior);
     }
 
     void requireOutput(String observedSchema, DatasetExternalMediaManifest proof) {

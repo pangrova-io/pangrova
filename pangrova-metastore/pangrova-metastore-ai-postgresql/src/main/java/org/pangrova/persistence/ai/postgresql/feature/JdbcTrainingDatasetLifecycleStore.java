@@ -935,6 +935,10 @@ public final class JdbcTrainingDatasetLifecycleStore
                     logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
             var declared = definition.get("external_media");
             var expectedQuality = definition.get("external_media_quality");
+            var derivation = JdbcDatasetExternalMediaRoots.DerivationReceipt.from(definition);
+            if (derivation.isPresent() && media.isEmpty()) {
+                throw new IllegalStateException("Derived Dataset requires its original immutable proof root");
+            }
             if ((expectedQuality != null) != quality.isPresent() || (quality.isPresent() && media.isEmpty())) {
                 throw new IllegalStateException(
                         "Declared Dataset media quality requires its passing publication decision");
@@ -964,8 +968,11 @@ public final class JdbcTrainingDatasetLifecycleStore
                     if (!JdbcDatasetExternalMediaRoots.quality(connection, key).equals(quality)) {
                         throw new IllegalStateException("Published Dataset media quality decision changed");
                     }
+                    if (!JdbcDatasetExternalMediaRoots.derivation(connection, key).equals(derivation)) {
+                        throw new IllegalStateException("Published Dataset media derivation receipt changed");
+                    }
                 } else {
-                    JdbcDatasetExternalMediaRoots.insert(connection, key, root, quality, now);
+                    JdbcDatasetExternalMediaRoots.insert(connection, key, root, quality, derivation, now);
                 }
             }
             if (version.state() == TrainingDatasetState.PUBLISHED) {

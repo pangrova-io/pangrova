@@ -49,11 +49,28 @@ class DatasetExternalMediaDerivationTest {
                 .hasMessageContaining("derived-media recipe");
     }
 
+    @Test
+    void onlyAnEarlierVersionOfTheSameLogicalDatasetCanBeSuperseded() throws Exception {
+        var body = recipe();
+        var older = body.putObject("supersedes").put("catalog", "lake").put("schema", "training")
+                .put("dataset", "labels").put("version", 2)
+                .put("manifestSha256", "a".repeat(64)).put("mediaRootSha256", "b".repeat(64));
+        var target = new Key(new TrainingDatasetId("tenant", "lake", "training", "labels"), 3);
+        assertThat(DatasetExternalMediaDerivation.read(body, declaration()).requirePredecessor(target))
+                .contains(new Key(target.id(), 2));
+        older.put("version", 3);
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.read(body, declaration()).requirePredecessor(target))
+                .hasMessageContaining("earlier version");
+        older.put("version", 2).put("dataset", "different");
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.read(body, declaration()).requirePredecessor(target))
+                .hasMessageContaining("same logical Dataset");
+    }
+
     private static com.fasterxml.jackson.databind.node.ObjectNode recipe() throws Exception {
         return (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readTree("""
                 {"original":{"catalog":"lake","schema":"training","dataset":"original","version":3,
                     "manifestSha256":"%s","mediaRootSha256":"%s"},
-                 "programVersion":"label-redaction-v3","programSha256":"%s","parametersSha256":"%s",
+                 "supersedes":null,"programVersion":"label-redaction-v3","programSha256":"%s","parametersSha256":"%s",
                  "modelSha256":null,"outputSchemaSha256":"%s","outputMembers":{"labels":"%s"}}
                 """.formatted("a".repeat(64), "b".repeat(64), "4".repeat(64), "5".repeat(64), SCHEMA, "6".repeat(64)));
     }

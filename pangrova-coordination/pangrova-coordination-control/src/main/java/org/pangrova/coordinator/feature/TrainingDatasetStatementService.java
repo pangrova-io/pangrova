@@ -710,6 +710,13 @@ public final class TrainingDatasetStatementService {
         if (!original.equals(externalMediaAuthority(inputKey, session, input.manifestSha256()))) {
             throw invalid("Derived media input authority changed during publication");
         }
+        recipe.requirePredecessor(target).ifPresent(prior -> {
+            var witness = recipe.supersedes();
+            var previous = externalMediaAuthority(prior, session, witness.manifestSha256());
+            externalMediaPage(prior, previous, 0, witness.mediaRootSha256());
+            requireExternalMediaRole().requireCurrentStages(
+                    session.userIdentity(), target.id().tenantId(), previous.declaration().members());
+        });
     }
 
     /** Authenticates only the original Dataset source owner and independently scoped logical media declaration. */

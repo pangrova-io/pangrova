@@ -270,6 +270,32 @@ This records which program/version and inputs the submitter declares; it does
 not execute an external program, certify an external review, or automatically
 recompute or withdraw downstream products.
 
+Set the recipe's `supersedes` to `null` for an initial derived version. For a
+revision, set it to the same logical Dataset's earlier published version
+and its exact manifest and media root. The original proof-root transaction
+permits one initial derived revision and one direct successor per
+predecessor. Concurrent successors cannot overwrite each other or replace
+previous proofs. The recipe may still refer separately to a different
+immutable Dataset as its input.
+
+For a trusted local example with the already prepared derived definition and
+exact predecessor receipt, the original SQL admission and publication are
+used without any special write route:
+
+```python
+import json
+
+version = 2
+payload = json.dumps(derived_definition, ensure_ascii=False).replace("'", "''")
+client.execute_update(f"CREATE TRAINING DATASET lake.training.labels VERSION {version} AS '{payload}'")
+client.execute_update(f"PUBLISH TRAINING DATASET lake.training.labels VERSION {version}")
+```
+
+Use the authorized catalog, schema and original proof receipts in place of
+the example names. A successful revision preserves older retained versions;
+it does not independently approve labels or store their payload in the
+Metastore.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page

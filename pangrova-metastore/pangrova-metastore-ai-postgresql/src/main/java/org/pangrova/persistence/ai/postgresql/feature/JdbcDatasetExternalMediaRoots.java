@@ -1,5 +1,7 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -36,8 +38,34 @@ final class JdbcDatasetExternalMediaRoots {
         }
     }
 
+    record DerivationReceipt(String recipeSha256, Long predecessor) {
+        DerivationReceipt {
+            Sha256Digests.requireSha256(recipeSha256, "immutable media derivation recipe");
+            if (predecessor != null && predecessor <= 0) {
+                throw new IllegalArgumentException("Invalid derived media predecessor");
+            }
+        }
+
+        static Optional<DerivationReceipt> from(JsonNode definition) {
+            var recipe = definition.get("external_media_derivation");
+            if (recipe == null) {
+                return Optional.empty();
+            }
+            var previous = recipe.path("supersedes");
+            if (previous.isNull()) {
+                return Optional.of(new DerivationReceipt(DatasetDefinitionJson.fragmentSha256(recipe), null));
+            }
+            var version = previous.path("version");
+            if (!previous.isObject() || !version.isIntegralNumber() || !version.canConvertToLong()) {
+                throw new IllegalArgumentException("Invalid derived media predecessor");
+            }
+            return Optional.of(new DerivationReceipt(
+                    DatasetDefinitionJson.fragmentSha256(recipe), version.longValue()));
+        }
+    }
+
     private record StoredMediaRoot(MediaProofHeader header, String root, List<String> pageDigests,
-            Optional<DatasetExternalMediaQualityDecision> quality) {
+            Optional<DatasetExternalMediaQualityDecision> quality, Optional<DerivationReceipt> derivation) {
         private StoredMediaRoot {
             pageDigests = List.copyOf(pageDigests);
             if (pageDigests.size() != (header.memberCount() + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS
@@ -96,9 +124,14 @@ final class JdbcDatasetExternalMediaRoots {
         return readRoot(connection, key).flatMap(StoredMediaRoot::quality);
     }
 
+    static Optional<DerivationReceipt> derivation(Connection connection, Key key) throws SQLException {
+        return readRoot(connection, key).flatMap(StoredMediaRoot::derivation);
+    }
+
     private static Optional<StoredMediaRoot> readRoot(Connection connection, Key key) throws SQLException {
         try (var query = connection.prepareStatement(
-                "SELECT definition_sha256,root_sha256,proof_metadata,page_sha256s,quality_decision FROM "
+                "SELECT definition_sha256,root_sha256,proof_metadata,page_sha256s,quality_decision,"
+                        + "derivation_recipe_sha256,derivation_previous_version FROM "
                         + ROOTS + WHERE_KEY)) {
             bindKey(query, key, 1);
             try (var rows = query.executeQuery()) {
@@ -114,8 +147,11 @@ final class JdbcDatasetExternalMediaRoots {
                                     json, DatasetExternalMediaQualityDecision.class));
                     decision.ifPresent(item -> item.require(header.definitionSha256(), root, item.policySha256(),
                             header.memberCount()));
+                    var predecessor = rows.getObject(7, Long.class);
+                    var derivation = Optional.ofNullable(rows.getString(6))
+                            .map(digest -> new DerivationReceipt(digest, predecessor));
                     return Optional.of(new StoredMediaRoot(header, root, List.of((String[]) encoded.getArray()),
-                            decision));
+                            decision, derivation));
                 } finally {
                     encoded.free();
                 }
@@ -196,7 +232,8 @@ final class JdbcDatasetExternalMediaRoots {
     }
 
     static void insert(Connection connection, Key key, DatasetExternalMediaManifest manifest,
-            Optional<DatasetExternalMediaQualityDecision> quality, Instant now) throws SQLException {
+            Optional<DatasetExternalMediaQualityDecision> quality, Optional<DerivationReceipt> derivation, Instant now)
+            throws SQLException {
         var pages = preparePages(connection, manifest.members());
         var header = new MediaProofHeader(manifest.definitionSha256(), manifest.retainThrough(),
                 manifest.members().size());
@@ -204,15 +241,17 @@ final class JdbcDatasetExternalMediaRoots {
                 .map(EncodedMediaPage::sha256).toArray(String[]::new));
         try (var statement = connection.prepareStatement("INSERT INTO " + ROOTS
                 + "(tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,"
-                + "proof_metadata,recorded_at,page_sha256s,quality_decision)"
-                + " VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?,CAST(? AS jsonb))")) {
+                + "proof_metadata,recorded_at,page_sha256s,quality_decision,derivation_recipe_sha256,"
+                + "derivation_previous_version) VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?,CAST(? AS jsonb),?,?)")) {
             int i = bindKey(statement, key, 1);
             statement.setString(i++, manifest.definitionSha256());
             statement.setString(i++, manifest.sha256());
             statement.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(header));
             setInstant(statement, i++, now);
             statement.setArray(i++, commitments);
-            statement.setString(i, quality.map(CanonicalJsonMapper::writeValueAsStringUnchecked).orElse(null));
+            statement.setString(i++, quality.map(CanonicalJsonMapper::writeValueAsStringUnchecked).orElse(null));
+            statement.setString(i++, derivation.map(DerivationReceipt::recipeSha256).orElse(null));
+            statement.setObject(i, derivation.map(DerivationReceipt::predecessor).orElse(null), java.sql.Types.BIGINT);
             one(statement, "record original external Dataset media proof");
         } finally {
             commitments.free();

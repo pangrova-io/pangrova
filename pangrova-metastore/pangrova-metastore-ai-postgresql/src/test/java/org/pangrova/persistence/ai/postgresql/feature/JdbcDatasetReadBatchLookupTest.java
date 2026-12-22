@@ -95,6 +95,101 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
     }
 
     @Test
+    void derivedMediaRevisionsHaveOneOriginalRetainedPredecessorAndOneSuccessor() throws Exception {
+        verifyDerivedMediaRevisionChain(MigratedPostgres.create());
+    }
+
+    static void verifyDerivedMediaRevisionChain(DataSource db) throws Exception {
+        var lifecycle = store(db);
+        var staged = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/labels.json", "exact-v1", 100);
+        var member = new DatasetExternalMediaManifest.DeclaredMember("labels", java.util.UUID.randomUUID(), NOW,
+                "media", java.util.UUID.randomUUID(), 3, "labels.json", staged, "a".repeat(64), 64, 36);
+        var declaration = new DatasetExternalMediaManifest.Declaration(List.of(member));
+        var base = enroll(lifecycle, "tenant-a", "source-media", Optional.of(declaration));
+        var baseRoot = publishMedia(lifecycle, base, member);
+        var firstPolicy = deriveMediaRecipe(base, baseRoot.sha256(), "first");
+        var first = enroll(lifecycle, "tenant-a", "annotation", 1, Optional.of(declaration),
+                Optional.empty(), Optional.of(firstPolicy));
+        var firstRoot = publishMedia(lifecycle, first, member);
+
+        var wrongInput = deriveMediaRecipe(base, "c".repeat(64), "wrong-input");
+        var broken = enroll(lifecycle, "tenant-a", "wrong-input", 1, Optional.of(declaration),
+                Optional.empty(), Optional.of(wrongInput));
+        assertThatThrownBy(() -> publishMedia(lifecycle, broken, member)).hasStackTraceContaining(
+                "Derived Dataset lost its exact published retained input");
+        assertThat(lifecycle.externalMedia(broken.cohort().definition().key())).isEmpty();
+
+        var secondPolicy = deriveMediaRecipe(base, baseRoot.sha256(), "second");
+        secondPolicy.set("supersedes", mediaInput(first, firstRoot.sha256()));
+        var second = enroll(lifecycle, "tenant-a", "annotation", 2, Optional.of(declaration),
+                Optional.empty(), Optional.of(secondPolicy));
+        var thirdPolicy = deriveMediaRecipe(base, baseRoot.sha256(), "competing");
+        thirdPolicy.set("supersedes", mediaInput(first, firstRoot.sha256()));
+        var third = enroll(lifecycle, "tenant-a", "annotation", 3, Optional.of(declaration),
+                Optional.empty(), Optional.of(thirdPolicy));
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var accepted = pool.submit(() -> tryDerived(lifecycle, second, member));
+            var competitor = pool.submit(() -> tryDerived(lifecycle, third, member));
+            assertThat(List.of(accepted.get(), competitor.get())).containsExactlyInAnyOrder(true, false);
+        } finally {
+            pool.shutdownNow();
+        }
+        var restarted = store(db);
+        var visible = List.of(second, third).stream()
+                .filter(candidate -> restarted.externalMedia(candidate.cohort().definition().key()).isPresent())
+                .toList();
+        assertThat(visible).hasSize(1);
+        try (var connection = db.getConnection()) {
+            var receipt = JdbcDatasetExternalMediaRoots.derivation(connection,
+                    visible.get(0).cohort().definition().key()).orElseThrow();
+            assertThat(receipt.predecessor()).isEqualTo(1L);
+        }
+        assertThat(restarted.externalMedia(first.cohort().definition().key())).contains(firstRoot);
+    }
+
+    private static boolean tryDerived(JdbcTrainingDatasetLifecycleStore store, FrozenCohort cohort,
+            DatasetExternalMediaManifest.DeclaredMember member) {
+        try {
+            publishMedia(store, cohort, member);
+            return true;
+        } catch (RuntimeException failed) {
+            org.assertj.core.api.Assertions.assertThat(failed).hasRootCauseInstanceOf(org.postgresql.util.PSQLException.class);
+            assertThat(failed.getCause().getMessage()).contains("external_media_derivation_single_successor");
+            return false;
+        }
+    }
+
+    private static DatasetExternalMediaManifest publishMedia(JdbcTrainingDatasetLifecycleStore store,
+            FrozenCohort cohort, DatasetExternalMediaManifest.DeclaredMember member) {
+        var definition = cohort.cohort().definition();
+        var horizon = definition.retentionUntil();
+        var root = new DatasetExternalMediaManifest(cohort.logical().definitionSha256(), horizon,
+                List.of(member.prove(member.object(), member.objectSha256(), horizon)));
+        store.markSnapshotPublishedWithExternalMedia(definition.key(), cohort.publication(), cohort.cohort().intent(),
+                root, Optional.empty(), NOW);
+        return root;
+    }
+
+    private static com.fasterxml.jackson.databind.node.ObjectNode deriveMediaRecipe(FrozenCohort input,
+            String root, String program) {
+        var recipe = CanonicalJsonMapper.createObjectNode()
+                .put("programVersion", program).put("programSha256", "1".repeat(64))
+                .put("parametersSha256", "2".repeat(64)).putNull("modelSha256")
+                .put("outputSchemaSha256", input.cohort().definition().outputSchemaSha256()).putNull("supersedes");
+        recipe.set("original", mediaInput(input, root));
+        recipe.putObject("outputMembers").put("labels", "a".repeat(64));
+        return recipe;
+    }
+
+    private static com.fasterxml.jackson.databind.node.ObjectNode mediaInput(FrozenCohort cohort, String root) {
+        var id = cohort.logical().id();
+        return CanonicalJsonMapper.createObjectNode().put("catalog", id.catalogName()).put("schema", id.schemaName())
+                .put("dataset", id.datasetName()).put("version", cohort.logical().version())
+                .put("manifestSha256", cohort.publication().manifestSha256()).put("mediaRootSha256", root);
+    }
+
+    @Test
     void frozenMediaQualityDecisionIsAtomicAndCannotBeReplayedAgainstADifferentProof() throws Exception {
         verifyFrozenMediaQualityDecision(MigratedPostgres.create());
     }
@@ -119,7 +214,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 key, frozen.publication(), intent, root, Optional.empty(), NOW)).hasMessageContaining("passing");
         assertThat(lifecycle.externalMedia(key)).isEmpty();
         try (var connection = db.getConnection()) {
-            assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.insert(connection, key, root, Optional.empty(), NOW))
+            assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.insert(connection, key, root, Optional.empty(), Optional.empty(), NOW))
                     .hasMessageContaining("passing decision");
         }
         var decision = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
@@ -547,11 +642,19 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
     private static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant, String dataset,
             Optional<DatasetExternalMediaManifest.Declaration> media,
             Optional<com.fasterxml.jackson.databind.JsonNode> quality) {
-        var key = new Key(new TrainingDatasetId(tenant, "lake", "ml", dataset), 1);
+        return enroll(store, tenant, dataset, 1, media, quality, Optional.empty());
+    }
+
+    private static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant, String dataset,
+            long version, Optional<DatasetExternalMediaManifest.Declaration> media,
+            Optional<com.fasterxml.jackson.databind.JsonNode> quality,
+            Optional<com.fasterxml.jackson.databind.JsonNode> derivation) {
+        var key = new Key(new TrainingDatasetId(tenant, "lake", "ml", dataset), version);
         var source = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
         var definition = new Definition(key, source.source(), source.columns(), source.outputSchemaBase64(),
                 source.outputSchemaSha256(), source.retentionUntil(),
-                SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(tenant + "-" + dataset)).id(),
+                SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(tenant + "-" + dataset
+                        + (version == 1 ? "" : "-" + version))).id(),
                 TrainingDatasetReadStrategy.SNAPSHOT, source.sourceCatalogSha256());
         var hold = new DatasetSourceHold(definition.source(), definition.sourceCatalogSha256(),
                 "batch-selection", definition.pinOwner());
@@ -564,6 +667,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
             originalDefinition.set("external_media", CanonicalJsonMapper.readValueUnchecked(
                     mediaDefinition, com.fasterxml.jackson.databind.JsonNode.class));
             quality.ifPresent(value -> originalDefinition.set("external_media_quality", value));
+            derivation.ifPresent(value -> originalDefinition.set("external_media_derivation", value));
             String json = CanonicalJsonMapper.writeValueAsStringUnchecked(originalDefinition);
             return new TrainingDatasetVersion(original.id(), original.version(), original.ownerPrincipal(),
                     original.sourceSnapshots(), original.featureVersions(), original.labelColumn(),

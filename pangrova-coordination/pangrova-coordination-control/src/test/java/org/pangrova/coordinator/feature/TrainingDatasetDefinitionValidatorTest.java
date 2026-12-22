@@ -183,7 +183,7 @@ class TrainingDatasetDefinitionValidatorTest {
         var derivative = root.putObject("external_media_derivation");
         derivative.putObject("original").put("catalog", "lake").put("schema", "training").put("dataset", "reviewed")
                 .put("version", 1).put("manifestSha256", "a".repeat(64)).put("mediaRootSha256", "b".repeat(64));
-        derivative.put("programVersion", "redaction-v3").put("programSha256", "c".repeat(64))
+        derivative.putNull("supersedes").put("programVersion", "redaction-v3").put("programSha256", "c".repeat(64))
                 .put("parametersSha256", "d".repeat(64)).putNull("modelSha256").put("outputSchemaSha256", "e".repeat(64));
         derivative.putObject("outputMembers").put("sample-a", "f".repeat(64)).put("sample-b", "f".repeat(64));
         var derived = validator.validate(root.toString());
