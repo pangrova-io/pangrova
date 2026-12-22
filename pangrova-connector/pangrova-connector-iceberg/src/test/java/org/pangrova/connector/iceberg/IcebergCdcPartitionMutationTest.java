@@ -39,7 +39,7 @@ import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.types.value.TypedRow;
 
 import java.io.IOException;

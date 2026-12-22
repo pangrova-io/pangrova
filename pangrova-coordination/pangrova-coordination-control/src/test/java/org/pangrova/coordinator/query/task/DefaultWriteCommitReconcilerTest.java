@@ -23,7 +23,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -90,7 +90,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
                 new TestOutputHandle(new SchemaTableName("sales", "orders"), writeMode, false, originalSdk))
                 .toByteArray();
         String fingerprint = WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(
                         "q1",
                         "tenant-a",
                         CATALOG,

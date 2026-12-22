@@ -465,20 +465,20 @@ class ManagedLancePublicationIntegrationTest extends ContainerTestBase {
         byte[] secondFragment = sdk.write(secondInput, second);
         var request = fixture.reserve(first.executionId(), List.of(secondFragment, firstFragment));
         var entry = fixture.journal().getEntry(first.executionId()).orElseThrow();
-        var identity = new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(entry.queryId(), entry.tenantId(),
+        var identity = new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(entry.queryId(), entry.tenantId(),
                 entry.catalogName(), entry.tableName(), entry.writeMode(), entry.baseSnapshotId(), entry.writeOutputBinding(),
                 entry.principal(), entry.authorizationReceipt(), null);
-        assertThat(org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(identity, List.of(firstFragment, secondFragment)))
+        assertThat(org.pangrova.connector.api.commit.WriteCommitFingerprint.compute(identity, List.of(firstFragment, secondFragment)))
                 .isEqualTo(entry.commitFingerprint());
         var pages = sdk.prepare(request);
         var reordered = request.toBuilder().clearFragments().addFragments(request.getFragments(1)).addFragments(request.getFragments(0)).build();
         assertThat(withoutInvocation(sdk.prepare(reordered))).containsExactlyElementsOf(withoutInvocation(pages));
         var nextBinding = request.getOutputBinding().toBuilder().setLance(request.getOutputBinding().getLance().toBuilder()
                 .setGeneration("generation-2")).build();
-        var nextIdentity = new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(entry.queryId(), entry.tenantId(),
+        var nextIdentity = new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(entry.queryId(), entry.tenantId(),
                 entry.catalogName(), entry.tableName(), entry.writeMode(), entry.baseSnapshotId(), nextBinding.toByteArray(),
                 entry.principal(), entry.authorizationReceipt(), null);
-        String nextFingerprint = org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(nextIdentity, entry.fragments());
+        String nextFingerprint = org.pangrova.connector.api.commit.WriteCommitFingerprint.compute(nextIdentity, entry.fragments());
         assertThat(nextFingerprint).isNotEqualTo(entry.commitFingerprint());
         var invalid = request.toBuilder().setOutputBinding(nextBinding).setCommitFingerprint(nextFingerprint)
                 .setReservation(request.getReservation().toBuilder().setManifestRelativePath("_pangrova/prepared/" + nextFingerprint + ".manifest"))

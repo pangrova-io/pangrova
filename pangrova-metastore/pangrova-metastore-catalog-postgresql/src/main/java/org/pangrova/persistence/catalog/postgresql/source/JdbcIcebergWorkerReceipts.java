@@ -3,7 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.persistence.catalog.postgresql.enums.WriteReceiptAdoption;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;

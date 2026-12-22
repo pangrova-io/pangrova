@@ -409,6 +409,7 @@ artifacts:
     path: pangrova-client/pangrova-client-jdbc
     mainPackages:
       - org.pangrova.client.jdbc
+      - org.pangrova.client.jdbc.enums
       - org.pangrova.client.jdbc.exception
       - org.pangrova.client.jdbc.value
     pomDependencies:
@@ -616,7 +617,6 @@ artifacts:
       pangrova-indexing-api: compile
       pangrova-metastore-catalog-postgresql: test
       pangrova-metastore-file-api: test
-      pangrova-metastore-query-api: compile
       pangrova-protocol: compile
       pangrova-testing-kit: test
       pangrova-types: compile
@@ -630,7 +630,6 @@ artifacts:
         - pangrova-filesystem-s3
         - pangrova-generation-codec
         - pangrova-indexing-api
-        - pangrova-metastore-query-api
         - pangrova-protocol
         - pangrova-types
       test:
@@ -644,7 +643,6 @@ artifacts:
         - pangrova-indexing-api
         - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-file-api
-        - pangrova-metastore-query-api
         - pangrova-protocol
         - pangrova-testing-kit
         - pangrova-types
@@ -753,7 +751,6 @@ artifacts:
       pangrova-filesystem-oss: test
       pangrova-filesystem-s3: test
       pangrova-generation-codec: compile
-      pangrova-metastore-query-api: compile
       pangrova-protocol: compile
       pangrova-testing-kit: test
       pangrova-types: compile
@@ -764,7 +761,6 @@ artifacts:
         - pangrova-connector-api
         - pangrova-filesystem-api
         - pangrova-generation-codec
-        - pangrova-metastore-query-api
         - pangrova-protocol
         - pangrova-types
       test:
@@ -774,7 +770,6 @@ artifacts:
         - pangrova-filesystem-api
         - pangrova-filesystem-oss
         - pangrova-generation-codec
-        - pangrova-metastore-query-api
         - pangrova-protocol
         - pangrova-testing-kit
         - pangrova-types

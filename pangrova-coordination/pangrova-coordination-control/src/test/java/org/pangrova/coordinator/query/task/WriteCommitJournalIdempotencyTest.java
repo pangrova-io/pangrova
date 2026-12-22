@@ -48,7 +48,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -217,7 +217,7 @@ class WriteCommitJournalIdempotencyTest {
         // markCommitted, and pending replay must exclude committed entries.
         java.util.List<byte[]> fragments = java.util.List.of(new byte[]{9, 8, 7});
         String fingerprint = WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(
                         "q-replayable",
                         "tenant-test",
                         CATALOG_NAME,
@@ -334,7 +334,7 @@ class WriteCommitJournalIdempotencyTest {
             WriteCommitState state, long timestampMs) {
         String mode = "INSERT";
         String fingerprint = WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(
                         queryId,
                         "tenant-test",
                         catalog,

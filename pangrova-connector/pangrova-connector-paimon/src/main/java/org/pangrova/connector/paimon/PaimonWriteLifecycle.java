@@ -20,6 +20,7 @@ import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
@@ -244,8 +245,8 @@ final class PaimonWriteLifecycle {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "Paimon commit context does not match the bound write handle");
         }
-        String expected = org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(context.executionId(),
+        String expected = WriteCommitFingerprint.compute(
+                new WriteCommitFingerprint.Intent(context.executionId(),
                         context.tenantId(), catalogName,
                         new SchemaTableName(handle.schemaName(), handle.tableName()).toString(),
                         handle.writeMode(), handle.baseSnapshotId(), bindingBytes,

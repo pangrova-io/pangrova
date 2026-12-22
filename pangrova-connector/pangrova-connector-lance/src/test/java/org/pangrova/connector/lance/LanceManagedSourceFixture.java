@@ -61,7 +61,7 @@ import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.postgresql.ds.PGSimpleDataSource;
 

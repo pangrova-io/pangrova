@@ -3,7 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;

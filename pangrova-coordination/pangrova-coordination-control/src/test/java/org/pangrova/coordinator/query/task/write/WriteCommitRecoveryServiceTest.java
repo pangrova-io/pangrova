@@ -7,7 +7,7 @@ import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitQuar
 import org.pangrova.query.api.write.QuarantinedWriteCommit;
 import org.pangrova.persistence.query.api.transaction.WriteCommitQuarantineStore;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -27,7 +27,7 @@ class WriteCommitRecoveryServiceTest {
     private static WriteCommitEntry pending(String queryId) {
         var fragments = List.of(new byte[]{1, 2, 3});
         String fingerprint = WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(
                         queryId,
                         "tenant-a",
                         "iceberg",

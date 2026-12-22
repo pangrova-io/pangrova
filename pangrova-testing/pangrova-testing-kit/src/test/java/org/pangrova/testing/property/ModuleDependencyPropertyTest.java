@@ -173,6 +173,21 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void connectorProductionClosuresNeverIncludeMetastore() {
+        var metastoreArtifacts = new TreeSet<String>();
+        for (Policy artifact : MODEL.policies().values()) {
+            if (artifact.path().startsWith("pangrova-metastore/")) {
+                metastoreArtifacts.add(artifact.artifactId());
+            }
+        }
+        assertThat(metastoreArtifacts).contains("pangrova-metastore-query-api", "pangrova-metastore-migrations");
+        for (String connector : List.of("pangrova-connector-api", "pangrova-connector-runtime",
+                "pangrova-connector-iceberg", "pangrova-connector-paimon", "pangrova-connector-lance")) {
+            assertProductionClosureExcludes(connector, metastoreArtifacts);
+        }
+    }
+
+    @Test
     void coreDomainsDoNotChooseInMemoryMetastoreBackends() {
         Set<String> providers = Set.of("pangrova-metastore-coordination-memory", "pangrova-metastore-query-memory",
                 "pangrova-metastore-security-memory", "pangrova-metastore-streaming-memory",
