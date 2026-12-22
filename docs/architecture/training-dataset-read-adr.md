@@ -209,6 +209,32 @@ to 512 KiB per tenant and 4 MiB total; this is an accounting budget, not an
 assertion about total JVM allocations. A different root, subject, version,
 or interval misses. The cache does not discover or prefetch additional data.
 
+A retained external-media Dataset can add an immutable
+`external_media_quality` policy to its definition. The policy must name every
+original member exactly once, with an explicit business group and split:
+
+```json
+{
+  "revision": "episode-split-v1",
+  "allowedUses": ["TRAINING", "EVALUATION"],
+  "minimumCounts": {"TRAIN": 1, "TEST": 1},
+  "assignments": [
+    {"memberId": "camera-train", "groupId": "journey-1", "split": "TRAIN"},
+    {"memberId": "camera-test", "groupId": "journey-2", "split": "TEST"}
+  ]
+}
+```
+
+Before the original SNAPSHOT publication is committed, Governance evaluates
+the **Worker-proved** roster. Duplicate exact content/range, a business group
+shared between splits, overlapping intervals of the same proved content across
+splits, empty media, and missing minimum split coverage all reject publication.
+Changing the assignment changes the frozen definition; it does not amend a
+published version. Allowed-use entries are recorded policy metadata here,
+not a substitute for authorization. Decoder quality, near-duplicate review
+and independent release sign-off are separate from these exact structural
+checks.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page

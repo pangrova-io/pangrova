@@ -38,6 +38,7 @@ final class TrainingDatasetDefinitionValidator {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final String EXTERNAL_MEDIA = "external_media";
+    private static final String MEDIA_QUALITY = "external_media_quality";
     private static final Set<String> DATASET_FIELDS = Set.of("source_snapshots", "source_query", "schema",
             "lineage", "retention_until_epoch_ms", "read_strategy");
 
@@ -191,6 +192,10 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("Dataset requires explicit read_strategy SNAPSHOT or MATERIALIZED");
             }
             boolean externalMedia = fields.remove(EXTERNAL_MEDIA);
+            boolean mediaQuality = fields.remove(MEDIA_QUALITY);
+            if (mediaQuality && !externalMedia) {
+                throw invalid("Frozen-media quality requires an original retained external-media declaration");
+            }
             boolean tensors = fields.remove(TrainingDatasetTensorLayout.FIELD);
             if (!DATASET_FIELDS.equals(fields)) {
                 throw invalid("Dataset definition must contain only and all supported fields");
@@ -202,8 +207,12 @@ final class TrainingDatasetDefinitionValidator {
             }
             if (externalMedia) {
                 var declaration = readExternalMedia(root.get(EXTERNAL_MEDIA));
-                ((com.fasterxml.jackson.databind.node.ObjectNode) root).set(EXTERNAL_MEDIA,
-                        STRICT.readTree(CanonicalJsonMapper.writeValueAsString(declaration)));
+                var mutable = (com.fasterxml.jackson.databind.node.ObjectNode) root;
+                mutable.set(EXTERNAL_MEDIA, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(declaration)));
+                if (mediaQuality) {
+                    var policy = DatasetExternalMediaQualityPolicy.read(root.get(MEDIA_QUALITY), declaration);
+                    mutable.set(MEDIA_QUALITY, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(policy)));
+                }
             }
             if (selected.size() > 1 && strategy != TrainingDatasetReadStrategy.SNAPSHOT
                     && !materializedQualification) {
@@ -242,6 +251,18 @@ final class TrainingDatasetDefinitionValidator {
                     .map(TrainingDatasetDefinitionValidator::readExternalMedia);
         } catch (JsonProcessingException failure) {
             throw invalid("Invalid immutable external-media definition");
+        }
+    }
+
+    static java.util.Optional<org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Policy>
+            externalMediaQuality(Definition definition) {
+        try {
+            var node = STRICT.readTree(definition.canonicalJson()).get(MEDIA_QUALITY);
+            return node == null ? java.util.Optional.empty()
+                    : java.util.Optional.of(DatasetExternalMediaQualityPolicy.read(node, externalMedia(definition)
+                            .orElseThrow(() -> invalid("Media quality lacks its original declaration"))));
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable external-media quality declaration");
         }
     }
 

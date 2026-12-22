@@ -185,6 +185,51 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
+    void frozenMediaQualityBlocksPublicationOnLeakageAndBindsTheOriginalProofAndRoster() throws Exception {
+        var json = (com.fasterxml.jackson.databind.node.ObjectNode) org.pangrova.common.json.CanonicalJsonMapper
+                .readTree(DEFINITION.replace("MATERIALIZED", "SNAPSHOT"));
+        var roster = json.putObject("external_media").putArray("members");
+        for (var member : List.of("a", "b")) {
+            var row = roster.addObject().put("memberId", member)
+                    .put("stageId", "db33330d-3bbb-42d9-a589-59750deb31c1")
+                    .put("stageRevision", "2026-01-01T00:00:00Z").put("profileName", "media")
+                    .put("profileIncarnation", "f8b46f1e-d49f-4aa5-8832-72fa83f12604")
+                    .put("profileRevision", 4).put("path", member + ".mp4")
+                    .put("objectSha256", member.repeat(64)).put("offset", 5).put("length", 20);
+            row.putObject("object").put("provider", "S3").put("scopeSha256", "c".repeat(64))
+                    .put("objectKey", "stage/" + member + ".mp4").put("versionId", "v1").put("sizeBytes", 25);
+        }
+        var policy = json.putObject("external_media_quality").put("revision", "r1");
+        policy.putArray("allowedUses").add("TRAINING").add("EVALUATION");
+        policy.putObject("minimumCounts").put("TRAIN", 1).put("TEST", 1);
+        var assignments = policy.putArray("assignments");
+        var first = assignments.addObject().put("memberId", "a").put("groupId", "episode-1").put("split", "TRAIN");
+        assignments.addObject().put("memberId", "b").put("groupId", "episode-2").put("split", "TEST");
+        var permitted = validator.validate(json.toString());
+        DatasetExternalMediaQualityPolicy.requirePublication(permitted, provedMedia(permitted));
+        var last = assignments.remove(1);
+        assignments.insert(0, last);
+        assertThat(validator.validate(json.toString()).sha256()).isEqualTo(permitted.sha256());
+
+        first.put("groupId", "episode-2");
+        var invalid = validator.validate(json.toString());
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(invalid)))
+                .hasMessageContaining("CROSS_SPLIT_GROUP");
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(permitted)))
+                .hasMessageContaining("immutable Dataset definition");
+        assignments.remove(0);
+        assertThatThrownBy(() -> validator.validate(json.toString())).hasMessageContaining("exact roster");
+    }
+
+    private static org.pangrova.ai.control.feature.DatasetExternalMediaManifest provedMedia(
+            TrainingDatasetDefinitionValidator.Definition definition) {
+        var declaration = TrainingDatasetDefinitionValidator.externalMedia(definition).orElseThrow();
+        return new org.pangrova.ai.control.feature.DatasetExternalMediaManifest(definition.sha256(),
+                definition.retentionUntil(), declaration.members().stream().map(member ->
+                        member.prove(member.object(), member.objectSha256(), definition.retentionUntil())).toList());
+    }
+
+    @Test
     void oneDefinitionShapeRequiresAnExplicitReadStrategy() {
         assertThat(validator.validate(DEFINITION).strategy().name()).isEqualTo("MATERIALIZED");
         assertThat(validator.validate(DEFINITION.replace("MATERIALIZED", "SNAPSHOT")).strategy().name())

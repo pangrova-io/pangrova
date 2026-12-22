@@ -673,6 +673,7 @@ public final class TrainingDatasetStatementService {
             var proof = requireExternalMediaRole().prove(session.userIdentity(), key.id().tenantId(),
                     externalMedia.orElseThrow(), candidate.definitionSha256(),
                     version.definition().retentionUntil(), checkOwner);
+            DatasetExternalMediaQualityPolicy.requirePublication(definition, proof);
             requireSourceDeployment(version);
             validateRetainedSource(version);
             checkOwner.run();
