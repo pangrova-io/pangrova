@@ -137,9 +137,48 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 .hasStackTraceContaining("no current exact original annotation approval");
         assertThat(lifecycle.externalMedia(mismatched.cohort().definition().key())).isEmpty();
         var derived = publishMedia(lifecycle, allowed, member);
-        var withdrawal = new Command(UUID.randomUUID(), stream, approve.eventId(), Action.WITHDRAW, target,
-                submit.annotationSha256());
-        lifecycle.appendExternalMediaAnnotation(sourceKey, withdrawal, "independent-reviewer", NOW);
+        var downstreamRecipe = deriveMediaRecipe(allowed, derived.sha256(), "downstream-annotation");
+        var downstream = enroll(lifecycle, "tenant-a", "downstream-annotation", 1, Optional.of(declaration),
+                Optional.empty(), Optional.of(downstreamRecipe));
+        publishMedia(lifecycle, downstream, member);
+        var next = new Command(UUID.randomUUID(), stream, approve.eventId(), Action.SUBMIT, target, "8".repeat(64));
+        lifecycle.appendExternalMediaAnnotation(sourceKey, next, "annotator", NOW);
+        var nextApproval = new Command(UUID.randomUUID(), stream, next.eventId(), Action.APPROVE, target,
+                next.annotationSha256());
+        lifecycle.appendExternalMediaAnnotation(sourceKey, nextApproval, "independent-reviewer", NOW);
+        assertThat(mediaApprovalAvailable(lifecycle, allowed)).isTrue();
+        assertThat(mediaApprovalAvailable(lifecycle, downstream)).isTrue();
+
+        var wrong = new Command(UUID.randomUUID(), stream, nextApproval.eventId(), Action.WITHDRAW, target,
+                next.annotationSha256(), approve.eventId());
+        assertThatThrownBy(() -> lifecycle.appendExternalMediaAnnotation(sourceKey, wrong, "independent-reviewer", NOW))
+                .hasMessageContaining("exact historical approval");
+        var withdrawal = new Command(UUID.randomUUID(), stream, nextApproval.eventId(), Action.WITHDRAW, target,
+                approve.annotationSha256(), approve.eventId());
+        var withdrawn = lifecycle.appendExternalMediaAnnotation(sourceKey, withdrawal, "independent-reviewer", NOW);
+        assertThat(store(db).appendExternalMediaAnnotation(sourceKey, withdrawal, "independent-reviewer", NOW))
+                .isEqualTo(withdrawn);
+        var conflict = new Command(UUID.randomUUID(), stream, nextApproval.eventId(), Action.WITHDRAW, target,
+                approve.annotationSha256(), approve.eventId());
+        assertThatThrownBy(() -> lifecycle.appendExternalMediaAnnotation(sourceKey, conflict, "independent-reviewer", NOW))
+                .hasMessageContaining("already withdrawn");
+        assertThat(mediaApprovalAvailable(lifecycle, source)).isTrue();
+        assertThat(mediaApprovalAvailable(lifecycle, allowed)).isFalse();
+        assertThat(mediaApprovalAvailable(lifecycle, downstream)).isFalse();
+
+        var correctedRecipe = approvedRecipe.deepCopy();
+        correctedRecipe.set("supersedes", mediaInput(allowed, derived.sha256()));
+        ((com.fasterxml.jackson.databind.node.ObjectNode) correctedRecipe.path("annotationApprovals").get(0))
+                .put("eventId", nextApproval.eventId().toString())
+                .put("annotationSha256", nextApproval.annotationSha256());
+        var corrected = enroll(lifecycle, "tenant-a", "allowed-annotation", 2, Optional.of(declaration),
+                Optional.empty(), Optional.of(correctedRecipe));
+        publishMedia(lifecycle, corrected, member);
+        assertThat(mediaApprovalAvailable(lifecycle, corrected)).isTrue();
+        var withdrawNew = new Command(UUID.randomUUID(), stream, nextApproval.eventId(), Action.WITHDRAW, target,
+                nextApproval.annotationSha256());
+        lifecycle.appendExternalMediaAnnotation(sourceKey, withdrawNew, "independent-reviewer", NOW);
+        assertThat(mediaApprovalAvailable(lifecycle, corrected)).isFalse();
         var blocked = enroll(lifecycle, "tenant-a", "blocked-annotation", 1, Optional.of(declaration),
                 Optional.empty(), Optional.of(approvedRecipe));
         assertThatThrownBy(() -> publishMedia(lifecycle, blocked, member))
@@ -148,6 +187,11 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         var restarted = store(db);
         assertThat(restarted.externalMedia(allowed.cohort().definition().key())).contains(derived);
         assertThat(restarted.externalMedia(sourceKey)).contains(root);
+    }
+
+    private static boolean mediaApprovalAvailable(JdbcTrainingDatasetLifecycleStore lifecycle, FrozenCohort version) {
+        return lifecycle.externalMediaApprovalChainAvailable(
+                version.cohort().definition().key(), version.publication().manifestSha256(), NOW);
     }
 
     @Test

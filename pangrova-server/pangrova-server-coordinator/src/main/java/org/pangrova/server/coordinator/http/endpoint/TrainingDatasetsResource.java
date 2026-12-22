@@ -744,7 +744,8 @@ public final class TrainingDatasetsResource {
     }
 
     static DatasetExternalMediaAnnotation.Command parseExternalMediaAnnotation(JsonNode request) {
-        if (request == null || !request.isObject() || request.size() != 6 || !request.has("predecessor")) {
+        if (request == null || !request.isObject() || request.size() != (request.has("withdrawalOf") ? 7 : 6)
+                || !request.has("predecessor")) {
             throw new IllegalArgumentException("Invalid external Dataset annotation event");
         }
         var target = request.path("target");
@@ -761,7 +762,8 @@ public final class TrainingDatasetsResource {
         return new DatasetExternalMediaAnnotation.Command(annotationUuid(request, "eventId"),
                 annotationUuid(request, "annotationId"), prior,
                 DatasetExternalMediaAnnotation.Action.valueOf(annotationText(request, "action")), exactTarget,
-                annotationText(request, "annotationSha256"));
+                annotationText(request, "annotationSha256"),
+                request.has("withdrawalOf") ? annotationUuid(request, "withdrawalOf") : null);
     }
 
     private static UUID annotationUuid(JsonNode value, String field) {

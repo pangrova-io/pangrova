@@ -766,7 +766,8 @@ public final class TrainingDatasetStatementService {
         }
         recipe.requirePredecessor(target).ifPresent(prior -> {
             var witness = recipe.supersedes();
-            var previous = externalMediaAuthority(prior, session, witness.manifestSha256());
+            // A replaced release is ancestry metadata here, not an input whose bytes will be delivered.
+            var previous = retainedExternalMediaAuthority(prior, session, witness.manifestSha256(), false);
             externalMediaPage(prior, previous, 0, witness.mediaRootSha256());
             requireExternalMediaRole().requireCurrentStages(
                     session.userIdentity(), target.id().tenantId(), previous.declaration().members());
@@ -775,18 +776,27 @@ public final class TrainingDatasetStatementService {
 
     /** Authenticates only the original Dataset source owner and independently scoped logical media declaration. */
     private ExternalMediaAuthority externalMediaAuthority(Key key, QuerySession caller, String manifestSha256) {
+        return retainedExternalMediaAuthority(key, caller, manifestSha256, true);
+    }
+
+    private ExternalMediaAuthority retainedExternalMediaAuthority(Key key, QuerySession caller,
+            String manifestSha256, boolean deliveringData) {
         requireExternalMediaRole();
         var read = snapshotRead(key, caller, manifestSha256);
         requireUntransformedExternalMedia(read.relation().requireReadPermissions());
-        var declaration = TrainingDatasetDefinitionValidator.externalMedia(
-                validator.validatePublic(read.logical().definitionJson(), false)).orElseThrow(
-                        () -> invalid("Dataset has no declared external media"));
+        var definition = validator.validatePublic(read.logical().definitionJson(), false);
+        var declaration = TrainingDatasetDefinitionValidator.externalMedia(definition).orElseThrow(
+                () -> invalid("Dataset has no declared external media"));
         var through = read.version().definition().retentionUntil();
         if (!through.isAfter(clock.instant())) {
             throw invalid("Dataset external media proof no longer matches its original version");
         }
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         read.validateOwner().accept(hold);
+        if (deliveringData && TrainingDatasetDefinitionValidator.externalMediaDerivation(definition).isPresent()
+                && !lifecycle.externalMediaApprovalChainAvailable(key, manifestSha256, clock.instant())) {
+            throw invalid("Derived Dataset media requires its original retained annotation approvals");
+        }
         return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration);
     }
 

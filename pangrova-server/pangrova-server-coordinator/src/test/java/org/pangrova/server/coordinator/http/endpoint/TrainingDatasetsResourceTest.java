@@ -56,6 +56,16 @@ class TrainingDatasetsResourceTest {
                 request.deepCopy().put("action", "APPROVE"))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
                 request.deepCopy().put("annotationId", "0-0-0-0-0"))).isInstanceOf(IllegalArgumentException.class);
+        var current = "1f586201-b862-4172-809f-870c204436eb";
+        var historical = "2c80fb24-75da-45a6-b8df-ff2d651cb618";
+        var withdraw = request.deepCopy().put("action", "WITHDRAW").put("predecessor", current)
+                .put("withdrawalOf", historical);
+        assertThat(TrainingDatasetsResource.parseExternalMediaAnnotation(withdraw).withdrawalOf().toString())
+                .isEqualTo(historical);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                withdraw.deepCopy().put("withdrawalOf", current))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                withdraw.deepCopy().put("action", "APPROVE"))).isInstanceOf(IllegalArgumentException.class);
         target.put("objectPath", "hidden");
         assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(request))
                 .isInstanceOf(IllegalArgumentException.class);

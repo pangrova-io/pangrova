@@ -562,6 +562,9 @@ public interface TrainingDatasetLifecycleStore {
     DatasetExternalMediaAnnotation.Event appendExternalMediaAnnotation(Key key,
             DatasetExternalMediaAnnotation.Command command, String actor, Instant now);
 
+    /** Verifies that an exact retained release still has every required review across its data ancestry. */
+    boolean externalMediaApprovalChainAvailable(Key key, String manifestSha256, Instant now);
+
     /** Retrieves metadata-only passing evidence from the original immutable proof root. */
     Optional<DatasetExternalMediaQualityDecision> externalMediaQuality(Key key);
 

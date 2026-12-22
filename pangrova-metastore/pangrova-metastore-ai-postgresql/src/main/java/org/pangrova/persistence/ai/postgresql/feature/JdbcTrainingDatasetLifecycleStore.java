@@ -905,6 +905,21 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public boolean externalMediaApprovalChainAvailable(Key key, String manifestSha256, Instant now) {
+        return transaction(connection -> {
+            try (var query = connection.prepareStatement(
+                    "SELECT dataset_external_media_approval_chain_available(?,?,?,?,?,?,?)")) {
+                int i = bindKey(query, key, 1);
+                query.setString(i++, manifestSha256);
+                setInstant(query, i, now);
+                try (var rows = query.executeQuery()) {
+                    return rows.next() && rows.getBoolean(1);
+                }
+            }
+        });
+    }
+
+    @Override
     public Optional<DatasetExternalMediaQualityDecision> externalMediaQuality(Key key) {
         return transaction(connection -> JdbcDatasetExternalMediaRoots.quality(connection, key));
     }

@@ -1574,7 +1574,11 @@ observed identity or checksum):
 The absolute byte interval must be inside the original published member. To approve or
 reject, an independently authenticated reviewer sends a new `eventId`, the original
 target, checksum and `annotationId`, and the preceding event ID as `predecessor`.
-`WITHDRAW` extends the exact current approved decision. A new `SUBMIT` can follow a
+`WITHDRAW` normally extends the exact current approved decision. To withdraw an
+older approval, send its exact approval event UUID as `withdrawalOf`, the current
+review head UUID as `predecessor`, and the original approved target and checksum.
+Only `WITHDRAW` accepts `withdrawalOf`. This does not replace the current review
+head or revoke a different approval. A new `SUBMIT` can follow a
 decided revision only with a different annotation checksum. Retries must replay the original
 event ID, body and identity. Competing actions against a superseded head are rejected.
 The server records the authenticated actor and time; `actor` is not an accepted input.
@@ -1589,4 +1593,8 @@ Each item contains `annotationId`, the exact approval `eventId`, and
 `annotationSha256`. All are for the recipe's original Dataset release and media
 root. A SUBMIT or REJECT event, a withdrawn approval, an unrelated release, and a
 different annotation checksum are rejected in the same transaction that
-publishes the new proof root. A prior publication is not retroactively edited.
+publishes the new proof root. An explicit withdrawal blocks subsequent delivery
+from that approval's derived releases and their data descendants, without rewriting
+their stored roots or making the unrelated original input unreadable. Ordinary
+supersession is not withdrawal. A newly corrected release with an independent
+approval can still be published and read.

@@ -1,5 +1,6 @@
 package org.pangrova.ai.control.feature;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import java.nio.charset.StandardCharsets;
@@ -47,13 +48,22 @@ public final class DatasetExternalMediaAnnotation {
 
     /** Global replay ID within one release, one original annotation ID and an exact optimistic predecessor. */
     public record Command(UUID eventId, UUID annotationId, UUID predecessor, Action action, Target target,
-            String annotationSha256) {
+            String annotationSha256, @JsonInclude(JsonInclude.Include.NON_NULL) UUID withdrawalOf) {
+        public Command(UUID eventId, UUID annotationId, UUID predecessor, Action action, Target target,
+                String annotationSha256) {
+            this(eventId, annotationId, predecessor, action, target, annotationSha256, null);
+        }
+
         public Command {
             Objects.requireNonNull(eventId, "annotation event ID is required");
             Objects.requireNonNull(annotationId, "annotation ID is required");
             Objects.requireNonNull(action, "annotation action is required");
             Objects.requireNonNull(target, "annotation target is required");
             Sha256Digests.requireSha256(annotationSha256, "annotation revision checksum");
+            if (withdrawalOf != null && (action != Action.WITHDRAW || withdrawalOf.equals(eventId)
+                    || withdrawalOf.equals(predecessor))) {
+                throw new IllegalArgumentException("An explicit withdrawal must name a historical approval");
+            }
             if (eventId.equals(predecessor) || (predecessor == null && action != Action.SUBMIT)) {
                 throw new IllegalArgumentException("Annotation transition requires a different exact predecessor");
             }
@@ -73,6 +83,13 @@ public final class DatasetExternalMediaAnnotation {
                     || !prior.target().equals(target)) {
                 throw new IllegalArgumentException("Annotation transition differs from its original review target");
             }
+            // The serialized store separately resolves and checks any historical target.
+            if (withdrawalOf == null) {
+                requireLinearTransition(previous, actor, prior);
+            }
+        }
+
+        private void requireLinearTransition(Event previous, String actor, Command prior) {
             if (action == Action.SUBMIT) {
                 if (prior.action() != Action.REJECT && prior.action() != Action.WITHDRAW
                         && prior.action() != Action.APPROVE) {
@@ -93,6 +110,16 @@ public final class DatasetExternalMediaAnnotation {
                 if (!valid) {
                     throw new IllegalArgumentException("Invalid or non-independent annotation review transition");
                 }
+            }
+        }
+
+        /** Verifies that targeted withdrawal concerns one exact historical approval in this review. */
+        public void requireHistoricalApproval(Event approval) {
+            var approved = Objects.requireNonNull(approval).command();
+            if (withdrawalOf == null || !withdrawalOf.equals(approved.eventId())
+                    || approved.action() != Action.APPROVE || !annotationId.equals(approved.annotationId())
+                    || !target.equals(approved.target()) || !annotationSha256.equals(approved.annotationSha256())) {
+                throw new IllegalArgumentException("Withdrawal does not name this exact historical approval");
             }
         }
     }

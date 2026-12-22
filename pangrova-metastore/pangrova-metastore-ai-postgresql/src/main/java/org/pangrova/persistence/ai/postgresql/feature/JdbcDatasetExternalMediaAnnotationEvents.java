@@ -25,7 +25,7 @@ final class JdbcDatasetExternalMediaAnnotationEvents {
     private static final String TABLE = "training_dataset_external_media_annotation_events";
     private static final String EVENT_FIELDS = """
             event_id,annotation_id,previous_event_id,action,manifest_sha256,media_root_sha256,member_id,
-            sample_offset,sample_length,taxonomy_sha256,annotation_sha256,actor,recorded_at
+            sample_offset,sample_length,taxonomy_sha256,annotation_sha256,actor,recorded_at,withdrawn_approval_event_id
             """;
 
     private JdbcDatasetExternalMediaAnnotationEvents() {}
@@ -56,10 +56,18 @@ final class JdbcDatasetExternalMediaAnnotationEvents {
         }
         var previous = head(connection, key, command.annotationId());
         command.requireTransition(previous.orElse(null), actor);
+        if (command.withdrawalOf() != null) {
+            var historical = read(connection, key, command.withdrawalOf()).orElseThrow(
+                    () -> new IllegalArgumentException("No historical approval within the original release"));
+            command.requireHistoricalApproval(historical);
+            if (isWithdrawn(connection, key, command.withdrawalOf())) {
+                throw new IllegalArgumentException("The exact historical approval was already withdrawn");
+            }
+        }
         var event = new Event(command, actor, now);
         try (var insert = connection.prepareStatement("INSERT INTO " + TABLE
                 + " (tenant_id,catalog_name,schema_name,dataset_name,version," + EVENT_FIELDS
-                + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+                + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
             int i = bindKey(insert, key, 1);
             insert.setObject(i++, command.eventId());
             insert.setObject(i++, command.annotationId());
@@ -73,12 +81,23 @@ final class JdbcDatasetExternalMediaAnnotationEvents {
             insert.setString(i++, target.taxonomySha256());
             insert.setString(i++, command.annotationSha256());
             insert.setString(i++, actor);
-            setInstant(insert, i, now);
+            setInstant(insert, i++, now);
+            insert.setObject(i, command.withdrawalOf());
             if (insert.executeUpdate() != 1) {
                 throw new SQLException("Annotation event did not persist");
             }
         }
         return read(connection, key, event.command().eventId()).orElseThrow();
+    }
+
+    private static boolean isWithdrawn(Connection connection, Key key, UUID approval) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT 1 FROM " + TABLE + WHERE_KEY
+                + " AND action='WITHDRAW' AND COALESCE(withdrawn_approval_event_id,previous_event_id)=?")) {
+            query.setObject(bindKey(query, key, 1), approval);
+            try (var rows = query.executeQuery()) {
+                return rows.next();
+            }
+        }
     }
 
     private static Optional<Event> read(Connection connection, Key key, UUID eventId) throws SQLException {
@@ -93,8 +112,10 @@ final class JdbcDatasetExternalMediaAnnotationEvents {
 
     private static Optional<Event> head(Connection connection, Key key, UUID annotationId) throws SQLException {
         try (var query = connection.prepareStatement("SELECT " + EVENT_FIELDS + " FROM " + TABLE + " review_head"
-                + WHERE_KEY + " AND annotation_id=? AND NOT EXISTS (SELECT 1 FROM " + TABLE + " next"
-                + " WHERE (next.tenant_id,next.catalog_name,next.schema_name,next.dataset_name,next.version,"
+                + WHERE_KEY + " AND annotation_id=? AND withdrawn_approval_event_id IS NULL"
+                + " AND NOT EXISTS (SELECT 1 FROM " + TABLE + " next"
+                + " WHERE next.withdrawn_approval_event_id IS NULL"
+                + " AND (next.tenant_id,next.catalog_name,next.schema_name,next.dataset_name,next.version,"
                 + " next.previous_event_id)=(review_head.tenant_id,review_head.catalog_name,review_head.schema_name,"
                 + " review_head.dataset_name,review_head.version,review_head.event_id))")) {
             query.setObject(bindKey(query, key, 1), annotationId);
@@ -116,7 +137,7 @@ final class JdbcDatasetExternalMediaAnnotationEvents {
                 row.getLong(9), row.getString(10));
         var command = new Command(row.getObject(1, UUID.class), row.getObject(2, UUID.class),
                 row.getObject(3, UUID.class), Action.valueOf(row.getString(4)), target,
-                row.getString("annotation_sha256"));
+                row.getString("annotation_sha256"), row.getObject("withdrawn_approval_event_id", UUID.class));
         return new Event(command, row.getString("actor"), getInstant(row, "recorded_at"));
     }
 }
