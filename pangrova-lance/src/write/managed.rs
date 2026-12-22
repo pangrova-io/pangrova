@@ -25,7 +25,7 @@ use sha2::Digest;
 use crate::canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef;
 use crate::table::managed_reference::{validate, MAX_MANIFEST_BYTES};
 use crate::ffi::dataset_writer::{object_path, sha256};
-use crate::storage::binding::StorageContext;
+use crate::storage::execution_context::StorageContext;
 use crate::{blob::contract, table::control_metadata, schema::physical_schema_identity};
 
 const MAX_AGGREGATE_TRANSACTION_BYTES: usize = 256 * 1024 * 1024;

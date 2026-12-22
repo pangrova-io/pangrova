@@ -23,7 +23,7 @@ use crate::ffi::dataset_writer::{
 use crate::write::managed::{self as managed, CatalogCommitHandler};
 use crate::ffi::reader::ffi;
 use crate::ffi::storage::{into_c_buffer, scoped_storage, LanceCBuffer, LanceCStorage};
-use crate::storage::binding::StorageContext;
+use crate::storage::execution_context::StorageContext;
 use crate::{blob::contract, table::control_metadata};
 
 const PAGE_SIZE: usize = 512;

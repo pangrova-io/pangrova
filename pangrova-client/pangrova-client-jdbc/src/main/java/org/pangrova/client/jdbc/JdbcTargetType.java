@@ -1,5 +1,6 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.client.jdbc.enums.JdbcIntegerTarget;
 import org.pangrova.transport.client.schema.CanonicalTypeDeclarations;
 
 import java.math.BigDecimal;
@@ -32,7 +33,7 @@ final class JdbcTargetType {
     private JdbcTargetType() {}
 
     static Object normalize(Object value, int targetSqlType) throws SQLException {
-        IntegerTarget target = IntegerTarget.forJdbcType(targetSqlType);
+        JdbcIntegerTarget target = JdbcIntegerTarget.forJdbcType(targetSqlType);
         if (value == null || target == null) {
             requireRenderable(value, targetSqlType);
             return value;
@@ -57,7 +58,7 @@ final class JdbcTargetType {
                 throw new SQLException("Cannot bind " + target.name() + " from " + type.getName()
                         + "; expected a supported numeric class", "07006");
             }
-            if (exact < target.minimum || exact > target.maximum) {
+            if (!target.contains(exact)) {
                 throw new ArithmeticException("Value outside target integer range");
             }
             return new JdbcIntegerLiteral(target, exact);
@@ -66,32 +67,7 @@ final class JdbcTargetType {
         }
     }
 
-    enum IntegerTarget {
-        TINYINT(Byte.MIN_VALUE, Byte.MAX_VALUE),
-        SMALLINT(Short.MIN_VALUE, Short.MAX_VALUE),
-        INTEGER(Integer.MIN_VALUE, Integer.MAX_VALUE),
-        BIGINT(Long.MIN_VALUE, Long.MAX_VALUE);
-
-        private final long minimum;
-        private final long maximum;
-
-        IntegerTarget(long minimum, long maximum) {
-            this.minimum = minimum;
-            this.maximum = maximum;
-        }
-
-        private static IntegerTarget forJdbcType(int type) {
-            return switch (type) {
-                case Types.TINYINT -> TINYINT;
-                case Types.SMALLINT -> SMALLINT;
-                case Types.INTEGER -> INTEGER;
-                case Types.BIGINT -> BIGINT;
-                default -> null;
-            };
-        }
-    }
-
-    record JdbcIntegerLiteral(IntegerTarget target, long value) {
+    record JdbcIntegerLiteral(JdbcIntegerTarget target, long value) {
         String render() {
             return "CAST(" + value + " AS " + target.name() + ")";
         }

@@ -35,8 +35,8 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-connector-paimon:PaimonFileIoState",
             "pangrova-coordination-control:MaterializationSourceFreshnessState",
             "pangrova-materialization-lifecycle:ScheduleSettlementStatus",
-            "pangrova-persistence-indexing-api:ScalarGenerationCoverageState",
-            "pangrova-persistence-materialization-api:RetainedReadHoldState",
+            "pangrova-metastore-indexing-api:ScalarGenerationCoverageState",
+            "pangrova-metastore-materialization-api:RetainedReadHoldState",
             "pangrova-protocol:CatalogWriteObjectState",
             "pangrova-streaming-api:CdcWatermarkState",
             "pangrova-common:DatasetVersionState", // Public immutable SDK observation.
@@ -67,9 +67,9 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-connector-api:ClusteringState",
             "pangrova-streaming-api:CdcCommitState",  // CDC two-phase commit coordinator (Req 10.6)
             "pangrova-indexing-lifecycle:IndexFileReadStatus",  // index file read result status
-            "pangrova-persistence-indexing-api:IndexSchemaEvolutionState",
-            "pangrova-persistence-generation-api:SnapshotPinState",
-            "pangrova-persistence-query-api:WriteCommitState",  // distributed write commit lifecycle
+            "pangrova-metastore-indexing-api:IndexSchemaEvolutionState",
+            "pangrova-metastore-generation-api:SnapshotPinState",
+            "pangrova-metastore-query-api:WriteCommitState",  // distributed write commit lifecycle
             // Unified materialization kernel lifecycle enums.
             "pangrova-materialization-api:GcState",
             "pangrova-materialization-api:PinState",
@@ -80,7 +80,7 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-coordination-control:DomainStatus",
             "pangrova-coordination-control:PurgeState",
             "pangrova-coordination-control:Status",
-            "pangrova-persistence-indexing-api:MappingRetirementState",
+            "pangrova-metastore-indexing-api:MappingRetirementState",
             "pangrova-protocol:LanceBlobRetirementState",
             "pangrova-table:ExecutionState"
     );

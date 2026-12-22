@@ -37,7 +37,7 @@ class FileApiIsolationTest {
         Path classes = Path.of(api.toURI());
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         for (String artifact : List.of("pangrova-spi", "pangrova-file-core", "pangrova-file-worker-adapter",
-                "pangrova-persistence-generation-api", "pangrova-persistence-generation-postgresql", "pangrova-worker")) {
+                "pangrova-metastore-generation-api", "pangrova-metastore-generation-postgresql", "pangrova-worker")) {
             assertThat(classpath).doesNotContain(artifact);
             assertThat(java.util.Collections.list(getClass().getClassLoader().getResources(
                     "META-INF/maven/org.pangrova/" + artifact + "/pom.properties"))).isEmpty();

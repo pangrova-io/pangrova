@@ -13,7 +13,7 @@
       "id": "index.build-claim-ownership",
       "doc": "docs/architecture/indexing.md",
       "tests": [
-        "pangrova-persistence/pangrova-persistence-indexing-postgresql/src/test/java/org/pangrova/persistence/indexing/postgresql/build/JdbcIndexBuildClaimOwnershipTest.java"
+        "pangrova-metastore/pangrova-metastore-indexing-postgresql/src/test/java/org/pangrova/persistence/indexing/postgresql/build/JdbcIndexBuildClaimOwnershipTest.java"
       ]
     },
     {

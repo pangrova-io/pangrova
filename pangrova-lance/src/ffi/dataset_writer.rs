@@ -36,7 +36,7 @@ use crate::{
     ffi::reader::ffi,
     ffi::storage::{into_c_buffer, scoped_storage, LanceCBuffer, LanceCStorage},
     schema::physical_schema_identity,
-    storage::binding::{AtomicCommitStore, StorageContext},
+    storage::execution_context::{AtomicCommitStore, StorageContext},
     write::write_drain::LanceCWriteDrainEvidence,
     write::write_identity::{hex_digest, parse_required_string, parse_task_attempt},
 };

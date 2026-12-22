@@ -148,8 +148,8 @@ Index state and index orchestration have separate owners:
 
 - `pangrova-indexing` separates API/SPI, common Codec, builtin strategies and Core
   orchestration (see `pangrova-indexing/README.md`). Persistence ports and their
-  immutable values live in `pangrova-persistence-indexing-api`; existing SQL lives
-  in `pangrova-persistence-indexing-postgresql`. Core depends on the ports, not the
+  immutable values live in `pangrova-metastore-indexing-api`; existing SQL lives
+  in `pangrova-metastore-indexing-postgresql`. Core depends on the ports, not the
   PostgreSQL implementation. Metadata Core does not own index storage.
 - Server supplies the JDBC `CurrentTableAuthorization` participant explicitly.
   Publication invokes it on the same transaction connection at the existing lock
