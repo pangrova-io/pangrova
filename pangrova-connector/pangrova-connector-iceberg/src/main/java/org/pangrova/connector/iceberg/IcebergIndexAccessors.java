@@ -293,6 +293,23 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
         }
     }
 
+    List<DataFileStatistics> getFileStatistics(String schemaName, String tableName,
+            String snapshotId, List<String> dataFilePaths) {
+        reads.requireOrdinaryTable(new SchemaTableName(schemaName, tableName));
+        Table table = catalog.loadTable(TableIdentifier.of(schemaName, tableName));
+        Snapshot snapshot = table.snapshot(Long.parseLong(snapshotId));
+        Integer schemaId = snapshot == null ? null : snapshot.schemaId();
+        Schema schema = schemaId == null ? null : table.schemas().get(schemaId);
+        if (schema == null) {
+            return List.of();
+        }
+        try {
+            return scanFileStatistics(table, schema, new HashSet<>(dataFilePaths), snapshot);
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException("Cannot read accepted Iceberg snapshot statistics", failure);
+        }
+    }
+
     private List<DataFileStatistics> scanFileStatistics(Table table, Schema schema,
                                                         Set<String> targetPaths, Snapshot snapshot)
             throws java.io.IOException {

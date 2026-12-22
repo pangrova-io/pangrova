@@ -669,6 +669,12 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public List<DataFileStatistics> getFileStatistics(String targetCatalogName, String schemaName, String tableName,
+            String snapshotId, List<String> dataFilePaths) {
+        return indexAccessors.getFileStatistics(schemaName, tableName, snapshotId, dataFilePaths);
+    }
+
+    @Override
     public void createBranch(ConnectorSession session, ConnectorTableHandle table, String branchName,
             org.pangrova.connector.api.metadata.BranchCreationOptions options) {
         IcebergTableHandle handle = (IcebergTableHandle) table;

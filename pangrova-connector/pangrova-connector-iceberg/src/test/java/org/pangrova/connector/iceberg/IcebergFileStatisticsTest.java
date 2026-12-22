@@ -214,6 +214,29 @@ class IcebergFileStatisticsTest {
         assertThat(nonNullStats.allRowsSatisfy(ColumnComparisonOperator.EQUAL, "same")).isTrue();
     }
 
+    @Test
+    void readsOriginalFileStatisticsAndSchemaAfterTheHeadAdvances() {
+        Table table = createV3Table("delayed_statistics");
+        String originalFile = writeDataFile(table, 4);
+        long originalSnapshot = table.currentSnapshot().snapshotId();
+        writeDataFile(table, 9);
+        table.updateSchema().renameColumn("name", "label").commit();
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isNotEqualTo(originalSnapshot);
+        assertThat(table.schema().findField("label")).isNotNull();
+
+        var metadata = new IcebergMetadata(catalog, CATALOG_NAME);
+        var statistics = metadata.getFileStatistics(CATALOG_NAME, NAMESPACE, "delayed_statistics",
+                Long.toString(originalSnapshot), List.of(originalFile));
+        assertThat(statistics).singleElement().satisfies(file -> {
+            assertThat(file.dataFilePath()).isEqualTo(originalFile);
+            assertThat(file.snapshotId()).isEqualTo(Long.toString(originalSnapshot));
+            var originalName = findColumn(file.columnStatistics(), "name");
+            assertThat(originalName).isNotNull();
+            assertThat(originalName.rowCount()).isEqualTo(4);
+        });
+    }
+
     private static org.pangrova.connector.api.index.statistics.DataFileStatistics fileStats(
             Table table, FileScanTask task) {
         return IcebergFileStatistics.read(table, task, table.schema(), table.currentSnapshot().snapshotId());

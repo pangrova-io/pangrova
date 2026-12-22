@@ -594,6 +594,17 @@ public interface ConnectorMetadata
         return java.util.List.of();
     }
 
+    /**
+     * Gets statistics for an accepted snapshot. Snapshot-aware connectors must
+     * read that snapshot, not stamp its identity onto statistics from a newer read.
+     * Callers validate returned snapshot evidence before persisting it.
+     */
+    default java.util.List<org.pangrova.connector.api.index.statistics.DataFileStatistics> getFileStatistics(
+            String catalogName, String schemaName, String tableName, String snapshotId,
+            java.util.List<String> dataFilePaths) {
+        return getFileStatistics(catalogName, schemaName, tableName, dataFilePaths);
+    }
+
     // --- Column access validation (additive default — no migration required) ---
 
     /**
