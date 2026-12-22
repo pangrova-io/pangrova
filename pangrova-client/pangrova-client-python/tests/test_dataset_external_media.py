@@ -43,6 +43,22 @@ class DatasetExternalMediaTest(unittest.TestCase):
             "manifestSha256": self.manifest, "mediaRootSha256": self.root, "memberId": "cam-1",
             "offset": 57, "length": 3})
 
+    def test_discovery_accepts_the_bounded_multi_page_root_and_rejects_over_limit(self):
+        fixture = CoordinatorFixture()
+        response = self.metadata()
+        response["members"] = [
+            {"memberId": f"member-{index:03d}-" + "x" * 100, "offset": index,
+             "length": 1, "objectSha256": "e" * 64}
+            for index in range(128)
+        ]
+        fixture.override = lambda method, path, body: (200, response)
+        with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
+            self.assertEqual(len(discover_external_media(client, self.snapshot()).members), 128)
+            response["members"].append({"memberId": "over-limit", "offset": 0, "length": 1,
+                                        "objectSha256": "e" * 64})
+            with self.assertRaisesRegex(ProtocolError, "authorized external Dataset media manifest"):
+                discover_external_media(client, self.snapshot())
+
     def test_wrong_root_and_revocation_do_not_deliver_bytes_or_retry(self):
         fixture = CoordinatorFixture()
         responses = iter((

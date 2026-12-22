@@ -145,6 +145,52 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         assertThat(restarted.find(otherKey).orElseThrow().snapshot()).contains(other.publication());
     }
 
+    @Test
+    void reopensOriginalMediaProofAcrossFullAndTerminalPages() throws Exception {
+        verifyPagedExternalMediaPublication(MigratedPostgres.create());
+    }
+
+    static void verifyPagedExternalMediaPublication(DataSource db) throws Exception {
+        var store = store(db);
+        var staged = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/media.bin", "exact-v1", 100);
+        var stageId = java.util.UUID.randomUUID();
+        var profile = java.util.UUID.randomUUID();
+        var originals = java.util.stream.IntStream.range(0, 17)
+                .mapToObj(i -> new DatasetExternalMediaManifest.DeclaredMember("sample-%02d".formatted(16 - i),
+                        stageId, NOW, "media", profile, 3, "media.bin", staged, "a".repeat(64), i, 1))
+                .toList();
+        var declaration = new DatasetExternalMediaManifest.Declaration(originals);
+        var frozen = enroll(store, "tenant-a", "paged", Optional.of(declaration));
+        var cohort = frozen.cohort();
+        var key = cohort.definition().key();
+        var root = new DatasetExternalMediaManifest(frozen.logical().definitionSha256(),
+                cohort.definition().retentionUntil(), originals.stream()
+                        .map(m -> m.prove(staged, m.objectSha256(), cohort.definition().retentionUntil())).toList());
+        store.markSnapshotPublishedWithExternalMedia(key, frozen.publication(), cohort.intent(), root, NOW);
+        assertThat(store(db).externalMedia(key)).contains(root);
+        assertThat(root.members().get(0).memberId()).isEqualTo("sample-00");
+        assertThat(root.members().get(16).memberId()).isEqualTo("sample-16");
+        try (var c = db.getConnection(); var statement = c.createStatement()) {
+            try (var result = statement.executeQuery("""
+                    SELECT ordinal, jsonb_array_length(members)
+                    FROM training_dataset_external_media_pages WHERE dataset_name='paged' ORDER BY ordinal
+                    """)) {
+                for (int index = 0; index < 3; index++) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getInt(1)).isEqualTo(index);
+                    assertThat(result.getInt(2)).isEqualTo(index == 2 ? 1 : 8);
+                }
+                assertThat(result.next()).isFalse();
+            }
+            assertThatThrownBy(() -> statement.executeUpdate(
+                    "DELETE FROM training_dataset_external_media_pages WHERE dataset_name='paged' AND ordinal=1"))
+                    .hasMessageContaining("page is immutable");
+        }
+        assertThat(store(db).markSnapshotPublishedWithExternalMedia(
+                key, frozen.publication(), cohort.intent(), root, NOW).readManifestSha256())
+                .contains(frozen.publication().manifestSha256());
+    }
+
     static void verify(DataSource db) {
         var store = store(db);
         var anchors = new JdbcExecutionAnchorStore(db);

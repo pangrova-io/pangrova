@@ -20,15 +20,17 @@ import java.util.UUID;
 /** Metadata-only identity of provider-held objects. The Dataset never gains their deletion authority. */
 @Internal
 public record DatasetExternalMediaManifest(String definitionSha256, Instant retainThrough, List<Member> members) {
-    public static final int MAX_INLINE_MEMBERS = 8;
-    public static final long MAX_INLINE_OBJECT_BYTES = 64L * 1024 * 1024;
+    /** Each committed page is checked independently; the inline declaration has a separate bound. */
+    public static final int MAX_PAGE_MEMBERS = 8;
+    public static final int MAX_DECLARED_MEMBERS = 128;
+    public static final long MAX_TOTAL_PROOF_BYTES = 64L * 1024 * 1024;
 
     public DatasetExternalMediaManifest {
         Sha256Digests.requireSha256(definitionSha256, "Dataset external-media definition SHA-256");
         Objects.requireNonNull(retainThrough);
         members = List.copyOf(members).stream()
                 .sorted((a, b) -> Utf8Order.compareUnsigned(a.memberId(), b.memberId())).toList();
-        if (members.isEmpty() || members.size() > MAX_INLINE_MEMBERS) {
+        if (members.isEmpty() || members.size() > MAX_DECLARED_MEMBERS) {
             throw new IllegalArgumentException("Invalid bounded external Dataset media manifest");
         }
         var ids = new HashSet<String>();
@@ -45,7 +47,7 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
                 throw new IllegalArgumentException("Shared media revision has conflicting byte identity");
             }
         }
-        if (bytes > MAX_INLINE_OBJECT_BYTES) {
+        if (bytes > MAX_TOTAL_PROOF_BYTES) {
             throw new IllegalArgumentException("External Dataset media manifest exceeds the inline object budget");
         }
     }
@@ -86,7 +88,7 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
         public Declaration {
             members = List.copyOf(members).stream()
                     .sorted((a, b) -> Utf8Order.compareUnsigned(a.memberId(), b.memberId())).toList();
-            if (members.isEmpty() || members.size() > MAX_INLINE_MEMBERS) {
+            if (members.isEmpty() || members.size() > MAX_DECLARED_MEMBERS) {
                 throw new IllegalArgumentException("External media requires a bounded nonempty member manifest");
             }
             var uniqueMembers = new HashSet<String>();
@@ -97,7 +99,7 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
                 }
                 bytes = Math.addExact(bytes, member.object().sizeBytes());
             }
-            if (bytes > MAX_INLINE_OBJECT_BYTES) {
+            if (bytes > MAX_TOTAL_PROOF_BYTES) {
                 throw new IllegalArgumentException("External Dataset media declarations exceed the proof work budget");
             }
         }

@@ -854,6 +854,14 @@ order: source revision, original catalog deployment and read identity, retained 
 scope and protected one-branch plan hash. The existing durable manifest root commits this complete
 vector, including empty sources. V312 qualifies staging uniqueness by occurrence ID while retaining the
 real locator domain, key and revision. The ordinary scalar member format and commitment do not change.
+The qualified external-media proof root stores up to 128 declared members in
+immutable PostgreSQL metadata pages of eight members, with a fixed 64 MiB
+total proof-work ceiling. The original Dataset transaction seals every page
+before publication; reopening verifies ordinal, cardinality, the page byte
+checksum, and the unchanged canonical manifest root. Neither this bounded
+qualification nor metadata paging confers deletion rights. Larger manifest
+intake and live object-storage qualification remain separate.
+
 The existing bounded member index and application-confirmed checkpoint select exactly one original
 occurrence; the real Native whole-object or selected partition path forms its result task under the
 original retained read lease.

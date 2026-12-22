@@ -48,7 +48,7 @@ class ExternalMediaManifest:
 
     def __post_init__(self) -> None:
         if (not isinstance(self.dataset, SnapshotDatasetManifest) or not _digest(self.media_root_sha256)
-                or not 1 <= len(self.members) <= 8
+                or not 1 <= len(self.members) <= 128
                 or any(not isinstance(member, ExternalMediaMember) for member in self.members)
                 or len({member.member_id for member in self.members}) != len(self.members)):
             raise ValueError("Invalid retained Dataset external media manifest")
@@ -69,7 +69,7 @@ def discover_external_media(
     _check_expiry(dataset.retention_until)
     query = urlencode({"manifestSha256": dataset.manifest_sha256})
     _, response = client._request_json("GET", path + "?" + query, timeout=_remaining_timeout(deadline),
-                                      response_limit=8192)
+                                      response_limit=144 * 1024)
     _remaining_timeout(deadline)
     _check_expiry(dataset.retention_until)
     try:
