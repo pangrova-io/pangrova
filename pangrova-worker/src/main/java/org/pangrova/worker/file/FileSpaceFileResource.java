@@ -145,6 +145,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
         return operations.call(() -> {
             var checked = require(descriptor, "retention_proof");
             var challenge = checked.retentionChallenge();
+            long deadline = retentionDeadline(checked);
             var revision = challenge.revision();
             var store = accessor(checked);
             var target = location(checked);
@@ -153,22 +154,24 @@ public final class FileSpaceFileResource implements AutoCloseable {
             }
             try (var reservation = reads.reserve()) {
                 var retained = store.requireImmutableRetentionThrough(target, revision,
-                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()));
+                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()), retentionBudget(deadline));
                 require(checked, "retention_proof");
-                verifyRetentionContent(checked, store, target, challenge, reservation);
+                verifyRetentionContent(store, target, challenge, reservation, deadline);
                 require(checked, "retention_proof");
+                retentionBudget(deadline);
                 completed(checked, AuditEventType.FILE_METADATA_READ, 0);
                 return new StageObjectRetention.Proof(challenge, retained.toEpochMilli());
             }
         });
     }
 
-    private void verifyRetentionContent(FileAccessDescriptor checked, ObjectStoreAccessor store, ObjectLocation target,
-            StageObjectRetention.Challenge challenge, FileReadWatchdog.Reservation reservation) throws IOException {
+    private void verifyRetentionContent(ObjectStoreAccessor store, ObjectLocation target,
+            StageObjectRetention.Challenge challenge, FileReadWatchdog.Reservation reservation, long deadline)
+            throws IOException {
         var digest = Sha256Digests.sha256();
         var revision = challenge.revision();
-        var provider = store.openRevisionRange(target, revision, 0, revision.sizeBytes());
-        try (var input = reads.open(provider, checked.expiresAtEpochMillis(), clock, reservation)) {
+        var provider = store.openRevisionRange(target, revision, 0, revision.sizeBytes(), retentionBudget(deadline));
+        try (var input = reads.open(provider, deadline, clock, reservation)) {
             byte[] buffer = new byte[64 * 1024];
             long remaining = revision.sizeBytes();
             while (remaining > 0) {
@@ -194,6 +197,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
         return operations.call(() -> {
             var checked = require(verified(descriptor, signature), "retention_window");
             var challenge = checked.retentionChallenge();
+            long deadline = retentionDeadline(checked);
             var window = checked.retentionWindow();
             var revision = challenge.revision();
             var store = accessor(checked);
@@ -203,24 +207,38 @@ public final class FileSpaceFileResource implements AutoCloseable {
             }
             try (var reservation = reads.reserve()) {
                 var retention = store.requireImmutableRetentionThrough(target, revision,
-                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()));
+                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()), retentionBudget(deadline));
                 if (retention.isBefore(java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()))) {
                     throw new IllegalStateException("Original Stage media retention is unavailable");
                 }
                 require(checked, "retention_window");
-                var provider = store.openRevisionRange(target, revision, window.offset(), window.length());
+                var provider = store.openRevisionRange(target, revision, window.offset(), window.length(),
+                        retentionBudget(deadline));
                 byte[] bytes;
-                try (var input = reads.open(provider, checked.expiresAtEpochMillis(), clock, reservation)) {
+                try (var input = reads.open(provider, deadline, clock, reservation)) {
                     bytes = input.readNBytes(window.length());
                     if (bytes.length != window.length() || input.read() != -1) {
                         throw new IOException("Retained media provider returned a different byte extent");
                     }
                 }
                 require(checked, "retention_window");
+                retentionBudget(deadline);
                 completed(checked, AuditEventType.FILE_DOWNLOADED, bytes.length);
                 return new StageObjectRetention.JoinedWindow(challenge, window, bytes, Sha256Digests.sha256Hex(bytes));
             }
         });
+    }
+
+    private long retentionDeadline(FileAccessDescriptor descriptor) {
+        return Math.min(Math.min(descriptor.expiresAtEpochMillis(),
+                Math.addExact(clock.getAsLong(), StageObjectRetention.IO_TIMEOUT.toMillis())),
+                descriptor.retentionChallenge().retainThroughEpochMillis());
+    }
+
+    private Duration retentionBudget(long deadline) throws IOException {
+        long remaining = deadline - clock.getAsLong();
+        if (remaining <= 0) throw new IOException("Original Stage retention operation deadline expired");
+        return Duration.ofMillis(remaining);
     }
 
     /** Read one exact Stage key. Only a provider-confirmed absence yields an empty selection. */

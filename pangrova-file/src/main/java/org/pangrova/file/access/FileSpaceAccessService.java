@@ -303,7 +303,12 @@ public final class FileSpaceAccessService {
             throw new AccessDeniedException("Retention proof differs from the authorized Stage scope or horizon");
         }
         String workerUrl = selectWorker();
-        long expiresAt = context.clock().getAsLong() + context.ttl().toMillis();
+        long now = context.clock().getAsLong();
+        long expiresAt = Math.addExact(now, context.ttl().toMillis());
+        if (challenge != null) {
+            expiresAt = Math.min(Math.min(expiresAt, Math.addExact(now, StageObjectRetention.IO_TIMEOUT.toMillis())),
+                    challenge.retainThroughEpochMillis());
+        }
         var route = FileStorageRoute.fromProfile(profile);
         // A legacy consumer cannot silently reinterpret an explicit CNAME as a virtual-hosted endpoint.
         String legacyEndpoint = route == null ? profile.endpoint() : "";

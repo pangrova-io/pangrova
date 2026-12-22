@@ -164,6 +164,10 @@ class FileSpaceAccessServiceTest {
                 .isInstanceOf(AccessDeniedException.class);
         var issued = service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", request);
         assertThat(issued.operation()).isEqualTo("retention_proof");
+        assertThat(issued.expiresAtEpochMillis()).isEqualTo(NOW + StageObjectRetention.IO_TIMEOUT.toMillis());
+        var earlyHorizon = new StageObjectRetention.Challenge(request.revision(), request.contentSha256(), NOW + 1_000);
+        assertThat(service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", earlyHorizon)
+                .expiresAtEpochMillis()).isEqualTo(NOW + 1_000);
         assertThat(descriptor(issued)).containsEntry("path", "file.bin").containsKey("retentionChallenge");
         assertThat(issued.signature()).isEqualTo(FileAccessSignature.sign(SECRET, issued.descriptor()));
         assertThatThrownBy(() -> service.grant(USER, "stages", "media", "raw", "landing", "file.bin",

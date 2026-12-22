@@ -2,6 +2,7 @@ package org.pangrova.filesystem.s3.object;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -240,7 +241,17 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     public Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
             Instant through) {
         Objects.requireNonNull(through, "Original immutable retention horizon");
-        var response = headRevision(location, receipt).response();
+        return requireFixedRetention(headRevision(location, receipt).response(), through);
+    }
+
+    @Override
+    public Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant through, Duration maxIo) {
+        Objects.requireNonNull(through, "Original immutable retention horizon");
+        return requireFixedRetention(headRevision(location, receipt, requireIoBudget(maxIo)).response(), through);
+    }
+
+    private static Instant requireFixedRetention(HeadObjectResponse response, Instant through) {
         var retained = response.objectLockRetainUntilDate();
         var eventHold = response.objectLockEventHold();
         // An active event hold reports a computed (moving) date, not a fixed date.
@@ -259,6 +270,10 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     private record ExactHead(FileStat stat, HeadObjectResponse response) {}
 
     private ExactHead headRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        return headRevision(location, receipt, null);
+    }
+
+    private ExactHead headRevision(ObjectLocation location, ExactObjectRevision receipt, Duration maxIo) {
         requireExactProfile(location);
         String path = location.requireRevisionPath(storageType(), receipt);
         try {
@@ -266,7 +281,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                     .bucket(location.profile().bucket()).expectedBucketOwner(location.profile().expectedBucketOwner())
                     .key(location.key(path))
                     .versionId(receipt.versionId())
-                    .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build());
+                    .overrideConfiguration(config -> exactIo(config, maxIo)).build());
             var observed = stat(path, response);
             if (Boolean.TRUE.equals(response.deleteMarker())
                     || !receipt.versionId().equals(observed.immutableVersionId())
@@ -295,6 +310,28 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 offset, length, true);
     }
 
+    @Override
+    public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
+            long offset, long length, Duration maxOpenIo) throws IOException {
+        requireExactProfile(location);
+        String path = location.requireRevisionPath(storageType(), receipt);
+        return openPinnedRange(location, new RangeIdentity(path, receipt.sizeBytes(), receipt.versionId(), null),
+                offset, length, true, requireIoBudget(maxOpenIo));
+    }
+
+    private static Duration requireIoBudget(Duration budget) {
+        if (budget == null || budget.isNegative() || budget.isZero()) {
+            throw new IllegalArgumentException("Exact S3 provider call requires a positive budget");
+        }
+        return budget;
+    }
+
+    private static void exactIo(software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration.Builder config,
+            Duration maxIo) {
+        singleAttempt(config);
+        if (maxIo != null) config.apiCallTimeout(maxIo).apiCallAttemptTimeout(maxIo);
+    }
+
     static void singleAttempt(software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration.Builder config) {
         config.addPlugin(owner -> owner.overrideConfiguration(owner.overrideConfiguration().toBuilder()
                 .retryStrategy(software.amazon.awssdk.retries.StandardRetryStrategy.builder().maxAttempts(1).build())
@@ -305,8 +342,12 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     private record RangeIdentity(String path, long size, String versionId, String etag) {}
 
     private InputStream openPinnedRange(ObjectLocation location, RangeIdentity current,
-            long offset, long length, boolean exactReceipt)
-            throws IOException {
+            long offset, long length, boolean exactReceipt) throws IOException {
+        return openPinnedRange(location, current, offset, length, exactReceipt, null);
+    }
+
+    private InputStream openPinnedRange(ObjectLocation location, RangeIdentity current,
+            long offset, long length, boolean exactReceipt, Duration maxOpenIo) throws IOException {
         String path = current.path();
         String key = location.key(path);
         long expectedLength = checkedRangeLength(current, offset, length);
@@ -322,7 +363,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         } else {
             throw precondition("S3 byte range requires an immutable version or ETag");
         }
-        if (exactReceipt) request.overrideConfiguration(S3ObjectStoreAccessor::singleAttempt);
+        if (exactReceipt) request.overrideConfiguration(config -> exactIo(config, maxOpenIo));
         try {
             ResponseInputStream<GetObjectResponse> stream = client.getObject(request.build());
             try {

@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 
+import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -12,6 +13,9 @@ import java.util.Set;
 /** Fixed-horizon proof for one authorized external Stage object; neither a read grant nor a delete right. */
 @Internal
 public final class StageObjectRetention {
+    /** The signed Worker/provider window must close before the Coordinator HTTP wait. */
+    public static final Duration IO_TIMEOUT = Duration.ofSeconds(25);
+
     private StageObjectRetention() {}
 
     /** The concrete version and byte identity must be captured before requesting a proof. */

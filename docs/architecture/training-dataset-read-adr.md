@@ -860,6 +860,10 @@ total proof-work ceiling. Several clips share a whole-object proof only
 within one publication, with the exact same immutable Stage, profile revision,
 path, version, content digest, and requested horizon. Each clip still checks
 its own range and current access. The 64 KiB read-window limit is independent.
+A signed proof/window has a 25-second Worker budget before the caller's
+30-second transport limit. Exact-version HEAD, GET opening, streamed bytes
+and final delivery share the same remaining deadline. Unrelated FILE and
+object-store operations retain their existing timeouts.
 The original Dataset transaction seals every page
 before publication; reopening verifies ordinal, cardinality, the page byte
 checksum, and the unchanged canonical manifest root. Discovery returns one

@@ -2,6 +2,7 @@ package org.pangrova.worker.file;
 
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
@@ -32,6 +33,10 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -129,9 +134,102 @@ class StageObjectRetentionProofTest {
         }
     }
 
+    private record SlowProofResponse(String phase, CountDownLatch afterTimeout) {
+        private void stall() throws IOException {
+            try {
+                if (!afterTimeout.await(12, TimeUnit.SECONDS)) throw new IOException("Slow test response was not released");
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Slow test response interrupted", cancelled);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(18)
+    void signedDeadlineBoundsHeadGetOpenAndBodyAndReleasesTheOnlyReadSlot() throws Exception {
+        var requests = java.util.Collections.synchronizedList(new ArrayList<String>());
+        var slow = new AtomicReference<SlowProofResponse>();
+        var store = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var httpThreads = Executors.newCachedThreadPool();
+        store.setExecutor(httpThreads);
+        store.createContext("/", exchange -> {
+            try (exchange) {
+                String method = exchange.getRequestMethod();
+                requests.add(method + " " + exchange.getRequestURI().getRawQuery());
+                if (!"123456789012".equals(exchange.getRequestHeaders().getFirst("x-amz-expected-bucket-owner"))) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                var current = slow.get();
+                if (current != null && current.phase().equals(method)) current.stall();
+                var headers = exchange.getResponseHeaders();
+                headers.set("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT");
+                headers.set("ETag", "\"original\"");
+                headers.set("x-amz-version-id", VERSION);
+                headers.set("Content-Length", Integer.toString(PAYLOAD.length));
+                if (method.equals("HEAD")) {
+                    headers.set("x-amz-object-lock-mode", "COMPLIANCE");
+                    headers.set("x-amz-object-lock-retain-until-date", RETAINED.toString());
+                    exchange.sendResponseHeaders(200, -1);
+                } else {
+                    headers.set("Content-Range", "bytes 0-" + (PAYLOAD.length - 1) + "/" + PAYLOAD.length);
+                    exchange.sendResponseHeaders(206, PAYLOAD.length);
+                    if (current != null && current.phase().equals("BODY")) {
+                        exchange.getResponseBody().write(PAYLOAD, 0, 1);
+                        exchange.getResponseBody().flush();
+                        current.stall();
+                        exchange.getResponseBody().write(PAYLOAD, 1, PAYLOAD.length - 1);
+                    } else {
+                        exchange.getResponseBody().write(PAYLOAD);
+                    }
+                }
+            }
+        });
+        store.start();
+        String endpoint = "http://127.0.0.1:" + store.getAddress().getPort();
+        var alarms = Executors.newSingleThreadScheduledExecutor();
+        try (var worker = new FileSpaceFileResource(new ObjectStoreAccessorFactory(List.of(
+                new S3ObjectStoreAccessorProvider(AnonymousCredentialsProvider.create()))), SECRET,
+                JsonMapperFactory.create(), System::currentTimeMillis, event -> {}, new FileReadWatchdog(alarms, 1))) {
+            String hash = Sha256Digests.sha256Hex(PAYLOAD);
+            var normal = grant(endpoint, hash);
+            assertThat(worker.retentionProof(normal).retainedUntilEpochMillis()).isEqualTo(RETAINED.toEpochMilli());
+            for (String phase : List.of("HEAD", "GET", "BODY")) {
+                requests.clear();
+                var delayed = new SlowProofResponse(phase, new CountDownLatch(1));
+                slow.set(delayed);
+                try {
+                    var grant = grant(endpoint, hash, System.currentTimeMillis() + 1_500);
+                    long started = System.nanoTime();
+                    assertThatThrownBy(() -> worker.retentionProof(grant))
+                            .isInstanceOfAny(PangrovaException.class, IOException.class);
+                    assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)).isLessThan(5_000);
+                    if (phase.equals("HEAD")) {
+                        assertThat(requests).containsExactly("HEAD versionId=" + VERSION);
+                    } else {
+                        assertThat(requests).containsExactly(
+                                "HEAD versionId=" + VERSION, "GET versionId=" + VERSION);
+                    }
+                } finally {
+                    slow.set(null);
+                    delayed.afterTimeout().countDown();
+                }
+                assertThat(worker.retentionProof(normal).retainedUntilEpochMillis()).isEqualTo(RETAINED.toEpochMilli());
+            }
+        } finally {
+            store.stop(0);
+            httpThreads.shutdownNow();
+        }
+    }
+
     private static FileAccessDescriptor grant(String endpoint, String sha256) {
+        return grant(endpoint, sha256, Long.MAX_VALUE);
+    }
+
+    private static FileAccessDescriptor grant(String endpoint, String sha256, long expiresAt) {
         var ordinary = new FileAccessDescriptor("stage-s3", StorageType.S3, "fixture-bucket", "", endpoint,
-                "us-east-1", true, "stage", KEY, "head", Long.MAX_VALUE, UUID.randomUUID().toString(),
+                "us-east-1", true, "stage", KEY, "head", expiresAt, UUID.randomUUID().toString(),
                 "publisher", "sample-tenant", UUID.randomUUID().toString(), 1);
         var options = java.util.Map.of("path-style-access", "true", "expected-bucket-owner", "123456789012");
         var profile = new org.pangrova.filesystem.api.profile.StorageProfile(ordinary.profileName(), ordinary.type(),
