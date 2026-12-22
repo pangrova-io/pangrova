@@ -97,6 +97,17 @@ class StageImportManifestTest {
         }
     }
 
+    @Test
+    void streamedEncodingKeepsTheOriginalCanonicalUtf8AndLargeLengthDigest() {
+        var candidate = new StageImportManifest(UUID.fromString("00000000-0000-0000-0000-000000000001"),
+                "tenant", "alice", "execution", UUID.fromString("00000000-0000-0000-0000-000000000002"),
+                Instant.EPOCH, "profile", UUID.fromString("00000000-0000-0000-0000-000000000003"), 1, "table",
+                BACKEND, StagePublicationMode.EXACT_VERSIONED, Instant.EPOCH,
+                List.of(new StageImportManifest.Source("α/frame.bin", "version-α", "", 17),
+                        new StageImportManifest.Source("z/audio.wav", "opaque-v2", "multipart-opaque", 4_294_967_297L)));
+        assertThat(candidate.sha256()).isEqualTo("da35bbf78281921eb464e7ba90cbcffb168efffb9e784345e3acc3660097d688");
+    }
+
     private static StageImportManifest manifest(List<StageImportManifest.Source> sources) {
         return manifest(StagePublicationMode.GOVERNED_CONTENT, sources);
     }

@@ -8,13 +8,15 @@ import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 
-import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.DigestOutputStream;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -261,9 +263,12 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
     }
 
     private static String digest(Encoding encoding) {
-        try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
+        var digest = Sha256Digests.sha256();
+        try (var stream = new DigestOutputStream(OutputStream.nullOutputStream(), digest);
+                var out = new DataOutputStream(stream)) {
             encoding.write(out);
-            return Sha256Digests.sha256Hex(bytes.toByteArray());
+            out.flush();
+            return HexFormat.of().formatHex(digest.digest());
         } catch (IOException impossible) {
             throw new IllegalStateException(impossible);
         }
