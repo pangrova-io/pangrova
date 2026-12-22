@@ -30,7 +30,7 @@
 
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-persistence-generation-api</artifactId>
+            <artifactId>pangrova-metastore-generation-api</artifactId>
         </dependency>
 
         <dependency>

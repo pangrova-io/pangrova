@@ -8,10 +8,10 @@ sidebar_label: "Distributed Architecture"
 
 Cluster membership snapshots, process identities and lease values live in
 `pangrova-coordination-api`. Their persistence ports now live in the dedicated
-`pangrova-persistence-coordination-api`: `.api.membership`, `.api.lease` and
+`pangrova-metastore-coordination-api`: `.api.membership`, `.api.lease` and
 `.api.admission`, with the real quorum extension in `.api.provider` in the same
 artifact. PostgreSQL and process-local Memory implementations are separate
-`pangrova-persistence-coordination-postgresql` and `pangrova-persistence-coordination-memory`
+`pangrova-metastore-coordination-postgresql` and `pangrova-metastore-coordination-memory`
 artifacts. Core receives these contracts explicitly; it cannot select a Memory backend.
 
 `CoordinatorLeaseBootstrap` in Server discovers CoordinationProviderFactory registrations and selects the configured ID or alias.
@@ -39,7 +39,7 @@ singleton work, the Coordinator renews that exact epoch for a full lease interva
 If the lease has expired or changed owners, the candidate stays in standby.
 
 Query persistence has separate PostgreSQL and process-local Memory artifacts under
-`pangrova-persistence-query-*`. HA receives its anchor store explicitly and cannot replace
+`pangrova-metastore-query-*`. HA receives its anchor store explicitly and cannot replace
 that backend when binding the process authority. Task completion also requires an explicit
 write journal; Core cannot create an implicit Memory fallback. PostgreSQL write journal
 construction checks the canonical schema and performs no DDL. Memory provides no restart

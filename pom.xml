@@ -19,7 +19,7 @@
         <module>pangrova-types</module>
         <module>pangrova-function</module>
         <module>pangrova-batch</module>
-        <module>pangrova-persistence</module>
+        <module>pangrova-metastore</module>
         <module>pangrova-config</module>
         <module>pangrova-cache</module>
 
@@ -39,7 +39,6 @@
         <module>pangrova-worker</module>
         <module>pangrova-table</module>
         <module>pangrova-file</module>
-        <module>pangrova-schema-migrations</module>
         <module>pangrova-metadata</module>
         <module>pangrova-semantic</module>
         <module>pangrova-ai</module>
@@ -184,31 +183,31 @@
 
     <dependencyManagement>
         <dependencies>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-indexing-api</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-materialization-api</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-indexing-postgresql</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-materialization-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-postgresql</artifactId><version>${project.version}</version></dependency>
 
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-memory</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-redis</artifactId><version>${project.version}</version></dependency>            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metadata-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metadata-codec</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-catalog-api</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-workflow-api</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-workflow-postgresql</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-catalog-postgresql</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-file-api</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-file-postgresql</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-catalog-api</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-workflow-api</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-workflow-postgresql</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-catalog-postgresql</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-file-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-file-postgresql</artifactId><version>${project.version}</version></dependency>
 
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-table-api</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-table-postgresql</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-table-memory</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-table-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-table-postgresql</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-table-memory</artifactId><version>${project.version}</version></dependency>
 
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-query-postgresql</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-query-memory</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-query-postgresql</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-query-memory</artifactId><version>${project.version}</version></dependency>
 
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-coordination-api</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-coordination-postgresql</artifactId><version>${project.version}</version></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-coordination-memory</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-coordination-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-coordination-postgresql</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-coordination-memory</artifactId><version>${project.version}</version></dependency>
 
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-execution-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-execution-context</artifactId><version>${project.version}</version></dependency>
@@ -227,13 +226,13 @@
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secret-env</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secret-file</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-kms-aws</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-security-api</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-security-postgresql</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-security-memory</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-security-api</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-security-postgresql</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-security-memory</artifactId><version>${project.version}</version></dependency>
 
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-indexing-codec</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-jdbc-api</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-query-api</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-api</artifactId><version>${project.version}</version></dependency>
+            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-query-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-connector-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-scheduler-strategies-builtin</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-scheduler-api</artifactId><version>${project.version}</version></dependency>
@@ -244,7 +243,7 @@
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-server-coordinator</artifactId><version>${project.version}</version></dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-persistence-generation-api</artifactId>
+                <artifactId>pangrova-metastore-generation-api</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <!-- Core dependencies -->
@@ -523,7 +522,7 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-persistence-jdbc-support</artifactId>
+                <artifactId>pangrova-metastore-jdbc-support</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -548,7 +547,7 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-persistence-generation-postgresql</artifactId>
+                <artifactId>pangrova-metastore-generation-postgresql</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -574,7 +573,7 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-persistence-materialization-postgresql</artifactId>
+                <artifactId>pangrova-metastore-materialization-postgresql</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -656,7 +655,7 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-schema-migrations</artifactId>
+                <artifactId>pangrova-metastore-migrations</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -671,7 +670,7 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-persistence-semantic-postgresql</artifactId>
+                <artifactId>pangrova-metastore-semantic-postgresql</artifactId>
                 <version>${project.version}</version>
             </dependency>
 
@@ -727,7 +726,7 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-persistence-ai-postgresql</artifactId>
+                <artifactId>pangrova-metastore-ai-postgresql</artifactId>
                 <version>${project.version}</version>
             </dependency>
 
@@ -986,12 +985,12 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-persistence-streaming-postgresql</artifactId>
+                <artifactId>pangrova-metastore-streaming-postgresql</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-persistence-streaming-memory</artifactId>
+                <artifactId>pangrova-metastore-streaming-memory</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -1026,7 +1025,7 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-persistence-governance-postgresql</artifactId>
+                <artifactId>pangrova-metastore-governance-postgresql</artifactId>
                 <version>${project.version}</version>
             </dependency>
 

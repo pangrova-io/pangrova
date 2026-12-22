@@ -43,8 +43,8 @@ class TableApiClasspathTest {
         assertThat(new TableRef("catalog", "schema", "table")).isNotNull();
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         assertThat(classpath).isNotBlank();
-        for (String artifact : List.of("pangrova-spi", "pangrova-persistence-generation-api",
-                "pangrova-persistence-generation-postgresql", "pangrova-coordination-control", "pangrova-worker")) {
+        for (String artifact : List.of("pangrova-spi", "pangrova-metastore-generation-api",
+                "pangrova-metastore-generation-postgresql", "pangrova-coordination-control", "pangrova-worker")) {
             assertThat(classpath).doesNotContain(artifact);
             assertThat(java.util.Collections.list(loader.getResources(
                     "META-INF/maven/org.pangrova/" + artifact + "/pom.properties"))).isEmpty();

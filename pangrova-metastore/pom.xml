@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.pangrova</groupId>
+        <artifactId>pangrova-bom</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+    <artifactId>pangrova-metastore</artifactId>
+    <packaging>pom</packaging>
+    <name>Pangrova Metastore</name>
+    <description>Metadata and control-plane store contracts, backend implementations, and canonical schema migrations</description>
+    <modules>
+        <module>pangrova-metastore-migrations</module>
+        <module>pangrova-metastore-materialization-api</module>
+        <module>pangrova-metastore-indexing-api</module>
+        <module>pangrova-metastore-indexing-postgresql</module>
+        <module>pangrova-metastore-catalog-api</module>
+        <module>pangrova-metastore-catalog-postgresql</module>
+        <module>pangrova-metastore-file-api</module>
+        <module>pangrova-metastore-file-postgresql</module>
+        <module>pangrova-metastore-table-api</module>
+        <module>pangrova-metastore-table-postgresql</module>
+        <module>pangrova-metastore-table-memory</module>
+        <module>pangrova-metastore-query-postgresql</module>
+        <module>pangrova-metastore-query-memory</module>
+        <module>pangrova-metastore-coordination-api</module>
+        <module>pangrova-metastore-coordination-postgresql</module>
+        <module>pangrova-metastore-coordination-memory</module>
+        <module>pangrova-metastore-security-postgresql</module>
+        <module>pangrova-metastore-security-memory</module>
+        <module>pangrova-metastore-security-api</module>
+        <module>pangrova-metastore-jdbc-api</module>
+        <module>pangrova-metastore-query-api</module>
+        <module>pangrova-metastore-jdbc-support</module>
+        <module>pangrova-metastore-generation-api</module>
+        <module>pangrova-metastore-generation-postgresql</module>
+        <module>pangrova-metastore-governance-postgresql</module>
+        <module>pangrova-metastore-semantic-postgresql</module>
+        <module>pangrova-metastore-streaming-postgresql</module>
+        <module>pangrova-metastore-streaming-memory</module>
+        <module>pangrova-metastore-materialization-postgresql</module>
+        <module>pangrova-metastore-ai-postgresql</module>
+        <module>pangrova-metastore-workflow-api</module>
+        <module>pangrova-metastore-workflow-postgresql</module>
+    </modules>
+</project>
