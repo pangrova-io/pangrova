@@ -266,6 +266,18 @@ final class TrainingDatasetDefinitionValidator {
         }
     }
 
+    static String externalMediaQualityFingerprint(Definition definition) {
+        try {
+            var policy = STRICT.readTree(definition.canonicalJson()).get(MEDIA_QUALITY);
+            if (policy == null) {
+                throw invalid("Frozen media quality policy is missing");
+            }
+            return DatasetDefinitionJson.fragmentSha256(policy);
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable external-media quality declaration");
+        }
+    }
+
     private static org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration readExternalMedia(
             JsonNode root) {
         try {

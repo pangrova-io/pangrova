@@ -556,7 +556,10 @@ public interface TrainingDatasetLifecycleStore {
 
     /** Freezes the trusted media proof root and existing SNAPSHOT publication in one original owner transaction. */
     Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
-            DatasetExternalMediaManifest manifest, Instant now);
+            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality, Instant now);
+
+    /** Retrieves metadata-only passing evidence from the original immutable proof root. */
+    Optional<DatasetExternalMediaQualityDecision> externalMediaQuality(Key key);
 
     /** Reopens the immutable metadata root; it does not grant access to bytes. */
     Optional<DatasetExternalMediaManifest> externalMedia(Key key);

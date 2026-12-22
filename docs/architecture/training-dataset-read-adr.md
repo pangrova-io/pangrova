@@ -230,10 +230,14 @@ the **Worker-proved** roster. Duplicate exact content/range, a business group
 shared between splits, overlapping intervals of the same proved content across
 splits, empty media, and missing minimum split coverage all reject publication.
 Changing the assignment changes the frozen definition; it does not amend a
-published version. Allowed-use entries are recorded policy metadata here,
+published version. The original proof-root transaction stores passing
+metadata with the immutable definition, proof and policy digests, the
+declared usage and measured split counts. An absent or mismatched decision
+cannot publish a quality-enabled version, and retries cannot replace
+an accepted decision. Old non-quality roots remain read-only and no approval
+is synthesized for them. Allowed-use entries are policy metadata,
 not a substitute for authorization. Decoder quality, near-duplicate review
-and independent release sign-off are separate from these exact structural
-checks.
+and independent release sign-off are separate from these exact structural checks.
 
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version

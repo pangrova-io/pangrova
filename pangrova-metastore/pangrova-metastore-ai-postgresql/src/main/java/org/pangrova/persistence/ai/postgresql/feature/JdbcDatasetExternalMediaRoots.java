@@ -1,6 +1,7 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.common.connector.SnapshotPinTags;
@@ -35,7 +36,8 @@ final class JdbcDatasetExternalMediaRoots {
         }
     }
 
-    private record StoredMediaRoot(MediaProofHeader header, String root, List<String> pageDigests) {
+    private record StoredMediaRoot(MediaProofHeader header, String root, List<String> pageDigests,
+            Optional<DatasetExternalMediaQualityDecision> quality) {
         private StoredMediaRoot {
             pageDigests = List.copyOf(pageDigests);
             if (pageDigests.size() != (header.memberCount() + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS
@@ -90,9 +92,14 @@ final class JdbcDatasetExternalMediaRoots {
         }
     }
 
+    static Optional<DatasetExternalMediaQualityDecision> quality(Connection connection, Key key) throws SQLException {
+        return readRoot(connection, key).flatMap(StoredMediaRoot::quality);
+    }
+
     private static Optional<StoredMediaRoot> readRoot(Connection connection, Key key) throws SQLException {
         try (var query = connection.prepareStatement(
-                "SELECT definition_sha256,root_sha256,proof_metadata,page_sha256s FROM " + ROOTS + WHERE_KEY)) {
+                "SELECT definition_sha256,root_sha256,proof_metadata,page_sha256s,quality_decision FROM "
+                        + ROOTS + WHERE_KEY)) {
             bindKey(query, key, 1);
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
@@ -101,8 +108,14 @@ final class JdbcDatasetExternalMediaRoots {
                 var encoded = rows.getArray(4);
                 if (encoded == null) throw invalidPages();
                 try {
-                    return Optional.of(new StoredMediaRoot(header, rows.getString(2),
-                            List.of((String[]) encoded.getArray())));
+                    String root = rows.getString(2);
+                    var decision = Optional.ofNullable(rows.getString(5)).map(json ->
+                            CanonicalJsonMapper.readExactValueUnchecked(
+                                    json, DatasetExternalMediaQualityDecision.class));
+                    decision.ifPresent(item -> item.require(header.definitionSha256(), root, item.policySha256(),
+                            header.memberCount()));
+                    return Optional.of(new StoredMediaRoot(header, root, List.of((String[]) encoded.getArray()),
+                            decision));
                 } finally {
                     encoded.free();
                 }
@@ -182,8 +195,8 @@ final class JdbcDatasetExternalMediaRoots {
         }
     }
 
-    static void insert(Connection connection, Key key, DatasetExternalMediaManifest manifest, Instant now)
-            throws SQLException {
+    static void insert(Connection connection, Key key, DatasetExternalMediaManifest manifest,
+            Optional<DatasetExternalMediaQualityDecision> quality, Instant now) throws SQLException {
         var pages = preparePages(connection, manifest.members());
         var header = new MediaProofHeader(manifest.definitionSha256(), manifest.retainThrough(),
                 manifest.members().size());
@@ -191,13 +204,15 @@ final class JdbcDatasetExternalMediaRoots {
                 .map(EncodedMediaPage::sha256).toArray(String[]::new));
         try (var statement = connection.prepareStatement("INSERT INTO " + ROOTS
                 + "(tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,"
-                + "proof_metadata,recorded_at,page_sha256s) VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?)")) {
+                + "proof_metadata,recorded_at,page_sha256s,quality_decision)"
+                + " VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?,CAST(? AS jsonb))")) {
             int i = bindKey(statement, key, 1);
             statement.setString(i++, manifest.definitionSha256());
             statement.setString(i++, manifest.sha256());
             statement.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(header));
             setInstant(statement, i++, now);
-            statement.setArray(i, commitments);
+            statement.setArray(i++, commitments);
+            statement.setString(i, quality.map(CanonicalJsonMapper::writeValueAsStringUnchecked).orElse(null));
             one(statement, "record original external Dataset media proof");
         } finally {
             commitments.free();

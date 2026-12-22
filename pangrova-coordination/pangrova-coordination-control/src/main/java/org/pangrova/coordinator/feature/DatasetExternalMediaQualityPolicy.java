@@ -2,6 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate;
@@ -13,6 +14,7 @@ import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Split;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 /** Maps the original logical policy and actual Worker evidence to the Governance decision. */
@@ -54,19 +56,25 @@ final class DatasetExternalMediaQualityPolicy {
         }
     }
 
-    static void requirePublication(TrainingDatasetDefinitionValidator.Definition definition,
-            DatasetExternalMediaManifest proof) {
-        TrainingDatasetDefinitionValidator.externalMediaQuality(definition).ifPresent(policy -> {
+    static Optional<DatasetExternalMediaQualityDecision> requirePublication(
+            TrainingDatasetDefinitionValidator.Definition definition, DatasetExternalMediaManifest proof) {
+        return TrainingDatasetDefinitionValidator.externalMediaQuality(definition).map(policy -> {
             if (!definition.sha256().equals(proof.definitionSha256())) {
                 throw invalid("Frozen media quality proof differs from the immutable Dataset definition");
             }
-            var report = FrozenMediaQualityGate.evaluate(definition.sha256(), proof.sha256(), policy,
+            String policySha = TrainingDatasetDefinitionValidator.externalMediaQualityFingerprint(definition);
+            var report = FrozenMediaQualityGate.evaluate(definition.sha256(), proof.sha256(), policySha, policy,
                     proof.members().stream().map(member -> new Member(member.memberId(), member.objectSha256(),
                             member.offset(), member.length())).toList());
             if (!report.allowsPublication()) {
                 throw invalid("Frozen media quality blocked publication: " + report.violations().stream()
                         .map(Enum::name).sorted().collect(Collectors.joining(", ")));
             }
+            return new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
+                    report.definitionSha256(), report.proofRootSha256(), report.policySha256(),
+                    policy.allowedUses().stream().map(Enum::name).toList(),
+                    report.splitCounts().entrySet().stream().collect(Collectors.toUnmodifiableMap(
+                            split -> split.getKey().name(), java.util.Map.Entry::getValue)));
         });
     }
 

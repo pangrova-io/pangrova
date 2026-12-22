@@ -612,6 +612,11 @@ public final class TrainingDatasetStatementService {
                         || !root.retainThrough().equals(version.definition().retentionUntil())) {
                     throw invalid("Original Dataset external-media proof no longer matches its publication");
                 }
+                var definition = validator.validatePublic(candidate.definitionJson(), false);
+                var observed = DatasetExternalMediaQualityPolicy.requirePublication(definition, root);
+                if (!lifecycle.externalMediaQuality(key).equals(observed)) {
+                    throw invalid("Original Dataset external-media quality decision no longer matches its publication");
+                }
             }
             return version;
         }
@@ -673,12 +678,12 @@ public final class TrainingDatasetStatementService {
             var proof = requireExternalMediaRole().prove(session.userIdentity(), key.id().tenantId(),
                     externalMedia.orElseThrow(), candidate.definitionSha256(),
                     version.definition().retentionUntil(), checkOwner);
-            DatasetExternalMediaQualityPolicy.requirePublication(definition, proof);
+            var decision = DatasetExternalMediaQualityPolicy.requirePublication(definition, proof);
             requireSourceDeployment(version);
             validateRetainedSource(version);
             checkOwner.run();
             return lifecycle.markSnapshotPublishedWithExternalMedia(key, publicationIdentity, intent,
-                    proof, clock.instant());
+                    proof, decision, clock.instant());
         }
         return lifecycle.markSnapshotPublished(key, publicationIdentity, intent, clock.instant());
     }

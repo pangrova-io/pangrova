@@ -13,6 +13,8 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersio
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
+import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.feature.DatasetPhysicalSourceVector;
@@ -884,13 +886,19 @@ public final class JdbcTrainingDatasetLifecycleStore
 
     @Override
     public Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.empty(), now);
+        return markSnapshotPublished(key, publication, intent, Optional.empty(), Optional.empty(), now);
     }
 
     @Override
     public Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
-            DatasetExternalMediaManifest manifest, Instant now) {
-        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), now);
+            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
+            Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, now);
+    }
+
+    @Override
+    public Optional<DatasetExternalMediaQualityDecision> externalMediaQuality(Key key) {
+        return transaction(connection -> JdbcDatasetExternalMediaRoots.quality(connection, key));
     }
 
     @Override
@@ -904,7 +912,8 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     private Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
-            Optional<DatasetExternalMediaManifest> media, Instant now) {
+            Optional<DatasetExternalMediaManifest> media, Optional<DatasetExternalMediaQualityDecision> quality,
+            Instant now) {
         return transaction(connection -> {
             authorize(connection, key, intent);
             var version = require(connection, key, true);
@@ -922,8 +931,14 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             JdbcDatasetSnapshotPlanning.requirePublishedManifest(connection, version, publication, intent, members);
             var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
-            var declared = CanonicalJsonMapper.readValueUnchecked(
-                    logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class).get("external_media");
+            var definition = CanonicalJsonMapper.readValueUnchecked(
+                    logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            var declared = definition.get("external_media");
+            var expectedQuality = definition.get("external_media_quality");
+            if ((expectedQuality != null) != quality.isPresent() || (quality.isPresent() && media.isEmpty())) {
+                throw new IllegalStateException(
+                        "Declared Dataset media quality requires its passing publication decision");
+            }
             if ((declared != null) != media.isPresent()) {
                 throw new IllegalStateException("Dataset snapshot requires its declared external-media proof root");
             }
@@ -938,11 +953,19 @@ public final class JdbcTrainingDatasetLifecycleStore
                     throw new IllegalStateException(
                             "External media proof differs from its original Dataset definition");
                 }
+                quality.ifPresent(decision -> {
+                    decision.require(logical.definitionSha256(), root.sha256(),
+                            DatasetDefinitionJson.fragmentSha256(expectedQuality), root.members().size());
+                    decision.requirePolicy(expectedQuality);
+                });
                 if (version.state() == TrainingDatasetState.PUBLISHED) {
                     var stored = JdbcDatasetExternalMediaRoots.find(connection, key).orElseThrow();
                     if (!stored.equals(root)) throw new IllegalStateException("Published media proof identity changed");
+                    if (!JdbcDatasetExternalMediaRoots.quality(connection, key).equals(quality)) {
+                        throw new IllegalStateException("Published Dataset media quality decision changed");
+                    }
                 } else {
-                    JdbcDatasetExternalMediaRoots.insert(connection, key, root, now);
+                    JdbcDatasetExternalMediaRoots.insert(connection, key, root, quality, now);
                 }
             }
             if (version.state() == TrainingDatasetState.PUBLISHED) {

@@ -1,7 +1,6 @@
 package org.pangrova.governance.runtime.quality;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.json.CanonicalJsonMapper;
 
 import java.util.Comparator;
 import java.util.EnumMap;
@@ -56,10 +55,6 @@ public final class FrozenMediaQualityGate {
 
         @Override public List<Assignment> assignments() { return List.copyOf(assignments); }
 
-        /** Stable across policy JSON list permutations. */
-        public String sha256() {
-            return Sha256Digests.sha256Hex(CanonicalJsonMapper.writeValueAsStringUnchecked(this));
-        }
     }
 
     /** Digest is the verified full object; interval selects the declared original bytes. */
@@ -98,10 +93,11 @@ public final class FrozenMediaQualityGate {
     private FrozenMediaQualityGate() {}
 
     /** Recalculates the decision solely from one canonical policy and one exact Worker-proved roster. */
-    public static Report evaluate(String definitionSha256, String proofRootSha256, Policy policy,
-            List<Member> members) {
+    public static Report evaluate(String definitionSha256, String proofRootSha256, String policySha256,
+            Policy policy, List<Member> members) {
         Sha256Digests.requireSha256(definitionSha256, "Dataset quality definition");
         Sha256Digests.requireSha256(proofRootSha256, "Dataset quality proof root");
+        Sha256Digests.requireSha256(policySha256, "Dataset quality policy");
         var lookup = new HashMap<String, Member>();
         for (var member : members) {
             if (lookup.put(member.memberId(), member) != null) {
@@ -138,7 +134,7 @@ public final class FrozenMediaQualityGate {
                 violations.add(Violation.SPLIT_BELOW_MINIMUM);
             }
         });
-        return new Report(definitionSha256, proofRootSha256, policy.sha256(), splitCounts, violations);
+        return new Report(definitionSha256, proofRootSha256, policySha256, splitCounts, violations);
     }
 
     /** The published policy covers exactly the original member IDs, never a selected subset. */

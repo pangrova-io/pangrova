@@ -5,6 +5,8 @@ import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
+import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageType;
@@ -93,6 +95,59 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
     }
 
     @Test
+    void frozenMediaQualityDecisionIsAtomicAndCannotBeReplayedAgainstADifferentProof() throws Exception {
+        verifyFrozenMediaQualityDecision(MigratedPostgres.create());
+    }
+
+    static void verifyFrozenMediaQualityDecision(DataSource db) throws Exception {
+        var lifecycle = store(db);
+        var staged = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/media.bin", "exact-v1", 100);
+        var member = new DatasetExternalMediaManifest.DeclaredMember("sample-1", java.util.UUID.randomUUID(), NOW,
+                "media", java.util.UUID.randomUUID(), 3, "media.bin", staged, "a".repeat(64), 64, 36);
+        var declaration = new DatasetExternalMediaManifest.Declaration(List.of(member));
+        var policy = CanonicalJsonMapper.readValueUnchecked("""
+                {"revision":"quality-1","allowedUses":["TRAINING"],"minimumCounts":{"TRAIN":1},
+                 "assignments":[{"memberId":"sample-1","groupId":"episode-a","split":"TRAIN"}]}
+                """, com.fasterxml.jackson.databind.JsonNode.class);
+        var frozen = enroll(lifecycle, "tenant-a", "quality-batch", Optional.of(declaration), Optional.of(policy));
+        var key = frozen.cohort().definition().key();
+        var intent = frozen.cohort().intent();
+        var horizon = frozen.cohort().definition().retentionUntil();
+        var root = new DatasetExternalMediaManifest(frozen.logical().definitionSha256(), horizon,
+                List.of(member.prove(staged, member.objectSha256(), horizon)));
+        assertThatThrownBy(() -> lifecycle.markSnapshotPublishedWithExternalMedia(
+                key, frozen.publication(), intent, root, Optional.empty(), NOW)).hasMessageContaining("passing");
+        assertThat(lifecycle.externalMedia(key)).isEmpty();
+        try (var connection = db.getConnection()) {
+            assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.insert(connection, key, root, Optional.empty(), NOW))
+                    .hasMessageContaining("passing decision");
+        }
+        var decision = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
+                frozen.logical().definitionSha256(), root.sha256(), DatasetDefinitionJson.fragmentSha256(policy),
+                List.of("TRAINING"), Map.of("TRAIN", 1));
+        var forged = new DatasetExternalMediaQualityDecision(decision.algorithm(), decision.definitionSha256(),
+                decision.proofRootSha256(), "0".repeat(64), decision.allowedUses(), decision.splitCounts());
+        assertThatThrownBy(() -> lifecycle.markSnapshotPublishedWithExternalMedia(
+                key, frozen.publication(), intent, root, Optional.of(forged), NOW)).hasMessageContaining("candidate");
+        assertThat(lifecycle.externalMediaQuality(key)).isEmpty();
+
+        lifecycle.markSnapshotPublishedWithExternalMedia(key, frozen.publication(), intent, root,
+                Optional.of(decision), NOW);
+        var restarted = store(db);
+        assertThat(restarted.externalMediaQuality(key)).contains(decision);
+        assertThat(restarted.externalMedia(key)).contains(root);
+        assertThat(restarted.markSnapshotPublishedWithExternalMedia(
+                key, frozen.publication(), intent, root, Optional.of(decision), NOW).snapshot())
+                .contains(frozen.publication());
+        var changedUse = new DatasetExternalMediaQualityDecision(decision.algorithm(), decision.definitionSha256(),
+                decision.proofRootSha256(), decision.policySha256(), List.of("EVALUATION"), decision.splitCounts());
+        assertThatThrownBy(() -> restarted.markSnapshotPublishedWithExternalMedia(
+                key, frozen.publication(), intent, root, Optional.of(changedUse), NOW))
+                .hasMessageContaining("does not match its immutable policy");
+        assertThat(restarted.externalMediaQuality(key)).contains(decision);
+    }
+
+    @Test
     void originalExternalMediaProofAndSnapshotPublicationShareTheSameTransaction() throws Exception {
         verifyExternalMediaPublication(MigratedPostgres.create());
     }
@@ -117,16 +172,16 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                         member.memberId(), member.stageId(), member.stageRevision(),
                         member.profileIncarnation(), member.profileRevision(), member.path(), staged,
                         member.objectSha256(), 0, 100, definition.retentionUntil())));
-        assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(key, publish, intent, rejected, NOW))
+        assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(key, publish, intent, rejected, Optional.empty(), NOW))
                 .hasMessageContaining("changed a declared Stage member");
         assertThat(store.externalMedia(key)).isEmpty();
         var root = new DatasetExternalMediaManifest(frozen.logical().definitionSha256(), definition.retentionUntil(),
                 List.of(member.prove(staged, member.objectSha256(), definition.retentionUntil())));
-        store.markSnapshotPublishedWithExternalMedia(key, publish, intent, root, NOW);
+        store.markSnapshotPublishedWithExternalMedia(key, publish, intent, root, Optional.empty(), NOW);
         var restarted = store(db);
         assertThat(restarted.externalMedia(key)).contains(root);
         assertThat(restarted.find(key).orElseThrow().snapshot()).contains(publish);
-        assertThat(restarted.markSnapshotPublishedWithExternalMedia(key, publish, intent, root, NOW)
+        assertThat(restarted.markSnapshotPublishedWithExternalMedia(key, publish, intent, root, Optional.empty(), NOW)
                 .readManifestSha256()).contains(publish.manifestSha256());
 
         var other = enroll(restarted, "tenant-a", "independent", Optional.of(declaration));
@@ -134,7 +189,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         var otherRoot = new DatasetExternalMediaManifest(other.logical().definitionSha256(),
                 other.cohort().definition().retentionUntil(), root.members());
         restarted.markSnapshotPublishedWithExternalMedia(
-                otherKey, other.publication(), other.cohort().intent(), otherRoot, NOW);
+                otherKey, other.publication(), other.cohort().intent(), otherRoot, Optional.empty(), NOW);
         var expired = definition.retentionUntil().plusMillis(1);
         restarted.retire(key, expired);
         var release = restarted.claimSourceReleases(key, expired);
@@ -166,7 +221,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         var root = new DatasetExternalMediaManifest(frozen.logical().definitionSha256(),
                 cohort.definition().retentionUntil(), originals.stream()
                         .map(m -> m.prove(staged, m.objectSha256(), cohort.definition().retentionUntil())).toList());
-        store.markSnapshotPublishedWithExternalMedia(key, frozen.publication(), cohort.intent(), root, NOW);
+        store.markSnapshotPublishedWithExternalMedia(key, frozen.publication(), cohort.intent(), root, Optional.empty(), NOW);
         assertThat(store(db).externalMedia(key)).contains(root);
         var one = store(db).externalMediaPage(key, 1).orElseThrow();
         assertThat(one.rootSha256()).isEqualTo(root.sha256());
@@ -196,7 +251,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                     .hasMessageContaining("page is immutable");
         }
         assertThat(store(db).markSnapshotPublishedWithExternalMedia(
-                key, frozen.publication(), cohort.intent(), root, NOW).readManifestSha256())
+                key, frozen.publication(), cohort.intent(), root, Optional.empty(), NOW).readManifestSha256())
                 .contains(frozen.publication().manifestSha256());
     }
 
@@ -251,7 +306,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 cohort.cohort().definition().retentionUntil(),
                 List.of(member.prove(staged, member.objectSha256(), cohort.cohort().definition().retentionUntil())));
         assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(
-                key, cohort.publication(), cohort.cohort().intent(), root, NOW))
+                key, cohort.publication(), cohort.cohort().intent(), root, Optional.empty(), NOW))
                 .hasMessageContaining("lacks an original accepted FILE snapshot");
         assertThat(store.externalMedia(key)).isEmpty();
 
@@ -486,6 +541,12 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
 
     private static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant, String dataset,
             Optional<DatasetExternalMediaManifest.Declaration> media) {
+        return enroll(store, tenant, dataset, media, Optional.empty());
+    }
+
+    private static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant, String dataset,
+            Optional<DatasetExternalMediaManifest.Declaration> media,
+            Optional<com.fasterxml.jackson.databind.JsonNode> quality) {
         var key = new Key(new TrainingDatasetId(tenant, "lake", "ml", dataset), 1);
         var source = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
         var definition = new Definition(key, source.source(), source.columns(), source.outputSchemaBase64(),
@@ -502,6 +563,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
             var mediaDefinition = CanonicalJsonMapper.writeValueAsStringUnchecked(declaration);
             originalDefinition.set("external_media", CanonicalJsonMapper.readValueUnchecked(
                     mediaDefinition, com.fasterxml.jackson.databind.JsonNode.class));
+            quality.ifPresent(value -> originalDefinition.set("external_media_quality", value));
             String json = CanonicalJsonMapper.writeValueAsStringUnchecked(originalDefinition);
             return new TrainingDatasetVersion(original.id(), original.version(), original.ownerPrincipal(),
                     original.sourceSnapshots(), original.featureVersions(), original.labelColumn(),

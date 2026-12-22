@@ -206,7 +206,11 @@ class TrainingDatasetDefinitionValidatorTest {
         var first = assignments.addObject().put("memberId", "a").put("groupId", "episode-1").put("split", "TRAIN");
         assignments.addObject().put("memberId", "b").put("groupId", "episode-2").put("split", "TEST");
         var permitted = validator.validate(json.toString());
-        DatasetExternalMediaQualityPolicy.requirePublication(permitted, provedMedia(permitted));
+        var approved = DatasetExternalMediaQualityPolicy.requirePublication(
+                permitted, provedMedia(permitted)).orElseThrow();
+        assertThat(approved.policySha256())
+                .isEqualTo(TrainingDatasetDefinitionValidator.externalMediaQualityFingerprint(permitted));
+        assertThat(approved.splitCounts()).containsEntry("TRAIN", 1).containsEntry("TEST", 1);
         var last = assignments.remove(1);
         assignments.insert(0, last);
         assertThat(validator.validate(json.toString()).sha256()).isEqualTo(permitted.sha256());
