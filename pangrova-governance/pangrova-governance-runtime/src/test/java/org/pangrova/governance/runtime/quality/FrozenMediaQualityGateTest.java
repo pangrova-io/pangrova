@@ -16,12 +16,23 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class FrozenMediaQualityGateTest {
     @Test
+    void identicalByteOffsetsInDifferentExactObjectsDoNotLeakAcrossSplits() {
+        var members = List.of(new Member("one", "a".repeat(64), 0, 10),
+                new Member("two", "a".repeat(64).substring(1) + "b", 0, 10));
+        var result = FrozenMediaQualityGate.evaluate("b".repeat(64), "c".repeat(64), "d".repeat(64),
+                policy("road-a", "road-b"), members);
+        assertThat(result.allowsPublication()).isTrue();
+    }
+
+    @Test
     void adjacentDistinctWindowsMayBeAssignedAcrossSplitsWithoutALeak() {
         var input = List.of(new Member("one", "a".repeat(64), 0, 10), new Member("two", "a".repeat(64), 10, 1));
-        var result = FrozenMediaQualityGate.evaluate("b".repeat(64), "c".repeat(64), "d".repeat(64), policy("road-a", "road-b"), input);
+        var result = FrozenMediaQualityGate.evaluate("b".repeat(64), "c".repeat(64), "d".repeat(64),
+                policy("road-a", "road-b"), input);
         assertThat(result.allowsPublication()).isTrue();
         assertThat(result.splitCounts()).containsEntry(Split.TRAIN, 1).containsEntry(Split.TEST, 1);
-        var reshuffled = FrozenMediaQualityGate.evaluate("b".repeat(64), "c".repeat(64), "d".repeat(64), policy("road-a", "road-b"),
+        var reshuffled = FrozenMediaQualityGate.evaluate("b".repeat(64), "c".repeat(64), "d".repeat(64),
+                policy("road-a", "road-b"),
                 List.of(input.get(1), input.get(0)));
         assertThat(reshuffled).isEqualTo(result);
     }

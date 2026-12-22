@@ -86,7 +86,19 @@ public final class FrozenMediaQualityGate {
         }
     }
 
-    private record Interval(String contentSha256, long start, long stop, Split split) {}
+    private record Interval(String contentSha256, long start, long stop, Split split) {
+        @Override
+        public boolean equals(Object other) {
+            return this == other || other instanceof Interval interval
+                    && start == interval.start && stop == interval.stop && split == interval.split
+                    && Sha256Digests.equalSha256(contentSha256, interval.contentSha256);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(contentSha256, start, stop, split);
+        }
+    }
 
     private record ExactContent(String digest, long start, long stop) {}
 
@@ -148,9 +160,9 @@ public final class FrozenMediaQualityGate {
     private static boolean overlapsAcrossSplits(List<Interval> intervals) {
         intervals.sort(Comparator.comparing(Interval::contentSha256).thenComparingLong(Interval::start));
         var ends = new EnumMap<Split, Long>(Split.class);
-        String digest = "";
+        String digest = null;
         for (var range : intervals) {
-            if (!digest.equals(range.contentSha256())) {
+            if (digest == null || !Sha256Digests.equalSha256(digest, range.contentSha256())) {
                 ends.clear();
                 digest = range.contentSha256();
             }
