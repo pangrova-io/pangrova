@@ -38,6 +38,8 @@ __pycache__/
 
 # C++ / CMake build artifacts
 /pangrova-velox/build/
+# Existing checkouts can retain a build after the Native source directory move.
+/pangrova-worker-native/build/
 **/build-*/
 cmake-build-*/
 CMakeUserPresets.json

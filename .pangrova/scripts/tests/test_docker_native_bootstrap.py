@@ -36,6 +36,44 @@ class DockerNativeBootstrapTest(unittest.TestCase):
                 with self.subTest(source=source):
                     self.assertTrue(copy_source_exists(ROOT, source), f"missing Docker build input: {source}")
 
+    def test_native_rename_excludes_only_local_build_and_dependency_residue(self):
+        legacy = "pangrova-worker-native"
+        current = "pangrova-velox"
+        build_paths = ("build/Makefile", "build-debug/build.ninja", "deps-install/receipt",
+                       "deps-download/archive.tar.gz")
+        source_paths = (f"{legacy}/README.md", f"{legacy}/src/Unexpected.cpp",
+                        f"{current}/CMakeLists.txt", f"{current}/src/Expected.cpp",
+                        f"examples/{legacy}/build/Makefile")
+        # Git uses its own matcher on disk, independent of a developer's global ignore rules.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", "--template=", str(root)], check=True)
+            (root / ".gitignore").write_bytes((ROOT / ".gitignore").read_bytes())
+            expected_git = {f"{module}/{path}" for module in (legacy, current) for path in build_paths}
+            for name in (*expected_git, *source_paths):
+                p = root / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            result = subprocess.run(
+                ["git", "-c", "core.excludesFile=/dev/null", "check-ignore", "--stdin"],
+                cwd=root, input="".join(f"{name}\n" for name in (*expected_git, *source_paths)),
+                capture_output=True, text=True, check=True,
+            )
+            # The existing Git glob **/build-*/ and dependency exclusions
+            # intentionally protect other generated paths too.
+            self.assertEqual(set(result.stdout.splitlines()), expected_git)
+        # Require literal, descendant-scoped context exclusions so ordinary source
+        # and other modules are not masked, and forbid late override rules.
+        rules = [line.strip() for line in (ROOT / ".dockerignore").read_text().splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        expected_docker = {f"{module}/{path}" for module in (legacy, current)
+                           for path in ("build", "build-*", "deps-download", "deps-install")}
+        self.assertLessEqual(expected_docker, set(rules))
+        for module in (legacy, current):
+            self.assertNotIn(module, rules)
+            self.assertNotIn(f"{module}/**", rules)
+            self.assertFalse(any(line.startswith(f"!{module}/") for line in rules))
+
     def test_copy_source_patterns_require_an_existing_match(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

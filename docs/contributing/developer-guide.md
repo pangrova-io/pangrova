@@ -57,6 +57,14 @@ python3 pangrova-velox/bin/run-native-tests.py
 mvn -q test
 ```
 
+When updating an existing checkout that used `pangrova-worker-native`, start
+the Native build again under `pangrova-velox` (or use a fresh Git worktree).
+Do not move an old CMake build tree into the new directory: generated files
+can contain absolute paths to the previous source tree. Old local build
+and dependency directories are excluded from the Docker build context and
+can be left in place or moved out of the checkout after stopping the build.
+No migration step deletes local data or shared dependency caches.
+
 Both Maven and Native function-contract generators require Python 3.10+. Ensure
 `python3` on `PATH` selects that interpreter, including test subprocesses. Set
 `-Dpangrova.function-contract.python=/absolute/path/to/python3` for Maven,
