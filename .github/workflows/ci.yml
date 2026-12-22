@@ -87,6 +87,22 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Provision required media fixture tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=()
+          command -v ffmpeg >/dev/null || packages+=(ffmpeg)
+          command -v tesseract >/dev/null || packages+=(tesseract-ocr)
+          command -v pdftoppm >/dev/null || packages+=(poppler-utils)
+          if ! tesseract --list-langs 2>/dev/null | grep -qx eng; then
+            packages+=(tesseract-ocr-eng)
+          fi
+          if (( ${#packages[@]} )); then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
+
       - name: Test source, base wheel and Flight installed wheel
         env:
           PANGROVA_TESTED_WHEEL_DIR: ${{ runner.temp }}/tested-wheel

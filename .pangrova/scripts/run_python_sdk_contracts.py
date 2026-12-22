@@ -6,10 +6,13 @@ import sys
 import unittest
 
 
+TRAINING_CASES_SUITE = "test_multimodal_training_cases.py"
+ROBOT_CASE = ("test_multimodal_training_cases.MultimodalTrainingCaseTest."
+              "test_lerobot_v3_actual_reader_reopens_two_cameras_across_episode_boundary")
 CORE_SUITES = frozenset({
     "test_client.py", "test_flight.py", "test_sql.py",
     "test_dataset_client.py", "test_files.py", "test_stage.py",
-    "test_external_training_framework_examples.py",
+    "test_external_training_framework_examples.py", TRAINING_CASES_SUITE,
 })
 FILE_CONSUMER_SUITE = "test_file_consumer_contract.py"
 ACCEPTANCE_SUITES = frozenset({
@@ -41,6 +44,34 @@ def run_file_consumer(acceptance):
         raise SystemExit("FILE consumer contract tests failed or skipped")
 
 
+
+def leaf_tests(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from leaf_tests(item)
+        else:
+            yield item
+
+
+def split_robot_case(suite):
+    tests = list(leaf_tests(suite))
+    robot = [test for test in tests if test.id() == ROBOT_CASE]
+    if len(robot) != 1:
+        raise SystemExit("Required isolated LeRobot contract must be discovered exactly once")
+    remaining = [test for test in tests if test.id() != ROBOT_CASE]
+    return unittest.TestSuite(remaining), unittest.TestSuite(robot)
+
+
+def run_robot(core):
+    require_suites(core, {TRAINING_CASES_SUITE}, "SDK")
+    loader = unittest.TestLoader()
+    suite = loader.discover(str(core), pattern=TRAINING_CASES_SUITE)
+    if loader.errors:
+        raise SystemExit("Isolated LeRobot contract module did not load")
+    _, robot = split_robot_case(suite)
+    if not run_suite(robot):
+        raise SystemExit("Isolated LeRobot contract failed or skipped")
+
 def run(core, acceptance):
     # The standalone FILE consumer measures the process-lifetime RSS high
     # water mark. Run its complete fixture in a fresh interpreter before
@@ -54,7 +85,9 @@ def run(core, acceptance):
     remaining_acceptance = ACCEPTANCE_SUITES - {FILE_CONSUMER_SUITE}
     require_suites(core, CORE_SUITES, "SDK")
     require_suites(acceptance, remaining_acceptance, "acceptance fixture")
-    suite = unittest.TestLoader().discover(str(core))
+    # Exactly one contract uses the incompatible official LeRobot environment.
+    # It is required and unskipped in the separate Python 3.12 source/wheel invocations.
+    suite, _ = split_robot_case(unittest.TestLoader().discover(str(core)))
     for name in sorted(remaining_acceptance):
         suite.addTests(unittest.TestLoader().discover(str(acceptance), pattern=name))
     core_passed = run_suite(suite)
@@ -66,10 +99,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("core", type=Path)
     parser.add_argument("acceptance", type=Path)
-    parser.add_argument("--file-consumer-only", action="store_true", help=argparse.SUPPRESS)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--file-consumer-only", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--robot-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.file_consumer_only:
         run_file_consumer(args.acceptance)
+    elif args.robot_only:
+        run_robot(args.core)
     else:
         run(args.core, args.acceptance)
 
