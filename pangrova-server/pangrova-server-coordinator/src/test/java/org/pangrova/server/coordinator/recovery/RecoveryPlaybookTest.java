@@ -1,4 +1,4 @@
-package org.pangrova.operations.recovery;
+package org.pangrova.server.coordinator.recovery;
 
 import org.junit.jupiter.api.Test;
 

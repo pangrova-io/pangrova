@@ -103,7 +103,6 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-scheduler-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-observability-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-observability-instrumentation</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-observability-noop</artifactId></dependency>
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-transport-flight</artifactId><version>${project.version}</version><type>test-jar</type><classifier>tests</classifier><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-transport-flight</artifactId></dependency>
@@ -181,10 +180,6 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-config</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-operations</artifactId>
         </dependency>
         <dependency>
             <groupId>io.github.resilience4j</groupId>
@@ -307,10 +302,6 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-governance-runtime</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-governance-quality-sql</artifactId>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>

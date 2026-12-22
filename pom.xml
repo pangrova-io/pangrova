@@ -33,7 +33,6 @@
         <module>pangrova-generation</module>
         <module>pangrova-query</module>
         <module>pangrova-scheduler</module>
-        <module>pangrova-operations</module>
         <module>pangrova-coordination</module>
         <module>pangrova-filesystem</module>
         <module>pangrova-worker</module>
@@ -595,7 +594,6 @@
 
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-observability-api</artifactId><version>${project.version}</version></dependency>
             <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-observability-instrumentation</artifactId><version>${project.version}</version></dependency>
-            <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-observability-noop</artifactId><version>${project.version}</version></dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
                 <artifactId>pangrova-observability-sdk</artifactId>
@@ -951,11 +949,6 @@
 
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-operations</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>org.pangrova</groupId>
                 <artifactId>pangrova-streaming</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -1017,11 +1010,6 @@
             <dependency>
                 <groupId>org.pangrova</groupId>
                 <artifactId>pangrova-governance-lineage-openlineage</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-governance-quality-sql</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
