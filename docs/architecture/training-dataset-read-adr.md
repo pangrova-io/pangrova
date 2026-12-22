@@ -267,8 +267,10 @@ rejects an output retention horizon beyond the input's, checks the original
 root, and compares the observed output schema and Worker-proved digests with
 the recipe. Inputs are checked again before the original publication commits.
 This records which program/version and inputs the submitter declares; it does
-not execute an external program, certify an external review, or automatically
-recompute or withdraw downstream products.
+not execute an external program or independently certify an external review.
+The existing annotation controls can restrict a derived release to specific
+approved revisions. Subsequent withdrawal blocks further protected media
+delivery along that data lineage without mutating or deleting its immutable receipts.
 
 Set the recipe's `supersedes` to `null` for an initial derived version. For a
 revision, set it to the same logical Dataset's earlier published version
@@ -295,6 +297,33 @@ Use the authorized catalog, schema and original proof receipts in place of
 the example names. A successful revision preserves older retained versions;
 it does not independently approve labels or store their payload in the
 Metastore.
+
+For a bounded incremental example, use `examples/python/multimodal_derivation_plan.py`.
+It uses one exact DAG for planning and execution. Each source supplies its
+pinned Dataset manifest, calibration, annotation, purpose-policy identity and
+the SHA-256 of its exact input bytes. `RetainedMediaInputs` uses the original
+Python Dataset media endpoints and rechecks the authority before returning an
+execution. Its application-owned policy check is additional, not a replacement
+for Dataset and Stage permissions.
+
+Run `execute` with previously verified immutable receipts to reuse only exact
+transcripts, then run an independent full pass without prior receipts. The
+example validates every retained input or reused output it actually reads,
+compares the two complete results, and refuses mismatched candidate, transcript,
+schema/recipe evidence, or output bytes. Supply an authorized registered
+computation, not a caller-provided executable. The local regression changes
+calibration and annotation separately, runs incremental SQL against a distinct
+full recomputation, and checks that unaffected outputs stay reusable.
+
+After staging outputs through the original authorized write workflow, use
+`publish_verified_outputs` with the prepared Dataset definition. Set
+`parametersSha256` to the execution's pinned candidate digest, which includes
+the source and job identities. The helper checks the complete qualified output
+roster before issuing the original CREATE / PUBLISH SQL with stable request
+identities. The Coordinator still independently verifies source authority,
+approved annotation receipts, output schema and Worker proofs. On an ambiguous
+reply, inspect the same version before making a new submission. This example is
+bounded to 64 MiB of measured work per run and is not a production-scale result.
 
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version

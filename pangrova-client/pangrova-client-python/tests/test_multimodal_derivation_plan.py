@@ -1,7 +1,10 @@
 """Independent verification of exact, transitive incremental derivation plans."""
 
 from pathlib import Path
+import hashlib
 import json
+import sqlite3
+from dataclasses import replace
 import subprocess
 import sys
 import tempfile
@@ -11,7 +14,9 @@ import unittest
 _examples = Path(__file__).resolve().parents[3] / "examples/python"
 sys.path.insert(0, str(_examples))
 try:
-    from multimodal_derivation_plan import plan
+    from multimodal_derivation_plan import (
+        RetainedMediaBinding, RetainedMediaInputs, execute, plan, publish_verified_outputs, verify_against_full,
+    )
 finally:
     sys.path.remove(str(_examples))
 
@@ -87,3 +92,188 @@ class DerivationPlanTest(unittest.TestCase):
                                   "--verified-outputs", str(files[2])], capture_output=True, check=True, timeout=20)
             self.assertEqual(json.loads(run.stdout)["removed_outputs"], ["old-unused"])
             self.assertIn("old-unused", json.loads(files[2].read_text()))
+
+class DerivationExecutionTest(unittest.TestCase):
+    raw = {"camera": b"3", "audio": b"11"}
+    jobs = DerivationPlanTest.jobs
+
+    def source_versions(self, **changes):
+        return {name: source("label-1", "c") | {
+            "bytes_sha256": hashlib.sha256(raw).hexdigest(),
+            **changes.get(name, {})
+        } for name, raw in self.raw.items()}
+
+    def compute(self, versions, *, full=False, prior_outputs=(), authorize=lambda _name, _identity: None,
+                corrupt=None, budget=65536):
+        called = []
+        previous = {row.job: {"transcript_sha256": row.transcript_sha256,
+                              "output_sha256": row.output_sha256, "verified": True} for row in prior_outputs}
+        old = {row.job: row.payload for row in prior_outputs}
+
+        def inputs(name, _identity, _remaining):
+            return self.raw[name]
+
+        def reuse(name, _receipt, _remaining):
+            return b"corrupted output" if name == corrupt else old[name]
+
+        def operation(name, _recipe, values, _unused):
+            called.append(name)
+            numeric = {role: int(value) for role, value in values.items()}
+            # Exercise parameterized SQL for incremental computation; full is an independent expression.
+            if name == "embedding":
+                image = numeric["image"]
+                calibration = int(versions["camera"]["calibration"].rsplit("c", 1)[-1])
+                label = int(versions["camera"]["label"].rsplit("-", 1)[-1])
+                sql, bindings = "SELECT CAST(? * ? + ? AS TEXT)", (image, calibration, label)
+                independently_computed = image * calibration + label
+            elif name == "alignment":
+                feature, audio = numeric["feature"], numeric["audio"]
+                sql, bindings = "SELECT CAST(? - ? AS TEXT)", (feature, audio)
+                independently_computed = feature - audio
+            else:
+                sample = numeric["sample"]
+                sql, bindings = "SELECT CAST(? + 1 AS TEXT)", (sample,)
+                independently_computed = sample + 1
+            if full:
+                return str(independently_computed).encode("ascii")
+            with sqlite3.connect(":memory:") as connection:
+                return connection.execute(sql, bindings).fetchone()[0].encode("ascii")
+
+        return execute(versions, self.jobs, previous, authorize=authorize, read_source=inputs, read_prior=reuse,
+                       compute=operation, max_bytes=budget), called
+
+    def test_real_recompute_after_separate_calibration_and_label_changes(self):
+        original, done = self.compute(self.source_versions())
+        self.assertEqual(done, ["embedding", "alignment", "unrelated"])
+        for change, changed in (({"calibration": "camera-c2"}, b"7"), ({"label": "label-5"}, b"8")):
+            versions = self.source_versions(camera=change)
+            incremental, after = self.compute(versions, prior_outputs=original.receipts)
+            independently_full, _ = self.compute(versions, full=True)
+            self.assertIs(verify_against_full(incremental, independently_full), incremental)
+            self.assertEqual(after, ["embedding", "alignment"])
+            self.assertEqual([row.action for row in incremental.receipts], ["RECOMPUTE", "RECOMPUTE", "REUSE"])
+            self.assertEqual([row.payload for row in incremental.receipts], [changed, str(int(changed) - 11).encode("ascii"), b"12"])
+            replay, no_jobs = self.compute(versions, prior_outputs=incremental.receipts)
+            self.assertEqual(no_jobs, [])
+            self.assertEqual([item.output_sha256 for item in replay.receipts],
+                             [item.output_sha256 for item in incremental.receipts])
+
+    def test_exact_authority_and_bytes_are_required_even_for_reusable_outputs(self):
+        original, _ = self.compute(self.source_versions())
+        with self.assertRaisesRegex(ValueError, "differs from its proof"):
+            self.compute(self.source_versions(), prior_outputs=original.receipts, corrupt="embedding")
+        bad_source = self.source_versions(camera={"bytes_sha256": "0" * 64})
+        with self.assertRaisesRegex(ValueError, "differs from its proof"):
+            self.compute(bad_source)
+        with self.assertRaisesRegex(ValueError, "exhausted the byte budget"):
+            self.compute(self.source_versions(), budget=1)
+        checked = []
+
+        def authorize(name, _frozen):
+            checked.append(name)
+            if checked == ["audio", "camera", "audio", "camera"]:
+                raise PermissionError("purpose withdrawn before returning output")
+
+        with self.assertRaisesRegex(PermissionError, "purpose withdrawn"):
+            self.compute(self.source_versions(), prior_outputs=original.receipts, authorize=authorize)
+        incremental, _ = self.compute(self.source_versions(), prior_outputs=original.receipts)
+        with self.assertRaisesRegex(ValueError, "must recompute"):
+            verify_against_full(original, incremental)
+        corrupted = replace(original, receipts=(replace(original.receipts[0], payload=b"wrong"), *original.receipts[1:]))
+        with self.assertRaisesRegex(ValueError, "diverges"):
+            verify_against_full(original, corrupted)
+
+    def test_retained_source_uses_public_http_and_rechecks_authority_at_completion(self):
+        from base64 import b64encode
+        from datetime import datetime, timedelta, timezone
+        from pangrova import Client, PangrovaError
+        from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
+        from pangrova.dataset_external_media import discover_external_media
+        from test_client import CoordinatorFixture, coordinator
+
+        snapshot_hash, root, sample = "a" * 64, "b" * 64, b"3"
+        digest = hashlib.sha256(sample).hexdigest()
+        snapshot = SnapshotDatasetManifest("lake", "training", "samples", 7, snapshot_hash, "c" * 64,
+                                           ("sample_id",), int((datetime.now(timezone.utc)
+                                                               + timedelta(minutes=1)).timestamp() * 1000),
+                                           (DatasetSourceVersion("lake.raw.samples", "ICEBERG", "3"),))
+        fixture = CoordinatorFixture()
+        denied = False
+
+        def reply(method, _path, body):
+            if method == "GET" and denied:
+                return 403, {"error": "retained source no longer permitted"}
+            if method == "GET":
+                return 200, {"manifestSha256": snapshot_hash, "mediaRootSha256": root, "page": 0, "nextPage": None,
+                             "members": [{"memberId": "sample", "offset": 55, "length": 1, "objectSha256": digest}]}
+            self.assertEqual(body, {"manifestSha256": snapshot_hash, "mediaRootSha256": root,
+                                    "memberId": "sample", "offset": 55, "length": 1})
+            return 200, {"manifestSha256": snapshot_hash, "mediaRootSha256": root, "memberId": "sample",
+                         "offset": 55, "data": b64encode(sample).decode("ascii"), "windowSha256": digest}
+
+        fixture.override = reply
+        with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
+            authorized = discover_external_media(client, snapshot)
+            policy_checks = []
+            inputs = RetainedMediaInputs(client, {"camera": RetainedMediaBinding(authorized, "sample", 55, 1)},
+                                         lambda _name, version: policy_checks.append(version["grant_policy"]))
+            src = {"camera": self.source_versions(camera={"snapshot": snapshot_hash})["camera"]}
+            jobs = {"embedding": self.jobs["embedding"]}
+
+            def run(compute):
+                return execute(src, jobs, {}, authorize=inputs.authorize, read_source=inputs.read_source,
+                               read_prior=None, compute=compute, max_bytes=64)
+
+            achieved = run(lambda _name, _recipe, values, _remaining: values["image"] + b"1")
+            self.assertEqual(achieved.receipts[0].payload, b"31")
+            self.assertEqual(policy_checks, ["training-use-v1", "training-use-v1"])
+
+            def withdraw(_name, _recipe, values, _remaining):
+                nonlocal denied
+                denied = True
+                return values["image"]
+
+            with self.assertRaises(PangrovaError):
+                run(withdraw)
+        self.assertEqual([request[0] for request in fixture.requests], ["GET", "GET", "POST", "GET", "GET", "POST", "GET"])
+
+    def test_publish_sends_exact_qualified_roster_to_original_sql_only(self):
+        from pangrova import Client
+        from test_client import CoordinatorFixture, coordinator
+
+        original, _ = self.compute(self.source_versions())
+        incremental, _ = self.compute(self.source_versions(camera={"calibration": "camera-c2"}),
+                                      prior_outputs=original.receipts)
+        full, _ = self.compute(self.source_versions(camera={"calibration": "camera-c2"}), full=True)
+        roster = {row.job: row.output_sha256 for row in incremental.receipts}
+        staged = {"external_media": {"members": [{"memberId": name, "objectSha256": digest}
+                                                  for name, digest in roster.items()]},
+                  "external_media_derivation": {"outputMembers": roster, "programSha256": "7" * 64,
+                                                "parametersSha256": incremental.candidate_sha256, "outputSchemaSha256": "9" * 64,
+                                                "programVersion": "proof ' v1"}}
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True, query_timeout=2) as client:
+            with self.assertRaisesRegex(ValueError, "qualified destination"):
+                publish_verified_outputs(client, "lake.training.samples; DELETE", 3, staged, incremental, full)
+            corrupted = json.loads(json.dumps(staged))
+            corrupted["external_media"]["members"][0]["objectSha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "staged output roster"):
+                publish_verified_outputs(client, "lake.training.samples", 3, corrupted, incremental, full)
+            stale = json.loads(json.dumps(staged))
+            stale["external_media_derivation"]["parametersSha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "DAG parameters"):
+                publish_verified_outputs(client, "lake.training.samples", 3, stale, incremental, full)
+            self.assertEqual(len(fixture.requests), 0)
+            for _ in range(2):
+                publish_verified_outputs(client, "lake.training.samples", 3, staged, incremental, full)
+        writes = [request for request in fixture.requests if request[0] == "POST"]
+        sql = [request[3]["query"] for request in writes]
+        self.assertEqual(sql[:2], sql[2:])
+        keys = [request[2]["Idempotency-Key"] for request in writes]
+        self.assertEqual(keys[:2], keys[2:])
+        self.assertNotEqual(keys[0], keys[1])
+        self.assertTrue(sql[0].startswith("CREATE TRAINING DATASET lake.training.samples VERSION 3 AS '"))
+        self.assertIn("proof '' v1", sql[0])
+        self.assertEqual(sql[1], "PUBLISH TRAINING DATASET lake.training.samples VERSION 3")

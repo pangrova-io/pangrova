@@ -1,14 +1,15 @@
-"""Plan exact incremental derivations from versioned source and recipe identities.
+"""Plan and run exact incremental derivations from versioned source and recipe identities.
 
-This external planner neither computes labels/features nor publishes a Dataset.
-Only outputs verified separately and tied to the full previous transcript can
-be reused.
+This external application example does not grant data access or publish a Dataset.
+It consumes the application's existing authorized input, computation and output
+operations; only exact attested previous outputs can be reused.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import heapq
@@ -20,6 +21,7 @@ import re
 _MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 _MAX_JOBS = 10_000
 _MAX_DEPENDENCIES = 32
+_MAX_BYTE_BUDGET = 64 * 1024 * 1024
 
 
 def _identity(value):
@@ -96,12 +98,26 @@ def _parse_prior(prior):
     return prior
 
 
+def _source_roots(sources):
+    return {name: _digest({"role": "source", "id": name, "source": source})
+            for name, source in sources.items()}
+
+
+def _transcript(name, job, sources, outputs):
+    exact = {role: sources[child] if child in sources else outputs[child]
+             for role, child in job["inputs"].items()}
+    return _digest({"job": name, "recipe": job, "exact_inputs": exact})
+
+
+def _derived_identity(name, transcript, output_digest):
+    return _digest({"role": "derived", "job": name, "transcript": transcript, "bytes_sha256": output_digest})
+
+
 def plan(sources, jobs, previous):
     sources = _parse_sources(sources)
     jobs = _parse_jobs(jobs, sources)
     previous = _parse_prior(previous)
-    source_roots = {name: _digest({"role": "source", "id": name, "source": source})
-                    for name, source in sources.items()}
+    source_roots = _source_roots(sources)
     established = {}
     plan_rows = []
     for name in _topology(jobs):
@@ -109,14 +125,11 @@ def plan(sources, jobs, previous):
         unresolved = [child for child in job["inputs"].values() if child in jobs and child not in established]
         transcript = None
         if not unresolved:
-            inputs = {role: source_roots[child] if child in sources else established[child]
-                      for role, child in job["inputs"].items()}
-            transcript = _digest({"job": name, "recipe": job, "exact_inputs": inputs})
+            transcript = _transcript(name, job, source_roots, established)
         cached = previous.get(name)
         if (transcript is not None and cached is not None and cached["verified"]
                 and transcript == cached["transcript_sha256"]):
-            established[name] = _digest({"role": "derived", "job": name, "transcript": transcript,
-                                         "bytes_sha256": cached["output_sha256"]})
+            established[name] = _derived_identity(name, transcript, cached["output_sha256"])
             plan_rows.append({"id": name, "action": "REUSE", "transcript_sha256": transcript,
                               "output_sha256": cached["output_sha256"]})
         else:
@@ -126,6 +139,194 @@ def plan(sources, jobs, previous):
             "candidate_sha256": _digest({"sources": sources, "jobs": jobs}),
             "removed_outputs": sorted(set(previous) - set(jobs)),
             "derivations": plan_rows}
+
+
+@dataclass(frozen=True)
+class Execution:
+    """Frozen execution evidence; publishing remains a separate original owner operation."""
+
+    candidate_sha256: str
+    receipts: tuple[OutputReceipt, ...]
+    removed_outputs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OutputReceipt:
+    """One exact resolved transcript and defensively verified output payload."""
+
+    job: str
+    action: str
+    transcript_sha256: str
+    output_sha256: str
+    payload: bytes
+
+
+def execute(sources, jobs, prior, *, authorize, read_source, read_prior, compute, max_bytes):
+    """Run a bounded exact DAG through existing authorized application operations.
+
+    authorize(source_id, source_identity) must recheck the original reader/grant
+    and raise on failure. read_source and read_prior must use exact immutable
+    versioned reads and honor the provided byte limit. compute(job_id, recipe,
+    role_inputs, remaining_bytes) must invoke the registered exact operation
+    and validate its pinned output schema. No arguments convey write permission.
+    """
+    sources = {name: source.copy() for name, source in _parse_sources(sources).items()}
+    jobs = {name: {**job, "inputs": job["inputs"].copy()}
+            for name, job in _parse_jobs(jobs, sources).items()}
+    prior = {name: receipt.copy() for name, receipt in _parse_prior(prior).items()}
+    if type(max_bytes) is not int or not 1 <= max_bytes <= _MAX_BYTE_BUDGET:
+        raise ValueError("Execution requires an explicit bounded byte budget")
+    source_roots = _source_roots(sources)
+    materialized = {}
+    established = {}
+    receipts = []
+    used = 0
+
+    def checked(payload, expected=None):
+        nonlocal used
+        if type(payload) is not bytes or len(payload) > max_bytes - used:
+            raise ValueError("Derivation returned non-bytes or exhausted the byte budget")
+        digest = hashlib.sha256(payload).hexdigest()
+        if expected is not None and digest != expected:
+            raise ValueError("Exact derivation source or reusable output differs from its proof")
+        used += len(payload)
+        return payload, digest
+
+    def authorize_inputs():
+        for name in sorted(sources):
+            authorize(name, sources[name].copy())
+
+    authorize_inputs()
+    for name in _topology(jobs):
+        job = jobs[name]
+        transcript = _transcript(name, job, source_roots, established)
+        cached = prior.get(name)
+        if cached and cached["verified"] and cached["transcript_sha256"] == transcript:
+            payload, digest = checked(read_prior(name, cached.copy(), max_bytes - used), cached["output_sha256"])
+            action = "REUSE"
+        else:
+            bindings = {}
+            for role, child in sorted(job["inputs"].items()):
+                if child in sources and child not in materialized:
+                    source = sources[child]
+                    materialized[child], _ = checked(read_source(child, source.copy(), max_bytes - used),
+                                                      source["bytes_sha256"])
+                bindings[role] = materialized[child]
+            exact_job = {**job, "inputs": job["inputs"].copy()}
+            payload, digest = checked(compute(name, exact_job, bindings, max_bytes - used))
+            action = "RECOMPUTE"
+        materialized[name] = payload
+        established[name] = _derived_identity(name, transcript, digest)
+        receipts.append(OutputReceipt(name, action, transcript, digest, payload))
+    authorize_inputs()
+    return Execution(_digest({"sources": sources, "jobs": jobs}), tuple(receipts), tuple(sorted(set(prior) - set(jobs))))
+
+
+def verify_against_full(candidate, independent_full):
+    """Compare same-version execution results before allowing downstream writes."""
+    if not isinstance(candidate, Execution) or not isinstance(independent_full, Execution):
+        raise ValueError("An incremental and an independently computed full execution are required")
+    if (candidate.candidate_sha256 != independent_full.candidate_sha256
+            or any(value.action != "RECOMPUTE" for value in independent_full.receipts)
+            or len(candidate.receipts) != len(independent_full.receipts)):
+        raise ValueError("Full derivation must recompute the same entire frozen candidate")
+    for left, right in zip(candidate.receipts, independent_full.receipts, strict=True):
+        if (hashlib.sha256(left.payload).hexdigest() != left.output_sha256
+                or (left.job, left.transcript_sha256, left.output_sha256, left.payload)
+                != (right.job, right.transcript_sha256, right.output_sha256, right.payload)):
+            raise ValueError("Incremental output diverges from the independent full derivation")
+    return candidate
+
+
+@dataclass(frozen=True)
+class RetainedMediaBinding:
+    """A named interval within an already authorized exact Dataset declaration."""
+
+    manifest: object
+    member_id: str
+    offset: int
+    length: int
+
+
+class RetainedMediaInputs:
+    """Use the public original Dataset reader as the exact source for execution.
+
+    The external application supplies its purpose/calibration/approval decision
+    check; a Dataset media read must never be treated as authorizing a new use.
+    """
+
+    def __init__(self, client, bindings, require_policy):
+        self._client = client
+        self._bindings = dict(bindings)
+        self._require_policy = require_policy
+
+    def _binding(self, name, source):
+        bound = self._bindings[name]
+        if source["snapshot"] != bound.manifest.dataset.manifest_sha256:
+            raise ValueError("Derivation source differs from its original Dataset release")
+        return bound
+
+    def authorize(self, name, source):
+        from pangrova.dataset_external_media import discover_external_media
+
+        bound = self._binding(name, source)
+        self._require_policy(name, source)
+        if discover_external_media(self._client, bound.manifest.dataset) != bound.manifest:
+            raise ValueError("Current retained media root differs from the qualified derivation input")
+
+    def read_source(self, name, source, limit):
+        from pangrova.dataset_external_media import read_external_media_window
+
+        bound = self._binding(name, source)
+        if type(bound.length) is not int or not 1 <= bound.length <= limit:
+            raise ValueError("Exact retained source exceeds the remaining work budget")
+        # The SDK also checks every response's root, offsets, extent, hash and permissions.
+        parts = []
+        for index in range(0, bound.length, 65536):
+            parts.append(read_external_media_window(
+                self._client, bound.manifest, bound.member_id, offset=bound.offset + index,
+                length=min(65536, bound.length - index)))
+        return b"".join(parts)
+
+
+def publish_verified_outputs(client, qualified_name, version, definition, incremental, independent_full):
+    """Admit a prepared release through original SQL, never an alternate publication route.
+
+    The existing authorized staged-write owner must already have persisted the
+    complete output bytes. The server independently verifies the staged receipt,
+    schema, exact input and authorization before publishing. Do not retry a
+    failed CREATE blindly: reopen the original version and verify its receipt.
+    """
+    accepted = verify_against_full(incremental, independent_full)
+    if (type(qualified_name) is not str or not all(re.fullmatch("[A-Za-z_][A-Za-z_0-9]{0,126}", value)
+                                                 for value in qualified_name.split("."))
+            or qualified_name.count(".") != 2 or type(version) is not int or not 1 <= version < 1 << 63):
+        raise ValueError("Publication requires an exact qualified destination and positive version")
+    if type(definition) is not dict or type(definition.get("external_media_derivation")) is not dict:
+        raise ValueError("Publication requires an original exact staged derivation definition")
+    expected = {row.job: row.output_sha256 for row in accepted.receipts}
+    recipe = definition["external_media_derivation"]
+    sources = definition.get("external_media")
+    members = sources.get("members") if isinstance(sources, dict) else None
+    if (recipe.get("outputMembers") != expected or type(members) is not list or len(members) != len(expected)
+            or any(type(member) is not dict or type(member.get("memberId")) is not str
+                   or type(member.get("objectSha256")) is not str for member in members)
+            or {member["memberId"]: member["objectSha256"] for member in members} != expected):
+        raise ValueError("Prepared staged output roster differs from the independently qualified execution")
+    if (recipe.get("parametersSha256") != accepted.candidate_sha256
+            or any(not _sha256(recipe.get(field)) for field in ("programSha256", "outputSchemaSha256"))):
+        raise ValueError("Prepared recipe differs from the exact program, DAG parameters or schema evidence")
+    # The SQL entry uses a quoted JSON literal. Escape the quote at the SQL layer only.
+    encoded = json.dumps(definition, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    if len(encoded.encode("utf-8")) > _MAX_MANIFEST_BYTES:
+        raise ValueError("Prepared Dataset definition exceeds the application manifest budget")
+    payload = encoded.replace("'", "''")
+    release = _digest({"name": qualified_name, "version": version, "prepared_definition": encoded})
+    client.execute_update(f"CREATE TRAINING DATASET {qualified_name} VERSION {version} AS '{payload}'",
+                          idempotency_key=f"derive-create-{release}")
+    client.execute_update(f"PUBLISH TRAINING DATASET {qualified_name} VERSION {version}",
+                          idempotency_key=f"derive-publish-{release}")
+    return accepted
 
 
 def _strict_pairs(pairs):
