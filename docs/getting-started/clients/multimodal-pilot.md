@@ -363,6 +363,44 @@ does not qualify a deployed S3/OSS backend or a managed import. The following
 managed Stage import and SQL steps require the independently deployed cluster
 and Arrow extra, and the existing strict live acceptance gate remains separate.
 
+## Replay training corpus cases
+
+The case CLI builds a tiny authorized synthetic input and checks domain semantics
+independently of the stored checksum. Run each case under a fresh Stage prefix
+and a separate local directory. Use Python's standard library for text and
+audio, and install Pillow in the external application for image/text.
+
+| Case | Fixture | Independent replay check |
+| --- | --- | --- |
+| `text` | Two source manuals and one grounded instruction/answer dialogue | Source ID, role order and answer provenance |
+| `image-text` | JPEG, product-caption table and visual dialogue | Caption/image join, decoded RGB shape and color, visual prompt and response |
+| `audio` | One-second 16 kHz mono PCM signal and an interval manifest | PCM format, exact sample count, known signal sample, half-open duration |
+
+The audio case is a synthetic tone, not a speech-recognition accuracy test.
+No training, model inference or rendering is executed on the storage cluster.
+
+```bash
+CASE=text  # or image-text, audio
+PREFIX="${CASE}-$(python -c 'import uuid; print(uuid.uuid4().hex)')"
+python examples/python/multimodal_training_cases.py prepare "$CASE" \
+  --directory "$CASE-input" --manifest "$CASE-manifest.json"
+python examples/python/multimodal_corpus.py \
+  --catalog lake --schema media --stage landing --prefix "$PREFIX" \
+  --source-dir "$CASE-input" --manifest "$CASE-manifest.json" \
+  --receipt-dir "$CASE-receipts" --report "$CASE-report.json" --worker-origin "$WORKER"
+python examples/python/multimodal_corpus.py \
+  --catalog lake --schema media --stage landing --prefix "$PREFIX" \
+  --report "$CASE-report.json" --restore-to "$CASE-restored" --worker-origin "$WORKER"
+python examples/python/multimodal_training_cases.py verify "$CASE" --directory "$CASE-restored"
+```
+
+Set `WORKER` to an authorized Worker FILE origin and use the same
+deployment environment and exact Stage identity for both commands. To
+verify replay from a fresh client, choose a second new restore directory and
+run the restore and case verifier again. To publish an index or materialized
+Dataset, use the deployed SQL and Flight procedure below; the loopback case
+tests prove FILE transport and local semantics, not that production step.
+
 ## Submit a managed Stage import
 
 An operator provisions an external, versioned S3 Stage and isolated managed

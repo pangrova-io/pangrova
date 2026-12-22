@@ -1,0 +1,82 @@
+"""Run the documented case CLI through public authenticated FILE upload and replay."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_client import coordinator
+from test_multimodal_corpus_example import CorpusHttpFixture
+
+
+class MultimodalTrainingCaseTest(unittest.TestCase):
+    repo = Path(__file__).resolve().parents[3]
+    examples = repo / "examples/python"
+    tls_dir = repo / "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls"
+    tls = (str(tls_dir / "localhost-cert.pem"), str(tls_dir / "localhost-key.pem"))
+
+    def invoke(self, script, args, *, env=None, expect_success=True):
+        run = subprocess.run([sys.executable, str(self.examples / script), *map(str, args)],
+                             env=env, capture_output=True, text=True, timeout=45)
+        if expect_success:
+            self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+        else:
+            self.assertNotEqual(run.returncode, 0, (run.stdout, run.stderr))
+        return run
+
+    def roundtrip(self, case, expected):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source, manifest = work / "input", work / "manifest.json"
+            self.invoke("multimodal_training_cases.py",
+                        ["prepare", case, "--directory", source, "--manifest", manifest])
+            storage = work / "objects"
+            storage.mkdir()
+            fixture = CorpusHttpFixture(storage)
+            with fixture.worker(self.tls) as worker:
+                coord = fixture.coordinator(worker)
+                with coordinator(coord, self.tls) as endpoint:
+                    env = dict(os.environ, PANGROVA_URL=endpoint, PANGROVA_TOKEN="test-only",
+                               PANGROVA_FILE_CA=self.tls[0], PANGROVA_REST_CA=self.tls[0])
+                    connection = ["--catalog", "lake", "--schema", "media", "--stage", "landing",
+                                  "--prefix", case, "--worker-origin", worker, "--report", work / "report.json"]
+                    self.invoke("multimodal_corpus.py", connection + [
+                        "--source-dir", source, "--manifest", manifest, "--receipt-dir", work / "receipts"],
+                        env=env)
+                    for name in ("restored", "after-restart"):
+                        restored = work / name
+                        self.invoke("multimodal_corpus.py", connection + ["--restore-to", restored], env=env)
+                        verified = self.invoke("multimodal_training_cases.py",
+                                               ["verify", case, "--directory", restored])
+                        self.assertEqual(json.loads(verified.stdout), expected)
+                        for item in json.loads(manifest.read_text()):
+                            relative = item["path"]
+                            self.assertEqual((restored / relative).read_bytes(),
+                                             (source / relative).read_bytes())
+            self.assertFalse(fixture.auth_forwarded)
+
+    def test_text_source_and_dialogue(self):
+        self.roundtrip("text", {"pretraining_documents": 2, "supervised_dialogues": 1})
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "external image case requires Pillow")
+    def test_contrastive_image_and_visual_dialogue(self):
+        self.roundtrip("image-text", {"contrastive_pairs": 1, "visual_dialogues": 1})
+
+    def test_pcm_sample_and_interval(self):
+        self.roundtrip("audio", {"utterances": 1, "pcm_frames": 16000, "fixture": "synthetic-tone-not-asr"})
+
+    def test_domain_failure_is_not_a_successful_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source, manifest = work / "input", work / "manifest.json"
+            self.invoke("multimodal_training_cases.py",
+                        ["prepare", "text", "--directory", source, "--manifest", manifest])
+            dialogue = source / "dialogues.jsonl"
+            dialogue.write_text(dialogue.read_text().replace("manual-7", "unpublished-manual"))
+            failure = self.invoke("multimodal_training_cases.py",
+                                  ["verify", "text", "--directory", source], expect_success=False)
+            self.assertIn("unknown source", failure.stderr)
