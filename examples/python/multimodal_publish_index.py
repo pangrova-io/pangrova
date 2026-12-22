@@ -1,0 +1,202 @@
+"""Index a verified FILE corpus and qualify its materialized Dataset metadata.
+
+Requires a separately provisioned, isolated Iceberg schema with real write access,
+Dataset lifecycle and Arrow Flight. No server-side action happens until a user
+invokes this script. Published metadata is not historical retention of Stage data.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+from pangrova import Client
+from pangrova.dataset import DatasetRangeRequest, DatasetSourceVersion
+from pangrova.dataset_client import get_dataset_version_status, get_materialized_dataset_manifest, iter_dataset_range
+from pangrova.files import FileSpace
+
+from multimodal_corpus import MAX_FILES, read_corpus_report
+
+
+_SCHEMA = {
+    "sample_id": "VARCHAR", "media_path": "VARCHAR", "media_version": "VARCHAR", "media_size": "BIGINT",
+    "media_etag": "VARCHAR", "media_sha256": "VARCHAR", "media_type": "VARCHAR",
+}
+_MAX_I64 = (1 << 63) - 1
+
+
+def _qualified(value):
+    names = value.split(".")
+    if len(names) != 3 or not all(re.fullmatch("[a-z][a-z0-9_]{0,62}", name) for name in names):
+        raise ValueError("Use an exact unquoted lowercase catalog.schema.name")
+    return tuple(names)
+
+
+def _positive_token(value):
+    if re.fullmatch("[1-9][0-9]{0,18}", value) is None or int(value) > _MAX_I64:
+        raise ValueError("Use an exact canonical positive signed-64-bit decimal identifier")
+    return value
+
+
+def _connect():
+    return Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"],
+                  ca_file=os.getenv("PANGROVA_REST_CA"), flight_ca_file=os.getenv("PANGROVA_FLIGHT_CA"),
+                  flight_certificate_file=os.getenv("PANGROVA_FLIGHT_CERT"),
+                  flight_key_file=os.getenv("PANGROVA_FLIGHT_KEY"))
+
+
+def _sql(client, statement, parameters=()):
+    result = []
+    with client.submit(statement, parameters) as query:
+        with query.batches() as stream:
+            for batch in stream:
+                if len(result) + batch.num_rows > MAX_FILES:
+                    raise ValueError("Observed index exceeds the example's bounded size")
+                result.extend(batch.to_pylist())
+            if stream.terminal_status is None or stream.terminal_status.state != "FINISHED":
+                raise RuntimeError("Query did not finish successfully")
+        if not query.wait("DRAINED").drained:
+            raise RuntimeError("Result is not yet drained")
+    return result
+
+
+def _rows(report, stage, prefix):
+    return {member.relative: (member.relative, member.version.location.path, member.version.version,
+                              member.version.size, member.version.etag, member.sha256,
+                              member.version.content_type)
+            for member in read_corpus_report(report, stage, expected_prefix=prefix)}
+
+
+def _read_expected_rows(records, expected):
+    seen = {}
+    for record in records:
+        if set(record) != set(_SCHEMA):
+            raise ValueError("Projected index field set differs from the expected schema")
+        row = tuple(record[name] for name in _SCHEMA)
+        if row[0] in seen or expected.get(row[0]) != row:
+            raise ValueError("Index differs from the verified FILE report")
+        seen[row[0]] = row
+    if seen != expected:
+        raise ValueError("Index does not cover exactly the verified corpus")
+    return seen
+
+
+def create_index(client, table, expected):
+    _qualified(table)
+    fields = ", ".join(f"{name} {kind}" for name, kind in _SCHEMA.items())
+    arguments = ", ".join(f"CAST(? AS {kind})" for kind in _SCHEMA.values())
+    _sql(client, f"CREATE TABLE {table} ({fields})")
+    for row in expected.values():
+        _sql(client, f"INSERT INTO {table} VALUES ({arguments})", row)
+    _read_expected_rows(_sql(client, f"SELECT * FROM {table}"), expected)
+    return _sql(client, f"SHOW SNAPSHOTS FROM {table}")
+
+
+def verify_snapshot(client, table, snapshot, expected):
+    _qualified(table)
+    _positive_token(snapshot)
+    _read_expected_rows(_sql(client, f"SELECT * FROM {table} FOR VERSION AS OF {snapshot}"), expected)
+
+
+def _check_published(factory, table, snapshot, dataset, version, expected, known_manifest=None):
+    key = (*_qualified(dataset), int(_positive_token(version)))
+    with factory() as client:
+        manifest = get_materialized_dataset_manifest(client, *key)
+    if (manifest.source_versions != (DatasetSourceVersion(table, "ICEBERG", snapshot),)
+            or manifest.row_count != len(expected)):
+        raise ValueError("Published Dataset changed its exact source or member count")
+    if known_manifest is not None and manifest.manifest_sha256 != known_manifest:
+        raise ValueError("Reopened Dataset manifest identity differs")
+    request = DatasetRangeRequest(manifest, 0, manifest.row_count, tuple(_SCHEMA))
+    seen = []
+    for rank in range(2):
+        part = request.partition(rank, 2)
+        if part is None:
+            continue
+        with iter_dataset_range(factory, part) as stream:
+            for start, stop, batch in stream:
+                if start != len(seen) or stop - start != batch.num_rows:
+                    raise ValueError("Dataset range replay contained a gap or overlap")
+                if len(seen) + batch.num_rows > len(expected):
+                    raise ValueError("Dataset returned more rows than its manifest")
+                seen.extend(batch.to_pylist())
+    _read_expected_rows(seen, expected)
+    return {"dataset": dataset, "version": int(version), "source": table, "snapshot": snapshot,
+            "manifest_sha256": manifest.manifest_sha256, "row_count": len(seen)}
+
+
+def publish(factory, table, snapshot, dataset, version, expected, *, timeout_seconds=180):
+    key = (*_qualified(dataset), int(_positive_token(version)))
+    if dataset == table:
+        raise ValueError("Use distinct index and Dataset names")
+    with factory() as client:
+        verify_snapshot(client, table, snapshot, expected)
+        definition = {"source_snapshots": {table: snapshot}, "source_query": f"SELECT * FROM {table}",
+                      "schema": _SCHEMA, "lineage": [table], "read_strategy": "MATERIALIZED",
+                      "retention_until_epoch_ms": int(time.time_ns() // 1_000_000) + 86_400_000}
+        literal = "'" + json.dumps(definition).replace("'", "''") + "'"
+        _sql(client, f"CREATE TRAINING DATASET {dataset} VERSION {version} AS {literal}")
+        _sql(client, f"ALTER TRAINING DATASET {dataset} PUBLISH VERSION {version}")
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            status = get_dataset_version_status(client, *key)
+            if status.state == "PUBLISHED":
+                break
+            if status.state not in ("DEFINED", "PUBLISHING") or time.monotonic() >= deadline:
+                raise RuntimeError("Inspect this original Dataset version before retrying or using a different version")
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+    return _check_published(factory, table, snapshot, dataset, version, expected)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("index", "publish", "replay"))
+    parser.add_argument("--table", required=True)
+    parser.add_argument("--stage", required=True)
+    parser.add_argument("--prefix", required=True)
+    parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--dataset")
+    parser.add_argument("--version")
+    parser.add_argument("--snapshot")
+    parser.add_argument("--publication", type=Path)
+    args = parser.parse_args()
+    _qualified(args.table)
+    expected = _rows(args.report, FileSpace("stages", *_qualified(args.stage)), args.prefix)
+    if args.operation == "index":
+        with _connect() as client:
+            print(json.dumps(create_index(client, args.table, expected), default=str))
+        return
+
+    if not all((args.dataset, args.version, args.snapshot, args.publication)):
+        parser.error("publish/replay require --dataset, --version, --snapshot and --publication")
+    _qualified(args.dataset)
+    _positive_token(args.version)
+    _positive_token(args.snapshot)
+    if args.operation == "publish":
+        if args.publication.exists() or args.publication.is_symlink():
+            parser.error("publish requires a fresh private --publication path")
+        record = publish(_connect, args.table, args.snapshot, args.dataset, args.version, expected)
+        descriptor = os.open(args.publication, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(record, output, sort_keys=True)
+            output.flush()
+            os.fsync(output.fileno())
+    else:
+        with args.publication.open("rb") as saved:
+            record = json.loads(saved.read(4097))
+        digest = record.get("manifest_sha256")
+        if (type(digest) is not str or re.fullmatch("[0-9a-f]{64}", digest) is None
+                or record.get("row_count") != len(expected)
+                or (record.get("dataset"), record.get("version"), record.get("source"), record.get("snapshot"))
+                != (args.dataset, int(args.version), args.table, args.snapshot)):
+            raise ValueError("Saved publication does not match the exact requested replay")
+        _check_published(_connect, args.table, args.snapshot, args.dataset, args.version, expected, digest)
+    print(f"Verified {len(expected)} published descriptors against the exact Iceberg source")
+
+
+if __name__ == "__main__":
+    main()

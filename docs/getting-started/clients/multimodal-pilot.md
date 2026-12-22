@@ -446,6 +446,42 @@ do not overlap. Re-run after any sample, calibration, label or policy change.
 This is the external operator's small exact preflight. It is not server-side
 approval, an authenticated quality decision or approximate duplicate detection.
 
+## Qualify an Iceberg index and its materialized Dataset
+
+After one of the cases passes FILE replay, a separately provisioned cluster
+can verify the SQL and ordered Flight portion. Install the Python SDK with the
+Arrow extra and use a fresh isolated Iceberg table owned by the runner. The
+example writes one metadata row per object, not media bodies or training rows.
+It rejects unexpected members before asking the cluster to publish.
+
+```bash
+python examples/python/multimodal_publish_index.py index \
+  --table lake.media.case_index --stage lake.media.landing \
+  --prefix "$PREFIX" --report "$CASE-report.json"
+```
+
+Inspect the output and choose the actual committed snapshot of this run's
+isolated table. Provide it explicitly with the new Dataset name and version:
+
+```bash
+python examples/python/multimodal_publish_index.py publish \
+  --table lake.media.case_index --stage lake.media.landing \
+  --prefix "$PREFIX" --report "$CASE-report.json" \
+  --dataset lake.media.case_dataset --snapshot "$ICEBERG_SNAPSHOT" \
+  --version 1 --publication "$CASE-published.json"
+```
+
+For an independent read, use `replay` instead of `publish` with the same arguments.
+A replay checks the saved manifest, exact Iceberg source, two logical ranges,
+and every descriptor. In a separate operation use `multimodal_corpus.py
+--restore-to` to reverify the original Stage media. Publishing a descriptor
+Dataset does not keep those ordinary Stage objects after overwrite; use the
+appropriate retained Blob path or keep explicit storage retention outside this
+example. If publication times out, inspect the original version rather than
+silently creating a new Dataset to hide the unresolved action.
+The local driver tests verify SDK calls and negative cases, not a deployed
+Iceberg/Native/Flight installation.
+
 ## Submit a managed Stage import
 
 An operator provisions an external, versioned S3 Stage and isolated managed
