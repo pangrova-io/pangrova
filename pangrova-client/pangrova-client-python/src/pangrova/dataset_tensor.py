@@ -60,6 +60,39 @@ class DatasetTensorLayout:
         return frombuffer(payload.toreadonly(), dtype=dtype(self.dtype).newbyteorder(endian)).reshape(self.shape)
 
 
+@dataclass(frozen=True, slots=True)
+class DatasetVariableTensorLayout:
+    """Application schema for exact binary values with explicit per-row Arrow shape columns."""
+
+    column: str
+    shape_column: str
+    dtype: str
+    axes: tuple[str, ...]
+    byte_order: str
+    unit: str
+
+    def __post_init__(self):
+        if (not isinstance(self.shape_column, str) or not self.shape_column.strip()
+                or self.shape_column == self.column or type(self.axes) is not tuple
+                or not 1 <= len(self.axes) <= 8):
+            raise ValueError("Variable tensor requires a distinct shape projection and named axes")
+        DatasetTensorLayout(self.column, self.dtype, (0,) * len(self.axes), self.axes,
+                            self.byte_order, self.unit, 0)
+
+    def view(self, payload: memoryview | None, shape: tuple[int, ...] | None) -> ndarray | None:
+        """Borrow a length-checked C-order view. Preserve nulls and never infer or pad a row."""
+        if payload is None and shape is None:
+            return None
+        if not isinstance(payload, memoryview) or type(shape) is not tuple or len(shape) != len(self.axes):
+            raise ProtocolError("Variable tensor payload and shape must both be present")
+        try:
+            layout = DatasetTensorLayout(self.column, self.dtype, shape, self.axes,
+                                         self.byte_order, self.unit, payload.nbytes)
+        except ValueError as exc:
+            raise ProtocolError("Variable tensor shape or byte length differs from its projected row") from exc
+        return layout.view(payload)
+
+
 def parse_tensor_layouts(wire: object, columns: tuple[str, ...]) -> tuple[DatasetTensorLayout, ...]:
     if wire is None:
         return ()

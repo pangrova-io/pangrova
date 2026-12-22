@@ -22,10 +22,11 @@ from pangrova.client import Client, QueryBatchStream
 from pangrova.errors import ProtocolError, RequestError, QueryError
 from pangrova.dataset import (DatasetRangeCheckpoint, DatasetRangeExpired, DatasetReadError, DatasetRangeRequest,
                               DatasetSourceVersion, MaterializedDatasetManifest, SnapshotDatasetManifest)
+from pangrova.dataset_tensor import DatasetVariableTensorLayout
 from pangrova.dataset_client import (get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range,
                                      get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status,
                                      get_dataset_manifest, iter_dataset_batches, next_dataset_page, iter_dataset_pages,
-                                     iter_dataset_tensor_batches,
+                                     iter_dataset_tensor_batches, iter_dataset_variable_tensor_batches,
                                      export_dataset_range_arrow_ipc, export_snapshot_dataset_arrow_ipc,
                                      export_logical_dataset_range_arrow_ipc)
 
@@ -43,6 +44,7 @@ class FixtureFlight(flight.FlightServerBase):
         self.extra_rows = []
         self.label_bytes = 0
         self.tensor_values = None
+        self.variable_tensors = None
         self.label_metadata = None
         self.schema_metadata = None
 
@@ -52,6 +54,11 @@ class FixtureFlight(flight.FlightServerBase):
         if prefix != "fixture-range-ticket":
             raise ValueError("unexpected fixture ticket")
         values = self.rows[int(start):int(stop)] + self.extra_rows
+        if self.variable_tensors is not None:
+            data = [self.variable_tensors[index] for index in values]
+            batch = pa.table({"tensor": pa.array([row[0] for row in data], type=pa.binary()),
+                              "shape": pa.array([row[1] for row in data], type=pa.list_(pa.int64()))})
+            return flight.RecordBatchStream(batch)
         if self.tensor_values is not None:
             schema = pa.schema([("id", pa.int64()), ("tensor", pa.binary()), ("empty", pa.binary())])
             data = [pa.array(values, pa.int64()),
@@ -1038,6 +1045,32 @@ class DatasetClientTest(unittest.TestCase):
         self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
         self.assertEqual([event[1] for event in self.rest.events if event[0] == "POST"],
                          ["/v1/training-datasets/lake/training/samples/versions/7/open-snapshot"])
+
+    def test_variable_tensor_borrows_original_arrow_values_over_snapshot_flight(self):
+        import struct
+
+        with self.rest.client() as client:
+            self._snapshot(client)
+            self.rest.manifest.update(columns=["tensor", "shape"])
+            snapshot = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+        layout = DatasetVariableTensorLayout("tensor", "shape", "int16", ("height", "width"), "big", "mm")
+        self.flight_server.variable_tensors = [(struct.pack(">hh", 12, -5), [1, 2]), (None, None), (b"", [0, 3])]
+        with iter_dataset_variable_tensor_batches(self.rest.client, snapshot, (layout,)) as stream:
+            arrays = next(stream)["tensor"]
+            self.assertEqual(arrays[0].shape, (1, 2))
+            self.assertEqual(arrays[0].tolist(), [[12, -5]])
+            self.assertFalse(arrays[0].flags.writeable)
+            self.assertIsNone(arrays[1])
+            self.assertEqual(arrays[2].shape, (0, 3))
+            self.assertEqual(list(stream), [])
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+
+        for invalid in ((None, [0, 3]), (b"", None), (b"", [3]), (b"", [0, -3]), (b"", [1, 2])):
+            self.flight_server.variable_tensors[0] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ProtocolError):
+                with iter_dataset_variable_tensor_batches(self.rest.client, snapshot, (layout,)) as stream:
+                    next(stream)
+            self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
 
     def test_fixed_tensor_uses_original_rest_and_flight_and_rejects_bad_lengths(self):
         import struct

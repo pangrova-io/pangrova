@@ -449,6 +449,32 @@ root, and rejects a substituted root. That transport uses a loopback TLS
 fixture: it does not qualify deployed Coordinator/Worker, native readers,
 production storage, or full-dataset throughput.
 
+## Read variable-shaped tensors from a frozen snapshot
+
+Project the raw binary field and its per-row integer-list shape together into
+the published snapshot. For example, `pixels` and `shape` can represent an image
+of varying height and width without converting it to a padded training array:
+
+```python
+from pangrova.dataset_client import iter_dataset_variable_tensor_batches
+from pangrova.dataset_tensor import DatasetVariableTensorLayout
+
+layout = DatasetVariableTensorLayout("pixels", "shape", "uint8",
+                                     ("height", "width", "channel"), "little", "1")
+with iter_dataset_variable_tensor_batches(client_factory, snapshot, (layout,)) as batches:
+    for batch in batches:
+        consume(batch["pixels"])
+```
+
+The SDK checks the original manifest, Arrow binary/list types, rank, dimension
+values, byte order and exact payload length for each row. Both fields must be
+null for a missing tensor; a shape with a zero dimension is an empty tensor,
+not a null. NumPy views are read-only and borrow Arrow buffers; consume or
+copy when advancing and let the application own any padding or collation.
+This explicitly declared client interpretation uses the existing authenticated
+Snapshot/Flight route, not a new server tensor type, a stable row cursor, or
+server-issued variable tensor layout metadata.
+
 ## Preflight a frozen selection before submitting a release
 
 Have the application produce a bounded JSON member list with exactly

@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from .client import Client, QueryBatchStream, _positive
 from ._arrow_ipc import require_ipc_output, CompleteIpcOutput, write_ipc_batches
-from .dataset_tensor import parse_tensor_layouts
+from .dataset_tensor import DatasetVariableTensorLayout, parse_tensor_layouts
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
@@ -727,6 +727,65 @@ def iter_dataset_tensor_batches(client_factory: Callable[[], Client], manifest: 
 
             with closing(views()) as batches:
                 yield batches
+
+@contextmanager
+def iter_dataset_variable_tensor_batches(
+    client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
+    layouts: tuple[DatasetVariableTensorLayout, ...], *, timeout: float | None = None,
+) -> Iterator[Iterator[dict[str, tuple[ndarray | None, ...]]]]:
+    """Read application-declared variable tensors via the original authenticated snapshot transport.
+
+    Each tensor borrows an Arrow binary value paired with an integer-list shape from the same
+    immutable projection. This declares client-side interpretation, not server tensor metadata.
+    """
+    from pyarrow.types import is_binary, is_fixed_size_list, is_integer, is_large_binary, is_large_list, is_list
+
+    if (not isinstance(manifest, SnapshotDatasetManifest) or type(layouts) is not tuple
+            or not 1 <= len(layouts) <= 32
+            or any(not isinstance(layout, DatasetVariableTensorLayout)
+                   or layout.column not in manifest.columns or layout.shape_column not in manifest.columns
+                   or any(fixed.column == layout.column for fixed in manifest.tensor_columns) for layout in layouts)
+            or len({layout.column for layout in layouts}) != len(layouts)):
+        raise ValueError("Variable tensors require unique binary and shape fields on the exact snapshot")
+    deadline = _dataset_deadline(timeout)
+    with client_factory() as client:
+        identity = (manifest.catalog, manifest.schema, manifest.name, manifest.version)
+        _, response = client._request_json("GET", _version_path(*identity), timeout=_remaining_timeout(deadline))
+        if manifest != _snapshot_manifest(_version_status(*identity, response)):
+            raise ProtocolError("Variable tensor schema differs from the exact published Dataset manifest")
+        with _open_snapshot_dataset(client, manifest, deadline) as stream:
+            pairs = []
+            for layout in layouts:
+                value_pos = stream.schema.get_field_index(layout.column)
+                shape_pos = stream.schema.get_field_index(layout.shape_column)
+                value_type = stream.schema.field(value_pos).type
+                shape_type = stream.schema.field(shape_pos).type
+                if (not (is_binary(value_type) or is_large_binary(value_type))
+                        or not (is_list(shape_type) or is_large_list(shape_type) or is_fixed_size_list(shape_type))
+                        or not is_integer(shape_type.value_type)
+                        or (is_fixed_size_list(shape_type) and shape_type.list_size != len(layout.axes))):
+                    raise ProtocolError("Variable tensor requires Arrow binary and matching integer-list shape")
+                pairs.append((layout, value_pos, shape_pos))
+
+            def views():
+                for batch in stream:
+                    columns = {}
+                    for layout, value_pos, shape_pos in pairs:
+                        data = []
+                        for value, shape in zip(batch.column(value_pos), batch.column(shape_pos), strict=True):
+                            dimensions = None
+                            if shape.is_valid:
+                                if len(shape.values) != len(layout.axes):
+                                    raise ProtocolError("Variable tensor shape rank differs from its named axes")
+                                dimensions = tuple(shape.values.to_pylist())
+                            data.append(layout.view(memoryview(value.as_buffer()) if value.is_valid else None,
+                                                    dimensions))
+                        columns[layout.column] = tuple(data)
+                    yield columns
+
+            with closing(views()) as batches:
+                yield batches
+
 
 def _ordered_reader_batches(first: RecordBatch, stream) -> Iterator[RecordBatch]:
     try:
