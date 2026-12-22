@@ -423,6 +423,29 @@ run the restore and case verifier again. To publish an index or materialized
 Dataset, use the deployed SQL and Flight procedure below; the loopback case
 tests prove FILE transport and local semantics, not that production step.
 
+## Preflight a frozen selection before submitting a release
+
+Have the application produce a bounded JSON member list with exactly
+`sample_id`, `group_id`, `split` (train/validation/test), `source_id`,
+`source_version`, `source_clock`, `start_ns`, `stop_ns`, `sha256`,
+`calibration_version`, `label_version` and Boolean `media_verified`.
+Use the external decoder's actual validation result and record the aligned
+clock. The operator supplies a JSON policy with `version` and `allowed_sources`.
+
+```bash
+python examples/python/multimodal_release_preflight.py \
+  --members candidates.json --policy approved-sources.json --report private-release-check.json
+```
+
+The report binds the sorted candidate and approved source policy separately.
+Duplicate IDs, missing identities or malformed bounds reject the input.
+Unverified media, unapproved sources, a group split across sets, duplicate
+content across sets, intersecting windows on one source version, or incompatible
+clocks that prevent comparison block the candidate. Adjacent half-open windows
+do not overlap. Re-run after any sample, calibration, label or policy change.
+This is the external operator's small exact preflight. It is not server-side
+approval, an authenticated quality decision or approximate duplicate detection.
+
 ## Submit a managed Stage import
 
 An operator provisions an external, versioned S3 Stage and isolated managed
