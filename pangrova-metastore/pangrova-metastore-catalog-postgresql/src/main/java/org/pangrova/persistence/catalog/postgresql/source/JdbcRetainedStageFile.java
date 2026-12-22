@@ -79,7 +79,7 @@ final class JdbcRetainedStageFile {
                   AND p.manifest_size=? AND p.naming_scheme=?
                   AND h.owner_namespace=? AND h.owner_generation=0 AND h.owner_attempt=h.fingerprint
                   AND h.released_at IS NULL
-                FOR SHARE OF p,h
+                FOR SHARE OF r,p,h
                 """)) {
             int index = 1;
             statement.setObject(index++, event);
