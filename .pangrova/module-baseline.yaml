@@ -5400,6 +5400,7 @@ artifacts:
         - pangrova-metastore-security-postgresql
         - pangrova-metastore-streaming-memory
         - pangrova-metastore-streaming-postgresql
+        - pangrova-metastore-table-api
         - pangrova-metastore-table-postgresql
         - pangrova-metastore-workflow-api
         - pangrova-metastore-workflow-postgresql
