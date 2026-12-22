@@ -101,21 +101,56 @@ public final class DatasetExternalMediaProofs {
 
     DatasetExternalMediaManifest prove(UserIdentity subject, String tenant,
             DatasetExternalMediaManifest.Declaration declaration,
-            String definitionSha256, Instant retainThrough, Runnable requireOwner) {
+            String definitionSha256, Instant retainThrough, Runnable requireOwner, Runnable requireCustody) {
+        var inlineTargets = new java.util.HashSet<DatasetExternalMediaManifest.ProofTarget>();
+        long inlineBytes = 0;
+        boolean managedProbe = false;
+        for (var member : declaration.members()) {
+            if (requiresManagedRetentionProbe(declaration, member)) {
+                managedProbe = true;
+            } else if (inlineTargets.add(member.proofTarget())) {
+                inlineBytes = Math.addExact(inlineBytes, member.object().sizeBytes());
+            }
+        }
+        if (inlineBytes > DatasetExternalMediaManifest.MAX_TOTAL_PROOF_BYTES) {
+            throw new IllegalArgumentException(
+                    "External Dataset media declarations exceed the inline proof work budget");
+        }
+        if (managedProbe) {
+            requireOwner.run();
+            requireCustody.run();
+        }
         var confirmed = new ArrayList<DatasetExternalMediaManifest.Member>();
         // A receipt is local to this authenticated publication and its one fixed horizon.
         var originals = new HashMap<DatasetExternalMediaManifest.ProofTarget, StageObjectRetention.Proof>();
+        var managed = new HashMap<DatasetExternalMediaManifest.ProofTarget, StageObjectRetention.Proof>();
         for (var member : declaration.members()) {
             requireOwner.run();
             var scope = scope(member);
             var target = member.proofTarget();
-            var proof = originals.get(target);
+            boolean managedCopy = requiresManagedRetentionProbe(declaration, member);
+            var exactProofs = managedCopy ? managed : originals;
+            var proof = exactProofs.get(target);
             if (proof == null) {
+                long horizonMillis = retainThrough.toEpochMilli();
+                if (managedCopy && Instant.ofEpochMilli(horizonMillis).isBefore(retainThrough)) {
+                    horizonMillis = Math.addExact(horizonMillis, 1);
+                }
                 var challenge = new StageObjectRetention.Challenge(member.object(), member.objectSha256(),
-                        retainThrough.toEpochMilli());
-                var grant = fileAccess.stageRetentionProof(subject, tenant, scope, member.path(), challenge);
-                proof = retain.apply(grant, challenge);
-                originals.put(target, proof);
+                        horizonMillis);
+                if (managedCopy) {
+                    // The original selected write ledger has already supplied the whole SHA-256.
+                    // Reuse the exact Worker window route to establish COMPLIANCE through this horizon.
+                    var probe = new StageObjectRetention.Window(0, 1);
+                    var grant = fileAccess.stageRetentionWindow(
+                            subject, tenant, scope, member.path(), challenge, probe);
+                    readWindow.read(grant, challenge, probe).require(challenge, probe);
+                    proof = new StageObjectRetention.Proof(challenge, challenge.retainThroughEpochMillis());
+                } else {
+                    var grant = fileAccess.stageRetentionProof(subject, tenant, scope, member.path(), challenge);
+                    proof = retain.apply(grant, challenge);
+                }
+                exactProofs.put(target, proof);
             }
             // Revalidate after provider I/O and before admitting every independently selected clip.
             fileAccess.requireCurrentRetentionStage(subject, tenant, scope);
@@ -124,6 +159,12 @@ public final class DatasetExternalMediaProofs {
                     Instant.ofEpochMilli(proof.retainedUntilEpochMillis())));
         }
         return new DatasetExternalMediaManifest(definitionSha256, retainThrough, confirmed);
+    }
+
+    private static boolean requiresManagedRetentionProbe(DatasetExternalMediaManifest.Declaration declaration,
+            DatasetExternalMediaManifest.DeclaredMember member) {
+        return member.object().sizeBytes() > StageObjectRetention.Challenge.MAX_INLINE_PROOF_BYTES
+                && declaration.managedPublications().containsKey(member.memberId());
     }
 
     @FunctionalInterface

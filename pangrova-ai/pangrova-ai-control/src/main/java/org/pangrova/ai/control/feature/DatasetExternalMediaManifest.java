@@ -39,20 +39,14 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
         }
         var ids = new HashSet<String>();
         var revisions = new HashMap<ExactObjectRevision, String>();
-        long bytes = 0;
         for (var member : members) {
             if (!ids.add(member.memberId()) || member.retainedUntil().isBefore(retainThrough)) {
                 throw new IllegalArgumentException("Duplicate media member or insufficient original retention");
             }
             String previously = revisions.putIfAbsent(member.object(), member.objectSha256());
-            if (previously == null) {
-                bytes = Math.addExact(bytes, member.object().sizeBytes());
-            } else if (!previously.equals(member.objectSha256())) {
+            if (previously != null && !previously.equals(member.objectSha256())) {
                 throw new IllegalArgumentException("Shared media revision has conflicting byte identity");
             }
-        }
-        if (bytes > MAX_TOTAL_PROOF_BYTES) {
-            throw new IllegalArgumentException("External Dataset media manifest exceeds the inline object budget");
         }
     }
 
@@ -127,7 +121,7 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
                 if (!uniqueMembers.add(member.memberId())) {
                     throw new IllegalArgumentException("Duplicate external Dataset member ID");
                 }
-                if (verifiedTargets.add(member.proofTarget())) {
+                if (!managedPublications.containsKey(member.memberId()) && verifiedTargets.add(member.proofTarget())) {
                     bytes = Math.addExact(bytes, member.object().sizeBytes());
                 }
             }

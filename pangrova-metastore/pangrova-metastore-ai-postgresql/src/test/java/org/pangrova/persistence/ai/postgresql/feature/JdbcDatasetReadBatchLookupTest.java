@@ -643,6 +643,12 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         var root = new DatasetExternalMediaManifest(cohort.logical().definitionSha256(),
                 cohort.cohort().definition().retentionUntil(),
                 List.of(member.prove(staged, member.objectSha256(), cohort.cohort().definition().retentionUntil())));
+        assertThatThrownBy(() -> store.requireManagedExternalMediaPublication(
+                key, cohort.cohort().intent(), "0".repeat(64), NOW))
+                .hasMessageContaining("differs from the frozen definition");
+        assertThatThrownBy(() -> store.requireManagedExternalMediaPublication(
+                key, cohort.cohort().intent(), cohort.logical().definitionSha256(), NOW))
+                .hasMessageContaining("lacks an original accepted FILE snapshot");
         assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(
                 key, cohort.publication(), cohort.cohort().intent(), root, Optional.empty(), NOW))
                 .hasMessageContaining("lacks an original accepted FILE snapshot");

@@ -921,6 +921,33 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public void requireManagedExternalMediaPublication(Key key, Intent intent, String definitionSha256, Instant now) {
+        transaction(connection -> {
+            authorize(connection, key, intent);
+            var version = require(connection, key, false);
+            requireIntent(version, intent);
+            requireUnexpired(version, now);
+            if (version.state() != TrainingDatasetState.PUBLISHING
+                    || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                    || version.pinState() != TrainingDatasetPinState.PINNED) {
+                throw new IllegalStateException(
+                        "Managed media proof requires its original pending snapshot publication");
+            }
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            if (!logical.definitionSha256().equals(definitionSha256)) {
+                throw new IllegalStateException("Managed media proof differs from the frozen definition");
+            }
+            var definition = CanonicalJsonMapper.readValueUnchecked(
+                    logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            var declaration = DatasetExternalMediaManifest.Declaration.readExact(
+                    definition.required("external_media").toString());
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                    connection, key, version.definition().source(), version.definition().pinOwner(), declaration);
+            return null;
+        });
+    }
+
+    @Override
     public void requireExternalMediaCustody(Key key, String manifestSha256, String mediaRootSha256,
             Set<String> selectedMembers, Instant now) {
         if (selectedMembers.isEmpty() || selectedMembers.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS) {

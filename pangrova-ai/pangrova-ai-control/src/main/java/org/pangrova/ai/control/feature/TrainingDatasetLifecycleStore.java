@@ -566,6 +566,9 @@ public interface TrainingDatasetLifecycleStore {
     /** Verifies that an exact retained release still has every required review across its data ancestry. */
     boolean externalMediaApprovalChainAvailable(Key key, String manifestSha256, Instant now);
 
+    /** Checks the original accepted Stage copies and active retained source before provider I/O. */
+    void requireManagedExternalMediaPublication(Key key, Intent intent, String definitionSha256, Instant now);
+
     /** Revalidates the selected managed copy against the original retained snapshot owner's current hold. */
     void requireExternalMediaCustody(Key key, String manifestSha256, String mediaRootSha256,
             Set<String> selectedMembers, Instant now);

@@ -734,7 +734,9 @@ public final class TrainingDatasetStatementService {
             recipe.ifPresent(input -> requireDerivedMediaInput(key, session, definition.retentionUntil(), input));
             var proof = requireExternalMediaRole().prove(session.userIdentity(), key.id().tenantId(),
                     externalMedia.orElseThrow(), candidate.definitionSha256(),
-                    version.definition().retentionUntil(), checkOwner);
+                    version.definition().retentionUntil(), checkOwner,
+                    () -> lifecycle.requireManagedExternalMediaPublication(
+                            key, intent, candidate.definitionSha256(), clock.instant()));
             var decision = DatasetExternalMediaQualityPolicy.requirePublication(definition, proof);
             String observedSchema = version.definition().outputSchemaSha256();
             recipe.ifPresent(derived -> {

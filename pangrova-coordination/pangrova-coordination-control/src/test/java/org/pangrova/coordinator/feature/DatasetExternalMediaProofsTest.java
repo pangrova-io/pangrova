@@ -85,8 +85,8 @@ class DatasetExternalMediaProofsTest {
         var content = new byte[] {1, 2, 3};
         var observed = new AtomicInteger();
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        byte[] body = JsonMapperFactory.create().writeValueAsBytes(
-                new StageObjectRetention.JoinedWindow(challenge, window, content, Sha256Digests.sha256Hex(content)));
+        var windowBody = new java.util.concurrent.atomic.AtomicReference<>(JsonMapperFactory.create().writeValueAsBytes(
+                new StageObjectRetention.JoinedWindow(challenge, window, content, Sha256Digests.sha256Hex(content))));
         server.createContext("/v1/file-space/retention-window", exchange -> {
             try (exchange) {
                 if (!SECRET.equals(exchange.getRequestHeaders().getFirst("X-Internal-Auth"))) {
@@ -94,6 +94,7 @@ class DatasetExternalMediaProofsTest {
                     return;
                 }
                 observed.incrementAndGet();
+                byte[] body = windowBody.get();
                 exchange.sendResponseHeaders(200, body.length);
                 exchange.getResponseBody().write(body);
             }
@@ -176,15 +177,43 @@ class DatasetExternalMediaProofsTest {
                     declared.profileRevision(), declared.path(), object, declared.objectSha256(), 9, 2);
             var both = new DatasetExternalMediaManifest.Declaration(List.of(secondClip, declared));
             int checksBeforeProof = privileges.readProfileChecks.get();
-            var manifest = access.prove(CALLER, TENANT, both, "a".repeat(64), HORIZON, () -> {});
+            var manifest = access.prove(CALLER, TENANT, both, "a".repeat(64), HORIZON, () -> {}, () -> {});
             assertThat(manifest.members()).extracting(member -> member.offset()).containsExactly(10L, 9L);
             assertThat(observedProofs.get()).isEqualTo(1);
             assertThat(privileges.readProfileChecks.get() - checksBeforeProof).isEqualTo(3);
 
             privileges.rejectAt = privileges.readProfileChecks.get() + 3;
-            assertThatThrownBy(() -> access.prove(CALLER, TENANT, both, "a".repeat(64), HORIZON, () -> {}))
+            assertThatThrownBy(() -> access.prove(CALLER, TENANT, both, "a".repeat(64), HORIZON, () -> {}, () -> {}))
                     .isInstanceOf(AccessDeniedException.class).hasMessageContaining("capability revoked");
             assertThat(observedProofs.get()).isEqualTo(2);
+            privileges.rejectAt = Integer.MAX_VALUE;
+            var large = new ObjectLocation(profile, "stage/landing")
+                    .exactRevision("media.bin", "fixed-large-v1", 207_393_866);
+            var largeMember = new DatasetExternalMediaManifest.DeclaredMember("large", declared.stageId(),
+                    declared.stageRevision(), declared.profileName(), declared.profileIncarnation(),
+                    declared.profileRevision(), declared.path(), large, declared.objectSha256(), 123, 4);
+            var managed = new DatasetExternalMediaManifest.Declaration(
+                    List.of(largeMember), Map.of("large", UUID.randomUUID()));
+            var boundedProbe = new StageObjectRetention.Window(0, 1);
+            var largeChallenge = new StageObjectRetention.Challenge(large, declared.objectSha256(),
+                    HORIZON.toEpochMilli());
+            byte[] probeBytes = {3};
+            windowBody.set(JsonMapperFactory.create().writeValueAsBytes(new StageObjectRetention.JoinedWindow(
+                    largeChallenge, boundedProbe, probeBytes, Sha256Digests.sha256Hex(probeBytes))));
+            int readsBefore = observed.get();
+            assertThatThrownBy(() -> access.prove(CALLER, TENANT, managed, "a".repeat(64), HORIZON, () -> {}, () -> {
+                throw new IllegalStateException("original copy is not retained");
+            })).hasMessageContaining("original copy is not retained");
+            assertThat(observed.get()).isEqualTo(readsBefore);
+            var custodyChecks = new AtomicInteger();
+            var largeProof = access.prove(CALLER, TENANT, managed, "a".repeat(64), HORIZON,
+                    () -> {}, custodyChecks::incrementAndGet);
+            assertThat(custodyChecks.get()).isOne();
+            assertThat(observed.get()).isEqualTo(readsBefore + 1);
+            assertThat(observedProofs.get()).isEqualTo(2);
+            assertThat(largeProof.members()).containsExactly(
+                    largeMember.prove(large, largeMember.objectSha256(), HORIZON));
+
         } finally {
             server.stop(0);
         }
