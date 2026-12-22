@@ -5,8 +5,8 @@ use crate::{
         DatasetScanPartitionsRequest, DatasetScanPartitionsResult, FileFormat, FileSplitDetail,
         ObjectStoreExecutionBinding, SecurityContext,
     },
-    modern_ordinary_read_ffi::*,
-    modern_storage_ffi::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open, LanceCBuffer},
+    ffi::ordinary_reader::*,
+    ffi::storage::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open, LanceCBuffer},
 };
 use arrow_array::{ffi, Int64Array, StructArray};
 use arrow_schema::ffi::FFI_ArrowSchema;
@@ -24,11 +24,11 @@ fn ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses() {
     verify_original_dataset("legacy-deleted-dataset", 2, true);
     #[cfg(all(feature = "official-candidate", feature = "qualification"))]
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
-        .block_on(crate::modern_snapshot_change::initial_ordinary_tests::require_official_stage_candidate_file_projection());
+        .block_on(crate::write::snapshot_change::initial_ordinary_tests::require_official_stage_candidate_file_projection());
     #[cfg(all(feature = "official-candidate", feature = "qualification"))]
-    crate::modern_selected_read_ffi::tests::actual_host_selected_partition_reads_original_values_and_retains_arrow_after_close();
+    crate::ffi::selected_reader::tests::actual_host_selected_partition_reads_original_values_and_retains_arrow_after_close();
     #[cfg(all(feature = "official-candidate", feature = "qualification", not(feature = "native-owner-fixtures")))]
-    crate::modern_selected_read_ffi::tests::actual_host_oss_selected_partition_reads_original_sdk_values();
+    crate::ffi::selected_reader::tests::actual_host_oss_selected_partition_reads_original_sdk_values();
 }
 
 fn verify_original_dataset(name: &str, expected_version: u64, positions_only: bool) {
@@ -157,8 +157,8 @@ fn verify_original_dataset(name: &str, expected_version: u64, positions_only: bo
     let reader = unsafe { lance_ffi_reader_open(storage, uri.as_ptr(), version, split.as_ptr(), split.len(), 0) };
     assert!(!reader.is_null());
     unsafe { lance_ffi_storage_close(storage); }
-    let columns = if positions_only { vec![CString::new(crate::scan_identity::POSITION).unwrap()] }
-        else { vec![CString::new("id").unwrap(), CString::new(crate::scan_identity::POSITION).unwrap()] };
+    let columns = if positions_only { vec![CString::new(crate::read::scan_identity::POSITION).unwrap()] }
+        else { vec![CString::new("id").unwrap(), CString::new(crate::read::scan_identity::POSITION).unwrap()] };
     let names: Vec<_> = columns.iter().map(|name| name.as_ptr()).collect();
     assert_eq!(unsafe { lance_ffi_reader_set_projection(reader, names.as_ptr(), names.len()) }, 0);
     let mut ids = Vec::new();

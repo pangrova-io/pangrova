@@ -1,10 +1,10 @@
 //! Independent real-SDK fixture authority. Local observations are not a
 //! production manifest producer, storage provider selector or GC proof.
 use crate::{
-    accepted_objects::{AcceptedObjects, SnapshotAuthority},
-    control_metadata::observe,
-    exact_object::{ExactObject, ExactReadOnlyStore},
-    physical_file::METADATA_BUDGET,
+    table::accepted_objects::{AcceptedObjects, SnapshotAuthority},
+    table::control_metadata::observe,
+    storage::exact_object::{ExactObject, ExactReadOnlyStore},
+    read::physical_file::METADATA_BUDGET,
 };
 use futures::TryStreamExt;
 use lance_table::{format::Manifest, io::manifest::read_manifest};
@@ -67,7 +67,7 @@ pub(crate) async fn load_fixture_scope(
         Path::from_absolute_path(directories[&None].join(manifest_entry["path"].as_str().unwrap()))
             .unwrap();
     let exact = exact_fixture_object(store, &manifest_path, manifest_entry).await;
-    let sdk = crate::storage_sdk::scoped_lance_store(Arc::new(ExactReadOnlyStore::new(
+    let sdk = crate::storage::sdk::scoped_lance_store(Arc::new(ExactReadOnlyStore::new(
         exact,
         METADATA_BUDGET,
     )));
@@ -116,8 +116,8 @@ pub(crate) async fn snapshot_input(
     root: &FsPath,
     fixture: &Value,
     store: &Arc<dyn ObjectStore>,
-) -> crate::modern_read::SnapshotReadInput {
-    use crate::modern_read::{AuthorizedBase, ReadMembership, SnapshotReadInput};
+) -> crate::table::snapshot::SnapshotReadInput {
+    use crate::table::snapshot::{AuthorizedBase, ReadMembership, SnapshotReadInput};
     let (manifest, objects, directories) = load_fixture_scope(root, fixture, store).await;
     let entry = &fixture["manifest"];
     let location =

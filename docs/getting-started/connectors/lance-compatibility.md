@@ -335,7 +335,7 @@ from the repository root with the pinned Rust toolchain:
 ```sh
 (
   cd pangrova-lance
-  cargo test --locked --no-default-features --features qualification arrow_fence_v3_tests::
+  cargo test --locked --no-default-features --features qualification qualification::arrow_fence_v3_tests::
 )
 ```
 
@@ -816,8 +816,9 @@ writer. They use fixed values and temporary object stores, so no generated binar
 | Unknown feature flags | `unknown_reader_feature_flags_are_rejected_before_dataset_open` | SDK open returns `NotSupported` before dataset access |
 
 The tests live in
-`pangrova-lance/src/compatibility_tests.rs`. Managed rejection is centralized
-in `preparation::managed_data_objects`, which checks SDK index/Blob metadata and fragment
+the historical independent SDK qualification. Current official SDK fixtures
+are under `pangrova-lance/sdk-tests/modern-catalog/`. Managed rejection is centralized
+in `src/write/preparation.rs`, which checks SDK index/Blob metadata and fragment
 deletion/row-ID objects before publication.
 
 ## Reproduce the focused checks
@@ -1100,7 +1101,7 @@ Qualify the following as one replacement cohort:
 | --- | --- |
 | Dependency and provenance | Completed: `pangrova-lance/Cargo.toml`, its lock and `rust-toolchain.toml` pin the official 15.0.0 family; the historical schema oracles stay isolated from the live array engine; `build-lance-ffi.sh` and `lance-ffi-provenance.py` seal and verify the production archive and its complete ABI surface. |
 | Java and native ABI | Resolve the official 15.0.0 Java artifact, its published POM and package/API contract. Update the Lance connector and coordination-control test dependencies and all SDK fixture imports together. Qualify Java Arrow 20 mediation and Arrow C Data transfer/release on actual packages; do not mix Arrow Java versions in the product. If not compatible, keep only the official fixture process isolated. Build and verify the one archive/header through `FindLanceCFFI.cmake`, `lance_c_ffi.h`, `LanceBatchReader`, `LanceBatchWriter`, `LanceDatasetPublication`, `LancePhysicalBatchWriter` and `LanceStorageContext`; require the full Native library and JNI/Flight regression. |
-| Storage and publication | Reuse `modern_read.rs` and the exact Object Store adapter as the reader seam. Replace, rather than broaden, the old S3-specific `storage.rs`, `managed.rs`, `preparation.rs`, `cleanup.rs` and physical/dataset FFI paths with one qualified provider-neutral scope. The format SDK receives the existing filesystem authority, selected immutable versions and bounded readers; original reserved write acknowledgements and content checks flow to the existing write journal and V191 exact closure. No ambient credentials, parallel signer, current-key discovery, generic SDK cleanup, or independent SDK head publication. |
+| Storage and publication | Reuse `src/table/snapshot.rs` and the exact Object Store adapter as the reader seam. Replace, rather than broaden, the old S3-specific binding, managed write, preparation, cleanup and physical/dataset FFI paths with one qualified provider-neutral scope. The format SDK receives the existing filesystem authority, selected immutable versions and bounded readers; original reserved write acknowledgements and content checks flow to the existing write journal and V191 exact closure. No ambient credentials, parallel signer, current-key discovery, generic SDK cleanup, or independent SDK head publication. |
 | Stable identities and schema operations | The official commit must allocate row IDs from its selected manifest's high-water state; Worker preparation must not invent them. Admit only the exact manifest/transaction for the original current reservation, with complete object receipts, immutable field allocation, stable row lineage, deletion visibility and matching schema semantics. Qualify create/activation, append, update/delete/reinsert, compaction, schema-only add/drop/re-add without ID reuse, rename and retained reads after each operation. A conflicting attempt must prepare anew under a new authorized base, never accept an SDK-produced rebase as the old result. |
 | Release gate | Fetch the genuine same-version SDK artifacts, verify checksums and complete builds, repeat bounded local SDK tests, shared versioned S3 and OSS transport tests, PG ownership/replay tests, and same-revision packaged Native with local SDK S3/OSS read/write/retention/large-object fixtures; real cloud testing is separate. Keep all stable-row mutation, schema addition and Blob 2.2 publication gates closed until these pass. Once the single modern path qualifies, remove the unshipped legacy implementation and dependency overrides; no new parallel compatibility route. |
 

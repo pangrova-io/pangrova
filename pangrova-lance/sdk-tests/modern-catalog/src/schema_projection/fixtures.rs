@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    fixture_scope::{load_fixture_scope, number},
-    row_lineage::StableRowScope,
+    qualification::fixture_scope::{load_fixture_scope, number},
+    read::row_lineage::StableRowScope,
 };
 use arrow_array::{Array, Int32Array, Int64Array, StringArray, StructArray};
 use arrow_schema::{DataType, Field as ArrowField};
@@ -489,9 +489,9 @@ fn actual_historical_schema_evolution_and_visible_scatter_follow_field_ids_not_n
 fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_carriers() {
     runtime().block_on(async {
         use crate::{
-            accepted_objects::SnapshotAuthority,
-            control_metadata::observe,
-            exact_object::{ExactObject, ExactReadOnlyStore},
+            table::accepted_objects::SnapshotAuthority,
+            table::control_metadata::observe,
+            storage::exact_object::{ExactObject, ExactReadOnlyStore},
         };
         use lance_io::object_store::ObjectStore as LanceStore;
         use lance_table::{
@@ -527,9 +527,9 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
         .unwrap();
         // The production-shaped adapter takes the exact accepted session and
         // original persistent field IDs, not a caller-supplied Arrow schema.
-        let input = crate::fixture_scope::snapshot_input(&root, snapshot, &store).await;
+        let input = crate::qualification::fixture_scope::snapshot_input(&root, snapshot, &store).await;
         let source_hash = input.manifest_sha256;
-        let session = crate::modern_read::SnapshotReadSession::open(
+        let session = crate::table::snapshot::SnapshotReadSession::open(
             input,
             1_048_576,
             METADATA_BUDGET,
@@ -616,7 +616,7 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
             digest.update(chunk);
         }
         let size = exact.size();
-        let frozen = crate::storage_sdk::scoped_lance_store(Arc::new(ExactReadOnlyStore::new(
+        let frozen = crate::storage::sdk::scoped_lance_store(Arc::new(ExactReadOnlyStore::new(
             exact,
             METADATA_BUDGET,
         )));

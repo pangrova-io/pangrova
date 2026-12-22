@@ -8,7 +8,7 @@ use futures::TryStreamExt;
 use object_store::{local::LocalFileSystem, memory::InMemory, ObjectStore, ObjectStoreExt};
 use sha2::Digest;
 
-use crate::control_metadata::observe;
+use crate::table::control_metadata::observe;
 
 const FILE_BOUND: usize = 64 * 1024 * 1024;
 
@@ -101,11 +101,11 @@ fn verify_content(batches: &[RecordBatch]) {
 #[test]
 fn actual_modern_v2_0_writer_reader_preserve_old_wire_grammar_projection_and_c_data() {
     runtime().block_on(async {
-        let stage = crate::physical_stage::FileStage::new(
+        let stage = crate::write::physical_stage::FileStage::new(
             &std::env::temp_dir(), FILE_BOUND as u64,
         )
         .unwrap();
-        let store = crate::storage_sdk::scoped_lance_store(Arc::new(
+        let store = crate::storage::sdk::scoped_lance_store(Arc::new(
             stage.bounded_store(Arc::new(LocalFileSystem::new())),
         ));
         assert!(!store.has_direct_local_paths());
@@ -236,10 +236,10 @@ fn actual_physical_versions_project_literal_media_field_names_in_requested_order
             ("sample", Arc::new(nested)),
         ]).unwrap();
         for version in [ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_1] {
-            let stage = crate::physical_stage::FileStage::new(
+            let stage = crate::write::physical_stage::FileStage::new(
                 &std::env::temp_dir(), FILE_BOUND as u64,
             ).unwrap();
-            let store = crate::storage_sdk::scoped_lance_store(Arc::new(
+            let store = crate::storage::sdk::scoped_lance_store(Arc::new(
                 stage.bounded_store(Arc::new(LocalFileSystem::new())),
             ));
             let path = stage.object().clone();
@@ -304,10 +304,10 @@ fn contiguous_accepted_offsets_preserve_official_physical_values_and_page_bounds
         for version in [
             ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2,
         ] {
-            let stage = crate::physical_stage::FileStage::new(
+            let stage = crate::write::physical_stage::FileStage::new(
                 &std::env::temp_dir(), FILE_BOUND as u64,
             ).unwrap();
-            let store = crate::storage_sdk::scoped_lance_store(Arc::new(
+            let store = crate::storage::sdk::scoped_lance_store(Arc::new(
                 stage.bounded_store(Arc::new(LocalFileSystem::new())),
             ));
             let path = stage.object().clone();
@@ -360,11 +360,11 @@ fn contiguous_accepted_offsets_preserve_official_physical_values_and_page_bounds
 #[test]
 fn modern_writer_abort_does_not_publish_fixture_object() {
     runtime().block_on(async {
-        let stage = crate::physical_stage::FileStage::new(
+        let stage = crate::write::physical_stage::FileStage::new(
             &std::env::temp_dir(), FILE_BOUND as u64,
         )
         .unwrap();
-        let store = crate::storage_sdk::scoped_lance_store(Arc::new(
+        let store = crate::storage::sdk::scoped_lance_store(Arc::new(
             stage.bounded_store(Arc::new(LocalFileSystem::new())),
         ));
         let path = stage.object().clone();
@@ -390,7 +390,7 @@ fn modern_writer_abort_does_not_publish_fixture_object() {
 #[test]
 fn physical_stage_single_owner_and_byte_grant_applies_across_sdk_wrappers() {
     runtime().block_on(async {
-        let stage = crate::physical_stage::FileStage::new(&std::env::temp_dir(), 64).unwrap();
+        let stage = crate::write::physical_stage::FileStage::new(&std::env::temp_dir(), 64).unwrap();
         let physical = Arc::new(LocalFileSystem::new());
         let first = stage.bounded_store(physical.clone());
         let second = stage.bounded_store(physical.clone());
@@ -480,8 +480,8 @@ fn ordinary_historical_physical_file_uses_existing_bounded_c_data_reader_abi() {
             file_split_detail::ReadUnit, CatalogExecutionBinding, FileFormat, FileSplitDetail,
             ObjectStoreExecutionBinding, PhysicalFileScanDetail,
         },
-        modern_ordinary_read_ffi::*,
-        modern_storage_ffi::{lance_ffi_storage_close, lance_ffi_storage_open},
+        ffi::ordinary_reader::*,
+        ffi::storage::{lance_ffi_storage_close, lance_ffi_storage_open},
     };
     use prost::Message;
     use std::ffi::CString;

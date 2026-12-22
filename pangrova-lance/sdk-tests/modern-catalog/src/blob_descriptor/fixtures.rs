@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use crate::{
-    fixture_scope::{base, load_fixture_scope, number},
-    physical_file::{open_exact_blob_file, read_accepted_projection, METADATA_BUDGET},
-    row_lineage::StableRowScope,
+    qualification::fixture_scope::{base, load_fixture_scope, number},
+    read::physical_file::{open_exact_blob_file, read_accepted_projection, METADATA_BUDGET},
+    read::row_lineage::StableRowScope,
 };
 
 fn root() -> PathBuf {

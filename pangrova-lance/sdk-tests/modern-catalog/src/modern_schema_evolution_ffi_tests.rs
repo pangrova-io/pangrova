@@ -12,21 +12,21 @@ use crate::{
         ObjectStoreExecutionBinding, ObserveSchemaMutationRequest, ObserveSchemaMutationResult, ScanPartitionDetail,
         S3ExecutionSettings, SecurityContext,
     },
-    control_metadata::observe,
-    exact_object::ExactObject,
-    modern_dataset_stage::DatasetOverwriteStage,
-    joined_owner::native_owner::{LanceCJoinedReadOwner, LanceCObjectStat},
-    modern_s3_read_ffi::{lance_ffi_version_reader_close, lance_ffi_version_reader_read_with_timeout,
+    table::control_metadata::observe,
+    storage::exact_object::ExactObject,
+    qualification::dataset_stage::DatasetOverwriteStage,
+    storage::joined_owner::native_owner::{LanceCJoinedReadOwner, LanceCObjectStat},
+    ffi::s3_read::{lance_ffi_version_reader_close, lance_ffi_version_reader_read_with_timeout,
         lance_ffi_version_reader_stat, LanceCVersionReader},
-    modern_selected_read_ffi::{lance_ffi_selected_read_task_open, lance_ffi_selected_read_task_close,
+    ffi::selected_reader::{lance_ffi_selected_read_task_open, lance_ffi_selected_read_task_close,
         lance_ffi_selected_partition_open, lance_ffi_selected_partition_close,
         lance_ffi_selected_partition_next, LanceCSelectedReadTask, LanceCSelectedPartition},
-    source_version_ffi::lance_ffi_managed_source_version_reader_open,
-    modern_read_ffi::lance_ffi_last_error,
-    modern_storage_ffi::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open},
-    physical_file::legacy_digest,
-    reader_output::ROW_POSITION,
-    storage::StorageContext,
+    ffi::source_version::lance_ffi_managed_source_version_reader_open,
+    ffi::reader::lance_ffi_last_error,
+    ffi::storage::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open},
+    read::physical_file::legacy_digest,
+    read::reader_output::ROW_POSITION,
+    storage::binding::StorageContext,
 };
 use arrow_array::{ffi, Array, Int32Array, Int64Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
@@ -365,7 +365,7 @@ fn read_selected(fixture: &Fixture, retained: &Retained, columns: &[&str]) -> Ve
     #[cfg(not(feature = "native-owner-fixtures"))]
     let mut slots = RetainedSlots::new(&storage, retained);
     #[cfg(feature = "native-owner-fixtures")]
-    let mut native = crate::modern_selected_read_ffi::tests::native_host::Task::create_s3(
+    let mut native = crate::ffi::selected_reader::tests::native_host::Task::create_s3(
         &partition, &fixture.binding, epoch, retained.receipts.objects.len() + 1);
     #[cfg(feature = "native-owner-fixtures")]
     let mut slots = RetainedSlots(native.callbacks());
@@ -653,7 +653,7 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
     // Independently exercise the actual official ABI36 exact member opener
     // and selected partition cursor on original and evolved historical S3
     // snapshots, without changing ordinary reader/task admission.
-    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 47);
+    assert_eq!(crate::ffi::reader::lance_ffi_abi_version(), 47);
     verify_original_members(&fixture, &original);
     assert_eq!(read_selected(&fixture, &original, &["id", "value"]), expected);
     assert_eq!(read_selected(&fixture, &renamed, &["id", "category"]), expected);

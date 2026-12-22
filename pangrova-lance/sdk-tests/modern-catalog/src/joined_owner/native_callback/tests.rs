@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
-    storage_sdk::scoped_lance_store,
+    storage::exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
+    storage::sdk::scoped_lance_store,
 };
 use std::{ffi::CString, time::Duration};
 

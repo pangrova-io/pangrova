@@ -5,7 +5,7 @@ use crate::{
     canonical::pangrova::protocol::v2::{
         CatalogExecutionBinding, ObjectStoreExecutionBinding, S3ExecutionSettings,
     },
-    modern_storage_ffi::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open},
+    ffi::storage::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open},
 };
 use prost::Message;
 use std::{

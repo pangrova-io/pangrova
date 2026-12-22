@@ -3,7 +3,7 @@ use super::*;
 use arrow_array::{ffi as arrow_ffi, Array, BinaryArray, Int32Array, Int64Array, RecordBatchIterator, StructArray};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
-use crate::joined_owner::{JoinedExactOwner, JoinedObjectStat, JoinedReadSource};
+use crate::storage::joined_owner::{JoinedExactOwner, JoinedObjectStat, JoinedReadSource};
 use lance::{dataset::WriteParams, Dataset};
 use lance_file::version::LanceFileVersion;
 use lance_io::object_store::ObjectStore as LanceStore;
@@ -80,7 +80,7 @@ fn exercise(version: LanceFileVersion, nullable_parent: bool) {
         let mut manifest = ds.manifest().clone();
         let membership = "e".repeat(64);
         manifest.tag = Some(membership.clone());
-        let schema_sha256 = crate::physical_file::legacy_digest(&Schema::from(&manifest.schema)).unwrap();
+        let schema_sha256 = crate::read::physical_file::legacy_digest(&Schema::from(&manifest.schema)).unwrap();
         let root = Path::parse("warehouse/table.lance").unwrap();
         let path = root.clone().join("_pangrova").join("prepared").join(format!("{membership}.manifest"));
         let store = LanceStore::memory();
