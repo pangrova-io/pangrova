@@ -52,7 +52,7 @@
         <module>pangrova-transport</module>
         <module>pangrova-client</module>
         <module>pangrova-testing</module>
-        <module>pangrova-native-bundle</module>
+        <module>pangrova-bundle</module>
     </modules>
 
     <properties>
@@ -1062,7 +1062,7 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-native-bundle</artifactId>
+                <artifactId>pangrova-bundle</artifactId>
                 <version>${project.version}</version>
                 <classifier>${os.detected.classifier}</classifier>
             </dependency>

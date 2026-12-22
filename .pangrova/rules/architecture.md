@@ -120,7 +120,7 @@ package ownership. The table summarizes the responsibilities of each family.
 | `pangrova-standalone` | Single-node deployment |
 | `pangrova-client` | HTTP SDK, CLI and JDBC driver |
 | `pangrova-testing` | Test infrastructure, E2E/smoke suites, JMH |
-| `pangrova-native-bundle` | Platform classifier packaging of the Native library |
+| `pangrova-bundle` | Platform classifier packaging of the Native library |
 
 ## Java / Native Boundary
 

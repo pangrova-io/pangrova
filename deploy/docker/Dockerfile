@@ -35,17 +35,17 @@ RUN --mount=type=cache,target=/root/.m2 bash -euo pipefail -c '\
         arm64) classifier=linux-aarch_64; resource_arch=aarch64 ;; \
         *) echo "Unsupported Linux architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    mvn -B -q -pl pangrova-native-bundle -am package -DskipTests \
+    mvn -B -q -pl pangrova-bundle -am package -DskipTests \
         -Dnative.platform.classifier="$classifier" \
         -Dnative.resource.dir=/native -Dnative.resource.os=linux \
         -Dnative.resource.arch="$resource_arch" -Dnative.library.path=/native/libpangrova_native.so; \
-    bundles=(pangrova-native-bundle/target/pangrova-native-bundle-*-$classifier.jar); \
+    bundles=(pangrova-bundle/target/pangrova-bundle-*-$classifier.jar); \
     test "${#bundles[@]}" -eq 1; bundle="${bundles[0]}"; test -f "$bundle"; \
     jar tf "$bundle" | grep -Fx "META-INF/native/linux/$resource_arch/libpangrova_native.so"; \
-    mvn -B -q install:install-file -Dfile="$bundle" -DpomFile=pangrova-native-bundle/pom.xml \
+    mvn -B -q install:install-file -Dfile="$bundle" -DpomFile=pangrova-bundle/pom.xml \
         -Dclassifier="$classifier" -Dpackaging=jar; \
     mvn -B -q -Pnative-runtime -DskipTests \
-        -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,\!pangrova-native-bundle \
+        -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,\!pangrova-bundle \
         -am install; \
     mkdir -p /dist/lib /dist/cli /dist/lib/shuffle /dist/bin /dist/config/catalog; \
     cp -r etc/. /dist/config/; \

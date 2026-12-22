@@ -254,9 +254,9 @@ class StructuralPolicyTest(unittest.TestCase):
         steps = (
             "java-version: '21'",
             'python3 .pangrova/scripts/tests/checkstyle-boundaries-test.py',
-            "mvn -B -pl '!pangrova-native-bundle' checkstyle:check",
+            "mvn -B -pl '!pangrova-bundle' checkstyle:check",
             "java-version: '17'",
-            "mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-native-bundle'",
+            "mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-bundle'",
         )
         for step in steps:
             self.assertEqual(static.count(step), 1)
@@ -473,7 +473,7 @@ class StructuralPolicyTest(unittest.TestCase):
         native = release.split('  native-build:\n', 1)[1].split('\n  release:', 1)[0]
         self.assertIn('needs: validation', native)
         self.assertIn('name: native-library-${{ matrix.platform.name }}', native)
-        self.assertIn('name: native-bundle-${{ matrix.platform.classifier }}', native)
+        self.assertIn('name: pangrova-bundle-${{ matrix.platform.classifier }}', native)
         self.assertEqual(2, native.count("if: runner.os == 'macOS'"))
         self.assertEqual(2, native.count('digest-mismatch: error'))
         self.assertNotIn('setup-native-build-env.sh', native)
@@ -617,7 +617,7 @@ class StructuralPolicyTest(unittest.TestCase):
         java = workflow.split('  java-build:\n', 1)[1].split('  production-image:', 1)[0]
         daily, report = java.split('      - name: Retain failed daily Java test reports\n', 1)
         self.assertIn('id: daily-tests', daily)
-        self.assertIn("mvn -B verify -Pnative-runtime -pl '!pangrova-native-bundle'", daily)
+        self.assertIn("mvn -B verify -Pnative-runtime -pl '!pangrova-bundle'", daily)
         self.assertNotIn('continue-on-error:', daily)
         report = report.split('      - name: Retain same-source CLI', 1)[0]
         self.assertIn("if: failure() && steps.daily-tests.outcome == 'failure'", report)
@@ -645,7 +645,7 @@ class StructuralPolicyTest(unittest.TestCase):
                 source = (ROOT / path).read_text().replace('\\\n', ' ')
                 install = next(line for line in source.splitlines()
                                if 'install:install-file' in line and
-                               '-DpomFile=pangrova-native-bundle/pom.xml' in line)
+                               '-DpomFile=pangrova-bundle/pom.xml' in line)
                 self.assertIn('-Dclassifier=', install)
                 self.assertIn('-Dpackaging=jar', install)
 
@@ -711,7 +711,7 @@ class RuntimeScopeTest(unittest.TestCase):
         for path in ['pangrova-velox/src/executor/Executor.cpp',
                      'pangrova-worker/src/main/java/example/NativeRuntime.java',
                      'pangrova-protocol/src/main/proto/task.proto',
-                     'pangrova-native-bundle/pom.xml', 'pom.xml',
+                     'pangrova-bundle/pom.xml', 'pom.xml',
                      '.mvn/ci-settings.xml',
                      '.github/workflows/ci.yml', 'unknown-build-input.lock']:
             with self.subTest(path=path):

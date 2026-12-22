@@ -143,7 +143,7 @@ def needs_native_checks(paths):
             return True
         if name.startswith(('pangrova-worker/', 'pangrova-velox/', 'pangrova-lance/',
                             'pangrova-filesystem/pangrova-filesystem-native/',
-                            'pangrova-native-bundle/', 'pangrova-protocol/')):
+                            'pangrova-bundle/', 'pangrova-protocol/')):
             return True
         # Other Java leaves do not own JNI. Production-image E2E still verifies
         # their behavior against fresh Linux JNI; unchanged standalone C++ tests

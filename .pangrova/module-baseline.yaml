@@ -6,6 +6,8 @@ reactor:
     path: pangrova-ai
   - artifactId: pangrova-bom
     path: .
+  - artifactId: pangrova-bundle
+    path: pangrova-bundle
   - artifactId: pangrova-cache
     path: pangrova-cache
   - artifactId: pangrova-client
@@ -30,8 +32,6 @@ reactor:
     path: pangrova-metadata
   - artifactId: pangrova-metastore
     path: pangrova-metastore
-  - artifactId: pangrova-native-bundle
-    path: pangrova-native-bundle
   - artifactId: pangrova-observability
     path: pangrova-observability
   - artifactId: pangrova-scheduler
