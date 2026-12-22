@@ -178,6 +178,22 @@ class FileSpaceAccessServiceTest {
         assertThat(bounded.signature()).isNotEqualTo(issued.signature());
         service.requireCurrentRetentionStage(USER, "tenant-a", scope);
 
+        // Only the internal reader of a preverified source can name a large revision. The ordinary
+        // proof endpoint must not hash a large object or mint a whole-object proof grant.
+        long largeSize = (1L << 32) + 7;
+        var large = new StageObjectRetention.Challenge(
+                location.exactRevision("file.bin", "media-v2", largeSize), request.contentSha256(), NOW + 60_000);
+        assertThatThrownBy(() -> service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", large))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("inline retention proof budget");
+        var nearEnd = new StageObjectRetention.Window(largeSize - 4, 4);
+        var exactRange = service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", large, nearEnd);
+        assertThat(exactRange.operation()).isEqualTo("retention_window");
+        assertThat(exactRange.signature()).isEqualTo(FileAccessSignature.sign(SECRET, exactRange.descriptor()));
+        assertThatThrownBy(() -> service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", large,
+                new StageObjectRetention.Window(largeSize - 3, 4))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.stageRetentionWindow(USER, "another-tenant", scope, "file.bin", large,
+                nearEnd)).isInstanceOf(AccessDeniedException.class);
+
         profiles.unregister("media");
         profiles.createIfAbsent(profile);
         assertThatThrownBy(() -> service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", request))
@@ -425,6 +441,5 @@ class FileSpaceAccessServiceTest {
             throw new UnsupportedOperationException();
         }
     }
-
 
 }

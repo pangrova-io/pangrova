@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.FileAccessSignature;
@@ -53,6 +54,7 @@ class StageObjectRetentionProofTest {
     void proofReadsOnlyTheSignedVersionAndNeitherMutableRetentionNorWrongDigestCanSucceed() throws Exception {
         var requests = java.util.Collections.synchronizedList(new ArrayList<String>());
         var mode = new java.util.concurrent.atomic.AtomicReference<>("COMPLIANCE");
+        var physicalSize = new java.util.concurrent.atomic.AtomicLong(PAYLOAD.length);
         var store = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         store.createContext("/", exchange -> {
             try (exchange) {
@@ -66,12 +68,25 @@ class StageObjectRetentionProofTest {
                 headers.set("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT");
                 headers.set("ETag", "\"original\"");
                 headers.set("x-amz-version-id", VERSION);
-                headers.set("Content-Length", Integer.toString(PAYLOAD.length));
+                headers.set("Content-Length", Long.toString(physicalSize.get()));
                 if (method.equals("HEAD")) {
                     headers.set("x-amz-object-lock-mode", mode.get());
                     headers.set("x-amz-object-lock-retain-until-date", RETAINED.toString());
                     exchange.sendResponseHeaders(200, -1);
                 } else {
+                    if (physicalSize.get() != PAYLOAD.length) {
+                        long offset = physicalSize.get() - 4;
+                        String tail = offset + "-" + (physicalSize.get() - 1);
+                        if (!("bytes=" + tail).equals(exchange.getRequestHeaders().getFirst("Range"))) {
+                            exchange.sendResponseHeaders(416, -1);
+                            return;
+                        }
+                        headers.set("Content-Range", "bytes " + tail + "/" + physicalSize.get());
+                        headers.set("Content-Length", "4");
+                        exchange.sendResponseHeaders(206, 4);
+                        exchange.getResponseBody().write(new byte[]{4, 3, 2, 1});
+                        return;
+                    }
                     boolean isWindow = "bytes=2-5".equals(exchange.getRequestHeaders().getFirst("Range"));
                     byte[] body = isWindow ? java.util.Arrays.copyOfRange(PAYLOAD, 2, 6) : PAYLOAD;
                     String range = isWindow ? "2-5" : "0-" + (PAYLOAD.length - 1);
@@ -125,6 +140,26 @@ class StageObjectRetentionProofTest {
                 assertThat(requests).containsExactly("HEAD /fixture-bucket/stage/media.bin?versionId=" + VERSION,
                         "GET /fixture-bucket/stage/media.bin?versionId=" + VERSION,
                         "HEAD /fixture-bucket/stage/media.bin?versionId=" + VERSION,
+                        "GET /fixture-bucket/stage/media.bin?versionId=" + VERSION);
+
+                requests.clear();
+                long largeSize = (1L << 32) + 19;
+                physicalSize.set(largeSize);
+                var oldRevision = descriptor.retentionChallenge().revision();
+                var large = new StageObjectRetention.Challenge(
+                        new ExactObjectRevision(oldRevision.provider(), oldRevision.scopeSha256(),
+                                oldRevision.objectKey(), oldRevision.versionId(), largeSize),
+                        descriptor.retentionChallenge().contentSha256(), HORIZON.toEpochMilli());
+                assertThatThrownBy(large::requireInlineProofBudget).isInstanceOf(IllegalArgumentException.class);
+                var tail = new StageObjectRetention.Window(largeSize - 4, 4);
+                var signedTail = retainedWindow(descriptor, large, tail);
+                String tailJson = encode(signedTail);
+                var tailGrant = new FileAccessGrant(workerBase, tailJson, FileAccessSignature.sign(SECRET, tailJson),
+                        signedTail.operation(), KEY, signedTail.expiresAtEpochMillis());
+                // Simulate an already proved exact large version; the read command must not fetch the full object.
+                assertThat(client.readRetentionWindow(tailGrant, large, tail).bytes())
+                        .containsExactly((byte) 4, (byte) 3, (byte) 2, (byte) 1);
+                assertThat(requests).containsExactly("HEAD /fixture-bucket/stage/media.bin?versionId=" + VERSION,
                         "GET /fixture-bucket/stage/media.bin?versionId=" + VERSION);
             } finally {
                 endpointServer.stop();
@@ -246,11 +281,16 @@ class StageObjectRetentionProofTest {
 
     private static FileAccessDescriptor retainedWindow(FileAccessDescriptor original,
             StageObjectRetention.Window range) {
+        return retainedWindow(original, original.retentionChallenge(), range);
+    }
+
+    private static FileAccessDescriptor retainedWindow(FileAccessDescriptor original,
+            StageObjectRetention.Challenge challenge, StageObjectRetention.Window range) {
         return new FileAccessDescriptor(original.profileName(), original.type(), original.bucket(), original.prefix(),
                 original.endpoint(), original.region(), original.pathStyleAccess(), original.baseKey(), original.path(),
                 "retention_window", original.expiresAtEpochMillis(), original.spaceId(), original.subject(),
                 original.tenantId(), original.profileIncarnationId(), original.profileRevision(), original.route(),
-                original.retentionChallenge(), original.retentionStorageFence(), range);
+                challenge, original.retentionStorageFence(), range);
     }
 
     private static String encode(FileAccessDescriptor request) throws IOException {

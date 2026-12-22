@@ -88,7 +88,7 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
     /** Calls the original authorized Worker; the returned exact proof must agree with the signed request. */
     public StageObjectRetention.Proof requireRetention(FileAccessGrant grant, StageObjectRetention.Challenge expected) {
         Objects.requireNonNull(grant);
-        Objects.requireNonNull(expected);
+        Objects.requireNonNull(expected).requireInlineProofBudget();
         if (!"retention_proof".equals(grant.operation())) {
             throw new IllegalArgumentException("An original Stage retention grant is required");
         }

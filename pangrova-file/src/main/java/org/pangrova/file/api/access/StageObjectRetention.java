@@ -20,16 +20,23 @@ public final class StageObjectRetention {
 
     /** The concrete version and byte identity must be captured before requesting a proof. */
     public record Challenge(ExactObjectRevision revision, String contentSha256, long retainThroughEpochMillis) {
-        public static final long MAX_OBJECT_BYTES = 32L * 1024 * 1024;
+        /** Upper bound on freshly hashing an object in the inline proof route, not on a signed window. */
+        public static final long MAX_INLINE_PROOF_BYTES = 32L * 1024 * 1024;
 
         private static final long MAX_RETAIN_THROUGH_EPOCH_MILLIS = 253_402_300_799_999L;
 
         public Challenge {
             Objects.requireNonNull(revision);
             Sha256Digests.requireSha256(contentSha256, "Stage object checksum");
-            if (revision.sizeBytes() > MAX_OBJECT_BYTES || retainThroughEpochMillis <= 0
-                    || retainThroughEpochMillis > MAX_RETAIN_THROUGH_EPOCH_MILLIS) {
+            if (retainThroughEpochMillis <= 0 || retainThroughEpochMillis > MAX_RETAIN_THROUGH_EPOCH_MILLIS) {
                 throw new IllegalArgumentException("Invalid bounded external Stage retention challenge");
+            }
+        }
+
+        /** Applies only when the original owner has asked the Worker to digest the entire provider object. */
+        public void requireInlineProofBudget() {
+            if (revision.sizeBytes() > MAX_INLINE_PROOF_BYTES) {
+                throw new IllegalArgumentException("External Stage object exceeds the inline retention proof budget");
             }
         }
 

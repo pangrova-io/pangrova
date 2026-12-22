@@ -185,8 +185,8 @@ public final class FileSpaceAccessService {
     /** Internal publication proof. The exact version, extent, checksum and horizon are signed into the grant. */
     public FileAccessGrant stageRetentionProof(UserIdentity user, String datasetTenant, StageHeadScope expected,
             String path, StageObjectRetention.Challenge challenge) {
-        return stageHead(user, expected, path, Objects.requireNonNull(challenge), null,
-                Objects.requireNonNull(datasetTenant));
+        Objects.requireNonNull(challenge).requireInlineProofBudget();
+        return stageHead(user, expected, path, challenge, null, Objects.requireNonNull(datasetTenant));
     }
 
     /** Used only by the original protected Dataset after validating its selected member and range. */

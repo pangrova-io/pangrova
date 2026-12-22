@@ -99,7 +99,11 @@ public record FileAccessDescriptor(
                 || window != (retentionWindow != null) || (retention && type != StorageType.S3)) {
             throw new IllegalArgumentException("Retention grant, S3 route and exact challenge must be issued together");
         }
-        if (window) retentionWindow.requireExtent(retentionChallenge.revision());
+        if (window) {
+            retentionWindow.requireExtent(retentionChallenge.revision());
+        } else if (retention) {
+            retentionChallenge.requireInlineProofBudget();
+        }
         java.util.UUID.fromString(Objects.requireNonNull(spaceId, "spaceId"));
         java.util.UUID.fromString(Objects.requireNonNull(profileIncarnationId, "profileIncarnationId"));
         if (subject == null || subject.isBlank() || tenantId == null || tenantId.isBlank()
