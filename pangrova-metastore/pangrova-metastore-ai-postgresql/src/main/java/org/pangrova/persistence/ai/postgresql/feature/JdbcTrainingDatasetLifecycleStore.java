@@ -1032,6 +1032,11 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public Optional<ReadLease> requestCloseIfAuthorizationRevoked(ReadRequest request, Instant now) {
+        return reads.closeIfAuthorizationRevoked(request, now);
+    }
+
+    @Override
     public boolean activateRead(ReadRequest request, Instant now) {
         return reads.activate(request, now);
     }

@@ -50,6 +50,43 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         verify(MigratedPostgres.create());
     }
 
+    @Test
+    void definitiveRevocationClosesOnlyItsActivePublicLeaseWithoutDrainingIt() throws Exception {
+        verifyActiveRevocation(MigratedPostgres.create());
+    }
+
+    static void verifyActiveRevocation(DataSource db) {
+        var deniedTenants = new java.util.HashSet<String>();
+        var lifecycle = store(db, deniedTenants);
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var requests = new ArrayList<ReadRequest>();
+        for (String tenant : List.of("tenant-a", "tenant-b")) {
+            var cohort = publish(lifecycle, tenant);
+            var anchor = anchors.tryAcquire(tenant + "-policy-read", "coordinator", "instance", Duration.ofMinutes(5))
+                    .orElseThrow();
+            var request = ReadRequest.snapshot(cohort.definition().key(), cohort.manifest(), "owner",
+                    anchor.executionId(), cohort.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(),
+                    anchor.fencingToken(), NOW.plusSeconds(30));
+            lifecycle.prepareRead(request, cohort.intent(), NOW);
+            assertThat(lifecycle.activateRead(request, NOW)).isTrue();
+            requests.add(request);
+        }
+        var first = requests.get(0);
+        var second = requests.get(1);
+        assertThat(lifecycle.requestCloseIfAuthorizationRevoked(first, NOW)).isEmpty();
+        deniedTenants.add("tenant-a");
+        assertThat(lifecycle.requestCloseIfAuthorizationRevoked(first, NOW.plusSeconds(1)))
+                .contains(new ReadLease(first, null, TrainingDatasetReadState.CLOSING));
+        assertThat(lifecycle.requestCloseIfAuthorizationRevoked(second, NOW.plusSeconds(1))).isEmpty();
+        var reopened = store(db, deniedTenants);
+        assertThat(reopened.findReadByExecution(first.readId()).orElseThrow().state())
+                .isEqualTo(TrainingDatasetReadState.CLOSING);
+        assertThat(reopened.findReadByExecution(second.readId()).orElseThrow().state())
+                .isEqualTo(TrainingDatasetReadState.ACTIVE);
+        assertThat(reopened.reconcileSnapshotRead(first, NOW.plusSeconds(1))).isFalse();
+        assertThat(reopened.requestCloseIfAuthorizationRevoked(first, NOW.plusSeconds(1))).isEmpty();
+    }
+
     static void verify(DataSource db) {
         var store = store(db);
         var anchors = new JdbcExecutionAnchorStore(db);
@@ -197,6 +234,10 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
     }
 
     private static JdbcTrainingDatasetLifecycleStore store(DataSource db) {
+        return store(db, Set.of());
+    }
+
+    private static JdbcTrainingDatasetLifecycleStore store(DataSource db, Set<String> deniedTenants) {
         var authority = new GenerationTransactionAuthority() {
             @Override public AuthorizedDispatch authorize(java.sql.Connection c, String tenant, String job) {
                 throw new AssertionError("No export job");
@@ -211,6 +252,9 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                     DeferredAuthorizationScope scope) {
                 assertThat(tenant).isIn("tenant-a", "tenant-b");
                 assertThat(principal).isEqualTo("owner");
+                if (deniedTenants.contains(tenant)) {
+                    throw new org.pangrova.security.api.exception.AuthorizationDeniedException("Test policy revoked");
+                }
             }
         };
         return new JdbcTrainingDatasetLifecycleStore(db, (c, job, dispatch, pages) -> {

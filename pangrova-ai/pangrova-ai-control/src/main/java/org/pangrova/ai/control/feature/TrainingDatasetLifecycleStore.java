@@ -699,6 +699,12 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Original current snapshot read proof is unavailable");
     }
 
+    /**
+     * Rechecks current authority for an exact active public lease. A returned lease records
+     * durable close intent, never proof of drain. Absence grants no read or renewal authority.
+     */
+    Optional<ReadLease> requestCloseIfAuthorizationRevoked(ReadRequest request, Instant now);
+
     /** Makes a prepared worker response visible only while its read is still open. */
     boolean activateRead(ReadRequest request, Instant now);
 

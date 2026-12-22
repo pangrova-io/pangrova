@@ -117,6 +117,14 @@ is available. Public and private materialized data readers share this normal
 lifecycle; metadata-only qualification remains separate. Expiry is not a
 physical drain receipt and cannot release a retained source or generation.
 
+The same bounded local reconciliation sweep rechecks current tenant,
+privilege, row-filter and column-mask authority for active public reads.
+It uses the original durable publication scope and PostgreSQL authorization
+gate. A definitive denial records CLOSING before issuing cancellation.
+A policy denial is not a physical drain receipt, and a process restart can
+replay the recorded close. This is periodic revocation observation, not
+retroactive revocation of bytes delivered before cancellation.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page

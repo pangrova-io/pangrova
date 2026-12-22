@@ -398,6 +398,38 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
         });
     }
 
+    /** Uses the same authorization lock and immutable intent as activation, before any lease write. */
+    Optional<ReadLease> closeIfAuthorizationRevoked(ReadRequest request, Instant now) {
+        return transaction(dataSource, connection -> {
+            var tenant = request.key().id().tenantId();
+            var observed = find(connection, tenant, request.readId(), false, TrainingReadLeasePurpose.PUBLIC);
+            if (observed.isEmpty()) return Optional.empty();
+            requireExact(observed.orElseThrow(), request);
+            if (observed.orElseThrow().state() != TrainingDatasetReadState.ACTIVE) return Optional.empty();
+
+            var intent = require(connection, request.key(), false).intent().orElseThrow();
+            if (!request.principal().equals(intent.principal())) {
+                throw new IllegalStateException("Active Dataset read differs from its publication actor");
+            }
+            try {
+                authorize(connection, request.key(), intent);
+                return Optional.empty();
+            } catch (org.pangrova.security.api.exception.AuthorizationDeniedException revoked) {
+                // A definitive policy denial is not an IO/transaction failure. Leave a durable close
+                // intent under the version/lease lock even if Coordinator cancellation later fails.
+                var current = require(connection, request.key(), true);
+                requireIntent(current, intent);
+                var lease = find(connection, tenant, request.readId(), true,
+                        TrainingReadLeasePurpose.PUBLIC).orElseThrow();
+                requireExact(lease, request);
+                if (lease.state() != TrainingDatasetReadState.ACTIVE) return Optional.empty();
+                updateState(connection, tenant, request.readId(), TrainingDatasetReadState.CLOSING,
+                        now, TrainingReadLeasePurpose.PUBLIC);
+                return Optional.of(new ReadLease(request, lease.generation(), TrainingDatasetReadState.CLOSING));
+            }
+        });
+    }
+
     boolean activate(ReadRequest request, Instant now) {
         return transaction(dataSource, connection -> {
             var intent = require(connection, request.key(), false).intent().orElseThrow();

@@ -86,6 +86,33 @@ class TrainingDatasetReadReconcilerTest {
     }
 
     @Test
+    void revokedActiveReaderClosesWhileAuthorizedReadAndDrainRemainIndependent() {
+        var revoked = add("a-revoked", TrainingDatasetReadStrategy.MATERIALIZED,
+                NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("b-authorized", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60),
+                TrainingDatasetReadState.ACTIVE);
+        add("c-preparing", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60),
+                TrainingDatasetReadState.PREPARING);
+        store.revoked.add("a-revoked");
+        cancelFailures.put("a-revoked", new IllegalStateException("cancel transport unavailable"));
+
+        assertThrows(IllegalStateException.class, this::poll);
+        assertEquals(List.of("a-revoked", "b-authorized"), store.authorizationRechecks);
+        assertEquals(TrainingDatasetReadState.CLOSING, store.leases.get("a-revoked").state());
+        assertEquals(TrainingDatasetReadState.ACTIVE, store.leases.get("b-authorized").state());
+        assertSame(revoked, pending.get("a-revoked"));
+
+        cancelFailures.clear();
+        poll();
+        assertEquals(List.of("a-revoked"), cancelled);
+        assertEquals(List.of("a-revoked", "b-authorized", "b-authorized"), store.authorizationRechecks);
+        assertSame(revoked, pending.get("a-revoked"));
+        store.leases.put("a-revoked", lease(revoked.request, TrainingDatasetReadState.DRAINED));
+        poll();
+        assertFalse(pending.containsKey("a-revoked"));
+    }
+
+    @Test
     void laterClosingAndDrainedReadersProgressEvenWhenFirstLookupFails() {
         var failed = add("a-failed", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
         add("b-closing", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
@@ -304,6 +331,8 @@ class TrainingDatasetReadReconcilerTest {
         private final Map<String, RuntimeException> lookupFailures = new HashMap<>();
         private final Map<String, RuntimeException> reconcileFailures = new HashMap<>();
         private final Set<String> provenRetired = new HashSet<>();
+        private final Set<String> revoked = new HashSet<>();
+        private final List<String> authorizationRechecks = new ArrayList<>();
         private final List<String> lookups = new ArrayList<>();
         private final List<Integer> batches = new ArrayList<>();
         private int singleLookups;
@@ -358,6 +387,15 @@ class TrainingDatasetReadReconcilerTest {
                             var failure = reconcileFailures.get(request.readId());
                             if (failure != null) throw failure;
                             yield provenRetired.contains(request.readId());
+                        }
+                        case "requestCloseIfAuthorizationRevoked" -> {
+                            var request = (ReadRequest) args[0];
+                            assertEquals(NOW, args[1]);
+                            authorizationRechecks.add(request.readId());
+                            if (!revoked.contains(request.readId())) yield Optional.empty();
+                            var closing = lease(request, TrainingDatasetReadState.CLOSING);
+                            leases.put(request.readId(), closing);
+                            yield Optional.of(closing);
                         }
                         case "requestExpiredDataReads" -> {
                             assertEquals(32, args[0]);
