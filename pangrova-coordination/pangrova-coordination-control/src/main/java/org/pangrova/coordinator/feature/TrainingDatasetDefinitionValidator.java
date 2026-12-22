@@ -37,6 +37,7 @@ final class TrainingDatasetDefinitionValidator {
     private static final ObjectMapper STRICT = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final String EXTERNAL_MEDIA = "external_media";
     private static final Set<String> DATASET_FIELDS = Set.of("source_snapshots", "source_query", "schema",
             "lineage", "retention_until_epoch_ms", "read_strategy");
 
@@ -74,7 +75,7 @@ final class TrainingDatasetDefinitionValidator {
 
     RealtimeHistoryDefinition enrollRealtimeHistory(String raw, DatasetRealtimeHistorySelector selector) {
         var parsed = validate(raw);
-        if (parsed.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+        if (parsed.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || externalMedia(parsed).isPresent()
                 || !parsed.sourceSnapshots().equals(Map.of(selector.sourceId(),
                         Long.toString(selector.base().version())))) {
             throw invalid("Retained history requires its one original immutable source");
@@ -111,7 +112,7 @@ final class TrainingDatasetDefinitionValidator {
     /** A server-authored binding in the existing immutable definition; never accepted in public input. */
     Definition enrollDeclaredPartition(Definition base, String declarationSha256) {
         if (base.sources().size() != 1 || base.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
-                || !Sha256Digests.isSha256Hex(declarationSha256)) {
+                || externalMedia(base).isPresent() || !Sha256Digests.isSha256Hex(declarationSha256)) {
             throw invalid("Declared partitions require one original immutable source");
         }
         try {
@@ -189,11 +190,20 @@ final class TrainingDatasetDefinitionValidator {
             if (!fields.contains("read_strategy")) {
                 throw invalid("Dataset requires explicit read_strategy SNAPSHOT or MATERIALIZED");
             }
+            boolean externalMedia = fields.remove(EXTERNAL_MEDIA);
             if (!DATASET_FIELDS.equals(fields)) {
                 throw invalid("Dataset definition must contain only and all supported fields");
             }
             var strategy = strategy(root);
             var selected = requireSources(root);
+            if (externalMedia && (selected.size() != 1 || strategy != TrainingDatasetReadStrategy.SNAPSHOT)) {
+                throw invalid("External media requires the original singleton SNAPSHOT Dataset cohort");
+            }
+            if (externalMedia) {
+                var declaration = readExternalMedia(root.get(EXTERNAL_MEDIA));
+                ((com.fasterxml.jackson.databind.node.ObjectNode) root).set(EXTERNAL_MEDIA,
+                        STRICT.readTree(CanonicalJsonMapper.writeValueAsString(declaration)));
+            }
             if (selected.size() > 1 && strategy != TrainingDatasetReadStrategy.SNAPSHOT
                     && !materializedQualification) {
                 throw invalid("Multi-source materialized Dataset is not qualified");
@@ -211,6 +221,26 @@ final class TrainingDatasetDefinitionValidator {
                     canonicalJson, Sha256Digests.sha256Hex(canonicalJson), strategy);
         } catch (JsonProcessingException invalidJson) {
             throw invalid("Training Dataset definition is not strict JSON");
+        }
+    }
+
+    static java.util.Optional<org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration>
+            externalMedia(Definition definition) {
+        try {
+            return java.util.Optional.ofNullable(STRICT.readTree(definition.canonicalJson()).get(EXTERNAL_MEDIA))
+                    .map(TrainingDatasetDefinitionValidator::readExternalMedia);
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable external-media definition");
+        }
+    }
+
+    private static org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration readExternalMedia(
+            JsonNode root) {
+        try {
+            return CanonicalJsonMapper.readExactValueUnchecked(root.toString(),
+                    org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration.class);
+        } catch (IllegalArgumentException | java.io.UncheckedIOException failure) {
+            throw invalid("Invalid bounded external-media declaration");
         }
     }
 

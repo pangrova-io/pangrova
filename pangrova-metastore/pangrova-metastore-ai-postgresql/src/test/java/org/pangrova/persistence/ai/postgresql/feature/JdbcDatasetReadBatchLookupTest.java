@@ -4,6 +4,11 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
@@ -85,6 +90,59 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 .isEqualTo(TrainingDatasetReadState.ACTIVE);
         assertThat(reopened.reconcileSnapshotRead(first, NOW.plusSeconds(1))).isFalse();
         assertThat(reopened.requestCloseIfAuthorizationRevoked(first, NOW.plusSeconds(1))).isEmpty();
+    }
+
+    @Test
+    void originalExternalMediaProofAndSnapshotPublicationShareTheSameTransaction() throws Exception {
+        verifyExternalMediaPublication(MigratedPostgres.create());
+    }
+
+    static void verifyExternalMediaPublication(DataSource db) {
+        var store = store(db);
+        var staged = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/media.bin", "exact-v1", 100);
+        var member = new DatasetExternalMediaManifest.DeclaredMember("sample-1", java.util.UUID.randomUUID(), NOW,
+                "media", java.util.UUID.randomUUID(), 3, "media.bin", staged, "a".repeat(64), 64, 36);
+        var declaration = new DatasetExternalMediaManifest.Declaration(List.of(member));
+        var frozen = enroll(store, "tenant-a", Optional.of(declaration));
+        var key = frozen.cohort().definition().key();
+        var definition = frozen.cohort().definition();
+        var intent = frozen.cohort().intent();
+        var publish = frozen.publication();
+        assertThatThrownBy(() -> store.markSnapshotPublished(key, publish, intent, NOW))
+                .hasMessageContaining("external-media proof root");
+        assertThat(store.externalMedia(key)).isEmpty();
+        var rejected = new DatasetExternalMediaManifest(
+                frozen.logical().definitionSha256(), definition.retentionUntil(),
+                List.of(new DatasetExternalMediaManifest.Member(
+                        member.memberId(), member.stageId(), member.stageRevision(),
+                        member.profileIncarnation(), member.profileRevision(), member.path(), staged,
+                        member.objectSha256(), 0, 100, definition.retentionUntil())));
+        assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(key, publish, intent, rejected, NOW))
+                .hasMessageContaining("changed a declared Stage member");
+        assertThat(store.externalMedia(key)).isEmpty();
+        var root = new DatasetExternalMediaManifest(frozen.logical().definitionSha256(), definition.retentionUntil(),
+                List.of(member.prove(staged, member.objectSha256(), definition.retentionUntil())));
+        store.markSnapshotPublishedWithExternalMedia(key, publish, intent, root, NOW);
+        var restarted = store(db);
+        assertThat(restarted.externalMedia(key)).contains(root);
+        assertThat(restarted.find(key).orElseThrow().snapshot()).contains(publish);
+        assertThat(restarted.markSnapshotPublishedWithExternalMedia(key, publish, intent, root, NOW)
+                .readManifestSha256()).contains(publish.manifestSha256());
+
+        var other = enroll(restarted, "tenant-a", "independent", Optional.of(declaration));
+        var otherKey = other.cohort().definition().key();
+        var otherRoot = new DatasetExternalMediaManifest(other.logical().definitionSha256(),
+                other.cohort().definition().retentionUntil(), root.members());
+        restarted.markSnapshotPublishedWithExternalMedia(
+                otherKey, other.publication(), other.cohort().intent(), otherRoot, NOW);
+        var expired = definition.retentionUntil().plusMillis(1);
+        restarted.retire(key, expired);
+        var release = restarted.claimSourceReleases(key, expired);
+        assertThat(release).hasSize(1);
+        restarted.acknowledgeSourceRelease(release.get(0), expired);
+        assertThat(restarted.externalMedia(key)).contains(root);
+        assertThat(restarted.externalMedia(otherKey)).contains(otherRoot);
+        assertThat(restarted.find(otherKey).orElseThrow().snapshot()).contains(other.publication());
     }
 
     static void verify(DataSource db) {
@@ -207,21 +265,50 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
 
     private record Cohort(Definition definition, Intent intent, String manifest) { }
 
+    private record FrozenCohort(Cohort cohort, TrainingDatasetVersion logical, SnapshotPublication publication) {}
+
     private static Cohort publish(JdbcTrainingDatasetLifecycleStore store, String tenant) {
-        var key = new Key(new TrainingDatasetId(tenant, "lake", "ml", "batch"), 1);
+        var frozen = enroll(store, tenant, Optional.empty());
+        var cohort = frozen.cohort();
+        store.markSnapshotPublished(cohort.definition().key(), frozen.publication(), cohort.intent(), NOW);
+        return cohort;
+    }
+
+    private static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant,
+            Optional<DatasetExternalMediaManifest.Declaration> media) {
+        return enroll(store, tenant, "batch", media);
+    }
+
+    private static FrozenCohort enroll(JdbcTrainingDatasetLifecycleStore store, String tenant, String dataset,
+            Optional<DatasetExternalMediaManifest.Declaration> media) {
+        var key = new Key(new TrainingDatasetId(tenant, "lake", "ml", dataset), 1);
         var source = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
         var definition = new Definition(key, source.source(), source.columns(), source.outputSchemaBase64(),
                 source.outputSchemaSha256(), source.retentionUntil(),
-                SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(tenant + "-batch")).id(),
+                SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(tenant + "-" + dataset)).id(),
                 TrainingDatasetReadStrategy.SNAPSHOT, source.sourceCatalogSha256());
         var hold = new DatasetSourceHold(definition.source(), definition.sourceCatalogSha256(),
                 "batch-selection", definition.pinOwner());
-        var logical = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
+        var original = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
+        var logical = media.map(declaration -> {
+            var originalDefinition = (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper
+                    .readValueUnchecked(original.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            originalDefinition.put("read_strategy", "SNAPSHOT");
+            var mediaDefinition = CanonicalJsonMapper.writeValueAsStringUnchecked(declaration);
+            originalDefinition.set("external_media", CanonicalJsonMapper.readValueUnchecked(
+                    mediaDefinition, com.fasterxml.jackson.databind.JsonNode.class));
+            String json = CanonicalJsonMapper.writeValueAsStringUnchecked(originalDefinition);
+            return new TrainingDatasetVersion(original.id(), original.version(), original.ownerPrincipal(),
+                    original.sourceSnapshots(), original.featureVersions(), original.labelColumn(),
+                    original.normalizedPlan(), original.normalizedPlanSha256(), original.splitKind(),
+                    original.splitSeed(), original.splitSpecJson(), original.schemaJson(), original.lineageJson(),
+                    json, Sha256Digests.sha256Hex(json), original.createdAt());
+        }).orElse(original);
         var scope = new DeferredAuthorizationScope(List.of(new TablePermission(
                 new QualifiedTableName("lake", "raw", "source"), Set.of("label"), Privilege.SELECT,
                 AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
                 Map.of("label", Optional.empty()))), new TablePermission(
-                    new QualifiedTableName("lake", "ml", "batch"), Set.of(), Privilege.ALTER,
+                    new QualifiedTableName("lake", "ml", dataset), Set.of(), Privilege.ALTER,
                     AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
         var intent = new Intent("owner", scope);
         store.createWithSources(logical, definition, List.of(hold), false, NOW);
@@ -229,8 +316,8 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         store.confirmSourceHold(key, intent, hold, ignored -> {}, NOW);
         String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
                 intent.principal(), DeferredAuthorizationScopeCodec.sha256(scope), hold.readIdentity());
-        store.markSnapshotPublished(key, new SnapshotPublication(manifest, hold.readIdentity(), NOW), intent, NOW);
-        return new Cohort(definition, intent, manifest);
+        return new FrozenCohort(new Cohort(definition, intent, manifest), logical,
+                new SnapshotPublication(manifest, hold.readIdentity(), NOW));
     }
 
     private static JdbcTrainingDatasetLifecycleStore store(DataSource db) {

@@ -260,6 +260,7 @@ public	tenant_concurrency_slots	table	coordination	control
 public	tenant_user_memberships	table	security	control
 public	tenants	table	security	control
 public	training_dataset_cleanup_holds	view	data-catalog	derived-view
+public	training_dataset_external_media_roots	table	data-catalog	control
 public	training_dataset_lifecycle	table	data-catalog	control
 public	training_dataset_read_leases	table	data-catalog	control
 public	training_dataset_read_segments	table	data-catalog	object-manifest

@@ -179,17 +179,18 @@ public final class FileSpaceAccessService {
 
     /** Issues a metadata-only grant for the exact external Stage, never a same-name replacement. */
     public FileAccessGrant stageImportHead(UserIdentity user, StageHeadScope expected, String path) {
-        return stageHead(user, expected, path, null);
+        return stageHead(user, expected, path, null, null);
     }
 
     /** Internal publication proof. The exact version, extent, checksum and horizon are signed into the grant. */
-    public FileAccessGrant stageRetentionProof(UserIdentity user, StageHeadScope expected, String path,
-            StageObjectRetention.Challenge challenge) {
-        return stageHead(user, expected, path, Objects.requireNonNull(challenge));
+    public FileAccessGrant stageRetentionProof(UserIdentity user, String datasetTenant, StageHeadScope expected,
+            String path, StageObjectRetention.Challenge challenge) {
+        return stageHead(user, expected, path, Objects.requireNonNull(challenge),
+                Objects.requireNonNull(datasetTenant));
     }
 
     private FileAccessGrant stageHead(UserIdentity user, StageHeadScope expected, String path,
-            StageObjectRetention.Challenge challenge) {
+            StageObjectRetention.Challenge challenge, String datasetTenant) {
         return context.authority().read(() -> {
             FileSpace space = spaces.find(expected.stageId()).filter(value ->
                     value.type() == FileSpaceType.STAGE && value.external()
@@ -197,6 +198,9 @@ public final class FileSpaceAccessService {
                             && value.storageProfile().equals(expected.profileName()))
                     .orElseThrow(() -> new AccessDeniedException("Exact Stage source no longer exists"));
             var principal = subject(requireUser(user), space);
+            if (challenge != null && !tenantId(principal).equals(datasetTenant)) {
+                throw new AccessDeniedException("Stage and Dataset media must share the authorized tenant");
+            }
             authorize(principal, space, FileOperation.HEAD);
             var revision = profileFor(space);
             if (!revision.incarnationId().equals(expected.profileIncarnationId())

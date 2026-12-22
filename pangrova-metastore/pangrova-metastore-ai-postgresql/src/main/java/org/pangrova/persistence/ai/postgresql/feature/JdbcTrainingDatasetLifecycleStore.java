@@ -12,6 +12,7 @@ import org.pangrova.ai.control.feature.CatalogExportRequest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.feature.DatasetPhysicalSourceVector;
@@ -883,6 +884,22 @@ public final class JdbcTrainingDatasetLifecycleStore
 
     @Override
     public Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.empty(), now);
+    }
+
+    @Override
+    public Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
+            DatasetExternalMediaManifest manifest, Instant now) {
+        return markSnapshotPublished(key, publication, intent, Optional.of(manifest), now);
+    }
+
+    @Override
+    public Optional<DatasetExternalMediaManifest> externalMedia(Key key) {
+        return transaction(connection -> JdbcDatasetExternalMediaRoots.find(connection, key));
+    }
+
+    private Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
+            Optional<DatasetExternalMediaManifest> media, Instant now) {
         return transaction(connection -> {
             authorize(connection, key, intent);
             var version = require(connection, key, true);
@@ -899,6 +916,28 @@ public final class JdbcTrainingDatasetLifecycleStore
                 throw new IllegalStateException("Dataset snapshot publication differs from its retained source");
             }
             JdbcDatasetSnapshotPlanning.requirePublishedManifest(connection, version, publication, intent, members);
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            var declared = CanonicalJsonMapper.readValueUnchecked(
+                    logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class).get("external_media");
+            if ((declared != null) != media.isPresent()) {
+                throw new IllegalStateException("Dataset snapshot requires its declared external-media proof root");
+            }
+            if (media.isPresent()) {
+                var root = media.orElseThrow();
+                CanonicalJsonMapper.readExactValueUnchecked(declared.toString(),
+                        DatasetExternalMediaManifest.Declaration.class).require(root);
+                if (!root.definitionSha256().equals(logical.definitionSha256())
+                        || !root.retainThrough().equals(version.definition().retentionUntil())) {
+                    throw new IllegalStateException(
+                            "External media proof differs from its original Dataset definition");
+                }
+                if (version.state() == TrainingDatasetState.PUBLISHED) {
+                    var stored = JdbcDatasetExternalMediaRoots.find(connection, key).orElseThrow();
+                    if (!stored.equals(root)) throw new IllegalStateException("Published media proof identity changed");
+                } else {
+                    JdbcDatasetExternalMediaRoots.insert(connection, key, root, now);
+                }
+            }
             if (version.state() == TrainingDatasetState.PUBLISHED) {
                 if (!version.snapshot().orElseThrow().manifestSha256().equals(publication.manifestSha256())
                         || !version.snapshot().orElseThrow().sourceReadIdentity()

@@ -83,6 +83,7 @@ public final class TrainingDatasetStatementService {
     private final StorageAuthorityResolver storageAuthority;
     private final DatasetPhysicalServingPolicy servingPolicy;
     private final Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest;
+    private final Optional<DatasetExternalMediaProofs> externalMediaProofs;
     private final PhysicalManifestPlanner physicalManifestPlanner;
     private final PartitionManifestPlanner partitionManifestPlanner;
     private final VectorManifestPlanner vectorManifestPlanner;
@@ -143,7 +144,15 @@ public final class TrainingDatasetStatementService {
     /** Export configuration and its metadata-only current profile lookup, never provider credentials. */
     public record ExportStorage(String artifactUri, CurrentStorageProfile profiles,
             DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask,
-            Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest) {
+            Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest,
+            Optional<DatasetExternalMediaProofs> externalMediaProofs) {
+        public ExportStorage(String artifactUri, CurrentStorageProfile profiles,
+                DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask,
+                Optional<TrainingDatasetReadService.OssBlobRestRole> publicOssBlobRest) {
+            this(artifactUri, profiles, servingPolicy, sourceReadBytesPerComputeTask, publicOssBlobRest,
+                    Optional.empty());
+        }
+
         public ExportStorage(String artifactUri, CurrentStorageProfile profiles) {
             this(artifactUri, profiles, DatasetPhysicalServingPolicy.unavailable(), 0);
         }
@@ -165,6 +174,7 @@ public final class TrainingDatasetStatementService {
 
         public ExportStorage {
             Objects.requireNonNull(publicOssBlobRest);
+            Objects.requireNonNull(externalMediaProofs);
             Objects.requireNonNull(artifactUri);
             Objects.requireNonNull(profiles);
             Objects.requireNonNull(servingPolicy);
@@ -217,6 +227,7 @@ public final class TrainingDatasetStatementService {
         this.compiler = Objects.requireNonNull(compiler);
         servingPolicy = storage.servingPolicy();
         publicOssBlobRest = storage.publicOssBlobRest();
+        externalMediaProofs = storage.externalMediaProofs();
         planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles(),
                 storage.sourceReadBytesPerComputeTask());
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
@@ -433,8 +444,12 @@ public final class TrainingDatasetStatementService {
                         ? validator.validatePublic(statement.definitionJson(),
                                 servingPolicy.publicMaterializedEnabled())
                         : validator.validate(statement.definitionJson());
-        if (mode == DatasetCreationMode.PUBLIC && definition.sources().size() > 1
-                && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
+        var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
+        if (externalMedia.isPresent() && (mode != DatasetCreationMode.PUBLIC || externalMediaProofs.isEmpty())) {
+            throw invalid("External Dataset media is unavailable without its authorized proof role");
+        }
+        if (externalMedia.isPresent() || (mode == DatasetCreationMode.PUBLIC && definition.sources().size() > 1
+                && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED)) {
             return withPublicMaterializedOwner(session, checkOwner ->
                     enrollDefinition(statement, session, mode, key, definition, checkOwner));
         }
@@ -471,6 +486,9 @@ public final class TrainingDatasetStatementService {
                 : Optional.<TrainingDatasetSourceRetention.DeclaredPartitionContext>empty();
         var compiled = originalOss.map(original -> compileDeclaredPartition(definition, sourceSession, original))
                 .orElseGet(() -> compileSelected(definition.query(), sourceSession, contexts, mode));
+        if (originalOss.isPresent() && TrainingDatasetDefinitionValidator.externalMedia(definition).isPresent()) {
+            throw invalid("The retained Blob publication is separate from the external Stage proof cohort");
+        }
         originalOss.ifPresent(original -> requirePublicOssBlobProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
@@ -569,7 +587,7 @@ public final class TrainingDatasetStatementService {
         Version version = requireVersion(key);
         var stored = authorizePublicSources(version, candidate, session);
         if (version.definition().publicMaterializedVector(stored.size())
-                || isPublicOssBlobPublication(version, stored)) {
+                || isPublicOssBlobPublication(version, stored) || hasExternalMedia(candidate)) {
             return withPublicMaterializedOwner(session, checkOwner ->
                     publishVersion(key, candidate, version, stored, session, checkOwner));
         }
@@ -585,6 +603,14 @@ public final class TrainingDatasetStatementService {
                 && version.state() == TrainingDatasetState.PUBLISHED) {
             // A logical publication has no physical export to refresh.
             validateRetainedSource(version);
+            if (hasExternalMedia(candidate)) {
+                requireExternalMediaRole();
+                var root = lifecycle.externalMedia(key).orElseThrow();
+                if (!root.definitionSha256().equals(candidate.definitionSha256())
+                        || !root.retainThrough().equals(version.definition().retentionUntil())) {
+                    throw invalid("Original Dataset external-media proof no longer matches its publication");
+                }
+            }
             return version;
         }
         if (version.export().isPresent()
@@ -638,9 +664,30 @@ public final class TrainingDatasetStatementService {
         requireSourceDeployment(version);
         validateRetainedSource(version);
         String sourceReadIdentity = selectedAtPublication.sourceIdentity();
-        return lifecycle.markSnapshotPublished(key,
-                new SnapshotPublication(snapshotFingerprint(version.definition(), candidate, intent,
-                        sourceReadIdentity), sourceReadIdentity, clock.instant()), intent, clock.instant());
+        var publicationIdentity = new SnapshotPublication(snapshotFingerprint(version.definition(), candidate, intent,
+                sourceReadIdentity), sourceReadIdentity, clock.instant());
+        var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
+        if (externalMedia.isPresent()) {
+            var proof = requireExternalMediaRole().prove(session.userIdentity(), key.id().tenantId(),
+                    externalMedia.orElseThrow(), candidate.definitionSha256(),
+                    version.definition().retentionUntil(), checkOwner);
+            requireSourceDeployment(version);
+            validateRetainedSource(version);
+            checkOwner.run();
+            return lifecycle.markSnapshotPublishedWithExternalMedia(key, publicationIdentity, intent,
+                    proof, clock.instant());
+        }
+        return lifecycle.markSnapshotPublished(key, publicationIdentity, intent, clock.instant());
+    }
+
+    private DatasetExternalMediaProofs requireExternalMediaRole() {
+        return externalMediaProofs.orElseThrow(() ->
+                invalid("External Dataset media is unavailable without its authorized proof role"));
+    }
+
+    private static boolean hasExternalMedia(TrainingDatasetVersion logical) {
+        return CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
+                com.fasterxml.jackson.databind.JsonNode.class).has("external_media");
     }
 
     static boolean isPublicOssBlobPublication(Version version, List<SourceHoldStatus> stored) {

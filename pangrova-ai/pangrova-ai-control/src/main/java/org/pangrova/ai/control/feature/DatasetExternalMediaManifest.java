@@ -1,0 +1,176 @@
+package org.pangrova.ai.control.feature;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.text.Utf8Order;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+/** Metadata-only identity of provider-held objects. The Dataset never gains their deletion authority. */
+@Internal
+public record DatasetExternalMediaManifest(String definitionSha256, Instant retainThrough, List<Member> members) {
+    public static final int MAX_INLINE_MEMBERS = 8;
+    public static final long MAX_INLINE_OBJECT_BYTES = 64L * 1024 * 1024;
+
+    public DatasetExternalMediaManifest {
+        Sha256Digests.requireSha256(definitionSha256, "Dataset external-media definition SHA-256");
+        Objects.requireNonNull(retainThrough);
+        members = List.copyOf(members).stream()
+                .sorted((a, b) -> Utf8Order.compareUnsigned(a.memberId(), b.memberId())).toList();
+        if (members.isEmpty() || members.size() > MAX_INLINE_MEMBERS) {
+            throw new IllegalArgumentException("Invalid bounded external Dataset media manifest");
+        }
+        var ids = new HashSet<String>();
+        var revisions = new HashMap<ExactObjectRevision, String>();
+        long bytes = 0;
+        for (var member : members) {
+            if (!ids.add(member.memberId()) || member.retainedUntil().isBefore(retainThrough)) {
+                throw new IllegalArgumentException("Duplicate media member or insufficient original retention");
+            }
+            String previously = revisions.putIfAbsent(member.object(), member.objectSha256());
+            if (previously == null) {
+                bytes = Math.addExact(bytes, member.object().sizeBytes());
+            } else if (!previously.equals(member.objectSha256())) {
+                throw new IllegalArgumentException("Shared media revision has conflicting byte identity");
+            }
+        }
+        if (bytes > MAX_INLINE_OBJECT_BYTES) {
+            throw new IllegalArgumentException("External Dataset media manifest exceeds the inline object budget");
+        }
+    }
+
+    /** Frozen Stage and immutable object facts that must match the independent Worker proof. */
+    public record DeclaredMember(String memberId, UUID stageId, Instant stageRevision, String profileName,
+            UUID profileIncarnation, long profileRevision, String path, ExactObjectRevision object,
+            String objectSha256, long offset, long length) {
+        public DeclaredMember {
+            Member.requireText(profileName, 255);
+            Member.requireText(memberId, 128);
+            Member.requireText(path, 1024);
+            Objects.requireNonNull(stageId);
+            Objects.requireNonNull(stageRevision);
+            Objects.requireNonNull(profileIncarnation);
+            Objects.requireNonNull(object);
+            Sha256Digests.requireSha256(objectSha256, "Declared media checksum");
+            if (profileRevision <= 0 || object.provider() != StorageType.S3 || offset < 0
+                    || length < 0 || offset > object.sizeBytes() || length > object.sizeBytes() - offset) {
+                throw new IllegalArgumentException("Invalid declared Stage media member");
+            }
+        }
+
+        public Member prove(ExactObjectRevision observed, String digest, Instant retainedUntil) {
+            if (!object.equals(observed) || !Sha256Digests.equalSha256(objectSha256, digest)) {
+                throw new IllegalArgumentException("Worker retention proof differs from the frozen media declaration");
+            }
+            return new Member(memberId, stageId, stageRevision, profileIncarnation, profileRevision, path, object,
+                    objectSha256, offset, length, retainedUntil);
+        }
+
+        @Override public String toString() {
+            return "DatasetExternalMediaManifest.DeclaredMember[identity=REDACTED]";
+        }
+    }
+
+    public record Declaration(List<DeclaredMember> members) {
+        public Declaration {
+            members = List.copyOf(members).stream()
+                    .sorted((a, b) -> Utf8Order.compareUnsigned(a.memberId(), b.memberId())).toList();
+            if (members.isEmpty() || members.size() > MAX_INLINE_MEMBERS) {
+                throw new IllegalArgumentException("External media requires a bounded nonempty member manifest");
+            }
+            var uniqueMembers = new HashSet<String>();
+            long bytes = 0;
+            for (var member : members) {
+                if (!uniqueMembers.add(member.memberId())) {
+                    throw new IllegalArgumentException("Duplicate external Dataset member ID");
+                }
+                bytes = Math.addExact(bytes, member.object().sizeBytes());
+            }
+            if (bytes > MAX_INLINE_OBJECT_BYTES) {
+                throw new IllegalArgumentException("External Dataset media declarations exceed the proof work budget");
+            }
+        }
+
+        public void require(DatasetExternalMediaManifest observed) {
+            if (observed.members().size() != members.size()) {
+                throw new IllegalArgumentException("External media proof does not cover the declared members");
+            }
+            for (int i = 0; i < members.size(); i++) {
+                var selected = members.get(i);
+                var receipt = observed.members().get(i);
+                var matched = selected.prove(receipt.object(), receipt.objectSha256(), receipt.retainedUntil());
+                if (!matched.equals(receipt)) {
+                    throw new IllegalArgumentException("External media proof changed a declared Stage member");
+                }
+            }
+        }
+    }
+
+    /** The protected interval is half-open and independent of the provider's whole-object proof. */
+    public record Member(String memberId, UUID stageId, Instant stageRevision, UUID profileIncarnation,
+            long profileRevision, String path, ExactObjectRevision object, String objectSha256,
+            long offset, long length, Instant retainedUntil) {
+        public Member {
+            Objects.requireNonNull(stageId);
+            Objects.requireNonNull(stageRevision);
+            Objects.requireNonNull(profileIncarnation);
+            Objects.requireNonNull(object);
+            Objects.requireNonNull(retainedUntil);
+            requireText(memberId, 128);
+            requireText(path, 1024);
+            Sha256Digests.requireSha256(objectSha256, "Dataset external-media object SHA-256");
+            if (profileRevision <= 0 || object.provider() != StorageType.S3 || offset < 0
+                    || length < 0 || offset > object.sizeBytes() || length > object.sizeBytes() - offset) {
+                throw new IllegalArgumentException("Invalid retained Stage media member");
+            }
+        }
+
+        private static void requireText(String value, int maxBytes) {
+            if (value == null || value.isBlank() || !StandardCharsets.UTF_8.newEncoder().canEncode(value)
+                    || value.getBytes(StandardCharsets.UTF_8).length > maxBytes) {
+                throw new IllegalArgumentException("Invalid retained media member identity");
+            }
+        }
+
+        @Override public String toString() {
+            return "DatasetExternalMediaManifest.Member[identity=REDACTED]";
+        }
+    }
+
+    /** Root identity normalizes member order and binds the exact immutable storage and policy inputs. */
+    public String sha256() {
+        var digest = Sha256Digests.sha256();
+        frame(digest, "dataset-proof-external-s3-v1");
+        frame(digest, definitionSha256);
+        frame(digest, retainThrough.toString());
+        frame(digest, Integer.toString(members.size()));
+        for (var member : members) {
+            var object = member.object();
+            for (var field : List.of(member.memberId(), member.stageId().toString(), member.stageRevision().toString(),
+                    member.profileIncarnation().toString(), Long.toString(member.profileRevision()), member.path(),
+                    object.scopeSha256(), object.objectKey(), object.versionId(), Long.toString(object.sizeBytes()),
+                    member.objectSha256(), Long.toString(member.offset()), Long.toString(member.length()),
+                    member.retainedUntil().toString())) {
+                frame(digest, field);
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void frame(MessageDigest digest, String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+        digest.update(bytes);
+    }
+}

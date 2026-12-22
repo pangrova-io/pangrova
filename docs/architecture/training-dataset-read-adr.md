@@ -131,9 +131,17 @@ extent, content SHA-256, and fixed retain-until horizon in one signed
 operation. The Worker verifies provider-enforced compliance retention and
 streams the bounded exact revision to verify its bytes. The response contains
 metadata only. Ordinary FILE grant endpoints cannot issue this operation.
-A proof does not itself enroll a Dataset dependency, authorize a consumer
-read, or permit Pangrova to delete an external object. Durable Dataset media
-manifest enrollment and shared managed object retirement are separate gates.
+With the independently qualified Coordinator setting
+`pangrova.dataset.external-stage-media-qualification` enabled, a single-source
+SNAPSHOT definition can declare up to eight `external_media.members` within
+the bounded inline proof work budget. Every member records its original Stage
+and profile revisions, exact object version, whole-object SHA-256, and half-open
+interval. The original Dataset publication stores a checksummed proof root
+in the same transaction as its `PUBLISHED` decision. Exact replay reopens the
+original root and does not refresh its object version. Provider proof gates
+this publication but does not authorize consumer reads or give the engine
+authority to delete an external object. Large paged manifests and managed-copy
+retirement remain separate capabilities.
 
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version

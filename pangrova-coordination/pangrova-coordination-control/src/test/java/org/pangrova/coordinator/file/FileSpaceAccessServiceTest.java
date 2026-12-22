@@ -160,16 +160,16 @@ class FileSpaceAccessServiceTest {
                 location.exactRevision("file.bin", "media-v1", 12), "a".repeat(64), NOW + 60_000);
         assertThatThrownBy(() -> service.grant(USER, "stages", "media", "raw", "landing", "file.bin",
                 "retention_proof")).isInstanceOf(AccessDeniedException.class);
-        assertThatThrownBy(() -> service.stageRetentionProof(USER, scope, "other.bin", request))
+        assertThatThrownBy(() -> service.stageRetentionProof(USER, "tenant-a", scope, "other.bin", request))
                 .isInstanceOf(AccessDeniedException.class);
-        var issued = service.stageRetentionProof(USER, scope, "file.bin", request);
+        var issued = service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", request);
         assertThat(issued.operation()).isEqualTo("retention_proof");
         assertThat(descriptor(issued)).containsEntry("path", "file.bin").containsKey("retentionChallenge");
         assertThat(issued.signature()).isEqualTo(FileAccessSignature.sign(SECRET, issued.descriptor()));
 
         profiles.unregister("media");
         profiles.createIfAbsent(profile);
-        assertThatThrownBy(() -> service.stageRetentionProof(USER, scope, "file.bin", request))
+        assertThatThrownBy(() -> service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", request))
                 .isInstanceOf(AccessDeniedException.class);
     }
 

@@ -71,6 +71,34 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
+    void mediaManifestCanonicalizesMemberOrderAndRejectsUnsupportedDatasets() throws Exception {
+        var declaration = org.pangrova.common.json.CanonicalJsonMapper.readTree(DEFINITION);
+        var root = (com.fasterxml.jackson.databind.node.ObjectNode) declaration;
+        var roster = root.putObject("external_media").putArray("members");
+        for (String id : List.of("sample-b", "sample-a")) {
+            var row = roster.addObject().put("memberId", id)
+                    .put("stageId", "db33330d-3bbb-42d9-a589-59750deb31c1")
+                    .put("stageRevision", "2026-01-01T00:00:00Z")
+                    .put("profileName", "media")
+                    .put("profileIncarnation", "f8b46f1e-d49f-4aa5-8832-72fa83f12604")
+                    .put("profileRevision", 4).put("path", "media.bin")
+                    .put("objectSha256", "f".repeat(64)).put("offset", 5).put("length", 20);
+            row.putObject("object").put("provider", "S3").put("scopeSha256", "c".repeat(64))
+                    .put("objectKey", "stage/media.bin").put("versionId", "v1").put("sizeBytes", 25);
+        }
+        assertThatThrownBy(() -> validator.validate(root.toString())).hasMessageContaining("singleton SNAPSHOT");
+        root.put("read_strategy", "SNAPSHOT");
+        var original = validator.validate(root.toString());
+        assertThat(TrainingDatasetDefinitionValidator.externalMedia(original).orElseThrow().members())
+                .extracting(member -> member.memberId()).containsExactly("sample-a", "sample-b");
+        var last = roster.remove(1);
+        roster.insert(0, last);
+        assertThat(validator.validate(root.toString()).sha256()).isEqualTo(original.sha256());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) roster.get(0)).put("length", 21);
+        assertThatThrownBy(() -> validator.validate(root.toString())).hasMessageContaining("external-media");
+    }
+
+    @Test
     void oneDefinitionShapeRequiresAnExplicitReadStrategy() {
         assertThat(validator.validate(DEFINITION).strategy().name()).isEqualTo("MATERIALIZED");
         assertThat(validator.validate(DEFINITION.replace("MATERIALIZED", "SNAPSHOT")).strategy().name())

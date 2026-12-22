@@ -554,6 +554,14 @@ public interface TrainingDatasetLifecycleStore {
     /** Publishes a retained logical source identity without creating a physical realization. */
     Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now);
 
+    /** Freezes the trusted media proof root and existing SNAPSHOT publication in one original owner transaction. */
+    Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
+            DatasetExternalMediaManifest manifest, Instant now);
+
+    /** Reopens the immutable metadata root; it does not grant access to bytes. */
+    Optional<DatasetExternalMediaManifest> externalMedia(Key key);
+
+
     /**
      * Publishes the exact generic manifest and verifies its scoped output receipts while
      * building the immutable range index under the lifecycle and publication locks.
