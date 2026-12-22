@@ -110,6 +110,45 @@ class SourceFreeNativeWorkerFixtureIntegrationTest {
                 });
     }
 
+    @Test
+    void existingNativeSqlReconcilesBoundedTemporalExampleWithoutCrossEpisodeMatch() throws Exception {
+        runTemporalCase("temporal-past", false, 10, 90L);
+        runTemporalCase("temporal-nearest", true, 10, 104L);
+        runTemporalCase("temporal-missing", true, 3, null);
+    }
+
+    private void runTemporalCase(String id, boolean nearest, int tolerance, Long expected) throws Exception {
+        // Reference only: the current relational operators implement this tiny
+        // case. A windowed join against arbitrarily large sensor groups is not
+        // the production ASOF algorithm or admission contract.
+        String query = """
+                WITH reference_rows AS (
+                    SELECT * FROM (VALUES ('A', CAST(100 AS BIGINT))) AS r(episode_id, sample_time)
+                ),
+                observation_rows AS (
+                    SELECT * FROM (VALUES
+                        ('A', CAST(104 AS BIGINT)),
+                        ('B', CAST(99 AS BIGINT)),
+                        ('A', CAST(90 AS BIGINT))
+                    ) AS c(episode_id, observed_time)
+                ),
+                ranked AS (
+                    SELECT c.observed_time, ROW_NUMBER() OVER (
+                        PARTITION BY r.episode_id ORDER BY ABS(c.observed_time - r.sample_time), c.observed_time
+                    ) AS nearest_rank
+                    FROM reference_rows AS r
+                    LEFT JOIN observation_rows AS c ON c.episode_id = r.episode_id
+                        AND ABS(c.observed_time - r.sample_time) <= %d %s
+                )
+                SELECT observed_time FROM ranked WHERE nearest_rank = 1
+                """.formatted(tolerance, nearest ? "" : "AND c.observed_time <= r.sample_time");
+        runNative(id, query, rows -> {
+            assertThat(rows).hasSize(1);
+            assertThat(rows.get(0)).hasSize(1);
+            assertThat(rows.get(0).get(0)).isEqualTo(expected);
+        });
+    }
+
     private void runConstant(String queryId) throws Exception {
         runNative(queryId, "SELECT 42", rows -> assertThat(rows).singleElement()
                 .satisfies(row -> assertThat(((Number) row.get(0)).intValue()).isEqualTo(42)));
