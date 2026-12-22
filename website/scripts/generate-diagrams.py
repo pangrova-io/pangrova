@@ -10,6 +10,8 @@ amber data-plane accents, and protocol chips. Run from the repository root:
 from __future__ import annotations
 
 import pathlib
+import re
+import sys
 import textwrap
 
 OUT = pathlib.Path("website/static/img/diagrams")
@@ -28,10 +30,11 @@ def esc(text: str) -> str:
     )
 
 
-def svg_open(height: int, title: str, desc: str) -> list[str]:
+def svg_open(height: int, title: str, desc: str, width: int | None = None) -> list[str]:
+    canvas = width or W
     return [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{height}" '
-        f'viewBox="0 0 {W} {height}" role="img" aria-labelledby="t d">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{canvas}" height="{height}" '
+        f'viewBox="0 0 {canvas} {height}" role="img" aria-labelledby="t d">',
         f'<title id="t">{esc(title)}</title>',
         f'<desc id="d">{esc(desc)}</desc>',
         "<defs>",
@@ -48,8 +51,12 @@ def svg_open(height: int, title: str, desc: str) -> list[str]:
         '<path d="M0 0 L10 5 L0 10 z" fill="#D97706"/></marker>',
         '<marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
         '<path d="M0 0 L10 5 L0 10 z" fill="#34D399"/></marker>',
+        '<marker id="arrowRose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
+        '<path d="M0 0 L10 5 L0 10 z" fill="#E11D48"/></marker>',
+        '<marker id="arrowTeal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
+        '<path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>',
         "</defs>",
-        f'<rect width="{W}" height="{height}" fill="url(#bg)"/>',
+        f'<rect width="{canvas}" height="{height}" fill="url(#bg)"/>',
         '<g font-family="' + FONT + '">',
     ]
 
@@ -700,5 +707,479 @@ def upgrade_flow() -> None:
         "A running process is not a completed upgrade. Record the validation evidence for the exact release and topology.")
 
 
+# ---------------------------------------------------------------------------
+# System panorama — one canvas covering topology, module layering, lifecycle,
+# and the Java/Native + external-state boundary. Layout is computed from data
+# so the artifact counts cannot drift from .pangrova/modules.yaml.
+# ---------------------------------------------------------------------------
+
+PN = "#111827"
+PS = "#64748B"
+ROSE = "#E11D48"
+VIOLET = "#7C3AED"
+AMBER = "#D97706"
+TEAL = "#0D9488"
+BLUE = "#2563EB"
+PW = 2060
+MX = 60
+CWD = PW - 2 * MX
+
+
+def ptile(lines, x, y, w, h, title, subs, accent, badge=None, dashed=False,
+          tsize=15.5, ssize=12.5, lh=19.0):
+    dash = ' stroke-dasharray="8 6"' if dashed else ""
+    lines.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="12" fill="#FFFFFF" '
+                 f'stroke="{accent}" stroke-opacity="0.5" stroke-width="1.4"{dash}/>')
+    lines.append(f'<rect x="{x}" y="{y}" width="4" height="{h}" rx="2" fill="{accent}"/>')
+    lines.append(f'<text x="{x + 16}" y="{y + 24}" font-size="{tsize}" font-weight="700" fill="{PN}">{esc(title)}</text>')
+    ty = y + 44
+    for s in subs:
+        lines.append(f'<text x="{x + 16}" y="{ty}" font-size="{ssize}" fill="{PS}">{esc(s)}</text>')
+        ty += lh
+    if badge:
+        bw = 18 + len(badge) * 7.3
+        lines.append(f'<rect x="{x + w - bw - 12}" y="{y + 9}" width="{bw}" height="23" rx="11.5" '
+                     f'fill="{accent}" fill-opacity="0.10" stroke="{accent}" stroke-opacity="0.35"/>')
+        lines.append(f'<text x="{x + w - bw / 2 - 12}" y="{y + 25}" font-size="12.5" font-weight="700" '
+                     f'fill="{accent}" text-anchor="middle">{esc(badge)}</text>')
+
+
+def ppill(lines, x, y, text, accent=VIOLET, size=12.5):
+    pw = 16 + len(text) * (size * 0.58)
+    lines.append(f'<rect x="{x}" y="{y}" width="{pw}" height="23" rx="11.5" fill="#FFFFFF" '
+                 f'stroke="{accent}" stroke-opacity="0.4"/>')
+    lines.append(f'<text x="{x + pw / 2}" y="{y + 16}" font-size="{size}" font-weight="600" '
+                 f'fill="#475569" text-anchor="middle">{esc(text)}</text>')
+    return x + pw + 8
+
+
+def prow(lines, x, y, maxx, labels, accent=VIOLET):
+    cx, cy = x, y
+    for label in labels:
+        width = 16 + len(label) * 7.25
+        if cx + width > maxx:
+            cx, cy = x, cy + 30
+        cx = ppill(lines, cx, cy, label, accent)
+    return cy + 30
+
+
+def pband(lines, x, y, w, h, label, accent=VIOLET, fill="#FFFFFF", dashed=False, sub=None):
+    dash = ' stroke-dasharray="9 7"' if dashed else ""
+    lines.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="16" fill="{fill}" '
+                 f'stroke="{accent}" stroke-opacity="0.5" stroke-width="1.7"{dash}/>')
+    lines.append(f'<text x="{x + 22}" y="{y + 27}" font-size="16" font-weight="800" '
+                 f'fill="{accent}">{esc(label)}</text>')
+    if sub:
+        lines.append(f'<text x="{x + 22}" y="{y + 46}" font-size="12.5" fill="{PS}">{esc(sub)}</text>')
+
+
+def _marker(color):
+    return {AMBER: "arrowAmber", TEAL: "arrowTeal", ROSE: "arrowRose",
+            "#34D399": "arrowGreen"}.get(color, "arrow")
+
+
+def pline(lines, x1, y1, x2, y2, color=VIOLET, dashed=False, label=None, lw=2.2):
+    dash = ' stroke-dasharray="8 6"' if dashed else ""
+    lines.append(f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="{color}" '
+                 f'stroke-width="{lw}"{dash} marker-end="url(#{_marker(color)})"/>')
+    if label:
+        lines.append(f'<text x="{(x1 + x2) / 2 + 12}" y="{(y1 + y2) / 2 + 4}" font-size="12.5" '
+                     f'font-weight="700" fill="{color}">{esc(label)}</text>')
+
+
+def ppoly(lines, pts, color=VIOLET, dashed=True, label=None, lx=0, ly=0):
+    dash = ' stroke-dasharray="8 6"' if dashed else ""
+    points = " ".join(f"{a},{b}" for a, b in pts)
+    lines.append(f'<polyline points="{points}" fill="none" stroke="{color}" '
+                 f'stroke-width="2.2"{dash} marker-end="url(#{_marker(color)})"/>')
+    if label:
+        lines.append(f'<text x="{lx}" y="{ly}" font-size="12.5" font-weight="700" fill="{color}">{esc(label)}</text>')
+
+
+def pvert(lines, x, y, text, color=AMBER):
+    lines.append(f'<text transform="translate({x},{y}) rotate(-90)" font-size="12.5" '
+                 f'font-weight="700" fill="{color}" text-anchor="middle">{esc(text)}</text>')
+
+
+def phead(lines, y, num, title, sub):
+    lines.append(f'<rect x="{MX}" y="{y}" width="48" height="31" rx="9" fill="#1E1B4B"/>')
+    lines.append(f'<text x="{MX + 24}" y="{y + 21}" font-size="15" font-weight="800" fill="#FFFFFF" '
+                 f'text-anchor="middle">{esc(num)}</text>')
+    lines.append(f'<text x="{MX + 64}" y="{y + 23}" font-size="22" font-weight="800" fill="{PN}">{esc(title)}</text>')
+    lines.append(f'<text x="{MX + 64}" y="{y + 43}" font-size="13.5" fill="{PS}">{esc(sub)}</text>')
+    return y + 62
+
+
+def pnote(lines, x, y, w, h, title, lines_):
+    pband(lines, x, y, w, h, "", ROSE, "#FFF7F8", dashed=True)
+    lines.append(f'<text x="{x + 18}" y="{y + 24}" font-size="14" font-weight="800" fill="{ROSE}">{esc(title)}</text>')
+    ty = y + 45
+    for entry in lines_:
+        lines.append(f'<text x="{x + 18}" y="{ty}" font-size="12.5" fill="#7F1D1D">{esc(entry)}</text>')
+        ty += 19
+
+
+PANORAMA_LAYERS = [
+    ("L0", "Foundation contracts", "wire-free values, types, config, canonical protocol",
+     ["common", "types", "batch", "config", "function-api", "execution-api", "protocol"]),
+    ("L1", "Language and planning", "SQL text to canonical v2 plan",
+     ["parser", "planner"]),
+    ("L2", "Coordination", "session, admission, placement, leases, operations",
+     ["query", "scheduler-api", "scheduler-policy", "scheduler-strategies-builtin",
+      "coordination-api", "coordination-control", "coordination-zookeeper",
+      "execution-context", "operations"]),
+    ("L3", "Data domain and lifecycles", "identity, versions, retrieval, generation, CDC",
+     ["metadata-api", "metadata-codec", "metadata-catalog", "table", "file", "semantic",
+      "materialization-api", "materialization-lifecycle", "materialization-strategies-builtin",
+      "indexing-api", "indexing-codec", "indexing-lifecycle", "indexing-strategies-builtin",
+      "generation-api", "generation-codec", "generation-workflow",
+      "streaming-api", "streaming-pipeline", "streaming-source-kafka",
+      "streaming-worker", "streaming-formats-builtin"]),
+    ("L4", "Storage-facing SPI", "provider contracts and plugin implementations",
+     ["connector-api", "connector-runtime", "connector-iceberg", "connector-paimon",
+      "connector-lance", "filesystem-api", "filesystem-local", "filesystem-s3", "filesystem-oss"]),
+    ("L5", "Execution plane", "task runtime, exchange, and transport",
+     ["worker", "shuffle-api", "shuffle-native", "shuffle-exchange", "shuffle-pangrova",
+      "shuffle-local", "shuffle-service", "transport-client", "transport-flight", "transport-http"]),
+    ("L6", "Platform services", "security, AI, governance, telemetry, cache",
+     ["security-api", "security-codec", "security-access", "security-secrets",
+      "security-policy-builtin", "security-auth-builtin", "security-auth-ldap",
+      "security-auth-oauth2", "security-secret-env", "security-secret-file", "security-kms-aws",
+      "ai-api", "ai-config", "ai-control", "ai-http", "ai-openai", "ai-qwen", "ai-worker",
+      "governance-api", "governance-runtime", "governance-lineage-log",
+      "governance-lineage-openlineage", "governance-quality-sql",
+      "observability-api", "observability-instrumentation", "observability-noop", "observability-sdk",
+      "cache-api", "cache-memory", "cache-redis"]),
+    ("L7", "Persistence ports and backends", "domain storage seams + canonical schema", None),
+    ("L8", "Process assembly", "role composition and packaged artifacts",
+     ["server-bootstrap", "server-coordinator", "server-worker", "standalone"]),
+    ("L9", "Client SDKs", "external access paths", ["client-http", "client-cli", "client-jdbc"]),
+    ("L10", "Validation", "test infrastructure, suites, benchmarks",
+     ["testing-kit", "testing-integration-tests", "testing-benchmark", "testing-fuzzer"]),
+]
+
+
+def _manifest():
+    """Return {short_artifact_name: family} parsed from the module manifest."""
+    text = pathlib.Path(".pangrova/modules.yaml").read_text(encoding="utf-8")
+    out = {}
+    for match in re.finditer(r"\n  (pangrova-[a-z0-9-]+):\n(.*?)(?=\n  pangrova-|\Z)", text, re.S):
+        name = match.group(1)[len("pangrova-"):]
+        path = re.search(r"^    path: (.+)$", match.group(2), re.M)
+        family = path.group(1).strip().split("/")[0][len("pangrova-"):] if path else name
+        out[name] = family
+    return out
+
+
+def _layer_chips(names, manifest):
+    """Group layer artifacts by family; collapse families with more than three leaves."""
+    order, groups = [], {}
+    for name in names:
+        fam = manifest[name]
+        if fam not in groups:
+            groups[fam] = []
+            order.append(fam)
+        groups[fam].append(name)
+    chips = []
+    for fam in order:
+        members = groups[fam]
+        if len(members) > 3:
+            chips.append(f"{fam} ×{len(members)}")
+        else:
+            chips.extend(members)
+    return chips
+
+
+def system_panorama() -> None:
+    manifest = _manifest()
+    if not manifest:
+        raise SystemExit("modules.yaml yielded no artifacts; run from the repository root")
+
+    persistence = [n for n in manifest if n.startswith("persistence-")] + ["schema-migrations"]
+    sub = lambda pred: [n for n in persistence if pred(n)]
+    pg = len(sub(lambda n: n.endswith("-postgresql")))
+    mem = len(sub(lambda n: n.endswith("-memory")))
+    api = len(sub(lambda n: n.endswith("-api")))
+    # jdbc-api is the cooperation seam, not a domain store; workflow-* is already counted.
+    l7_chips = [f"<domain>-api ×{api - 1}", "jdbc-api", f"<domain>-postgresql ×{pg}",
+                f"<domain>-memory ×{mem}", "jdbc-support", "schema-migrations (resource-only)"]
+
+    assigned = []
+    for _, _, _, names in PANORAMA_LAYERS:
+        assigned.extend(persistence if names is None else names)
+    missing = sorted(set(manifest) - set(assigned))
+    extra = sorted(set(assigned) - set(manifest))
+    if missing or extra:
+        raise SystemExit(f"panorama layer map is stale; missing={missing} unknown={extra}")
+
+    body: list[str] = []
+    y = 150
+    body.append(f'<text x="{MX}" y="74" font-size="34" font-weight="800" fill="{PN}">'
+                f'Pangrova system panorama</text>')
+    body.append(f'<text x="{MX}" y="104" font-size="16" fill="{PS}">'
+                f'Runtime topology · Maven module layering ({len(manifest)} artifacts) · '
+                f'statement lifecycle · Java/Native and external-state boundary</text>')
+
+    # ---- 1. runtime topology -------------------------------------------------
+    y = phead(body, y, "1", "Runtime topology",
+              "Four deployable JVM processes. Only standalone hosts two roles in one JVM; "
+              "the Coordinator production classpath excludes Worker and JNI.")
+
+    ay = y
+    pband(body, MX, ay, CWD, 168, "CLIENTS AND INGRESS", BLUE, "#FAFCFF")
+    tw = 305
+    tx = MX + 8
+    clients = [
+        ("JDBC driver", ["client-jdbc · java.sql", "REST submit + Flight read"], BLUE),
+        ("HTTP REST SDK", ["client-http · PangrovaRestClient", "/v1/sql-sessions · /v1/query/submit"], BLUE),
+        ("CLI", ["client-cli REPL", "interactive + scripted"], BLUE),
+        ("Python / REST clients", ["documented SDK", "outside the Maven reactor"], BLUE, True),
+        ("Kafka CDC ingress", ["streaming-source-kafka", "Debezium · Canal · Maxwell"], AMBER),
+        ("Model providers", ["ai-openai · ai-qwen (SPI)", "governed calls from Worker JVM"], TEAL),
+    ]
+    for item in clients:
+        title, subs, accent = item[0], item[1], item[2]
+        dashed = len(item) > 3
+        ptile(body, tx, ay + 62, tw, 92, title, subs, accent, dashed=dashed, tsize=14.5, lh=18)
+        tx += tw + 19
+
+    pline(body, 520, ay + 168, 520, ay + 196, BLUE, label="HTTP :8080")
+    by = ay + 200
+    BH = 424
+    pband(body, MX, by, CWD, BH, "COORDINATOR PROCESS — Java control plane", VIOLET, "#FBFAFF",
+          sub="PangrovaCoordinatorMain · server-coordinator · HTTP :8080 · bounded ack Flight :0 · "
+              "role = QUERY | MAINTENANCE | COMBINED")
+    cwidth, cgap = 618, 20
+    cx = MX + 8
+    cy = by + 62
+    coord = [
+        ("Parse and dispatch", ["parser (ANTLR) · AST · recovery · format", "StatementDispatcher routes DDL / DML / query"]),
+        ("Plan and optimize", ["planner · SqlCompiler + PangrovaPlanner", "Calcite rules/cost · AQE · Substrait emit"]),
+        ("Metadata and catalogs", ["metadata-catalog + metadata-api", "DDL · projections · revision fencing"]),
+        ("Admit and place", ["scheduler-policy · TenantQuotaAdmission · FairScheduler", "WorkerSelectionStrategy · locality · speculation"]),
+        ("Dispatch and fence", ["coordination-control · QueryDispatcher / DAGDispatchEngine", "RemoteTaskDispatcher · WriteCommitFencer + Journal"]),
+        ("Query services", ["query · QueryManager / QueryStateMachine", "sessions · stage state · audit · retention · recovery"]),
+    ]
+    for i, (title, subs) in enumerate(coord):
+        ptile(body, cx + (i % 3) * (cwidth + cgap), cy + (i // 3) * 130, cwidth, 118,
+              title, subs, VIOLET, tsize=15, lh=20)
+    pnote(body, MX + 8, cy + 262, 1210, 94, "Hard boundary",
+          ["Java validates, authorizes, admits, schedules, fences, and commits metadata.",
+           "It never builds a Page, opens a ConnectorPageSink, or retains DML rows.",
+           "Workers return finishWithMetadata(); the Coordinator performs one finishDistributedWrite()."])
+    prow(body, 1240, cy + 268, MX + CWD - 8,
+         ["parse", "authorize", "plan", "admit", "schedule", "fence", "commit"], VIOLET)
+
+    pline(body, 520, by + BH, 520, by + BH + 28, VIOLET, label="POST /v1/task · protobuf v2")
+    ey = by + BH + 32
+    pband(body, MX, ey, CWD, 300, "WORKER PROCESSES — Java shell + C++20 / Velox data plane", AMBER, "#FFFCF6",
+          sub="PangrovaWorkerMain · server-worker · HTTP :8081 task control · Arrow Flight :9090 exchange and results")
+    ew = 465
+    ex = MX + 8
+    for idx in range(3):
+        ptile(body, ex + idx * (ew + 20), ey + 62, ew, 222, f"Worker-{idx}", [
+            "JVM · pangrova-worker",
+            "TaskResource /v1/task · TaskManager",
+            "NativeRuntime JNI · secrets · provider callbacks",
+            "registration + heartbeat → Coordinator",
+            "──────────────────────────────",
+            "Native · libpangrova_native (one library)",
+            "Velox scan · join · agg · shuffle · write",
+            "vector ANN · BM25 · spatial · UDF",
+        ], AMBER, tsize=15, lh=21)
+    ptile(body, ex + 3 * (ew + 20), ey + 62, ew, 222, "Shuffle service", [
+        "shuffle-service · PangrovaShuffleServer",
+        "separate JVM · gRPC :9090 mTLS",
+        "own Flyway schema (17 migrations)",
+        "──────────────────────────────",
+        "only when coordinator.shuffle.mode=REMOTE",
+        "default mode = NATIVE (worker-local Flight)",
+        "shipped by Helm, not by docker-compose",
+    ], TEAL, badge="optional path", dashed=True, tsize=15, lh=21)
+
+    sy = ey + 316
+    DH = 178
+    pband(body, MX, sy, CWD, DH, "PROVIDER SEAMS — ServiceLoader + plugin classloaders", TEAL, "#F7FCFB")
+    seams = [
+        (700, "Connector SPI", ["connector-api · ConnectorFactory", "iceberg · paimon · lance · custom", "table metadata · split planning · page sinks"]),
+        (590, "Filesystem SPI", ["filesystem-api only in Worker compile", "ObjectStoreAccessorProvider · BlobStorageFactory", "local · s3 · oss peer runtime providers"]),
+        (600, "Strategy and function SPI", ["scheduler · indexing · materialization · governance", "security authn · cache · coordination · streaming", "shuffle · function · connector factories"]),
+    ]
+    sx = MX + 8
+    for w, title, subs in seams:
+        ptile(body, sx, sy + 58, w, 100, title, subs, TEAL, tsize=14.5, lh=18)
+        sx += w + 18
+
+    gy = sy + DH + 48
+    pband(body, MX, gy, CWD, 224, "EXTERNAL DEPENDENCIES AND DURABLE STATE", ROSE, "#FFF9FA")
+    externals = [
+        ("PostgreSQL", ["MANDATORY control state", "14 domain postgresql backends", f"278 canonical Flyway migrations", "journal · leases · catalog · quotas"], TEAL, "required"),
+        ("ZooKeeper", ["optional HA quorum", "coordination-zookeeper", "lease backend default = jdbc"], TEAL, "optional"),
+        ("Redis", ["metadata L2 cache tier", "cache-redis provider", "default l2-provider = disabled"], TEAL, "optional"),
+        ("Kafka", ["CDC source", "unconfigured → no CDC backend", "offsets journaled in Postgres"], BLUE, "optional"),
+        ("Object storage", ["local · s3 · oss providers", "Iceberg / Paimon tables", "Lance datasets · governed FILE"], AMBER, "data plane"),
+        ("External catalogs", ["Iceberg: hadoop (default) · jdbc", "rest · catalog-impl · no Hive type", "REST FileIO limited to local/HDFS"], AMBER, "metadata"),
+    ]
+    tx = MX + 8
+    for title, subs, accent, badge in externals:
+        ptile(body, tx, gy + 62, 305, 148, title, subs, accent, badge=badge, tsize=14.5, lh=18)
+        tx += 305 + 19
+    pline(body, 220, sy + DH, 220, gy, TEAL, label="Coordinator JDBC · caller-owned tx")
+    pline(body, 1192, sy + DH, 1192, gy, BLUE, label="Worker CDC consume")
+    pline(body, 1516, sy + DH, 1516, gy, AMBER, label="Worker native table + file IO")
+    pline(body, 1840, sy + DH, 1840, gy, VIOLET, label="catalog resolution")
+    ppoly(body, [(MX + CWD - 4, ey + 120), (MX + CWD + 30, ey + 120), (MX + CWD + 30, ay + 100), (MX + CWD - 4, ay + 100)],
+          AMBER, label="", lx=0, ly=0)
+    pvert(body, MX + CWD + 46, (ay + ey) / 2, "Arrow Flight results: output Worker → client", AMBER)
+
+    y = gy + 244
+
+    # ---- 2. module layering --------------------------------------------------
+    y = phead(body, y, "2", "Maven module layering",
+              f"{len(manifest)} artifacts in {len(set(manifest.values()))} families. "
+              "Cross-module imports are default-deny: POM edge ∧ allowedImports ∧ exports.")
+    ly = y
+    lw, lchips = 330, CWD - 356
+    for code, title, sub, names in PANORAMA_LAYERS:
+        members = persistence if names is None else names
+        chips = l7_chips if names is None else _layer_chips(members, manifest)
+        accent = [VIOLET, VIOLET, VIOLET, TEAL, TEAL, AMBER, TEAL, ROSE, "#1E1B4B", BLUE, PS][PANORAMA_LAYERS.index((code, title, sub, names))]
+        body.append(f'<rect x="{MX}" y="{ly}" width="{lw}" height="58" rx="10" fill="{accent}"/>')
+        body.append(f'<text x="{MX + 16}" y="{ly + 25}" font-size="14.5" font-weight="800" fill="#FFFFFF">'
+                    f'{esc(code + " · " + title)}</text>')
+        body.append(f'<text x="{MX + 16}" y="{ly + 45}" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">'
+                    f'{esc(sub)}</text>')
+        body.append(f'<text x="{MX + lw - 14}" y="{ly + 25}" font-size="13" font-weight="800" '
+                    f'fill="#FFFFFF" text-anchor="end">{len(members)}</text>')
+        prow(body, MX + lw + 26, ly + 4, MX + CWD, chips, accent)
+        ly += 68
+    pband(body, MX, ly + 6, CWD, 136, "NON-MAVEN COMPONENTS", "#0F172A", "#F8FAFC")
+    ptile(body, MX + 8, ly + 52, 620, 76, "pangrova-worker-native (CMake)",
+          ["9 OBJECT targets → one shared library", "tests mirror the layout under test/"], "#0F172A", tsize=14, lh=17)
+    ptile(body, 700, ly + 52, 620, 76, "lance-ffi (Rust staticlib)",
+          ["lance-c-ffi C ABI consumed by C++", "sdk-tests/modern-catalog = qualification only"], TEAL, tsize=14, lh=17)
+    ptile(body, 1392, ly + 52, 600, 76, "filesystem-transport (Rust)",
+          ["second native crate in the same tree", "staged into the Worker by package-native-lib.sh"], TEAL, tsize=14, lh=17)
+    y = ly + 162
+
+    # ---- 3. lifecycle --------------------------------------------------------
+    y = phead(body, y, "3", "Statement lifecycle — one SELECT",
+              "Every hop below is wired in the production assembly; the canonical v2 descriptor hash "
+              "and execution epoch must match on both sides.")
+    steps = [
+        ("1 · Submit", ["client-http · PangrovaRestClient", "POST /v1/sql-sessions → /v1/query/submit"], BLUE, "HTTP :8080"),
+        ("2 · Session and state", ["QueryManager · QueryStateMachine", "durable journal via QueryStateJournalFactory"], VIOLET, None),
+        ("3 · Authorize", ["security-access · DynamicRbacAccessControl", "row policy + mask compiled into the plan"], VIOLET, None),
+        ("4 · Plan", ["SqlCompiler · PangrovaPlanner (Calcite)", "statistics · cost · rules · dynamic filters"], VIOLET, None),
+        ("5 · Canonical task", ["protocol v2 TaskRequest + Substrait", "SubmitTaskRequest · application/x-protobuf"], "#1E1B4B", None),
+        ("6 · Admit", ["ClusterAdmissionController · TenantQuota", "FairScheduler · StageScheduler · event loop"], VIOLET, None),
+        ("7 · Place and dispatch", ["QueryPlacementFactory · WorkerSelection", "RemoteTaskDispatcher → POST /v1/task"], VIOLET, "HTTP :8081"),
+        ("8 · Worker accept", ["TaskResource → TaskManager", "submitValidatedTask · admission lease"], AMBER, None),
+        ("9 · JNI handoff", ["NativeRuntime.nativeCreateTaskExecutor", "JniEntryPoints.cpp · RuntimeInitializer"], AMBER, None),
+        ("10 · Velox execution", ["plan → drivers → vectorized operators", "scan · join · agg · ANN/BM25 · write"], AMBER, None),
+        ("11 · Exchange", ["Arrow Flight native shuffle", "or gRPC → shuffle service (REMOTE)"], AMBER, None),
+        ("12 · Result and commit", ["NativeResultServer streams to client", "one fenced finishDistributedWrite() commit"], TEAL, None),
+    ]
+    sw, sgap = 460, 20
+    for i, (title, subs, accent, chip) in enumerate(steps):
+        sx = MX + 8 + (i % 4) * (sw + sgap)
+        sy2 = y + (i // 4) * 116
+        ptile(body, sx, sy2, sw, 104, title, subs, accent, badge=chip, tsize=14.5, lh=18)
+        if i % 4 < 3:
+            pline(body, sx + sw, sy2 + 52, sx + sw + sgap, sy2 + 52, accent)
+        if i % 4 == 3 and i < 11:
+            ppoly(body, [(sx + sw / 2, sy2 + 104), (sx + sw / 2, sy2 + 112),
+                         (MX + 8 + sw / 2, sy2 + 112), (MX + 8 + sw / 2, sy2 + 116)], VIOLET)
+    y += 3 * 116 + 8
+
+    pband(body, MX, y, CWD, 250, "DML ROUTING — planner → v2 task → Worker/Native", VIOLET, "#FBFAFF",
+          sub="PlanExecutionFactory.executeDml() is the single relational path; the Coordinator never executes rows.")
+    routing = [
+        ("SELECT", "native scan / filter / project through stage and task dispatch"),
+        ("INSERT VALUES · static OVERWRITE", "native typed ValuesRel → Worker write → fenced Coordinator commit"),
+        ("INSERT SELECT", "native read → Worker write → fenced Coordinator commit"),
+        ("DELETE · DELETE WHERE", "native protected mutation predicate → surviving rows → fenced overwrite"),
+        ("UPDATE · MERGE", "NativeDmlCompileFunction distributed transform → atomic commit"),
+        ("DDL", "Java metadata API (DdlExecutor) — no native path exists"),
+    ]
+    ry = y + 68
+    for i, (op, path) in enumerate(routing):
+        body.append(f'<text x="{MX + 24}" y="{ry + i * 27}" font-size="13.5" font-weight="700" '
+                    f'fill="{PN}">{esc(op)}</text>')
+        body.append(f'<text x="{MX + 470}" y="{ry + i * 27}" font-size="13.5" fill="{PS}">{esc(path)}</text>')
+    y += 268
+
+    # ---- 4. native + wiring status ------------------------------------------
+    y = phead(body, y, "4", "Native runtime and wiring status",
+              "Native code never imports Java-side services; the Worker JVM supplies lifecycle, "
+              "policy, secrets, and governed provider networking.")
+    pband(body, MX, y, 1000, 372, "NATIVE TARGETS — pangrova-worker-native/src", AMBER, "#FFFCF6")
+    targets = [
+        ("jni/", "entry points, reference ownership, runtime init"),
+        ("command/", "typed command dispatch, handles, Flight services"),
+        ("engine/", "Velox plan/executor/shuffle/memory/columnar/result/write"),
+        ("capabilities/", "capability catalog, function registry, artifacts"),
+        ("indexing/", "bloom/hint pruning, BM25, retrieval fusion"),
+        ("vector/", "distance fns, HNSW · IVF-PQ · DiskANN"),
+        ("udf/", "native UDF registry, JVM scalar callbacks"),
+        ("lance/", "Lance batch reader/writer over lance-ffi"),
+        ("spatial/", "spatial functions (absent from the rules table)"),
+    ]
+    ty2 = y + 62
+    for name, desc in targets:
+        body.append(f'<text x="{MX + 26}" y="{ty2}" font-size="13.5" font-weight="700" fill="{AMBER}">{esc(name)}</text>')
+        body.append(f'<text x="{MX + 190}" y="{ty2}" font-size="13.5" fill="{PS}">{esc(desc)}</text>')
+        ty2 += 24
+    prow(body, MX + 24, ty2 + 4, MX + 980,
+         ["Velox v2026.04.17.00", "Arrow + Parquet", "Arrow Flight", "protobuf",
+          "OpenTelemetry C++ 1.17.0", "CRoaring 4.1.7", "simdjson 4.1.0", "OpenSSL 3"], AMBER)
+
+    pband(body, 1090, y, 910, 178, "JAVA / NATIVE DATA CONTRACT", "#0F172A", "#F8FAFC")
+    ptile(body, 1098, y + 58, 894, 112, "Ownership and copy cost", [
+        "Velox vectors are the only task-local representation; Arrow is interop + wire.",
+        "Buffers share only at explicit ownership boundaries.",
+        "IPC encoding, compression, TLS, and network transfer are not zero-copy.",
+        "Measured copy bytes/CPU per boundary are required before any speed claim.",
+    ], "#0F172A", tsize=14, lh=19)
+
+    pband(body, 1090, y + 194, 910, 204, "WIRING STATUS — verify before advertising", ROSE, "#FFF7F8")
+    ptile(body, 1098, y + 252, 894, 136, "Config that does not mean what it looks like", [
+        "indexing: shipped, but enabled=false in the sample Coordinator config.",
+        "AI embedding feature flag is a literal false in PangrovaCoordinatorMain.",
+        "coordinator.ha.enabled and ha.ddl-leader-routing are not read by bootstrap.",
+        "operations DDL/DR/scaling/upgrade/diagnostics have no production call sites.",
+        "observability and authorization are directly constructed, not ServiceLoader.",
+    ], ROSE, tsize=14, lh=19)
+    y += 418
+
+    pband(body, MX, y, CWD, 118, "HOW TO READ THIS MAP", "#0F172A", "#F8FAFC")
+    legend_items = [
+        (BLUE, "client / ingress"), (VIOLET, "control plane (Java)"), (AMBER, "data plane (Native)"),
+        (TEAL, "durable state / providers"), ("#1E1B4B", "protocol + assembly"), (ROSE, "gap or optional path"),
+    ]
+    lx = MX + 24
+    for color, label in legend_items:
+        body.append(f'<line x1="{lx}" y1="{y + 66}" x2="{lx + 26}" y2="{y + 66}" stroke="{color}" stroke-width="3.4"/>')
+        body.append(f'<text x="{lx + 34}" y="{y + 70}" font-size="13" font-weight="600" fill="{PN}">{esc(label)}</text>')
+        lx += 34 + len(label) * 7.1 + 46
+    body.append(f'<text x="{MX + 24}" y="{y + 98}" font-size="12" fill="{PS}">'
+                f'Solid border = wired in production assembly. Dashed = optional provider or target. '
+                f'Sources: .pangrova/modules.yaml, pangrova-server mains, protocol/v2, '
+                f'pangrova-worker-native/CMakeLists.txt, etc/*.yml.</text>')
+    height = y + 138
+
+    lines = svg_open(height, "Pangrova system panorama",
+                     "Runtime processes, Maven module layering, statement lifecycle, "
+                     "native targets, and external state ownership on one canvas.", width=PW)
+    lines.extend(body)
+    lines.extend(svg_close())
+    OUT.joinpath("system-panorama.svg").write_text("\n".join(lines), encoding="utf-8")
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "panorama":
+        OUT.mkdir(parents=True, exist_ok=True)
+        system_panorama()
+        print("generated", OUT / "system-panorama.svg")
+    else:
+        main()

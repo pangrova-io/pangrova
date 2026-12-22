@@ -3,7 +3,7 @@ package org.pangrova.shuffle.pangrova.client;
 import java.util.Arrays;
 import java.util.Objects;
 
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.ShufflePartitionPublication;
 import org.pangrova.shuffle.api.identity.ExchangeChannelContext;
 

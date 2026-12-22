@@ -1,8 +1,8 @@
 package org.pangrova.client.http;
 
-import org.pangrova.client.http.enums.CatalogFileStorage;
-import org.pangrova.client.http.enums.CatalogVolumeType;
-import org.pangrova.client.http.enums.CatalogStageType;
+import org.pangrova.client.http.catalog.enums.CatalogFileStorage;
+import org.pangrova.client.http.catalog.enums.CatalogVolumeType;
+import org.pangrova.client.http.catalog.enums.CatalogStageType;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.flight.FlightServer;
@@ -74,9 +74,10 @@ class CatalogMetadataClientFlightTest {
             assertThat(read(metadata.listColumns(TABLE, "m%", TIMEOUT))).containsExactly(
                     new CatalogMetadataClient.ColumnDescription("media", "STRUCT"));
             assertThat(read(metadata.describeTableExtended(TABLE, TIMEOUT))).containsExactly(
-                    new CatalogMetadataClient.ExtendedColumnDescription("id", "BIGINT", null),
+                    new CatalogMetadataClient.ExtendedColumnDescription("id", "BIGINT", null, "42"),
                     new CatalogMetadataClient.ExtendedColumnDescription("media", "STRUCT",
-                            CatalogFileStorage.MANAGED));
+                            CatalogFileStorage.MANAGED, null),
+                    new CatalogMetadataClient.ExtendedColumnDescription("label", "VARCHAR", null, ""));
             assertThat(read(metadata.describeCatalog("lake", TIMEOUT))).containsExactly(
                     new CatalogMetadataClient.CatalogDescription("lake", "ICEBERG", "iceberg", "ACTIVE", 3));
             assertThat(fixture.sql).containsExactly("SHOW CATALOGS", "SHOW SCHEMAS IN \"lake\"",
@@ -230,12 +231,14 @@ class CatalogMetadataClientFlightTest {
             var description = read(metadata.describeStream("orders-stream", TIMEOUT)).get(0);
             assertThat(description.columns()).extracting(column -> column.name()).containsExactly(
                     "stream_name", "tenant_id", "state", "target_table", "source_format", "created_at",
-                    "source_provider", "updated_at");
+                    "source_provider", "updated_at", "target_kind", "event_worker_capacity");
             assertThat(description.value("source_provider")).isEqualTo("kafka");
             assertThat(description.value("updated_at")).isEqualTo("2026-12-01T00:01:00Z");
+            assertThat(description.value("target_kind")).isEqualTo("EVENT_TABLE");
+            assertThat(description.value("event_worker_capacity")).isEqualTo("INACTIVE");
             fixture.emptyStreams = true;
             try (var empty = metadata.describeStream("orders-stream", TIMEOUT)) {
-                assertThat(empty.columns()).hasSize(8);
+                assertThat(empty.columns()).hasSize(10);
                 assertThat(empty.next()).isFalse();
                 assertThat(empty.awaitDrained().drained()).isTrue();
             }
@@ -350,7 +353,7 @@ class CatalogMetadataClientFlightTest {
             fixture.wrongSchema = true;
             assertThatThrownBy(() -> client.catalogMetadata().listCatalogs(TIMEOUT))
                     .isInstanceOfSatisfying(PangrovaClientException.class,
-                            failure -> assertThat(failure.errorCode()).isEqualTo("INVALID_CATALOG_METADATA"));
+                            failure -> assertThat(failure.errorCode()).isEqualTo("INVALID_CATALOG_METADATA_RESPONSE"));
             assertThat(fixture.cancellations).hasValue(1);
         }
     }
@@ -480,9 +483,10 @@ class CatalogMetadataClientFlightTest {
                 case "DESCRIBE TABLE \"lake\".\"raw\".\"items\"" -> new Data(List.of("column_name", "data_type"),
                         List.of(List.of("id", "BIGINT"), List.of("media", "STRUCT")));
                 case "DESCRIBE TABLE \"lake\".\"raw\".\"items\" EXTENDED" ->
-                        new Data(List.of("column_name", "data_type", "file_storage"),
-                                List.of(java.util.Arrays.asList("id", "BIGINT", null),
-                                        List.of("media", "STRUCT", "MANAGED")));
+                        new Data(List.of("column_name", "data_type", "file_storage", "write_default"),
+                                List.of(java.util.Arrays.asList("id", "BIGINT", null, "42"),
+                                        java.util.Arrays.asList("media", "STRUCT", "MANAGED", null),
+                                        java.util.Arrays.asList("label", "VARCHAR", null, "")));
                 case "SHOW VIEWS FROM \"lake\".\"raw\"" -> names("view_name", "summary");
                 case "SHOW STAGES IN \"lake\".\"raw\"" -> stages(false);
                 case "SHOW VOLUMES FROM \"lake\".\"raw\"" -> volumes(false);
@@ -522,8 +526,8 @@ class CatalogMetadataClientFlightTest {
             var row = new ArrayList<Object>(List.of("orders-stream", "tenant-a", "SUSPENDED", "lake.raw.orders",
                     "debezium-json", "2026-12-01T00:00:00Z"));
             if (describe) {
-                columns.addAll(List.of("source_provider", "updated_at"));
-                row.addAll(List.of("kafka", "2026-12-01T00:01:00Z"));
+                columns.addAll(List.of("source_provider", "updated_at", "target_kind", "event_worker_capacity"));
+                row.addAll(List.of("kafka", "2026-12-01T00:01:00Z", "EVENT_TABLE", "INACTIVE"));
             }
             return new Data(columns, emptyStreams ? List.of() : List.of(row));
         }

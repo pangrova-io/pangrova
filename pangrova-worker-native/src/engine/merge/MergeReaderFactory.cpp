@@ -29,12 +29,9 @@ std::string toLower(const std::string& s) {
 std::unique_ptr<MergeReader> MergeReaderFactory::create(
     const split::PaimonConfig& config,
     const facebook::velox::RowTypePtr& output_type) {
-  // COW / read-optimized: no merge needed.
+  // The SDK split decides whether the cohort is already deduplicated. A
+  // DV-enabled table may still include uncompacted Level-0 updates.
   if (!config.needs_merge) {
-    return nullptr;
-  }
-  // MOW mode with deletion vectors: data already deduplicated at write time.
-  if (config.deletion_vectors_enabled) {
     return nullptr;
   }
 

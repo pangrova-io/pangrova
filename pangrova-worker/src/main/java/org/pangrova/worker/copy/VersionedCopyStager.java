@@ -1,6 +1,5 @@
 package org.pangrova.worker.copy;
 
-import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -18,6 +17,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
+import org.pangrova.filesystem.api.blob.enums.ManagedPublicationPresence;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.exception.PangrovaException;
@@ -26,11 +26,12 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.protocol.v2.ErrorClass;
+import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.worker.exception.CopyPreparationHaltedException;
 
 /**
@@ -40,7 +41,7 @@ import org.pangrova.worker.exception.CopyPreparationHaltedException;
 final class VersionedCopyStager {
 
     private static final int BUFFER_BYTES = 64 * 1024;
-    private static final long MANAGED_RANGE_BYTES = 8L * 1024 * 1024;
+    private static final long MANAGED_RANGE_BYTES = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
     private static final Duration MAX_STAGE_WALL_TIME = Duration.ofMinutes(10);
 
     private final ManagedBlobStorage managedStorage;
@@ -428,26 +429,18 @@ final class VersionedCopyStager {
     /** Each provider request and draft write is charged once; no whole-object heap buffer. */
     private static String downloadRevision(ObjectStoreAccessor source, ObjectLocation location,
             ExactObjectRevision revision, Path draft, long deadline, CopyPreparation budget) throws IOException {
-        MessageDigest digest = Sha256Digests.sha256();
         try (FileChannel channel = FileChannel.open(draft, StandardOpenOption.WRITE,
                 StandardOpenOption.TRUNCATE_EXISTING);
                 OutputStream output = Channels.newOutputStream(channel)) {
-            long size = revision.sizeBytes();
-            for (long offset = 0; offset < size;) {
-                requireWithinDeadline(deadline);
-                budget.checkpoint();
-                long length = Math.min(MANAGED_RANGE_BYTES, size - offset);
-                budget.reserveRead(length);
-                try (InputStream input = source.openRevisionRange(location, revision, offset, length)) {
-                    if (transfer(input, output, digest, length, deadline, budget::checkpoint,
-                            budget::reserveDraft) != length) throw new IOException("COPY source range truncated");
-                }
-                offset += length;
-            }
+            String checksum = ExactObjectRangeTransfer.streamRevisionTo(source, location, revision,
+                    MANAGED_RANGE_BYTES, output, budget::reserveRead, budget::reserveDraft, () -> {
+                        requireWithinDeadline(deadline);
+                        budget.checkpoint();
+                    });
             output.flush();
             channel.force(true);
+            return checksum;
         }
-        return HexFormat.of().formatHex(digest.digest());
     }
 
     private void verifyManagedStageObject(BlobObjectId object, long deadline, CopyPreparation budget)

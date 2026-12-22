@@ -26,6 +26,7 @@ struct FilteredArtifactRetrievalConfig {
   std::shared_ptr<resource::TaskObjectReadBudget> read_budget;
   std::vector<split::SplitConfig> splits;
   std::shared_ptr<const facebook::velox::core::TableScanNode> hydration_scan;
+  std::string index_read_storage;
 };
 
 /** One live Task collects SQL eligibility, searches and hydrates physical rows. */

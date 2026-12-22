@@ -68,5 +68,35 @@ TEST(ScopedVersionReadLeaseTest, RetainedMemberUsesOneOriginalTaskOwnerForStatAn
   EXPECT_EQ(budget->activeReads(), 0);
 }
 
+TEST(ScopedVersionReadLeaseTest, SequentialLeasesShareOriginalBudgetWithoutStoppingTheirOwner) {
+  constexpr auto until = StorageReadLease::Deadline::max();
+  auto budget = std::make_shared<TaskObjectReadBudget>(1024, "original-tenant");
+  auto descriptor = std::make_shared<StorageReadLease>(budget, until, 1, 1024);
+  {
+    auto read = descriptor->admit(256, until);
+    ASSERT_EQ(read.status(), RangeStatus::OK);
+    read.startCall();
+    read.completeCall(256);
+  }
+  descriptor->revokeAndDrain();
+  EXPECT_FALSE(budget->stopped());
+  EXPECT_EQ(descriptor->admit(1, until).status(), RangeStatus::REVOKED);
+
+  auto payload = std::make_shared<StorageReadLease>(budget, until, 1, 1024);
+  {
+    auto read = payload->admit(768, until);
+    ASSERT_EQ(read.status(), RangeStatus::OK);
+    read.startCall();
+    read.completeCall(768);
+  }
+  EXPECT_EQ(payload->admit(1, until).status(), RangeStatus::BUDGET_EXHAUSTED);
+  budget->requestCancel();
+  EXPECT_EQ(payload->admit(0, until).status(), RangeStatus::REVOKED);
+  payload->revokeAndDrain();
+  budget->stopAndDrain();
+  EXPECT_EQ(budget->requestedBytes(), 1024);
+  EXPECT_EQ(budget->activeReads(), 0);
+}
+
 }  // namespace
 }  // namespace pangrova::resource::test

@@ -96,7 +96,7 @@ class TaskResourceEpochFenceTest {
 
     private static Response seal(TaskResource resource, ActualNativeTaskFixture runtime, long epoch) {
         var exact =
-                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(
                         runtime.bindWorker(request(epoch).taskRequest()));
         return resource.cancelTask(exact.getAttempt().getTaskId(), exact.toByteArray());
     }

@@ -2,7 +2,7 @@ package org.pangrova.worker.task;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.WorkerTerminalTaskReports;
+import org.pangrova.protocol.catalog.WorkerTerminalTaskReports;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.ExecutionDrainState;
@@ -145,7 +145,13 @@ class TaskTerminalEvidenceContractTest {
         info.stageExecutorReleaseReceipt(wrong.toByteArray());
         assertThatThrownBy(() -> releaser.releaseExecutorIfNeeded(info))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("JVM completion authority");
-        assertThat(info.executorHandle()).isEqualTo(retiredHandle);
+        assertThat(info.executorHandle()).isZero();
+        assertThat(info.stagedExecutorReleaseReceipt()).isEqualTo(wrong.toByteArray());
+        assertThatThrownBy(() -> releaser.releaseExecutorIfNeeded(info))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("JVM completion authority");
+        assertThat(info.stagedExecutorReleaseReceipt()).isEqualTo(wrong.toByteArray());
+        // Supply the matching receipt in this protocol fixture. A retry must reconcile the
+        // staged evidence without attempting another release of the retired executor.
         info.stageExecutorReleaseReceipt(receipt.toByteArray());
         releaser.releaseExecutorIfNeeded(info);
         assertThat(info.executorHandle()).isZero();

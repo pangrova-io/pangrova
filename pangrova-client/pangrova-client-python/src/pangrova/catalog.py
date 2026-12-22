@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from struct import calcsize
 from sys import getsizeof
 from time import monotonic
-from typing import Generic, TypeVar
+from typing import Generic, Literal, TypedDict, TypeVar
 
 from .errors import PangrovaError, _close_preserving
 
@@ -15,6 +15,15 @@ MAX_SCHEMA_NAMES = 4096
 MAX_SCHEMA_BYTES = 16 * 1024 * 1024
 MAX_COLLECTION_ROWS = 100_000
 MAX_COLLECTION_BYTES = 64 * 1024 * 1024
+
+
+class ExtendedColumnDescription(TypedDict):
+    """Selected column FILE ownership and textual write default; absent values are None."""
+
+    column_name: str
+    data_type: str
+    file_storage: Literal["MANAGED", "EXTERNAL"] | None
+    write_default: str | None
 
 
 @dataclass(frozen=True)

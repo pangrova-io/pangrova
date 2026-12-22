@@ -1,28 +1,25 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.common.net.BoundedHttpBodySubscriber;
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 
-import java.io.ByteArrayOutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Flow;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -98,7 +95,7 @@ public final class NativeDatasetControlClient implements AutoCloseable {
         }
         CompletableFuture<HttpResponse<byte[]>> future;
         try {
-            future = client.sendAsync(request, ignored -> new BoundedResponse());
+            future = client.sendAsync(request, ignored -> new BoundedHttpBodySubscriber(MAX_RESPONSE_BYTES));
         } catch (RejectedExecutionException failure) {
             throw new NativeDatasetControlRpcException("Native metadata RPC handoff was interrupted", failure);
         }
@@ -165,49 +162,5 @@ public final class NativeDatasetControlClient implements AutoCloseable {
         }
         pending.forEach(request -> request.cancel(true));
         executor.shutdownNow();
-    }
-
-    /** Caps memory before copying each received buffer; transport cancellation terminates the body. */
-    static final class BoundedResponse implements HttpResponse.BodySubscriber<byte[]> {
-
-        private final CompletableFuture<byte[]> result = new CompletableFuture<>();
-        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        private Flow.Subscription subscription;
-
-        @Override
-        public CompletionStage<byte[]> getBody() {
-            return result;
-        }
-
-        @Override
-        public void onSubscribe(Flow.Subscription value) {
-            subscription = value;
-            value.request(1);
-        }
-
-        @Override
-        public void onNext(List<ByteBuffer> buffers) {
-            for (ByteBuffer buffer : buffers) {
-                if (buffer.remaining() > MAX_RESPONSE_BYTES - bytes.size()) {
-                    subscription.cancel();
-                    result.completeExceptionally(new IllegalArgumentException("Metadata response exceeds hard limit"));
-                    return;
-                }
-                byte[] chunk = new byte[buffer.remaining()];
-                buffer.get(chunk);
-                bytes.writeBytes(chunk);
-            }
-            subscription.request(1);
-        }
-
-        @Override
-        public void onError(Throwable error) {
-            result.completeExceptionally(error);
-        }
-
-        @Override
-        public void onComplete() {
-            result.complete(bytes.toByteArray());
-        }
     }
 }

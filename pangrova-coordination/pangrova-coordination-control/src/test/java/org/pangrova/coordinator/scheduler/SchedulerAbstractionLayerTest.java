@@ -16,7 +16,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
 
-import org.pangrova.scheduler.admission.FairScheduler;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,7 +54,6 @@ class SchedulerAbstractionLayerTest {
         Set<String> expectedAdapters = Set.of(
                 "TaskDispatcher.java",
                 "RemoteTaskDispatcher.java",
-                "SchedulerCancelResult.java",
                 "WorkerTaskControlClient.java");
 
         assertThat(rootFiles)
@@ -88,8 +86,7 @@ class SchedulerAbstractionLayerTest {
     void strategySubPackage_containsOnlyStrategyFiles() throws IOException {
         List<String> strategyFiles = listJavaFileNames(STRATEGY_PKG);
 
-        // FairScheduler moved to pangrova-scheduler (admission); the coordinator
-        // no longer hosts pluggable scheduling strategies.
+        // The coordinator no longer hosts pluggable scheduling strategies.
         assertThat(strategyFiles)
                 .as("coordinator scheduler/strategy/ should be empty after the scheduler extraction")
                 .isEmpty();
@@ -125,12 +122,6 @@ class SchedulerAbstractionLayerTest {
         assertThat(TaskDispatcher.class.isAssignableFrom(RemoteTaskDispatcher.class))
                 .as("RemoteTaskDispatcher should implement TaskDispatcher")
                 .isTrue();
-    }
-
-    @Test
-    void strategyClasses_areIndependentOfDispatchContract() {
-        // Strategy classes should not implement TaskDispatcher — they are a different concern
-        assertThat(TaskDispatcher.class.isAssignableFrom(FairScheduler.class)).isFalse();
     }
 
     @Test

@@ -22,8 +22,9 @@
 #include "engine/compat/NativeFeatureDetection.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/TrainingReadOperator.h"
+#include "lance/LanceRetainedBlobResultOperator.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "engine/executor/NativeUnsupportedFeatureException.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
@@ -149,6 +150,14 @@ VeloxPlanConverter::convertExtensionLeafRel(
         physicalRowType(convertNamedStruct(detail.output_schema())),
         training_read_context_);
   }
+  if (envelope.has_retained_blob_read()) {
+    if (!retained_blob_context_ || ext_rel.has_common()) {
+      throw std::runtime_error("Retained Blob read requires its independently admitted direct result task");
+    }
+    const auto& detail = envelope.retained_blob_read();
+    return std::make_shared<lance::LanceRetainedBlobResultNode>(detail,
+        physicalRowType(convertNamedStruct(detail.output_schema())), retained_blob_context_);
+  }
   if (!envelope.has_exchange_input()) {
     throw std::runtime_error(
         "VeloxPlanConverter: unsupported typed extension leaf detail: " +
@@ -174,12 +183,6 @@ VeloxPlanConverter::convertExtensionSingleRel(
   pangrova::protocol::v2::RelationDetailEnvelope envelope;
   const bool has_typed_detail =
       ext_rel.has_detail() && ext_rel.detail().UnpackTo(&envelope);
-  if (has_typed_detail && envelope.has_table_function() &&
-      envelope.table_function().invocation().capability().capability_id() ==
-          pangrova::capability::generated::pangrova_table_generate_series.id) {
-    throw std::runtime_error(
-        "GENERATE_SERIES lateral input is not a declared SQL capability");
-  }
   const std::vector<split::SplitConfig>* effective_splits = &splits;
   bool has_retrieval_override = false;
   if (has_typed_detail && envelope.has_retrieval_source()) {
@@ -260,6 +263,9 @@ VeloxPlanConverter::convertExtensionSingleRel(
     if (envelope.has_table_function()) {
       const auto& capability_id =
           envelope.table_function().invocation().capability().capability_id();
+      if (capability_id == pangrova::capability::generated::pangrova_table_generate_series.id) {
+        return convertTableFunctionDetail(envelope.table_function(), input);
+      }
       if (capability_id ==
           pangrova::capability::generated::pangrova_table_unnest.id) {
         return convertUnnest(envelope.table_function(), input);

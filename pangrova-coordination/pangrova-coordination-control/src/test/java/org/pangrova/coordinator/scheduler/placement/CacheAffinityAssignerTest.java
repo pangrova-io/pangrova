@@ -160,14 +160,6 @@ class CacheAffinityAssignerTest {
     }
 
     private static WorkerInfo buildWorker(String workerId) {
-        return new WorkerInfo(
-                workerId, "host-" + workerId, 8080, 8081, 0,
-                org.pangrova.scheduler.api.enums.HealthState.ACTIVE,
-                org.pangrova.common.enums.MemoryPressure.NONE,
-                0.0, 0, 1_000_000_000L,
-                Instant.now(), 1.0, "default", 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
+        return new WorkerInfo(workerId, "host-" + workerId, 8080, 8081, 0, org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE, 0.0, 0, 1_000_000_000L, Instant.now(), 1.0, "default", 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
     }
 }

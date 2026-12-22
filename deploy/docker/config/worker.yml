@@ -1,4 +1,6 @@
 # Docker Compose development profile. Production uses etc/worker.yml.
+connector:
+  plugin-directory: /opt/pangrova/lib/worker/plugins
 worker:
   id: "${HOSTNAME:-worker-0}"
   host: 0.0.0.0

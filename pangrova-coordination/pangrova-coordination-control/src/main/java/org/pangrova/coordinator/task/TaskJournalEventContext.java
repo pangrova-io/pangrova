@@ -46,6 +46,23 @@ public final class TaskJournalEventContext {
                 attempt.getExecutionOwner().getOwnerId());
     }
 
+    /** Freezes maintenance issuance under its original group attempt, not a second task-journal fact. */
+    public static JournalEventContext scheduled(org.pangrova.protocol.v2.TaskRequest request, long timestampMs) {
+        var attempt = request.getAttempt();
+        if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE) {
+            return create(attempt, 0L, timestampMs);
+        }
+        var work = org.pangrova.protocol.maintenance.CompactionStageCodec.decodeTask(request);
+        // Validate the same owner field used by ordinary scheduled events.
+        create(attempt, 0L, timestampMs);
+        if (!org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority
+                .taskId(work.attempt().attemptId()).equals(attempt.getTaskId())) {
+            throw new IllegalArgumentException("Compaction task identity differs from its group attempt");
+        }
+        return new JournalEventContext(work.attempt().attemptId(), timestampMs,
+                attempt.getExecutionOwner().getOwnerId());
+    }
+
     private static byte[] hash(TaskAttemptId attempt, long sequence) {
         var digest = Sha256Digests.sha256();
         digest.update(DOMAIN);

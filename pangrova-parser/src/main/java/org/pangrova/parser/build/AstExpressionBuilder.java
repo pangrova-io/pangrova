@@ -2,7 +2,7 @@ package org.pangrova.parser.build;
 
 import org.pangrova.parser.api.enums.NullOrdering;
 import org.pangrova.parser.api.enums.SortDirection;
-import org.pangrova.parser.api.enums.TruthValue;
+import org.pangrova.parser.api.ast.expression.enums.TruthValue;
 import org.pangrova.parser.api.enums.WindowFrameBoundType;
 import org.pangrova.parser.api.enums.WindowFrameType;
 import org.pangrova.parser.api.exception.ParseException;
@@ -12,6 +12,7 @@ import org.pangrova.parser.api.ast.expression.ArrayConstructor;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.parser.api.ast.expression.CaseExpression;
 import org.pangrova.parser.api.ast.expression.CastExpression;
+import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.pangrova.parser.api.ast.expression.ExistsExpression;
 import org.pangrova.parser.api.ast.expression.ExtractExpression;
 import org.pangrova.parser.api.ast.expression.FunctionCall;
@@ -42,7 +43,7 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.SortItem;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.api.ast.WindowSpec;
 
 /**
@@ -285,8 +286,23 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public Expression visitCastExpr(PangrovaSqlParser.CastExprContext ctx) {
         Expression operand = (Expression) visit(ctx.expression());
-        String targetType = ctx.castType().getText().toUpperCase(Locale.ROOT);
-        return new CastExpression(operand, targetType);
+        return new CastExpression(operand, castTarget(ctx.columnType()));
+    }
+
+    /**
+     * A cast writes an executable value, so only types that have a cast lowering are accepted as its target. The
+     * rejection points at the declaration instead of failing later inside the planner.
+     */
+    private DataTypeSpec castTarget(PangrovaSqlParser.ColumnTypeContext ctx) {
+        DataTypeSpec type = parent.visitColumnType(ctx);
+        if (type.supportsCast()) {
+            return type;
+        }
+        var token = ctx.getStart();
+        throw new ParseException(org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                "CAST to " + type.toCanonicalString() + " is not supported: the type can only be declared"
+                        + " for a column or produced by a function",
+                token.getLine(), token.getCharPositionInLine());
     }
 
     @Override
@@ -401,7 +417,7 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
         Optional<WindowSpec.WindowFrame> frame = iws.windowFrame() != null
                 ? Optional.of(visitWindowFrameNode(iws.windowFrame()))
                 : Optional.empty();
-        return new WindowSpec(partitionBy, orderBy, frame);
+        return new WindowSpec(Optional.empty(), partitionBy, orderBy, frame);
     }
 
     WindowSpec.WindowFrame visitWindowFrameNode(PangrovaSqlParser.WindowFrameContext ctx) {
@@ -413,7 +429,7 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
         if (ctx instanceof PangrovaSqlParser.RowsFrameContext rf) {
             return new WindowSpec.WindowFrame(WindowFrameType.ROWS,
                     visitFrameBoundNode(rf.frameBound()),
-                    new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW));
+                    new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW, Optional.empty()));
         }
         if (ctx instanceof PangrovaSqlParser.RangeBetweenFrameContext rangeBetween) {
             return new WindowSpec.WindowFrame(WindowFrameType.RANGE,
@@ -423,18 +439,18 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
         PangrovaSqlParser.RangeFrameContext rangeFrame = (PangrovaSqlParser.RangeFrameContext) ctx;
         return new WindowSpec.WindowFrame(WindowFrameType.RANGE,
                 visitFrameBoundNode(rangeFrame.frameBound()),
-                new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW));
+                new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW, Optional.empty()));
     }
 
     private WindowSpec.FrameBound visitFrameBoundNode(PangrovaSqlParser.FrameBoundContext ctx) {
         if (ctx instanceof PangrovaSqlParser.UnboundedPrecedingContext) {
-            return new WindowSpec.FrameBound(WindowFrameBoundType.UNBOUNDED_PRECEDING);
+            return new WindowSpec.FrameBound(WindowFrameBoundType.UNBOUNDED_PRECEDING, Optional.empty());
         }
         if (ctx instanceof PangrovaSqlParser.UnboundedFollowingContext) {
-            return new WindowSpec.FrameBound(WindowFrameBoundType.UNBOUNDED_FOLLOWING);
+            return new WindowSpec.FrameBound(WindowFrameBoundType.UNBOUNDED_FOLLOWING, Optional.empty());
         }
         if (ctx instanceof PangrovaSqlParser.CurrentRowContext) {
-            return new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW);
+            return new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW, Optional.empty());
         }
         if (ctx instanceof PangrovaSqlParser.ExprPrecedingContext ep) {
             Expression offset = (Expression) visit(ep.expression());
@@ -517,8 +533,30 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public Literal visitDateLiteral(PangrovaSqlParser.DateLiteralContext ctx) {
-        String raw = ctx.STRING_LITERAL().getText();
-        return Literal.ofDate(raw.substring(1, raw.length() - 1));
+        return temporalLiteral(ctx.STRING_LITERAL(), Literal::ofDate);
+    }
+
+    @Override
+    public Literal visitTimeLiteral(PangrovaSqlParser.TimeLiteralContext ctx) {
+        return temporalLiteral(ctx.STRING_LITERAL(), Literal::ofTime);
+    }
+
+    /**
+     * A temporal literal is only as valid as the typed value its AST node accepts, so rejected text is
+     * reported against the quoted token instead of surfacing later as an unlocated planner failure.
+     */
+    private Literal temporalLiteral(org.antlr.v4.runtime.tree.TerminalNode literal,
+            java.util.function.Function<String, Literal> factory) {
+        var token = literal.getSymbol();
+        String raw = token.getText();
+        try {
+            return factory.apply(raw.substring(1, raw.length() - 1));
+        } catch (IllegalArgumentException invalid) {
+            var location = new SourceLocation(token.getLine(), token.getCharPositionInLine(),
+                    token.getTokenIndex(), token.getTokenIndex());
+            throw new ParseException(org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                    invalid.getMessage(), location, invalid);
+        }
     }
 
     @Override
@@ -537,8 +575,7 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public Literal visitTimestampLiteral(PangrovaSqlParser.TimestampLiteralContext ctx) {
-        String raw = ctx.STRING_LITERAL().getText();
-        return Literal.ofTimestamp(raw.substring(1, raw.length() - 1));
+        return temporalLiteral(ctx.STRING_LITERAL(), Literal::ofTimestamp);
     }
 
     @Override
@@ -569,8 +606,7 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public Literal visitTimestampWithTimeZoneLiteral(PangrovaSqlParser.TimestampWithTimeZoneLiteralContext ctx) {
-        String raw = ctx.STRING_LITERAL().getText();
-        return Literal.ofTimestampWithTimeZone(raw.substring(1, raw.length() - 1));
+        return temporalLiteral(ctx.STRING_LITERAL(), Literal::ofTimestampWithTimeZone);
     }
 
     // ── EXTRACT / SUBSTRING ──

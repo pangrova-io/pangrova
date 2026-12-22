@@ -51,7 +51,7 @@ public final class CatalogTableDdl {
 
     /** Creates a table through its connector after verifying that the name is available. */
     public void createTable(MetadataSessionContext session, QualifiedTableRef tableRef, TableMetadata metadata) {
-        catalogRegistry.tableControl().registrations().requireCreatableName(tableRef.catalog(), tableRef.schema(),
+        catalogRegistry.tableControl().registrations().requireSdkTarget(tableRef.catalog(), tableRef.schema(),
                 tableRef.table());
         CatalogHandle catalogHandle = catalogRegistry.getCatalog(tableRef.catalog());
         ConnectorSession connSession = DefaultConnectorSession.fromSessionContext(

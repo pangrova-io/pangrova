@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -14,24 +15,96 @@ DOCKERFILE = ROOT / "deploy/docker/Dockerfile.native-build"
 ATOMIC_PATCH = "pangrova-worker-native/patches/velox-darwin-atomic-link.patch"
 
 
+def copy_source_exists(root: Path, source: str) -> bool:
+    path = root / source
+    if any(marker in path.name for marker in "*?["):
+        return any(candidate.exists() for candidate in path.parent.glob(path.name))
+    return path.exists()
+
+
 class DockerNativeBootstrapTest(unittest.TestCase):
     def setUp(self):
         # Treat multi-line RUN instructions as one and ignore comments.
         self.instructions = re.sub(r"\\\n\s*", " ", DOCKERFILE.read_text()).splitlines()
 
-    def test_ripgrep_is_installed_before_native_prerequisite_check(self):
-        first_bootstrap = next(i for i, line in enumerate(self.instructions)
-                               if line.startswith("RUN ") and "setup-native-build-env.sh" in line)
-        self.assertTrue(any(line.startswith("RUN ") and "apt-get install" in line
-                            and re.search(r"\bripgrep\b", line)
-                            for line in self.instructions[:first_bootstrap]),
-                        "the builder's first bootstrap calls check_prerequisites, which requires rg")
+    def test_local_copy_sources_exist(self):
+        copies = [shlex.split(line)[1:] for line in self.instructions
+                  if line.startswith("COPY ") and not line.startswith("COPY --from=")]
+        self.assertTrue(copies)
+        for copy in copies:
+            for source in copy[:-1]:
+                with self.subTest(source=source):
+                    self.assertTrue(copy_source_exists(ROOT, source), f"missing Docker build input: {source}")
+
+    def test_copy_source_patterns_require_an_existing_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertFalse(copy_source_exists(root, "velox-runtime-*.patch"))
+            (root / "velox-runtime-owned.patch").touch()
+            self.assertTrue(copy_source_exists(root, "velox-runtime-*.patch"))
+            self.assertTrue(copy_source_exists(root, "velox-runtime-owned.patch"))
+            self.assertFalse(copy_source_exists(root, "missing.patch"))
+            self.assertFalse(copy_source_exists(root, "velox-runtime-*.json"))
 
     def test_velox_atomic_patch_is_staged_before_velox_bootstrap(self):
         velox_bootstrap = next(i for i, line in enumerate(self.instructions)
                                if line.startswith("RUN ") and "PANGROVA_NATIVE_BUILD_PHASE=velox" in line)
         self.assertIn(f"COPY {ATOMIC_PATCH} /workspace/{ATOMIC_PATCH}",
                       self.instructions[:velox_bootstrap])
+
+    @staticmethod
+    def split_native_cache_inputs(instructions):
+        dependency = next(i for i, line in enumerate(instructions)
+                          if line.startswith("RUN ") and "SKIP_VELOX=1" in line)
+        system = next(i for i, line in enumerate(instructions)
+                      if line.startswith("RUN ") and "build-static-system-deps.sh" in line)
+        velox = next(i for i, line in enumerate(instructions)
+                     if line.startswith("RUN ") and "PANGROVA_NATIVE_BUILD_PHASE=velox" in line)
+        if not dependency < system < velox:
+            raise ValueError("Production Native build phases are out of dependency order")
+
+        def copied_sources(lines):
+            return {part for line in lines if line.startswith("COPY ") and not line.startswith("COPY --from=")
+                    for part in shlex.split(line)[1:-1]}
+
+        first_layers = copied_sources(instructions[:system])
+        velox_sources = copied_sources(instructions[system:velox])
+        contract_roots = ("pangrova-protocol/tools/function-contracts/",
+                          "pangrova-protocol/src/main/resources/function-contracts/")
+        if any(path.startswith(contract_roots) or "velox-runtime" in path for path in first_layers):
+            raise ValueError("Velox contract input leaks into the fixed dependency cache")
+        return first_layers, velox_sources
+
+    def test_production_foundation_cache_is_independent_of_velox_registry_changes(self):
+        foundation, velox = self.split_native_cache_inputs(self.instructions)
+        for path in (
+            "pangrova-worker-native/bin/setup-native-build-env.sh",
+            "pangrova-worker-native/cmake/dependency-checks/re2/",
+            "deploy/docker/build-static-system-deps.sh",
+            "pangrova-worker-native/jni_exported_symbols.map",
+        ):
+            self.assertIn(path, foundation)
+        for path in (
+            "pangrova-worker-native/bin/apply-velox-patches.sh",
+            "pangrova-worker-native/bin/record-function-provenance.sh",
+            "pangrova-worker-native/bin/materialize-velox-patch.py",
+            "pangrova-worker-native/patches/velox-runtime.json",
+            "pangrova-worker-native/patches/velox-runtime-*.patch",
+            "pangrova-worker-native/tools/function-contracts/FunctionGenerationIdentity.cpp",
+            "pangrova-protocol/tools/function-contracts/generate_execution_selection.py",
+            "pangrova-protocol/src/main/resources/function-contracts/execution-selection.json",
+        ):
+            self.assertIn(path, velox)
+            self.assertNotIn(path, foundation)
+
+    def test_premature_registry_copy_invalidates_the_foundation_cache(self):
+        for path in ("pangrova-worker-native/patches/velox-runtime-*.patch",
+                     "pangrova-protocol/src/main/resources/function-contracts/execution-selection.json"):
+            with self.subTest(path=path):
+                early = next(line for line in self.instructions if line.startswith("COPY ") and path in line)
+                mutated = [early, *(line for line in self.instructions if line != early)]
+                with self.assertRaisesRegex(ValueError, "leaks into the fixed dependency cache"):
+                    self.split_native_cache_inputs(mutated)
 
     def test_direct_and_container_builds_use_the_same_lz4_archive(self):
         container = " ".join(self.instructions)

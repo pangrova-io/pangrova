@@ -97,10 +97,10 @@ class DistributedScenarioTest {
         queryManager = nativeWorker.connectAsync(orchestrator, taskTracker, workerManager);
         var receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(queryManager,
                 taskTracker, workerManager, null, null, null, null, null, null,
-                orchestrator.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                orchestrator.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         coordinatorServer = new CoordinatorHttpServer(new java.net.InetSocketAddress("127.0.0.1", 0),
                 new org.pangrova.server.coordinator.http.CoordinatorHttpServerContext(
-                        receiver, queryManager, null, null, null, null, null, null));
+                        receiver, queryManager, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
         coordinatorServer.start();
         statusReporter = new RemoteTaskStatusReporter(
                 "http://127.0.0.1:" + coordinatorServer.getPort(), TestObservability.TRACING, TestObservability.METRICS, null);
@@ -305,7 +305,10 @@ class DistributedScenarioTest {
     }
 
     private QuerySubmissionResult submitTestQuery(String queryId) {
-        var session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "test-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "test-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return queryManager.submitQuery(queryId, "SELECT 1", session);
     }
 
@@ -390,10 +393,6 @@ class DistributedScenarioTest {
     }
 
     private static WorkerInfo routingSnapshot(WorkerInfo actual, double score, Instant heartbeat) {
-        return new WorkerInfo(actual.workerId(), actual.host(), actual.httpPort(), actual.transportPort(),
-                actual.resultServerPort(), actual.healthState(), actual.memoryPressure(), 1.0 - score,
-                actual.inFlightTaskCount(), ROUTING_MEMORY_BYTES, heartbeat, score, actual.resourcePoolId(),
-                actual.protocolVersion(), actual.rackId(), actual.dataLocality(), actual.cacheSummary(),
-                actual.capabilityInventory(), actual.workerExecutionIdentity());
+        return new WorkerInfo(actual.workerId(), actual.host(), actual.httpPort(), actual.transportPort(), actual.resultServerPort(), actual.healthState(), actual.memoryPressure(), 1.0 - score, actual.inFlightTaskCount(), ROUTING_MEMORY_BYTES, heartbeat, score, actual.resourcePoolId(), actual.protocolVersion(), actual.rackId(), actual.dataLocality(), actual.cacheSummary(), actual.capabilityInventory(), 0, actual.workerExecutionIdentity());
     }
 }

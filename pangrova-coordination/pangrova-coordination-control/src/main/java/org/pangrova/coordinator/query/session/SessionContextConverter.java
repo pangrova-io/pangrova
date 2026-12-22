@@ -54,7 +54,7 @@ public final class SessionContextConverter {
         props.keySet().removeIf(key -> key.startsWith(
                 org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.PROPERTY_PREFIX)
                 || key.startsWith(
-                        org.pangrova.planner.metadata.catalog.PlanningIncrementalSelectors.PROPERTY_PREFIX));
+                        org.pangrova.planner.incrementalquery.PlanningIncrementalSelectors.PROPERTY_PREFIX));
         props.put("queryId", ctx.queryId());
         if (bindResolvedTable) {
             props.put("catalog", catalog.orElseThrow());
@@ -71,14 +71,13 @@ public final class SessionContextConverter {
         }
         ConnectorSession session = new QueryConnectorSession(user, catalog, schema, props,
                 ctx.queryAuthority());
-        ConnectorSession pinned = ctx.sourceSnapshots().isEmpty()
-                ? session
+        if (!ctx.sourceIncrementalRanges().isEmpty()) {
+            session = org.pangrova.planner.incrementalquery.PlanningIncrementalSelectors.bind(
+                    session, ctx.sourceIncrementalRanges());
+        }
+        return ctx.sourceSnapshots().isEmpty() ? session
                 : org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.bind(
-                        session, ctx.sourceSnapshots());
-        return ctx.sourceIncrementalRanges().isEmpty()
-                ? pinned
-                : org.pangrova.planner.metadata.catalog.PlanningIncrementalSelectors.bind(
-                        pinned, ctx.sourceIncrementalRanges());
+                        session, ctx.sourceSnapshots(), ctx.sourceSelection().discoveries());
     }
 
     /**
@@ -108,7 +107,10 @@ public final class SessionContextConverter {
         spiSession.getCatalog().ifPresent(c -> props.putIfAbsent("catalog", c));
         spiSession.getSchema().ifPresent(s -> props.putIfAbsent("schema", s));
         props.putIfAbsent("user", spiSession.getUser());
-        return new QuerySession(queryId, props, null, null, java.util.Optional.empty(), traceContexts.capture());
+        return new QuerySession(queryId, props, null, null, java.util.Optional.empty(), traceContexts.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static String extractUser(QuerySession ctx) {

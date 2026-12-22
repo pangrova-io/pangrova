@@ -38,13 +38,11 @@ public final class WorkerShutdownSequence {
 
     /** Stops the heartbeat sender and its scheduler. */
     public static void stopHeartbeat(HeartbeatSender sender, ScheduledExecutorService executor) {
-        var steps = new WorkerCleanupSteps();
-        steps.attempt(
-                () -> {
-                    if (sender != null) sender.stop();
-                });
-        steps.attempt(() -> stopExecutor(executor));
-        steps.requireSuccess();
+        // An interrupted HTTP send can leave the Coordinator writing an ACK
+        // to a closed socket. Keep the HTTP client live until the callback exits.
+        if (sender != null) sender.stopScheduling();
+        stopExecutor(executor, false);
+        if (sender != null) sender.stop();
     }
 
     /** Drains running tasks before shutdown. */
@@ -114,18 +112,22 @@ public final class WorkerShutdownSequence {
 
     private static void stopMetrics(
             ScheduledExecutorService executor, NativeMetricsPublisher publisher) {
-        stopExecutor(executor);
+        stopExecutor(executor, true);
         if (publisher != null) {
             publisher.stop();
         }
     }
 
-    private static void stopExecutor(ScheduledExecutorService executor) {
+    private static void stopExecutor(ScheduledExecutorService executor, boolean interrupt) {
         if (executor == null) return;
         if (Thread.currentThread().isInterrupted()) {
             throw new IllegalStateException("Worker scheduler drain interrupted");
         }
-        executor.shutdownNow();
+        if (interrupt) {
+            executor.shutdownNow();
+        } else {
+            executor.shutdown();
+        }
         try {
             if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("Worker scheduler has not exited");

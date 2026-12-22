@@ -14,13 +14,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Real parser and trusted-session selector validation; no execution or ref-resolution stand-ins. */
 class TimeTravelExtractorTest {
     private static final QuerySession SESSION = new QuerySession(
-            "query", Map.of("catalog", "Catalog", "schema", "Schema"), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            "query", Map.of("catalog", "Catalog", "schema", "Schema"), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+            new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     @Test
     void sessionRouteUsesOnlyTheExactPhysicalTableAndExplicitVersionWins() {
         var routed = new QuerySession("query", Map.of("catalog", "Catalog", "schema", "Schema",
                 "branch.routing.catalog.schema.rows", "dev"), null, "tenant", java.util.Optional.empty(),
-                SESSION.traceContext());
+                SESSION.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var selected = TimeTravelExtractor.extract(
                 "SELECT a.id FROM rows a JOIN other.schema.rows b ON a.id = b.id", routed,
                 (catalog, schema, table, type, name) -> {
@@ -34,6 +40,20 @@ class TimeTravelExtractorTest {
                 .snapshotOverrides()).containsExactlyEntriesOf(Map.of("catalog.schema.rows", 12L));
         assertThat(TimeTravelExtractor.extract("WITH rows AS (SELECT 1 AS id) SELECT id FROM rows", routed, null)
                 .snapshotOverrides()).isEmpty();
+    }
+
+    @Test
+    void distinguishesExternalNamedReferencesFromExactNumericVersions() {
+        var table = new QualifiedTableName("Catalog", "Schema", "rows");
+        for (String selection : java.util.List.of("VERSION AS OF TAG 'pin'", "VERSION AS OF BRANCH 'work'")) {
+            var parsed = org.pangrova.parser.syntax.TimeTravelSqlClauses.extract(
+                    "SELECT id FROM Catalog.Schema.rows " + selection);
+            assertThat(TimeTravelExtractor.hasNamedSelection(parsed.references().get(0).table(), table, SESSION))
+                    .isTrue();
+        }
+        var exact = org.pangrova.parser.syntax.TimeTravelSqlClauses.extract(
+                "SELECT id FROM Catalog.Schema.rows FOR VERSION AS OF 12");
+        assertThat(TimeTravelExtractor.hasNamedSelection(exact.references().get(0).table(), table, SESSION)).isFalse();
     }
 
     @Test
@@ -59,7 +79,10 @@ class TimeTravelExtractorTest {
 
     @Test
     void rejectsMissingDefaultsAndNonpositiveOrNonliteralSnapshots() {
-        var noDefaults = new QuerySession("query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var noDefaults = new QuerySession("query", Map.of(), null, "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertThatThrownBy(() -> TimeTravelExtractor.extract("SELECT id FROM rows FOR VERSION AS OF 2", noDefaults, null))
                 .hasMessageContaining("default catalog");
         assertThatThrownBy(() -> TimeTravelExtractor.extract("SELECT id FROM rows FOR VERSION AS OF 0", SESSION, null))

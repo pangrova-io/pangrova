@@ -1,5 +1,7 @@
 package org.pangrova.connector.paimon;
 
+// behaviour: write.table-identity-fence
+
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;

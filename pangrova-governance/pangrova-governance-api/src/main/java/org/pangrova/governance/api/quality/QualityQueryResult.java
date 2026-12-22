@@ -1,5 +1,8 @@
 package org.pangrova.governance.api.quality;
 
+import org.pangrova.governance.api.lineage.SourceSnapshot;
+
+import java.util.Map;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -9,18 +12,21 @@ import java.util.List;
  *
  * @param totalRows  total number of rows evaluated
  * @param failedRows number of rows that violated the quality rule
+ * @param sources actual source revisions by canonical table key for versioned reads
  * @param failingSamples sample of failing rows (column values as strings), capped for memory safety
  */
 public record QualityQueryResult(
         long totalRows,
         long failedRows,
-        List<List<String>> failingSamples
+        List<List<String>> failingSamples,
+        Map<String, SourceSnapshot> sources
 ) {
 
     /** Maximum number of failing row samples to retain. */
     public static final int MAX_SAMPLES = 10;
 
     public QualityQueryResult {
+        sources = Map.copyOf(sources);
         if (totalRows < 0) {
             throw new IllegalArgumentException("totalRows must be non-negative");
         }

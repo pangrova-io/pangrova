@@ -26,4 +26,12 @@ public interface AllocationListener {
      * @param bytes byte count to release (positive)
      */
     void unreserve(long bytes);
+
+    /**
+     * Stops new grants while allowing outstanding releases. Invoked by JNI
+     * before retiring this listener. Never report zero for an uncertain release.
+     *
+     * @return committed and in-flight bytes still owned by this listener
+     */
+    long sealAndGetOutstandingBytes();
 }

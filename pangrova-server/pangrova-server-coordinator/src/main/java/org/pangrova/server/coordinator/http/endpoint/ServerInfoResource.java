@@ -5,7 +5,7 @@ import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
-import org.pangrova.protocol.rest.version.ServerInfo;
+import org.pangrova.common.client.metadata.ServerInfo;
 
 /**
  * JAX-RS resource exposing server version and API compatibility information.

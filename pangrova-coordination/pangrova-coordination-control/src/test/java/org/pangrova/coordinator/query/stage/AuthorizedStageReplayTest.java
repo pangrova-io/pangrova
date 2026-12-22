@@ -61,7 +61,10 @@ class AuthorizedStageReplayTest {
         var graph = graph();
         var dag = StageDAG.fromAuthorizedStageGraph(graph);
         var context = QueryExecutionScope.readOnly(new QuerySession("replay-query", Map.of(),
-                new UserIdentity("authenticated-owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                new UserIdentity("authenticated-owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
         var fetcher = new StageSplitFetcher(null, null);
         assertThatThrownBy(() -> new StageSplitFetcher(null, null).fetch(
                 dag.findStageNode(0), context.requireLiveSession(), context.snapshotOverrides(), null))

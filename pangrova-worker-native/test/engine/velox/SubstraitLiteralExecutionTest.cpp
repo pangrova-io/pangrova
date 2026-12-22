@@ -407,6 +407,54 @@ TEST_F(SubstraitLiteralExecutionTest, StructLiteralsUseTheSameNestedDecimalAndNu
   EXPECT_TRUE(elements->isNullAt(array->offsetAt(0) + 1));
 }
 
+TEST_F(SubstraitLiteralExecutionTest, FileRowCastsPreserveSizeAndNegativeMicroseconds) {
+  substrait::Expression row;
+  auto* fields = row.mutable_nested()->mutable_struct_();
+  const std::string uri = "pangrova-blob://exact/fixture-file";
+  const std::string checksum(64, 'a');
+  fields->add_fields()->mutable_literal()->set_string(uri);
+  fields->add_fields()->mutable_literal()->set_string("application/octet-stream");
+  fields->add_fields()->mutable_literal()->set_i32(15);
+  fields->add_fields()->mutable_literal()->set_string(checksum);
+  auto* time = fields->add_fields()->mutable_literal()->mutable_precision_timestamp();
+  time->set_precision(6);
+  time->set_value(-1);
+
+  substrait::Expression physical;
+  auto* cast = physical.mutable_cast();
+  cast->set_failure_behavior(substrait::Expression::Cast::FAILURE_BEHAVIOR_THROW_EXCEPTION);
+  cast->mutable_input()->CopyFrom(row);
+  auto* target = cast->mutable_type()->mutable_struct_();
+  target->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  target->add_types()->mutable_string()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  target->add_types()->mutable_string()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  target->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  target->add_types()->mutable_string()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  auto* timestamp = target->add_types()->mutable_precision_timestamp();
+  timestamp->set_precision(6);
+  timestamp->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+
+  auto plan = projection({physical});
+  auto* root = plan.mutable_relations(0)->mutable_root();
+  for (const auto* field : {"uri", "mime_type", "size", "checksum", "created_at"}) {
+    root->add_names(field);
+  }
+  auto output = execute(plan);
+  ASSERT_NE(output, nullptr);
+  ASSERT_EQ(output->size(), 1);
+  auto* file = output->childAt(0)->as<facebook::velox::RowVector>();
+  ASSERT_NE(file, nullptr);
+  ASSERT_EQ(file->childrenSize(), 5);
+  EXPECT_FALSE(file->isNullAt(0));
+  EXPECT_EQ(file->childAt(0)->asFlatVector<facebook::velox::StringView>()->valueAt(0).str(), uri);
+  EXPECT_EQ(file->childAt(1)->asFlatVector<facebook::velox::StringView>()->valueAt(0).str(),
+            "application/octet-stream");
+  EXPECT_EQ(file->childAt(2)->asFlatVector<int64_t>()->valueAt(0), 15);
+  EXPECT_EQ(file->childAt(3)->asFlatVector<facebook::velox::StringView>()->valueAt(0).str(), checksum);
+  EXPECT_EQ(file->childAt(4)->asFlatVector<facebook::velox::Timestamp>()->valueAt(0),
+            facebook::velox::Timestamp(-1, 999999000));
+}
+
 TEST_F(SubstraitLiteralExecutionTest, AllNullAndNestedTypedEmptyArrays) {
   Literal null_array;
   null_array.mutable_list()->add_values()->CopyFrom(nullLiteral(decimalType(10, 2)));

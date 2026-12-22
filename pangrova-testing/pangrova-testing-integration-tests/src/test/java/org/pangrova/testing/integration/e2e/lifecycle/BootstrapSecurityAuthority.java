@@ -21,7 +21,7 @@ import java.util.UUID;
 
 /** Real PostgreSQL schema and RSA/JWKS discovery authority; no auth bypass or fake Coordinator. */
 final class BootstrapSecurityAuthority implements AutoCloseable {
-    private final String schema = "worker_bootstrap_" + UUID.randomUUID().toString().replace("-", "");
+    private final String database = "worker_bootstrap_" + UUID.randomUUID().toString().replace("-", "");
     private final String secret = "bootstrap-" + UUID.randomUUID();
     private final Server issuer;
     private final String publicKeys;
@@ -40,7 +40,7 @@ final class BootstrapSecurityAuthority implements AutoCloseable {
         issuer.setHandler(new DiscoveryHandler());
         issuer.start();
         try {
-            executeSchemaSql("CREATE SCHEMA " + schema);
+            executeAdminSql("CREATE DATABASE " + database);
         } catch (Exception failure) {
             try { issuer.stop(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
             throw failure;
@@ -53,8 +53,8 @@ final class BootstrapSecurityAuthority implements AutoCloseable {
         return new CoordinatorBootstrapConfig(defaults.core(),
                 new CoordinatorBootstrapConfig.FeatureFlags(false, true, true, false, false, false, false, false),
                 defaults.query(), defaults.transport(), defaults.workerHealth(),
-                new CoordinatorBootstrapConfig.MetadataJdbcConfig(pg.getJdbcUrl()
-                        + (pg.getJdbcUrl().contains("?") ? "&" : "?") + "currentSchema=" + schema,
+                new CoordinatorBootstrapConfig.MetadataJdbcConfig(
+                        pg.getJdbcUrl().replaceFirst("/[^/?]+(?=\\?|$)", "/" + database),
                         pg.getUsername(), pg.getPassword()),
                 new CoordinatorBootstrapConfig.SecurityConfig(
                         "OAUTH2", secret,
@@ -64,7 +64,7 @@ final class BootstrapSecurityAuthority implements AutoCloseable {
     String secret() { return secret; }
     private String issuerUri() { return "http://127.0.0.1:" + issuer.getURI().getPort(); }
 
-    private void executeSchemaSql(String sql) throws Exception {
+    private void executeAdminSql(String sql) throws Exception {
         var pg = SharedTestContainers.POSTGRES;
         try (var connection = DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
              var statement = connection.createStatement()) {
@@ -81,7 +81,7 @@ final class BootstrapSecurityAuthority implements AutoCloseable {
     public void close() throws Exception {
         Exception failure = null;
         try { issuer.stop(); } catch (Exception cleanup) { failure = cleanup; }
-        try { executeSchemaSql("DROP SCHEMA " + schema + " CASCADE"); }
+        try { executeAdminSql("DROP DATABASE " + database + " WITH (FORCE)"); }
         catch (Exception cleanup) {
             if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
         }

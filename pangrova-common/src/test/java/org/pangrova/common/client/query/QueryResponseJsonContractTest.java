@@ -27,7 +27,7 @@ class QueryResponseJsonContractTest {
     void queryStatusResponse_fullFields_producesExpectedJsonStructure() throws Exception {
         ErrorDetail error = new ErrorDetail("QUERY_TIMEOUT", "TIMEOUT", "Query timed out");
         ResultEndpoint endpoint = new ResultEndpoint("host1", 9090, "ticket-abc", "grpc");
-        QueryStats stats = new QueryStats(1500L, 200L, 42L);
+        QueryStats stats = new QueryStats(1500L, 200L, 42L, 7L, 7L);
         QueryStatusResponse response = new QueryStatusResponse(
                 "q-123", "FAILED", error, stats, ResultDisposition.STREAM, endpoint, 17L, false, null);
 
@@ -69,6 +69,26 @@ class QueryResponseJsonContractTest {
         assertThat(epNode.get("port").asInt()).isEqualTo(9090);
         assertThat(epNode.get("ticket").asText()).isEqualTo("ticket-abc");
         assertThat(epNode.get("protocol").asText()).isEqualTo("grpc");
+    }
+
+    @Test
+    void unprovableCountersAreNullRatherThanZero() throws Exception {
+        QueryStats provenEmptyInsert = new QueryStats(10L, 1L, 0L, 0L, 0L);
+        JsonNode proven = MAPPER.valueToTree(provenEmptyInsert);
+        assertThat(proven.get("rows_written").isNumber()).as("a proven empty write is zero").isTrue();
+        assertThat(proven.get("affected_rows").longValue()).isZero();
+
+        // A rewrite-shaped DML publishes rows it cannot translate into an affected count.
+        QueryStats partial = new QueryStats(10L, null, null, 64L, null);
+        JsonNode root = MAPPER.valueToTree(new QueryStatusResponse(
+                "q-null", "FINISHED", null, partial, ResultDisposition.NONE, null, 3L, false, null));
+        for (String counter : java.util.List.of("elapsed_time_ms", "queued_time_ms", "rows_returned",
+                "rows_written", "affected_rows")) {
+            assertThat(root.get("stats").has(counter)).as("%s stays visible as null", counter).isTrue();
+        }
+        assertThat(root.get("stats").get("affected_rows").isNull()).isTrue();
+        assertThat(root.get("stats").get("rows_written").longValue()).isEqualTo(64L);
+        assertThat(MAPPER.treeToValue(root, QueryStatusResponse.class).stats()).isEqualTo(partial);
     }
 
     @Test

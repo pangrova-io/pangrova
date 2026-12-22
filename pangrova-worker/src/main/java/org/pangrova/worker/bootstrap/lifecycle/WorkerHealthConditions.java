@@ -46,11 +46,12 @@ public final class WorkerHealthConditions implements HealthCheckEndpoint.HealthC
 
     @Override
     public int activeWorkerCount() {
-        return 0;
+        return started.get() ? 1 : 0;
     }
 
     @Override
     public int activeCatalogCount() {
-        return 0;
+        return refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs
+                ? catalogs.cachedCatalogRevisionCount() : 0;
     }
 }

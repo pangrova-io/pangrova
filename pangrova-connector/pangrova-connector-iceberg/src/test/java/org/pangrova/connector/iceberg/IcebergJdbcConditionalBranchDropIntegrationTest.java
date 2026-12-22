@@ -105,8 +105,39 @@ class IcebergJdbcConditionalBranchDropIntegrationTest extends ContainerTestBase 
                 .isEqualTo(ConditionalBranchDropResult.REF_CHANGED);
         assertThat(secondCatalog.loadTable(IDENTIFIER).refs().get("feature").snapshotId()).isEqualTo(newSnapshotId);
         assertThat(metadata.dropBranchIfSnapshotMatches(SESSION, handle, "feature", newSnapshotId))
+                .isEqualTo(ConditionalBranchDropResult.RETRYABLE_CONFLICT);
+        var fresh = metadata.getTableHandle(SESSION, new SchemaTableName("db", "events"));
+        assertThat(metadata.dropBranchIfSnapshotMatches(SESSION, fresh, "feature", newSnapshotId))
                 .isEqualTo(ConditionalBranchDropResult.DROPPED);
         assertThat(secondCatalog.loadTable(IDENTIFIER).refs()).doesNotContainKey("feature").containsKey("release");
+    }
+
+    @Test
+    void explicitBranchLifetimeProtectsItsHeadWithoutCommitting() {
+        firstTable.manageSnapshots().setMaxRefAgeMs("feature", Long.MAX_VALUE).commit();
+        var admitted = metadata.getTableHandle(SESSION, new SchemaTableName("db", "events"));
+        String pointer = operations(firstTable).refresh().metadataFileLocation();
+        assertThat(metadata.dropBranchIfSnapshotMatches(SESSION, admitted, "feature", observedSnapshotId))
+                .isEqualTo(ConditionalBranchDropResult.RETAINED);
+        Table retained = secondCatalog.loadTable(IDENTIFIER);
+        assertThat(operations(retained).refresh().metadataFileLocation()).isEqualTo(pointer);
+        assertThat(retained.refs().get("feature").snapshotId()).isEqualTo(observedSnapshotId);
+        assertThat(metadata.dropBranchIfSnapshotMatches(SESSION, admitted, "other", observedSnapshotId))
+                .isEqualTo(ConditionalBranchDropResult.DROPPED);
+        assertThat(secondCatalog.loadTable(IDENTIFIER).refs()).containsKey("feature").doesNotContainKey("other");
+    }
+
+    @Test
+    void disabledTtlDoesNotRemoveAnUnchangedBranchFromTheNewMetadataBase() {
+        firstTable.updateProperties().set("branch.ttl", "1d").commit();
+        var admitted = metadata.getTableHandle(SESSION, new SchemaTableName("db", "events"));
+        secondCatalog.loadTable(IDENTIFIER).updateProperties().remove("branch.ttl").commit();
+
+        assertThat(metadata.dropBranchIfSnapshotMatches(SESSION, admitted, "feature", observedSnapshotId))
+                .isEqualTo(ConditionalBranchDropResult.RETRYABLE_CONFLICT);
+        var actual = secondCatalog.loadTable(IDENTIFIER);
+        assertThat(actual.properties()).doesNotContainKey("branch.ttl");
+        assertThat(actual.refs().get("feature").snapshotId()).isEqualTo(observedSnapshotId);
     }
 
     @Test
@@ -184,6 +215,9 @@ class IcebergJdbcConditionalBranchDropIntegrationTest extends ContainerTestBase 
         firstTable.updateLocation().setLocation("s3://iceberg-test-bucket/events").commit();
         assertThat(firstCatalog.loadTable(IDENTIFIER).location()).startsWith("s3://");
         assertThat(metadata.dropBranchIfSnapshotMatches(SESSION, handle, "feature", observedSnapshotId))
+                .isEqualTo(ConditionalBranchDropResult.RETRYABLE_CONFLICT);
+        var relocated = metadata.getTableHandle(SESSION, new SchemaTableName("db", "events"));
+        assertThat(metadata.dropBranchIfSnapshotMatches(SESSION, relocated, "feature", observedSnapshotId))
                 .isEqualTo(ConditionalBranchDropResult.DROPPED);
         assertThat(secondCatalog.loadTable(IDENTIFIER).refs()).doesNotContainKey("feature");
     }

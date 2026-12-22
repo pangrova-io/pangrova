@@ -139,15 +139,19 @@ VeloxPlanConverter::convertIfThen(
     throw std::runtime_error(
         "VeloxPlanConverter: IfThen expression has no clauses and no else");
   }
-  auto result_type =
-      convertExpression(expression.ifs(0).then(), input_type)->type();
+  // Conversion consumes any governed binding in this subtree. Retain the
+  // first THEN expression for both type inference and the outermost IF.
+  const auto first_then = convertExpression(expression.ifs(0).then(), input_type);
+  const auto result_type = first_then->type();
   auto current = expression.has_else_()
       ? convertExpression(expression.else_(), input_type)
       : std::make_shared<facebook::velox::core::ConstantTypedExpr>(
             result_type, facebook::velox::variant::null(result_type->kind()));
   for (int i = expression.ifs_size() - 1; i >= 0; --i) {
     auto condition = convertExpression(expression.ifs(i).if_(), input_type);
-    auto then_branch = convertExpression(expression.ifs(i).then(), input_type);
+    auto then_branch = i == 0
+        ? first_then
+        : convertExpression(expression.ifs(i).then(), input_type);
     current = checkedScalarCall(
         "if", result_type, {condition, then_branch, current});
   }

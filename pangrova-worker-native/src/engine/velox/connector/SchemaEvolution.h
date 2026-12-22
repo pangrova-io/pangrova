@@ -9,6 +9,7 @@
 #pragma once
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine/split/SplitConfig.h"
@@ -23,13 +24,16 @@ facebook::velox::TypePtr resolveSchemaEvolutionType(
     const std::string& type_name);
 
 // Apply column mapping based on field IDs: reorder columns to match
-// output_type, and fill missing columns with null constants.
-// When column_mappings is empty, returns input unchanged (zero overhead).
+// output_type, with the original physical data taking precedence over
+// partition metadata. Exact mappings explicitly declaring an absent source
+// retain their default/NULL behavior; metadata only fills otherwise missing
+// logical partition columns. Same-schema empty mappings remain zero-copy.
 facebook::velox::RowVectorPtr applyColumnMapping(
     const facebook::velox::RowVectorPtr& input,
     const std::vector<split::ColumnMappingConfig>& column_mappings,
     const facebook::velox::RowTypePtr& output_type,
-    facebook::velox::memory::MemoryPool* pool);
+    facebook::velox::memory::MemoryPool* pool,
+    const std::unordered_map<std::string, std::string>& partition_values = {});
 
 // Apply type promotion (widening casts) on columns that need type changes.
 // When type_promotions is empty, returns input unchanged (zero overhead).

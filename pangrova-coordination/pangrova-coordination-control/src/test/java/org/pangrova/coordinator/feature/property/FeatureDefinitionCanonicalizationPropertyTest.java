@@ -27,6 +27,28 @@ class FeatureDefinitionCanonicalizationPropertyTest {
         assertThatThrownBy(() -> validator.validate(supplied)).hasMessageContaining("source_plan_base64");
     }
 
+    @net.jqwik.api.Example
+    void lineageCannotOmitTheCompiledSourceOrRepeatAnEntry() {
+        var input = definition("rows");
+        for (String values : java.util.List.of("", "true", "\"\"", "\"lake.raw.elsewhere\"",
+                "\"lake.raw.rows\",\"lake.raw.rows\"")) {
+            assertThatThrownBy(() -> validator.validate(input.replace("[\"lake.raw.rows\"]", "[" + values + "]")))
+                    .hasMessageContaining("lineage");
+        }
+    }
+
+    @net.jqwik.api.Example
+    void rejectingAmbiguousJsonAndCoercionKeepsTheStoredContractExact() {
+        var input = definition("rows");
+        for (String value : java.util.List.of("0", "-1", "true", "\"3\"", "1.5", "9223372036854775809")) {
+            assertThatThrownBy(() -> validator.validate(input.replace("_ms\":1", "_ms\":" + value)))
+                    .hasMessageContaining("freshness_target_ms");
+        }
+        assertThatThrownBy(() -> validator.validate(input + " {}")).hasMessageContaining("JSON");
+        assertThatThrownBy(() -> validator.validate(input.replace("\"ts\":\"TIMESTAMP\"",
+                "\"ts\":\"VARCHAR\",\"ts\":\"TIMESTAMP\""))).hasMessageContaining("JSON");
+    }
+
     @Provide Arbitrary<String> identifiers() {
         return Arbitraries.strings().alpha().ofMinLength(1).ofMaxLength(20);
     }

@@ -1,6 +1,7 @@
 package org.pangrova.planner.metadata.catalog;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -10,6 +11,8 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.parser.api.ast.TableRef;
+import org.pangrova.connector.api.metadata.table.SnapshotRange;
+import org.pangrova.planner.incrementalquery.PlanningIncrementalSelectors;
 
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -45,7 +48,8 @@ public final class PlanningSnapshotSelectors {
             }
         });
         return new SelectedSession(session.getUser(), session.getCatalog(), session.getSchema(),
-                Map.copyOf(properties), session.getQueryAuthority(), Map.copyOf(discoveries), Map.of(), Map.of());
+                Map.copyOf(properties), session.getQueryAuthority(), Map.copyOf(discoveries),
+                Map.of(), Map.of(), selectCheck(session));
     }
 
     /**
@@ -61,11 +65,17 @@ public final class PlanningSnapshotSelectors {
             throw new IllegalArgumentException("Metadata-only deployment is outside the exact selected source vector");
         }
         var names = new java.util.HashSet<String>();
+        var versioned = new java.util.HashSet<String>();
         exact.forEach((table, selection) -> {
             String key = tableKey(table.catalog(), table.schema(), table.table());
             Long snapshot = snapshots.get(key);
-            if (table.table().indexOf('$') >= 0 || !names.add(key) || snapshot == null
-                    || selection.snapshotId().orElse(-1) != snapshot
+            // A physically owned empty read has no numeric version. Never synthesize a snapshot
+            // or allow an unowned empty declaration to stand in for an admitted table.
+            boolean empty = selection.state() == org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY;
+            if (!empty) versioned.add(key);
+            boolean matches = empty ? snapshot == null && selection.physicalOwner().isPresent()
+                    : snapshot != null && selection.snapshotId().orElse(-1) == snapshot;
+            if (table.table().indexOf('$') >= 0 || !names.add(key) || !matches
                     || selection.handle().incrementalRange().isPresent()
                     || !selection.declaration().metadata().table().equals(
                             new SchemaTableName(table.schema(), table.table()))) {
@@ -75,16 +85,17 @@ public final class PlanningSnapshotSelectors {
             var identity = requireExactTableIdentity(selection);
             var deployment = metadata.get(table);
             if (deployment != null && (!table.catalog().equals(deployment.catalog())
-                    || !"PAIMON".equals(identity.format()) || selection.schemaIdentity().isEmpty())) {
+                    || !ConnectorFormat.PAIMON.formatName().equals(identity.format())
+                    || selection.schemaIdentity().isEmpty())) {
                 throw new IllegalArgumentException("Metadata-only source lacks its exact physical deployment proof");
             }
         });
-        if (names.isEmpty() || !names.equals(snapshots.keySet())) {
+        if (names.isEmpty() || !versioned.equals(snapshots.keySet())) {
             throw new IllegalArgumentException("Exact selections must cover the complete source snapshot vector");
         }
         var bound = (SelectedSession) bind(session, snapshots);
         return new SelectedSession(bound.user(), bound.catalog(), bound.schema(),
-                bound.properties(), bound.queryAuthority(), Map.of(), exact, metadata);
+                bound.properties(), bound.queryAuthority(), Map.of(), exact, metadata, Optional.empty());
     }
 
     /** A complete selected declaration need not invent field IDs when the format has not proved them. */
@@ -119,9 +130,30 @@ public final class PlanningSnapshotSelectors {
     public static ConnectorSession preserveDiscoveries(ConnectorSession source, ConnectorSession frozen) {
         var selected = discoveries(source);
         var exact = exactSelections(source);
-        return selected.isEmpty() && exact.isEmpty() ? frozen : new SelectedSession(frozen.getUser(),
+        return selected.isEmpty() && exact.isEmpty() && selectCheck(source).isEmpty()
+                ? frozen : new SelectedSession(frozen.getUser(),
                 frozen.getCatalog(), frozen.getSchema(), frozen.getProperties(), frozen.getQueryAuthority(), selected,
-                exact, metadataOnlyDeployments(source));
+                exact, metadataOnlyDeployments(source), selectCheck(source));
+    }
+
+    /** Preserves only the engine's in-memory check, never a client session property. */
+    public static ConnectorSession withExternalSelectCheck(ConnectorSession session,
+            ConnectorReadDiscovery.SelectCheck check) {
+        return new SelectedSession(session.getUser(), session.getCatalog(), session.getSchema(),
+                session.getProperties(), session.getQueryAuthority(), discoveries(session), exactSelections(session),
+                metadataOnlyDeployments(session), Optional.of(check));
+    }
+
+    static Optional<ConnectorReadDiscovery.SelectCheck> selectCheck(ConnectorSession session) {
+        return session instanceof SelectedSession selected ? selected.externalSelectCheck() : Optional.empty();
+    }
+
+    /** Returns the trusted range for one table, if the session carries one. */
+    public static Optional<SnapshotRange> range(
+            ConnectorSession session, String catalog, String schema, String table) {
+        String value = session.getProperties().get(
+                PlanningIncrementalSelectors.PROPERTY_PREFIX + tableKey(catalog, schema, table));
+        return value == null ? Optional.empty() : Optional.of(SnapshotRange.parse(value));
     }
 
     /** Returns the snapshot pinned for a table in the session properties, if any. */
@@ -169,7 +201,8 @@ public final class PlanningSnapshotSelectors {
             Optional<ConnectorQueryAuthority> queryAuthority,
             Map<QualifiedTableName, ConnectorReadDiscovery> discoveries,
             Map<QualifiedTableName, ConnectorReadSelection> exactSelections,
-            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) implements ConnectorSession {
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments,
+            Optional<ConnectorReadDiscovery.SelectCheck> externalSelectCheck) implements ConnectorSession {
         @Override public String getUser() { return user; }
         @Override public Optional<String> getCatalog() { return catalog; }
         @Override public Optional<String> getSchema() { return schema; }

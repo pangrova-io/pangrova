@@ -57,6 +57,8 @@ struct DynamicFilterReceptionParam {
 class NativeDynamicFilterReceptionTest
     : public ::testing::TestWithParam<DynamicFilterReceptionParam> {
  protected:
+  static void TearDownTestSuite() { pool_.reset(); }
+
   static void SetUpTestSuite() {
     pool_ = pangrova::test::testLeafPool("NativeDynamicFilterReceptionTest");
   }

@@ -15,19 +15,13 @@ import java.util.List;
  * consumer-never-called).</p>
  */
 @Experimental
-public record CacheCatalogSummary(
-        List<String> cachedFilePaths,
-        long cacheUsedBytes,
-        long cacheMaxBytes,
-        long cacheHitCount,
-        long cacheMissCount
-) {
+public record CacheCatalogSummary(List<String> cachedFilePaths) {
 
     public CacheCatalogSummary {
         cachedFilePaths = cachedFilePaths == null ? List.of() : List.copyOf(cachedFilePaths);
     }
 
-    public static final CacheCatalogSummary EMPTY = new CacheCatalogSummary(List.of(), 0, 0, 0, 0);
+    public static final CacheCatalogSummary EMPTY = new CacheCatalogSummary(List.of());
 
     /** Returns whether the cache summary contains the exact file path. */
     public boolean mightContain(String filePath) {

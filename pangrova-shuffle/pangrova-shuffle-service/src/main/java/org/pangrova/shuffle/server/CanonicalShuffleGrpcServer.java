@@ -23,6 +23,7 @@ import org.pangrova.protocol.v2.shuffle.CleanupResponse;
 import org.pangrova.protocol.v2.shuffle.CommitProducerAttemptRequest;
 import org.pangrova.protocol.v2.shuffle.CommitProducerAttemptResponse;
 import org.pangrova.protocol.v2.shuffle.FinalizeShuffleRequest;
+import org.pangrova.protocol.v2.shuffle.ObserveFinalizedShuffleRequest;
 import org.pangrova.protocol.v2.shuffle.FinalizeShuffleResponse;
 import org.pangrova.protocol.v2.shuffle.HeartbeatRequest;
 import org.pangrova.protocol.v2.shuffle.HeartbeatResponse;
@@ -114,6 +115,17 @@ final class CanonicalShuffleGrpcServer extends ShuffleServiceGrpc.ShuffleService
             FinalizeShuffleRequest request,
             StreamObserver<FinalizeShuffleResponse> response) {
         dispatchUnary(ioExecutor, response, () -> engine.finalizeShuffle(request));
+    }
+
+    @Override
+    public void observeFinalizedShuffle(ObserveFinalizedShuffleRequest request,
+            StreamObserver<FinalizeShuffleResponse> response) {
+        if (!CoordinatorPeerInterceptor.isCoordinatorPeer()) {
+            response.onError(Status.PERMISSION_DENIED.withDescription(
+                    "finalized Shuffle observation requires an authenticated Coordinator").asRuntimeException());
+            return;
+        }
+        dispatchUnary(ioExecutor, response, () -> engine.observeFinalized(request));
     }
 
     @Override

@@ -14,6 +14,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.paimon.PaimonRetainedPublicationTag;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
 
@@ -40,6 +41,12 @@ final class PaimonRetainedPublicationTests {
             objects.addAll(store.members(current, owner, offset, 1));
         }
         assertThat(store.members(current, owner, current.memberCount(), 1)).isEmpty();
+        int last = objects.size() - 1;
+        int pageSize = PaimonRetainedFileRead.MAX_BATCH;
+        assertThat(store.memberWindow(current, owner, objects.get(last).uri()))
+                .containsExactlyElementsOf(objects.subList(last - last % pageSize, objects.size()));
+        assertThat(store.memberWindow(current, owner, current.root().scope().tableRoot() + "/no-frozen-member"))
+                .isEmpty();
         assertThat(CatalogObjectMembership.retained(current.root().scope(), objects.iterator())
                 .digest(current.root().scope())).isEqualTo(current.membershipSha256());
         byte[] wire = store.requestWire(current, owner);
@@ -60,6 +67,8 @@ final class PaimonRetainedPublicationTests {
         store.revoke(current, never);
         assertThatThrownBy(() -> store.pin(current, never)).hasMessageContaining("terminally revoked");
         assertThatThrownBy(() -> store.members(current, never, 0, 1)).hasMessageContaining("terminally revoked");
+        assertThatThrownBy(() -> store.memberWindow(current, never, objects.get(0).uri()))
+                .hasMessageContaining("terminally revoked");
         var wrongTenant = new Root(current.root().deployment(), "other-tenant", current.root().tableUuid(),
                 current.root().branch(), current.root().schema(), current.root().table(), current.root().scope(),
                 current.root().schemaId(), current.root().schemaFingerprint());
@@ -92,6 +101,8 @@ final class PaimonRetainedPublicationTests {
         assertThat(CatalogObjectMembership.retained(original.version().root().scope(), oldObjects.iterator())
                 .digest(original.version().root().scope())).isEqualTo(original.version().membershipSha256());
         assertThatThrownBy(() -> store.pin(latest, original.owner())).hasMessageContaining("another publication");
+        assertThat(store.memberWindow(original.version(), original.owner(), oldObjects.get(0).uri()))
+                .containsExactlyElementsOf(oldObjects);
         store.revoke(original.version(), original.owner());
         store.validate(latest, owner);
         return new Held(latest, owner);

@@ -20,6 +20,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -245,6 +246,16 @@ class CatalogMetadataQueryEndCleanupTest {
         @Override
         public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle h) {
             return TableStatistics.UNKNOWN;
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

@@ -90,6 +90,25 @@ WHERE status = 'pending'
 
 ### MERGE INTO
 
+The `USING` source can be a table or an aliased subquery. Each input in
+a `UNION ALL` source retains its own table access checks. If the target
+accepts only output files, separate read stages supply the source and
+target rows to the writer even on the first publication.
+
+An action references the columns returned by the source subquery. For
+example, if the subquery returns `id + 100 AS id` for a row with ID 20,
+both `ON t.id = s.id` and `INSERT (id) VALUES (s.id)` use 120. A separate
+expression in the action, such as `s.id + 1`, uses 120 as its input.
+
+`MERGE` rejects `TABLESAMPLE` in its input, including nested queries.
+Some writers read a source separately for each action. For example, a
+Lance update with an unmatched insert and an ordered primary-key change
+both require repeatable inputs. These plans reject `LIMIT`, `OFFSET`,
+window functions and volatile expressions. Ordering alone cannot prove
+which tied rows survive a limit. The supported aggregate calls for these
+repeated reads are exact `COUNT`, `MIN` and `MAX`. To use a selected subset,
+first write it to a table and merge from that version.
+
 The Native copy-on-write path supports one MATCHED UPDATE or DELETE action,
 including its optional action predicate. FALSE or UNKNOWN predicates preserve
 the original target row; row policies and column masks apply to predicate reads,

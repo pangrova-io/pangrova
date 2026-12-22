@@ -16,38 +16,23 @@
 #include <utility>
 
 #include <arrow/c/abi.h>
+#include <arrow/c/bridge.h>
+#include "engine/velox/serde/CanonicalArrowSchema.h"
 
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/LazyVector.h"
+#include "velox/vector/SelectivityVector.h"
 #include "velox/vector/arrow/Bridge.h"
 
 #include "lance_c_ffi.h"
 #include "lance/LanceStorageContext.h"
+#include "lance/LanceDatasetPublication.h"
 #include "engine/observability/PangrovaLog.h"
+#include "engine/write/WriteArrowExport.h"
 
 namespace pangrova::lance {
 
 namespace {
-
-// Materializes lazy-loaded vectors before Arrow export.
-// Velox vectors may be lazily loaded (e.g., from file readers). Arrow export
-// requires all data to be materialized in memory.
-void materializeLazyChildren(const facebook::velox::RowVectorPtr& row) {
-  for (facebook::velox::column_index_t i = 0; i < row->childrenSize(); ++i) {
-    auto child = row->childAt(i);
-    if (child && child->isLazy()) {
-      const_cast<facebook::velox::BaseVector*>(child.get())->loadedVector();
-    }
-  }
-}
-
-struct ExportedBatch {
-  ArrowArray array{};
-  ArrowSchema schema{};
-  ~ExportedBatch() {
-    if (array.release) array.release(&array);
-    if (schema.release) schema.release(&schema);
-  }
-};
 
 struct ReturnedFragment {
   LanceCBuffer value{};
@@ -103,12 +88,13 @@ LanceBatchWriter::~LanceBatchWriter() {
     try { close(); }
     catch (const std::exception& error) {
       PANGROVA_LOG(ERROR) << "event=dataset_write_cleanup_failed error=" << error.what();
-      if (isDrainedAndCleaned()) {
-        try { releaseDrained(); }
-        catch (const std::exception& release_error) {
-          PANGROVA_LOG(ERROR) << "event=dataset_write_owner_release_failed error=" << release_error.what();
-        }
+      // Disposing the joined host handle does not acknowledge SDK cleanup.
+      if (lance_ffi_writer_destroy(static_cast<LanceCWriter*>(writer_handle_)) != 0) {
+        const auto* diagnostic = lance_ffi_last_error();
+        PANGROVA_LOG(ERROR) << "event=dataset_write_owner_release_failed error="
+                            << (diagnostic ? diagnostic : "missing FFI diagnostic");
       }
+      writer_handle_ = nullptr;
     }
   }
 }
@@ -152,13 +138,34 @@ void LanceBatchWriter::exportSchemaToArrow() {
   auto emptyVector =
       facebook::velox::BaseVector::create(output_type_, 0, pool_.get());
 
-  ExportedBatch exported;
-  facebook::velox::exportToArrow(emptyVector, exported.schema);
+  columnar::ArrowCData exported;
+  ArrowOptions options;
+  options.flattenDictionary = true;
+  options.flattenConstant = true;
+  facebook::velox::exportToArrow(emptyVector, exported.schema, options);
 
+  // Computed ROW children can retain Velox's ordinal field names. Keep the
+  // admitted target layout independently of those per-batch vector names.
+  for (const auto& child : output_type_->children()) {
+    if (child->size() != 0 && !config_.realtimeEventSchema) {
+      nested_schema_ = velox::exportArrowRecordBatch(
+          std::static_pointer_cast<facebook::velox::RowVector>(emptyVector), pool_.get())->schema();
+      break;
+    }
+  }
+  columnar::ArrowCData exact;
+  ArrowSchema* selected = &exported.schema;
+  if (config_.realtimeEventSchema) {
+    if (config_.operation != LanceWriteOperation::kCreate ||
+        LanceDatasetPublication::realtimeEventTableSchema(exported.schema, exact.schema) != config_.schemaFenceSha256) {
+      throw std::invalid_argument("Original realtime CREATE physical schema differs");
+    }
+    selected = &exact.schema;
+  }
   LanceStorageContext storage(config_.storageBinding);
   auto* writer = lance_ffi_writer_open(storage.get(),
       config_.outputPath.c_str(),
-      &exported.schema,
+      selected,
       static_cast<int32_t>(config_.operation),
       config_.expectedReadVersion,
       reinterpret_cast<const uint8_t*>(config_.acceptedBaseSnapshot.data()),
@@ -187,6 +194,9 @@ void LanceBatchWriter::exportSchemaToArrow() {
 }
 
 void LanceBatchWriter::writeBatch(const facebook::velox::RowVectorPtr& batch) {
+  if (config_.realtimeEventSchema && batch && batch->size() != 0) {
+    throw std::invalid_argument("Realtime event CREATE must be empty");
+  }
   if (!batch) {
     throw std::runtime_error(
         "LanceBatchWriter::writeBatch: batch must not be null");
@@ -200,18 +210,22 @@ void LanceBatchWriter::writeBatch(const facebook::velox::RowVectorPtr& batch) {
         "LanceBatchWriter::writeBatch: writer already finished");
   }
 
-  materializeLazyChildren(batch);
-
-  ExportedBatch exported;
-
-  // Export Velox RowVector to Arrow C Data Interface.
-  // flattenDictionary/flattenConstant ensures Lance receives plain arrays
-  // without Velox-specific encodings.
-  ArrowOptions arrowOpts;
-  arrowOpts.flattenDictionary = true;
-  arrowOpts.flattenConstant = true;
-  facebook::velox::exportToArrow(batch, exported.array, pool_.get(), arrowOpts);
-  facebook::velox::exportToArrow(batch, exported.schema, arrowOpts);
+  facebook::velox::LazyVector::ensureLoadedRows(
+      batch, facebook::velox::SelectivityVector(batch->size()));
+  columnar::ArrowCData exported;
+  // Use the same canonical C Data transport as the physical Lance writer
+  // and Java DML stream, after recursively normalizing write encodings.
+  if (nested_schema_) {
+    auto normalized = std::static_pointer_cast<facebook::velox::RowVector>(write::prepareWriteArrowExport(batch));
+    auto physical = velox::exportArrowRecordBatch(normalized, pool_.get());
+    auto named = velox::bindCanonicalArrowSchema(physical, nested_schema_);
+    const auto status = arrow::ExportRecordBatch(*named, &exported.array, &exported.schema);
+    if (!status.ok()) {
+      throw std::runtime_error("Lance nested batch export failed: " + status.ToString());
+    }
+  } else {
+    write::exportWriteArrowCData(batch, pool_.get(), exported);
+  }
 
   // lance_ffi_writer_write_batch takes ownership of arrowArray data.
   // The FFI clears its ownership slot on both success and failure.

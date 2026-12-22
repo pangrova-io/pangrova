@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
-import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
+import org.pangrova.filesystem.api.object.enums.ExactDeleteFailure;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -27,6 +27,30 @@ class ExactObjectReclaimVerifierTest {
                 "0".repeat(64), () -> {})).isFalse();
         assertThat(ExactObjectReclaimVerifier.matches(new ByteArrayInputStream(new byte[0]), 0,
                 Sha256Digests.sha256Hex(new byte[0]), () -> {})).isTrue();
+    }
+
+    @Test
+    void readProgressCannotSubstituteForImmediateDeleteAuthority() throws Exception {
+        var bytes = new byte[200_000];
+        var progress = new AtomicInteger();
+        var deletes = new AtomicInteger();
+        var observations = new AtomicInteger();
+        var revoked = new CancellationException("owner changed after digest");
+        var owner = new ExactObjectReclaimVerifier.ReclaimOwner() {
+            @Override public void run() { throw revoked; }
+            @Override public void checkReadProgress() { progress.incrementAndGet(); }
+        };
+        assertThat(ExactObjectReclaimVerifier.matches(new ByteArrayInputStream(bytes), bytes.length,
+                Sha256Digests.sha256Hex(bytes), owner)).isTrue();
+        assertThat(progress.get()).isGreaterThan(4);
+
+        assertThatThrownBy(() -> ExactObjectReclaimVerifier.deleteAndConfirmAbsence(owner,
+                deletes::incrementAndGet, failure -> ExactDeleteFailure.TERMINAL, () -> {
+                    observations.incrementAndGet();
+                    return ExactObjectAbsenceReason.NO_SUCH_VERSION;
+                })).isSameAs(revoked);
+        assertThat(deletes).hasValue(0);
+        assertThat(observations).hasValue(0);
     }
 
     @Test

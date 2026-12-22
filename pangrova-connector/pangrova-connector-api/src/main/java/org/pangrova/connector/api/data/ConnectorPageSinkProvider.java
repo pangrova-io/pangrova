@@ -69,6 +69,12 @@ public interface ConnectorPageSinkProvider {
         throw new UnsupportedOperationException("createOverwritePageSink not supported");
     }
 
+    /** One original ordinary SQL MERGE, with an explicit non-data action channel. */
+    default MutationPageSink createMergePageSink(ConnectorTransactionHandle transaction,
+            ConnectorSession session, ConnectorOutputTableHandle outputTableHandle) {
+        throw new UnsupportedOperationException("Original SQL MERGE action sink is not supported");
+    }
+
     /**
      * Creates a page sink for writing delete markers to the target table.
      * Used by merge-on-read DELETE implementations on primary key tables.

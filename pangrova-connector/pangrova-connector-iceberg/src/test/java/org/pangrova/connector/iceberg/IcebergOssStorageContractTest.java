@@ -5,7 +5,8 @@ import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsServer;
 import com.sun.net.httpserver.HttpsConfigurator;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
@@ -26,6 +27,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.StreamSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IcebergOssStorageContractTest {
@@ -38,7 +40,7 @@ class IcebergOssStorageContractTest {
     @Test
     void exactScopeAndNoNativeOrAmbientFallback() {
         var config = configuration("https://storage.example");
-        try (var io = IcebergOssStorage.create(config)) {
+        try (var io = IcebergScopedFileIO.create(config)) {
             assertThatThrownBy(() -> io.initialize(Map.of("oss.endpoint", "https://other.example")))
                     .hasMessageContaining("cannot be replaced");
             for (String path : List.of("s3://" + BUCKET + "/root/a", "oss://other/root/a",
@@ -49,19 +51,21 @@ class IcebergOssStorageContractTest {
         }
         var alternate = new HashMap<>(config);
         alternate.put("io-impl", "org.apache.iceberg.aliyun.oss.OSSFileIO");
-        assertThatThrownBy(() -> IcebergOssStorage.validate(alternate)).hasMessageContaining("only native.storage");
+        assertThatThrownBy(() -> IcebergScopedFileIO.validate(alternate)).hasMessageContaining("only native.storage");
         alternate.remove("io-impl");
         alternate.put("type", "rest");
-        assertThatThrownBy(() -> IcebergOssStorage.validate(alternate)).hasMessageContaining("JDBC catalog");
-        // Metadata candidate does not turn on an unqualified Native OSS table route.
-        assertThatThrownBy(() -> new IcebergConnectorFactory().validateConfiguration(config))
-                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IcebergScopedFileIO.validate(alternate)).hasMessageContaining("JDBC catalog");
+        // Configuration validation admits the scoped SDK metadata route, not Native execution.
+        // Native execution qualification is a distinct contract outside the Iceberg factory.
+        assertThatCode(() -> new IcebergConnectorFactory().validateConfiguration(config))
+                .doesNotThrowAnyException();
     }
 
     @Test
     @Timeout(30)
     void actualPinnedIcebergOssSdkUsesV4ForFormatIo() throws Exception {
-        try (var wire = new MetadataWire(); var io = IcebergOssStorage.create(configuration(wire.endpoint()))) {
+        try (var wire = new MetadataWire(); var io = IcebergScopedFileIO.create(configuration(wire.endpoint()))) {
+            assertThat(io.properties()).isEmpty();
             var file = io.newInputFile(ROOT + "/index/a");
             assertThat(file.getLength()).isEqualTo(CONTENT.length);
             try (var input = file.newStream()) {
@@ -79,6 +83,15 @@ class IcebergOssStorageContractTest {
                 assertThat(request.authorization()).contains(ACCESS, "cn-hangzhou");
                 assertThat(request.token()).isEqualTo(TOKEN);
             });
+            wire.requests.clear();
+            io.deleteFiles(List.of(ROOT + "/index/a", ROOT + "/index/b"));
+            assertThat(wire.requests).hasSize(2).allSatisfy(request -> {
+                assertThat(request.method()).isEqualTo("DELETE");
+                assertThat(request.query()).isNull();
+                assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256");
+            });
+            assertThat(wire.requests).extracting(MetadataRequest::path)
+                    .allSatisfy(path -> assertThat(path).contains("/root/index/"));
             // The shared OSS provider requires TLS. An HTTP metadata test is not qualification
             // for the new shared listing path.
             assertThatThrownBy(() -> io.listPrefix(ROOT + "/index").iterator().hasNext())
@@ -95,11 +108,15 @@ class IcebergOssStorageContractTest {
             var identity = authority.issue("iceberg-oss", "localhost", false);
             var serverContext = TestHttpsEndpoint.serverContext(authority.root(), identity);
             try (var wire = new MetadataWire(serverContext)) {
-                var provider = new OssObjectStoreAccessorProvider(
-                        new StaticCredentialsProvider(ACCESS, "fixture-secret", TOKEN),
+                var admitted = IcebergStorageProfile.from(ROOT, StorageType.OSS, configuration(wire.endpoint()));
+                var route = new StorageProfile(admitted.name(), admitted.type(), admitted.bucket(), admitted.prefix(),
+                        admitted.endpoint(), admitted.region(), Map.of(), admitted.options());
+                var discovery = new OssObjectStoreAccessorProvider(
+                        new StaticCredentialsProvider("other-fixture", "other-secret", "other-token"),
                         TestHttpsEndpoint.trustContext(authority.root()));
-                try (var listing = new IcebergObjectListing(ROOT,
-                        IcebergStorageProfile.from(ROOT, StorageType.OSS, configuration(wire.endpoint())), provider)) {
+                var provider = discovery.openExplicitScope(admitted);
+                discovery.close();
+                try (var listing = new IcebergObjectListing(ROOT, route, provider)) {
                     var listed = StreamSupport.stream(listing.list(ROOT + "/index").spliterator(), false).toList();
                     assertThat(listed).extracting(org.apache.iceberg.io.FileInfo::location)
                             .containsExactly(ROOT + "/index/a", ROOT + "/index/b");

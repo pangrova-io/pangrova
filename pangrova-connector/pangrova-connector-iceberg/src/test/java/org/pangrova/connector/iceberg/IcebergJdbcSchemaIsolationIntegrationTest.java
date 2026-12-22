@@ -445,9 +445,9 @@ class IcebergJdbcSchemaIsolationIntegrationTest extends ContainerTestBase {
             assertThat(committed.summary()).containsEntry(IcebergDistributedCommitMarker.FINGERPRINT,
                     context.commitFingerprint());
             if (publication != null) {
-                assertThat(publication.publishedVersion()).isEqualTo(committed.snapshotId());
+                assertThat(publication.finalization().publishedVersion()).isEqualTo(committed.snapshotId());
                 try (var input = table.io().newInputFile(committed.manifestListLocation()).newStream()) {
-                    assertThat(publication.manifestSha256()).isEqualTo(
+                    assertThat(publication.finalization().manifestSha256()).isEqualTo(
                             java.security.MessageDigest.getInstance("SHA-256").digest(input.readAllBytes()));
                 }
                 table.newAppend().appendFile(DataFiles.builder(table.spec())
@@ -457,7 +457,7 @@ class IcebergJdbcSchemaIsolationIntegrationTest extends ContainerTestBase {
                         .isEqualTo(publication);
                 table.refresh();
                 assertThat(table.snapshots()).hasSize(2);
-                assertThat(table.currentSnapshot().snapshotId()).isNotEqualTo(publication.publishedVersion());
+                assertThat(table.currentSnapshot().snapshotId()).isNotEqualTo(publication.finalization().publishedVersion());
             }
         }
     }

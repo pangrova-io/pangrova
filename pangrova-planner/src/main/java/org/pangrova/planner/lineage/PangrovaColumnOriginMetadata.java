@@ -12,6 +12,7 @@ import org.apache.calcite.rel.metadata.RelColumnOrigin;
 import org.apache.calcite.rel.metadata.RelMetadataProvider;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rex.RexCall;
+import org.pangrova.planner.extension.GenerateSeriesRelDetail;
 import org.apache.calcite.rex.RexDynamicParam;
 import org.apache.calcite.rex.RexFieldAccess;
 import org.apache.calcite.rex.RexInputRef;
@@ -103,6 +104,13 @@ public final class PangrovaColumnOriginMetadata implements MetadataHandler<Built
         int left = correlate.getLeft().getRowType().getFieldCount();
         if (output < left) {
             return requireOrigins(correlate.getLeft(), query, output);
+        }
+        var series = GenerateSeriesRelDetail.invocation(correlate.getRight());
+        if (series.isPresent()) {
+            if (output != left) {
+                throw new IllegalArgumentException("Correlated series has exactly one derived output");
+            }
+            return derived(expressionOrigins(series.orElseThrow(), correlate.getLeft(), query, 0));
         }
         var origins = requireOrigins(correlate.getRight(), query, output - left);
         return correlate.getJoinType().generatesNullsOnRight() ? derived(origins) : origins;

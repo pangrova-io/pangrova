@@ -1,6 +1,6 @@
 package org.pangrova.metadata.api.object;
 
-import org.pangrova.metadata.api.enums.AssetType;
+import org.pangrova.metadata.api.object.enums.AssetType;
 
 import org.pangrova.common.api.annotation.Experimental;
 import java.time.Instant;

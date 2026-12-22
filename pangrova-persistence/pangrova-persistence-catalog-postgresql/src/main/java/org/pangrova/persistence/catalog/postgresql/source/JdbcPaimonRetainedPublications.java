@@ -16,6 +16,8 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.catalog.PaimonAppendSelection;
+import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
 
 import static org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonAcceptedRequests.requirePublication;
@@ -60,7 +62,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         return transaction(c -> {
             requireCurrent(c, reference.deployment(), reference.tenant());
             var accepted = requirePublication(c, reference);
-            requireOwner(c, accepted, owner, false);
+            requireOwner(c, accepted, ownerId(owner), false);
             return accepted;
         });
     }
@@ -74,6 +76,10 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
     }
 
     static void pin(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner) throws SQLException {
+        pin(c, expected, ownerId(owner));
+    }
+
+    static void pin(Connection c, PaimonRetainedPublication expected, String owner) throws SQLException {
         requireCurrent(c, expected.root());
         requireExpected(c, expected);
         reserveOwner(c, expected, owner, false);
@@ -83,17 +89,21 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
     /** Terminally revoke an uncertain owner, even after DROP/recreate. No physical deletion is granted. */
     public void revoke(PaimonRetainedPublication expected, SnapshotPinOwner owner) {
         transaction(c -> {
-            requireExpected(c, expected);
-            reserveOwner(c, expected, owner, true);
-            if (!requireOwner(c, expected, owner, true)) {
-                try (var update = c.prepareStatement("UPDATE paimon_retained_publication_owners "
-                        + "SET revoked_at=clock_timestamp() WHERE tenant_id=? AND owner_id=? AND revoked_at IS NULL")) {
-                    bindOwner(update, expected, owner);
-                    if (update.executeUpdate() != 1) throw new IllegalStateException("Paimon owner changed");
-                }
-            }
+            revoke(c, expected, ownerId(owner));
             return null;
         });
+    }
+
+    static void revoke(Connection c, PaimonRetainedPublication expected, String owner) throws SQLException {
+        requireExpected(c, expected);
+        reserveOwner(c, expected, owner, true);
+        if (!requireOwner(c, expected, owner, true)) {
+            try (var update = c.prepareStatement("UPDATE paimon_retained_publication_owners "
+                    + "SET revoked_at=clock_timestamp() WHERE tenant_id=? AND owner_id=? AND revoked_at IS NULL")) {
+                bindOwner(update, expected, owner);
+                if (update.executeUpdate() != 1) throw new IllegalStateException("Paimon owner changed");
+            }
+        }
     }
 
     /** A retained owner is an admission check, not proof that a Native task drained. */
@@ -116,22 +126,52 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         });
     }
 
-    /** Confirm the SDK-selected immutable receipt at its canonical ordinal under the retained owner. */
+    /** An exact point read in the original immutable publication, not a storage LIST or HEAD. */
+    public List<CatalogObjectMembership.Receipt> memberWindow(PaimonRetainedPublication expected,
+            SnapshotPinOwner owner, String uri) {
+        return transaction(c -> {
+            requireReadable(c, expected, owner);
+            return JdbcPaimonAcceptedRequests.memberWindow(c, expected, uri, PaimonRetainedFileRead.MAX_BATCH);
+        });
+    }
+
+    /** Confirm one SDK-selected immutable receipt through the same bounded cohort transaction. */
     public PaimonRetainedFileRead requireFile(PaimonRetainedPublication expected, SnapshotPinOwner owner,
             PaimonRetainedFileRead.Candidate candidate) {
-        if (candidate.ordinal() >= expected.memberCount()) {
-            throw new IllegalArgumentException("Paimon selected file ordinal is outside the accepted publication");
+        return requireFiles(expected, owner, List.of(candidate)).get(0);
+    }
+
+    /** Confirm every exact selected ordinal under one current declaration and retained owner transaction. */
+    public List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication expected, SnapshotPinOwner owner,
+            List<PaimonRetainedFileRead.Candidate> candidates) {
+        var batch = List.copyOf(candidates);
+        if (batch.isEmpty() || batch.size() > PaimonRetainedFileRead.MAX_BATCH) {
+            throw new IllegalArgumentException("Paimon selected file batch exceeds its bounded membership lookup");
+        }
+        var ordinals = new java.util.HashSet<Long>();
+        for (var candidate : batch) {
+            for (long ordinal : candidate.ordinals()) {
+                if (ordinal >= expected.memberCount() || !ordinals.add(ordinal)
+                        || ordinals.size() > PaimonRetainedFileRead.MAX_BATCH) {
+                    throw new IllegalArgumentException(
+                            "Paimon selected file ordinal is outside, repeats or exceeds the publication batch");
+                }
+            }
         }
         return transaction(c -> {
             requireReadable(c, expected, owner);
             var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, expected.root().deployment());
-            if (!CatalogDeploymentFingerprint.matches(candidate.descriptor().getCatalog().getConfigurationFingerprint(),
-                    declaration)) {
-                throw new SecurityException(
-                        "Paimon selected file differs from the current retained catalog declaration");
+            for (var candidate : batch) {
+                var fingerprint = candidate.descriptor().getCatalog().getConfigurationFingerprint();
+                if (!CatalogDeploymentFingerprint.matches(fingerprint, declaration)) {
+                    throw new SecurityException(
+                            "Paimon selected file differs from the current retained catalog declaration");
+                }
             }
-            var member = JdbcPaimonAcceptedRequests.members(c, expected, candidate.ordinal(), 1).get(0);
-            return new PaimonRetainedFileRead(expected, candidate, member);
+            var members = JdbcPaimonAcceptedRequests.selectedMembers(c, expected, ordinals);
+            return batch.stream().map(candidate ->
+                    new PaimonRetainedFileRead(expected, candidate,
+                            candidate.ordinals().stream().map(members::get).toList())).toList();
         });
     }
 
@@ -144,7 +184,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
     public PaimonAcceptedRequest acceptedRequest(PaimonRetainedPublication expected, SnapshotPinOwner owner) {
         return transaction(c -> {
             requireReadable(c, expected, owner);
-            return new PaimonAcceptedRequest(expected, JdbcPaimonAcceptedRequests.original(c, expected));
+            return JdbcPaimonAcceptedRequests.accepted(c, expected);
         });
     }
 
@@ -155,17 +195,33 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
                 requireTaskReadable(c, admission);
             } else {
                 JdbcOriginalWorkerIssuance.requireActive(c, admission.allocation());
-                var original = admission.selection();
-                var root = original.root();
-                requireCurrent(c, root);
-                var head = JdbcPaimonInitialSchemas.head(c, root.deployment(), root.tenant(), root.tableUuid(), false);
-                if (!head.root().equals(root) || !head.revision().equals(original.revision())
-                        || head.snapshot() != 0 || !head.seed().equals(original.seed())) {
-                    throw new IllegalStateException("Paimon initial task differs from its exact original empty head");
-                }
+                requireEmptyTask(c, admission.selection());
             }
             return null;
         });
+    }
+
+    @Override
+    public void requireOriginal(OriginalSdkWriteAdmission.PaimonFixed admission) {
+        transaction(c -> {
+            if (admission.selection().parent().isPresent()) {
+                requireTaskReadable(c, admission);
+            } else {
+                JdbcOriginalWorkerIssuance.requireActive(c, admission.allocation());
+                requireEmptyTask(c, admission.selection());
+            }
+            return null;
+        });
+    }
+
+    private static void requireEmptyTask(Connection c, PaimonAppendSelection original) throws SQLException {
+        var root = original.root();
+        requireCurrent(c, root);
+        var head = JdbcPaimonInitialSchemas.head(c, root.deployment(), root.tenant(), root.tableUuid(), false);
+        if (!head.root().equals(root) || !head.revision().equals(original.revision())
+                || head.snapshot() != 0 || !head.seed().equals(original.seed())) {
+            throw new IllegalStateException("Paimon initial task differs from its exact original empty head");
+        }
     }
 
     /** Restore the original accepted bytes under the exact original live task root, not a second pin owner. */
@@ -173,7 +229,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
     public PaimonAcceptedRequest taskParent(OriginalSdkWriteAdmission.Paimon admission) {
         return transaction(c -> {
             var parent = requireTaskReadable(c, admission);
-            return new PaimonAcceptedRequest(parent, JdbcPaimonAcceptedRequests.original(c, parent));
+            return JdbcPaimonAcceptedRequests.accepted(c, parent);
         });
     }
 
@@ -191,17 +247,53 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         });
     }
 
+    @Override
+    public PaimonAcceptedRequest taskParent(OriginalSdkWriteAdmission.PaimonFixed admission) {
+        return transaction(c -> JdbcPaimonAcceptedRequests.accepted(c, requireTaskReadable(c, admission)));
+    }
+
+    @Override
+    public List<CatalogObjectMembership.Receipt> taskMembers(OriginalSdkWriteAdmission.PaimonFixed admission,
+            long start, int limit) {
+        if (start < 0 || limit <= 0 || limit > MAX_PAGE) {
+            throw new IllegalArgumentException("Invalid Paimon fixed task membership page");
+        }
+        return transaction(c -> {
+            var parent = requireTaskReadable(c, admission);
+            if (start > parent.memberCount()) throw new IllegalArgumentException("Paimon member ordinal");
+            return JdbcPaimonAcceptedRequests.members(c, parent, start, limit);
+        });
+    }
+
+    private static PaimonRetainedPublication requireTaskReadable(Connection c,
+            OriginalSdkWriteAdmission.PaimonFixed owner) throws SQLException {
+        UUID event = JdbcOriginalWorkerIssuance.requireActive(c, owner.allocation());
+        return requireTaskReadable(c, owner.selection(), owner.allocation().original(), event);
+    }
+
     private static PaimonRetainedPublication requireTaskReadable(Connection c, OriginalSdkWriteAdmission.Paimon owner)
             throws SQLException {
-        var parent = owner.selection().parent().orElseThrow();
-        var original = owner.allocation();
-        UUID event = JdbcOriginalWorkerIssuance.requireActive(c, original);
+        UUID event = JdbcOriginalWorkerIssuance.requireActive(c, owner.allocation());
+        return requireTaskReadable(c, owner.selection(), owner.allocation(), event);
+    }
+
+    private static PaimonRetainedPublication requireTaskReadable(Connection c, PaimonAppendSelection selection,
+            PaimonIssuedWrite original, UUID event) throws SQLException {
+        var parent = selection.parent().orElseThrow();
         requireCurrent(c, parent.root());
         requireExpected(c, parent);
-        if (!owner.selection().seed().equals(JdbcPaimonInitialSchemas.require(c, parent.root()))) {
+        if (!selection.seed().equals(JdbcPaimonInitialSchemas.require(c, selection.root()))) {
             throw new IllegalStateException("Paimon task source differs from original enrolled SDK schema");
         }
-        JdbcPaimonInitialSchemas.requireAcceptedSeed(c, parent, owner.selection().seed());
+        if (selection.root().followsOriginal(parent.root())) {
+            var prior = JdbcPaimonInitialSchemas.acceptedSeed(c, parent);
+            if (!selection.parentSeedSha256().equals(prior.sha256())
+                    || !selection.parentSchemaUri().equals(prior.objectUri())) {
+                throw new IllegalStateException("Paimon parent declaration differs from its exact task admission");
+            }
+        } else {
+            JdbcPaimonInitialSchemas.requireAcceptedSeed(c, parent, selection.seed());
+        }
         try (var read = c.prepareStatement("""
                 SELECT 1 FROM managed_source_task_read_roots r
                 JOIN managed_source_task_drain_evidence e ON e.issuance_event_id=r.issuance_event_id
@@ -227,6 +319,10 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
 
     private static void requireReadable(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner)
             throws SQLException {
+        requireReadable(c, expected, ownerId(owner));
+    }
+
+    static void requireReadable(Connection c, PaimonRetainedPublication expected, String owner) throws SQLException {
         requireCurrent(c, expected.root());
         requireExpected(c, expected);
         requireOwner(c, expected, owner, false);
@@ -259,7 +355,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         }
     }
 
-    private static void reserveOwner(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner,
+    private static void reserveOwner(Connection c, PaimonRetainedPublication expected, String owner,
             boolean revoke) throws SQLException {
         try (var insert = c.prepareStatement("INSERT INTO paimon_retained_publication_owners "
                 + "(tenant_id,owner_id,fingerprint,revoked_at) "
@@ -272,7 +368,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         }
     }
 
-    private static boolean requireOwner(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner,
+    private static boolean requireOwner(Connection c, PaimonRetainedPublication expected, String owner,
             boolean allowRevoked) throws SQLException {
         try (var query = c.prepareStatement("SELECT fingerprint,revoked_at FROM paimon_retained_publication_owners "
                 + "WHERE tenant_id=? AND owner_id=? FOR UPDATE")) {
@@ -290,13 +386,17 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         }
     }
 
-    private static void bindOwner(java.sql.PreparedStatement statement, PaimonRetainedPublication expected,
-            SnapshotPinOwner owner) throws SQLException {
+    private static String ownerId(SnapshotPinOwner owner) {
         String id = owner.id();
         if (!SnapshotPinOwner.fromId(id).equals(owner)
                 || id.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_OWNER_BYTES) {
             throw new IllegalArgumentException("Noncanonical or oversized Paimon retention owner");
         }
+        return id;
+    }
+
+    private static void bindOwner(java.sql.PreparedStatement statement, PaimonRetainedPublication expected,
+            String id) throws SQLException {
         statement.setString(1, expected.root().tenant());
         statement.setString(2, id);
     }

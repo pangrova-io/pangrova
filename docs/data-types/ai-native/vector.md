@@ -37,7 +37,10 @@ INSERT INTO articles (id, embedding) VALUES (1, CAST(ARRAY[0.1, 0.2, 0.3] AS ARR
 `List<Float32>` storage with field metadata
 `ARROW:extension:name=pangrova.vector` and
 `ARROW:extension:metadata=<dimension>`. Ordinary `ARRAY<FLOAT>` results have
-no vector extension metadata.
+no vector extension metadata. Extension names in the `pangrova.` namespace belong to this
+engine, so a client that cannot interpret one refuses the result with SQLSTATE `08P01` and
+the code `TRANSPORT_RESULT_SCHEMA_MISMATCH` instead of returning its physical storage; a name
+outside that namespace keeps Arrow's storage fallback.
 
 **Distance Functions:**
 

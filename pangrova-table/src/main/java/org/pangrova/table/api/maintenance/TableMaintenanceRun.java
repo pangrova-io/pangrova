@@ -63,8 +63,20 @@ public record TableMaintenanceRun(
     public static TableMaintenanceRun running(TableControlRecord record,
             MaintenanceOperation operation, String mode, String versionBefore,
             String actor, Instant startedAt, Map<String, String> details) {
-        return new TableMaintenanceRun(UUID.randomUUID(), record.tableId(), operation, mode,
+        return running(UUID.randomUUID(), record, operation, mode, versionBefore, actor, startedAt, details);
+    }
+
+    /** Creates a receipt for a host-reserved run identifier before any physical dispatch. */
+    public static TableMaintenanceRun running(UUID runId, TableControlRecord record,
+            MaintenanceOperation operation, String mode, String versionBefore,
+            String actor, Instant startedAt, Map<String, String> details) {
+        return new TableMaintenanceRun(runId, record.tableId(), operation, mode,
                 MaintenanceRunState.RUNNING, versionBefore, "", details, actor, startedAt, null);
+    }
+
+    /** Distinguishes distributed work requiring explicit continuation from synchronous maintenance. */
+    public boolean isWorkerCompaction() {
+        return operation.isCompaction() && "WORKER".equals(details.get("compaction_execution"));
     }
 
     /** Proposes a terminal receipt without replacing any original admission detail. */

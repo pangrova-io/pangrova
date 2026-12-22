@@ -50,6 +50,57 @@ fn invalid(message: &'static str) -> Error {
     Error::invalid_input(message)
 }
 
+/// Walk every live inline identity in physical order. Both compaction and
+/// row updates must prove the same allocation frontier and version stamps.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn visit_inline_lineage(fragments: &[Fragment], version: u64, high_water: u64, budget: u64,
+    mut visit: impl FnMut(u64, u32, u64, u64, u64) -> Result<()>,
+) -> Result<u64> {
+    let metadata = MetadataReadBudget::new(budget);
+    let mut count = 0u64;
+    for fragment in fragments {
+        let rows = fragment.physical_rows.ok_or_else(|| invalid("Rewrite lacks physical rows"))? as u64;
+        if rows == 0 || rows > u32::MAX as u64 || fragment.files.len() != 1
+            || fragment.clustering_id.is_some() || !fragment.metadata.is_empty() || !fragment.overlays.is_empty()
+            || fragment.files.iter().any(|file| file.base_id.is_some()) {
+            return Err(invalid("Rewrite requires ordinary non-overlaid physical fragments"));
+        }
+        if fragment.files[0].file_version()? != ConcreteFileVersion::V2_0 {
+            return Err(invalid("Ordinary rewrite carrier must preserve V2.0"));
+        }
+        let (Some(RowIdMeta::Inline(ids)), Some(RowDatasetVersionMeta::Inline(created)),
+             Some(RowDatasetVersionMeta::Inline(updated))) = (
+                fragment.row_id_meta.as_ref(), fragment.created_at_version_meta.as_ref(),
+                fragment.last_updated_at_version_meta.as_ref()) else {
+            return Err(invalid("Rewrite requires original inline stable row lineage"));
+        };
+        metadata.charge(ids.len() as u64)?;
+        metadata.charge(created.len() as u64)?;
+        metadata.charge(updated.len() as u64)?;
+        let ids = read_row_ids(ids)?;
+        let created = read_dataset_versions(created)?;
+        let updated = read_dataset_versions(updated)?;
+        if ids.len() != rows || created.len() != rows || updated.len() != rows {
+            return Err(invalid("Rewrite lineage differs from physical row counts"));
+        }
+        let deleted = match fragment.deletion_file.as_ref() {
+            Some(deletion) if deletion.base_id.is_none() && deletion.is_inline() =>
+                Some(crate::row_visibility::read_manifest_inline_deletion(deletion, rows, version, &metadata)?),
+            Some(_) => return Err(invalid("Rewrite requires inline deletion metadata")),
+            None => None,
+        };
+        for (offset, ((id, first), last)) in ids.iter().zip(created.versions()).zip(updated.versions()).enumerate() {
+            if id >= high_water || first > last || last > version {
+                return Err(invalid("Rewrite contains unallocated stable row or version"));
+            }
+            if deleted.as_ref().is_some_and(|vector| vector.contains(offset as u32)) { continue; }
+            count = count.checked_add(1).ok_or_else(|| invalid("Rewrite visible row count overflow"))?;
+            visit(fragment.id, offset as u32, id, first, last)?;
+        }
+    }
+    Ok(count)
+}
+
 /// Selected visible physical address for one accepted snapshot. Ordinary
 /// partition scans do not claim global stable-ID uniqueness; an explicit
 /// stable-ID lookup still requires the independently validated row index.
@@ -266,6 +317,78 @@ impl PartitionVisibility {
     }
 }
 
+/// Prove one caller-selected physical row against its exact retained
+/// fragment, deletion state and stable row identity. This is not a global
+/// stable-row lookup and never allocates an index for the whole dataset.
+#[cfg(feature = "snapshot-reader")]
+pub(crate) async fn select_exact_stable_row(
+    manifest: &Manifest,
+    objects: &AcceptedObjects,
+    snapshot: &str,
+    fragment: &Fragment,
+    physical_offset: u32,
+    stable_id: u64,
+    row_budget: u64,
+    metadata: &MetadataReadBudget,
+) -> Result<SnapshotRow> {
+    use crate::physical_file::read_accepted_indices;
+    if snapshot.is_empty() || !manifest.uses_stable_row_ids() {
+        return Err(invalid("Exact Blob row requires stable retained lineage"));
+    }
+    let visibility = PartitionVisibility::open(
+        manifest, objects, fragment, row_budget, metadata,
+    ).await?;
+    if u64::from(physical_offset) >= visibility.physical_rows
+        || visibility.deletions.contains(physical_offset)
+    {
+        return Err(invalid("Exact selected row is not visible in its retained fragment"));
+    }
+    let count = visibility.physical_rows;
+    let actual = match fragment.row_id_meta.as_ref()
+        .ok_or_else(|| invalid("Missing retained stable row identity"))? {
+        RowIdMeta::Inline(bytes) => {
+            metadata.charge(bytes.len() as u64)?;
+            let sequence = read_row_ids(bytes)?;
+            if sequence.len() != count {
+                return Err(invalid("Retained inline row IDs differ from accepted physical rows"));
+            }
+            sequence.get(physical_offset as usize)
+                .ok_or_else(|| invalid("Retained inline row identity is absent"))?
+        }
+        RowIdMeta::Column => {
+            let file = fragment.row_lineage_file(ROW_ID_FIELD_ID)?
+                .ok_or_else(|| invalid("Missing retained stable row carrier"))?;
+            let version = file.file_version()?;
+            if !matches!(version, ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2) {
+                return Err(invalid("Unqualified stable row carrier file version"));
+            }
+            let projection = lineage_projection(file, &[LineageKind::Id])?;
+            let reader = open_scoped_file_with_budget(
+                objects.file(manifest, file)?, version, count, Some(projection), metadata.clone(),
+            ).await?;
+            let (_, mut batches) = read_accepted_indices(&reader, &[physical_offset]).await?;
+            let batch = batches.try_next().await?
+                .filter(|batch| batch.num_rows() == 1 && batch.num_columns() == 1)
+                .ok_or_else(|| invalid("Retained row carrier did not return one selected identity"))?;
+            let value = batch.column(0).as_any().downcast_ref::<UInt64Array>()
+                .filter(|column| column.len() == 1 && !column.is_null(0))
+                .ok_or_else(|| invalid("Retained stable row carrier is not a UInt64 identity"))?.value(0);
+            if batches.try_next().await?.is_some() {
+                return Err(invalid("Retained row carrier returned another identity"));
+            }
+            value
+        }
+    };
+    if actual != stable_id || actual >= manifest.next_row_id {
+        return Err(invalid("Selected physical row differs from retained stable identity"));
+    }
+    Ok(SnapshotRow {
+        authority: objects.authority.clone(),
+        snapshot: snapshot.to_owned(),
+        address: RowAddress::new_from_parts(visibility.partition, physical_offset),
+    })
+}
+
 struct FragmentVersions {
     physical_rows: u64,
     deletions: Arc<DeletionVector>,
@@ -289,6 +412,19 @@ impl StableRowScope {
         row_budget: u64,
         metadata_budget: u64,
     ) -> Result<Self> {
+        Self::indexed_rows(snapshot, manifest, objects, row_budget, metadata_budget)
+            .await.map(|(scope, _)| scope)
+    }
+
+    /// Use the same live population that was checked for duplicates and tombstones
+    /// during index construction. Callers cannot synthesize IDs from physical slots.
+    pub(crate) async fn indexed_rows(
+        snapshot: String,
+        manifest: &Manifest,
+        objects: &AcceptedObjects,
+        row_budget: u64,
+        metadata_budget: u64,
+    ) -> Result<(Self, HashSet<u64>)> {
         objects.require_manifest(manifest)?;
         if snapshot.is_empty()
             || !manifest.uses_stable_row_ids()
@@ -420,13 +556,13 @@ impl StableRowScope {
                 "Live row index count differs from accepted deletion visibility",
             ));
         }
-        Ok(Self {
+        Ok((Self {
             authority: objects.authority.clone(),
             snapshot,
             index: RowIdIndex::new(&indices)?,
             versions,
             visible_rows,
-        })
+        }, live_ids))
     }
 
     pub(crate) fn resolve(&self, stable_id: u64) -> Result<SnapshotRow> {

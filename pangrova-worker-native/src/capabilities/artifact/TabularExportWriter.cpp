@@ -2,7 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include "capabilities/artifact/TabularExportWriter.h"
-#include "capabilities/artifact/BoundedTabularOutputStream.h"
+#include "engine/resource/BoundedTabularOutputStream.h"
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/velox/serde/CanonicalArrowBatchBridge.h"
 
@@ -53,7 +53,7 @@ TabularExportWriter::TabularExportWriter(
     throw std::runtime_error(
         "Failed to open tabular export file: " + sink.status().ToString());
   }
-  sink_ = std::make_shared<BoundedTabularOutputStream>(*sink, maximum_bytes);
+  sink_ = std::make_shared<resource::BoundedTabularOutputStream>(*sink, maximum_bytes);
 
   arrow_pool_ = std::make_shared<memory::ColumnarMemoryPool>(pool_->shared_from_this());
   auto options = arrow::ipc::IpcWriteOptions::Defaults();

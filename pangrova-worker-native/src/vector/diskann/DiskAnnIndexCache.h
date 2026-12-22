@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -18,7 +19,8 @@ class DiskAnnIndexCache final {
 
   // Returns cached index or loads from disk. Returns nullptr on load failure.
   std::shared_ptr<VamanaIndex> getOrLoad(
-      const std::string& path, int64_t dimension);
+      const std::string& path, int64_t dimension,
+      const std::function<void()>& checkpoint = {});
 
   // Explicitly evict an entry.
   void evict(const std::string& path);

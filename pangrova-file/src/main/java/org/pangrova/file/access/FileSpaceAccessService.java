@@ -71,11 +71,46 @@ public final class FileSpaceAccessService {
         return context.authority().read(() -> {
             FileOperation requested = FileOperation.parse(operation);
             Resolved resolved = resolve(user, kind, catalog, schema, name, path, requested);
-            FileAccessGrant grant = resolved.grant();
-            context.audit().granted(resolved.principal().principal(),
-                    tenantId(resolved.principal()), resolved.space(), grant.path(),
-                    requested, grant.expiresAtEpochMillis(), grant.workerUrl());
-            return grant;
+            return issue(resolved, requested);
+        });
+    }
+
+    private FileAccessGrant issue(Resolved resolved, FileOperation requested) {
+        FileAccessGrant grant = resolved.grant();
+        context.audit().granted(resolved.principal().principal(), tenantId(resolved.principal()),
+                resolved.space(), grant.path(), requested, grant.expiresAtEpochMillis(), grant.workerUrl());
+        return grant;
+    }
+
+    /** A selection stays bound to one Stage and profile even if the SQL name is reused. */
+    public record StageSelection(FileAccessGrant grant, StageHeadScope scope) {}
+
+    /** Captures the revision and the authorized HEAD or LIST grant under the same authority boundary. */
+    public StageSelection selectStage(UserIdentity user, String catalog, String schema, String name,
+            String path, boolean directory) {
+        return context.authority().read(() -> {
+            FileOperation operation = directory ? FileOperation.LIST : FileOperation.HEAD;
+            Resolved resolved = resolve(user, "stages", catalog, schema, name,
+                    directory ? path : requireObjectPath(path), operation);
+            return new StageSelection(issue(resolved, operation), resolved.scope());
+        });
+    }
+
+    /** Reauthorize one selected object before issuing any delete on the original storage revision. */
+    public FileAccessGrant stageDelete(UserIdentity user, String catalog, String schema, String name,
+            StageSelection selection, String path) {
+        return context.authority().read(() -> {
+            String selected = selection.grant().path();
+            boolean matches = "head".equals(selection.grant().operation())
+                    ? selected.equals(path) : selected.isEmpty() || path.startsWith(selected + "/");
+            if (!matches || !requireObjectPath(path).equals(path)) {
+                throw new AccessDeniedException("Object differs from the selected Stage path");
+            }
+            Resolved resolved = resolve(user, "stages", catalog, schema, name, path, FileOperation.DELETE);
+            if (!resolved.scope().equals(selection.scope())) {
+                throw new AccessDeniedException("Stage or storage profile changed during removal");
+            }
+            return issue(resolved, FileOperation.DELETE);
         });
     }
 
@@ -230,7 +265,8 @@ public final class FileSpaceAccessService {
                 revision.incarnationId(), revision.revision(), route));
         String signature = FileAccessSignature.sign(context.signingSecret(), encoded);
         return new Resolved(space, principal, new FileAccessGrant(workerUrl, encoded, signature,
-                normalizedOperation.wireName(), normalizedPath, expiresAt));
+                normalizedOperation.wireName(), normalizedPath, expiresAt), new StageHeadScope(space.id(),
+                space.updatedAt(), profile.name(), revision.incarnationId(), revision.revision()));
     }
 
     private void authorize(UserIdentity user, FileSpace space, FileOperation operation) {
@@ -398,7 +434,7 @@ public final class FileSpaceAccessService {
             @JsonInclude(JsonInclude.Include.NON_NULL) FileStorageRoute route) {
     }
 
-    private record Resolved(FileSpace space, UserIdentity principal, FileAccessGrant grant) {
+    private record Resolved(FileSpace space, UserIdentity principal, FileAccessGrant grant, StageHeadScope scope) {
     }
 
     public record StageLink(FileSpace space, UserIdentity principal, String path) {}

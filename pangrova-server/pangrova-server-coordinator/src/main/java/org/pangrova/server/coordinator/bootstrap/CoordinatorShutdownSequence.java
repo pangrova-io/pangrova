@@ -24,6 +24,7 @@ import static org.pangrova.common.lifecycle.ResourceCloser.present;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
+import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import javax.sql.DataSource;
 
 /**
@@ -39,6 +40,8 @@ final class CoordinatorShutdownSequence {
             JournaledCdcRuntime cdcRuntime,
             HttpBootstrap http, ModuleIntegrationBootstrap moduleBootstrap,
             NativeDatasetControlBootstrap nativeDatasetControl, MetadataBootstrap metadataBootstrap,
+            org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
+                    org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease,
             PluginConnectorHandleFactory connectorHandleFactory,
             org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority,
             DataSource metadataDataSource, SecurityBootstrap security, ObservabilityBootstrap observability,
@@ -66,6 +69,11 @@ final class CoordinatorShutdownSequence {
         ResourceCloser.closeAll(null,
                 () -> lifecycle.step("maintenance",
                         present(owners.maintenanceLeadership(), MaintenanceLeadershipBootstrap::close)),
+                () -> lifecycle.step("table-maintenance-drain",
+                        present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::drainTableMaintenance)));
+        // The table visitor can still own a Worker compaction run, connector or HA grant.
+        // Its unconfirmed local exit blocks draining those shared owners.
+        ResourceCloser.closeAll(null,
                 () -> lifecycle.step("branch",
                         present(owners.branchTtlCleanupTask(), CoordinatorShutdownSequence::closeBranchCleanup)),
                 () -> lifecycle.step("cdc-runtime",
@@ -92,6 +100,8 @@ final class CoordinatorShutdownSequence {
         lifecycle.step("modules", present(owners.moduleBootstrap(), CoordinatorShutdownSequence::closeModules));
         lifecycle.step("dataset-control", present(owners.nativeDatasetControl(), NativeDatasetControlBootstrap::close));
         lifecycle.step("metadata", present(owners.metadataBootstrap(), MetadataBootstrap::shutdown));
+        lifecycle.step("paimon-format", present(owners.paimonFormatLease(),
+                org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::close));
         lifecycle.step("connectors", present(owners.connectorHandleFactory(), PluginConnectorHandleFactory::shutdown));
         lifecycle.step("execution-authority", present(owners.executionAuthority(),
                 org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority::close));
@@ -203,14 +213,8 @@ final class CoordinatorShutdownSequence {
     }
 
     static void closeDataSource(DataSource dataSource) {
-        if (dataSource instanceof AutoCloseable closeable) {
-            try {
-                closeable.close();
-            } catch (RuntimeException | Error failure) {
-                throw failure;
-            } catch (Exception failure) {
-                throw new IllegalStateException("Metadata DataSource has not closed", failure);
-            }
+        if (dataSource != null) {
+            PooledDataSourceFactory.close(dataSource);
         }
     }
 

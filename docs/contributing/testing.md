@@ -33,20 +33,24 @@ and unknown outcomes where relevant. A source test, compile or proposal is not a
 
 ## 3. JVM and Native validation
 
-After preparing the pinned dependencies, select the owning module, for example:
+After preparing the pinned dependencies, choose a check for the current stage.
+Compile a batch with its upstream modules when their code changed. For a focused
+test with current upstream artifacts, name the affected test class. At integration,
+include the module suite unless a broader run already covers it.
 
 ```bash
+mvn -q -pl pangrova-parser -am test-compile
 mvn -q -pl pangrova-parser -am test
-mvn -q -pl pangrova-parser -am verify -Pstatic-analysis
+mvn -q -pl pangrova-parser -am verify -Pspotbugs-analysis -DskipTests
 ```
 
-For Native changes build and package the exact JNI library and run:
+The last command runs static analysis only. For Native changes, build and
+package the exact JNI library once for the combined candidate. Run the applicable
+Native tests and stage the matching Java runtime.
 
 ```bash
 ./pangrova-worker-native/bin/build-native.sh
 python3 pangrova-worker-native/bin/run-native-tests.py
-mvn -q -DskipTests install
-mvn -q test
 ```
 
 Native memory, ownership, JNI and concurrency changes require matching ASan
@@ -54,19 +58,86 @@ dependency cohorts. See [ASan preparation](developer-guide.md#13-matching-addres
 
 ## 4. Test selection and E2E
 
-The root Maven profiles select integration-test, e2e and full-regression.
-Prepare the real services, immutable fixtures and exact release artifacts
-described in the build pipeline before running an applicable profile.
+Batch related changes locally across contributors. During implementation,
+use compilation and focused checks when they can inform the next edit.
+Before the final commit, one contributor collects the remaining selections
+for the entire candidate, prepares the matching runtime and runs E2E and
+smoke together. Push the verified batch together.
+
+Use one Maven invocation for compatible ordinary classes that share the same
+fixtures, backend and runtime. Surefire reuses one fork in the integration
+module. Preserve independent test data, mapped ports and cleanup. This example
+assumes the runtime dependencies are installed and the fixture and stage
+properties described in the build pipeline are available to Maven.
 
 ```bash
-mvn -q -Pintegration-test test
-mvn -q -Pe2e test
-mvn -q -Pfull-regression verify
+mvn -B -Pnative-runtime,full-regression \
+  -pl pangrova-testing/pangrova-testing-integration-tests \
+  -Dtest=ActivationSmokeE2ETest,OllamaAiSqlE2ETest -DfailIfNoTests=true test
 ```
 
 Daily tests exclude native-required, routing-integration, performance and E2E.
 Full regression includes them but excludes native-runtime-owner selections,
-which run separately in isolated JVMs. Check actual counts and assumptions.
+which run separately in isolated JVMs. For broad changes use the complete
+[build sequence](https://github.com/pangrova-io/pangrova/blob/main/.pangrova/rules/build-pipeline.md#full-chain)
+in place of overlapping focused runs. The reactor includes activation smoke.
+Check the reports for every requested class and method, counts and skips. A
+nonempty run alone cannot establish that all requests matched. After a failure,
+diagnose the failing selection and repeat the checks affected by the fix.
+
+### Independent-process suites
+
+The `e2e` suites under `…integration.e2e.speculation` launch real Coordinator,
+Worker and CLI JVMs from a frozen runtime stage instead of the test classpath, so
+they verify packaged classpaths, service discovery and the shipped JNI resource.
+CI stages that layout from the production image with
+`.pangrova/scripts/stage-production-regression-native.sh`, which requires Linux
+x86_64. Locally, build the same layout from this workstation with:
+
+```bash
+mkdir -p /tmp/pangrova-runtime
+.pangrova/scripts/stage-local-runtime.sh pangrova-worker-native/build /tmp/pangrova-runtime
+```
+
+The staging command packages the selected JNI library for both the Worker and
+the platform classifier. It verifies every staged copy of that platform resource
+before writing the manifest. With `--skip-maven`, all copies must already match.
+Use this option only after building and installing the same candidate. Reuse
+that frozen stage across compatible suites. Rebuild it when source, dependencies,
+classifier, build flags or packaging inputs change.
+
+The script needs a Release CMake build directory and prints the three
+`-Dpangrova.e2e.local.*` properties that the suites require. Pass the AI fixture
+image ID and `-Dpangrova.e2e.excludedGroups=` as the other E2E suites do. The
+consumer re-verifies the frozen JAR manifest, the ordered role classpaths and
+that every staged JNI entry matches the Release library byte for byte, so a
+stale stage fails instead of testing old code.
+
+Published images and tagged archives use role-local plugins. Production regression
+freezes the Coordinator, Worker and Standalone classpaths and the three private
+plugin trees per role. The image digest, source revision, classifier and manifest
+must agree. The linked OSS suite freezes its separate classifier and plugin
+inventory independently. Local candidate settings cannot claim image provenance.
+
+Use a separate empty directory for a local run with isolated connectors. Staging
+copies each plugin and its dependencies into the role directory. Subsequent
+Maven builds can rewrite their outputs without changing the staged JARs.
+Create a new stage to exercise a newer build.
+
+```bash
+mkdir -p /tmp/pangrova-isolated-runtime
+.pangrova/scripts/stage-local-runtime.sh pangrova-worker-native/build \
+  /tmp/pangrova-isolated-runtime --isolated-connector-candidate
+```
+
+In addition to the three printed properties, set
+`-Dpangrova.e2e.local.isolated-connector-candidate=true`. The original stager
+qualifies the official independent Iceberg, Paimon and Lance module closures;
+the frozen manifest covers their role-local plugin JARs and the Standalone
+inventory. Independent Coordinator and Worker JVMs select their own verified
+plugin roots in their existing process configuration. This is an explicit
+local test candidate, not production qualification or image provenance; all
+existing capability and runtime checks still apply.
 
 ## 5. Reference checks and performance
 
@@ -93,3 +164,30 @@ define actual selection. Do not infer coverage or performance gates from
 historical diagrams. Inspect the exact first failure and retain revision,
 test counts, skips, fixture versions, environmental limitations and measured
 results. Full qualification remains separate from the closest regression.
+
+### Reading a pull request run
+
+Each push to an open PR evaluates the cumulative PR diff. A later push may
+cancel an unfinished run. Start with **Validation result** on the current
+revision. Its dependencies show which checks ran.
+Open **Select validation scope** to inspect the inputs. A failed, cancelled,
+missing or skipped required job blocks the result.
+
+| Change or failure | Where to look |
+|---|---|
+| Repository policy, doc references or behaviour | **Repository tooling checks** also runs dead-stub detection for runtime changes. |
+| Documentation or site changes | **Website publication and links** builds the site and checks TypeScript. Pages deployment uses the same build steps on `main`. |
+| Lance compatibility | The SDK job compares its checkout with the commit that passed both protocol descriptor checks. |
+| Native function catalogue | Open the platform's retained catalogue and capture receipt. CI compares the original export byte for byte with the recorded inventory after binding the reference to the current protocol. The packaged Worker handshake runs separately. |
+| CLI packaging or static analysis | JDK 17 runs the packaged CLI against a local HTTP session. Java static analysis checks positive and negative SpotBugs filter matches. |
+| Independent process tests | The production job runs each tagged selection in isolation and installs the tested Python 3.12 wheel for its SQL and Flight probes. |
+
+When adding an isolated test, apply `@Tag("native-runtime-owner")` to the
+specific method or to the entire class if all its tests require a separate
+process. Update the corresponding image or linked OSS selection and run
+`RegressionSelectionTest`. Keep the other methods in the ordinary reactor.
+
+JMH builds the base and candidate on one runner and can start as soon as the
+Iceberg dependency check passes. The TPC transport check waits for the CLI
+artifact. Scheduled measurements use dedicated hardware. For a manual run,
+select the default branch and configure `TPC_BENCHMARK_CONFIG_DIR` first.

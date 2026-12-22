@@ -1,6 +1,6 @@
 package org.pangrova.file.api.importing;
 
-import org.pangrova.file.api.enums.StageTransferKind;
+import org.pangrova.file.api.importing.enums.StageTransferKind;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -57,7 +57,12 @@ public final class StageExactPublication {
 
     /** The one canonical relative target used by both single and multipart publication. */
     public static String publicationPath(UUID id, CopyReceipt content) {
-        return "publications/" + content.object().tenantScope() + "/" + Objects.requireNonNull(id);
+        return publicationPath(id, content.object().tenantScope());
+    }
+
+    public static String publicationPath(UUID id, String tenantScope) {
+        Sha256Digests.requireSha256(tenantScope, "Stage publication tenant scope");
+        return "publications/" + tenantScope + "/" + Objects.requireNonNull(id);
     }
 
     /** An actual new durable reservation, issued exactly once before payload I/O. */

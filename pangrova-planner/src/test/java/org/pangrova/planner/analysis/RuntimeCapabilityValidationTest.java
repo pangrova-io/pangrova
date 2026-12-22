@@ -13,8 +13,7 @@ import org.pangrova.planner.substrait.SubstraitPlanSerializer;
 import org.pangrova.planner.validation.NativeCapabilityRegistry;
 import org.pangrova.protocol.v2.CapabilityInventory;
 
-import java.nio.file.Files;
-import org.pangrova.testing.testkit.TestProjectPaths;
+import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
@@ -29,8 +28,7 @@ class RuntimeCapabilityValidationTest {
 
     @Test
     void actualYearCapabilitySurvivesValidatedSerializationAndInventoryChanges() throws Exception {
-        CapabilityInventory actual = CapabilityInventory.parseFrom(Files.readAllBytes(TestProjectPaths.findProjectRoot().resolve(
-                "pangrova-protocol/src/test/resources/function-contracts/actual-native-catalogue.bin")));
+        CapabilityInventory actual = ActualNativeCatalogue.inventory();
         var advertised = NativeCapabilityRegistry.fromInventories(List.of(actual));
         assertThat(advertised.isFunctionSupported("year")).isTrue();
         assertThat(advertised.isFunctionSupported("nonexistent_function")).isFalse();
@@ -63,8 +61,7 @@ class RuntimeCapabilityValidationTest {
 
     @Test
     void reusesOnlyTheCurrentValidatedImmutableInventory() throws Exception {
-        var actual = CapabilityInventory.parseFrom(Files.readAllBytes(TestProjectPaths.findProjectRoot().resolve(
-                "pangrova-protocol/src/test/resources/function-contracts/actual-native-catalogue.bin")));
+        var actual = ActualNativeCatalogue.inventory();
         var active = new AtomicReference<>(List.of(actual));
         var view = NativeCapabilityRegistry.live(active::get);
         var original = view.get();

@@ -7,6 +7,8 @@ import org.pangrova.persistence.jdbc.api.security.policy.CurrentTableAuthorizati
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildAbandonment;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.NativeSubmissionCandidate;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
+import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.DroppedMappingRetirement;
+import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
@@ -26,7 +28,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -814,7 +815,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                    OR (d.state IN ('READY','STALE') AND b.generation IS NOT NULL))
               AND COALESCE(b.updated_at,d.updated_at)<=?
               AND NOT EXISTS (SELECT 1 FROM artifact_snapshot_pins p
-                   WHERE p.tenant_id=d.tenant_id AND p.index_id=d.index_id
+                   WHERE p.owner_kind='INDEX' AND p.tenant_id=d.tenant_id AND p.index_id=d.index_id
                      AND p.generation=COALESCE(b.generation,d.generation)
                      AND p.attempt_id=COALESCE(b.native_submission_attempt_id,d.native_submission_attempt_id))
               AND NOT EXISTS (SELECT 1 FROM artifact_build_jobs j
@@ -1081,50 +1082,14 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         }, IndexMetadataMapper::mapDescriptorList);
     }
 
-    List<IndexDescriptor> findReadyIndexesForColumns(
-            String tenantId, String catalog, String schema, String table,
-            List<String> columns, boolean includeStale) {
-        try (var connection = dataSource().getConnection();
-                var selection = JdbcArraySelection.create(connection, columns);
-                var statement = connection.prepareStatement("""
-                        SELECT d.*, m.source_id, m.source_snapshot, m.artifact_type, m.format_id,
-                               m.format_major, m.format_minor, m.schema_sha256, m.writer_build_id,
-                               m.scalar_source_owner_identity, m.scalar_source_authority_sha256
-                        FROM index_descriptors d
-                        LEFT JOIN index_generation_manifests m ON m.index_id=d.index_id
-                        AND m.generation=d.generation AND m.state='ACTIVE'
-                        WHERE d.tenant_id=? AND d.catalog_name=? AND d.schema_name=? AND d.table_name=?
-                        AND (d.state='READY' OR (? AND d.state='STALE'))
-                        AND jsonb_exists_any(d.column_names, ?)
-                        """)) {
-            statement.setString(1, tenantId);
-            statement.setString(2, catalog);
-            statement.setString(3, schema);
-            statement.setString(4, table);
-            statement.setBoolean(5, includeStale);
-            statement.setArray(6, selection.array());
-            try (var rows = statement.executeQuery()) {
-                var indexes = new ArrayList<IndexDescriptor>();
-                while (rows.next()) {
-                    var index = mapDescriptor(rows);
-                    if ((index.indexType().requiresNativeArtifact()
-                            || IndexMetadataMapper.qualifiesScalarPublication(rows, index.indexType()))
-                            && index.columnNames().stream().anyMatch(columns::contains)) {
-                        indexes.add(index);
-                    }
-                }
-                return List.copyOf(indexes);
-            }
-        } catch (SQLException failure) {
-            throw new MetastoreException("Ready index selection failed", failure);
-        }
-    }
 
     void dropIndex(String indexId, Instant timestamp) {
         updateIndexState(indexId, IndexState.DROPPED.name(), timestamp);
     }
 
-    boolean retireDroppedIndexMappings(String indexId, Instant expectedUpdatedAt, int expectedGeneration) {
+    DroppedMappingRetirement retireDroppedIndexMappingPage(String indexId, Instant expectedUpdatedAt,
+            int expectedGeneration, int limit) {
+        if (limit <= 0) throw new IllegalArgumentException("limit must be positive");
         try (Connection connection = dataSource().getConnection()) {
             connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
             connection.setAutoCommit(false);
@@ -1132,11 +1097,14 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                 if (!lockExpectedDescriptor(connection, indexId, expectedUpdatedAt,
                         IndexState.DROPPED, expectedGeneration)) {
                     connection.rollback();
-                    return false;
+                    return new DroppedMappingRetirement(MappingRetirementState.FENCE_CHANGED, 0);
                 }
-                retireAllObservedMappings(connection, indexId, loadAllMappings(connection, indexId));
+                List<IndexFileMapping> mappings = loadDroppedMappingPage(connection, indexId, limit);
+                retireAllObservedMappings(connection, indexId, mappings);
+                MappingRetirementState state = hasRemainingMappings(connection, indexId)
+                        ? MappingRetirementState.MORE_MAPPINGS : MappingRetirementState.DRAINED;
                 connection.commit();
-                return true;
+                return new DroppedMappingRetirement(state, mappings.size());
             } catch (SQLException | RuntimeException failure) {
                 rollbackAfterFailure(connection, failure);
                 throw failure;
@@ -1146,11 +1114,12 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         }
     }
 
-    private static List<IndexFileMapping> loadAllMappings(Connection connection, String indexId)
-            throws SQLException {
+    private static List<IndexFileMapping> loadDroppedMappingPage(Connection connection, String indexId,
+            int limit) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT * FROM index_file_mappings WHERE index_id=? ORDER BY generation,data_file_path")) {
+                "SELECT * FROM index_file_mappings WHERE index_id=? ORDER BY generation,data_file_path LIMIT ?")) {
             statement.setString(1, indexId);
+            statement.setInt(2, limit);
             try (ResultSet rows = statement.executeQuery()) {
                 return IndexMetadataMapper.mapMappingList(rows);
             }
@@ -1167,6 +1136,10 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                     if (!"DROPPED".equals(state) || hasRemainingMappings(connection, indexId)) {
                         throw new IllegalStateException(
                                 "Only a dropped index with no remaining mappings may be purged: " + indexId);
+                    }
+                    if (hasNativeGenerationOutputs(connection, indexId)) {
+                        throw new IllegalStateException(
+                                "Native index output retirement is not acknowledged: " + indexId);
                     }
                     try (PreparedStatement statement = connection.prepareStatement(
                             "DELETE FROM index_descriptors WHERE index_id=? AND state='DROPPED'")) {
@@ -1190,6 +1163,46 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             statement.setString(1, indexId);
             try (ResultSet rows = statement.executeQuery()) {
                 return rows.next() ? rows.getString(1) : null;
+            }
+        }
+    }
+
+    boolean hasPendingNativeGenerationRetirement(String indexId) {
+        try (Connection connection = dataSource().getConnection()) {
+            return hasNativeGenerationOutputs(connection, indexId);
+        } catch (SQLException failure) {
+            throw new MetastoreException("Failed to inspect Native index generation retirement", failure);
+        }
+    }
+
+    private static boolean hasNativeGenerationOutputs(Connection connection, String indexId) throws SQLException {
+        // Descriptor deletion cascades to the publication manifests. Preserve the original
+        // Native generation identity rather than infer that draining scalar mappings retired it.
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT 1 FROM index_descriptors d WHERE d.index_id=? AND (
+                    EXISTS (SELECT 1 FROM index_generation_manifests m
+                        WHERE m.index_id=d.index_id AND m.object_count>0
+                          AND m.artifact_type IN ('TEXT_INDEX','VECTOR_INDEX')
+                          AND (m.state<>'RETIRED' OR NOT EXISTS (
+                              SELECT 1 FROM artifact_build_jobs terminal
+                              WHERE terminal.tenant_id=d.tenant_id AND terminal.artifact_id=m.index_id
+                                AND terminal.staging_generation=m.generation::text
+                                AND terminal.source_id=m.source_id AND terminal.source_snapshot=m.source_snapshot
+                                AND terminal.artifact_type=m.artifact_type
+                                            AND terminal.manifest_sha256=m.manifest_sha256
+                                AND terminal.published_object_count=m.object_count
+                                AND terminal.published_total_bytes=m.total_bytes
+                                AND terminal.native_index_reclaimed_at IS NOT NULL)))
+                    OR EXISTS (SELECT 1 FROM artifact_build_jobs j
+                        WHERE j.tenant_id=d.tenant_id AND j.artifact_id=d.index_id
+                          AND j.native_index_reclaimed_at IS NULL
+                          AND j.state='PUBLISHED' AND j.artifact_type IN ('TEXT_INDEX','VECTOR_INDEX')
+                          AND (j.published_object_count>0 OR EXISTS (SELECT 1 FROM artifact_build_outputs o
+                              WHERE o.tenant_id=j.tenant_id AND o.job_id=j.job_id))))
+                """)) {
+            statement.setString(1, indexId);
+            try (ResultSet rows = statement.executeQuery()) {
+                return rows.next();
             }
         }
     }

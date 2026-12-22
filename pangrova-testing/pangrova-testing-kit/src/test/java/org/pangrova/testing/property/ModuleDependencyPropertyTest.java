@@ -781,11 +781,17 @@ class ModuleDependencyPropertyTest {
         if (friends == null) {
             return;
         }
-        for (String importedPackage : importedPackages(model, policy.artifactId(), target)) {
+        for (String importedType : model.importedTypes(policy.artifactId(), "main")) {
+            String ownedPackage = model.packageOf(importedType);
+            if (ownedPackage == null || !target.equals(model.ownerOf(ownedPackage))) {
+                continue;
+            }
+            // Generated wire classes may resolve to the declared owner package, rather than their source namespace.
+            // Check the exact imported qualified name so a generated namespace can remain explicitly restricted.
             assertThat(friends)
                     .as("%s may only import %s from %s; %s", policy.artifactId(), friends, target,
-                            model.witness(policy.artifactId(), "main", importedPackage))
-                    .anyMatch(friend -> isUnder(importedPackage, friend));
+                            model.typeWitness(policy.artifactId(), "main", importedType))
+                    .anyMatch(friend -> isUnder(importedType, friend));
         }
     }
 
@@ -1009,6 +1015,11 @@ class ModuleDependencyPropertyTest {
             return rawImports.getOrDefault(artifact, Map.of()).getOrDefault(kind, Set.of());
         }
 
+        String typeWitness(String artifact, String kind, String type) {
+            return policies.get(artifact).path() + "/src/" + kind + "/java/"
+                    + witnesses.get(artifact).get(kind).get(type) + " -> " + type;
+        }
+
         String witness(String artifact, String kind, String packageName) {
             return new TreeMap<>(witnesses.get(artifact).get(kind)).entrySet().stream()
                     .filter(entry -> packageName.equals(packageOf(entry.getKey())))
@@ -1116,6 +1127,7 @@ class ModuleDependencyPropertyTest {
                     .filter(path -> !path.toString().contains("/target/"))
                     .filter(path -> !path.toString().contains("/node_modules/"))
                     .filter(path -> !path.toString().contains("/.git/"))
+                    .filter(path -> !path.toString().contains("/.qoder/"))
                     .forEach(pom -> {
                         String relative = root.relativize(pom.getParent()).toString().replace('\\', '/');
                         poms.put(pomArtifactId(pom), relative.isEmpty() ? "." : relative);

@@ -3,7 +3,6 @@ package org.pangrova.worker.bootstrap.phase;
 import org.pangrova.worker.resource.memory.ShuffleServiceMemoryLease;
 
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPuller;
@@ -22,8 +21,7 @@ import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.bootstrap.lifecycle.WorkerResourceShutdown;
 import org.pangrova.worker.bootstrap.lifecycle.WorkerShutdownSequence;
-import org.pangrova.worker.jni.NativeRuntime;
-import org.pangrova.worker.jni.NativeCommandBuilder;
+import org.pangrova.worker.jni.NativeMetricsSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,21 +43,10 @@ public final class WorkerResourceBootstrap {
      */
     public static void startResources(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
         var rc = config.resourceConfig();
-        // Task 148: reuse the shared MemoryArbitrator and TenantResourceTracker
-        // created by WorkerBootstrap so native and Java memory share a single
-        // unified budget. Fall back to local creation for backward compat
-        // (standalone tests that call startResources directly).
-        TenantResourceTracker tenantTracker = refs.tenantResourceTracker();
-        if (tenantTracker == null) {
-            tenantTracker = new TenantResourceTracker();
-            refs.setTenantResourceTracker(tenantTracker);
-        }
-        MemoryArbitrator arbitrator = refs.memoryArbitrator();
-        if (arbitrator == null) {
-            arbitrator = new MemoryArbitrator(
-                    rc.memoryBudgetBytes(), rc.systemReservedBytes(), tenantTracker);
-            refs.setMemoryArbitrator(arbitrator);
-        }
+        var tenantTracker = new TenantResourceTracker();
+        var arbitrator = new MemoryArbitrator(rc.memoryBudgetBytes(), rc.systemReservedBytes(), tenantTracker);
+        refs.setTenantResourceTracker(tenantTracker);
+        refs.setMemoryArbitrator(arbitrator);
         ThreadBudgetTracker threadPool = new ThreadBudgetTracker(rc.queryThreads(), rc.ioThreads(),
                 rc.schedulerThreads());
         SpillManager spillManager = rc.spillDirectory() != null
@@ -75,9 +62,6 @@ public final class WorkerResourceBootstrap {
                 pool -> LOG.warn("event=oom_kill_query pool={} usedBytes={}", pool.getName(), pool.getUsedBytes()));
         refs.setResourceManager(new ResourceManager(arbitrator, threadPool, spillManager, pressureHandler));
         refs.setNodeMemoryPool(nodePool);
-        if (refs.nativeAvailable()) {
-            startShuffleServiceLease(config, refs);
-        }
         LOG.info("event=phase_started phase=resources memoryMB={} nodePoolMB={} queryThreads={} "
                         + "ioThreads={} schedulerThreads={} tenantQuotaEnabled=true",
                 rc.memoryBudgetBytes() / (1024 * 1024),
@@ -102,18 +86,13 @@ public final class WorkerResourceBootstrap {
             return;
         }
         NativeMetricsPuller puller = new NativeMetricsPuller(
-                timeoutMs -> {
-                    byte[] cmd = NativeCommandBuilder.getMetrics();
-                    byte[] resp = NativeRuntime.nativeCommand(0, cmd);
-                    return NativeCommandBuilder.extractResultPayload(resp);
-                });
+                NativeMetricsSource::capture, NATIVE_METRICS_INTERVAL_MS);
         NativeMetricsPublisher publisher = new NativeMetricsPublisher(puller, observability.metricsProvider());
         refs.setNativeMetricsPublisher(publisher);
         ScheduledExecutorService executor = ManagedExecutorFactory.newSingleThreadScheduledExecutor(
                 "worker-native-metrics");
         refs.setMetricsExecutor(executor);
-        executor.scheduleAtFixedRate(
-                publisher::pullAndPublish, 0, NATIVE_METRICS_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        publisher.start(executor);
         LOG.info("event=phase_started phase=native_metrics intervalMs={}", NATIVE_METRICS_INTERVAL_MS);
     }
 

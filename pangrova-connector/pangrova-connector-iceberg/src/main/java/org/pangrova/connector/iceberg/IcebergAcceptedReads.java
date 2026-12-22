@@ -9,12 +9,15 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
+import org.pangrova.connector.iceberg.enums.IcebergSystemTableKind;
+import org.pangrova.connector.iceberg.handle.IcebergSystemTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 
@@ -51,11 +54,62 @@ final class IcebergAcceptedReads {
         });
     }
 
+    Optional<org.pangrova.connector.api.metadata.IcebergInitialWriteSeed> initialWriteSeed(
+            ConnectorSession session, SchemaTableName name) {
+        return authority.flatMap(owner -> {
+            var key = sessionKey(session, owner, name);
+            var selected = owner.initialIcebergWriteSeed(key);
+            selected.ifPresent(seed -> {
+                if (!seed.key().equals(key) || !seed.catalog().deployment().equals(owner.deployment())) {
+                    throw new SecurityException("Iceberg initial seed differs from its authorized selection");
+                }
+            });
+            return selected;
+        });
+    }
+
+    Optional<org.pangrova.connector.api.metadata.IcebergInitialWriteSeed> initialWriteSeed(
+            ConnectorSession session, IcebergTableHandle handle) {
+        if (handle.snapshotId().isPresent()) return Optional.empty();
+        var name = new SchemaTableName(handle.schemaName(), handle.tableName());
+        var selected = authority.flatMap(owner -> {
+            var key = sessionKey(session, owner, name);
+            var retained = owner.retainedIcebergInitialSeed(key);
+            retained.ifPresent(seed -> {
+                if (!seed.key().equals(key) || !owner.deployment().equals(seed.catalog().deployment())) {
+                    throw new SecurityException("Iceberg empty read belongs to a different deployment");
+                }
+            });
+            return retained;
+        });
+        selected.ifPresent(seed -> {
+            if (!seed.tableRoot().equals(handle.tableLocation())
+                    || !seed.metadataUri().equals(handle.metadataFileLocation())) {
+                throw new IllegalArgumentException("Original empty Iceberg handle differs from its committed seed");
+            }
+        });
+        return selected;
+    }
+
+    IcebergTableHandle initialHandle(org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed) {
+        var name = seed.key().table();
+        return withInitialTable(seed, table -> IcebergTableHandleFactory.fromTable(name.schema(), name.table(), table));
+    }
+
+    <T> T withInitialTable(org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed,
+            IcebergRetainedFileScan.TableRead<T> read) {
+        try {
+            return IcebergRetainedFileScan.withInitialTable(seed, stores, read);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot read the original empty Iceberg seed", failure);
+        }
+    }
+
     /** Uses the original SDK schema and exact publication, then asks the host to record or validate the owner. */
-    boolean retainDataset(ConnectorSession session, SchemaTableName name, long snapshot,
+    boolean retainSnapshotOwner(ConnectorSession session, SchemaTableName name, long snapshot,
             TableIdentity expected, SnapshotPinOwner pin, boolean validate) {
         if (session == null || authority.isEmpty()) return false;
-        pin.requireTrainingDataset();
+        pin.requireRetainedSourceOwner();
         var selected = lookup(session, name, OptionalLong.of(snapshot));
         if (selected.isEmpty()) return false;
         var publication = selected.orElseThrow();
@@ -66,7 +120,7 @@ final class IcebergAcceptedReads {
                     table.snapshot(snapshot)).tableIdentity();
             if (!expected.equals(actual)) {
                 throw new IllegalStateException(
-                        "Dataset snapshot schema differs from the original Iceberg publication");
+                        "Retained source schema differs from the original Iceberg publication");
             }
             return null;
         });
@@ -76,12 +130,35 @@ final class IcebergAcceptedReads {
         return true;
     }
 
-    Optional<Boolean> retireDataset(ConnectorSession session, SchemaTableName name, long snapshot,
+    Optional<Boolean> retireSnapshotOwner(ConnectorSession session, SchemaTableName name, long snapshot,
             TableIdentity table, SnapshotPinOwner pin, boolean uncertain) {
         if (session == null || authority.isEmpty()) return Optional.empty();
-        pin.requireTrainingDataset();
+        pin.requireRetainedSourceOwner();
         var owner = authority.orElseThrow();
         return owner.retireIcebergRetainedOwner(sessionKey(session, owner, name), snapshot, table, pin, uncertain);
+    }
+
+    void scalarHold(ConnectorSession session, SchemaTableName name, long snapshot,
+            SnapshotPinOwner pin, org.pangrova.connector.api.metadata.table.PhysicalSourceOwner physical,
+            boolean release) {
+        var selected = lookup(session, name, OptionalLong.of(snapshot)).orElseThrow();
+        var owner = authority.orElseThrow();
+        if (release) owner.verifyIcebergScalarRelease(selected.key(), selected.identity(), pin, physical);
+        else owner.pinIcebergScalarOwner(selected.key(), selected.identity(), pin, physical);
+    }
+
+    java.util.List<org.pangrova.connector.api.index.SnapshotPinReference> scalarPins(ConnectorSession session,
+            SchemaTableName name, Optional<String> index) {
+        var owner = authority.orElseThrow();
+        return owner.icebergScalarPins(sessionKey(session, owner, name), index);
+    }
+
+    IcebergRetainedFileScan.TableView openIndexTable(RetainedIcebergSnapshot selected) {
+        try {
+            return IcebergRetainedFileScan.openTable(selected, stores);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot open the original Iceberg scalar source", failure);
+        }
     }
 
     boolean hasReceiptBackedPublication(SchemaTableName name) {
@@ -109,14 +186,64 @@ final class IcebergAcceptedReads {
 
     /** Ordinary SDK metadata paths must not change an enrolled exact-version publication. */
     void requireOrdinaryMutation(ConnectorSession session, SchemaTableName table) {
-        if (lookup(session, table, OptionalLong.empty()).isPresent()) {
+        if (lookup(session, table, OptionalLong.empty()).isPresent() || initialWriteSeed(session, table).isPresent()) {
             throw new UnsupportedOperationException(
                     "Iceberg mutation requires receipt-backed publication for an accepted table");
         }
     }
 
+    Optional<IcebergSystemTableHandle> metadata(ConnectorSession session, SchemaTableName table,
+            IcebergSystemTableKind kind) {
+        var selected = lookup(session, table, OptionalLong.empty());
+        if (selected.isPresent()) {
+            var parent = selected.orElseThrow();
+            return Optional.of(new IcebergSystemTableHandle(retainedHandle(parent), kind,
+                    parent.tableUuid().toString(), parent.metadataUri(),
+                    parent.members().get(parent.metadataUri()).revision().sizeBytes(),
+                    Optional.of(parent.membershipDigest())));
+        }
+        return initialWriteSeed(session, table).map(seed -> new IcebergSystemTableHandle(
+                initialHandle(seed).asRetainedReadOnly(), kind, seed.tableUuid().toString(), seed.metadataUri(),
+                seed.metadata().revision().sizeBytes(), Optional.of(seed.membershipDigest())));
+    }
+
+    record MetadataOwner(TableIdentity identity, SourceCatalogDeclaration catalog,
+            RetainedIcebergSnapshot.Member metadata) {}
+
+    /** Reopen the selected publication under the caller's authority, including a pre-append CREATE. */
+    MetadataOwner requireMetadata(ConnectorSession session, IcebergSystemTableHandle system) {
+        var base = system.baseTable();
+        if (base.snapshotId().isEmpty()) {
+            var seed = initialWriteSeed(session, base).orElseThrow(() ->
+                    new SecurityException("Original empty Iceberg metadata is unavailable"));
+            requireMetadataOwner(system, seed.tableUuid(), seed.tableRoot(), seed.metadataUri(),
+                    seed.membershipDigest(), seed.metadata());
+            return withInitialTable(seed, sdk -> new MetadataOwner(
+                    IcebergReadBinder.liveIdentity(sdk.operations().current()), seed.catalog(), seed.metadata()));
+        }
+        var parent = lookup(session, base).orElseThrow(() ->
+                new SecurityException("Selected Iceberg metadata is no longer retained"));
+        var member = parent.members().get(parent.metadataUri());
+        requireMetadataOwner(system, parent.tableUuid(), parent.tableRoot(), parent.metadataUri(),
+                parent.membershipDigest(), member);
+        return withTable(parent, sdk -> new MetadataOwner(
+                IcebergReadBinder.liveIdentity(sdk.operations().current()), parent.catalog(), member));
+    }
+
+    private static void requireMetadataOwner(IcebergSystemTableHandle system, java.util.UUID uuid,
+            String root, String uri, String membership, RetainedIcebergSnapshot.Member member) {
+        var base = system.baseTable();
+        if (!uuid.toString().equals(system.tableUuid()) || !root.equals(base.tableLocation())
+                || !uri.equals(base.metadataFileLocation()) || !uri.equals(system.metadataLocation())
+                || !membership.equals(system.acceptedMembership().orElseThrow())
+                || member.revision().sizeBytes() != system.metadataLength()
+                || member.revision().provider() != org.pangrova.common.enums.StorageType.S3) {
+            throw new SecurityException("Iceberg metadata differs from the original accepted S3 object");
+        }
+    }
+
     void requireOrdinarySystemTable(ConnectorSession session, SchemaTableName table) {
-        if (lookup(session, table, OptionalLong.empty()).isPresent()) {
+        if (lookup(session, table, OptionalLong.empty()).isPresent() || initialWriteSeed(session, table).isPresent()) {
             throw new UnsupportedOperationException(
                     "Iceberg system metadata requires original manifest versions for receipt-backed tables");
         }
@@ -124,8 +251,10 @@ final class IcebergAcceptedReads {
 
     IcebergTableHandle retainedHandle(RetainedIcebergSnapshot selected) {
         var name = selected.key().table();
-        return withTable(selected, table -> IcebergTableHandleFactory.fromTable(name.schema(), name.table(), table)
-                .asRetainedReadOnly());
+        // FULL describes a current-table request. Preserve the accepted snapshot
+        // explicitly so a later write can prove its exact base without reselecting.
+        return withTable(selected, table -> IcebergTableHandleFactory.fromTable(
+                name.schema(), name.table(), table, Optional.of(selected.snapshot())).asRetainedReadOnly());
     }
 
     <T> T runRewrite(ConnectorSession session, SchemaTableName name, ConnectorMaintenanceRun run, Supplier<T> rewrite,
@@ -145,6 +274,13 @@ final class IcebergAcceptedReads {
     }
 
     Optional<RetainedIcebergSnapshot> lookup(ConnectorSession session, IcebergTableHandle handle) {
+        // Never resolve a captured empty CREATE handle to the latest positive snapshot.
+        if (handle.snapshotId().isEmpty() && initialWriteSeed(session, handle).isPresent()) {
+            if (handle.properties().containsKey(MEMBERSHIP_PROPERTY)) {
+                throw new IllegalArgumentException("An empty CREATE cannot carry positive snapshot membership");
+            }
+            return Optional.empty();
+        }
         var selected = lookup(session, new SchemaTableName(handle.schemaName(), handle.tableName()),
                 handle.snapshotId().stream().mapToLong(Long::longValue).findFirst());
         String expected = handle.properties().get(MEMBERSHIP_PROPERTY);
@@ -165,13 +301,57 @@ final class IcebergAcceptedReads {
     ConnectorSplitSource openSplits(RetainedIcebergSnapshot selected, IcebergTableHandle handle,
             ConnectorReadSelection binding, Constraint constraint, SplitPlanningBudget budget) {
         try {
-            return IcebergRetainedFileScan.open(selected, stores, handle, constraint, budget, table -> {
-                if (binding != null) IcebergReadBinder.validate(table, handle, binding);
-                else IcebergReadBinder.validateSelected(table, handle);
-            });
+            boolean equality = authority.filter(owner -> owner.supportsRetainedIcebergEquality(selected)).isPresent();
+            boolean mixed = authority.filter(owner -> owner.supportsRetainedIcebergMixed(selected)).isPresent();
+            return IcebergRetainedFileScan.open(selected, stores, handle, constraint, budget, equality, mixed,
+                    table -> {
+                        if (binding != null) IcebergReadBinder.validate(table, handle, binding);
+                        else IcebergReadBinder.validateSelected(table, handle);
+                    });
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot read the original Iceberg publication", failure);
         }
+    }
+
+    ConnectorReadDiscovery discoverInitial(ConnectorMetadata metadata, ConnectorSession session,
+            org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed) {
+        var handle = initialHandle(seed);
+        return new ConnectorReadDiscovery(metadata, handle, (caller, selected, check) -> {
+            if (!handle.schemaName().equals(((IcebergTableHandle) selected).schemaName())
+                    || !handle.tableName().equals(((IcebergTableHandle) selected).tableName())
+                    || !seed.key().tenant().equals(caller.getProperties().get("tenant_id"))
+                    || !session.getUser().equals(caller.getUser())
+                    || !session.getCatalog().equals(caller.getCatalog())) {
+                throw new SecurityException("Iceberg initial discovery belongs to another table or session");
+            }
+            requireSeedRetained(caller, seed);
+            return bindInitial(seed, handle, (IcebergTableHandle) selected, check);
+        }, (kind, ref) -> withInitialTable(seed,
+                table -> IcebergSnapshotResolver.resolveRefSnapshotId(table, kind, ref)));
+    }
+
+    private void requireSeedRetained(ConnectorSession caller,
+            org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed) {
+        // A later snapshot need not list the original empty metadata. Its CREATE
+        // reservation is the authority for a read that was captured before the first append.
+        var owner = authority.orElseThrow();
+        if (!sessionKey(caller, owner, seed.key().table()).equals(seed.key())
+                || !owner.deployment().equals(seed.catalog().deployment())
+                || owner.retainedIcebergInitialSeed(seed.key()).filter(seed::equals).isEmpty()) {
+            throw new IllegalStateException("Original Iceberg empty view lost its retained seed");
+        }
+    }
+
+    ConnectorReadSelection bindInitial(org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed,
+            IcebergTableHandle discovered, IcebergTableHandle requested, Consumer<Optional<TableIdentity>> check) {
+        if (requested.snapshotId().isPresent() || requested.incrementalRange().isPresent()
+                || !IcebergTableHandle.READ_MODE_FULL.equals(requested.readMode())
+                || !seed.tableRoot().equals(requested.tableLocation())
+                || !seed.metadataUri().equals(requested.metadataFileLocation())) {
+            throw new IllegalArgumentException("Initial Iceberg view has only its exact empty selection");
+        }
+        return withInitialTable(seed,
+                table -> IcebergReadBinder.bindDiscoveredData(table, discovered, requested, check));
     }
 
     ConnectorReadDiscovery discover(ConnectorMetadata metadata, ConnectorSession session,

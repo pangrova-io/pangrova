@@ -16,59 +16,14 @@ Federation factory providers implement `org.pangrova.metadata.api.catalog.Federa
 
 > **Summary.** Unified metadata ownership, catalog federation, tiered metadata caching, and schema evolution.
 
-The generic object-dependency component separates contracts and values in
-`metadata.api.relation`, ordering and policy orchestration in
-`metadata.relation`, a memory fixture in the Metadata Catalog test sources,
-and PostgreSQL persistence in `persistence.catalog.postgresql.dependency`. Both providers use iterative postorder traversal:
-for an acyclic graph, every dependent precedes every reachable parent, including
-shortcut edges and shared descendants. Revisited nodes are skipped; cyclic input
-terminates without duplication but cannot have a topological order. Cascade
-failure leaves the failed and unprocessed objects' edges intact.
-
-Graph identity is the natural `(catalog, schema, name)` key, shared by both
-providers and traversal through the internal `ObjectDependencyKey`. `ObjectRef`
-remains a four-field value; its record equality still includes kind. Kinds are
-edge descriptions rather than current-catalog authority: rewriting an existing
-edge refreshes that edge's descriptions without rewriting other edges. Lookups,
-removal, cycle deduplication and self-edge rejection ignore kind. Traversal returns
-the first discovered description for each natural object. Both providers snapshot
-and validate all parents before mutation, so a null entry cannot leave a partial
-addition or replacement in memory. PostgreSQL write rollback and connection
-ownership remain unchanged.
-
-JDBC additions and replacements of the same child's complete parent set take a
-PostgreSQL transaction advisory lock before any edge deletion. The lock key uses
-the resolved graph table OID and the three name segments, so isolated schemas and
-different children do not share a global graph lock. This prevents concurrent
-DELETE/INSERT from failing a duplicate recording or combining two replacements.
-It does not turn transitive graph reads or connector DDL into one serializable
-transaction; those remain separate integration boundaries.
-
-Dependency writes return an immutable complete parent snapshot acquired under the
-same memory lock or inside the JDBC transaction before commit. The service uses
-that result for both single-edge and batch notifications, so it neither mistakes
-an input delta for the complete graph nor performs a second read after commit.
-A failed JDBC snapshot read rolls back the write and emits no success callback.
-Notifications remain synchronous and best-effort, not a durable outbox: concurrent
-operations can supersede the snapshot or deliver callbacks in a different order.
-Each successfully deleted cascade dependent is cleaned up and notified immediately;
-a later failed drop does not erase earlier success notifications. The parent's
-aggregate cascade list is context, not a request to emit those children again.
-WARN reports prospective orphaning but preserves all edges until the connector's
-successful drop is confirmed through `onObjectDropped`.
-
-The optional lineage adapter carries the operation and datasets in both START
-and COMPLETE events. Its per-object callback does not replay aggregate cascade
-context. This describes explicitly registered component consumers; it does not
-register the graph or adapter as a new SQL lifecycle authority.
-
-This component is not the current SQL dependency authority. DROP TABLE goes
-through Table Control and the connector, DROP VIEW delegates to the connector,
-and materialization DROP uses its own tenant-scoped repository and authorization.
-The generic graph's V9 key lacks tenant and incarnation dimensions. Its service
-and optional lineage adapter are not registered by production bootstrap; query
-lineage uses its durable outbox. Future integration requires an explicit identity,
-authority and atomicity design. Historical V9 schema and checksums remain intact.
+The historical generic object-dependency graph (metadata relation service,
+catalog dependency store, and optional maintenance lineage adapter) has been
+retired: it had no production entry point or bootstrap registration, and its V9
+identity lacked tenant and incarnation dimensions. DROP TABLE goes through
+Table Control and the connector, DROP VIEW delegates to the connector, and
+materialization DROP uses its own tenant-scoped repository and authorization.
+Query lineage uses its durable outbox. The historical V9 migration bytes,
+schema and checksums remain intact and are not modified in place.
 
 Generation stores now consume `GenerationTransactionAuthority` from
 `persistence.jdbc.api.generation`. This is explicitly a caller-owned JDBC transaction port,
@@ -82,8 +37,8 @@ with the real `JdbcCurrentDirectRoleReader`, then explicitly passes it to
 the managed-source and generated-write consumers. The instance factory supplies that adapter to build, stage, exchange,
 publication and generated-submission stores; it has no static current-authority
 singleton, default model provider or mutable global injection point.
-AI Control's catalog-export adapter receives `GenerationJobSubmissionTransactions`
-explicitly from `ai.control.assembly.AiInfrastructureStores`, whose caller supplies
+The persistence catalog-export adapter receives `GenerationJobSubmissionTransactions`
+explicitly through `persistence.ai.postgresql.controlplane.DataCatalogStores`, whose caller supplies
 the real job store with its injected authority. AI Control no longer imports Metadata runtime or its test-jar;
 cross-domain authority tests belong to Testing Integration. Its build insertion and catalog association remain on
 one connection; an authority failure rolls back the whole export transaction.
@@ -334,6 +289,15 @@ shutdown succeeds. Provider retirement failures identify the exact incarnation
 and revision in logs; they never re-admit an obsolete handle or change durable
 catalog state.
 
+Every Coordinator polls the committed invalidation log, so the catalog entry
+written by a peer's CREATE, ALTER or DROP converges this Coordinator's local
+registry for exactly that catalog name, without leadership and without waiting
+for the periodic full reconcile. The scoped convergence reads the same stored
+descriptor and uses the same replacement and retirement path as the full
+reconcile, so it cannot admit a handle the full reconcile would reject. A failed
+convergence leaves the entry unacknowledged, so the next poll re-applies it
+instead of leaving a peer permanently stale.
+
 
 
 
@@ -447,10 +411,22 @@ A cache entry identifies the catalog, schema, table and deployment incarnation/r
 | `metadata.cache.l2.provider` | Configuration and ownership |
 |---|---|
 | `disabled` (default) | Uses only local L1. Provider settings must be absent. |
-| `memory` | In-process Caffeine store. Optional `metadata.cache.l2.properties.max-entries` defaults to 50000. Each serialized entry expires after five minutes. |
-| `redis` | Requires `metadata.cache.l2.properties.url` and `metadata.cache.l2.properties.namespace`. Use a unique namespace per independent cluster. A standalone Redis server supports `redis://` and TLS `rediss://`. Jedis is packaged with this provider. Startup checks connectivity. Redis errors propagate to the operation. |
+| `memory` | In-process Caffeine store. Optional `metadata.cache.l2.properties.max-entries` defaults to 50000 and `metadata.cache.l2.properties.max-payload-bytes` defaults to 67108864 (64 MiB). The weighted value cache conservatively charges two bytes per UTF-16 code unit, with a minimum weight to preserve the entry-count cap. Oversized values are not retained. These limits cover serialized payloads, not exact JVM heap usage or decoded L1 objects. Each serialized entry expires after five minutes. |
+| `redis` | Requires `metadata.cache.l2.properties.url` and `metadata.cache.l2.properties.namespace`. Use a unique namespace per independent cluster. A standalone Redis server supports `redis://` and TLS `rediss://`. Jedis is packaged with this provider. Startup checks connectivity. Redis errors propagate to the operation. The optional `metadata.cache.l2.properties.max-value-bytes` setting (default 67108864 bytes) bounds a single cached value, not the server memory limit. |
 
 The Java `getStats()` and `getCatalogIndexStats()` methods expose local Caffeine statistics. Redis hit/miss metric exports and a SQL cache statistics system table are pending.
+
+For Redis, `metadata.cache.l2.properties.max-inflight-value-bytes` optionally caps
+concurrent value transfers per Coordinator store. Each borrowed connection reserves room
+for one maximum-size value. With a 4 MiB value limit and a 10 MiB budget, at most two
+connections serve commands. The default uses the Jedis pool limit of eight connections.
+Set Redis `maxmemory` and its eviction policy separately on the server. Decoded objects
+retained by application callers and JVM overhead have separate lifetimes.
+
+The memory provider serializes a group's lookup, conditional fill and invalidation
+on one of 32 locks selected by group name. Different groups can proceed concurrently.
+The entry and payload limits apply to the entire store. Closing the store waits for
+active operations before discarding generations and values.
 
 A catalog or table invalidation changes its generation. Obsolete serialized values expire under their original TTL. The Metadata subsystem closes the selected store after catalog use and event dispatch have stopped. A Coordinator closes its own Redis client pool and leaves other Coordinators' entries intact.
 
@@ -739,6 +715,11 @@ ownership, statistics, governance binding and maintenance repositories together.
 scheduled maintenance share the same policy service and persisted run history.
 Tests select a fresh memory store set or provide a PostgreSQL authority explicitly.
 
+The Coordinator acquires the Paimon catalog format from the same artifact as
+the installed connector factory. It uses this service to observe, pin and
+restore Paimon sources for training datasets in both role layouts. The
+Coordinator holds the format lease until its consumers have drained.
+
 Catalog visibility is not ownership. The control plane adds the management state that a
 connector cannot answer: who owns a table, which format identity it has, and whether
 Pangrova may write, drop, or maintain it.
@@ -800,7 +781,10 @@ Pangrova may write, drop, or maintain it.
 - Resolution caches a controlled entry only while its `metadata_revision` and version token
   still match the registry; `OBSERVED` entries use the short-lived local cache.
 - `TableVersionObserver` reconciles every live `LINKED`/`MANAGED` record with the connector on
-  the leader's metadata-sync cadence. A new `version_token` advances `metadata_revision`,
+  the leader's metadata-sync cadence. CREATE and ADOPT bind the authenticated tenant to the
+  registration in `observation_tenant`. The system principal uses that namespace for each
+  lookup after checking current tenant visibility and catalog deployment identity. Loss of
+  access records a failed observation and leaves the table state unchanged. A new `version_token` advances `metadata_revision`,
   appends `table_control_version_observation`, writes `invalidation_log`, and emits
   `ExternalCommitObservedEvent`. An observation is not a Pangrova write commit and never enters
   the write commit journal.
@@ -932,6 +916,18 @@ the current `catalog_definitions` row. Current-row compare-and-swap and historic
 insert commit in one metadata PostgreSQL transaction. V35 backfills the current row of
 every existing catalog; revisions overwritten before V35 cannot be reconstructed and
 exact requests for them fail closed.
+
+New connector catalog revisions seal the installed connector's typed storage-routing
+contract in the same current/historical transaction. Registration, a new startup
+seed and property alteration derive the seal from the Coordinator's installed
+plugin, never from a user property. The sealed deployment fingerprint commits
+the original declaration plus the provider, contract revision and complete
+warehouse route policies. The Worker receives the seal from the immutable
+deployment endpoint and requires it to match its installed role before using the
+connector. Older unsealed revisions preserve their original wire fingerprint and
+remain limited to the original qualified policy; the migration does not rewrite
+them. This identity seal does not itself enable a Native backend or storage
+operation.
 
 Catalog `DROP` deletes only the current row. `DROP`/re-`CREATE` gets a new incarnation,
 so old and new snapshots remain distinguishable. Historical rows are not deleted

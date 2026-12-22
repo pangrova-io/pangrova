@@ -274,6 +274,7 @@ class IcebergDdlOperationsPartitionEvolutionTest {
 
     private IcebergTableHandle buildHandle(String schema, String table) {
         Table icebergTable = catalog.loadTable(TableIdentifier.of(schema, table));
+        var captured = ((org.apache.iceberg.HasTableOperations) icebergTable).operations().current();
         return new IcebergTableHandle(
                 schema, table,
                 icebergTable.location(),
@@ -283,6 +284,8 @@ class IcebergDdlOperationsPartitionEvolutionTest {
                 2,
                 icebergTable.properties(),
                 IcebergTableHandle.READ_MODE_FULL,
-                0L, 0L, IcebergTableHandle.NO_LIMIT);
+                0L, 0L, IcebergTableHandle.NO_LIMIT,
+                captured.metadataFileLocation(),
+                org.apache.iceberg.TableMetadataParser.toJson(captured));
     }
 }

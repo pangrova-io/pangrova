@@ -1,6 +1,6 @@
 package org.pangrova.connector.iceberg;
 
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.common.enums.StorageType;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.Catalog;
@@ -14,7 +14,11 @@ import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
 
+import java.net.URI;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -41,8 +45,17 @@ public class IcebergConnectorFactory implements ConnectorFactory {
     }
 
     @Override
+    public ConnectorStorageContract storageContract() {
+        return new ConnectorStorageContract(getName(), 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY));
+    }
+
+    @Override
     public void validateConfiguration(Map<String, String> config) {
-        IcebergS3Storage.validate(normalizeCatalogProperties(config));
+        var properties = normalizeCatalogProperties(config);
+        IcebergScopedFileIO.validate(properties);
     }
 
     @Override
@@ -55,13 +68,13 @@ public class IcebergConnectorFactory implements ConnectorFactory {
     @Override
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         Map<String, String> properties = normalizeCatalogProperties(config);
-        IcebergS3Storage.validate(properties);
+        IcebergScopedFileIO.validate(properties);
         Set<String> accessibleKeys = parseAccessibleKeys(properties.get(ENCRYPTION_ACCESSIBLE_KEYS));
         var hadoopConf = new org.apache.hadoop.conf.Configuration();
         Catalog catalog;
         FileIO fileIO = null;
-        if (IcebergS3Storage.isS3(properties)) {
-            var scoped = IcebergS3Storage.create(properties);
+        if (IcebergScopedFileIO.isScoped(properties)) {
+            var scoped = IcebergScopedFileIO.create(properties);
             try {
                 catalog = IcebergJdbcCatalogScope.open(catalogName, properties, hadoopConf, scoped);
             } catch (RuntimeException | Error failure) {
@@ -102,13 +115,20 @@ public class IcebergConnectorFactory implements ConnectorFactory {
             boolean exactTableNameLookup = catalog.getClass() == JdbcCatalog.class
                     && properties.getOrDefault("uri", "").startsWith("jdbc:postgresql:");
             var accepted = IcebergAcceptedReads.NONE;
-            if (IcebergS3Storage.isS3(properties) && context != null && context.managedSourceCatalog().isPresent()) {
-                var profile = IcebergStorageProfile.from(properties.get("warehouse"),
-                        StorageType.S3, properties);
+            if (IcebergScopedFileIO.isScoped(properties) && context != null
+                    && context.managedSourceCatalog().isPresent()) {
+                String warehouse = properties.get("warehouse");
+                String scheme = URI.create(warehouse).getScheme();
+                StorageType type = StorageType.valueOf(scheme.toUpperCase(Locale.ROOT));
+                var profile = IcebergStorageProfile.from(warehouse, type, properties);
                 accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
-                        S3ObjectStoreAccessorProvider.explicit(profile));
+                        ObjectStoreProviders.openExplicit(profile));
             }
-            return new IcebergConnector(catalogName, catalog, fileIO, accessibleKeys, exactTableNameLookup, accepted);
+            var external = context == null
+                    ? java.util.Optional.<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService>empty()
+                    : context.externalSourceRegistration();
+            return new IcebergConnector(catalogName, catalog, fileIO, accessibleKeys,
+                    exactTableNameLookup, accepted, external);
         } catch (RuntimeException | Error failure) {
             if (fileIO != null) ResourceCloser.closeOnFailure(failure, fileIO);
             if (catalog instanceof AutoCloseable owned) ResourceCloser.closeOnFailure(failure, owned);

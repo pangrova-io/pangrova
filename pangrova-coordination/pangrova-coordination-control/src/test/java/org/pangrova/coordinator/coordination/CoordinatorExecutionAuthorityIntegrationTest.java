@@ -22,6 +22,35 @@ import static org.awaitility.Awaitility.await;
 
 class CoordinatorExecutionAuthorityIntegrationTest {
     @Test
+    void qualityChildSharesOnlyItsLiveParentsChargeUntilPhysicalRetirement() throws Exception {
+        var source = SharedPostgresContainer.migratedDataSource("quality_parent");
+        var store = new JdbcExecutionAnchorStore(source);
+        var lease = Duration.ofMinutes(2);
+        var parent = store.tryAcquireLimitedQuery("parent", "coordinator", "boot", lease, "tenant", 1)
+                .orElseThrow().anchor();
+        assertThat(store.tryAcquireQualityRead("foreign", parent, lease, "other")).isEmpty();
+        var reader = store.tryAcquireQualityRead("read", parent, lease, "tenant").orElseThrow();
+        assertThat(reader.publicationRevision()).isPresent();
+        assertThat(store.tryAcquireQualityRead("second", parent, lease, "tenant")).isEmpty();
+        assertThat(store.tryAcquireQualityRead("nested", reader.anchor(), lease, "tenant")).isEmpty();
+        assertTenantCharge(source, 1);
+        assertThatThrownBy(() -> store.tryAcquireLimitedQuery("peer", "peer", "boot", lease, "tenant", 1))
+                .isInstanceOf(TenantCapacityExceededException.class);
+        assertThat(store.release(reader.anchor())).isTrue();
+        assertTenantCharge(source, 1);
+        var samples = store.tryAcquireQualityRead("samples", parent, lease, "tenant").orElseThrow().anchor();
+
+        assertThat(store.release(parent)).isTrue();
+        assertTenantCharge(source, 1);
+        assertThat(store.tryAcquireQualityRead("stale", parent, lease, "tenant")).isEmpty();
+        assertThat(store.release(samples)).isTrue();
+        var adopted = store.claimExpired("other", "replacement", lease, 1).get(0);
+        assertThat(store.tryAcquireQualityRead("old-owner", parent, lease, "tenant")).isEmpty();
+        assertThat(store.release(adopted)).isTrue();
+        assertTenantCharge(source, 0);
+    }
+
+    @Test
     void losingPostgresSessionsCannotSplitTenantSlotAndAnchorCommits() throws Exception {
         var source = (org.postgresql.ds.PGSimpleDataSource)
                 SharedPostgresContainer.migratedDataSource("atomic_query_slots");

@@ -19,7 +19,7 @@ import java.util.Set;
 @Stable(since = "1.0")
 public interface AccessControl
         extends CatalogAccessControl, SchemaAccessControl, TableAccessControl, ColumnAccessControl,
-        StorageProfileAccessControl, FileSpaceAccessControl, ViewAccessControl {
+        StorageProfileAccessControl, FileSpaceAccessControl, ModelAccessControl, ViewAccessControl {
 
     /** Binds one synchronous plan authorization pass to its authenticated subject. */
     default ReadAuthorization beginReadAuthorization(UserIdentity user) {

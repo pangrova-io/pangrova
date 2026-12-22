@@ -8,6 +8,7 @@
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "jni/RuntimeInitializer.h"
 #include "lance/LanceBatchWriter.h"
+#include "lance/LanceOrdinaryFileStage.h"
 #include "lance/LancePhysicalBatchWriter.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "engine/velox/filter/DynamicFilterConverter.h"
@@ -104,6 +105,10 @@ void PlanExecutionDriver::release() {
   join();
   closePhysicalWriter();
   closeDatasetWriter();
+  if (ordinary_writer_) {
+    ordinary_writer_->close();
+    ordinary_writer_.reset();
+  }
   std::shared_ptr<velox::VeloxTaskRunner> runner;
   {
     std::lock_guard<std::mutex> lock(runner_mutex_);
@@ -123,12 +128,14 @@ void PlanExecutionDriver::release() {
   if (runner->hasResultOutput() && !runner->resultDrainEvidence().drained()) {
     throw std::runtime_error("Result RPC readers or exported buffers still own task resources");
   }
+  // Completed artifact lookups publish their counters as they leave the
+  // read fence. Freeze the task sample only after every such owner exits.
+  if (read_budget) read_budget->stopAndDrain();
   auto stats = collectTaskStats();
   {
     std::lock_guard<std::mutex> lock(runner_mutex_);
     if (stats) final_task_stats_ = std::move(stats);
   }
-  if (read_budget) read_budget->stopAndDrain();
   runner->releaseTaskAndWaitForDeletion();
 }
 
@@ -160,7 +167,22 @@ std::optional<protocol::v2::NativeTaskStats> PlanExecutionDriver::collectTaskSta
   // The runner fence also protects the final snapshot published before deletion.
   std::lock_guard<std::mutex> lock(runner_mutex_);
   if (final_task_stats_) return final_task_stats_;
-  return active_runner_ ? active_runner_->collectTaskStats(&metrics_) : std::nullopt;
+  auto stats = active_runner_ ? active_runner_->collectTaskStats(&metrics_) : std::nullopt;
+  if (task_read_budget_) {
+    const auto sample = task_read_budget_->snapshot();
+    // Artifact admission and verification can fail during plan conversion,
+    // before Velox has a task. Preserve real events without fabricating a sample.
+    if (!sample.cache_hits && !sample.cache_misses && !sample.cache_evictions &&
+        !sample.cache_rejections) return stats;
+    if (!stats) stats.emplace();
+    stats->set_cache_hit_count(sample.cache_hits);
+    stats->set_cache_hit_bytes(sample.cache_hit_bytes);
+    stats->set_cache_miss_count(sample.cache_misses);
+    stats->set_cache_miss_bytes(sample.cache_miss_bytes);
+    stats->set_cache_eviction_count(sample.cache_evictions);
+    stats->set_cache_admission_rejection_count(sample.cache_rejections);
+  }
+  return stats;
 }
 
 std::optional<protocol::v2::NativeObjectReadStats> PlanExecutionDriver::objectReadStats() const {
@@ -180,6 +202,8 @@ std::optional<protocol::v2::NativeObjectReadStats> PlanExecutionDriver::objectRe
   stats.set_s3_sdk_attempts(sample.s3_sdk_attempts);
   stats.set_s3_sdk_retries(sample.s3_sdk_retries);
   stats.set_s3_response_body_bytes(sample.s3_response_body_bytes);
+  stats.set_parquet_range_hit_bytes(sample.parquet_range_hit_bytes);
+  stats.set_parquet_range_fill_bytes(sample.parquet_range_fill_bytes);
   return stats;
 }
 
@@ -208,6 +232,15 @@ void PlanExecutionDriver::cancel() {
   if (output_queue_) {
     output_queue_->close();
   }
+}
+
+void PlanExecutionDriver::discardResultOutput() {
+  std::shared_ptr<velox::VeloxTaskRunner> runner;
+  {
+    std::lock_guard<std::mutex> lock(runner_mutex_);
+    runner = active_runner_;
+  }
+  if (runner) runner->abortResultOutput(arrow::Status::Cancelled("Result task cancelled"));
 }
 
 bool PlanExecutionDriver::isCancelled() const {

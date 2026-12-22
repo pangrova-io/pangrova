@@ -1,9 +1,5 @@
 package org.pangrova.testing.integration.e2e.arch;
 
-import org.pangrova.scheduler.admission.StageScheduler;
-import org.pangrova.scheduler.admission.FairScheduler;
-
-
 import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
@@ -82,18 +78,7 @@ class BootstrapReachabilityTest {
     private static final Set<String> BASELINED_ORPHANS = Set.of(
             // Embedding façade entry point for embedded deployments; it is a public
             // API surface, not a process started by a BootstrapMain.
-            "org.pangrova.server.coordinator.embedding.EmbeddedCoordinator",
-            "org.pangrova.coordinator.clustering.ClusteringScheduler",
-            "org.pangrova.scheduler.admission.StageScheduler",
-            "org.pangrova.scheduler.admission.FairScheduler",
-            "org.pangrova.governance.runtime.classification.CatalogTagService",
-            "org.pangrova.governance.runtime.lineage.LineageQueryService",
-            "org.pangrova.metadata.relation.ObjectDependencyService",
-            "org.pangrova.observability.logging.MdcPropagatingExecutorService",
-            "org.pangrova.planner.adaptivequery.StageReplanCoordinator",
-            "org.pangrova.worker.resource.memory.HeartbeatCrossDomainMemoryCoordinator",
-            "org.pangrova.security.tenant.QuotaAlertService",
-            "org.pangrova.streaming.commit.TwoPhaseCommitCoordinator"
+            "org.pangrova.server.coordinator.embedding.EmbeddedCoordinator"
     );
 
     private static JavaClasses importedClasses;

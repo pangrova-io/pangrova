@@ -103,19 +103,33 @@ final class PaimonIndexAccessors {
     /** Reads file-level statistics for the requested data file paths. */
     static List<DataFileStatistics> getFileStatistics(
             Catalog catalog, String schemaName, String tableName, List<String> dataFilePaths) {
+        return getFileStatistics(catalog, schemaName, tableName, null, dataFilePaths);
+    }
+
+    /** Reads statistics from the requested retained snapshot, never substituting the table head. */
+    static List<DataFileStatistics> getFileStatistics(
+            Catalog catalog, String schemaName, String tableName, String snapshotId, List<String> dataFilePaths) {
         try {
             Identifier tableId = PaimonTableIdentity.physicalIdentifier(catalog, schemaName, tableName);
             Table table = PaimonTableIdentity.loadFresh(catalog, tableId);
             if (!(table instanceof FileStoreTable fileStore)) {
                 return List.of();
             }
+            FileStoreTable selected = snapshotId == null
+                    ? fileStore : PaimonSnapshotAwareMetadata.retainedSnapshotView(fileStore, snapshotId);
             Set<String> targetPaths = new HashSet<>(dataFilePaths);
-            var projection = new ColumnStatsProjection(fileStore);
+            var projection = new ColumnStatsProjection(selected);
 
             List<DataFileStatistics> result = new ArrayList<>();
-            for (Split split : table.newReadBuilder().newScan().plan().splits()) {
+            for (Split split : selected.newReadBuilder().newScan().plan().splits()) {
                 if (!(split instanceof DataSplit dataSplit)) {
+                    if (snapshotId != null) {
+                        throw new IllegalStateException("Cannot prove the snapshot for a non-data Paimon split");
+                    }
                     continue;
+                }
+                if (snapshotId != null && !snapshotId.equals(Long.toString(dataSplit.snapshotId()))) {
+                    throw new IllegalStateException("Paimon statistics split differs from the selected snapshot");
                 }
                 collectMatchingFileStats(dataSplit, projection, targetPaths, result);
             }

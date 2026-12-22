@@ -10,6 +10,7 @@ import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
 import org.pangrova.coordinator.query.task.report.GenerationWorkReportSink;
+import org.pangrova.governance.api.exception.GovernanceQueryException;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
@@ -44,6 +45,7 @@ import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -263,7 +265,7 @@ class TaskStatusReceiverWriteCommitTest {
         var report = new TaskStatusReport(attempt.getTaskId(), attempt.getQueryOrJobId(),
                 attempt.getStageId(), attempt.getPartitionId(), "CDC_INGEST", WORKER_ID,
                 "FINISHED", null, null,
-                new WriteResultDescriptor(List.of(), 2, 20, new byte[0],
+                new WriteResultDescriptor(new byte[0],
                         List.of(new byte[]{3}, new byte[]{4})),
                 sequenceCounter++, System.currentTimeMillis(), null, null,
                 TaskAttemptDescriptor.from(attempt), canonical.toByteArray());
@@ -438,8 +440,8 @@ class TaskStatusReceiverWriteCommitTest {
                 1, "required_positive", CATALOG_NAME, "default", "events", "amount > 0",
                 org.pangrova.governance.api.enums.Severity.ERROR, "msg", true, null,
                 Instant.now(), Instant.now(),
-                new org.pangrova.governance.api.quality.QualityExecutionIdentity("writer", "tenant"), null));
-        receiver.setWriteQualityGate(new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
+                new org.pangrova.governance.api.quality.QualityExecutionIdentity("rule-owner", "tenant-test"), null));
+        receiver.setWriteQualityGate(parent -> new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
                 rules, new org.pangrova.governance.runtime.quality.UnconfiguredQualityRuleExecutor()));
         registerRunningQuery();
         registerTwoTasks();
@@ -449,10 +451,10 @@ class TaskStatusReceiverWriteCommitTest {
         assertThat(recordingMetadata.finishCalls).isEmpty();
         assertThat(writeCommitJournal.getEntry(QUERY_ID)).isEmpty();
         assertThat(queryManager.getQueryState(QUERY_ID)).contains(QueryState.FAILED);
-        assertThat(rules.getRecentResults()).singleElement().satisfies(result -> {
-            assertThat(result.passed()).isFalse();
-            assertThat(result.errorMessage()).contains("was not evaluated");
-        });
+        assertThat(rules.getRecentResults()).isEmpty();
+        assertThat(queryManager.getStateMachine(QUERY_ID).getError().orElseThrow().message())
+                .contains("was not evaluated", "no authorized data-plane")
+                .doesNotContain("rule-owner");
     }
 
     @Test
@@ -461,9 +463,7 @@ class TaskStatusReceiverWriteCommitTest {
                 QUERY_ID, CATALOG_NAME, new TestOutputTableHandle(), new TestConnectorSession(),
                 binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
                 new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
-        receiver.setWriteQualityGate((catalog, schema, table) ->
-                org.pangrova.governance.api.quality.WriteValidationResult.blocked(
-                        List.of(), "Write blocked by quality rules: 'not_null' failed"));
+        receiver.setWriteQualityGate(parent -> (tenant, catalog, schema, table) -> false);
 
         registerRunningQuery();
         registerTwoTasks();
@@ -476,6 +476,8 @@ class TaskStatusReceiverWriteCommitTest {
         assertThat(writeCommitJournal.getEntry(QUERY_ID))
                 .as("no durable write intent is recorded for a rejected write")
                 .isEmpty();
+        assertThat(queryManager.getStateMachine(QUERY_ID).getError().orElseThrow().message())
+                .isEqualTo("Write blocked by quality rules");
         assertThat(queryManager.getQueryState(QUERY_ID)).contains(QueryState.FAILED);
     }
 
@@ -486,9 +488,9 @@ class TaskStatusReceiverWriteCommitTest {
                 binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
                 new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
         AtomicReference<String> observed = new AtomicReference<>();
-        receiver.setWriteQualityGate((catalog, schema, table) -> {
-            observed.set(catalog + "." + schema + "." + table);
-            return org.pangrova.governance.api.quality.WriteValidationResult.allowed(List.of());
+        receiver.setWriteQualityGate(parent -> (tenant, catalog, schema, table) -> {
+            observed.set(tenant + "/" + catalog + "." + schema + "." + table);
+            return true;
         });
 
         registerRunningQuery();
@@ -496,18 +498,28 @@ class TaskStatusReceiverWriteCommitTest {
         receiver.onTaskStatus(finishedWithWriteResult("t-1", new byte[]{1}));
         receiver.onTaskStatus(finishedWithWriteResult("t-2", new byte[]{2}));
 
-        assertThat(observed.get()).isEqualTo(CATALOG_NAME + ".default.events");
+        assertThat(observed.get()).isEqualTo("tenant-test/" + CATALOG_NAME + ".default.events");
         assertThat(recordingMetadata.finishCalls).hasSize(1);
     }
 
     @Test
     void qualityGateEvaluationFailureFailsClosed() {
+        verifyQualityFailure(new IllegalStateException("rule store unavailable"));
+    }
+
+    @Test
+    void qualityGateEvaluationFailureDoesNotExposeOwnerDiagnostics() {
+        verifyQualityFailure(new GovernanceQueryException("SELECT private_field",
+                "rule store unavailable for private_field"));
+    }
+
+    private void verifyQualityFailure(RuntimeException failure) {
         writeCommitTracker.registerWriteContext(
                 QUERY_ID, CATALOG_NAME, new TestOutputTableHandle(), new TestConnectorSession(),
                 binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
                 new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
-        receiver.setWriteQualityGate((catalog, schema, table) -> {
-            throw new IllegalStateException("rule store unavailable");
+        receiver.setWriteQualityGate(parent -> (tenant, catalog, schema, table) -> {
+            throw failure;
         });
 
         registerRunningQuery();
@@ -515,6 +527,9 @@ class TaskStatusReceiverWriteCommitTest {
         receiver.onTaskStatus(finishedWithWriteResult("t-1", new byte[]{1}));
         receiver.onTaskStatus(finishedWithWriteResult("t-2", new byte[]{2}));
 
+        assertThat(queryManager.getStateMachine(QUERY_ID).getError().orElseThrow().message())
+                .contains("Write quality gate could not evaluate rules")
+                .doesNotContain("private_field", "store unavailable");
         assertThat(recordingMetadata.finishCalls).isEmpty();
         assertThat(queryManager.getQueryState(QUERY_ID)).contains(QueryState.FAILED);
     }
@@ -732,8 +747,7 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     private TaskStatusReport finishedWithFragments(String taskId, List<byte[]> fragments) {
-        WriteResultDescriptor wr = new WriteResultDescriptor(
-                List.of(), 100, 1024, new byte[0], fragments);
+        WriteResultDescriptor wr = new WriteResultDescriptor(new byte[0], fragments);
         return new TaskStatusReport(
                 taskId, QUERY_ID, 0, 0, "WRITE", WORKER_ID, "FINISHED",
                 null, null, wr, sequenceCounter++, System.currentTimeMillis(),
@@ -741,8 +755,7 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     private TaskStatusReport finishedWithWriteResult(String taskId, byte[] commitMetadata) {
-        WriteResultDescriptor wr = new WriteResultDescriptor(
-                List.of(), 100, 1024, commitMetadata, java.util.List.of());
+        WriteResultDescriptor wr = new WriteResultDescriptor(commitMetadata, java.util.List.of());
         return new TaskStatusReport(
                 taskId, QUERY_ID, 0, 0, "WRITE", WORKER_ID, "FINISHED",
                 null, null, wr, sequenceCounter++, System.currentTimeMillis(),
@@ -831,12 +844,7 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     private static WorkerInfo workerInfo(String workerId) {
-        return new WorkerInfo(workerId, "host-1", 8080, 8081, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0,
-                1024L * 1024 * 1024, Instant.now(), 1.0, null, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
+        return new WorkerInfo(workerId, "host-1", 8080, 8081, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, 1024L * 1024 * 1024, Instant.now(), 1.0, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(workerId));
     }
 
     // --- Test doubles (hand-written, no mock frameworks — pangrova-rules §12) ---
@@ -848,18 +856,19 @@ class TaskStatusReceiverWriteCommitTest {
                 Collections.synchronizedList(new ArrayList<>());
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                            ConnectorOutputTableHandle outputHandle,
                                            List<byte[]> fragments) {
             finishCalls.add(new FinishCall(session, outputHandle, List.copyOf(fragments)));
+            return org.pangrova.connector.api.write.CommittedWrite.unproven();
         }
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                            ConnectorOutputTableHandle outputHandle,
                                            List<byte[]> fragments,
                                            DistributedWriteCommitContext context) {
-            finishDistributedWrite(session, outputHandle, fragments);
+            return finishDistributedWrite(session, outputHandle, fragments);
         }
 
         record FinishCall(ConnectorSession session,
@@ -897,6 +906,16 @@ class TaskStatusReceiverWriteCommitTest {
         @Override
         public List<SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) {
             return List.of(); // not exercised in write-commit tests
+        }
+
+        @Override
+        public void createSchema(ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("not exercised in write-commit tests");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession s, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

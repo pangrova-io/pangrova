@@ -37,7 +37,7 @@ class VeloxMemoryGovernorTest : public ::testing::Test {
   static void SetUpTestSuite() {
     // These unit tests install a standalone process-wide Velox MemoryManager.
     // Stop the lifecycle-owned manager first so its governor cannot retain a
-    // pointer that testingSetInstance() invalidates.
+    // pointer that the following standalone construction would invalidate.
     pangrova::jni::shutdownVeloxRuntime();
   }
 
@@ -58,6 +58,25 @@ class VeloxMemoryGovernorTest : public ::testing::Test {
 };
 
 // --- Construction ---
+
+TEST_F(VeloxMemoryGovernorTest, RejectsRetainedInternalLeafAndPreservesManagerUntilDrain) {
+  using Manager = facebook::velox::memory::MemoryManager;
+  auto governor = createGovernor();
+  auto* original = governor->veloxMemoryManager();
+  auto retained = original->testingSharedLeafPools().front();
+  EXPECT_THROW(governor->shutdown(), std::logic_error);
+  EXPECT_EQ(Manager::getInstance(), original);
+  auto root = retained->parent()->shared_from_this();
+  retained.reset();
+  EXPECT_THROW(governor->shutdown(), std::logic_error);
+  EXPECT_EQ(Manager::getInstance(), original);
+  root.reset();
+  EXPECT_NO_THROW(governor->shutdown());
+  auto second = createGovernor(2 * kDefaultMemory);
+  EXPECT_EQ(Manager::getInstance(), second->veloxMemoryManager());
+  EXPECT_EQ(second->totalMemory(), 2 * kDefaultMemory);
+  second->shutdown();
+}
 
 TEST_F(VeloxMemoryGovernorTest, ConstructWithDefaults) {
   auto governor = createGovernor();

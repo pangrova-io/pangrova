@@ -30,7 +30,10 @@ class SessionContextConverterTest {
         var context = new QuerySession("admitted-query",
                 Map.of("queryId", "forged", "pangrova.source_snapshot.cat.db.table", "42"),
                 null, "tenant", Optional.empty(),
-                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var session = SessionContextConverter.toConnectorSession(context);
         assertThat(session.getProperties()).containsEntry("queryId", "admitted-query")
                 .doesNotContainKey("pangrova.source_snapshot.cat.db.table");
@@ -83,7 +86,10 @@ class SessionContextConverterTest {
     @Test
     void toConnectorSession_extractsUserFromIdentity() {
         UserIdentity identity = new UserIdentity("alice", Set.of(), Map.of(), Instant.now());
-        QuerySession ctx = new QuerySession("q-1", Map.of("catalog", "cat1"), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession ctx = new QuerySession("q-1", Map.of("catalog", "cat1"), identity, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         ConnectorSession result = SessionContextConverter.toConnectorSession(ctx);
 
@@ -93,7 +99,10 @@ class SessionContextConverterTest {
 
     @Test
     void toConnectorSession_fallsBackToAnonymousWhenNoIdentity() {
-        QuerySession ctx = new QuerySession("q-2", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession ctx = new QuerySession("q-2", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         ConnectorSession result = SessionContextConverter.toConnectorSession(ctx);
 
@@ -102,7 +111,10 @@ class SessionContextConverterTest {
 
     @Test
     void toConnectorSession_extractsUserFromPropertiesWhenNoIdentity() {
-        QuerySession ctx = new QuerySession("q-3", Map.of("user", "bob"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession ctx = new QuerySession("q-3", Map.of("user", "bob"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         ConnectorSession result = SessionContextConverter.toConnectorSession(ctx);
 
@@ -112,7 +124,10 @@ class SessionContextConverterTest {
     @Test
     void toConnectorSession_preservesCatalogAndSchema() {
         QuerySession ctx = new QuerySession(
-                "q-4", Map.of("catalog", "iceberg", "schema", "analytics"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "q-4", Map.of("catalog", "iceberg", "schema", "analytics"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         ConnectorSession result = SessionContextConverter.toConnectorSession(ctx);
 
@@ -127,7 +142,10 @@ class SessionContextConverterTest {
                 "q-qualified",
                 Map.of("catalog", "default_catalog", "schema", "default_schema",
                         "tenant_id", "spoofed", "timezone", "UTC"),
-                identity, "resolved-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                identity, "resolved-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         ConnectorSession result = SessionContextConverter.toConnectorSession(
                 ctx, "target_catalog", "target_schema");
@@ -145,7 +163,10 @@ class SessionContextConverterTest {
     void toConnectorSession_usesResolvedTenantInsteadOfClientProperty() {
         QuerySession ctx = new QuerySession(
                 "q-tenant", Map.of("tenant_id", "spoofed", "pangrova.tenant_id", "also-spoofed"),
-                null, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                null, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         ConnectorSession result = SessionContextConverter.toConnectorSession(ctx);
 
@@ -156,7 +177,10 @@ class SessionContextConverterTest {
     @Test
     void toConnectorSession_dropsClientTenantWhenUnresolved() {
         QuerySession ctx = new QuerySession(
-                "q-unresolved", Map.of("tenant_id", "spoofed"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "q-unresolved", Map.of("tenant_id", "spoofed"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         ConnectorSession result = SessionContextConverter.toConnectorSession(ctx);
 
@@ -165,7 +189,10 @@ class SessionContextConverterTest {
 
     @Test
     void toConnectorSession_returnsEmptyOptionalWhenNoCatalogOrSchema() {
-        QuerySession ctx = new QuerySession("q-5", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession ctx = new QuerySession("q-5", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         ConnectorSession result = SessionContextConverter.toConnectorSession(ctx);
 
@@ -175,7 +202,10 @@ class SessionContextConverterTest {
 
     @Test
     void toConnectorSession_propertiesAreImmutable() {
-        QuerySession ctx = new QuerySession("q-6", Map.of("key", "value"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession ctx = new QuerySession("q-6", Map.of("key", "value"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         ConnectorSession result = SessionContextConverter.toConnectorSession(ctx);
 
@@ -193,7 +223,10 @@ class SessionContextConverterTest {
         QuerySession ctx = new QuerySession(
                 "q-1",
                 Map.of("catalog", "iceberg", "schema", "prod", "timezone", "UTC", "locale", "en_US"),
-                identity, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                identity, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         org.pangrova.metadata.api.session.MetadataSessionContext result =
                 SessionContextConverter.toMetadataSessionContext(ctx);
@@ -210,7 +243,10 @@ class SessionContextConverterTest {
 
     @Test
     void toMetadataSessionContext_handlesNullIdentity() {
-        QuerySession ctx = new QuerySession("q-2", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession ctx = new QuerySession("q-2", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         org.pangrova.metadata.api.session.MetadataSessionContext result =
                 SessionContextConverter.toMetadataSessionContext(ctx);
@@ -222,7 +258,10 @@ class SessionContextConverterTest {
 
     @Test
     void toMetadataSessionContext_connectorPropertiesAreImmutable() {
-        QuerySession ctx = new QuerySession("q-3", Map.of("key", "val"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession ctx = new QuerySession("q-3", Map.of("key", "val"), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         org.pangrova.metadata.api.session.MetadataSessionContext result =
                 SessionContextConverter.toMetadataSessionContext(ctx);

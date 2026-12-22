@@ -24,12 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Verifies the worker resource memory pool hierarchy is correctly assembled
  * during WorkerBootstrap and injected into TaskManager.
  *
- * <p>Traces the full chain:
- * WorkerResourceBootstrap → RootMemoryPool → NodeMemoryPool →
- * TaskManagerContext → TaskManager → TaskMemoryAllocator →
- * (per-task) QueryMemoryPool → TaskMemoryPool → NativeRuntime.nativeCommand (UPDATE_MEMORY_LIMIT)</p>
- *
- * <p><b>Validates: Requirements 62.1, 62.2</b></p>
+ * The task admission owner charges this node for serialized buffers and JVM compaction.
  */
 @Tag("native-required")
 class MemoryPoolAssemblyVerificationTest {
@@ -85,19 +80,9 @@ class MemoryPoolAssemblyVerificationTest {
         NodeMemoryPool nodePool = bootstrap.getNodeMemoryPool();
         assertThat(nodePool).isNotNull();
 
-        // TaskManager delegates lifecycle to TaskLifecycleManager which holds the allocator
-        Object lifecycleManager = getTaskManagerField("lifecycleManager");
-        assertThat(lifecycleManager).isNotNull();
-
-        Field allocatorField = lifecycleManager.getClass().getDeclaredField("memoryAllocator");
-        allocatorField.setAccessible(true);
-        Object allocator = allocatorField.get(lifecycleManager);
-        assertThat(allocator).isNotNull();
-
-        Field nodePoolField = allocator.getClass().getDeclaredField("nodePool");
-        nodePoolField.setAccessible(true);
-        NodeMemoryPool injectedPool = (NodeMemoryPool) nodePoolField.get(allocator);
-        assertThat(injectedPool).isSameAs(nodePool);
+        Object lifecycle = getTaskManagerField("lifecycleManager");
+        Object requestor = getField(lifecycle, "memoryRequestor");
+        assertThat(getField(requestor, "nodePool")).isSameAs(nodePool);
     }
 
     @Test

@@ -26,7 +26,8 @@ class TemporalLiteralSqlNodesTest {
     void rejectsPrecisionThatTheCanonicalTimestampCannotRepresent() {
         assertThatThrownBy(() -> TemporalLiteralSqlNodes.timestamp(
                 new LiteralValue.TimestampValue("2026-10-01 12:34:56.1234567890")))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exceeds 9");
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("at most nine fractional digits");
     }
 
     @Test

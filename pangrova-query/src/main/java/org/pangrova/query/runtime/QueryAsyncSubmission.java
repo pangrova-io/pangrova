@@ -58,8 +58,8 @@ final class QueryAsyncSubmission {
     }
 
     Pending start(String queryId, String sql, QuerySession session, QueryStateMachine state,
-            QueryExecutionPort.AdmittedRead read) {
-        var context = new Context(queryId, sql, session, state, read);
+            QueryExecutionPort.AdmittedOperation operation) {
+        var context = new Context(queryId, sql, session, state, operation);
         var observation = new Readiness(new CompletableFuture<>(), new AtomicReference<>());
         long queuedAt = metrics.dispatchEnqueuedAt();
         Future<?> dispatch;
@@ -136,8 +136,8 @@ final class QueryAsyncSubmission {
 
     /** Enqueues accepted work without creating a second, readiness-based receipt. */
     void startAccepted(String queryId, String sql, QuerySession session, QueryStateMachine state,
-            BiConsumer<QueryOperation, Throwable> exited) {
-        var context = new Context(queryId, sql, session, state, null);
+            QueryExecutionPort.AdmittedOperation operation, BiConsumer<QueryOperation, Throwable> exited) {
+        var context = new Context(queryId, sql, session, state, operation);
         long queuedAt = metrics.dispatchEnqueuedAt();
         try {
             executor.execute(() -> {
@@ -194,9 +194,9 @@ final class QueryAsyncSubmission {
         var previousLogContext = LogContext.snapshot();
         try (var scope = context.session().traceContext().makeCurrent()) {
             setLogContext(context);
-            completion = context.read() == null
+            completion = context.operation() == null
                     ? dispatcher.dispatchAsync(context.state(), context.sql(), context.session())
-                    : context.read().dispatch(context.state(), context.session());
+                    : context.operation().dispatch(context.state(), context.session());
         } catch (RuntimeException | Error failure) {
             onComplete.accept(null, failure);
             return;
@@ -311,7 +311,7 @@ final class QueryAsyncSubmission {
     }
 
     private record Context(String queryId, String sql, QuerySession session, QueryStateMachine state,
-            QueryExecutionPort.AdmittedRead read) { }
+            QueryExecutionPort.AdmittedOperation operation) { }
 
     private record Readiness(CompletableFuture<SubmissionReadiness> ready, AtomicReference<Throwable> failure) { }
 }

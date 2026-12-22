@@ -1,6 +1,5 @@
 package org.pangrova.ai.control.embedding;
 
-import org.pangrova.ai.control.exception.DimensionMismatchException;
 import org.pangrova.ai.control.exception.EmbeddingRegistryAccessDeniedException;
 import org.pangrova.ai.control.exception.ModelAlreadyExistsException;
 import org.pangrova.ai.control.exception.ModelDropUnavailableException;
@@ -8,25 +7,31 @@ import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.ai.control.exception.VersionConflictException;
 
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
+import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.policy.PrivilegeGrant;
+import org.pangrova.security.api.policy.PrivilegeGrants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.pangrova.common.concurrency.ThreadSafe;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.Function;
 
 /**
  * Thread-safe in-memory implementation of the embedding model registry.
  * Uses ConcurrentHashMap for lock-free reads and atomic compute operations
  * for version-tracked writes.
  *
- * <p>RBAC enforcement: ADMIN group required for mutating operations (CREATE/ALTER/DROP);
- * USAGE group required for read operations (find/listAll). The admin and usage group
- * names are injected at construction time.</p>
+ * <p>Authorization is the {@code MODEL} privilege set supplied for the caller by the injected
+ * grant source, exactly as the durable registry decides: {@code MANAGE_MODEL} to register and alter
+ * a definition, {@code USAGE_MODEL} to invoke or list it. Group membership never authorizes
+ * anything on its own, so this implementation cannot drift from the PostgreSQL one.</p>
  */
 @ThreadSafe
 public final class ConcurrentMapEmbeddingModelRegistry implements EmbeddingModelRegistry {
@@ -35,19 +40,14 @@ public final class ConcurrentMapEmbeddingModelRegistry implements EmbeddingModel
 
     private final ConcurrentMap<String, RegisteredModel> models = new ConcurrentHashMap<>();
     private final Set<String> dependentModels = ConcurrentHashMap.newKeySet();
-    private final String adminGroup;
-    private final String usageGroup;
+    private final Function<UserIdentity, List<PrivilegeGrant>> currentGrants;
 
-    /** Creates an in-memory registry enforcing the given admin and usage access groups. */
-    public ConcurrentMapEmbeddingModelRegistry(String adminGroup, String usageGroup) {
-        if (adminGroup == null || adminGroup.isBlank()) {
-            throw new IllegalArgumentException("adminGroup required");
-        }
-        if (usageGroup == null || usageGroup.isBlank()) {
-            throw new IllegalArgumentException("usageGroup required");
-        }
-        this.adminGroup = adminGroup;
-        this.usageGroup = usageGroup;
+    /**
+     * Creates an in-memory registry that reads the caller's current model privileges from the
+     * supplied source, which is consulted per operation so a revoked grant takes effect immediately.
+     */
+    public ConcurrentMapEmbeddingModelRegistry(Function<UserIdentity, List<PrivilegeGrant>> currentGrants) {
+        this.currentGrants = Objects.requireNonNull(currentGrants, "currentGrants required");
     }
 
     @Override
@@ -132,22 +132,13 @@ public final class ConcurrentMapEmbeddingModelRegistry implements EmbeddingModel
 
     @Override
     public List<EmbeddingModelDescriptor> listAll(UserIdentity user) {
-        if (!hasUsagePrivilege(user)) {
-            return List.of();
-        }
-        return models.values().stream().map(RegisteredModel::descriptor).toList();
-    }
-
-    @Override
-    public void validateDimension(String modelName, int columnDimension) {
-        RegisteredModel model = models.get(modelName);
-        if (model == null) {
-            throw new ModelNotFoundException(modelName);
-        }
-        EmbeddingModelDescriptor descriptor = model.descriptor();
-        if (descriptor.dimension() != columnDimension) {
-            throw new DimensionMismatchException(modelName, descriptor.dimension(), columnDimension);
-        }
+        // Visibility is per model: a grant naming one model must not reveal the others.
+        var grants = currentGrants.apply(user);
+        return models.values().stream()
+                .filter(model -> PrivilegeGrants.coversModel(grants, model.descriptor().name(),
+                        Privilege.USAGE_MODEL))
+                .map(RegisteredModel::descriptor)
+                .toList();
     }
 
     /**
@@ -180,18 +171,16 @@ public final class ConcurrentMapEmbeddingModelRegistry implements EmbeddingModel
     }
 
     private void requireAdmin(UserIdentity user, String operation, String modelName) {
-        if (!user.groups().contains(adminGroup)) {
-            throw new EmbeddingRegistryAccessDeniedException(user.principal(), operation, modelName);
-        }
+        require(user, operation, modelName, Privilege.MANAGE_MODEL);
     }
 
     private void requireUsage(UserIdentity user, String operation, String modelName) {
-        if (!hasUsagePrivilege(user)) {
-            throw new EmbeddingRegistryAccessDeniedException(user.principal(), operation, modelName);
-        }
+        require(user, operation, modelName, Privilege.USAGE_MODEL);
     }
 
-    private boolean hasUsagePrivilege(UserIdentity user) {
-        return user.groups().contains(usageGroup) || user.groups().contains(adminGroup);
+    private void require(UserIdentity user, String operation, String modelName, Privilege required) {
+        if (!PrivilegeGrants.coversModel(currentGrants.apply(user), modelName, required)) {
+            throw new EmbeddingRegistryAccessDeniedException(user.principal(), operation, modelName);
+        }
     }
 }

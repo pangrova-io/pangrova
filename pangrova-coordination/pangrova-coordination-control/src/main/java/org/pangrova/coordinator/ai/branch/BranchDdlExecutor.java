@@ -5,7 +5,7 @@ import org.pangrova.query.session.SessionTableNames;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.query.api.session.QuerySession;
-import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.resolution.ConnectorTableLookup;
 import org.pangrova.parser.api.ast.statement.CreateBranchStatement;
 import org.pangrova.parser.api.ast.statement.CreateTagStatement;
 import org.pangrova.parser.api.ast.statement.DropBranchStatement;
@@ -43,15 +43,10 @@ public final class BranchDdlExecutor {
     /** Executes CREATE BRANCH after enforcing ALTER privileges. */
     public List<TypedRow> executeCreateBranch(CreateBranchStatement stmt, QuerySession context) {
         QualifiedTableName tableRef = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
-        checkAlterPrivilege(tableRef, context.userIdentity());
-
-        ConnectorSession session = SessionContextConverter.toConnectorSession(context, tableRef.catalog(),
-                tableRef.schema());
-        ConnectorMetadata metadata = resolveMetadata(tableRef, session);
-        ConnectorTableHandle tableHandle = requireTableHandle(metadata, session, tableRef);
+        var target = requireMutation(tableRef, context);
 
         try {
-            metadata.createBranch(session, tableHandle, stmt.branchName(),
+            target.metadata().createBranch(target.session(), target.handle(), stmt.branchName(),
                     new org.pangrova.connector.api.metadata.BranchCreationOptions(
                             stmt.fromSnapshot(), stmt.fromTag(), java.util.OptionalLong.empty()));
         } catch (UnsupportedOperationException e) {
@@ -78,15 +73,10 @@ public final class BranchDdlExecutor {
     /** Executes DROP BRANCH after enforcing ALTER privileges. */
     public List<TypedRow> executeDropBranch(DropBranchStatement stmt, QuerySession context) {
         QualifiedTableName tableRef = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
-        checkAlterPrivilege(tableRef, context.userIdentity());
-
-        ConnectorSession session = SessionContextConverter.toConnectorSession(context, tableRef.catalog(),
-                tableRef.schema());
-        ConnectorMetadata metadata = resolveMetadata(tableRef, session);
-        ConnectorTableHandle tableHandle = requireTableHandle(metadata, session, tableRef);
+        var target = requireMutation(tableRef, context);
 
         try {
-            metadata.dropBranch(session, tableHandle, stmt.branchName());
+            target.metadata().dropBranch(target.session(), target.handle(), stmt.branchName());
         } catch (UnsupportedOperationException e) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
                     "Connector for catalog '%s' does not support branch operations"
@@ -111,15 +101,10 @@ public final class BranchDdlExecutor {
     /** Executes CREATE TAG after enforcing ALTER privileges. */
     public List<TypedRow> executeCreateTag(CreateTagStatement stmt, QuerySession context) {
         QualifiedTableName tableRef = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
-        checkAlterPrivilege(tableRef, context.userIdentity());
-
-        ConnectorSession session = SessionContextConverter.toConnectorSession(context, tableRef.catalog(),
-                tableRef.schema());
-        ConnectorMetadata metadata = resolveMetadata(tableRef, session);
-        ConnectorTableHandle tableHandle = requireTableHandle(metadata, session, tableRef);
+        var target = requireMutation(tableRef, context);
 
         try {
-            metadata.createTag(session, tableHandle, stmt.tagName());
+            target.metadata().createTag(target.session(), target.handle(), stmt.tagName());
         } catch (UnsupportedOperationException e) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
                     "Connector for catalog '%s' does not support tag operations"
@@ -144,15 +129,10 @@ public final class BranchDdlExecutor {
     /** Executes DROP TAG after enforcing ALTER privileges. */
     public List<TypedRow> executeDropTag(DropTagStatement stmt, QuerySession context) {
         QualifiedTableName tableRef = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
-        checkAlterPrivilege(tableRef, context.userIdentity());
-
-        ConnectorSession session = SessionContextConverter.toConnectorSession(context, tableRef.catalog(),
-                tableRef.schema());
-        ConnectorMetadata metadata = resolveMetadata(tableRef, session);
-        ConnectorTableHandle tableHandle = requireTableHandle(metadata, session, tableRef);
+        var target = requireMutation(tableRef, context);
 
         try {
-            metadata.dropTag(session, tableHandle, stmt.tagName());
+            target.metadata().dropTag(target.session(), target.handle(), stmt.tagName());
         } catch (UnsupportedOperationException e) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
                     "Connector for catalog '%s' does not support tag operations"
@@ -186,7 +166,7 @@ public final class BranchDdlExecutor {
         deps.catalogRegistry().requireVisibleDescriptor(table.catalog(), context.tenantId());
         var session = SessionContextConverter.toConnectorSession(context, table.catalog(), table.schema());
         var metadata = deps.catalogRegistry().metadataForQuery(table.catalog(), session);
-        requireTableHandle(metadata, session, table);
+        ConnectorTableLookup.requireTableHandle(metadata, session, table);
         String branch = statement.branchName();
         boolean clear = branch.equalsIgnoreCase("main");
         if (!clear && metadata.resolveRefSnapshotId(session, new SchemaTableName(table.schema(), table.table()),
@@ -208,19 +188,29 @@ public final class BranchDdlExecutor {
         ac.checkCanAlterTable(user, tableRef.catalog(), tableRef.schema(), tableRef.table());
     }
 
-    private ConnectorMetadata resolveMetadata(QualifiedTableName tableRef, ConnectorSession session) {
-        CatalogHandle handle = deps.catalogRegistry().getCatalog(tableRef.catalog());
-        return handle.getMetadata(session);
+    private Mutation requireMutation(QualifiedTableName table, QuerySession context) {
+        checkAlterPrivilege(table, context.userIdentity());
+        var registry = deps.catalogRegistry();
+        var deployment = registry.requireVisibleDescriptor(table.catalog(), context.tenantId());
+        var current = registry.requireCurrentMetadataReadIdentity(table.catalog(), context.tenantId());
+        registry.requireLocalDeployment(deployment.identity());
+        var control = registry.tableControl();
+        control.requireManagedForDdl(table.catalog(), table.schema(), table.table(), "ALTER TABLE");
+        var session = SessionContextConverter.toConnectorSession(context, table.catalog(), table.schema());
+        var selected = registry.queryCatalog(table.catalog(), session);
+        var metadata = selected.metadata();
+        registry.requireLocalDeployment(selected.handle().getDescriptor().identity());
+        var handle = ConnectorTableLookup.requireTableHandle(metadata, session, table);
+        if (control.enforcing()) {
+            control.requireManagedForDdl(table.catalog(), table.schema(), table.table(), "ALTER TABLE",
+                    metadata.getTableIdentity(session, handle));
+        }
+        if (!current.equals(registry.requireCurrentCatalogIdentity(table.catalog()))) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Catalog deployment changed during branch authorization");
+        }
+        return new Mutation(metadata, session, handle);
     }
 
-    private static ConnectorTableHandle requireTableHandle(
-            ConnectorMetadata metadata, ConnectorSession session, QualifiedTableName ref) {
-        ConnectorTableHandle handle = metadata.getTableHandle(
-                session, new SchemaTableName(ref.schema(), ref.table()));
-        if (handle == null) {
-            throw new PangrovaException(PangrovaErrorCode.METADATA_TABLE_NOT_FOUND,
-                    "Table not found: " + ref);
-        }
-        return handle;
-    }
+    private record Mutation(ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle) {}
 }

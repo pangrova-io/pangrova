@@ -5,6 +5,35 @@
 # Handles both macOS (Homebrew) and Linux (system packages) transparently.
 # ==============================================================================
 
+# Standalone LLVM may use newer libc++ headers than the macOS SDK runtime.
+# Check the symbol used by the artifact cache before linking the full Worker.
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(_pmr_probe "#include <memory_resource>
+int main() { auto* volatile p = std::pmr::get_default_resource(); return p == nullptr; }")
+  unset(PANGROVA_DEFAULT_PMR_LINKS CACHE)
+  check_cxx_source_compiles("${_pmr_probe}" PANGROVA_DEFAULT_PMR_LINKS)
+  if(NOT PANGROVA_DEFAULT_PMR_LINKS)
+    get_filename_component(_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_compiler_root "${_compiler_bin}" DIRECTORY)
+    set(_runtime "${_compiler_root}/lib/c++")
+    if(NOT EXISTS "${_runtime}/libc++.dylib")
+      message(FATAL_ERROR "The selected Clang cannot link std::pmr with its macOS C++ runtime")
+    endif()
+    set(CMAKE_REQUIRED_LINK_OPTIONS "-L${_runtime}" "-Wl,-rpath,${_runtime}")
+    unset(PANGROVA_COMPILER_PMR_LINKS CACHE)
+    check_cxx_source_compiles("${_pmr_probe}" PANGROVA_COMPILER_PMR_LINKS)
+    if(NOT PANGROVA_COMPILER_PMR_LINKS)
+      message(FATAL_ERROR "The selected Clang and its bundled libc++ cannot link std::pmr")
+    endif()
+    target_link_options(velox_imported INTERFACE "${CMAKE_REQUIRED_LINK_OPTIONS}")
+    message(STATUS "Using the selected Clang's libc++ for Velox consumers: ${_runtime}")
+  endif()
+  cmake_pop_check_state()
+endif()
+
 # --- Helper: find Homebrew package (macOS only, no-op on Linux) ---
 function(pangrova_find_brew_package PKG_NAME)
   if(NOT APPLE)
@@ -144,24 +173,10 @@ endif()
 
 # --- curl (required by Velox S3 filesystem adapter) ---
 if(APPLE)
-  execute_process(
-    COMMAND brew --prefix curl
-    OUTPUT_VARIABLE _curl_prefix
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-    RESULT_VARIABLE _curl_rc
-  )
-  if(_curl_rc EQUAL 0 AND EXISTS "${_curl_prefix}")
-    target_include_directories(velox_imported INTERFACE "${_curl_prefix}/include")
-    if(EXISTS "${_curl_prefix}/lib/libcurl.a")
-      target_link_libraries(velox_imported INTERFACE "${_curl_prefix}/lib/libcurl.a")
-    else()
-      find_package(CURL QUIET)
-      if(CURL_FOUND)
-        target_link_libraries(velox_imported INTERFACE CURL::libcurl)
-      endif()
-    endif()
-  endif()
+  # Resolve the SDK's curl dependency only once. Import the same target
+  # used by Native OSS so its include paths and link dependencies travel together.
+  find_package(CURL 7.85 REQUIRED)
+  target_link_libraries(velox_imported INTERFACE CURL::libcurl)
 else()
   if(PANGROVA_PRODUCTION_BUILD)
     pkg_check_modules(_PRODUCTION_CURL REQUIRED libcurl)

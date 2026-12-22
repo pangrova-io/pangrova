@@ -72,6 +72,9 @@ final class MaterializationCommandIntentJson {
             output.put("operation", "REFRESH");
             output.put("trigger", refresh.trigger().name());
             optional(output, "due", refresh.due().map(Instant::toString));
+        } else if (intent instanceof AttemptCommandIntent.NoWorkRefresh unchanged) {
+            output.put("operation", "REFRESH_NO_WORK");
+            output.put("source_vector_sha256", unchanged.sourceVectorSha256());
         } else if (intent instanceof AttemptCommandIntent.ModeChange change) {
             output.put("operation", "SET_REFRESH_MODE");
             output.put("mode", change.mode().name());
@@ -89,6 +92,7 @@ final class MaterializationCommandIntentJson {
             case "CREATE", "CREATE_OR_REPLACE" -> definition(intent, operation);
             case "REFRESH" -> new AttemptCommandIntent.Refresh(TriggerKind.valueOf(text(intent, "trigger")),
                     optional(intent, "due").map(Instant::parse));
+            case "REFRESH_NO_WORK" -> new AttemptCommandIntent.NoWorkRefresh(text(intent, "source_vector_sha256"));
             case "SET_REFRESH_MODE" -> new AttemptCommandIntent.ModeChange(
                     RefreshMode.valueOf(text(intent, "mode")),
                     optional(intent, "requested_strategy").map(StrategyId::new),

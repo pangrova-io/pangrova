@@ -5,15 +5,14 @@ needs; `.github/workflows/ci.yml` owns the exact CI invocations and image proven
 
 ## Environment
 
-Set `JAVA_HOME` to JDK 17 with Maven 3.9+ on `PATH`, and verify `java -version` and
-`mvn -version` before diagnosing Java failures. Native work needs CMake, Ninja, a
-C++20 compiler and the dependencies installed by
-`./pangrova-worker-native/bin/setup-native-build-env.sh`. Native tests also need
-Python 3.10+ and Docker. Keep personal paths, credentials, fixed host ports and IDE
-state out of tracked files.
+Use the toolchain in `AGENTS.md`. Verify `java -version`, `mvn -version` and
+`python3 --version` before diagnosing build failures. Point `JAVA_HOME` and
+`PATH` at the same JDK. Local product builds target JDK 17. CI also exercises
+JDK 21 compatibility. Keep personal paths, credentials, fixed host ports and
+IDE state out of tracked files.
 
 `setup-native-build-env.sh --check-tools` is the single toolchain contract: it
-checks Rust, autotools, libtool, pkg-config, ripgrep, system OpenSSL/zlib headers on Linux,
+checks Rust, autotools, libtool, pkg-config, system OpenSSL/zlib headers on Linux,
 and (on macOS) Homebrew and a Clang 15+ toolchain before any dependency build. The
 bootstrap builds gRPC before Velox's own `setup-ubuntu.sh` runs, so OpenSSL and
 zlib development headers must already be installed. That setup script also
@@ -25,8 +24,8 @@ on Ubuntu (build-essential, autotools, rustup with the channel pinned by
 `pangrova-worker-native/lance-ffi/rust-toolchain.toml`) or reuses the macOS
 image's tools and an installed Homebrew LLVM 15+ (installing only missing
 formulae without upgrading bottles) and then runs `--check-tools`, so a missing
-tool fails fast with its name. Velox and Rust pins resolve upstream
-(`v2026.04.17.00`, Rust 1.98.1); bump both together with the script.
+tool fails fast with its name. Keep the Velox pin in `dependency-versions.txt`
+and the Rust toolchain pin aligned with the setup script when upgrading.
 
 A cold dependency and Velox tree is about 30 GB, so CI frees preinstalled
 toolchains on standard runners before building and caches four layers:
@@ -42,42 +41,58 @@ repository cache limit, and a restored cache must never contain partial
 dependency checkouts (the setup script verifies each pinned revision).
 `native-deps-baseline.yml` warms the same keys weekly and when the lock changes.
 
-Maven resolves the pinned official Apache Iceberg 1.12.0 release. The runtime
-CI release gate checks its official publisher checksums without building the
-SDK from source, and all original connector regressions remain mandatory:
+Maven resolves the official Apache Iceberg release pinned in the root POM.
+The runtime CI gate checks publisher checksums without building the SDK from
+source. All original connector regressions remain mandatory.
 
 ```bash
-.pangrova/scripts/verify-iceberg-release.sh
+bash .pangrova/scripts/verify-iceberg-release.sh
 ```
 
 ## Java
 
-`test` and `verify` already compile; a separate compile is only a diagnostic.
-Use JDK 21 for the source-only Checkstyle command; use JDK 17 for product
-compilation, tests and SpotBugs/FindSecBugs. Both static gates are required.
+Pick the command for the current stage. Both `test` and `verify` compile. Use
+`-pl` alone for a focused test only with current upstream artifacts. When
+upstream changes are pending, build them together with `-am`. Use JDK 21 for
+Checkstyle and JDK 17 for product compilation, tests and SpotBugs/FindSecBugs.
+Both static gates are required. The analysis-only command avoids replaying
+tests and provides no test evidence. Substitute the affected module and test
+in the example below. Choose only the applicable command.
 
 ```bash
-mvn -q -pl <module> -am compile test-compile        # focused compile
-mvn -q -pl <module> -am test                        # focused tests
-mvn -q -pl <module> -am checkstyle:check           # JDK 21 tool runtime only
-mvn -q -pl <module> -am verify -Pspotbugs-analysis  # JDK 17 bytecode analysis
-mvn -q -pl <module> -am verify -Pcoverage           # optional JaCoCo diagnosis
+module=pangrova-testing/pangrova-testing-kit
+mvn -q -pl "$module" -am test-compile              # compilation only
+mvn -q -pl "$module" -Dtest=RegressionSelectionTest -DfailIfNoTests=true test
+mvn -q -pl "$module" -am test                      # module and upstream suites
+mvn -q -pl "$module" -am checkstyle:check          # JDK 21 tool runtime only
+mvn -q -pl "$module" -am verify -Pspotbugs-analysis -DskipTests  # JDK 17 analysis only
+mvn -q -pl "$module" -am verify -Pcoverage          # optional JaCoCo diagnosis
 mvn -q -DskipTests install                          # full reactor install
 mvn -q test                                         # full reactor, daily selection
-mvn -q -Pfull-regression verify                     # full production regression
 mvn -q -DskipTests package                          # package
 ```
 
 ## Native
 
+For an initial setup, `./pangrova-worker-native/bin/build-native.sh` installs
+the environment, configures, builds and packages. It does not run tests. For an
+existing setup, activate it and use the individual steps below. Reconfigure
+when inputs change. Reuse the build directory for incremental compilation.
+
 ```bash
+source "${PANGROVA_HOME:-$HOME/.pangrova}/env.sh"
 ./pangrova-worker-native/bin/build-lance-ffi.sh    # required before every fresh configure; --all for all platforms
 cmake --preset dev-release -S pangrova-worker-native
 cmake --build pangrova-worker-native/build --parallel
-python3 pangrova-worker-native/bin/run-native-tests.py                 # all tests
-python3 pangrova-worker-native/bin/run-native-tests.py -- -R '^Suite.Test$'
-./pangrova-worker-native/bin/build-native.sh       # environment + build + package in one step
+python3 pangrova-worker-native/bin/run-native-tests.py -- --no-tests=error
 ```
+
+For a targeted rerun, append `-R IcebergManifestEntryReaderTest` or the matching
+CTest filter after `--no-tests=error`. If multiple runs need the same Java
+fixture, invoke the runner once with `--prepare-java "$fixture"` using a new
+directory outside the checkout. Pass `--prepared-java "$fixture"` before `--`
+on subsequent runs. Reuse only in the same checkout with unchanged Java inputs,
+dependencies and compiled classes. Preparation alone runs no tests.
 
 The test runner prepares the Java fixture, starts and authenticates a fresh
 PostgreSQL/Lance authority, owns its cleanup and forwards CTest options. Run CTest
@@ -145,46 +160,42 @@ SHA-256. A normal reactor install skips the bundle and can leave an older classi
 
 ## Cross-Language Checks
 
+Use these diagnostics selectively on the assembled runtime. When full
+regression is planned, let it cover activation smoke. If diagnosing smoke
+alone, supply the same runtime and fixture inputs as the production job.
+
 ```bash
 ./pangrova-worker-native/bin/package-native-lib.sh
-mvn -q -pl pangrova-worker -am test
-mvn -q -pl pangrova-testing/pangrova-testing-integration-tests -am test
-mvn -q -pl pangrova-testing/pangrova-testing-integration-tests -Dtest=ActivationSmokeE2ETest test
+mvn -q -pl pangrova-worker,pangrova-testing/pangrova-testing-integration-tests -am test
+mvn -q -Pnative-runtime,full-regression -pl pangrova-testing/pangrova-testing-integration-tests \
+  -Dtest=ActivationSmokeE2ETest -DfailIfNoTests=true test
 ```
 
 ## Full Chain
 
-Run in artifact-dependency order. A failed prerequisite blocks its dependents;
-independent checks may continue.
+When required by `development.md`, run the chain on the assembled candidate
+before the final commit. Follow artifact dependencies. A failed prerequisite
+blocks its dependents while independent checks may continue.
 
 1. `build-lance-ffi.sh`, then the `dev-release` build: zero errors and warnings.
 2. Native tests: all pass.
 3. Native ASan (and UBSan where selected): zero findings.
 4. `package-native-lib.sh` and classifier install.
-5. `mvn -q -DskipTests install` (independent-process tests resolve reactor artifacts).
-6. `mvn -q -Pfull-regression verify`: unit, integration, E2E and `ActivationSmokeE2ETest`
-   in one reactor run.
-7. Each `native-runtime-owner` selection in its own JVM:
-
-```bash
-set -e
-for suite in WorkerBootstrapE2ETest NativeExchangeTransportExternalIntegrationTest \
-             WorkerShuffleChannelAdmissionIntegrationTest \
-             NativeShuffleEgressContractIntegrationTest \
-             NativeAiFailureProjectionRegistrationTest \
-             WorkerMembershipAdmissionE2ETest \
-             'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes' \
-             LocalGovernedFileSqlE2ETest; do
-  file_backend=s3
-  if [[ "$suite" == LocalGovernedFileSqlE2ETest ]]; then file_backend=local; fi
-  mvn -q -Pfull-regression -pl pangrova-testing/pangrova-testing-integration-tests \
-    -Dpangrova.e2e.excludedGroups=none -Dtest="$suite" \
-    -Dpangrova.e2e.file.backend="$file_backend" test
-done
-```
+5. Install the current reactor artifacts for independent processes. With the
+   classifier installed, use `mvn -q -Pnative-runtime -DskipTests install -pl '!pangrova-native-bundle'`.
+6. Follow `production-regression` in `.github/workflows/ci.yml`. Use its
+   same-source production image, runtime manifest, immutable AI fixture,
+   Worker capability capture and complete `Run full regression` invocation.
+   The reactor runs unit, integration, E2E and `ActivationSmokeE2ETest` together.
+   Selecting the Maven profile alone does not provision those inputs.
+7. Run each isolated selection in its own JVM. Use the complete class and method
+   list, fixture inputs and flags from `Run isolated Native runtime owner E2E`
+   in `.github/workflows/ci.yml`. Run the separately linked OSS selections via
+   `.pangrova/scripts/run-oss-materialized-qualification.sh`. The
+   `RegressionSelectionTest` suite checks these lists against the owner tags.
 
 Report test counts for step 6 and each step 7 selection, including FAIL, SKIPPED and
-BLOCKED results; step 6 without the eight isolated results is incomplete. Routing
+BLOCKED results. Step 6 alone is incomplete. Routing
 integration is not independent-process distributed evidence. CI additionally builds a
 same-source production image in a separate hosted job. The full regression job
 loads the digest-checked same-run artifact, verifies its image ID and source

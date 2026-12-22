@@ -85,6 +85,6 @@ class TaskInfoExecutorHandleCasTest {
     }
 
     private static TaskInfo createTaskInfo() {
-        return new TaskInfo("task-1", "query-1", null, Instant.now());
+        return new TaskInfo("task-1", org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request("task-1", "query-1", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8)), Instant.now());
     }
 }

@@ -210,7 +210,7 @@ fn actual_sdk_blob_descriptors_resolve_exact_owned_payloads_and_stable_rows_use_
                         .map(|v| v.as_i64().unwrap() as i32)
                         .collect::<Vec<_>>()
                 );
-                let (reader, field_id) = open_exact_blob_file(
+                let (reader, field_id, carrier) = open_exact_blob_file(
                     &inventory.objects,
                     &manifest,
                     u64::from(fragment),
@@ -220,16 +220,14 @@ fn actual_sdk_blob_descriptors_resolve_exact_owned_payloads_and_stable_rows_use_
                 )
                 .await
                 .unwrap();
+                // Resolve from the actual carrier opened by the official file reader,
+                // and independently compare it with the SDK manifest fixture.
+                assert_eq!(carrier.base, base);
+                assert_eq!(carrier.path, path);
+                assert_eq!(carrier.physical_rows, rows);
                 assert!(inventory
                     .files
-                    .insert(
-                        (fragment, field_id),
-                        DataFileLocation {
-                            base,
-                            path: path.clone(),
-                            physical_rows: rows,
-                        }
-                    )
+                    .insert((fragment, field_id), carrier)
                     .is_none());
                 let mut batches = read_accepted_projection(&reader, 0..rows, 2).await.unwrap();
                 let mut offset = 0_u32;

@@ -94,7 +94,7 @@ public record GenerationOutput(
             if (!metadata.s3VersionId().isEmpty() || metadata.exactRevision().isPresent()
                     || !Sha256Digests.isSha256Hex(metadata.checksumSha256())
                     || target.sizeBytes() != metadata.sizeBytes()
-                    || !matchesObjectUri(URI.create(metadata.opaqueUri()), target.provider(), target.objectKey())) {
+                    || !target.matchesUri(URI.create(metadata.opaqueUri()))) {
                 throw new IllegalArgumentException("Prepared artifact metadata differs from its original target");
             }
         }
@@ -128,18 +128,8 @@ public record GenerationOutput(
     }
 
     private static void requireRevision(String uri, long size, String legacyS3, ExactObjectRevision revision) {
-        if (!matchesObjectUri(URI.create(uri), revision.provider(), revision.objectKey())
-                || revision.sizeBytes() != size
-                || (revision.provider() == StorageType.S3 && !revision.versionId().equals(legacyS3))
-                || (revision.provider() == StorageType.OSS && !legacyS3.isEmpty())) {
+        if (!revision.matchesArtifact(URI.create(uri), size, legacyS3)) {
             throw new IllegalArgumentException("Artifact receipt does not match immutable object metadata");
         }
-    }
-
-    private static boolean matchesObjectUri(URI object, StorageType provider, String objectKey) {
-        String scheme = provider == StorageType.S3 ? "s3" : "oss";
-        return scheme.equals(object.getScheme()) && object.getHost() != null && object.getUserInfo() == null
-                && object.getPort() == -1 && object.getQuery() == null && object.getFragment() == null
-                && ("/" + objectKey).equals(object.getRawPath()) && object.normalize().equals(object);
     }
 }

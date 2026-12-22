@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
@@ -19,8 +21,6 @@ import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.enums.RetainedReadRole;
-import org.pangrova.materialization.api.domain.ReaderId;
-import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.refresh.RefreshContext;
@@ -106,10 +106,8 @@ final class PartitionRetainedReadFixture {
         var baseSource = new SourceRef("iceberg", source.catalog(), source.schema(), source.table());
         var targetSelected = fixture.selectedAt(SOURCE.schema(), SOURCE.table(), input.target());
         var beforeSelected = fixture.selectedAt(SOURCE.schema(), SOURCE.table(), input.before());
-        var baseSelected = fixture.selectedAt(baseSource.schema(), baseSource.table(), input.baseSnapshot());
         String tenant = fixture.actor().tenantId();
         var observed = provider.describeExactSelected(SOURCE, tenant, targetSelected, before.policyFingerprint());
-        var baseObserved = provider.describeExactSelected(baseSource, tenant, baseSelected, before.policyFingerprint());
         var id = AttemptId.random();
         try (var drain = MaterializationRetainedExecutionDrainFixture.open(fixture.db(), mode)) {
             var next = AffectedKeyInsertReadFenceIntegrationTest.reserve(repository, fixture,
@@ -119,15 +117,16 @@ final class PartitionRetainedReadFixture {
                             context.destination()),
                     new AffectedKeyInsertReadFenceIntegrationTest.ReservationFence(context.epoch(), drain.incarnation(),
                             Optional.empty(), CommandId.random()), List.of());
-            repository.pinReader(new ReaderPin(published.id(), ReaderId.refreshAttempt(id),
-                    "materialization-attempt:" + id.value(), Instant.now().plusSeconds(900), Instant.now()));
-            var pins = drain.acquireInterval(fixture, next, published, List.of(
-                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(
-                            RetainedReadRole.TARGET, SOURCE, observed, targetSelected),
-                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(
-                            RetainedReadRole.BEFORE, SOURCE, before, beforeSelected),
-                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(RetainedReadRole.BASE_PHYSICAL, baseSource,
-                            baseObserved, baseSelected)));
+            var logicalBase = RetainedIncrementalReadFixture.originalBase(fixture, published);
+            var baseSelected = logicalBase.read();
+            assertThat(logicalBase.source()).isEqualTo(baseSource);
+            assertThat(baseSelected.snapshotId().orElseThrow()).isEqualTo(input.baseSnapshot());
+            var baseObserved = logicalBase.token();
+            assertThat(baseObserved.policyFingerprint()).isNotEqualTo(before.policyFingerprint());
+            var pins = drain.acquireInterval(fixture, next, published);
+            assertThat(pins.get(RetainedReadRole.BASE_PHYSICAL).snapshot().hasSameShape(baseObserved)).isTrue();
+            assertThat(pins.get(RetainedReadRole.BEFORE).snapshot()).isEqualTo(before);
+            assertThat(pins.get(RetainedReadRole.TARGET).snapshot()).isEqualTo(observed);
             var change = provider.changeSet(pins.get(RetainedReadRole.BEFORE), pins.get(RetainedReadRole.TARGET),
                     ChangeSetMode.PARTITION_REPLACE);
             var proof = provider.verify(pins.get(RetainedReadRole.BEFORE), pins.get(RetainedReadRole.TARGET), change);
@@ -142,14 +141,26 @@ final class PartitionRetainedReadFixture {
                     .strategy(RefreshKind.INCREMENTAL_PARTITION_REPLACE.strategyId());
             var plan = strategy.plan(new RefreshContext(context.definition(), Optional.of(published),
                     next.attempt().sourceVector(), context.destination(), Map.of(SOURCE, change), Optional.of(proof),
-                    alignment));
+                    alignment, Optional.of(new org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base(
+                            published.id(), published.producingAttempt()))));
             strategy.verify(plan, proof);
             var baseRead = new MaterializationAdmissionEvidence.BaseRead(published,
                     pins.get(RetainedReadRole.BASE_PHYSICAL), pins.get(RetainedReadRole.BEFORE));
 
             var included = files(input.base(), input.baseSnapshot());
-            if (input.changed()) input.added().forEach(file -> included.add(file.path().toString()));
             var excluded = input.changed() ? new ArrayList<String>() : files(input.source(), input.target());
+            if (input.changed()) {
+                // The NULL partition is replaced. Its all-null base file cannot pass the pushed IS NOT NULL.
+                var scan = input.base().newScan().useSnapshot(input.baseSnapshot())
+                        .filter(org.apache.iceberg.expressions.Expressions.notNull("g"));
+                try (var candidates = scan.planFiles()) {
+                    excluded.addAll(included);
+                    for (var task : candidates) excluded.remove(task.file().path().toString());
+                }
+                assertThat(excluded).hasSize(1);
+                included.removeAll(excluded);
+                input.added().forEach(file -> included.add(file.path().toString()));
+            }
             var laterSource = rawFile(input.source(), 1000, "future", 999);
             input.source().newAppend().appendFile(laterSource).commit();
             requireFullFenceRejectsRange(fixture, input, pins.get(RetainedReadRole.TARGET));
@@ -161,7 +172,7 @@ final class PartitionRetainedReadFixture {
             var allocated = RetainedMaterializationSchedulerFixture.interval(
                     new RetainedMaterializationSchedulerFixture.Input(fixture, next, context.definition(), plan,
                             provider, pins.get(RetainedReadRole.TARGET), context.admissions()), baseRead,
-                    fixture.authority(published.physicalTable()), included, excluded, drain::issue);
+                    fixture.sourceAuthority(), included, excluded, drain::issue);
             var interval = allocated.admission().connectorInterval().orElseThrow();
             assertThat(allocated.admission().affectedMembershipSha256()).isEmpty();
             assertThat(interval.changeSetSha256()).isEqualTo(change.planFingerprint());
@@ -197,8 +208,7 @@ final class PartitionRetainedReadFixture {
         var fence = QuerySession.SnapshotReadFence.forSources(Map.of(key,
                 new QuerySession.RetainedReadSelection(end, selection.sourceIdentity(), deployment.fingerprint())),
                 "a".repeat(64));
-        var range = new SplitSourceDescriptor(SOURCE.catalog(), SOURCE.schema(), SOURCE.table(), Constraint.EMPTY,
-                List.of("id"), Optional.of(selection));
+        var range = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName(SOURCE.catalog(), SOURCE.schema(), SOURCE.table())), Constraint.EMPTY, List.of("id"), Optional.of(selection));
         assertThatThrownBy(() -> RetainedScanEvidence.requireComplete(fence, List.of(range)))
                 .hasMessageContaining("lost exact source binding");
     }

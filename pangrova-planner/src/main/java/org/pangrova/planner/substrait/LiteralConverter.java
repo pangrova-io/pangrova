@@ -1,6 +1,7 @@
 package org.pangrova.planner.substrait;
 
 import org.pangrova.planner.exception.SubstraitConversionException;
+import org.pangrova.planner.type.CalciteTimeValues;
 
 import io.substrait.expression.Expression;
 import io.substrait.expression.ExpressionCreator;
@@ -186,13 +187,10 @@ final class LiteralConverter {
     private Expression convertTimeLiteral(RexLiteral literal, RelDataType fieldType) {
         TimeString time = requireValue(literal, TimeString.class);
         int precision = temporalPrecision(fieldType);
-        long seconds = time.getMillisOfDay() / 1000L;
-        String text = time.toString(precision);
-        BigDecimal fraction = precision == 0 ? BigDecimal.ZERO
-                : new BigDecimal("0." + text.substring(9));
-        long value = BigDecimal.valueOf(seconds).add(fraction)
+        var local = CalciteTimeValues.decode(time);
+        long value = BigDecimal.valueOf(local.toNanoOfDay(), 9)
                 .scaleByPowerOfTen(precision).longValueExact();
-        return ExpressionCreator.precisionTime(fieldType.isNullable(), value, precision);
+        return new CanonicalPrecisionTimeLiteral(fieldType.isNullable(), value, precision);
     }
 
     private Expression convertTimestampLiteral(RexLiteral literal, RelDataType fieldType) {

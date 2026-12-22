@@ -13,7 +13,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.query.api.exception.ExecutionOwnerLostException;
@@ -75,7 +75,7 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
                 assertThat(scope.permissions()).hasSize(2);
             }
         };
-        var lifecycle = AiInfrastructureStores.trainingDatasets(dataSource, (c, job, dispatch, pages) -> {
+        var lifecycle = DataCatalogStores.trainingDatasets(dataSource, (c, job, dispatch, pages) -> {
             throw new AssertionError("Publication setup belongs to this test fixture");
         }, authority, new JdbcExecutionTransactionFence());
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
@@ -169,7 +169,7 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
                 assertThat(principal).isEqualTo("owner");
             }
         };
-        var lifecycle = AiInfrastructureStores.trainingDatasets(dataSource, (c, job, dispatch, pages) -> {
+        var lifecycle = DataCatalogStores.trainingDatasets(dataSource, (c, job, dispatch, pages) -> {
             throw new AssertionError("Snapshot publication must not create an export job");
         }, authority, new JdbcExecutionTransactionFence());
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());

@@ -39,7 +39,7 @@ class QueryRuntimeFactoryJournalTest {
         // No other dependencies are available yet. Journal validation must happen
         // before accessing them or acquiring the owned async executor.
         var wiring = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
-                null, null, null, null, null, null));
+                null, null, null, null, null, null, null));
 
         assertThatThrownBy(() -> wiring.buildQueryManager(null, null, null, Optional.empty(), null))
                 .isInstanceOf(NullPointerException.class)

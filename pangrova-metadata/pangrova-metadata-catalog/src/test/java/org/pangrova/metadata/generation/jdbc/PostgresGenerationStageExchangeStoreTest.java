@@ -1,5 +1,6 @@
 package org.pangrova.metadata.generation.jdbc;
 
+import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.generation.api.enums.GenerationExchangeDistribution;
 
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
@@ -249,10 +250,11 @@ class PostgresGenerationStageExchangeStoreTest {
                 .isInstanceOf(GenerationStorageException.class).rootCause()
                 .hasMessageContaining("immutable producer winners");
         completeProducer();
-        assertThat(builds.listRunnableJobs(10, NOW)).isEmpty();
+        assertThat(builds.listRunnableJobs(10, Long.MAX_VALUE, NOW)).isEmpty();
         assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW)).isEmpty();
         exchanges.finalizeExchange(KEY, owner(), proof(allocation), providerResponse());
-        assertThat(builds.listRunnableJobs(10, NOW)).containsExactly(KEY);
+        assertThat(builds.listRunnableJobs(10, Long.MAX_VALUE, NOW))
+                .extracting(GenerationJobStore.RunnableJob::key).containsExactly(KEY);
         assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW))
                 .hasValueSatisfying(lease -> assertThat(lease.pageId()).isEqualTo("terminal-0"));
     }
@@ -545,7 +547,7 @@ class PostgresGenerationStageExchangeStoreTest {
     }
 
     @Test
-    void freezesInputRangesBeforePhysicalProducerRegistrationAndRestoresThemOnTakeover() {
+    void freezesInputRangesBeforePhysicalProducerRegistrationAndRestoresThemOnTakeover() throws SQLException {
         var key = new GenerationJobKey(KEY.tenantId(), "coalesced-export");
         var graph = coalescedGraph();
         var dispatch = GenerationDispatchSpecFactory.create(key.jobId(), graph, key.tenantId(), spec.principal(),
@@ -582,6 +584,17 @@ class PostgresGenerationStageExchangeStoreTest {
                 .isInstanceOf(GenerationExecutionOwnerLostException.class);
         assertThat(stages.freezeInputRanges(key, replacement, 1,
                 List.of(new GenerationStageExecutionStore.InputRange(0, 4)))).isEqualTo(ranges);
+        // Restored cardinality is checked BEFORE allocating memory to read ranges or registering an output.
+        // Use a small invalid count so the negative test is always bounded.
+        int invalid = Math.toIntExact(GenerationExchangeFinalization.maximumAdaptiveTasks(
+                graph.requireStage(1).parallelism()) + 1);
+        setRestoredPhysicalCount(key, invalid);
+        try {
+            assertThatThrownBy(() -> stages.freezeInputRanges(key, replacement, 1, List.of()))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("producer count");
+        } finally {
+            setRestoredPhysicalCount(key, ranges.size());
+        }
         assertThatThrownBy(() -> exchanges.register(key, replacementOwner,
                 registration(key, graph, replacementOwner, "output", 1, 4, 1)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("persisted stage contract");
@@ -595,6 +608,11 @@ class PostgresGenerationStageExchangeStoreTest {
                 value -> value);
         assertThat(claimed).extracting(GenerationStageExecutionStore.PreparedPartition::inputRange)
                 .containsExactlyElementsOf(ranges);
+        // New statistics after physical dispatch cannot rewrite issued partition identities or job counters.
+        var beforeLateProposal = builds.findJob(key.tenantId(), key.jobId()).orElseThrow();
+        assertThat(stages.freezeInputRanges(key, replacement, 1, List.of(new InputRange(0, 4))))
+                .containsExactlyElementsOf(ranges);
+        assertThat(builds.findJob(key.tenantId(), key.jobId())).contains(beforeLateProposal);
         assertThat(stages.preparePartition(new GenerationStageExecutionStore.PartitionClaim(
                 key, replacement, 1, 2, 3, 9, Duration.ofMinutes(1), NOW), value -> value.lease())).isEmpty();
         for (var prepared : claimed) {
@@ -608,6 +626,43 @@ class PostgresGenerationStageExchangeStoreTest {
             assertThat(job.expectedPages()).isEqualTo(6);
             assertThat(job.completedPages()).isEqualTo(5);
         });
+        // Inject restored-storage corruption only in this test's isolated database.
+        try (var connection = dataSource.getConnection(); var admin = connection.createStatement();
+             var mutation = connection.prepareStatement("""
+                     UPDATE artifact_exchange_finalizations SET finalization_sha256=repeat('0',64)
+                     WHERE tenant_id=? AND job_id=? AND exchange_id='input'
+                     """)) {
+            connection.setAutoCommit(false);
+            admin.execute("ALTER TABLE artifact_exchange_finalizations DISABLE TRIGGER "
+                    + "artifact_exchange_finalization_immutable");
+            mutation.setString(1, key.tenantId());
+            mutation.setString(2, key.jobId());
+            assertThat(mutation.executeUpdate()).isEqualTo(1);
+            admin.execute("ALTER TABLE artifact_exchange_finalizations ENABLE TRIGGER "
+                    + "artifact_exchange_finalization_immutable");
+            connection.commit();
+        }
+        assertThatThrownBy(() -> stages.freezeInputRanges(key, replacement, 1, List.of()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("checksum");
+    }
+
+    private void setRestoredPhysicalCount(GenerationJobKey key, int count) throws SQLException {
+        try (var connection = dataSource.getConnection(); var admin = connection.createStatement();
+             var update = connection.prepareStatement("""
+                     UPDATE artifact_stage_exchanges SET physical_producer_count=?
+                     WHERE tenant_id=? AND job_id=? AND exchange_id='output'
+                     """)) {
+            connection.setAutoCommit(false);
+            admin.execute("ALTER TABLE artifact_stage_exchanges DISABLE TRIGGER "
+                    + "artifact_exchange_producer_count_immutable");
+            update.setInt(1, count);
+            update.setString(2, key.tenantId());
+            update.setString(3, key.jobId());
+            assertThat(update.executeUpdate()).isEqualTo(1);
+            admin.execute("ALTER TABLE artifact_stage_exchanges ENABLE TRIGGER "
+                    + "artifact_exchange_producer_count_immutable");
+            connection.commit();
+        }
     }
 
     @ParameterizedTest
@@ -696,6 +751,10 @@ class PostgresGenerationStageExchangeStoreTest {
         var takeover = owners.takeOwnership(key.tenantId(), key.jobId(), "skew-takeover", 9);
         var newOwner = GenerationExecutionOwner.from(takeover);
         assertThat(stages.freezeInputRanges(key, takeover, 1, List.of())).containsExactlyElementsOf(proposed);
+        // A new Coordinator can propose a different range, but the output registration and
+        // immutable input certificates already bind the actual Worker cohort.
+        assertThat(stages.freezeInputRanges(key, takeover, 1, List.of(new InputRange(0, 4))))
+                .containsExactlyElementsOf(proposed);
         try (var connection = dataSource.getConnection(); var mutation = connection.prepareStatement("""
                 UPDATE artifact_build_pages SET exchange_batch_ranges=NULL
                 WHERE tenant_id=? AND job_id=? AND stage_id=1 AND exchange_batch_ranges IS NOT NULL
@@ -707,7 +766,9 @@ class PostgresGenerationStageExchangeStoreTest {
         }
         var window = new GenerationStageExecutionStore.PartitionWindow(
                 key, takeover, 1, 0, proposed.size(), 9, Duration.ofMinutes(1), NOW);
+
         record Prepared(InputRange range, org.pangrova.generation.api.page.GenerationLease lease) {}
+
         var replayed = stages.prepareWindow(window, (partition, stored) -> {
             assertThat(stored.originalWireBytes()).containsExactly(5, 7);
             assertThat(stored.pageId()).isEqualTo(winner.lease().pageId());
@@ -727,13 +788,13 @@ class PostgresGenerationStageExchangeStoreTest {
     }
 
     private void publishSkewInput(GenerationStageExecutionStore stages, GenerationJobKey key,
-            GenerationStageGraph graph, ExecutionAnchor anchor, String exchange, int stage, int ordinal,
+            GenerationStageGraph graph, ExecutionAnchor executionAnchor, String exchange, int stage, int ordinal,
             List<BatchRange> certificates) {
-        var owner = GenerationExecutionOwner.from(anchor);
+        var owner = GenerationExecutionOwner.from(executionAnchor);
         var registration = registration(key, graph, owner, exchange, stage, 1, 4);
         exchanges.register(key, owner, registration);
         var lease = stages.preparePartition(new GenerationStageExecutionStore.PartitionClaim(
-                key, anchor, stage, 0, ordinal, 8, Duration.ofMinutes(1), NOW), value -> value.lease()).orElseThrow();
+                key, executionAnchor, stage, 0, ordinal, 8, Duration.ofMinutes(1), NOW), value -> value.lease()).orElseThrow();
         completeRangeProducer(stages, key, owner, lease);
         long bytes = certificates.stream().mapToLong(BatchRange::totalBytes).sum();
         long rows = certificates.stream().mapToLong(BatchRange::totalRows).sum();

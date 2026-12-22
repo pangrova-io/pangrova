@@ -44,6 +44,11 @@ public record FileStorageConfig(Map<String, String> properties) {
                         "FILE storage options belong to worker.file.*, not worker.ai.file.*");
             }
         }
+        // Defaults such as provider timeouts are meaningful only when this deployment
+        // supplied FILE settings. A private task listener alone does not select storage.
+        if (FileStorageOptions.all().stream().noneMatch(option -> config.toMap().containsKey(option.key()))) {
+            return unconfigured();
+        }
         var properties = new HashMap<String, String>();
         for (var option : FileStorageOptions.all()) {
             config.getOptional(option).ifPresent(value -> properties.put(
@@ -58,6 +63,15 @@ public record FileStorageConfig(Map<String, String> properties) {
     public Map<String, String> providerProperties() {
         return properties.entrySet().stream().filter(entry -> !entry.getKey().startsWith("file.stage-import."))
                 .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
+    }
+
+    /** Packaged YAML includes empty provider keys and tuning defaults even with FILE disabled. */
+    public boolean hasStorageSettings() {
+        return FileStorageOptions.all().stream().anyMatch(option -> {
+            var value = properties.get(option.key().substring("worker.".length()));
+            return value != null && !value.isBlank()
+                    && (!option.hasDefaultValue() || !value.equals(option.defaultValue().toString()));
+        });
     }
 
     public Optional<String> stagingRoot() {

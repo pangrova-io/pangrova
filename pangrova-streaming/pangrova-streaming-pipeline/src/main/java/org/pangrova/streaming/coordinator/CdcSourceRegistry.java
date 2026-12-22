@@ -1,6 +1,7 @@
 package org.pangrova.streaming.coordinator;
 
 import org.pangrova.streaming.api.source.CdcSourceReader;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.source.CdcSourceFactory;
 
@@ -37,6 +38,16 @@ public final class CdcSourceRegistry {
         require(id).validate(properties);
     }
 
+    /** Checks the resolved task's logical source before the Worker binds resources or opens a client. */
+    public void validateTaskSource(String providerId, String admittedSource, Map<String, String> properties) {
+        if (admittedSource == null || admittedSource.isBlank()) {
+            throw new IllegalArgumentException("Worker CDC task requires its admitted source");
+        }
+        var provider = require(providerId);
+        provider.validate(properties);
+        provider.validateTaskSource(admittedSource, properties);
+    }
+
     /** Validates the stream source properties and opens a reader at its checkpoint. */
     public CdcSourceReader open(StreamState state) {
         return open(state.sourceProvider(), state.checkpointId(), state.sourceProperties());
@@ -45,9 +56,16 @@ public final class CdcSourceRegistry {
     /** Opens an exact task reader from admitted provider properties. */
     public CdcSourceReader open(
             String providerId, String checkpointId, Map<String, String> properties) {
+        return open(providerId, checkpointId, properties, CdcBufferBudget.standard());
+    }
+
+    /** Task execution supplies the exact admitted JVM delivery budget to the provider. */
+    public CdcSourceReader open(String providerId, String checkpointId, Map<String, String> properties,
+            CdcBufferBudget budget) {
+        Objects.requireNonNull(budget, "CDC source buffer budget");
         var provider = require(providerId);
         provider.validate(properties);
-        return Objects.requireNonNull(provider.open(checkpointId, properties),
+        return Objects.requireNonNull(provider.open(checkpointId, properties, budget),
                 "CDC source factory returned no reader");
     }
 

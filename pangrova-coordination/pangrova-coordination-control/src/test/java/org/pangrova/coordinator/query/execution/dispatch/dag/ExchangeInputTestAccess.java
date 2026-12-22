@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
+import org.pangrova.coordinator.query.execution.dispatch.shuffle.AdaptiveShuffleInputs;
+import org.pangrova.coordinator.query.execution.dispatch.shuffle.ExchangeSourceBuilder;
 import org.pangrova.execution.task.StageDispatchRecord;
 
 import java.util.List;
@@ -9,7 +11,7 @@ import org.pangrova.coordinator.query.stage.StageDAG;
 import org.pangrova.coordinator.query.stage.StageNode;
 import org.pangrova.protocol.v2.ExchangeInputBinding;
 
-/** Exposes package-private exchange binding to cross-package property tests. */
+/** Shares exchange input fixtures across dispatch and property tests. */
 public final class ExchangeInputTestAccess {
 
     private ExchangeInputTestAccess() {}

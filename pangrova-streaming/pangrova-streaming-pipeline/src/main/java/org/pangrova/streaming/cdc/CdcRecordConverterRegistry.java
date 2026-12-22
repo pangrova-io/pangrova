@@ -12,7 +12,7 @@ import java.util.Set;
 /**
  * Registry that maps format IDs to {@link CdcRecordConverter} instances.
  *
- * <p>The {@code CdcPipelineLoop} looks up the converter by the stream's
+ * <p>Production CDC batch ingestion looks up the converter by the stream's
  * {@code sourceFormat} field. Constructed once at bootstrap with all
  * available converters; the internal map is immutable after construction.</p>
  */

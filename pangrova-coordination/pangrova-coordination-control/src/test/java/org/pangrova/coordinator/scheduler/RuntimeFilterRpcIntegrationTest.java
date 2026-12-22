@@ -4,7 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.observability.noop.NoOpTracingProvider;
-import org.pangrova.protocol.task.TaskRuntimeFilterWire;
+import org.pangrova.protocol.catalog.TaskRuntimeFilterWire;
 import org.pangrova.protocol.v2.RuntimeFilterBinding;
 import org.pangrova.protocol.v2.RangeFilter;
 import org.pangrova.protocol.v2.RuntimeFilter;

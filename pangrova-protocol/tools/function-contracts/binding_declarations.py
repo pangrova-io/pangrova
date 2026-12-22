@@ -207,14 +207,15 @@ def validate_structural_contract(value):
     exact_bool(value["deterministic"])
     strings([value["implementation"]])
     if value["id"] == "pangrova.table.generate_series":
-        if (value["implementation"] != "GenerateSeriesOperator"
+        if (value["version"] != "2.0.0" or value["implementation"] != "GenerateSeriesOperator"
                 or value["argumentLayout"] != {"names": ["start", "stop", "step"],
                                                "minArguments": 2, "maxArguments": 3,
-                                               "types": ["BIGINT"],
+                                               "types": ["INTEGER", "BIGINT"],
                                                "standalone": "CONSTANT_ONLY",
-                                               "lateral": "UNSUPPORTED"}
+                                               "lateral": "CONSTANT_OR_INPUT_FIELD"}
                 or value["options"] != []
                 or value["output"] != {"authority": "TABLE_FUNCTION_DETAIL_OUTPUT_SCHEMA",
+                                       "replicate": "INPUT_PREFIX",
                                        "columns": [{"name": "val", "type": "BIGINT"}]}):
             raise ValueError("Unknown GENERATE_SERIES structural execution semantics")
         return

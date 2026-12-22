@@ -14,6 +14,34 @@ public final class SqlText {
         return normalize(sql, true);
     }
 
+    /** Finds the next positional marker outside SQL literals, identifiers and comments. */
+    public static int nextParameterMarker(String sql, int start) {
+        for (int i = start; i < sql.length();) {
+            char c = sql.charAt(i);
+            if (c == '?') return i;
+            if (c == '\'' || c == '"' || c == '`') {
+                i = quotedEnd(sql, i, c);
+            } else if (sql.startsWith("--", i)) {
+                i = lineEnd(sql, i);
+            } else if (sql.startsWith("/*", i)) {
+                int close = sql.indexOf("*/", i + 2);
+                if (close < 0) return -1;
+                i = close + 2;
+            } else {
+                i++;
+            }
+        }
+        return -1;
+    }
+
+    private static int lineEnd(String sql, int start) {
+        int end = start + 2;
+        while (end < sql.length() && sql.charAt(end) != '\r' && sql.charAt(end) != '\n') {
+            end++;
+        }
+        return end;
+    }
+
     private static String normalize(String sql, boolean foldCase) {
         StringBuilder key = new StringBuilder(sql.length());
         boolean pendingSpace = false;
@@ -33,10 +61,7 @@ public final class SqlText {
                 key.append(sql, i, end);
                 i = end;
             } else if (sql.startsWith("--", i)) {
-                int end = i + 2;
-                while (end < sql.length() && sql.charAt(end) != '\r' && sql.charAt(end) != '\n') {
-                    end++;
-                }
+                int end = lineEnd(sql, i);
                 key.append(sql, i, end);
                 if (end < sql.length()) {
                     key.append('\n');

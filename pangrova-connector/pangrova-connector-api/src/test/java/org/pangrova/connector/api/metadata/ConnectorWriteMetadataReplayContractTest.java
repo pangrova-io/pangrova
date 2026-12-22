@@ -21,10 +21,11 @@ class ConnectorWriteMetadataReplayContractTest {
         AtomicInteger contextFreeCalls = new AtomicInteger();
         ConnectorWriteMetadata metadata = new ConnectorWriteMetadata() {
             @Override
-            public void finishDistributedWrite(
+            public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(
                     ConnectorSession session, ConnectorOutputTableHandle handle,
                     List<byte[]> fragments) {
                 contextFreeCalls.incrementAndGet();
+                return org.pangrova.connector.api.write.CommittedWrite.unproven();
             }
         };
         DistributedWriteCommitContext context = new DistributedWriteCommitContext(

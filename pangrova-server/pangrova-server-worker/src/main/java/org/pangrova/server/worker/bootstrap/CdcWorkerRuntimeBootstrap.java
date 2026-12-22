@@ -20,7 +20,9 @@ import java.util.Map;
 public final class CdcWorkerRuntimeBootstrap {
 
     private static final Logger LOG = LoggerFactory.getLogger(CdcWorkerRuntimeBootstrap.class);
-    private static final String KAFKA_PROPERTY_PREFIX = "worker.cdc.kafka.properties.";
+    // This deployment profile holds only Kafka settings; discovery alone does not configure another provider.
+    private static final String CONFIGURED_SOURCE = "kafka";
+    private static final String KAFKA_PROPERTY_PREFIX = "worker.cdc." + CONFIGURED_SOURCE + ".properties.";
     private static final int MAX_RECORDS_PER_POLL = 1_000;
     private static final Duration POLL_TIMEOUT = Duration.ofSeconds(1);
     private static final Duration IDLE_TIMEOUT = Duration.ofSeconds(60);
@@ -51,7 +53,7 @@ public final class CdcWorkerRuntimeBootstrap {
         var provider = new ConfiguredCdcWorkerTaskResourcesProvider(
                 sources, converters, catalogResolver,
                 request -> sourceProperties(request, bootstrapServers.trim(), configured));
-        bootstrap.setWorkerExecutedTaskBackend(new CdcWorkerTaskBackend(
+        bootstrap.registerWorkerExecutedTaskBackend(new CdcWorkerTaskBackend(
                 provider, new CdcWorkerTaskOptions(
                         MAX_RECORDS_PER_POLL, POLL_TIMEOUT, IDLE_TIMEOUT)));
         LOG.info("event=worker_cdc_backend_installed provider=kafka");
@@ -60,6 +62,9 @@ public final class CdcWorkerRuntimeBootstrap {
     static Map<String, String> sourceProperties(
             TaskRequest request, String bootstrapServers, Map<String, String> configured) {
         var binding = request.getCdcIngest();
+        if (!CONFIGURED_SOURCE.equals(binding.getSourceProvider())) {
+            throw new IllegalArgumentException("No Worker deployment configuration for the selected CDC provider");
+        }
         String topic = null;
         for (CdcSourceRange range : binding.getRangesList()) {
             if (topic == null) {

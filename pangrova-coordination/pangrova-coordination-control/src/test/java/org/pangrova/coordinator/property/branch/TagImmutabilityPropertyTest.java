@@ -31,11 +31,15 @@ import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTagStatement;
+import org.pangrova.parser.api.ast.statement.DropTagStatement;
+import org.pangrova.parser.api.ast.statement.DropBranchStatement;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -62,7 +66,10 @@ class TagImmutabilityPropertyTest {
             "admin", Set.of("ADMIN"), Map.of(), Instant.now());
     private static final org.pangrova.query.api.session.QuerySession TEST_SESSION =
             new org.pangrova.query.api.session.QuerySession(
-                    "branch-query", Map.of("catalog", CATALOG, "schema", SCHEMA), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    "branch-query", Map.of("catalog", CATALOG, "schema", SCHEMA), TEST_USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     @Provide
     Arbitrary<String> tagNames() {
@@ -160,6 +167,53 @@ class TagImmutabilityPropertyTest {
         assertThat(reader.selectBranch(statement, TEST_SESSION).branch()).isNull();
     }
 
+    @org.junit.jupiter.api.Test
+    void alterDoesNotAuthorizeAnInvisibleCatalog() {
+        var connector = new TagTrackingConnector(SCHEMA, TABLE);
+        var executor = buildExecutor(connector);
+        var name = Identifier.of(CATALOG, SCHEMA, TABLE);
+        var other = TEST_SESSION.withTenantId("other");
+        assertThatThrownBy(() -> executor.executeCreateTag(new CreateTagStatement("tag", name), other))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogAccessDeniedException.class);
+        assertThatThrownBy(() -> executor.executeDropBranch(new DropBranchStatement("dev", name), other))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogAccessDeniedException.class);
+        assertThat(connector.lookups).isZero();
+    }
+
+    @org.junit.jupiter.api.Test
+    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
+    void externalReadOnlyAppliesToStandaloneReferenceMutations() {
+        var connector = new TagTrackingConnector(SCHEMA, TABLE);
+        var name = Identifier.of(CATALOG, SCHEMA, TABLE);
+        String property = "pangrova.table-control.external-readonly";
+        String previous = System.setProperty(property, "true");
+        try {
+            var executor = buildExecutor(connector);
+            assertThatThrownBy(() -> executor.executeDropTag(new DropTagStatement("tag", name), TEST_SESSION))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
+                    .hasMessageContaining("OBSERVED");
+            var registrations = connector.registry.tableControl().registrations();
+            var evidence = Optional.of(connector.identity);
+            registrations.adopt(CATALOG, SCHEMA, TABLE, "owner", evidence, Optional.empty());
+            assertThatThrownBy(() -> executor.executeDropBranch(new DropBranchStatement("dev", name), TEST_SESSION))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
+                    .hasMessageContaining("LINKED");
+            assertThat(connector.lookups).isZero();
+
+            registrations.unlink(CATALOG, SCHEMA, TABLE);
+            registrations.registerCreated(CATALOG, SCHEMA, TABLE, "owner", evidence, Optional.empty()).orElseThrow();
+            executor.executeCreateTag(new CreateTagStatement("original", name), TEST_SESSION);
+            assertThat(connector.tagExists("original")).isTrue();
+            connector.identity = new TableIdentity("ICEBERG", "replacement", "file:/managed", "schema");
+            assertThatThrownBy(() -> executor.executeCreateTag(new CreateTagStatement("changed", name), TEST_SESSION))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+            assertThat(connector.tagExists("changed")).isFalse();
+        } finally {
+            if (previous == null) System.clearProperty(property);
+            else System.setProperty(property, previous);
+        }
+    }
+
     // --- Test infrastructure ---
 
     private static BranchDdlExecutor buildExecutor(TagTrackingConnector connector) {
@@ -178,6 +232,7 @@ class TagImmutabilityPropertyTest {
                 null,
                 null);
         registry.register(descriptor);
+        connector.registry = registry;
 
         var roles = new org.pangrova.testing.testkit.security.policy.InMemoryRoleStore();
         roles.createRole(org.pangrova.security.api.policy.Role.of("owner"));
@@ -206,6 +261,9 @@ class TagImmutabilityPropertyTest {
         private final String schema;
         private final String table;
         private long snapshotCounter = 1;
+        private CatalogRegistry registry;
+        private int lookups;
+        private TableIdentity identity = new TableIdentity("ICEBERG", "registered", "file:/managed", "schema");
 
         TagTrackingConnector(String schema, String table) {
             this.schema = schema;
@@ -240,7 +298,13 @@ class TagImmutabilityPropertyTest {
          */
         final class TagTrackingMetadata implements ConnectorMetadata {
             @Override
+            public Optional<TableIdentity> getTableIdentity(ConnectorSession session, ConnectorTableHandle handle) {
+                return Optional.of(identity);
+            }
+
+            @Override
             public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
+                lookups++;
                 if (tableName.schema().equals(schema) && tableName.table().equals(table)) {
                     return new TestTableHandle(schema, table);
                 }
@@ -259,7 +323,7 @@ class TagImmutabilityPropertyTest {
 
             @Override
             public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-                return new ConnectorTableMetadata(new SchemaTableName(schema, TagTrackingConnector.this.table), List.of(), Map.of());
+                return new ConnectorTableMetadata(new SchemaTableName(schema, TagTrackingConnector.this.table), List.of(), List.of(), Map.of());
             }
 
             @Override
@@ -270,6 +334,21 @@ class TagImmutabilityPropertyTest {
             @Override
             public List<String> listSchemaNames(ConnectorSession session) {
                 return List.of(schema);
+            }
+
+            @Override
+            public void createSchema(ConnectorSession session, String schemaName,
+                    Map<String, String> properties) {
+                throw new UnsupportedOperationException("createSchema not supported");
+            }
+
+            @Override
+            public Optional<Map<String, String>> schemaProperties(ConnectorSession session,
+                    String schemaName) {
+                if (!schema.equals(schemaName)) {
+                    throw new SchemaNotFoundException(schemaName);
+                }
+                return Optional.empty();
             }
 
             @Override

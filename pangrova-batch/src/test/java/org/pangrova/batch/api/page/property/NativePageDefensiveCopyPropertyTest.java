@@ -1,6 +1,6 @@
 package org.pangrova.batch.api.page.property;
 
-import org.pangrova.batch.api.enums.BatchFormat;
+import org.pangrova.batch.api.page.enums.BatchFormat;
 import org.pangrova.batch.api.page.NativePage;
 
 import net.jqwik.api.Arbitraries;

@@ -44,6 +44,36 @@ parsed by C++ classes generated from the exact same canonical descriptor. There
 is no v1 fallback, version negotiation, dual parser or compatibility shim.
 Manual cross-file alignment is not an accepted mechanism.
 
+Native schema fingerprinting validates the installed catalog revision, its tenant
+and principal, then passes only catalog and tenant identity to JNI. The Worker
+computes Arrow and managed Blob input schemas in memory. Storage operations
+acquire their own operation-specific provider leases. A Worker with the Native
+OSS reader checks for an OSS warehouse with a bucket, exclusive OSS settings,
+an HTTPS endpoint and a region before granting storage access. The exact read
+then validates the versioned object against the admitted warehouse and root.
+For a managed Blob copy, the Worker reserves the full payload before opening
+the object. It separately accounts for the exact-version HEAD that verifies
+the size and encryption policy before the first range GET.
+
+For Lance writes the Worker obtains nested field names from the Substrait
+DML root. This includes computed `STRUCT` values in Stage imports to a
+managed `FILE` column. The connector supplies the destination table identity,
+base version and schema digest. The Worker checks the physical layout and
+binds the computed batch to the admitted field names before writing. This
+binding preserves the original buffers and rejects scalar type changes.
+The writer still verifies the resulting schema against the connector digest.
+For every Lance sink the Java Worker compares the requested schema profile
+and the presence of an ordinary file plan with the decoded connector allocation
+before admitting Native work. This check also applies to original Arrow writes
+and realtime CREATE.
+
+For ordinary VECTOR writes, the input Arrow schema retains the declared
+element nullability. Native validates the dimension, precision and visible
+components before writing. Lance 15 stores primitive fixed-size lists by
+element type and dimension and reopens the child as nullable `item`.
+The writer and the metadata fingerprint use this same persisted layout.
+A null parent remains distinct from a present vector with a null component.
+
 ### 1.3 Messages That Cross the JNI Boundary
 
 | Message family | Direction | Contract |

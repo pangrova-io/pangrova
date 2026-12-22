@@ -63,7 +63,10 @@ class WritePolicyObservationTest extends ContainerTestBase {
     private org.pangrova.coordinator.metadata.PluginConnectorHandleFactory connectorFactory;
     private final QuerySession actor = new QuerySession("write-observation",
             Map.of("catalog", "default", "schema", "default"),
-            new UserIdentity("alice", Set.of("external-group"), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            new UserIdentity("alice", Set.of("external-group"), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+            new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     @BeforeEach
     void initializeCurrentAuthority() throws Exception {

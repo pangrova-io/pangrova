@@ -16,6 +16,7 @@
 #include <chrono>
 
 #include "command/StatusSerializer.h"
+#include "engine/observability/JvmFunctionMetrics.h"
 #include "engine/velox/runner/TaskStatsEncoding.h"
 
 #include "pangrova/protocol/v2/result.pb.h"
@@ -119,6 +120,72 @@ TEST_F(StatusSerializerTest, LiveConsumerDriverCountIsDistinctFromCompletedWaitM
   EXPECT_EQ(decoded.consumer_blocked_drivers(), 0);
 }
 
+TEST_F(StatusSerializerTest, JvmCallbackCostsStaySeparateAcrossBatchesAndKinds) {
+  // Feed the same thread-local writer API that the Velox Driver installs.
+  struct Writer final : facebook::velox::BaseRuntimeStatWriter {
+    facebook::velox::exec::OperatorStats op;
+
+    void addRuntimeStat(
+        std::string_view name,
+        const facebook::velox::RuntimeCounter& value) override {
+      op.addRuntimeStat(name, value);
+    }
+  } writer;
+  {
+    facebook::velox::RuntimeStatWriterScopeGuard guard(&writer);
+    pangrova::observability::JvmFunctionMetrics costs;
+    costs.kind = 1;
+    costs.decodeNanos = 2;
+    costs.prepareNanos = 3;
+    costs.boxNanos = 5;
+    costs.wrapNanos = 7;
+    costs.invokeNanos = 11;
+    costs.normalizeNanos = 13;
+    costs.writeNanos = 17;
+    costs.copy(19);
+    costs.allocatedBytes = 23;
+    costs.publish(3);
+    costs.publish(1);
+
+    pangrova::observability::JvmFunctionMetrics governed;
+    governed.kind = 2;
+    governed.invokeNanos = 29;
+    governed.transportNanos = 37; // Concurrent physical attempts can overlap.
+    governed.publish(2);
+  }
+
+  facebook::velox::exec::TaskStats task;
+  facebook::velox::exec::PipelineStats pipeline(true, true);
+  pipeline.operatorStats.push_back(std::move(writer.op));
+  task.pipelineStats.push_back(std::move(pipeline));
+  const auto stats = pangrova::velox::encodeNativeTaskStats(task);
+  ASSERT_EQ(stats.operator_stats_size(), 1);
+  const auto& op = stats.operator_stats(0);
+  ASSERT_EQ(op.jvm_functions_size(), 2);
+  const auto& batch = op.jvm_functions(0);
+  EXPECT_EQ(batch.kind(), protocol::v2::JvmFunctionStats::BATCH);
+  EXPECT_EQ(batch.batches(), 2);
+  EXPECT_EQ(batch.rows(), 4);
+  EXPECT_EQ(batch.decode_nanos(), 4);
+  EXPECT_EQ(batch.prepare_nanos(), 6);
+  EXPECT_EQ(batch.box_nanos(), 10);
+  EXPECT_EQ(batch.wrap_nanos(), 14);
+  EXPECT_EQ(batch.invoke_nanos(), 22);
+  EXPECT_EQ(batch.normalize_nanos(), 26);
+  EXPECT_EQ(batch.write_nanos(), 34);
+  EXPECT_EQ(batch.transport_nanos(), 0);
+  EXPECT_EQ(batch.copied_bytes(), 38);
+  ASSERT_TRUE(batch.has_allocated_bytes());
+  EXPECT_EQ(batch.allocated_bytes(), 46);
+  const auto& governed = op.jvm_functions(1);
+  EXPECT_EQ(governed.kind(), protocol::v2::JvmFunctionStats::GOVERNED);
+  EXPECT_EQ(governed.batches(), 1);
+  EXPECT_EQ(governed.rows(), 2);
+  EXPECT_EQ(governed.invoke_nanos(), 29);
+  EXPECT_EQ(governed.transport_nanos(), 37);
+  EXPECT_FALSE(governed.has_allocated_bytes());
+}
+
 TEST_F(StatusSerializerTest, ConsumerWaitMetricDoesNotIncludeIoOrOtherBlockingReasons) {
   facebook::velox::exec::TaskStats taskStats;
   facebook::velox::exec::PipelineStats pipeline(true, true);
@@ -126,6 +193,11 @@ TEST_F(StatusSerializerTest, ConsumerWaitMetricDoesNotIncludeIoOrOtherBlockingRe
   op.blockedWallNanos = 999'000'000;
   op.runtimeStats.emplace("blockedWaitForConsumerWallNanos",
       facebook::velox::RuntimeMetric(7'500'000, facebook::velox::RuntimeCounter::Unit::kNanos));
+  op.runtimeStats.emplace("jvmGovernedBatches", facebook::velox::RuntimeMetric(2));
+  op.runtimeStats.emplace("jvmGovernedRows", facebook::velox::RuntimeMetric(19));
+  op.runtimeStats.emplace("jvmGovernedTransportNanos", facebook::velox::RuntimeMetric(72));
+  op.runtimeStats.emplace("jvmGovernedMeasuredAllocations", facebook::velox::RuntimeMetric(1));
+  op.runtimeStats.emplace("jvmGovernedAllocatedBytes", facebook::velox::RuntimeMetric(1024));
   op.runtimeStats.emplace("blockedWaitForConnectorWallNanos",
       facebook::velox::RuntimeMetric(990'000'000, facebook::velox::RuntimeCounter::Unit::kNanos));
   pipeline.operatorStats.push_back(std::move(op));
@@ -138,6 +210,11 @@ TEST_F(StatusSerializerTest, ConsumerWaitMetricDoesNotIncludeIoOrOtherBlockingRe
   const auto& completed = decoded.operator_stats(0);
   EXPECT_EQ(completed.blocked_nanos(), 999'000'000);
   EXPECT_EQ(completed.wait_for_consumer_nanos(), 7'500'000);
+  ASSERT_EQ(completed.jvm_functions_size(), 1);
+  EXPECT_EQ(completed.jvm_functions(0).batches(), 2);
+  EXPECT_EQ(completed.jvm_functions(0).rows(), 19);
+  EXPECT_EQ(completed.jvm_functions(0).transport_nanos(), 72);
+  EXPECT_FALSE(completed.jvm_functions(0).has_allocated_bytes());
   EXPECT_EQ(completed.wait_for_connector_nanos(), 990'000'000);
   EXPECT_EQ(completed.wait_for_producer_nanos(), 0);
   EXPECT_EQ(completed.wait_for_split_nanos(), 0);

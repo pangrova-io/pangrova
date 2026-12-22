@@ -47,18 +47,22 @@
 #define PANGROVA_HAS_VELOX_DWIO 0
 #endif
 
+namespace pangrova::lance { class SelectedLanceTaskFactory; }
+
 namespace pangrova::velox {
 
 // Custom ConnectorSplit that wraps Pangrova's SplitConfig.
 // Passed through Task::addSplit() → DataSource::addSplit().
 struct PangrovaConnectorSplit : public facebook::velox::connector::ConnectorSplit {
   split::SplitConfig splitConfig;
+  const std::shared_ptr<const lance::SelectedLanceTaskFactory> selectedTask;
 
   PangrovaConnectorSplit(
       const std::string& connectorId,
-      split::SplitConfig config)
+      split::SplitConfig config,
+      std::shared_ptr<const lance::SelectedLanceTaskFactory> originalSelectedTask = nullptr)
       : ConnectorSplit(connectorId),
-        splitConfig(std::move(config)) {}
+        splitConfig(std::move(config)), selectedTask(std::move(originalSelectedTask)) {}
 };
 
 // Adapter wrapping a Velox dwio::common::RowReader into the
@@ -72,7 +76,9 @@ class VeloxBatchReader : public merge::RowReaderWrapper {
       std::unique_ptr<facebook::velox::dwio::common::Reader> reader,
       std::unique_ptr<facebook::velox::dwio::common::RowReader> rowReader,
       facebook::velox::RowTypePtr outputType,
-      std::unique_ptr<ParquetUuidReadPlan> uuidReadPlan = nullptr);
+      std::unique_ptr<ParquetUuidReadPlan> uuidReadPlan = nullptr,
+      std::unique_ptr<delete_filter::RowDeleteFilter> deletion = nullptr,
+      merge::MergeCheckpoint checkpoint = {});
 #endif
 
   facebook::velox::RowVectorPtr next(
@@ -88,6 +94,9 @@ class VeloxBatchReader : public merge::RowReaderWrapper {
 #endif
   facebook::velox::RowTypePtr output_type_;
   std::unique_ptr<ParquetUuidReadPlan> uuid_read_plan_;
+  std::unique_ptr<delete_filter::RowDeleteFilter> deletion_;
+  merge::MergeCheckpoint checkpoint_;
+  uint64_t next_physical_row_ = 0;
   bool exhausted_ = false;
 };
 
@@ -191,7 +200,8 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   // Open Lance reader for the current split's file.
   // Dispatched when split format is LANCE. Uses LanceBatchReader via
   // Lance C FFI instead of Velox DWIO readers.
-  void openLanceReader(const split::SplitConfig& split);
+  void openLanceReader(const split::SplitConfig& split,
+      const std::shared_ptr<const lance::SelectedLanceTaskFactory>& selectedTask);
 
   // Adds signed source identity and exact physical offsets before policy filtering.
   facebook::velox::RowVectorPtr applyLanceIdentity(
@@ -243,6 +253,8 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   facebook::velox::RowTypePtr output_type_;
   facebook::velox::RowTypePtr scan_schema_;
   facebook::velox::RowTypePtr current_reader_output_type_;
+  facebook::velox::RowTypePtr iceberg_equality_visible_type_;
+  std::unordered_map<std::string, facebook::velox::TypePtr> iceberg_equality_fields_;
   // Present only when the internal Parquet reader moved a generated row index.
   facebook::velox::RowTypePtr parquet_requested_reader_type_;
   facebook::velox::RowTypePtr lance_data_output_type_;

@@ -1,12 +1,16 @@
 package org.pangrova.indexing.strategies.btree.serializer;
 
-import org.pangrova.indexing.api.data.BTreeIndexData;
-import org.pangrova.indexing.api.data.BTreePage;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreePage;
 
 import java.util.ArrayList;
 import java.util.List;
 import org.pangrova.indexing.codec.data.SerdeCodec;
+import org.pangrova.indexing.api.codec.PreparedIndexPayload;
 import org.pangrova.indexing.api.codec.TypeSerializer;
+
+import java.io.DataOutputStream;
+import java.io.IOException;
 
 /**
  * Serializer for {@link BTreeIndexData}.
@@ -18,13 +22,20 @@ public final class BTreeSerializer implements TypeSerializer<BTreeIndexData> {
 
     @Override
     public byte[] serialize(BTreeIndexData data) {
-        return SerdeCodec.toBytes(out -> {
-            out.writeBoolean(data.storePositions());
-            out.writeInt(data.leafPages().size());
-            for (BTreePage page : data.leafPages()) {
-                serializePage(out, page, data.storePositions());
-            }
-        });
+        return SerdeCodec.toBytes(out -> write(data, out));
+    }
+
+    @Override
+    public PreparedIndexPayload prepare(BTreeIndexData data) {
+        return SerdeCodec.prepareWriter(out -> write(data, out));
+    }
+
+    private static void write(BTreeIndexData data, DataOutputStream out) throws IOException {
+        out.writeBoolean(data.storePositions());
+        out.writeInt(data.leafPages().size());
+        for (BTreePage page : data.leafPages()) {
+            serializePage(out, page, data.storePositions());
+        }
     }
 
     private static void serializePage(java.io.DataOutputStream out, BTreePage page,

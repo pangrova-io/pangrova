@@ -16,8 +16,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class FilesystemApiIsolationTest {
     @Test
     void actualClasspathAndAllApiTypesLoadWithoutSecurityRuntimeJdbcOrCloudProviders() throws Exception {
-        var forbidden = List.of("org.pangrova.observability.noop.NoOpMetricsProvider",
-                "com.fasterxml.jackson.databind.ObjectMapper", "org.postgresql.Driver",
+        // Jackson is allowed as a transitive dependency via pangrova-common.
+        var forbiddenOnClasspath = List.of("org.pangrova.observability.noop.NoOpMetricsProvider",
+                "org.postgresql.Driver",
                 "com.zaxxer.hikari.HikariDataSource", "org.pangrova.security.api.identity.UserIdentity",
                 "org.pangrova.persistence.security.api.policy.RoleStore",
                 "org.pangrova.file.access.FileSpaceAccessService",
@@ -27,7 +28,7 @@ class FilesystemApiIsolationTest {
                 "org.pangrova.worker.file.ObjectStoreAccessorFactory",
                 "org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider",
                 "org.pangrova.filesystem.local.object.LocalObjectStoreAccessorProvider");
-        for (String name : forbidden) {
+        for (String name : forbiddenOnClasspath) {
             assertThatThrownBy(() -> Class.forName(name)).isInstanceOf(ClassNotFoundException.class);
         }
         URL api = ObjectStoreAccessor.class.getProtectionDomain().getCodeSource().getLocation();
@@ -49,7 +50,19 @@ class FilesystemApiIsolationTest {
                 type.getPermittedSubclasses();
                 type.getAnnotations();
             }
-            for (String name : forbidden) {
+            // The minimal loader should not have access to Jackson either.
+            var forbiddenInMinimalLoader = List.of("org.pangrova.observability.noop.NoOpMetricsProvider",
+                    "com.fasterxml.jackson.databind.ObjectMapper", "org.postgresql.Driver",
+                    "com.zaxxer.hikari.HikariDataSource", "org.pangrova.security.api.identity.UserIdentity",
+                    "org.pangrova.persistence.security.api.policy.RoleStore",
+                    "org.pangrova.file.access.FileSpaceAccessService",
+                    "org.pangrova.protocol.execution.AiTaskLifecycle",
+                    "org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry",
+                    "software.amazon.awssdk.services.s3.S3Client", "com.aliyun.sdk.service.oss2.OSSClient",
+                    "org.pangrova.worker.file.ObjectStoreAccessorFactory",
+                    "org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider",
+                    "org.pangrova.filesystem.local.object.LocalObjectStoreAccessorProvider");
+            for (String name : forbiddenInMinimalLoader) {
                 assertThatThrownBy(() -> loader.loadClass(name)).isInstanceOf(ClassNotFoundException.class);
             }
         }

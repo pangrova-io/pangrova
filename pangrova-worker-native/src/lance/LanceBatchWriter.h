@@ -24,6 +24,10 @@
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
 
+namespace arrow {
+class Schema;
+}
+
 namespace facebook::velox::memory {
 class MemoryPool;
 }  // namespace facebook::velox::memory
@@ -53,6 +57,7 @@ struct LanceWriterConfig {
   // Exact Lance snapshot used to create the transaction. CREATE requires 0;
   // APPEND and OVERWRITE require a non-zero version.
   uint64_t expectedReadVersion = 0;
+  bool realtimeEventSchema = false;
   // Canonical AcceptedSourceSnapshotRef bytes; no independently copied authority fields.
   std::string acceptedBaseSnapshot;
 
@@ -133,6 +138,7 @@ class LanceBatchWriter {
 
   std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
   facebook::velox::RowTypePtr output_type_;
+  std::shared_ptr<arrow::Schema> nested_schema_;
   LanceWriterConfig config_;
   LanceWriteStats stats_;
 

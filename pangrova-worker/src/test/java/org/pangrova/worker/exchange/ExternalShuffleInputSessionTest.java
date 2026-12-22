@@ -31,15 +31,17 @@ class ExternalShuffleInputSessionTest {
     void cancellationDoesNotPretendAStillRunningPumpHasExited() throws Exception {
         var entered = new CountDownLatch(1);
         var leave = new CountDownLatch(1);
+        var cancellationReceived = new CountDownLatch(1);
         var pump = new ExternalShuffleInputPump(() -> {
             entered.countDown();
-            awaitRelease(leave);
+            awaitRelease(leave, cancellationReceived);
         });
         var runner = new Thread(pump, "exchange-pump-exit-boundary");
         runner.start();
         try {
             assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
             pump.cancel();
+            assertThat(cancellationReceived.await(5, TimeUnit.SECONDS)).isTrue();
             assertThatThrownBy(() -> pump.awaitExit(System.nanoTime()))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("has not exited");
             assertThat(runner.isAlive()).isTrue();
@@ -61,13 +63,14 @@ class ExternalShuffleInputSessionTest {
         assertThat(entries.get()).isZero();
     }
 
-    private static void awaitRelease(CountDownLatch leave) {
+    private static void awaitRelease(CountDownLatch leave, CountDownLatch cancellationReceived) {
         boolean interrupted = false;
         while (true) {
             try {
                 leave.await();
                 break;
             } catch (InterruptedException failure) {
+                cancellationReceived.countDown();
                 interrupted = true;
             }
         }

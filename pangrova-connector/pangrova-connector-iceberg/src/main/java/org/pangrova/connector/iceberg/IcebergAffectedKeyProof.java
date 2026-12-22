@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
+import org.pangrova.connector.iceberg.manifest.IcebergManifestExecution;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
@@ -95,6 +96,29 @@ final class IcebergAffectedKeyProof {
         long fromId = IcebergMaterializationSnapshotIdentity.requireToken(table, from);
         long toId = IcebergMaterializationSnapshotIdentity.requireToken(table, to);
         requireLineage(table, fromId, toId);
+        var shape = shape(table, groupColumns);
+        var identity = shape.identifier();
+        var grouping = shape.grouping();
+        var before = read(table, fromId, identity, grouping);
+        var after = read(table, toId, identity, grouping);
+        Set<Key> changed = new LinkedHashSet<>();
+        before.forEach((id, row) -> {
+            if (!row.equals(after.get(id))) {
+                changed.add(row.group());
+                if (after.containsKey(id)) changed.add(after.get(id).group());
+            }
+        });
+        after.forEach((id, row) -> {
+            if (!before.containsKey(id)) changed.add(row.group());
+        });
+        var ordered = changed.stream().sorted(AffectedKeyMembership::compare).toList();
+        return new Evidence(base, target,
+                new AffectedKeyMembership(grouping.stream().map(IcebergAffectedKeyProof::field).toList(), ordered));
+    }
+
+    record Shape(List<Types.NestedField> identifier, List<Types.NestedField> grouping) {}
+
+    static Shape shape(Table table, List<String> groupColumns) {
         var allFields = table.schema().columns();
         if (allFields.isEmpty() || allFields.size() > 64 || allFields.stream().anyMatch(field -> !supported(field))) {
             throw unsupported("Affected-key requires a bounded primitive schema");
@@ -116,24 +140,10 @@ final class IcebergAffectedKeyProof {
             grouping.add(field);
         }
         grouping.sort(Comparator.comparingInt(Types.NestedField::fieldId));
-        var before = read(table, fromId, identity, grouping);
-        var after = read(table, toId, identity, grouping);
-        Set<Key> changed = new LinkedHashSet<>();
-        before.forEach((id, row) -> {
-            if (!row.equals(after.get(id))) {
-                changed.add(row.group());
-                if (after.containsKey(id)) changed.add(after.get(id).group());
-            }
-        });
-        after.forEach((id, row) -> {
-            if (!before.containsKey(id)) changed.add(row.group());
-        });
-        var ordered = changed.stream().sorted(AffectedKeyMembership::compare).toList();
-        return new Evidence(base, target,
-                new AffectedKeyMembership(grouping.stream().map(IcebergAffectedKeyProof::field).toList(), ordered));
+        return new Shape(List.copyOf(identity), List.copyOf(grouping));
     }
 
-    private static void requireLineage(Table table, long from, long to) {
+    static void requireLineage(Table table, long from, long to) {
         var snapshot = table.snapshot(to);
         for (int i = 0; i < MAX_ANCESTORS && snapshot != null; i++) {
             if (snapshot.schemaId() == null || snapshot.schemaId() != table.schema().schemaId()) {
@@ -150,7 +160,8 @@ final class IcebergAffectedKeyProof {
         Map<Key, Row> rows = new HashMap<>();
         var budget = new ReadBudget();
         IcebergManifestCompatibility.requireSelected(table, table.snapshot(snapshot));
-        try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
+        try (var tasks = IcebergManifestExecution.planFiles(
+                table.newScan().useSnapshot(snapshot))) {
             for (FileScanTask task : tasks) {
                 budget.admit(task);
                 IcebergLogicalParquetReader.forEachWholeFile(table, task, record -> {
@@ -175,11 +186,11 @@ final class IcebergAffectedKeyProof {
         return rows;
     }
 
-    private static Key key(List<Types.NestedField> fields, Record row) {
+    static Key key(List<Types.NestedField> fields, Record row) {
         return new Key(fields.stream().map(field -> value(field, row)).toList());
     }
 
-    private static Field field(Types.NestedField field) {
+    static Field field(Types.NestedField field) {
         return new Field(field.fieldId(), field.name(), AffectedKeyScalarType.valueOf(field.type().typeId().name()));
     }
 
@@ -190,7 +201,7 @@ final class IcebergAffectedKeyProof {
         };
     }
 
-    private static Value value(Types.NestedField field, Record row) {
+    static Value value(Types.NestedField field, Record row) {
         Object value = row.getField(field.name());
         String canonical = value == null ? null : switch (field.type().typeId()) {
             case BOOLEAN -> Boolean.toString((Boolean) value);
@@ -203,7 +214,7 @@ final class IcebergAffectedKeyProof {
         return new Value(field(field), canonical);
     }
 
-    private static final class ReadBudget {
+    static final class ReadBudget {
         private int files;
         private long bytes;
         private long physicalRows;
@@ -247,7 +258,7 @@ final class IcebergAffectedKeyProof {
         return new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE, reason);
     }
 
-    private static MaterializationSourceException unsupported(String reason) {
+    static MaterializationSourceException unsupported(String reason) {
         return new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED, reason);
     }
 }

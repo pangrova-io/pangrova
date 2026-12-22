@@ -6,6 +6,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
+import org.pangrova.coordinator.indexing.ddl.NativeIndexOutputFixture;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.config.ConsistencyConfig;
 import org.pangrova.indexing.config.IndexingConfig;
@@ -53,9 +54,9 @@ class NativeIndexCurrentCoverageIntegrationTest extends ContainerTestBase {
 
         var catalog = registry(snapshotMetadata(), inventoryAvailable);
         var coordinator = buildCoordinator();
-        var nativeBuilds = new DurableIndexBuildService(builds, indexes, catalog, directory.toString(), session -> {
+        var nativeBuilds = new DurableIndexBuildService(builds, indexes, catalog, NativeIndexOutputFixture.ROOT, session -> {
             throw new AssertionError("Current coverage must not acquire a new snapshot pin");
-        });
+        }, NativeIndexOutputFixture::admit);
         var reads = new AtomicInteger();
         var config = new IndexingConfig(directory.toString(), false, null,
                 new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, true, 2), null));

@@ -2,13 +2,14 @@ package org.pangrova.persistence.file.postgresql.importing;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.Job;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourceObservation;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourcePage;
-import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.persistence.file.api.importing.StageImportStore.SnapshotPublication;
 
 import java.sql.Connection;
@@ -43,15 +44,25 @@ final class JdbcStageJobSourceProgress {
                 .collect(Collectors.toUnmodifiableSet());
         var verified = ledger.verified().stream().collect(Collectors.toUnmodifiableMap(
                 copy -> copy.receipt().sourceSha256(), StageImportManifest.VerifiedCopy::receipt));
+        var joined = ledger.joined();
+        if (job.submission().publicationMode() == StagePublicationMode.EXACT_VERSIONED
+                && job.manifest().isPresent() && !selected.isEmpty()) {
+            if (!verified.isEmpty() || !joined.isEmpty()) throw unresolved();
+            var exact = JdbcStageExactPublicationRows.joinedSelections(connection, job.manifest().orElseThrow(),
+                    ledger.prepared(), selected);
+            verified = exact.values().stream().collect(Collectors.toUnmodifiableMap(
+                    copy -> copy.receipt().sourceSha256(), StageImportManifest.JoinedExactCopy::receipt));
+            joined = verified.keySet();
+        }
         boolean published = job.terminal().filter(value -> value == StageImportTerminal.PUBLISHED).isPresent();
-        if (published && (selected.size() != end - offset || ledger.joined().size() != selected.size())) {
+        if (published && (selected.size() != end - offset || joined.size() != selected.size())) {
             throw unresolved();
         }
 
         var observations = new ArrayList<SourceObservation>();
         for (int ordinal = offset; ordinal < end; ordinal++) {
             observations.add(observation(ordinal, paths.get(ordinal), discovered, prepared, verified,
-                    ledger.joined(), job));
+                    joined, job));
         }
         return new SourcePage(job, offset, observations);
     }

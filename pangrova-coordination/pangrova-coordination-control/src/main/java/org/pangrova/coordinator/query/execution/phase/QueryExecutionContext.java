@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.Map;
 
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.planner.analysis.MetadataTableQuery;
 import org.pangrova.planner.analysis.PlannedQuery;
@@ -27,7 +28,8 @@ public record QueryExecutionContext(
         Map<String, Long> snapshotOverrides,
         String originalSql,
         MetadataTableQuery metadataQuery,
-        Analysis parsedSql) {
+        Analysis parsedSql,
+        Map<String, PolicySnapshot> observedPolicies) {
 
     public QueryExecutionContext {
         checkNotNull(stateMachine, "stateMachine");
@@ -35,6 +37,7 @@ public record QueryExecutionContext(
         checkNotNull(session, "session");
         preOptColumnNames = preOptColumnNames != null ? List.copyOf(preOptColumnNames) : List.of();
         snapshotOverrides = snapshotOverrides != null ? Map.copyOf(snapshotOverrides) : Map.of();
+        observedPolicies = Map.copyOf(observedPolicies);
     }
 
     /** Creates initial context at pipeline entry. */
@@ -48,20 +51,22 @@ public record QueryExecutionContext(
     public static QueryExecutionContext initial(
             QueryStateMachine sm, Analysis parsedSql, QuerySession session, SqlCompiler compiler) {
         return new QueryExecutionContext(sm, parsedSql.sql(), session, compiler,
-                null, List.of(), Map.of(), parsedSql.sql(), null, parsedSql);
+                null, List.of(), Map.of(), parsedSql.sql(), null, parsedSql, Map.of());
     }
 
     /** Expands utility syntax while retaining the SQL used for audit. */
     public QueryExecutionContext withMetadataQuery(MetadataTableQuery query) {
         return new QueryExecutionContext(stateMachine, sql, session, compiler,
                 compiledPlan, preOptColumnNames, snapshotOverrides, originalSql,
-                checkNotNull(query, "metadataQuery"), null);
+                checkNotNull(query, "metadataQuery"), null, observedPolicies);
     }
 
     /** Passes the authenticated compilation and effective statement to dispatch. */
     public QueryExecutionContext withCompilation(SqlCompiler queryCompiler, PlannedQuery plan,
-            List<String> columnNames, Analysis effectiveSql, Map<String, Long> overrides) {
+            List<String> columnNames, Analysis effectiveSql, Map<String, Long> overrides,
+            Map<String, PolicySnapshot> policies) {
         return new QueryExecutionContext(stateMachine, effectiveSql == null ? sql : effectiveSql.strippedSql(),
-                session, queryCompiler, plan, columnNames, overrides, originalSql, metadataQuery, effectiveSql);
+                session, queryCompiler, plan, columnNames, overrides, originalSql, metadataQuery,
+                effectiveSql, policies);
     }
 }

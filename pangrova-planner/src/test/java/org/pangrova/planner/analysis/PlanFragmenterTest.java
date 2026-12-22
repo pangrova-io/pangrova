@@ -75,6 +75,20 @@ class PlanFragmenterTest {
     }
 
     @Test
+    void correlatedSeriesFollowsScanParallelismInsteadOfBecomingASecondSource() {
+        var schema = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
+        schema.add("numbers", new org.apache.calcite.schema.impl.AbstractTable() {
+            @Override public RelDataType getRowType(RelDataTypeFactory factory) {
+                return factory.builder().add("id", SqlTypeName.BIGINT).build();
+            }
+        });
+        var plan = new PangrovaPlanner(schema).plan("SELECT r.id, s.n FROM numbers AS r "
+                + "CROSS JOIN LATERAL TABLE(GENERATE_SERIES(1, r.id)) AS s(n)").plan();
+        var fragmented = PlanFragmenter.fragment(plan, 8);
+        assertThat(fragmented.stages()).anySatisfy(stage -> assertThat(stage.parallelism()).isEqualTo(8));
+    }
+
+    @Test
     void mixedScanAndSeriesUnionDoesNotReplicateLocalSource() {
         var schema = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
         schema.add("numbers", new org.apache.calcite.schema.impl.AbstractTable() {

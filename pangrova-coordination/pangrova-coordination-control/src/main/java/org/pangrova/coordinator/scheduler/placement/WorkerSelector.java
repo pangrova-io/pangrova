@@ -2,6 +2,7 @@ package org.pangrova.coordinator.scheduler.placement;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import org.pangrova.coordinator.worker.WorkerInfo;
@@ -33,14 +34,21 @@ public interface WorkerSelector {
     /** Binds a stage's placement scope before any task in its cohort is submitted. */
     default WorkerSelector bindStagePlacement(String tenantId) { return this; }
 
-    /** Selects a Worker with a registered JVM CDC backend. */
-    default WorkerInfo selectForCdc(String tenantId) {
-        WorkerInfo selected = select(tenantId);
-        if (!selected.cdcIngestSupported()) {
-            throw new org.pangrova.scheduler.api.exception.NoAvailableWorkerException(
-                    "Selected Worker does not advertise a CDC backend");
+    /** Select a registered CDC backend that can fund the fixed task reservation before issuance. */
+    default WorkerInfo selectForCdc(String tenantId, long fixedBytes) {
+        if (fixedBytes < 0) throw new IllegalArgumentException("Negative CDC memory reservation");
+        return selectMatching(tenantId, worker ->
+                worker.cdcIngestSupported() && worker.availableMemoryBytes() >= fixedBytes);
+    }
+
+    /** Count eligible CDC targets. A selector without cohort visibility can certify at most one. */
+    default int eligibleCdcWorkers(String tenantId, long fixedBytes) {
+        try {
+            selectForCdc(tenantId, fixedBytes);
+            return 1;
+        } catch (org.pangrova.scheduler.api.exception.NoAvailableWorkerException unavailable) {
+            return 0;
         }
-        return selected;
     }
 
     /**
@@ -83,6 +91,20 @@ public interface WorkerSelector {
             Map<WorkerExecutionIdentity, Integer> assignedTasks) {
         return work > 0 ? selectScanWorker(tenantId, paths, bindings, work, windowWork)
                 : selectForBindings(tenantId, paths, bindings);
+    }
+
+    /** Places an exact-capability task inside the original cohort capacity policy. */
+    default WorkerInfo selectMatchingCohortWorker(String tenantId, List<String> paths,
+            List<OperatorBinding> bindings, long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Map<WorkerExecutionIdentity, Integer> assignedTasks, Predicate<WorkerInfo> requirement) {
+        return selectMatching(tenantId, requirement);
+    }
+
+    /** Places an exact-capability scan using work already assigned in the window. */
+    default WorkerInfo selectMatchingScanWorker(String tenantId, List<String> paths,
+            List<OperatorBinding> bindings, long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Predicate<WorkerInfo> requirement) {
+        return selectMatching(tenantId, requirement);
     }
 
     /**

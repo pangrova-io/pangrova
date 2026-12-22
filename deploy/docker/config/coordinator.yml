@@ -1,4 +1,6 @@
 # Docker Compose development profile. Production uses etc/coordinator.yml.
+connector:
+  plugin-directory: /opt/pangrova/lib/coordinator/plugins
 coordinator:
   id: "${HOSTNAME:-coordinator-0}"
   host: 0.0.0.0

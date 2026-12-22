@@ -4,12 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'website/**'
-      - 'docs/**'
-      - '.github/workflows/deploy-website.yml'
-  pull_request:
-    branches: [main]
-    paths:
+      - '.github/actions/verify-website/**'
       - 'website/**'
       - 'docs/**'
       - '.github/workflows/deploy-website.yml'
@@ -27,32 +22,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    defaults:
-      run:
-        working-directory: website
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           fetch-depth: 0
-
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 10
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: website/pnpm-lock.yaml
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build website
-        run: pnpm build
-
-      - name: Typecheck website
-        run: pnpm run typecheck
+      - uses: ./.github/actions/verify-website
 
       - name: Upload artifact
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.client.http.authentication.ClientAuthentication;
 import org.pangrova.common.client.enums.ResultProtocol;
@@ -27,6 +28,7 @@ import static org.awaitility.Awaitility.await;
 
 /** Real ordinary query/Native/Flight read of a retained logical version, without export storage. */
 @E2ETest
+@Tag("native-runtime-owner")
 class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
     private static final String DATASET = "spec_catalog.default.reference_dataset";

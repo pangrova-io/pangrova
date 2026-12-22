@@ -10,6 +10,7 @@
 #include <openssl/evp.h>
 
 #include "TestMemoryHelper.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/connector/PaimonSnapshotJsonReader.h"
 #include "velox/type/Type.h"
 #include "velox/vector/FlatVector.h"
@@ -88,6 +89,36 @@ TEST(PaimonSnapshotJsonReaderTest, ReadsPinnedSnapshotAndProjectedColumns) {
                 ->valueAt(0).toMillis(), 1700000000000);
   EXPECT_EQ(row->childAt(4)->asFlatVector<int64_t>()->valueAt(0), 3);
   EXPECT_EQ(reader.next(1), nullptr);
+}
+
+TEST(PaimonSnapshotJsonReaderTest, ProjectsAcceptedCatalogSnapshotWithoutOpeningStorage) {
+  auto pool = pangrova::test::testLeafPool("PaimonAcceptedSnapshot");
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(0);
+  MetadataReadContext reads(budget, {}, nullptr, pool);
+  auto type = facebook::velox::ROW({"snapshot_id"}, {facebook::velox::BIGINT()});
+  const std::string fingerprint(64, 'a');
+  const std::string json = R"({"id":7,"schemaId":2,"commitUser":")" + fingerprint + R"("})";
+  const PaimonAcceptedSnapshotReadUnit accepted{7, 2, fingerprint, digest(json), json};
+  PaimonSnapshotJsonReader reader(accepted, type, pool.get(), reads);
+  auto row = reader.next(1);
+  ASSERT_NE(row, nullptr);
+  EXPECT_EQ(row->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 7);
+  EXPECT_EQ(reader.next(1), nullptr);
+
+  auto changed = accepted;
+  changed.fingerprint.assign(64, 'b');
+  PaimonSnapshotJsonReader wrongPublication(changed, type, pool.get(), reads);
+  EXPECT_THROW(wrongPublication.next(1), std::runtime_error);
+  changed = accepted;
+  changed.schemaId = 3;
+  PaimonSnapshotJsonReader wrongSchema(changed, type, pool.get(), reads);
+  EXPECT_THROW(wrongSchema.next(1), std::runtime_error);
+  changed = accepted;
+  changed.json.back() = ' ';
+  PaimonSnapshotJsonReader wrongBytes(changed, type, pool.get(), reads);
+  EXPECT_THROW(wrongBytes.next(1), std::runtime_error);
+  EXPECT_THROW(PaimonSnapshotJsonReader(accepted, type, pool.get(), MetadataReadContext::unscoped()),
+      std::invalid_argument);
 }
 
 TEST(PaimonSnapshotJsonReaderTest, DecodesEscapedSpaceAndRejectsMalformedFileUri) {

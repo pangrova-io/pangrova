@@ -63,6 +63,7 @@ import org.pangrova.materialization.usecase.MaterializationOutcome;
 import org.pangrova.materialization.usecase.MaterializationService;
 import org.pangrova.materialization.usecase.RedefineMaterialization;
 import org.pangrova.materialization.usecase.RefreshMaterialization;
+import org.pangrova.materialization.usecase.SetRefreshMode;
 
 class MaterializationServiceIncrementalTest {
 
@@ -116,6 +117,9 @@ class MaterializationServiceIncrementalTest {
         assertThat(refreshed.generation().refreshKind())
                 .isEqualTo(RefreshKind.INCREMENTAL_APPEND_ONLY);
         assertThat(refreshed.generation().baseGeneration()).contains(base.id());
+        assertThat(planner.priorSources)
+                .containsExactly(Optional.empty(), Optional.of(new PlanningRequest.PublishedInterval(
+                        RefreshKind.INCREMENTAL_APPEND_ONLY, created.generation().sourceVector())));
         assertThat(execution.requests).hasSize(2);
         assertThat(execution.requests.get(1).plan()).get().satisfies(plan -> {
             assertThat(plan.kind()).isEqualTo(RefreshKind.INCREMENTAL_APPEND_ONLY);
@@ -123,6 +127,7 @@ class MaterializationServiceIncrementalTest {
                     .contains("SELECT * FROM \"lake\".")
                     .contains("UNION ALL SELECT id, name FROM orders");
             assertThat(plan.changeSets()).containsOnlyKeys(ORDERS);
+            assertThat(plan.changeSets().get(ORDERS)).isEqualTo(pins.changeSets().get(0));
         });
         assertThat(pins.changeSets()).singleElement().satisfies(plan -> {
             assertThat(plan.mode()).isEqualTo(ChangeSetMode.APPEND_ONLY);
@@ -134,6 +139,29 @@ class MaterializationServiceIncrementalTest {
         assertThat(repository.findReaderPins(base.id())).isEmpty();
         assertThat(repository.findAttempt(capability(1).attempt()).orElseThrow().state())
                 .isEqualTo(AttemptState.PUBLISHED);
+    }
+
+    @Test
+    void explicitCdcConfigurationIsNotSubstitutedWithAvailableAppendStrategy() {
+        planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+        assertThatThrownBy(() -> service().create(command(RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.CDC), "create-cdc")))
+                .isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("does not support configured strategy CDC");
+        assertThat(repository.findObject(OBJECT)).isEmpty();
+        assertThat(execution.requests).isEmpty();
+
+        MaterializationOutcome created = service().create(command(RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.APPEND_ONLY), "create-append"));
+        assertThat(created.object().incrementalStrategy()).contains(StrategyId.APPEND_ONLY);
+        assertThatThrownBy(() -> service().setRefreshMode(new SetRefreshMode(OBJECT,
+                MaterializationTestFixtures.REQUESTER, RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.CDC), new CommandId("alter-cdc"))))
+                .isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("does not support configured strategy CDC");
+        assertThat(repository.findObject(OBJECT)).contains(created.object());
+        assertThat(execution.requests).singleElement().satisfies(request ->
+                assertThat(request.attempt().refreshKind()).isEqualTo(RefreshKind.FULL));
     }
 
     @Test
@@ -157,7 +185,7 @@ class MaterializationServiceIncrementalTest {
         assertThat(before).singleElement().satisfies(pin -> assertThat(pin.reader()).isEqualTo(
                 org.pangrova.materialization.api.domain.ReaderId.refreshAttempt(attempt)));
         var later = MaterializationTestFixtures.NOW.plus(Duration.ofDays(2));
-        assertThat(repository.purgeExpiredReaderPins(later)).isZero();
+        assertThat(repository.purgeExpiredReaderPins(later, 1024)).isZero();
         assertThat(repository.findReaderPins(base.id())).containsExactlyElementsOf(before);
         assertThat(repository.findReclaimableSourcePins(later, later, 10)).isEmpty();
         assertThat(repository.sourcePins(attempt)).hasSize(1).allSatisfy(pin -> assertThat(pin.state()).isEqualTo(
@@ -246,6 +274,30 @@ class MaterializationServiceIncrementalTest {
     }
 
     @Test
+    void redefineRejectsAFullOnlyDefinitionBeforeReplacingThePinnedIncrementalRevision() {
+        planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+        var service = service();
+        var original = service.create(command(RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.APPEND_ONLY), "create-pinned-append"));
+        var redefine = new RedefineMaterialization(OBJECT, MaterializationTestFixtures.REQUESTER,
+                "SELECT COUNT(*) FROM orders", Map.of(), new CommandId("redefine-full-only"));
+        planner.kinds = Set.of(RefreshKind.FULL);
+
+        assertThatThrownBy(() -> service.redefine(redefine))
+                .isInstanceOfSatisfying(MaterializationException.class, error -> {
+                    assertThat(error.getErrorCode())
+                            .isEqualTo(PangrovaErrorCode.MATERIALIZATION_INCREMENTAL_UNSUPPORTED);
+                    assertThat(error).hasMessageContaining("does not support configured strategy APPEND_ONLY");
+                });
+
+        assertThat(repository.findObject(OBJECT)).contains(original.object());
+        assertThat(repository.findPublishedGeneration(OBJECT)).contains(original.generation());
+        assertThat(repository.findDefinition(OBJECT, 2)).isEmpty();
+        assertThat(repository.findCommand(OBJECT.tenant(), redefine.commandId())).isEmpty();
+        assertThat(execution.requests).hasSize(1);
+    }
+
+    @Test
     void redefinitionBootstrapsAFullGenerationBeforeIncrementalResumes() {
         planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
         service().create(command(RefreshMode.INCREMENTAL,
@@ -257,6 +309,7 @@ class MaterializationServiceIncrementalTest {
                 "SELECT id, name FROM orders WHERE id > 10", Map.of(),
                 new CommandId("redefine-1")));
 
+        assertThat(repository.findPublishedGeneration(OBJECT)).contains(base);
         planner.vector = MaterializationTestFixtures.vector(Map.of(ORDERS,
                 MaterializationTestFixtures.snapshot(ORDERS, "snap-3")), 3);
         MaterializationOutcome refreshed = service().refresh(new RefreshMaterialization(
@@ -273,6 +326,18 @@ class MaterializationServiceIncrementalTest {
             assertThat(plan.changeSets()).isEmpty();
         });
         assertThat(pins.changeSets()).isEmpty();
+
+        planner.vector = MaterializationTestFixtures.vector(Map.of(ORDERS,
+                MaterializationTestFixtures.snapshot(ORDERS, "snap-4")), 4);
+        var incremental = service().refresh(new RefreshMaterialization(
+                OBJECT, MaterializationTestFixtures.REQUESTER, TriggerKind.MANUAL,
+                new CommandId("refresh-2"), Optional.empty()));
+        assertThat(incremental.generation().refreshKind()).isEqualTo(RefreshKind.INCREMENTAL_APPEND_ONLY);
+        assertThat(incremental.generation().baseGeneration()).contains(refreshed.generation().id());
+        assertThat(pins.changeSets()).singleElement().satisfies(change -> {
+            assertThat(change.fromSnapshot().snapshotToken()).isEqualTo("snap-3");
+            assertThat(change.toSnapshot().snapshotToken()).isEqualTo("snap-4");
+        });
     }
 
     @Test
@@ -297,6 +362,8 @@ class MaterializationServiceIncrementalTest {
                 OBJECT, MaterializationTestFixtures.REQUESTER, TriggerKind.MANUAL,
                 new CommandId("refresh-1"), java.util.Optional.empty()));
 
+        assertThat(planner.priorSources).containsExactly(Optional.empty(), Optional.of(
+                new PlanningRequest.PublishedInterval(RefreshKind.INCREMENTAL_PARTITION_REPLACE, base.sourceVector())));
         assertThat(refreshed.generation().refreshKind())
                 .isEqualTo(RefreshKind.INCREMENTAL_PARTITION_REPLACE);
         assertThat(refreshed.generation().baseGeneration()).contains(base.id());
@@ -344,6 +411,7 @@ class MaterializationServiceIncrementalTest {
     private static final class MutablePlanner implements DefinitionPlanner {
         @Override public String canonicalDefinitionSql(String sql) { return sql; }
 
+        private final List<Optional<PlanningRequest.PublishedInterval>> priorSources = new ArrayList<>();
         private SourceVector vector;
         private Set<RefreshKind> kinds;
         private org.pangrova.materialization.api.domain.PartitionAlignment alignment =
@@ -356,6 +424,7 @@ class MaterializationServiceIncrementalTest {
 
         @Override
         public PlannedDefinition plan(PlanningRequest request) {
+            priorSources.add(request.publishedInterval());
             return new PlannedDefinition(
                     MaterializationTestFixtures.binding(request.definitionSql()),
                     MaterializationTestFixtures.outputSchema(),

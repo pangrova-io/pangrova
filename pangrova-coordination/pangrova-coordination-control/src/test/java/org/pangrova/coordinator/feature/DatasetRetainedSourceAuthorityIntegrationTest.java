@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -35,7 +36,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -111,7 +112,10 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
             var metadata = new IcebergMetadata(catalog, "lake");
             var context = new QuerySession("fixture-read", Map.of(),
                     new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", Optional.empty(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var session = SessionContextConverter.toConnectorSession(context, "lake", "raw");
             var firstInitial = createSource(catalog, metadata, session, "a");
             var secondInitial = createSource(catalog, metadata, session, "b");
@@ -617,9 +621,7 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         var planner = new PangrovaPlanner(root, List.of("lake", "raw"));
         var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
         var plan = planner.plan(sql).toPlannedQuery();
-        var sources = members.stream().map(selected -> new SplitSourceDescriptor(
-                "lake", "raw", selected.table(), Constraint.EMPTY, List.of("id"),
-                Optional.of(selected.selection()))).toList();
+        var sources = members.stream().map(selected -> new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", selected.table())), Constraint.EMPTY, List.of("id"), Optional.of(selected.selection()))).toList();
         var policy = new PolicySnapshot(Optional.empty(), Map.of("id", Optional.empty()));
         var policies = new java.util.HashMap<String, PolicySnapshot>();
         var schemas = new java.util.HashMap<String, byte[]>();

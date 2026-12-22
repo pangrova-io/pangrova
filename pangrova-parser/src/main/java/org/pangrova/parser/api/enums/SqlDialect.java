@@ -1,5 +1,8 @@
 package org.pangrova.parser.api.enums;
 
+import org.pangrova.parser.api.syntax.enums.IdentifierCaseSensitivity;
+import org.pangrova.parser.api.syntax.enums.IdentifierQuotingStyle;
+
 /**
  * SQL dialect configuration controlling lexer behavior:
  * identifier quoting style and case sensitivity for unquoted identifiers.

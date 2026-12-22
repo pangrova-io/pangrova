@@ -2,161 +2,101 @@ package org.pangrova.observability.sdk.metrics.runtime;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Tests NativeMetricsPuller backoff logic on consecutive failures.
- * Uses real test implementations of NativeStatsSupplier (no mocks).
- *
- * Validates: Requirements 17.1
- */
 class NativeMetricsPullerTest {
-
-    @Test
-    void supplierAndReturnedArraysCannotMutateLastSuccessfulSnapshot() {
-        byte[] supplied = {1, 2, 3};
-        var puller = new NativeMetricsPuller(timeoutMs -> supplied);
-        byte[] pulled = puller.pull();
-        supplied[0] = 9;
-        pulled[1] = 8;
-        byte[] inspected = puller.getLastStats();
-        inspected[2] = 7;
-
-        assertThat(puller.getLastStats()).containsExactly(1, 2, 3);
-        assertThat(pulled).isNotSameAs(supplied);
-        assertThat(puller.getLastStats()).isNotSameAs(inspected);
+    static NativeMetricsSample sample(long memory, long rows, long bytes, double ratio) {
+        return new NativeMetricsSample(OptionalLong.of(memory), OptionalLong.of(rows), OptionalLong.of(bytes),
+                OptionalDouble.of(ratio), OptionalLong.of(memory), OptionalLong.of(0));
     }
 
     @Test
-    void nullSupplierPayloadRemainsNull() {
-        var puller = new NativeMetricsPuller(timeoutMs -> null);
-        assertThat(puller.getLastStats()).isNull();
-        assertThat(puller.pull()).isNull();
-        assertThat(puller.getLastStats()).isNull();
-        assertThat(puller.getConsecutiveFailures()).isZero();
+    void absentObservationDoesNotInventSuccessOrZero() {
+        var puller = new NativeMetricsPuller(() -> null);
+        assertThat(puller.lastSample()).isEmpty();
+        assertThat(puller.isStale()).isTrue();
+        assertThat(puller.isAvailable()).isFalse();
+        puller.pull();
+        assertThat(puller.lastSample()).isEmpty();
+        assertThat(puller.getConsecutiveFailures()).isOne();
+        assertThat(puller.lastSuccessEpochMillis()).isEmpty();
+        assertThat(puller.sampleAgeSeconds()).isEmpty();
     }
 
     @Test
-    void successfulPullReturnsStatsAndResetsFailures() {
-        byte[] expected = {1, 2, 3};
-        var puller = new NativeMetricsPuller(timeoutMs -> expected);
-
-        byte[] result = puller.pull();
-
-        assertThat(result).isEqualTo(expected);
-        assertThat(puller.getConsecutiveFailures()).isZero();
-        assertThat(puller.getLastStats()).isEqualTo(expected);
+    void emptyDecodedObservationIsAlsoUnavailable() {
+        var empty = OptionalLong.empty();
+        var puller = new NativeMetricsPuller(() ->
+                new NativeMetricsSample(empty, empty, empty, OptionalDouble.empty(), empty, empty));
+        puller.pull();
+        assertThat(puller.lastSample()).isEmpty();
+        assertThat(puller.getConsecutiveFailures()).isOne();
     }
 
     @Test
-    void failedPullReturnsNullAndIncrementsFailures() {
-        var puller = new NativeMetricsPuller(timeoutMs -> {
-            throw new RuntimeException("native crash");
+    void completeSampleSurvivesUnavailableAndExceptionThenActualZeroRecovers() {
+        var initial = sample(1024, 9, 128, 0.5);
+        var result = new AtomicReference<>(initial);
+        var fail = new java.util.concurrent.atomic.AtomicBoolean();
+        var puller = new NativeMetricsPuller(() -> {
+            if (fail.get()) throw new IllegalStateException("temporarily unavailable");
+            return result.get();
         });
-
-        byte[] result = puller.pull();
-
-        assertThat(result).isNull();
-        assertThat(puller.getConsecutiveFailures()).isEqualTo(1);
-    }
-
-    @Test
-    void consecutiveFailuresAccumulate() {
-        var puller = new NativeMetricsPuller(timeoutMs -> {
-            throw new RuntimeException("fail");
-        });
-
         puller.pull();
+        assertThat(puller.lastSample()).contains(initial);
+        assertThat(puller.isAvailable()).isTrue();
+        result.set(null);
         puller.pull();
+        assertThat(puller.lastSample()).contains(initial);
+        assertThat(puller.isAvailable()).isFalse();
+        assertThat(puller.getNextPullDelayMs()).isEqualTo(2000L);
+        fail.set(true);
         puller.pull();
-
-        assertThat(puller.getConsecutiveFailures()).isEqualTo(3);
-    }
-
-    @Test
-    void successAfterFailuresResetsCounter() {
-        var callCount = new int[]{0};
-        var puller = new NativeMetricsPuller(timeoutMs -> {
-            callCount[0]++;
-            if (callCount[0] <= 2) {
-                throw new RuntimeException("fail");
-            }
-            return new byte[]{42};
-        });
-
+        assertThat(puller.lastSample()).contains(initial);
+        assertThat(puller.getConsecutiveFailures()).isEqualTo(2L);
+        assertThat(puller.getNextPullDelayMs()).isEqualTo(4000L);
+        fail.set(false);
+        var zero = sample(0, 0, 0, 0);
+        result.set(zero);
         puller.pull();
-        puller.pull();
-        assertThat(puller.getConsecutiveFailures()).isEqualTo(2);
-
-        byte[] result = puller.pull();
-        assertThat(result).containsExactly(42);
+        assertThat(puller.lastSample()).contains(zero);
+        assertThat(puller.isAvailable()).isTrue();
         assertThat(puller.getConsecutiveFailures()).isZero();
-    }
-
-    @Test
-    void nextPullDelayIsBaseIntervalOnZeroFailures() {
-        var puller = new NativeMetricsPuller(timeoutMs -> new byte[0], 1000L, 500L);
-
-        puller.pull();
-
         assertThat(puller.getNextPullDelayMs()).isEqualTo(1000L);
     }
 
     @Test
-    void nextPullDelayDoublesPerFailure() {
-        var puller = new NativeMetricsPuller(
-                timeoutMs -> { throw new RuntimeException("fail"); },
-                1000L, 500L);
-
-        puller.pull(); // 1 failure -> 2^1 = 2x
-        assertThat(puller.getNextPullDelayMs()).isEqualTo(2000L);
-
-        puller.pull(); // 2 failures -> 2^2 = 4x
-        assertThat(puller.getNextPullDelayMs()).isEqualTo(4000L);
-
-        puller.pull(); // 3 failures -> 2^3 = 8x
-        assertThat(puller.getNextPullDelayMs()).isEqualTo(8000L);
+    void staleAgeIsMonotonicAndIndependentOfWallClock() {
+        var ticker = new AtomicLong();
+        var clock = Clock.fixed(Instant.ofEpochMilli(123_456), ZoneOffset.UTC);
+        var puller = new NativeMetricsPuller(() -> sample(0, 0, 0, 0), 1000L, clock, ticker::get);
+        puller.pull();
+        assertThat(puller.lastSuccessEpochMillis()).hasValue(123_456);
+        assertThat(puller.sampleAgeSeconds()).hasValue(0);
+        ticker.set(TimeUnit.SECONDS.toNanos(3));
+        assertThat(puller.isStale()).isFalse();
+        assertThat(puller.sampleAgeSeconds()).hasValue(3);
+        ticker.incrementAndGet();
+        assertThat(puller.isStale()).isTrue();
+        assertThat(puller.isAvailable()).isFalse();
     }
 
     @Test
-    void nextPullDelayCapsAtSixtyTimesBaseInterval() {
-        var puller = new NativeMetricsPuller(
-                timeoutMs -> { throw new RuntimeException("fail"); },
-                1000L, 500L);
-
-        // 2^7 = 128 > 60, so should cap at 60x
-        for (int i = 0; i < 7; i++) {
+    void delaySaturatesEvenAfterMoreThanAWordOfFailures() {
+        var puller = new NativeMetricsPuller(() -> null, 1000L);
+        for (int i = 1; i <= 100; i++) {
             puller.pull();
         }
-
+        assertThat(puller.getConsecutiveFailures()).isEqualTo(100);
         assertThat(puller.getNextPullDelayMs()).isEqualTo(60_000L);
-    }
-
-    @Test
-    void isStaleReturnsFalseImmediatelyAfterSuccess() {
-        var puller = new NativeMetricsPuller(timeoutMs -> new byte[0], 1000L, 500L);
-
-        puller.pull();
-
-        assertThat(puller.isStale()).isFalse();
-    }
-
-    @Test
-    void lastStatsPreservedAcrossFailedPulls() {
-        byte[] good = {10, 20};
-        var callCount = new int[]{0};
-        var puller = new NativeMetricsPuller(timeoutMs -> {
-            callCount[0]++;
-            if (callCount[0] == 1) {
-                return good;
-            }
-            throw new RuntimeException("fail");
-        });
-
-        puller.pull(); // success
-        puller.pull(); // failure
-
-        assertThat(puller.getLastStats()).isEqualTo(good);
-        assertThat(puller.getConsecutiveFailures()).isEqualTo(1);
     }
 }

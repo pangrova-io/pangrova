@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace facebook::velox {
 class IoStats;
@@ -44,6 +45,14 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     uint64_t s3_sdk_attempts = 0;
     uint64_t s3_sdk_retries = 0;
     uint64_t s3_response_body_bytes = 0;
+    uint64_t parquet_range_hit_bytes = 0;
+    uint64_t parquet_range_fill_bytes = 0;
+    uint64_t cache_hit_bytes = 0;
+    uint64_t cache_miss_bytes = 0;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    uint64_t cache_evictions = 0;
+    uint64_t cache_rejections = 0;
   };
 
   // Each owner issues calls serially and publishes their outcomes when its
@@ -59,6 +68,21 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     // still complete and publish its real byte count after cancellation.
     void startCall();
     void completeCall(uint64_t bytes);
+    // Only the materialization owner publishes a lookup. Range attempts inside
+    // that lookup remain independent physical I/O and never count as misses.
+    void artifactServed(uint64_t bytes, bool downloaded) noexcept {
+      lookup_ = downloaded ? Lookup::MISS : Lookup::HIT;
+      artifact_bytes_ = bytes;
+    }
+    // Publish only ranges fully copied and admitted under this attempt.
+    void parquetRangeServed(uint64_t bytes, bool filled) noexcept {
+      (filled ? range_fill_bytes_ : range_hit_bytes_) += bytes;
+    }
+    void artifactEvicted() noexcept { ++evictions_; }
+    void artifactRejected() noexcept { lookup_ = Lookup::REJECTED; }
+    // One whole-file prospective allowance, consumed exactly once by its
+    // already admitted read owner after the original write completes.
+    void requireUnusedPayloadReservation(const TaskObjectReadBudget& owner, uint64_t bytes) const;
 
    private:
     friend class TaskObjectReadBudget;
@@ -70,8 +94,16 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     uint64_t calls_ = 0;
     uint64_t completed_calls_ = 0;
     uint64_t returned_bytes_ = 0;
+    enum class Lookup { NONE, HIT, MISS, REJECTED };
+    Lookup lookup_ = Lookup::NONE;
+    uint64_t range_hit_bytes_ = 0;
+    uint64_t range_fill_bytes_ = 0;
+    uint64_t artifact_bytes_ = 0;
+    uint64_t evictions_ = 0;
   };
-  explicit TaskObjectReadBudget(uint64_t limit);
+  explicit TaskObjectReadBudget(uint64_t limit, std::string tenant_id = {});
+  // Captured once from the admitted task, independent of rotating storage credentials.
+  const std::string& tenantId() const noexcept { return tenant_id_; }
   ~TaskObjectReadBudget();
   facebook::velox::IoStats* s3IoStats();
   // One exact task deadline shared across readers, splits and credential rotations.
@@ -93,6 +125,8 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
   void stopAndDrain();
   // A coherent snapshot of admitted reservations and finished adapter operations.
   Counters snapshot() const;
+  // Read-only view of the existing admitted bytes, never a new reservation.
+  uint64_t admittedReadBytes() const noexcept { return limit_; }
   uint64_t requestedBytes() const { return snapshot().requested_bytes; }
   uint64_t completedReturnedBytes() const { return snapshot().returned_bytes; }
   uint64_t activeReads() const;
@@ -100,6 +134,7 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
  private:
   Attempt beginAttempt(uint64_t requested_bytes, Operation operation, bool started);
   const uint64_t limit_;
+  const std::string tenant_id_;
   mutable std::mutex mutex_;
   std::condition_variable drained_;
   Counters counters_;

@@ -2,7 +2,7 @@ package org.pangrova.parser.syntax;
 
 import org.pangrova.parser.api.exception.ParseException;
 
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;

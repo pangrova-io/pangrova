@@ -19,11 +19,6 @@ public record StarFunctionCall(
         Optional<WindowSpec> window,
         Optional<Expression> filter) implements Expression {
 
-    /** Convenience constructor without a FILTER clause (backward compatible). */
-    public StarFunctionCall(Identifier name, Optional<WindowSpec> window) {
-        this(name, window, Optional.empty());
-    }
-
     @Override
     public ExpressionType type() {
         return ExpressionType.STAR_FUNCTION_CALL;

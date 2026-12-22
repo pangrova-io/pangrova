@@ -68,6 +68,21 @@ public final class ImmutableFilterBoundary {
         command(jitter, policy, "delayForAttemptWithJitter", "(II)Ljava/time/Duration;", "PREDICTABLE_RANDOM", false);
         command(jitter, policy, "delayForAttemptWithJitter", "(I)Ljava/lang/String;", "PREDICTABLE_RANDOM", false);
         command(jitter, policy, "delayForAttemptWithJitter", "(I)Ljava/time/Duration;", "HARD_CODE_KEY", false);
+        Filter full = Filter.parseFilter(args[6]);
+        // The policy scope digest is part of the callback identity. Only the generated
+        // immutable attempt may be retained, and only by the current canonical constructor.
+        String aiOwner = "org.pangrova.ai.worker.context.AiExecutionContext";
+        String attemptType = "Lorg/pangrova/protocol/v2/TaskAttemptId;";
+        String grantAndAttempt = "JIJJJJJ" + attemptType;
+        String aiParameters = "Ljava/lang/String;".repeat(6) + grantAndAttempt;
+        check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", attemptType, "EI_EXPOSE_REP2", true);
+        check(full, aiOwner, "<init>", "Ljava/lang/String;".repeat(5) + grantAndAttempt,
+                "V", "taskAttempt", attemptType, "EI_EXPOSE_REP2", false);
+        check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", "[B", "EI_EXPOSE_REP2", false);
+        check(full, aiOwner, "<init>", aiParameters, "V", "other", attemptType, "EI_EXPOSE_REP2", false);
+        check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", attemptType, "EI_EXPOSE_REP", false);
+        verifyCandidatePaths(Filter.parseFilter(args[10]));
+        verifyCandidatePaths(full);
         for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(args[4]))) {
             String[] part = line.split("\\\\|", -1);
             Filter borrowed = Filter.parseFilter(part[0]);
@@ -87,6 +102,17 @@ public final class ImmutableFilterBoundary {
             check(borrowed, owner, method, params, result, field, type,
                     bug.equals("EI_EXPOSE_REP") ? "EI_EXPOSE_REP2" : "EI_EXPOSE_REP", false);
             check(borrowed, owner, method, params, result, field, type, "HARD_CODE_KEY", false);
+            if (owner.equals("org.pangrova.connector.paimon.PaimonSplitManager")) {
+                String catalog = "Lorg/apache/paimon/catalog/Catalog;";
+                String registry = "Lorg/pangrova/connector/paimon/PaimonSplitRegistry;";
+                String name = "Ljava/lang/String;";
+                for (Filter boundary : java.util.List.of(borrowed, full)) {
+                    check(boundary, owner, method, name + catalog + registry, result, field, type, bug, true);
+                    check(boundary, owner, method, catalog + registry, result, field, type, bug, false);
+                    check(boundary, owner, method, catalog + name + registry, result, field, type, bug, false);
+                    check(boundary, owner, method, params, result, "catalogName", name, bug, false);
+                }
+            }
         }
         verifyJdbcForwards(args[5], args[6]);
         verifyImmutableAccessors(args[7], args[6]);
@@ -99,6 +125,46 @@ public final class ImmutableFilterBoundary {
         verifyQueryOwnership(args[6]);
         verifyPolicyStoreConstructor(args[6]);
         verifyTableStoreBorrowing(args[6]);
+        String dataset = "org.pangrova.worker.dataset.";
+        String owner = dataset + "NativeDatasetControlService";
+        String control = dataset + "NativeLanceOssSelectedPlanningControl";
+        String[] types = {"org.pangrova.worker.task.TaskManager",
+                "org.pangrova.worker.catalog.WorkerCatalogRuntime",
+                "org.pangrova.worker.memory.AllocationListener",
+                dataset + "OrdinaryPublicationControl", dataset + "NativeScalarIndexControl",
+                dataset + "NativeScalarIndexReadControl", dataset + "NativeRealtimeEventControl",
+                dataset + "NativeOfficialIndexControl", dataset + "NativeOfficialIndexReadControl",
+                dataset + "NativeOssBlobReadControl", dataset + "NativeRealtimeHistoryControl", control};
+        String params = SignatureUtil.createMethodSignature(String.join(",", types), "void");
+        params = params.substring(1, params.indexOf(')'));
+        String fieldType = SignatureUtil.createFieldSignature(control);
+        check(full, owner, "<init>", params, "V", "ossSelectedPlanning", fieldType, "EI_EXPOSE_REP2", true);
+        check(full, owner, "<init>", params + "I", "V", "ossSelectedPlanning", fieldType, "EI_EXPOSE_REP2", false);
+        check(full, owner, "<init>", params, "V", "ossSelectedPlanning", fieldType, "EI_EXPOSE_REP", false);
+        check(full, owner, "<init>", params, "V", "other", fieldType, "EI_EXPOSE_REP2", false);
+    }
+
+    private static void verifyCandidatePaths(Filter filter) {
+        String owner = "org.pangrova.protocol.http.OrdinaryInitialCandidate";
+        String field = "removedDataPaths_";
+        String type = "Lcom/google/protobuf/LazyStringArrayList;";
+        String bug = "SE_BAD_FIELD";
+        candidateField(filter, owner, field, type, bug, true);
+        candidateField(filter, owner + "$Builder", field, type, bug, false);
+        candidateField(filter, "org.pangrova.protocol.http.OrdinaryPublicationProofRequest", field, type, bug, false);
+        candidateField(filter, "org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects", field, type, bug, false);
+        candidateField(filter, owner, "otherPaths_", type, bug, false);
+        candidateField(filter, owner, field, "Ljava/util/List;", bug, false);
+        candidateField(filter, owner, field, type, "SE_BAD_FIELD_STORE", false);
+    }
+
+    private static void candidateField(Filter filter, String owner, String field, String type,
+            String bug, boolean expected) {
+        BugInstance finding = new BugInstance(bug, 2).addClass(owner).addField(owner, field, type, false);
+        if (filter.match(finding) != expected) {
+            throw new AssertionError("Unexpected candidate classification: " + owner + "." + field
+                    + " type=" + type + " bug=" + bug);
+        }
     }
 
     private static void verifyTableStoreBorrowing(String path) throws Exception {
@@ -123,7 +189,7 @@ public final class ImmutableFilterBoundary {
 
     private static void verifyPolicyStoreConstructor(String path) throws Exception {
         Filter full = Filter.parseFilter(path);
-        String owner = "org.pangrova.persistence.security.postgresql.policy.JdbcPolicyStoreBase";
+        String owner = "org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase";
         String signature = "(Ljavax/sql/DataSource;)V";
         command(full, owner, "<init>", signature, "CT_CONSTRUCTOR_THROW", true);
         command(full, owner + "Other", "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
@@ -133,6 +199,8 @@ public final class ImmutableFilterBoundary {
         command(full, owner, "<init>", signature, "SQL_INJECTION_JDBC", false);
         command(full, owner, "execute", "(Ljava/lang/String;)V", "SQL_INJECTION_JDBC", false);
         command(full, "org.pangrova.persistence.jdbc.security.support.JdbcPolicyStoreBase",
+                "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
+        command(full, "org.pangrova.persistence.security.postgresql.policy.JdbcPolicyStoreBase",
                 "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
     }
 
@@ -225,9 +293,13 @@ public final class ImmutableFilterBoundary {
                 + "Ljava/util/function/Function;";
         String previousParams = oldParams + "Lorg/pangrova/persistence/jdbc/api/query/ExecutionTransactionFence;";
         String modelParams = previousParams + "Lorg/pangrova/persistence/jdbc/api/security/model/CurrentModelAuthority;";
-        String params = modelParams + "Lorg/pangrova/persistence/workflow/api/security/TableControlWriteAuthority;";
+        String writeParams = modelParams + "Lorg/pangrova/persistence/workflow/api/security/TableControlWriteAuthority;";
+        String params = writeParams + "Lorg/pangrova/protocol/catalog/IcebergCompactionAdmission$FinalPublicationVerifier;";
         String sourceType = "Ljavax/sql/DataSource;";
         check(full, owner, "<init>", params, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", true);
+        check(full, owner, "<init>", writeParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
+        check(full, owner, "<init>", writeParams + "Ljava/util/function/Function;", "V", "dataSource", sourceType,
+                "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", modelParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", oldParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", previousParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
@@ -243,7 +315,6 @@ public final class ImmutableFilterBoundary {
         Filter full = Filter.parseFilter(fullFilterPath);
         String manager = "org.pangrova.indexing.storage.IndexStorageManager";
         String context = "org.pangrova.indexing.build.IndexBuildContext";
-        String evaluation = "org.pangrova.indexing.evaluation.IndexEvaluationService";
         String cached = "org.pangrova.indexing.strategies.bloom.data.CachedBloomFilterIndexData";
         String bloom = "org.pangrova.common.bloom.SplitBlockBloomFilter";
         verifyIndexingMatch(full, context, "storageManager", "", manager,
@@ -253,16 +324,8 @@ public final class ImmutableFilterBoundary {
                 + manager + ",org.pangrova.indexing.codec.data.IndexSerializer,"
                 + "org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository,"
                 + "org.pangrova.indexing.build.GenerationChecker,"
-                + "org.pangrova.connector.api.index.SnapshotPinProvider,java.util.concurrent.ExecutorService",
+                + "org.pangrova.connector.api.metadata.SnapshotPinProvider,java.util.concurrent.ExecutorService",
                 "void", "storageManager", manager, "EI_EXPOSE_REP2");
-        String evaluationParams = "org.pangrova.indexing.strategy.IndexEngineRegistry,"
-                + "org.pangrova.indexing.storage.IndexCache," + manager + ","
-                + "org.pangrova.indexing.codec.data.IndexSerializer,"
-                + "org.pangrova.indexing.evaluation.IndexEvalCircuitBreaker";
-        verifyIndexingMatch(full, evaluation, "<init>", evaluationParams, "void",
-                "storageManager", manager, "EI_EXPOSE_REP2");
-        verifyIndexingMatch(full, evaluation, "<init>", evaluationParams, "void",
-                "cache", "org.pangrova.indexing.storage.IndexCache", "EI_EXPOSE_REP2");
         verifyIndexingMatch(full, cached, "filter", "", bloom,
                 "deserializedFilter", bloom, "EI_EXPOSE_REP");
         verifyIndexingMatch(full, cached, "<init>",
@@ -280,6 +343,7 @@ public final class ImmutableFilterBoundary {
         check(full, owner, method, arguments, returnType, field, fieldType, bug, true);
         check(full, owner + "Other", method, arguments, returnType, field, fieldType, bug, false);
         check(full, owner, method + "Other", arguments, returnType, field, fieldType, bug, false);
+        check(full, owner, method, arguments + "I", returnType, field, fieldType, bug, false);
         check(full, owner, method, arguments, returnType, field + "Other", fieldType, bug, false);
         check(full, owner, method, arguments, returnType, field, "Ljava/lang/Object;", bug, false);
         check(full, owner, method, arguments, returnType, field, fieldType,
@@ -432,6 +496,19 @@ def main():
             element.tag = element.tag.rsplit('}', 1)[-1]
         classification = temporary / 'classification.xml'
         ET.ElementTree(isolated).write(classification, encoding='utf-8', xml_declaration=True)
+        candidate_matches = [match for match in full_filter.getroot()
+                             if any(child.tag.endswith('Class') and child.get('name') ==
+                                    'org.pangrova.protocol.http.OrdinaryInitialCandidate' for child in match)
+                             and any(child.tag.endswith('Field') and child.get('name') == 'removedDataPaths_'
+                                     for child in match)]
+        if len(candidate_matches) != 1:
+            raise RuntimeError('Expected one exact generated candidate path classification')
+        candidate_filter = ET.Element('FindBugsFilter')
+        candidate_filter.append(deepcopy(candidate_matches[0]))
+        for element in candidate_filter.iter():
+            element.tag = element.tag.rsplit('}', 1)[-1]
+        candidate_classification = temporary / 'candidate-classification.xml'
+        ET.ElementTree(candidate_filter).write(candidate_classification, encoding='utf-8', xml_declaration=True)
         runner_matches = [match for match in full_filter.getroot()
                           if any(child.tag.endswith('Class') and child.get('name') ==
                                  'org.pangrova.testing.testkit.security.TestTlsAuthority' for child in match)
@@ -463,7 +540,7 @@ def main():
         table = 'org.apache.paimon.table.Table'
         io = 'org.apache.paimon.fs.FileIO'
         metadata_params = ','.join((catalog, 'java.lang.String', splits))
-        split_params = ','.join((catalog, splits))
+        split_params = ','.join(('java.lang.String', catalog, splits))
         borrowed_constructors = [
             ('PaimonIncrementalScanCapability', catalog, 'catalog', catalog),
             ('PaimonMetadata', metadata_params, 'catalog', catalog),
@@ -725,11 +802,14 @@ def main():
                         'ImmutableFilterBoundary', str(classification), str(runner_classification),
                         str(security_plugin), str(jitter_classification), str(borrowed_manifest),
                         str(jdbc_manifest), str(ROOT / 'config/spotbugs/exclude-filter.xml'),
-                        str(identity_manifest), str(metadata_manifest), str(vector_manifest)], check=True)
+                        str(identity_manifest), str(metadata_manifest), str(vector_manifest),
+                        str(candidate_classification)], check=True)
+    print('PASS: generated candidate path field classified. Isolated and full filters reject six changed boundaries.')
     print('PASS: exact immutable hash classified; this Match rejects 8 changed-type/method/field/class/bug cases.')
     print('PASS: exact keytool runner classified; this Match rejects 7 class/method/signature/bug changes.')
     print('PASS: exact non-security retry jitter classified; this Match rejects 7 owner/method/signature/bug changes.')
-    print('PASS: Exact Paimon borrowed-service declarations verified; each Match rejects 9 signature/field/type/bug changes.')
+    print('PASS: Each Paimon Match rejects 9 signature/field/type/bug changes. Isolated and full filters '
+          'also reject the old and reordered split manager constructors and the catalogName field.')
     print('PASS: five migrated catalog ownership classifications match current constructors and reject 9 changed boundaries.')
     print('PASS: 21 exact JDBC forwarding/Artifact methods classified; each rejects 7 changed boundaries, Artifact also in full filter.')
     print('PASS: complete filter does not exclude PreparedStatement SQL construction or Boolean-null finding.')

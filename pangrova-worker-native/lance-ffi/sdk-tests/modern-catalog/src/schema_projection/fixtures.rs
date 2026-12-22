@@ -168,6 +168,31 @@ fn actual_historical_schema_evolution_and_visible_scatter_follow_field_ids_not_n
                     }
                 }
             }
+            // Check the same official projection rule against each real
+            // historical fragment, independently of the optimized planner.
+            // This includes nullable absent columns, old dropped/re-added
+            // names, sidecars, and intentional partial nested rejection.
+            for fragment in manifest.fragments.iter() {
+                for field in manifest.schema.fields.iter().filter(|field| ordinary_field(field)) {
+                    let projection = select_schema(&manifest, &[field.name.as_str()]).unwrap();
+                    let owners = fragment.files.iter().enumerate().filter_map(|(index, file)| {
+                        let physical = file.schema(&manifest.schema);
+                        physical.fields.into_iter().find(|physical| physical.id == field.id)
+                            .map(|physical| (index, physical))
+                    }).collect::<Vec<_>>();
+                    let actual = projected_file_indices(&manifest, fragment, &projection);
+                    match owners.as_slice() {
+                        [(index, physical)] if physical == field => {
+                            assert_eq!(actual.unwrap(), vec![*index], "{label} field {}", field.name);
+                        }
+                        [] if field.nullable && field.children.is_empty()
+                            && !fragment.files.iter().any(|file| file.fields.contains(&field.id)) => {
+                            assert!(actual.unwrap().is_empty(), "{label} field {}", field.name);
+                        }
+                        _ => assert!(actual.is_err(), "{label} field {}", field.name),
+                    }
+                }
+            }
             let scope = StableRowScope::from_manifest(
                 format!("{label}/{}", manifest.version),
                 &manifest,

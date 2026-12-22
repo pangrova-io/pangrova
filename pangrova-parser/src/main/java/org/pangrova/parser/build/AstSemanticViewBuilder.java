@@ -68,7 +68,7 @@ final class AstSemanticViewBuilder extends PangrovaSqlBaseVisitor<Object> {
         List<String> scope = context.qualifiedName() == null
                 ? List.of()
                 : context.qualifiedName().identifier().stream()
-                        .map(AstDdlDmlBuilder::extractIdentifierText)
+                        .map(parent::extractIdentifierText)
                         .toList();
         return new ShowSemanticViewsStatement(scope);
     }

@@ -41,7 +41,8 @@ class DdlTypeMapperFileTypeTest {
     private static Map<String, String> propertiesFor(DataTypeSpec type) {
         Map<String, String> properties = new java.util.HashMap<>();
         DdlTypeMapper.injectStructuralProperties(
-                List.of(new CreateTableStatement.ColumnDefinition("img", type)),
+                List.of(new CreateTableStatement.ColumnDefinition("img", type, true, java.util.Optional.empty(),
+                        java.util.Optional.empty())),
                 properties);
         return properties;
     }

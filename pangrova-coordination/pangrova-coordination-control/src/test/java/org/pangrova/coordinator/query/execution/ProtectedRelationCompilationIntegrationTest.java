@@ -54,7 +54,10 @@ class ProtectedRelationCompilationIntegrationTest extends ContainerTestBase {
     private QueryPipelineExecutor pipeline;
     private final QuerySession actor = new QuerySession(
             "protected-compilation", Map.of("catalog", "default", "schema", "default"),
-            new UserIdentity("alice", Set.of("external-group"), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            new UserIdentity("alice", Set.of("external-group"), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+            new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     @BeforeEach
     void initializeAuthority() throws Exception {
@@ -120,6 +123,17 @@ class ProtectedRelationCompilationIntegrationTest extends ContainerTestBase {
                 .splitIndependent()).isFalse();
         assertThat(pipeline.compileAuthorizedRelation(
                 "SELECT a.id FROM orders a JOIN orders b ON a.id = b.id", actor).splitIndependent()).isFalse();
+    }
+
+    @Test
+    void compilesAnAuthorizedTopLevelSetQuery() throws Exception {
+        rowPolicies.savePolicy(policy("department = 'sales'"));
+        var relation = pipeline.compileAuthorizedRelation(
+                "SELECT id FROM orders WHERE id < 10 UNION ALL SELECT id FROM orders WHERE id > 20", actor);
+        assertThat(relation.sourceSchemas()).containsOnlyKeys("default.default.orders");
+        assertThat(relation.observedPolicies().get("default.default.orders").rowFilter())
+                .contains("(department = 'sales')");
+        assertThat(io.substrait.proto.Plan.parseFrom(relation.planBytes()).toString()).contains("sales");
     }
 
     @Test

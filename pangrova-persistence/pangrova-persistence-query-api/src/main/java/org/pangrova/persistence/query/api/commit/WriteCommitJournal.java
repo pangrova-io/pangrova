@@ -80,6 +80,21 @@ public interface WriteCommitJournal extends WriteCommitOutbox {
         return entry.commitContext(() -> tryBeginPublication(entry, currentToken));
     }
 
+    /**
+     * Binds the current fenced owner to the original resumable realtime event intent.
+     * Only the format's exact independently observed missing event keys may be appended on replay.
+     */
+    default org.pangrova.connector.api.commit.DistributedWriteCommitContext realtimeEventPublicationContext(
+            WriteCommitEntry entry, long currentToken) {
+        return entry.commitContext(() -> claimRealtimeEventPublication(entry, currentToken));
+    }
+
+    /** Durable stores may renew the same pending event publication without adding another intent or authority. */
+    default boolean claimRealtimeEventPublication(WriteCommitEntry intent, long fencingToken) {
+        throw new UnsupportedOperationException(
+                "Realtime event publication requires the durable current owner journal");
+    }
+
     /** Returns true only to the caller that durably wins first publication of the exact pending intent. */
     boolean tryBeginPublication(WriteCommitEntry intent, long fencingToken);
 
@@ -115,6 +130,59 @@ public interface WriteCommitJournal extends WriteCommitOutbox {
      * provides no checkpoint. Fenced replay of a pending intent reads the redo separately.
      */
     Optional<CdcWriteCheckpoint> findCdcCheckpoint(String tenantId, String streamId, String sourceEpoch);
+
+    /**
+     * Resolves the last committed source for readers in this exact tenant and stream incarnation.
+     * Pending work never grants visibility or hides the prior committed batch. This lookup cannot
+     * be used to admit writes, which must first reconcile any pending checkpoint.
+     */
+    Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(String tenantId, String streamId, String sourceEpoch);
+
+    /**
+     * Latest committed event-bearing receipt and its trailing control-only receipts in commit order.
+     * Verify the whole suffix before disclosing its first batch. This never selects an ACK position.
+     */
+    List<CdcWriteCheckpoint> committedCdcEventHead(String tenantId, String streamId, String sourceEpoch);
+
+    /**
+     * One event-bearing batch and its published base in the same journal snapshot.
+     * All trailing controls are mandatory authorization inputs. No field represents
+     * a cumulative row count across batches, a broker ACK, or a physical index.
+     */
+    record CdcEventProgress(List<CdcWriteCheckpoint> checkpoints, long sourceVersion, long committedRows,
+            long committedStages, long committedBytes, long baseVersion, long baseRowCount) {
+        public CdcEventProgress {
+            checkpoints = List.copyOf(checkpoints);
+            if (checkpoints.isEmpty() || checkpoints.size() > MAX_CDC_HISTORY_BATCHES
+                    || checkpoints.stream().anyMatch(checkpoint -> checkpoint.state() != WriteCommitState.COMMITTED)
+                    || checkpoints.stream().skip(1).anyMatch(checkpoint -> !checkpoint.provenEmptyEvents())
+                    || committedStages <= 0 || committedRows < committedStages || committedBytes <= 0
+                    || sourceVersion < 2 || sourceVersion > baseVersion || baseVersion > 3
+                    || (baseVersion == 2 ? baseRowCount != 0 : baseRowCount <= 0)
+                    || sourceVersion != baseVersion && (committedStages != 1 || committedRows != baseRowCount)) {
+                throw new IllegalArgumentException("Invalid committed event head progress");
+            }
+            long decoded = checkpoints.get(0).cdcSource().eventTimeEvidence().orElseThrow().ranges().stream()
+                    .mapToLong(range -> range.decodedEnvelopes()).reduce(0L, Math::addExact);
+            if (committedRows != decoded) {
+                throw new IllegalArgumentException("Event progress differs from the original committed envelopes");
+            }
+        }
+    }
+
+    /** Joint snapshot of the committed head and its exact active base, only for a sealed event publication. */
+    Optional<CdcEventProgress> committedCdcEventProgress(String tenantId, String streamId, String sourceEpoch);
+
+    /** Maximum number of complete receipts in one immutable history range. Never truncate at this bound. */
+    int MAX_CDC_HISTORY_BATCHES = 64;
+
+    /**
+     * A closed interval in durable commit order, within one tenant and one stream generation.
+     * An absent lower bound starts at the first committed receipt. Unknown, pending or reversed
+     * endpoints yield no interval. Never infer the order from offsets or timestamps.
+     */
+    List<CdcWriteCheckpoint> committedCdcRange(String tenantId, String streamId, String sourceEpoch,
+            Optional<String> firstExecutionId, String lastExecutionId);
 
     /**
      * Replays PENDING entries only for executions atomically claimed by the

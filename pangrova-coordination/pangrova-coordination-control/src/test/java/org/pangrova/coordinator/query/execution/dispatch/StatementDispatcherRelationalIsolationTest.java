@@ -18,7 +18,10 @@ class StatementDispatcherRelationalIsolationTest {
         var dispatcher = new StatementDispatcher(new StatementDispatcherContext(
                 null, List.of(), List.of(), null));
         var session = new QuerySession(
-                "system-table-query", Map.of(), null, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "system-table-query", Map.of(), null, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         var result = dispatcher.tryDispatch(
                 new QueryStateMachine(),

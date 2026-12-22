@@ -32,7 +32,8 @@ native_container="$(docker create "$image_id")"
 trap 'docker rm "$native_container" >/dev/null' EXIT
 docker cp "$native_container:/opt/pangrova/lib" "$native_stage/lib" >&2
 docker cp "$native_container:/opt/pangrova/cli" "$native_stage/cli" >&2
-docker cp "$native_container:/opt/pangrova/shuffle" "$native_stage/shuffle" >&2
+# Keep the frozen regression-stage layout without copying the executable twice.
+mv -- "$native_stage/lib/shuffle" "$native_stage/shuffle"
 shopt -s nullglob
 jars=("$native_stage/lib"/*.jar)
 [[ ${#jars[@]} -gt 0 ]] || { echo "Production image has no runtime JARs" >&2; exit 1; }
@@ -54,13 +55,8 @@ native_library="$native_stage/extracted/META-INF/native/linux/x86_64/libpangrova
 [[ -f "$native_library" ]] || { echo "Production classifier has no canonical JNI" >&2; exit 1; }
 bash "$project_root/pangrova-worker-native/bin/package-native-lib.sh" --production \
     "$native_library" >&2
-(
-    cd "$native_stage"
-    sha256sum -- cli/*.jar lib/*.jar \
-        lib/coordinator/classpath.list lib/coordinator/*.jar \
-        lib/worker/classpath.list lib/worker/*.jar shuffle/*.jar
-) > "$native_stage/runtime.sha256"
-native_sha="$(sha256sum "$native_library" | cut -d " " -f 1)"
+native_sha="$(python3 "$project_root/deploy/docker/freeze-runtime.py" "$native_stage" true \
+    "$(basename "$native_bundle")" META-INF/native/linux/x86_64/libpangrova_native.so "$native_library")"
 bundle_sha="$(sha256sum "$native_bundle" | cut -d " " -f 1)"
 manifest_sha="$(sha256sum "$native_stage/runtime.sha256" | cut -d " " -f 1)"
 printf 'image.id=%s\nsource.commit=%s\nclassifier=linux-x86_64\nnative.sha256=%s\nbundle.sha256=%s\nmanifest.sha256=%s\n' \

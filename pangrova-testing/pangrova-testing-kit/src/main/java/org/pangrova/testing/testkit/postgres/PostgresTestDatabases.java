@@ -21,8 +21,24 @@ public final class PostgresTestDatabases {
         return create(administrator, "");
     }
 
+    /**
+     * Creates a fresh database that keeps {@code public} as its default schema.
+     * Tests exercising the fixed public identities shared by the canonical and shuffle
+     * migration chains must use this instead of {@link #create}, whose generated default
+     * schema would leave those objects unreachable under their production names.
+     */
+    public static PGSimpleDataSource createProductionTopology(
+            PGSimpleDataSource administrator, String prefix) throws SQLException {
+        return create(administrator, prefix, false);
+    }
+
     /** Creates a fresh database with a descriptive, identifier-safe test label. */
     public static PGSimpleDataSource create(PGSimpleDataSource administrator, String prefix) throws SQLException {
+        return create(administrator, prefix, true);
+    }
+
+    private static PGSimpleDataSource create(PGSimpleDataSource administrator, String prefix, boolean isolatedSchema)
+            throws SQLException {
         Objects.requireNonNull(administrator, "test database administrator");
         String normalized = Objects.requireNonNull(prefix, "test database label").toLowerCase(Locale.ROOT);
         // Numeric conversion constructs only identifier-safe ASCII. Limiting the
@@ -59,11 +75,13 @@ public final class PostgresTestDatabases {
                         .append(" TEMPLATE template0").toString());
                 created = true;
             }
-            try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-                connection.setAutoCommit(true);
-                statement.execute(new StringBuilder("CREATE SCHEMA ").append(name).toString());
+            if (isolatedSchema) {
+                try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+                    connection.setAutoCommit(true);
+                    statement.execute(new StringBuilder("CREATE SCHEMA ").append(name).toString());
+                }
+                source.setCurrentSchema(name);
             }
-            source.setCurrentSchema(name);
             return source;
         } catch (SQLException | RuntimeException | Error failure) {
             // This database is exclusively ours and has not escaped to a test.

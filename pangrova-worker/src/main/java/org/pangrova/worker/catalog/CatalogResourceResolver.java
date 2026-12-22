@@ -1,11 +1,14 @@
 package org.pangrova.worker.catalog;
 
+import org.apache.arrow.memory.BufferAllocator;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.data.RealtimeCdcEventStage;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.protocol.v2.TaskRequest;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Resolves a catalog name to the connector resources needed for write operations.
@@ -22,6 +25,15 @@ public interface CatalogResourceResolver {
 
     /** Resolves the exact resources already bound to this task; callers cannot choose a catalog or table. */
     CatalogResources resolve(String taskId);
+
+    /** Returns the separate exact event stage bound to this original task, never an ordinary PageSink. */
+    default Optional<RealtimeResources> realtimeResources(String taskId) { return Optional.empty(); }
+
+    interface RealtimeResources extends AutoCloseable {
+        RealtimeCdcEventStage stage();
+        BufferAllocator allocator();
+        @Override void close();
+    }
 
     /** Validates and binds all connector resources required by a task. */
     void bindTask(String taskId, TaskRequest request);

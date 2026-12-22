@@ -51,12 +51,18 @@ public final class QueryOperatorStatsRegistry implements OperatorStatsSource {
         var reads = canonical != null && canonical.hasNativeObjectReads() ? canonical.getNativeObjectReads() : null;
         var delivery = canonical != null && canonical.hasNativeResultDelivery()
                 ? canonical.getNativeResultDelivery() : null;
-        if (reads == null && delivery == null && (stats == null || stats.getOperatorStatsCount() == 0)) return;
         var sampleStats = stats == null ? NativeTaskStats.getDefaultInstance() : stats;
+        if (reads == null && delivery == null && sampleStats.getOperatorStatsCount() == 0
+                && !hasArtifactActivity(sampleStats)) return;
         var attempts = byQuery.get(attempt.getQueryOrJobId(), ignored -> new QueryTelemetry()).attempts;
         long sequence = report.reportSequence();
         attempts.compute(attempt, (ignored, previous) -> previous == null || sequence > previous.sequence()
                 ? new Sample(report.workerId(), report.state(), sequence, sampleStats, reads, delivery) : previous);
+    }
+
+    private static boolean hasArtifactActivity(NativeTaskStats stats) {
+        return stats.getCacheHitCount() > 0 || stats.getCacheMissCount() > 0
+                || stats.getCacheEvictionCount() > 0 || stats.getCacheAdmissionRejectionCount() > 0;
     }
 
     @Override
@@ -97,12 +103,27 @@ public final class QueryOperatorStatsRegistry implements OperatorStatsSource {
                             op.getOutputRows(), op.getInputBytes(), op.getOutputBytes(), op.getCpuNanos(),
                             op.getWallNanos(), op.getPeakMemoryBytes(), op.getSpillBytes(), op.getBlockedNanos(),
                             op.getWaitForProducerNanos(), op.getWaitForConsumerNanos(), op.getWaitForSplitNanos(),
-                            op.getWaitForConnectorNanos()))
+                            op.getWaitForConnectorNanos(), op.getJvmFunctionsList().stream()
+                                    .map(cost -> new JvmFunction(cost.getKind().name(),
+                                            cost.getBatches(), cost.getRows(), cost.getDecodeNanos(),
+                                            cost.getBoxNanos(), cost.getPrepareNanos(), cost.getWrapNanos(),
+                                            cost.getInvokeNanos(), cost.getNormalizeNanos(), cost.getTransportNanos(),
+                                            cost.getWriteNanos(), cost.getCopiedBytes(),
+                                            cost.hasAllocatedBytes() ? cost.getAllocatedBytes() : null))
+                                    .toList()))
                     .toList();
             return new Attempt(attempt.getStageId(), attempt.getPartitionId(), attempt.getPlanEpoch(),
                     attempt.getAttemptId(), attempt.getTaskId(), workerId, state, sequence,
-                    stats.getElapsedTimeMs(), stats.getCpuTimeMs(), stats.getBackpressureWaitMs(),
-                    operators, objectReads(), resultDelivery());
+                    operators.isEmpty() ? null : stats.getElapsedTimeMs(),
+                    operators.isEmpty() ? null : stats.getCpuTimeMs(),
+                    operators.isEmpty() ? null : stats.getBackpressureWaitMs(),
+                    operators, objectReads(), resultDelivery(), artifactCache());
+        }
+
+        private ArtifactCache artifactCache() {
+            return hasArtifactActivity(stats) ? new ArtifactCache(stats.getCacheHitCount(), stats.getCacheMissCount(),
+                    stats.getCacheHitBytes(), stats.getCacheMissBytes(), stats.getCacheEvictionCount(),
+                    stats.getCacheAdmissionRejectionCount()) : null;
         }
 
         private ResultDelivery resultDelivery() {
@@ -114,7 +135,8 @@ public final class QueryOperatorStatsRegistry implements OperatorStatsSource {
         private ObjectReads objectReads() {
             return reads == null ? null : new ObjectReads(reads.getRequestedBytes(), reads.getReturnedBytes(),
                     reads.getPayloadCalls(), reads.getMetadataCalls(), reads.getFailedCalls(),
-                    reads.getS3SdkAttempts(), reads.getS3SdkRetries(), reads.getS3ResponseBodyBytes());
+                    reads.getS3SdkAttempts(), reads.getS3SdkRetries(), reads.getS3ResponseBodyBytes(),
+                    reads.getParquetRangeHitBytes(), reads.getParquetRangeFillBytes());
         }
     }
 }

@@ -81,6 +81,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
     private final BufferAllocator sharedAllocator = new RootAllocator(64L * 1024 * 1024);
 
     private final NativeWriteAdmission admission = new NativeWriteAdmission();
+    private final WriteMetrics metrics;
     private boolean allocatorClosed;
     private boolean catalogClosed;
 
@@ -90,7 +91,13 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
      * @param catalogLookup resolves task identifiers to their bound connector resources
      */
     public NativeWriteExecutor(CatalogResourceResolver catalogLookup) {
+        this(catalogLookup, WriteMetrics.disabled());
+    }
+
+    /** Install the Worker-owned instruments on every JNI write callback. */
+    public NativeWriteExecutor(CatalogResourceResolver catalogLookup, WriteMetrics metrics) {
         this.catalogLookup = checkNotNull(catalogLookup, "catalogLookup");
+        this.metrics = checkNotNull(metrics, "metrics");
     }
 
     @Override
@@ -124,7 +131,8 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             throw new IllegalStateException("Native write handles are exhausted");
         }
         NativeWriteSession session =
-                new NativeWriteSession(taskId, columnNames, catalogName, physicalColumns);
+                new NativeWriteSession(taskId, columnNames, catalogName, physicalColumns,
+                        descriptor.dmlOperation() == DmlOperation.MERGE);
         // Publication precedes allocation; close rejects the live admission until initialization
         // exits.
         activeSessions.put(handle, session);
@@ -150,6 +158,15 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         List<String> descriptorCols =
                 descriptor.columns().stream().map(WriteDescriptor.ColumnSchema::name).toList();
         List<String> schemaColumns = resources.writeColumnNames();
+        if (descriptor.dmlOperation() == DmlOperation.MERGE) {
+            if (!physicalColumns || !resources.outputHandle().requiresOriginalSdkPublication()
+                    || !"MERGE".equals(resources.outputHandle().writeMode())
+                    || descriptorCols.size() != schemaColumns.size() + 1
+                    || !"INTEGER".equals(descriptor.columns().get(schemaColumns.size()).type())) {
+                throw new IllegalArgumentException("Original MERGE requires its exact typed Native action layout");
+            }
+            return schemaColumns;
+        }
         if (!physicalColumns) {
             List<String> logicalColumns =
                     schemaColumns.containsAll(descriptorCols)
@@ -249,7 +266,8 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         ws.beginAppend();
         try {
             try {
-                appendDecodedBatch(writeHandle, data, rowCount, columnCount, ws);
+                metrics.append(writeHandle, rowCount, data == null ? 0 : data.remaining(),
+                        () -> appendDecodedBatch(writeHandle, data, rowCount, columnCount, ws));
             } catch (RuntimeException | Error failure) {
                 ws.stop();
                 throw failure;
@@ -271,11 +289,15 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         try (BufferAllocator allocator =
                         sharedAllocator.newChildAllocator(
                                 "batch-decode-" + writeHandle, 0, BATCH_DECODE_MEMORY_BYTES);
-                ColumnarBatch decoded = ColumnarBatch.open(data, allocator, rowCount, columnCount);
-                ReadableBatch projected =
-                        WritePageProjector.projectToWriteSchema(
-                                decoded, ws.columnNames(), ws.physicalColumns())) {
-            appendToSink(ws.sink(), projected);
+                ColumnarBatch decoded = ColumnarBatch.open(data, allocator, rowCount, columnCount)) {
+            if (ws.mutationActions()) {
+                appendMutations(ws, decoded);
+            } else {
+                try (ReadableBatch projected = WritePageProjector.projectToWriteSchema(
+                        decoded, ws.columnNames(), ws.physicalColumns())) {
+                    appendToSink(ws.sink(), projected);
+                }
+            }
             ws.rowsAppended().addAndGet(decoded.rowCount());
         } catch (IOException e) {
             LOG.error("event=write_batch_decode_failed handle={} rows={} columns={} bytes={}",
@@ -295,6 +317,29 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
                     ws.catalogName(),
                     currentBatch,
                     ws.rowsAppended().get());
+        }
+    }
+
+    private static void appendMutations(NativeWriteSession session, ReadableBatch batch) throws IOException {
+        if (!(session.sink() instanceof org.pangrova.connector.api.data.MutationPageSink sink)
+                || !WritePageProjector.hasCanonicalPhysicalColumns(batch.columns())
+                || batch.columns().size() != session.columnNames().size() + 1) {
+            throw new IllegalArgumentException("Original MERGE batch has no exact action channel");
+        }
+        int actionOrdinal = session.columnNames().size();
+        java.util.function.IntFunction<org.pangrova.connector.api.enums.RowMutationAction> actions = row -> {
+            var value = batch.value(row, actionOrdinal);
+            if (!(value instanceof Integer code)) {
+                throw new IllegalArgumentException("Original MERGE action is not an INTEGER");
+            }
+            return org.pangrova.connector.api.enums.RowMutationAction.fromCode(code);
+        };
+        for (int row = 0; row < batch.rowCount(); row++) session.requireMutationPhase(actions.apply(row));
+        int[] ordinals = java.util.stream.IntStream.range(0, actionOrdinal).toArray();
+        int[] fallback = new int[actionOrdinal];
+        java.util.Arrays.fill(fallback, -1);
+        try (var rows = batch.project(session.columnNames(), ordinals, fallback)) {
+            sink.appendMutationBatch(rows, actions);
         }
     }
 
@@ -320,7 +365,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
 
     private void failWrite(long handle, NativeWriteSession session, Throwable failure) {
         try {
-            session.abort();
+            session.abort(metrics);
             activeSessions.remove(handle, session);
         } catch (RuntimeException | Error cleanup) {
             if (cleanup != failure) {
@@ -339,9 +384,14 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         NativeWriteSession ws = requireSession(writeHandle);
         admission.enterExisting(ws.taskId());
         try {
+            // Refusal to acquire the session gives this caller no authority to abort its owner.
+            ws.beginFinish();
             try {
-                return finishSession(writeHandle, ws);
+                var result = metrics.commit(writeHandle, () -> finishSession(writeHandle, ws));
+                ws.endFinish(true);
+                return result;
             } catch (RuntimeException | Error failure) {
+                ws.endFinish(false);
                 failWrite(writeHandle, ws, failure);
                 throw failure;
             }
@@ -351,7 +401,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
     }
 
     private WriteCommitResult finishSession(long writeHandle, NativeWriteSession ws) {
-        byte[] commitMetadata = ws.finish();
+        byte[] commitMetadata = ws.finishSink();
         String taskId = ws.taskId();
         long elapsed = System.nanoTime() - ws.startTimeNanos();
         long totalRows = ws.rowsAppended().get();
@@ -395,7 +445,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             return;
         }
 
-        ws.abort();
+        ws.abort(metrics);
         activeSessions.remove(writeHandle, ws);
         LOG.info("event=write_aborted handle={} catalog={}", writeHandle, ws.catalogName());
     }
@@ -435,7 +485,9 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
 
     private void retainCommitMetadata(String taskId, byte[] metadata) {
         byte[] previous = pendingCommitMetadata.putIfAbsent(taskId, metadata.clone());
-        if (previous != null && !Arrays.equals(previous, metadata)) {
+        if (previous == null) {
+            metrics.retainedReceipt(metadata.length);
+        } else if (!Arrays.equals(previous, metadata)) {
             throw new IllegalStateException(
                     "Conflicting write commit metadata for taskId=" + taskId);
         }
@@ -491,7 +543,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
                 continue;
             }
             try {
-                ws.abort();
+                ws.abort(metrics);
                 activeSessions.remove(entry.getKey(), ws);
             } catch (RuntimeException | Error cleanup) {
                 if (failure == null) {
@@ -558,10 +610,11 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
 
     private static void requireConnectorManagedWriteFormat(WriteDescriptor descriptor) {
         String format = descriptor.properties().get(WriteDescriptor.FILE_FORMAT_PROPERTY);
-        if (format != null && "LANCE".equalsIgnoreCase(format)) {
+        // The Native descriptor names a physical file encoding, never a table connector.
+        if (format != null && !"PARQUET".equals(format) && !"ORC".equals(format)) {
             throw new IllegalArgumentException(
-                    "Lance writes require Native output allocation and external-file commit metadata; "
-                            + "the connector PageSink path cannot write Lance");
+                    "Connector PageSink requires PARQUET or ORC. Lance writes require Native output "
+                            + "allocation and external-file commit metadata");
         }
     }
 
@@ -577,6 +630,8 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             case OVERWRITE ->
                 sinkProvider.createOverwritePageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);
+            case MERGE ->
+                sinkProvider.createMergePageSink(ConnectorTransactionHandle.empty(), session, outputHandle);
             case DELETE ->
                 sinkProvider.createDeletePageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);

@@ -1,5 +1,7 @@
 package org.pangrova.planner.substrait;
 
+import org.pangrova.planner.substrait.enums.OriginalMergeAction;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.planner.exception.SubstraitConversionException;
 
 import org.pangrova.planner.metadata.PlanTable;
@@ -49,6 +51,9 @@ final class DmlOperationConverter {
         LOG.debug("event=convert_table_modify operation={} table={}",
                 modify.getOperation(), PlanTable.require(modify)
                         .getQualifiedName());
+        if (PlanTable.usesStableRowUpdate(modify)) {
+            return visitFn.apply(StableRowMutation.input(modify));
+        }
         if (modify.getOperation() == org.apache.calcite.rel.core.TableModify.Operation.MERGE) {
             return convertMerge(modify);
         }
@@ -73,6 +78,17 @@ final class DmlOperationConverter {
         RelNode filterCandidate = input;
         if (filterCandidate instanceof LogicalProject project) {
             filterCandidate = project.getInput();
+        }
+        if (PlanTable.deleteMutationMode(modify).selectsMatches()) {
+            // Security mutations retain the physical row and apply masks only to expressions/predicates.
+            // Do not invert a matched-row DELETE or project only a key; SDK receives full old rows.
+            if (!filterCandidate.getRowType().getFieldNames().equals(PlanTable.require(modify).getRowType()
+                    .getFieldNames())) {
+                throw new SubstraitConversionException(
+                        org.pangrova.common.enums.PangrovaErrorCode.NATIVE_UNSUPPORTED_PLAN,
+                        "Matched DELETE requires complete original physical rows");
+            }
+            return visitFn.apply(filterCandidate);
         }
         if (filterCandidate instanceof LogicalFilter filter) {
             RexBuilder rexBuilder = filter.getCluster().getRexBuilder();
@@ -220,6 +236,17 @@ final class DmlOperationConverter {
      * Write mode: INSERT (set by coordinator).</p>
      */
     private Rel convertMerge(LogicalTableModify modify) {
+        var original = OriginalMergeAction.selected(modify);
+        if (original != OriginalMergeAction.NONE) {
+            if (PlanTable.mergeMutationMode(modify) != MergeMutationMode.ORDERED_ACTIONS) {
+                throw unsupportedMergeShape("ordered action capability changed before serialization");
+            }
+            return visitFn.apply(modify.getInput() instanceof MergeMutationLowering.StagedActions staged
+                    ? staged.require(original) : MergeMutationLowering.lower(modify, original));
+        }
+        if (PlanTable.mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS) {
+            throw unsupportedMergeShape("the original typed action contract is absent");
+        }
         RelNode input = modify.getInput();
         List<String> updateColumns = modify.getUpdateColumnList();
         boolean hasUpdateColumns = updateColumns != null && !updateColumns.isEmpty();

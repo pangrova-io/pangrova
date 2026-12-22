@@ -70,7 +70,9 @@ void FilteredArtifactRetrievalOperator::loadSources() {
     auto source = std::make_unique<artifact::ArtifactVectorSearch>(objects,
         static_cast<int64_t>(config_.query.size()),
         config_.max_read_bytes - usage_.downloaded_bytes, memory_,
-        [this] { checkpoint(); }, config_.read_budget);
+        [this] { checkpoint(); }, config_.read_budget, artifact::ArtifactVectorSearch::LocatorMode::TRACK_ELIGIBILITY,
+        config_.index_read_storage, config_.artifact.has_original_index_storage()
+            ? config_.artifact.original_index_storage().SerializeAsString() : std::string{});
     usage_.downloaded_bytes += source->downloadedBytes();
     sources_.push_back(std::move(source));
   }

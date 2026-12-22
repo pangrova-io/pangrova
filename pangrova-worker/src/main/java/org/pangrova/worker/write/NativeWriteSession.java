@@ -17,6 +17,8 @@ final class NativeWriteSession {
     private final List<String> columnNames;
     private final String catalogName;
     private final boolean physicalColumns;
+    private final boolean mutationActions;
+    private int mutationPhase = -1;
     private final long startTimeNanos = System.nanoTime();
     private final AtomicLong rowsAppended = new AtomicLong();
     private final AtomicLong batchCount = new AtomicLong();
@@ -25,14 +27,17 @@ final class NativeWriteSession {
     private boolean aborted;
     private boolean closed;
     private boolean operationRunning = true;
+    private boolean committed;
+    private boolean failureObserved;
     private byte[] metadata;
 
-    NativeWriteSession(
-            String taskId, List<String> columnNames, String catalogName, boolean physicalColumns) {
+    NativeWriteSession(String taskId, List<String> columnNames, String catalogName, boolean physicalColumns,
+            boolean mutationActions) {
         this.taskId = taskId;
         this.columnNames = List.copyOf(columnNames);
         this.catalogName = catalogName;
         this.physicalColumns = physicalColumns;
+        this.mutationActions = mutationActions;
     }
 
     /**
@@ -64,6 +69,15 @@ final class NativeWriteSession {
 
     boolean physicalColumns() {
         return physicalColumns;
+    }
+
+    boolean mutationActions() { return mutationActions; }
+
+    void requireMutationPhase(org.pangrova.connector.api.enums.RowMutationAction action) {
+        if (action.phase() < mutationPhase) {
+            throw new IllegalArgumentException("Original MERGE retractions must precede additions");
+        }
+        mutationPhase = action.phase();
     }
 
     long startTimeNanos() {
@@ -100,42 +114,49 @@ final class NativeWriteSession {
         operationRunning = true;
     }
 
-    private synchronized void beginFinish() {
+    /** Claim the sink through receipt retention and handle retirement, including close retries. */
+    synchronized void beginFinish() {
         if (operationRunning) {
             throw new IllegalStateException("Write session operation is still in progress");
         }
-        if (stopped && !finished) {
+        if (committed || closed || (stopped && (!finished || metadata == null))) {
             throw new IllegalStateException("Write session cannot finish after failure or abort");
         }
         stopped = true;
         operationRunning = true;
     }
 
-    private synchronized void beginAbort() {
+    synchronized void endFinish(boolean success) {
+        committed = success;
+        operationRunning = false;
+    }
+
+    private synchronized boolean beginAbort() {
+        // A caller may have looked up the handle just before a successful finish retired it.
+        if (committed) return false;
         stopped = true;
         claimOperation();
+        return true;
     }
 
     /** A close retry must never repeat finish or erase the already collected fragment. */
-    byte[] finish() {
-        beginFinish();
-        try {
-            if (!finished) {
-                byte[] collected = sink.finishWithMetadata();
-                // Actual finish transfers prepared files even if metadata validation fails.
-                finished = true;
-                metadata = Objects.requireNonNull(collected, "Connector commit metadata").clone();
-            }
-            closeSink();
-            return metadata.clone();
-        } finally {
-            endOperation();
+    byte[] finishSink() {
+        if (!finished) {
+            byte[] collected = sink.finishWithMetadata();
+            // Actual finish transfers prepared files even if metadata validation fails.
+            finished = true;
+            metadata = Objects.requireNonNull(collected, "Connector commit metadata").clone();
         }
+        closeSink();
+        return metadata.clone();
     }
 
     /** Failure keeps this owner and its precise completed cleanup steps for retry. */
-    void abort() {
-        beginAbort();
+    void abort(WriteMetrics metrics) {
+        if (!beginAbort()) return;
+        // Only the operation owner may make this transition, including on a cleanup retry.
+        boolean firstAbort = !failureObserved;
+        failureObserved = true;
         try {
             Throwable failure = null;
             try {
@@ -165,6 +186,9 @@ final class NativeWriteSession {
             }
         } finally {
             endOperation();
+            if (firstAbort) {
+                metrics.failedSession();
+            }
         }
     }
 

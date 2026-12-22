@@ -166,9 +166,11 @@ public abstract class VirtualWorkerRoutingIntegrationTestBase extends SqlE2ETest
                         routingQueryManager, routingTaskTracker, routingWorkerManager,
                         null, null, null,
                         routingQueryManager.getStateJournal(),
-                        null, null, dispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                        null, null, dispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         coordinatorServer = new CoordinatorHttpServer(
-                0, receiver, routingQueryManager, null);
+                0, new org.pangrova.server.coordinator.http.CoordinatorHttpServerContext(
+                        receiver, routingQueryManager, null, null, null, null, null, null, null, null, null,
+                        () -> 1L, null, null, null, null, null, null, null, null, null, null, null));
         startHttpServer(coordinatorServer);
 
         routingStatusReporter = new RemoteTaskStatusReporter(
@@ -258,24 +260,19 @@ public abstract class VirtualWorkerRoutingIntegrationTestBase extends SqlE2ETest
                         routingQueryManager, routingTaskTracker, routingWorkerManager,
                         null, null, null,
                         routingQueryManager.getStateJournal(),
-                        null, null, freshDispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
+                        null, null, freshDispatcher.dagEngine(), null, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal(), org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()));
         int prevPort = coordinatorServer.getPort();
         try { coordinatorServer.stop(); } catch (Exception ignored) {}
-        coordinatorServer = new CoordinatorHttpServer(prevPort, receiver, routingQueryManager, null);
+        coordinatorServer = new CoordinatorHttpServer(prevPort, new org.pangrova.server.coordinator.http.CoordinatorHttpServerContext(
+                receiver, routingQueryManager, null, null, null, null, null, null, null, null, null,
+                () -> 1L, null, null, null, null, null, null, null, null, null, null, null));
         startHttpServer(coordinatorServer);
         routingStatusReporter.updateTarget("http://localhost:" + coordinatorServer.getPort());
     }
 
     private static void registerWorkerNode(
             int httpPort, int transportPort, String workerId) {
-        WorkerInfo info = new WorkerInfo(
-                workerId, workerAdvertisedHost(), httpPort, transportPort, sharedResultServerPort,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.0, 0, WORKER_MEMORY_BYTES,
-                Instant.now(), 1.0, null, 2,
-                null, List.of(), null,
-                java.util.Objects.requireNonNull(workerManager.getWorker(WORKER_ID)).capabilityInventory(),
-                workerManager.getWorker(WORKER_ID).workerExecutionIdentity());
+        WorkerInfo info = new WorkerInfo(workerId, workerAdvertisedHost(), httpPort, transportPort, sharedResultServerPort, HealthState.ACTIVE, MemoryPressure.NONE, 0.0, 0, WORKER_MEMORY_BYTES, Instant.now(), 1.0, null, 2, null, List.of(), null, java.util.Objects.requireNonNull(workerManager.getWorker(WORKER_ID)).capabilityInventory(), 0, workerManager.getWorker(WORKER_ID).workerExecutionIdentity());
         routingWorkerManager.registerWorker(info);
     }
 
@@ -331,7 +328,10 @@ public abstract class VirtualWorkerRoutingIntegrationTestBase extends SqlE2ETest
         ensureRoutingPipelineRefreshed();
         String queryId = "e2e-multi-" + UUID.randomUUID();
         var session = new org.pangrova.query.api.session.QuerySession(
-                queryId, Map.of(), e2eUserIdentity(), e2eTenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                queryId, Map.of(), e2eUserIdentity(), e2eTenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new org.pangrova.query.api.session.QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var response = routingQueryManager.submitQuery(queryId, sql, session);
         ResultEndpoint endpoint = response.resultEndpoint();
         if (response.resultDisposition() != ResultDisposition.STREAM || endpoint == null) {

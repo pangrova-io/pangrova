@@ -9,6 +9,7 @@ import org.pangrova.shuffle.api.coordinator.ShuffleLifecycleEvidence.Allocation;
 import org.pangrova.shuffle.api.descriptor.ShuffleProviderDescriptor;
 
 import java.util.List;
+import org.pangrova.shuffle.api.coordinator.RecoveredShuffleRoutes;
 
 /** Version one stores only allocation ID and canonical routes. Access grants are reissued by the service. */
 final class PangrovaAllocationCodec {
@@ -43,6 +44,10 @@ final class PangrovaAllocationCodec {
     }
 
     static ShuffleServiceAddress decode(Allocation allocation, int partitions) {
+        return routes(allocation, partitions).control();
+    }
+
+    static RecoveredShuffleRoutes routes(Allocation allocation, int partitions) {
         var descriptor = allocation.descriptor();
         if (!PangrovaShuffleCoordinatorFactory.PROVIDER_ID.equals(descriptor.providerId())
                 || descriptor.version() != VERSION) {
@@ -59,7 +64,7 @@ final class PangrovaAllocationCodec {
                     || !encode(allocation.shuffleId(), address, endpoints, partitions).equals(descriptor)) {
                 throw new IllegalArgumentException("Noncanonical or mismatched shuffle allocation descriptor");
             }
-            return address;
+            return new RecoveredShuffleRoutes(address, endpoints);
         } catch (InvalidProtocolBufferException ex) {
             throw new IllegalArgumentException("Malformed shuffle allocation descriptor", ex);
         }

@@ -23,13 +23,6 @@ public record InsertOverwriteStatement(
         values = values.stream().map(List::copyOf).toList();
     }
 
-    /** Backward-compatible constructor without partition spec. */
-    public InsertOverwriteStatement(Identifier tableName,
-                                     Optional<List<String>> columns,
-                                     List<List<Expression>> values) {
-        this(tableName, columns, Optional.empty(), values);
-    }
-
     @Override
     public StatementType type() {
         return StatementType.INSERT_OVERWRITE;

@@ -27,10 +27,11 @@ import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSource;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.batch.api.enums.BatchFormat;
+import org.pangrova.batch.api.page.enums.BatchFormat;
 import org.pangrova.batch.api.page.NativePage;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
@@ -340,6 +341,17 @@ class TableWarmupExecutorTest {
             }
             return out;
         }
+        @Override public void createSchema(
+                ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("not used");
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession s, String schemaName) {
+            if (!listSchemaNames(s).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
+        }
         @Override public ConnectorTableHandle getTableHandle(ConnectorSession s, SchemaTableName name) {
             String key = name.schema() + "." + name.table();
             return store.tables.containsKey(key) ? new MemTableHandle(key) : null;
@@ -347,9 +359,7 @@ class TableWarmupExecutorTest {
         @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession s, ConnectorTableHandle t) {
             MemTableHandle h = (MemTableHandle) t;
             int dot = h.key.indexOf('.');
-            return new ConnectorTableMetadata(
-                    new SchemaTableName(h.key.substring(0, dot), h.key.substring(dot + 1)),
-                    store.tables.get(h.key).columns(), Map.of());
+            return new ConnectorTableMetadata(new SchemaTableName(h.key.substring(0, dot), h.key.substring(dot + 1)), store.tables.get(h.key).columns(), List.of(), Map.of());
         }
         @Override public Map<String, ColumnHandle> getColumnHandles(ConnectorSession s, ConnectorTableHandle t) {
             MemTableHandle h = (MemTableHandle) t;

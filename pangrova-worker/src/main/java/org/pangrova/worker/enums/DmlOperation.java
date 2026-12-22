@@ -13,7 +13,9 @@ public enum DmlOperation {
     /** Overwrite existing rows (used by UPDATE and full-table MERGE). */
     OVERWRITE,
     /** Delete rows matching a predicate. */
-    DELETE;
+    DELETE,
+    /** Ordinary SQL mutations with a separate action channel. */
+    MERGE;
 
     /** Decodes the operation selected by the native write executor. */
     public static DmlOperation fromNativeCode(int code) {
@@ -21,6 +23,7 @@ public enum DmlOperation {
             case 0 -> INSERT;
             case 1 -> OVERWRITE;
             case 2 -> DELETE;
+            case 3 -> MERGE;
             default -> throw new IllegalArgumentException("Unknown native DML operation: " + code);
         };
     }

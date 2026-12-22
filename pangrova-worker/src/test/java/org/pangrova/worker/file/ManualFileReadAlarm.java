@@ -11,15 +11,17 @@ import java.util.concurrent.TimeUnit;
 final class ManualFileReadAlarm extends ScheduledThreadPoolExecutor {
     private Alarm alarm;
     private Runnable beforeReturn = () -> { };
+    private Runnable onCancel = () -> { };
 
     ManualFileReadAlarm() { super(1); }
 
     void beforeReturn(Runnable action) { beforeReturn = action; }
+    void onCancel(Runnable action) { onCancel = action; }
 
     @Override
     public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
         if (isShutdown()) throw new RejectedExecutionException("Alarm owner stopped");
-        alarm = new Alarm(command, unit.toMillis(delay));
+        alarm = new Alarm(command, unit.toMillis(delay), onCancel);
         beforeReturn.run();
         return alarm;
     }
@@ -30,10 +32,17 @@ final class ManualFileReadAlarm extends ScheduledThreadPoolExecutor {
 
     private static final class Alarm extends FutureTask<Void> implements ScheduledFuture<Void> {
         private final long delayMillis;
+        private final Runnable onCancel;
 
-        Alarm(Runnable command, long delayMillis) {
+        Alarm(Runnable command, long delayMillis, Runnable onCancel) {
             super(command, null);
             this.delayMillis = delayMillis;
+            this.onCancel = onCancel;
+        }
+
+        @Override public boolean cancel(boolean mayInterruptIfRunning) {
+            onCancel.run();
+            return super.cancel(mayInterruptIfRunning);
         }
 
         @Override public long getDelay(TimeUnit unit) { return unit.convert(delayMillis, TimeUnit.MILLISECONDS); }

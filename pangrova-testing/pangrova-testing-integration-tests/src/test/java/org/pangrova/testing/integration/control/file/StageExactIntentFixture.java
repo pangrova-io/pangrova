@@ -140,6 +140,14 @@ final class StageExactIntentFixture {
         }
     }
 
+    static void requireOriginalWriteBase(Connection c, StageImportManifest manifest,
+            StageImportStore.StageWriteIntent binding) throws SQLException {
+        // The orchestration-only fixture uses the recorded destination, not a live connector catalog.
+        if (exactDestination(c, manifest).baseVersion() != binding.baseVersion()) {
+            throw new AccessDeniedException("Private fixture original base differs");
+        }
+    }
+
     private static StageImportJobStore.Destination exactDestination(Connection c, StageImportManifest manifest)
             throws java.sql.SQLException {
         try (var select = c.prepareStatement("""

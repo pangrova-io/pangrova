@@ -33,6 +33,24 @@ public final class ExecutionAnchorFence {
         }
     }
 
+    /** Lock the task owner and detect an original adaptive plan in the same database snapshot. */
+    public static boolean lockTaskOwnerHasAdaptivePlan(
+            Connection connection, String queryId, ExecutionOwnerIdentity requested) throws SQLException {
+        String sql = "SELECT " + OWNER_FIELDS + """
+                , EXISTS (SELECT 1 FROM public.query_state_journal q
+                          WHERE q.query_id=execution_anchor.execution_id AND q.state='QUEUED'
+                          AND q.original_adaptive_compute_layout IS NOT NULL) AS adaptive
+                FROM public.execution_anchor WHERE execution_id = ? FOR SHARE
+                """;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, queryId);
+            try (ResultSet row = statement.executeQuery()) {
+                requireOwner(row, requested);
+                return row.getBoolean("adaptive");
+            }
+        }
+    }
+
     /** Holds the exact live owner across a read-window grant and supplies its existing expiry. */
     public static OffsetDateTime lockLiveOwnerExpiry(
             Connection connection, String queryId, ExecutionOwnerIdentity requested) throws SQLException {

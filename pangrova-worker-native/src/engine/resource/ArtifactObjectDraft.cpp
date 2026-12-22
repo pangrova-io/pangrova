@@ -26,15 +26,26 @@ ArtifactObjectDraft::ArtifactObjectDraft(std::string uri, FileContentIdentity co
     : uri_(std::move(uri)), content_(std::move(content)) {}
 
 ArtifactObjectDraft ArtifactObjectDraft::inspect(std::istream& source, std::string_view stagingUri,
-    std::string_view role, std::span<char> scratch) {
+    std::string_view role, std::span<char> scratch, const std::function<void()>& checkpoint) {
   if (role.empty()) throw std::invalid_argument("Artifact object role must not be empty");
   if (stagingUri.empty()) throw std::invalid_argument("Artifact staging URI must not be empty");
-  auto identity = inspectFileContent(source, scratch);
+  auto identity = inspectFileContent(source, scratch, checkpoint);
   if (identity.size == 0) throw FileContentError("Local artifact output is empty");
   std::string uri(stagingUri);
   if (uri.back() != '/') uri.push_back('/');
   uri.append(role).append("-").append(contentHex(identity.sha256)).append(".bin");
   return ArtifactObjectDraft(std::move(uri), std::move(identity));
+}
+
+ArtifactObjectDraft ArtifactObjectDraft::inspectReserved(std::istream& source, std::string exactUri,
+    const FileContentIdentity& expected, std::span<char> scratch, const std::function<void()>& checkpoint) {
+  if (!artifactObjectProviderForUri(exactUri) || expected.sha256.size() != 32 || expected.size == 0 || !checkpoint) {
+    throw std::invalid_argument("Original object requires a scoped URI, content identity and live owner");
+  }
+  auto observed = inspectFileContent(source, scratch, checkpoint);
+  if (observed != expected) throw FileContentError("Sealed source differs from original reservation");
+  rewindFileContent(source);
+  return ArtifactObjectDraft(std::move(exactUri), std::move(observed));
 }
 
 bool ArtifactObjectDraft::matches(const ArtifactObjectRevision& revision) const {

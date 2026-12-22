@@ -5,11 +5,9 @@ import org.pangrova.planner.api.adaptivequery.PartitionGroup;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.function.IntToLongFunction;
 
 import org.pangrova.shuffle.api.ShuffleCommitReceipt;
-import org.pangrova.shuffle.api.ShufflePartitionStats;
 
 /**
  * Forms adjacent partition ranges under a byte budget.
@@ -19,17 +17,6 @@ import org.pangrova.shuffle.api.ShufflePartitionStats;
  * partition, including an explicit zero for an empty partition.</p>
  */
 public class PartitionCoalescer {
-
-    /**
-     * Evaluates partition coalescing using real per-partition stats.
-     */
-    public CoalesceResult evaluate(ShuffleStageStats stats, AdaptiveQueryConfig config) {
-        Map<Integer, ShufflePartitionStats> partitionStats = stats.partitionStats();
-        return group(partitionStats.size(), config, Integer.MAX_VALUE, partition -> {
-            var observed = partitionStats.get(partition);
-            return observed != null && observed.partitionId() == partition ? observed.dataBytes() : -1;
-        });
-    }
 
     /** Bounds reads per consumer using the committed publication, without copying its partition statistics. */
     public CoalesceResult evaluate(ShuffleCommitReceipt receipt, int partitionCount,

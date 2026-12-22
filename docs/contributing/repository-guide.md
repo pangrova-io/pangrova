@@ -93,10 +93,31 @@ or `.gitkeep` files.
 | Run complete benchmark suites | `pangrova-testing/pangrova-testing-benchmark/scripts/run-tpc-suite.sh` |
 | Run the distinct CLI latency experiment | `pangrova-testing/pangrova-testing-benchmark/scripts/run-tpc-benchmark.sh` |
 | Reference SQL generator | `pangrova-testing/pangrova-testing-fuzzer/scripts/run-operator-fuzzer.sh`; DuckDB only |
+| Check documented behaviour coverage | `.pangrova/scripts/check-doc-behaviour-coverage.py` |
 
 The benchmark [methodology](../testing/tpc-benchmark-methodology.md) defines evidence
 requirements. Keep JMH, complete-suite experiments and the 22-query tail experiment
 separate: they measure different things and enforce different contracts.
+
+## Documented behaviour coverage
+
+`.pangrova/scripts/check-doc-behaviour-coverage.py` reads `.pangrova/behaviour-contracts.json`.
+Each entry names one documented product behaviour, the page section that declares it and the test
+files that prove it. The page and every listed test must carry the literal marker
+`behaviour: <id>`: Markdown uses an HTML comment on its own line, Java and C++ use a line comment.
+The gate fails on an empty manifest, a duplicate or missing id, a missing file, an entry without a
+test, or a file that does not declare the marker, so a documented promise cannot drift away from
+its evidence and a test cannot claim a behaviour it does not exercise.
+
+```bash
+python3 .pangrova/scripts/check-doc-behaviour-coverage.py
+python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
+```
+
+To add an entry, choose a documented contract that an existing test really asserts, add the marker
+to that doc section and to each covering test file, then add the sorted entry to the manifest.
+Register only behaviours with genuine covering tests; a documented behaviour without one is a
+coverage gap to report, not a marker to invent.
 
 ## Regression reports
 

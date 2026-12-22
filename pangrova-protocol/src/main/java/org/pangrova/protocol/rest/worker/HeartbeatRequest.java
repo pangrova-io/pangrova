@@ -21,13 +21,16 @@ public record HeartbeatRequest(
         if (workerId == null || workerId.isBlank()) {
             throw new IllegalArgumentException("workerId must not be blank");
         }
+        Objects.requireNonNull(workerExecutionIdentity, "workerExecutionIdentity must not be null");
         if (memoryPressure == null || memoryPressure.isBlank()) {
-            memoryPressure = "NONE";
+            throw new IllegalArgumentException("memoryPressure must not be blank");
+        }
+        if (!Double.isFinite(cpuUtilization) || cpuUtilization < 0.0 || cpuUtilization > 1.0) {
+            throw new IllegalArgumentException("cpuUtilization must be a finite fraction in [0, 1]");
         }
         if (inFlightTaskCount < 0) {
             throw new IllegalArgumentException("inFlightTaskCount must not be negative");
         }
-        Objects.requireNonNull(workerExecutionIdentity, "workerExecutionIdentity must not be null");
         cachedFilePaths = cachedFilePaths == null ? List.of() : List.copyOf(cachedFilePaths);
         tenantUsage = tenantUsage == null ? List.of() : List.copyOf(tenantUsage);
     }

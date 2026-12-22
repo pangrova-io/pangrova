@@ -22,6 +22,7 @@ import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
+import org.pangrova.coordinator.indexing.ddl.NativeIndexOutputFixture;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.job.GenerationSubmissionAuthority;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -153,8 +154,8 @@ class NativeInitialIndexRecoveryIntegrationTest {
                         new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, true, 2), null));
                 var resolver = new ConnectorAccessorResolver(registry);
                 var nativeBuilds = new DurableIndexBuildService(jobs, indexes, registry,
-                        directory.resolve("artifacts").toUri().toString(),
-                        session -> resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> resolver.forSession(session).resolveSnapshotPinProvider(), NativeIndexOutputFixture::admit);
                 try (var scalar = new IndexBuildCoordinator(
                         new IndexBuildContext(config, null, null, null), null);
                      var checker = new IndexConsistencyChecker(new IndexConsistencyContext(

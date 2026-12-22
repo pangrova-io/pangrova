@@ -10,6 +10,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
@@ -27,11 +28,11 @@ final class PaimonObjectStoreCatalog {
     private PaimonObjectStoreCatalog() {}
 
     static FileSystemCatalog create(Map<String, String> config) {
-        return create(config, PaimonObjectStoreCatalog::openProvider);
+        return create(config, ObjectStoreProviders::openExplicit);
     }
 
     static FileSystemCatalog create(Map<String, String> config,
-            Function<StorageType, ObjectStoreAccessorProvider> providers) {
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers) {
         var warehouse = new Path(require(config, "warehouse"));
         var io = fileIO(config, providers);
         try {
@@ -50,23 +51,19 @@ final class PaimonObjectStoreCatalog {
     }
 
     static FileIO fileIO(Map<String, String> config) {
-        return fileIO(config, PaimonObjectStoreCatalog::openProvider);
+        return fileIO(config, ObjectStoreProviders::openExplicit);
     }
 
     /** A transferred, dedicated provider remains the only transport and signing authority. */
-    static FileIO fileIO(Map<String, String> config, Function<StorageType, ObjectStoreAccessorProvider> providers) {
+    static FileIO fileIO(Map<String, String> config, Function<StorageProfile, ObjectStoreAccessorProvider> providers) {
         var location = route(config);
-        var owner = providers.apply(location.profile().type());
+        var owner = providers.apply(location.profile());
         try {
             return PaimonSharedObjectFileIO.discovery(config.get("warehouse"), location, owner);
         } catch (RuntimeException | Error failure) {
             if (owner != null) ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
         }
-    }
-
-    private static ObjectStoreAccessorProvider openProvider(StorageType type) {
-        return ObjectStoreProviders.open(type, PaimonObjectStoreCatalog.class.getClassLoader());
     }
 
     static ObjectLocation route(Map<String, String> config) {

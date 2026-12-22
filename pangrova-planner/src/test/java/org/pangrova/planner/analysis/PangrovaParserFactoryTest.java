@@ -56,6 +56,15 @@ class PangrovaParserFactoryTest {
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"CREATE DATA QUALITY RULE positive ON lake.db.orders CHECK (amount > 0) SEVERITY ERROR",
+            "DROP DATA QUALITY RULE positive ON lake.db.orders",
+            "SHOW DATA QUALITY RULES ON lake.db.orders", "RUN DATA QUALITY CHECK ON lake.db.orders"})
+    void qualityStatementsKeepTheirConcreteOperatorAndTarget(String sql) {
+        SqlNode node = factory.parseToSqlNode(sql);
+        assertThat(node.toString()).contains("DATA_QUALITY", "orders");
+    }
+
     @Test
     void parseToSqlNodeCompact() {
         SqlNode node = factory.parseToSqlNode("COMPACT my_table");

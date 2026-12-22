@@ -111,6 +111,8 @@ class PangrovaAllocationListener {
   // Precondition: current thread is attached to JVM (VELOX_CHECK enforced).
   // JNI exceptions from Java side are checked and converted to return 0.
   int64_t allocationChanged(int64_t diff);
+  // Called on the JVM shutdown thread after the last native transfer.
+  void verifyDrained();
 
   // Task 27.7: install/clear the PangrovaArbitrator-managed non-JVM root pool.
   //
@@ -128,6 +130,8 @@ class PangrovaAllocationListener {
 
   JavaVM* jvm_;
   GlobalRefGuard listener_guard_;  // RAII guard for GlobalRef lifecycle
+  jmethodID seal_method_{};
+  void drainDeferredReleases(JNIEnv* env);
   jmethodID reserve_method_;       // AllocationListener.reserve(long) -> long
   jmethodID unreserve_method_;     // AllocationListener.unreserve(long) -> void
 

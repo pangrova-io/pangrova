@@ -25,6 +25,8 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 /** Owns the real model deployment for the lifetime of the shared Native callbacks. */
 public final class SharedAiProvider implements AutoCloseable {
     public static final String PROVIDER_MODEL = "tinyllama:latest";
@@ -231,6 +233,9 @@ public final class SharedAiProvider implements AutoCloseable {
         model.put("models.embedding.embedding-dimension", Integer.toString(EMBEDDING_DIMENSION));
         model.put("models.embedding.query-prefix", QUERY_PREFIX);
         model.put("models.embedding.document-prefix", DOCUMENT_PREFIX);
+        String revision = embeddingDigest.replaceFirst("^sha256:", "").toLowerCase(java.util.Locale.ROOT);
+        model.put("models.embedding.provider-revision-sha256", revision);
+        model.put("models.embedding.generated-embedding-reuse", "true");
         model.put("authorization.mode", "authenticated");
         model.put("authorization.allowed-models", LOGICAL_MODEL + "," + EMBEDDING_LOGICAL_MODEL);
         model.put("authorization.allowed-capabilities",
@@ -269,6 +274,36 @@ public final class SharedAiProvider implements AutoCloseable {
     }
 
     /** Counts actual provider HTTP access log entries. */
+    public float[] directEmbedding(String input) throws Exception {
+        var body = MAPPER.createObjectNode();
+        body.put("model", EMBEDDING_PROVIDER_MODEL);
+        body.putArray("input").add(input);
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(endpoint("/v1/embeddings")))
+                .timeout(Duration.ofSeconds(120))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(body)))
+                .build();
+        HttpResponse<String> response = http.send(
+                request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode())
+                .as("direct Ollama embedding request: %s", response.body())
+                .isEqualTo(200);
+        JsonNode data = MAPPER.readTree(response.body()).path("data");
+        assertThat(data.isArray()).isTrue();
+        assertThat(data).hasSize(1);
+        assertThat(data.get(0).path("index").asInt()).isZero();
+        JsonNode coordinates = data.get(0).path("embedding");
+        assertThat(coordinates.isArray()).isTrue();
+        assertThat(coordinates).hasSize(EMBEDDING_DIMENSION);
+        float[] result = new float[EMBEDDING_DIMENSION];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = (float) coordinates.get(i).asDouble();
+            assertThat(Float.isFinite(result[i])).isTrue();
+        }
+        return result;
+    }
+
     public long requestCount(String path) {
         requirePreparedContainer();
         return container.getLogs().lines().filter(line -> line.contains(path)).count();

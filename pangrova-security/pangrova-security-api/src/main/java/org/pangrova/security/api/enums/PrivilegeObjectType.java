@@ -10,5 +10,6 @@ public enum PrivilegeObjectType {
     TABLE,
     VOLUME,
     STAGE,
-    STORAGE_PROFILE
+    STORAGE_PROFILE,
+    MODEL
 }

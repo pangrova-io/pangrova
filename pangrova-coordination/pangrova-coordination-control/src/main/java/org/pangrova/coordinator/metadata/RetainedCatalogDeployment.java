@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.enums.RetainedCatalogScope;
 import java.util.Objects;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -39,7 +40,7 @@ public final class RetainedCatalogDeployment {
     public static RetainedCatalogDeployment openPaimonMetadata(CatalogRegistry registry, String name, String tenant) {
         if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Retained source lacks a tenant");
         var descriptor = registry.requireRetainedSourceDescriptor(name, tenant);
-        if (!"paimon".equals(descriptor.provider())) {
+        if (!ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())) {
             throw new IllegalStateException("Authoritative retained metadata requires its exact Paimon deployment");
         }
         return new RetainedCatalogDeployment(registry, name, tenant, descriptor,

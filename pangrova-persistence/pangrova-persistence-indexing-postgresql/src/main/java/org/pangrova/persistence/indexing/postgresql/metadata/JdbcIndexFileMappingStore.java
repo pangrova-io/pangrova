@@ -2,6 +2,7 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
@@ -209,9 +210,22 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
         try (var ids = JdbcArraySelection.create(connection, List.copyOf(selections.keySet()));
                 var statement = connection.prepareStatement("""
                         SELECT m.*, g.source_snapshot, g.source_id, g.artifact_type,
-                               g.scalar_source_owner_identity, g.scalar_source_authority_sha256
+                               g.scalar_source_owner_identity, g.scalar_source_authority_sha256,
+                               r.provider, r.scope_sha256, r.object_key, r.version_id, r.size_bytes,
+                               r.tenant_id, r.catalog_name, r.schema_name, r.catalog_incarnation, r.catalog_revision
                         FROM index_file_mappings m
                         JOIN index_generation_manifests g USING (index_id, generation)
+                        JOIN index_descriptors d ON d.index_id=m.index_id
+                        LEFT JOIN scalar_index_object_revisions r
+                          ON r.artifact_digest=encode(sha256(convert_to(m.index_file_path,'UTF8')),'hex')
+                         AND r.artifact_path=m.index_file_path AND r.released_at IS NULL AND r.version_id IS NOT NULL
+                         AND r.index_id=m.index_id AND r.descriptor_ref=d.index_id AND r.generation<=m.generation
+                         AND ((r.provider='S3' AND m.data_file_path LIKE 's3://%' AND r.artifact_path LIKE 's3://%')
+                           OR (r.provider='OSS' AND m.data_file_path LIKE 'oss://%' AND r.artifact_path LIKE 'oss://%'))
+                         AND r.data_file_path=m.data_file_path AND r.size_bytes=m.index_size_bytes
+                         AND r.sha256=lower(m.checksum) AND r.tenant_id=d.tenant_id AND r.catalog_name=d.catalog_name
+                         AND r.schema_name=d.schema_name AND r.table_name=d.table_name
+                         AND d.generation=m.generation AND d.state='READY' AND d.index_type=g.artifact_type
                         WHERE g.state = 'ACTIVE' AND g.format_id COLLATE "C" = ? AND g.format_major = ?
                           AND g.format_minor = ? AND g.schema_sha256 COLLATE "C" = ?
                           AND g.writer_build_id COLLATE "C" = ?
@@ -256,8 +270,29 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
             }
             if (!qualified) continue;
             IndexFileMapping mapping = IndexMetadataMapper.mapMapping(rows);
+            if (org.pangrova.common.file.StorageObjectScope.remoteProvider(mapping.indexFilePath()).isPresent()) {
+                if (!matchesDeployment(rows, selection)) continue;
+                var scope = selection.objectScope().orElseThrow();
+                var original = ExactObjectRevision.restore(rows.getString("provider"), rows.getString("scope_sha256"),
+                        rows.getString("object_key"), rows.getString("version_id"), rows.getLong("size_bytes"));
+                mapping = new IndexFileMapping(mapping.indexId(), mapping.dataFilePath(), mapping.indexFilePath(),
+                        mapping.rowCount(), mapping.indexSizeBytes(), mapping.checksum(), mapping.generation(),
+                        mapping.snapshotToken(), mapping.sequenceNum(), mapping.createdAt(), mapping.lastVerifiedAt(),
+                        original, scope.incarnation(), scope.revision());
+            }
             result.computeIfAbsent(indexId, ignored -> new HashMap<>()).put(mapping.dataFilePath(), mapping);
         }
+    }
+
+    private static boolean matchesDeployment(java.sql.ResultSet rows, IndexFileSelection selection)
+            throws SQLException {
+        if (selection.objectScope().isEmpty() || rows.getString("version_id") == null) return false;
+        var scope = selection.objectScope().orElseThrow();
+        return scope.tenant().equals(rows.getString("tenant_id"))
+                && scope.catalog().equals(rows.getString("catalog_name"))
+                && scope.schema().equals(rows.getString("schema_name"))
+                && scope.incarnation().equals(rows.getString("catalog_incarnation"))
+                && scope.revision() == rows.getLong("catalog_revision");
     }
 
     void removeIndexFileMapping(String indexId, String dataFilePath) {

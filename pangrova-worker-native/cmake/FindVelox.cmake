@@ -532,7 +532,6 @@ if(VELOX_BUILD_DIR AND EXISTS "${VELOX_BUILD_DIR}/CMakeCache.txt")
             "-framework Security"
             "-framework CoreFoundation"
             "-framework Network"
-            "-lcurl"
           )
         elseif(NOT PANGROVA_PRODUCTION_BUILD)
           target_link_libraries(velox_imported INTERFACE "-lcurl" "-lssl" "-lcrypto")
@@ -556,7 +555,7 @@ if(NOT _AWS_LIBS)
       endif()
       if(APPLE)
         target_link_libraries(velox_imported INTERFACE
-          "-framework Security" "-framework CoreFoundation" "-lcurl")
+          "-framework Security" "-framework CoreFoundation")
       elseif(NOT PANGROVA_PRODUCTION_BUILD)
         target_link_libraries(velox_imported INTERFACE "-lcurl" "-lssl" "-lcrypto")
       endif()
@@ -574,6 +573,13 @@ endif()
 if(_AWS_LIBS)
   list(GET _AWS_LIBS 0 _AWS_LIBS_ANCHOR)
   get_filename_component(_AWS_LIBS_DIR "${_AWS_LIBS_ANCHOR}" DIRECTORY)
+  get_filename_component(_AWS_RESOLVED_PREFIX "${_AWS_LIBS_DIR}" DIRECTORY)
+  # Native scoped multipart calls the same official SDK as Velox's S3
+  # connector. Match headers to the selected static libraries, not to an
+  # unrelated system installation.
+  if(EXISTS "${_AWS_RESOLVED_PREFIX}/include/aws/s3/S3Client.h")
+    target_include_directories(velox_imported SYSTEM BEFORE INTERFACE "${_AWS_RESOLVED_PREFIX}/include")
+  endif()
 endif()
 if(_AWS_LIBS_DIR AND NOT APPLE AND NOT PANGROVA_PRODUCTION_BUILD)
   foreach(_beside s2n stemmer)

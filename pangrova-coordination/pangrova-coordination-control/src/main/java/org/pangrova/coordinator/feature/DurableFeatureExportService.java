@@ -23,11 +23,13 @@ import org.pangrova.ai.control.feature.CatalogExportBuildStore;
 import org.pangrova.ai.control.feature.CatalogExportRequest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.FeatureViewVersion;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 
 import java.util.Objects;
+import java.util.function.Function;
 
 /** Submits Feature View snapshots through the shared Native tabular export planner. */
 public final class DurableFeatureExportService {
@@ -42,7 +44,8 @@ public final class DurableFeatureExportService {
 
     /** Submits the exact authenticated feature version through the shared export job. */
     public CatalogExportRequest submit(FeatureViewVersion feature, String sourceSnapshot,
-            ConnectorSession connectorSession, String requestedBy, AuthorizedRelation compiled) {
+            ConnectorSession connectorSession, String requestedBy,
+            Function<ConnectorReadSelection, AuthorizedRelation> compile) {
         Objects.requireNonNull(feature, "feature must not be null");
         var id = feature.id();
         // Preserve previously published Feature View artifact IDs and generation digests.
@@ -51,7 +54,7 @@ public final class DurableFeatureExportService {
         var definition = new DurableTabularExportPlanner.ExportDefinition(
                 id.tenantId(), CatalogExportKind.FEATURE_VIEW, id.catalogName(), id.schemaName(), id.viewName(),
                 feature.version(), feature.sourceTable(), feature.definitionSha256(), artifactId);
-        var prepared = planner.prepare(definition, sourceSnapshot, connectorSession, requestedBy, compiled);
+        var prepared = planner.prepare(definition, sourceSnapshot, connectorSession, requestedBy, compile);
         buildStore.createCatalogExportJob(prepared.request(), prepared.job(), prepared.dispatch(), prepared.pages());
         return prepared.request();
     }

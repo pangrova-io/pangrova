@@ -13,10 +13,35 @@ import java.util.Optional;
 /** Query lifecycle facts recorded into the sole configured state journal. */
 public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
+    /** Fences server-authored statements before their first control-plane side effect. */
+    boolean reserveCoordinatorStatement(ExecutionAnchor anchor);
+
     void queued(String queryId, String sql, QuerySession session, QueryStateMachine state, ExecutionAnchor anchor);
+
+    /** Immutable expected maintenance lease owner for scheduled JDBC quality admission. */
+    record ScheduledQualityTerm(String holder, long epoch) {
+        public ScheduledQualityTerm {
+            if (holder == null || holder.isBlank() || epoch <= 0) {
+                throw new IllegalArgumentException(
+                        "Scheduled quality requires its current maintenance holder and term");
+            }
+        }
+    }
+
+    default void queuedScheduledQuality(String queryId, String sql, QuerySession session,
+            QueryStateMachine state, ExecutionAnchor anchor, ScheduledQualityTerm term) {
+        throw new UnsupportedOperationException("No durable scheduled quality admission");
+    }
 
     QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor);
+
+    /** Same durable admission, with a checkpoint permit only for the qualified original HTTP owner. */
+    default QueryAcceptanceAdmission acceptRecoverableRead(String queryId, String sql, QuerySession session,
+            QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+        return accept(queryId, sql, session, state, request, retentionMs, anchor);
+    }
+
 
     Optional<QueryAcceptance> findAcceptance(String principal, String idempotencyKeyDigest);
 

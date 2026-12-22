@@ -42,7 +42,10 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
     public final MetadataBootstrap bootstrap;
     public final QuerySession context = new QuerySession("bound-query",
             Map.of("catalog", "bound", "schema", "db"),
-            new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+            new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     public final ConnectorSession session = SessionContextConverter.toConnectorSession(context);
     private final PluginConnectorHandleFactory factory;
 
@@ -105,9 +108,7 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
     public List<org.pangrova.connector.api.metadata.ConnectorSplit> splits(
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding, Map<String, Long> overrides,
             Optional<QuerySession.SnapshotReadFence> fence, org.pangrova.connector.api.metadata.Constraint constraint) {
-        var descriptor = new org.pangrova.planner.analysis.SplitSourceDescriptor("bound", "db",
-                binding.declaration().metadata().table().table(), constraint,
-                binding.declaration().metadata().columns(), Optional.of(binding));
+        var descriptor = new org.pangrova.planner.analysis.SplitSourceDescriptor(org.pangrova.planner.metadata.catalog.PlanningRelationAuthority.physical(new org.pangrova.connector.api.metadata.table.QualifiedTableName("bound", "db", binding.declaration().metadata().table().table())), constraint, binding.declaration().metadata().columns(), Optional.of(binding));
         var tracker = new org.pangrova.coordinator.task.CoordinatorTaskTracker();
         var state = new org.pangrova.query.lifecycle.QueryStateMachine();
         var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(context.queryId()));

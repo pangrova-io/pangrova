@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/observability/JvmFunctionMetrics.h"
 #include "jni/JniEntryPoints.h"
 #include "engine/executor/driver/TaskFailureReporter.h"
 #include "pangrova/protocol/v2/common.pb.h"
@@ -32,6 +33,7 @@ namespace pangrova::udf {
 namespace {
 
 using namespace facebook::velox;
+using BatchCosts = pangrova::observability::JvmFunctionMetrics;
 
 constexpr size_t kFileFieldCount = 5;
 constexpr size_t kGovernedHiddenArguments = pangrova::capability::generated::AI_MODEL.size();
@@ -119,6 +121,8 @@ struct CallbackSnapshot {
   jclass longClass = nullptr;
   jclass floatClass = nullptr;
   jclass doubleClass = nullptr;
+  jclass floatArrayClass = nullptr;
+  jclass byteArrayClass = nullptr;
   jmethodID stringConstructor = nullptr;
   jmethodID stringGetBytes = nullptr;
   jmethodID booleanValueOf = nullptr;
@@ -175,9 +179,11 @@ class JvmFunctionCallbacks {
       longClass_ = globalClass(env, "java/lang/Long");
       floatClass_ = globalClass(env, "java/lang/Float");
       doubleClass_ = globalClass(env, "java/lang/Double");
+      floatArrayClass_ = globalClass(env, "[F");
+      byteArrayClass_ = globalClass(env, "[B");
       evaluateBatch_ = requireMethod(
           env, callbackClass_, "evaluateBatch",
-          "(Ljava/lang/String;[[Ljava/lang/Object;[B)[Ljava/lang/Object;");
+          "(Ljava/lang/String;[[Ljava/lang/Object;[B[J)[Ljava/lang/Object;");
       describeAiFailure_ = requireMethod(
           env, callbackClass_, "describeAiFailure", "(Ljava/lang/Throwable;)[B");
       stringConstructor_ = requireMethod(
@@ -224,6 +230,8 @@ class JvmFunctionCallbacks {
     result.longClass = longClass_;
     result.floatClass = floatClass_;
     result.doubleClass = doubleClass_;
+    result.floatArrayClass = floatArrayClass_;
+    result.byteArrayClass = byteArrayClass_;
     result.stringConstructor = stringConstructor_;
     result.stringGetBytes = stringGetBytes_;
     result.booleanValueOf = booleanValueOf_;
@@ -298,6 +306,8 @@ class JvmFunctionCallbacks {
     deleteClass(env, longClass_);
     deleteClass(env, floatClass_);
     deleteClass(env, doubleClass_);
+    deleteClass(env, floatArrayClass_);
+    deleteClass(env, byteArrayClass_);
     evaluateBatch_ = nullptr;
     describeAiFailure_ = nullptr;
     stringConstructor_ = nullptr;
@@ -325,6 +335,8 @@ class JvmFunctionCallbacks {
   jclass longClass_ = nullptr;
   jclass floatClass_ = nullptr;
   jclass doubleClass_ = nullptr;
+  jclass floatArrayClass_ = nullptr;
+  jclass byteArrayClass_ = nullptr;
   jmethodID evaluateBatch_ = nullptr;
   jmethodID describeAiFailure_ = nullptr;
   jmethodID stringConstructor_ = nullptr;
@@ -351,8 +363,16 @@ std::string consumeJavaException(JNIEnv* env) {
   env->ExceptionClear();
   if (!failure) return "unknown Java exception";
   jclass failureClass = env->GetObjectClass(failure);
+  if (!failureClass) {
+    env->ExceptionClear();
+    return "Java callback exception class unavailable";
+  }
   jmethodID toString = env->GetMethodID(
       failureClass, "toString", "()Ljava/lang/String;");
+  if (!toString) {
+    env->ExceptionClear();
+    return "Java callback exception method unavailable";
+  }
   auto message = static_cast<jstring>(env->CallObjectMethod(failure, toString));
   if (env->ExceptionCheck() || !message) {
     env->ExceptionClear();
@@ -361,7 +381,27 @@ std::string consumeJavaException(JNIEnv* env) {
   const char* chars = env->GetStringUTFChars(message, nullptr);
   std::string result = chars ? chars : "Java function callback failed";
   if (chars) env->ReleaseStringUTFChars(message, chars);
+  else env->ExceptionClear();
   return result;
+}
+
+void checkJni(JNIEnv* env) {
+  if (env->ExceptionCheck()) throw std::runtime_error(consumeJavaException(env));
+}
+
+template <typename T>
+T requireAllocation(JNIEnv* env, T value) {
+  if (!value) {
+    checkJni(env);
+    throw std::runtime_error("Cannot allocate JVM function batch value");
+  }
+  return value;
+}
+
+void requireClass(JNIEnv* env, jobject value, jclass expected) {
+  if (!value || !env->IsInstanceOf(value, expected)) {
+    throw std::invalid_argument("JVM function result violates its declared type");
+  }
 }
 
 jstring newUtf8String(
@@ -369,14 +409,14 @@ jstring newUtf8String(
     const CallbackSnapshot& callback,
     const char* data,
     size_t size) {
-  auto bytes = env->NewByteArray(static_cast<jsize>(size));
-  if (!bytes) throw std::runtime_error("Failed to allocate Java UTF-8 bytes");
+  auto bytes = requireAllocation(env, env->NewByteArray(static_cast<jsize>(size)));
   if (size > 0) {
     env->SetByteArrayRegion(
         bytes, 0, static_cast<jsize>(size),
         reinterpret_cast<const jbyte*>(data));
+    checkJni(env);
   }
-  jstring charset = env->NewStringUTF("UTF-8");
+  jstring charset = requireAllocation(env, env->NewStringUTF("UTF-8"));
   auto result = static_cast<jstring>(env->NewObject(
       callback.stringClass, callback.stringConstructor, bytes, charset));
   env->DeleteLocalRef(bytes);
@@ -392,7 +432,8 @@ jobject scalarToJava(
     const CallbackSnapshot& callback,
     const DecodedVector& decoded,
     vector_size_t row,
-    TypeKind kind) {
+    TypeKind kind,
+    BatchCosts& costs) {
   switch (kind) {
     case TypeKind::BOOLEAN:
       return env->CallStaticObjectMethod(
@@ -429,8 +470,9 @@ jobject scalarToJava(
     case TypeKind::VARCHAR:
     case TypeKind::VARBINARY: {
       auto value = decoded.valueAt<StringView>(row);
+      costs.copy(value.size());
       if (kind == TypeKind::VARBINARY) {
-        auto bytes = env->NewByteArray(static_cast<jsize>(value.size()));
+        auto bytes = requireAllocation(env, env->NewByteArray(static_cast<jsize>(value.size())));
         if (value.size() > 0) {
           env->SetByteArrayRegion(
               bytes, 0, static_cast<jsize>(value.size()),
@@ -450,14 +492,14 @@ jobject scalarToJava(
 jobject arrayToJava(
     JNIEnv* env,
     const DecodedVector& decoded,
-    vector_size_t row) {
+    vector_size_t row, BatchCosts& costs) {
   auto base = decoded.base()->as<ArrayVector>();
   const auto baseRow = decoded.index(row);
   const auto offset = base->offsetAt(baseRow);
   const auto size = base->sizeAt(baseRow);
   DecodedVector elements(*base->elements());
-  auto result = env->NewFloatArray(size);
-  if (!result) throw std::runtime_error("Failed to allocate Java vector");
+  costs.copy(static_cast<uint64_t>(size) * sizeof(jfloat));
+  auto result = requireAllocation(env, env->NewFloatArray(size));
   std::vector<jfloat> values(size);
   for (vector_size_t i = 0; i < size; ++i) {
     if (elements.isNullAt(offset + i)) {
@@ -475,7 +517,7 @@ jobject rowToJava(
     JNIEnv* env,
     const CallbackSnapshot& callback,
     const DecodedVector& decoded,
-    vector_size_t row) {
+    vector_size_t row, BatchCosts& costs) {
   auto base = decoded.base()->as<RowVector>();
   if (base->childrenSize() != kFileFieldCount) {
     throw std::invalid_argument("FILE row must contain exactly 5 fields");
@@ -483,12 +525,15 @@ jobject rowToJava(
   const auto baseRow = decoded.index(row);
   auto result = env->NewObjectArray(
       static_cast<jsize>(kFileFieldCount), callback.objectClass, nullptr);
+  requireAllocation(env, result);
   for (size_t field = 0; field < kFileFieldCount; ++field) {
     DecodedVector child(*base->childAt(field));
     if (child.isNullAt(baseRow)) continue;
     jobject value = scalarToJava(
-        env, callback, child, baseRow, base->childAt(field)->typeKind());
+        env, callback, child, baseRow, base->childAt(field)->typeKind(), costs);
+    checkJni(env);
     env->SetObjectArrayElement(result, static_cast<jsize>(field), value);
+    checkJni(env);
     env->DeleteLocalRef(value);
   }
   return result;
@@ -499,23 +544,25 @@ jobject argumentToJava(
     const CallbackSnapshot& callback,
     const DecodedVector& decoded,
     vector_size_t row,
-    const TypePtr& type) {
+    const TypePtr& type, BatchCosts& costs) {
   if (decoded.isNullAt(row)) return nullptr;
   if (type->kind() == TypeKind::ARRAY) {
-    return arrayToJava(env, decoded, row);
+    return arrayToJava(env, decoded, row, costs);
   }
   if (type->kind() == TypeKind::ROW) {
-    return rowToJava(env, callback, decoded, row);
+    return rowToJava(env, callback, decoded, row, costs);
   }
-  return scalarToJava(env, callback, decoded, row, type->kind());
+  return scalarToJava(env, callback, decoded, row, type->kind(), costs);
 }
 
-std::vector<float> javaVector(JNIEnv* env, jobject result) {
+std::vector<float> javaVector(JNIEnv* env, jobject result, BatchCosts& costs) {
   auto array = static_cast<jfloatArray>(result);
   const auto size = env->GetArrayLength(array);
+  costs.copy(static_cast<uint64_t>(size) * sizeof(jfloat));
   std::vector<float> values(size);
   if (size > 0) {
     env->GetFloatArrayRegion(array, 0, size, values.data());
+    checkJni(env);
   }
   return values;
 }
@@ -523,19 +570,23 @@ std::vector<float> javaVector(JNIEnv* env, jobject result) {
 std::string javaString(
     JNIEnv* env,
     const CallbackSnapshot& callback,
-    jobject result) {
-  jstring charset = env->NewStringUTF("UTF-8");
+    jobject result, BatchCosts& costs) {
+  jstring charset = requireAllocation(env, env->NewStringUTF("UTF-8"));
+  requireClass(env, result, callback.stringClass);
   auto bytes = static_cast<jbyteArray>(env->CallObjectMethod(
       result, callback.stringGetBytes, charset));
   env->DeleteLocalRef(charset);
   if (env->ExceptionCheck()) {
     throw std::runtime_error(consumeJavaException(env));
   }
+  requireAllocation(env, bytes);
   const auto size = env->GetArrayLength(bytes);
+  costs.copy(size);
   std::string value(size, '\0');
   if (size > 0) {
     env->GetByteArrayRegion(
         bytes, 0, size, reinterpret_cast<jbyte*>(value.data()));
+    checkJni(env);
   }
   env->DeleteLocalRef(bytes);
   return value;
@@ -552,7 +603,8 @@ struct FileResult {
 FileResult javaFile(
     JNIEnv* env,
     const CallbackSnapshot& callback,
-    jobject result) {
+    jobject result, BatchCosts& costs) {
+  requireClass(env, result, callback.objectArrayClass);
   auto fields = static_cast<jobjectArray>(result);
   if (env->GetArrayLength(fields) != kFileFieldCount) {
     throw std::invalid_argument("Java FILE result must contain 5 fields");
@@ -566,10 +618,12 @@ FileResult javaFile(
   if (!uri || !mime || !size || !checksum || !createdAt) {
     throw std::invalid_argument("Java FILE result fields must not be null");
   }
-  file.uri = javaString(env, callback, uri);
-  file.mimeType = javaString(env, callback, mime);
+  requireClass(env, size, callback.longClass);
+  requireClass(env, createdAt, callback.longClass);
+  file.uri = javaString(env, callback, uri, costs);
+  file.mimeType = javaString(env, callback, mime, costs);
   file.size = env->CallLongMethod(size, callback.longValue);
-  file.checksum = javaString(env, callback, checksum);
+  file.checksum = javaString(env, callback, checksum, costs);
   file.createdAtMicros = env->CallLongMethod(createdAt, callback.longValue);
   env->DeleteLocalRef(uri);
   env->DeleteLocalRef(mime);
@@ -585,40 +639,48 @@ void setScalarResult(
     jobject value,
     vector_size_t row,
     const TypePtr& type,
-    const VectorPtr& vector) {
+    const VectorPtr& vector, BatchCosts& costs) {
   switch (type->kind()) {
     case TypeKind::BOOLEAN:
+      requireClass(env, value, callback.booleanClass);
       vector->asFlatVector<bool>()->set(
           row, env->CallBooleanMethod(value, callback.booleanValue));
       break;
     case TypeKind::INTEGER:
+      requireClass(env, value, callback.integerClass);
       vector->asFlatVector<int32_t>()->set(
           row, env->CallIntMethod(value, callback.integerValue));
       break;
     case TypeKind::BIGINT:
+      requireClass(env, value, callback.longClass);
       vector->asFlatVector<int64_t>()->set(
           row, env->CallLongMethod(value, callback.longValue));
       break;
     case TypeKind::REAL:
+      requireClass(env, value, callback.floatClass);
       vector->asFlatVector<float>()->set(
           row, env->CallFloatMethod(value, callback.floatValue));
       break;
     case TypeKind::DOUBLE:
+      requireClass(env, value, callback.doubleClass);
       vector->asFlatVector<double>()->set(
           row, env->CallDoubleMethod(value, callback.doubleValue));
       break;
     case TypeKind::VARCHAR: {
-      const auto text = javaString(env, callback, value);
+      const auto text = javaString(env, callback, value, costs);
       vector->asFlatVector<StringView>()->set(row, StringView(text));
       break;
     }
     case TypeKind::VARBINARY: {
+      requireClass(env, value, callback.byteArrayClass);
       auto bytes = static_cast<jbyteArray>(value);
       const auto size = env->GetArrayLength(bytes);
+      costs.copy(size);
       std::string binary(size, '\0');
       if (size > 0) {
         env->GetByteArrayRegion(
             bytes, 0, size, reinterpret_cast<jbyte*>(binary.data()));
+        checkJni(env);
       }
       vector->asFlatVector<StringView>()->set(row, StringView(binary));
       break;
@@ -736,53 +798,75 @@ class JvmScalarFunction final : public exec::VectorFunction {
     if (!callbacks_) {
       throw std::runtime_error("JVM scalar function has no bound callback generation");
     }
+    const auto attachStart = BatchCosts::Clock::now();
     ScopedJniEnv scopedEnv;
     JNIEnv* env = scopedEnv.get();
     if (env->PushLocalFrame(256) < 0) {
+      checkJni(env);
       throw std::runtime_error("Failed to allocate JNI local frame");
     }
     try {
       const auto callback = callbacks_->snapshot(env);
+      BatchCosts costs;
+      costs.prepareNanos = BatchCosts::elapsed(attachStart);
+      const auto decodeStart = BatchCosts::Clock::now();
+      const auto count = rows.countSelected();
+      // Bound object slots independently from byte and vector payloads.
+      if (args.size() > 4096 || static_cast<uint64_t>(count) * (args.size() + 1) > (1ULL << 20)) {
+        throw std::length_error("JVM function batch exceeds its argument slot limit");
+      }
       exec::DecodedArgs decoded(rows, args, context);
       std::vector<vector_size_t> requestedRows;
-      requestedRows.reserve(rows.countSelected());
+      requestedRows.reserve(count);
       rows.applyToSelected([&](vector_size_t row) { requestedRows.push_back(row); });
       const uint32_t expectedVectorDimension = requestedRows.empty()
           ? 0
           : exactVectorDimension(decoded, args, requestedRows.front());
+      costs.decodeNanos = BatchCosts::elapsed(decodeStart);
+
+      // Preparing the JNI envelope is distinct from decoding Velox vectors
+      // and from boxing the selected rows inside it.
+      const auto envelopeStart = BatchCosts::Clock::now();
       const auto& queryConfig = context.execCtx()->queryCtx()->queryConfig();
+      auto callbackContext = queryConfig.get<std::string>(
+          "pangrova.execution_callback_context", "");
       auto batch = env->NewObjectArray(
-          rows.countSelected(), callback.objectArrayClass, nullptr);
-      std::vector<vector_size_t> selectedRows;
-      selectedRows.reserve(rows.countSelected());
+          count, callback.objectArrayClass, nullptr);
+      requireAllocation(env, batch);
+      costs.prepareNanos += BatchCosts::elapsed(envelopeStart);
+      const auto boxStart = BatchCosts::Clock::now();
       jsize batchRow = 0;
       for (vector_size_t row : requestedRows) {
         auto arguments = env->NewObjectArray(
             static_cast<jsize>(args.size()), callback.objectClass, nullptr);
+        requireAllocation(env, arguments);
         for (size_t argument = 0; argument < args.size(); ++argument) {
           jobject value = argumentToJava(
-              env, callback, *decoded.at(argument), row, args[argument]->type());
+              env, callback, *decoded.at(argument), row, args[argument]->type(), costs);
+          checkJni(env);
           if (value) {
             env->SetObjectArrayElement(
                 arguments, static_cast<jsize>(argument), value);
+            checkJni(env);
             env->DeleteLocalRef(value);
           }
         }
         env->SetObjectArrayElement(batch, batchRow++, arguments);
+        checkJni(env);
         env->DeleteLocalRef(arguments);
-        selectedRows.push_back(row);
       }
-      const auto callbackContext = queryConfig.get<std::string>(
-          "pangrova.execution_callback_context", "");
+      costs.boxNanos = BatchCosts::elapsed(boxStart);
+      const auto contextStart = BatchCosts::Clock::now();
       const auto executorHandle = positiveUint64(queryConfig.get<std::string>(
           "pangrova.executor_handle", ""), "executor handle");
       if (executorHandle > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
         throw std::invalid_argument("JVM callback executor handle exceeds int64 range");
       }
+      costs.prepareNanos += BatchCosts::elapsed(contextStart);
       jobjectArray javaResults = nullptr;
       if (batchRow > 0) {
         javaResults = invokeJava(env, callback, batch, JvmCallContext{
-            callbackContext, static_cast<int64_t>(executorHandle)});
+            std::move(callbackContext), static_cast<int64_t>(executorHandle)}, costs);
       }
       if (batchRow > 0 &&
           (!javaResults || env->GetArrayLength(javaResults) != batchRow)) {
@@ -790,9 +874,12 @@ class JvmScalarFunction final : public exec::VectorFunction {
             "JVM scalar function '" + name_ +
             "' returned an invalid batch cardinality");
       }
+      const auto writeStart = BatchCosts::Clock::now();
       writeResults(
-          env, callback, javaResults, selectedRows, rows, context, result,
-          expectedVectorDimension);
+          env, callback, javaResults, requestedRows, rows, context, result,
+          expectedVectorDimension, costs);
+      costs.writeNanos = BatchCosts::elapsed(writeStart);
+      if (batchRow > 0) costs.publish(batchRow);
       env->PopLocalFrame(nullptr);
     } catch (...) {
       env->PopLocalFrame(nullptr);
@@ -824,18 +911,22 @@ class JvmScalarFunction final : public exec::VectorFunction {
       JNIEnv* env,
       const CallbackSnapshot& callback,
       jobjectArray batch,
-      const JvmCallContext& call) const {
+      const JvmCallContext& call, BatchCosts& costs) const {
+    const auto prepareStart = BatchCosts::Clock::now();
     jstring function = newUtf8String(env, callback, name_.data(), name_.size());
     if (call.callback_context.empty() || call.callback_context.size() > 1'048'576) {
       throw std::runtime_error("JVM callback is missing bounded canonical task authority");
     }
     auto authority = env->NewByteArray(static_cast<jsize>(call.callback_context.size()));
-    if (!authority) throw std::runtime_error("Cannot allocate JVM callback authority bytes");
+    requireAllocation(env, authority);
     env->SetByteArrayRegion(authority, 0, static_cast<jsize>(call.callback_context.size()),
         reinterpret_cast<const jbyte*>(call.callback_context.data()));
-    if (env->ExceptionCheck()) throw std::runtime_error("Cannot copy JVM callback authority bytes");
+    checkJni(env);
+    std::array<jlong, 6> measured{};
+    auto output = requireAllocation(env, env->NewLongArray(measured.size()));
+    costs.prepareNanos += BatchCosts::elapsed(prepareStart);
     auto results = static_cast<jobjectArray>(env->CallObjectMethod(
-        callback.callback, callback.evaluateBatch, function, batch, authority));
+        callback.callback, callback.evaluateBatch, function, batch, authority, output));
     if (env->ExceptionCheck()) {
       auto failure = env->ExceptionOccurred();
       env->ExceptionClear();
@@ -873,6 +964,19 @@ class JvmScalarFunction final : public exec::VectorFunction {
           "JVM scalar function '" + name_ + "' failed: " +
           consumeJavaException(env));
     }
+    env->GetLongArrayRegion(output, 0, measured.size(), measured.data());
+    checkJni(env);
+    if (measured[0] < 0 || static_cast<size_t>(measured[0]) >= BatchCosts::prefixes.size() ||
+        std::any_of(measured.begin() + 1, measured.end() - 1, [](auto cost) { return cost < 0; }) ||
+        measured[5] < -1) {
+      throw std::runtime_error("Invalid JVM function batch measurement");
+    }
+    costs.kind = measured[0];
+    costs.wrapNanos = measured[1];
+    costs.invokeNanos = measured[2];
+    costs.normalizeNanos = measured[3];
+    costs.transportNanos = measured[4];
+    costs.allocatedBytes = measured[5];
     return results;
   }
 
@@ -884,15 +988,17 @@ class JvmScalarFunction final : public exec::VectorFunction {
       const SelectivityVector& rows,
       exec::EvalCtx& context,
       VectorPtr& result,
-      uint32_t expectedVectorDimension) const {
+      uint32_t expectedVectorDimension, BatchCosts& costs) const {
     std::vector<bool> nulls(rows.end(), true);
     if (returnType_->kind() == TypeKind::ARRAY) {
       std::vector<std::vector<float>> values(rows.end());
       for (jsize i = 0; i < static_cast<jsize>(selectedRows.size()); ++i) {
         jobject value = env->GetObjectArrayElement(javaResults, i);
+        checkJni(env);
         if (value) {
           nulls[selectedRows[i]] = false;
-          values[selectedRows[i]] = javaVector(env, value);
+          requireClass(env, value, callback.floatArrayClass);
+          values[selectedRows[i]] = javaVector(env, value, costs);
           if (expectedVectorDimension != 0 &&
               values[selectedRows[i]].size() != expectedVectorDimension) {
             throw std::runtime_error(
@@ -912,9 +1018,10 @@ class JvmScalarFunction final : public exec::VectorFunction {
       std::vector<FileResult> files(rows.end());
       for (jsize i = 0; i < static_cast<jsize>(selectedRows.size()); ++i) {
         jobject value = env->GetObjectArrayElement(javaResults, i);
+        checkJni(env);
         if (value) {
           nulls[selectedRows[i]] = false;
-          files[selectedRows[i]] = javaFile(env, callback, value);
+          files[selectedRows[i]] = javaFile(env, callback, value, costs);
           env->DeleteLocalRef(value);
         }
       }
@@ -926,10 +1033,12 @@ class JvmScalarFunction final : public exec::VectorFunction {
     for (jsize i = 0; i < static_cast<jsize>(selectedRows.size()); ++i) {
       const auto row = selectedRows[i];
       jobject value = env->GetObjectArrayElement(javaResults, i);
+      checkJni(env);
       if (!value) {
         local->setNull(row, true);
       } else {
-        setScalarResult(env, callback, value, row, returnType_, local);
+        setScalarResult(env, callback, value, row, returnType_, local, costs);
+        checkJni(env);
         env->DeleteLocalRef(value);
       }
     }

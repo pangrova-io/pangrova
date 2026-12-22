@@ -89,10 +89,10 @@ class PaimonReadPathIntegrationTest {
         catalog = buildCatalog();
         catalog.createDatabase(DATABASE, false);
         testTable = createTableWithData();
-        org.pangrova.connector.paimon.PaimonSplitRegistry registry = new org.pangrova.connector.paimon.PaimonSplitRegistry();
+        PaimonSplitRegistry registry = new PaimonSplitRegistry();
         metadata = new PaimonMetadata(catalog, CATALOG_NAME, registry);
         metadata.beginQuery(QUERY.authority());
-        splitManager = new PaimonSplitManager(catalog, registry);
+        splitManager = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
         pageSourceProvider = new PaimonPageSourceProvider(registry);
     }
 
@@ -274,6 +274,372 @@ class PaimonReadPathIntegrationTest {
         assertThat(row).isNotNull();
         assertThat(row.getRaw("name")).isEqualTo("updated_0");
         assertThat(row.getRaw("amount")).isEqualTo(99.0);
+    }
+
+    @Test
+    void reorderedProjectionReadsOnlySelectedValuesThroughNativePageCodec() {
+        var expected = readAllRows(allColumnHandles()).stream()
+                .map(row -> List.of(row.getRaw("amount"), row.getRaw("name"))).toList();
+        var values = new ArrayList<List<Object>>();
+        var all = allColumnHandles();
+        var projected = List.of(all.get(2), all.get(1));
+        for (ConnectorSplit split : drainSplits()) {
+            var source = pageSourceProvider.createPageSource(
+                    TX, SESSION, split, createTestTableHandle(), projected, NO_FILTER);
+            try {
+                assertThat(source.preferredFormat())
+                        .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.NATIVE);
+                while (!source.isFinished()) {
+                    var next = source.getNextNativePage();
+                    if (next == null) continue;
+                    try (next) {
+                        assertThat(next.getColumnCount()).isEqualTo(2);
+                        var page = org.pangrova.batch.codec.ConnectorBinaryPageCodec.toPage(next);
+                        assertThat(page.columns()).containsExactly("amount", "name");
+                        values.addAll(page.rows().stream()
+                                .map(row -> List.of(row.getRaw("amount"), row.getRaw("name"))).toList());
+                    }
+                }
+            } finally {
+                source.close();
+            }
+        }
+        assertThat(values).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    @Test
+    void emptyProjectionCountsPrimaryKeyMergedRowsWithoutConsumingNativePage() {
+        long count = 0;
+        for (ConnectorSplit split : drainSplits()) {
+            var source = pageSourceProvider.createPageSource(
+                    TX, SESSION, split, createTestTableHandle(), List.of(), NO_FILTER);
+            try {
+                assertThat(source.preferredFormat())
+                        .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+                assertThat(source.getNextNativePage()).isNull();
+                assertThat(source.isFinished()).isFalse();
+                for (Page page : drainSource(source)) {
+                    assertThat(page.columns()).isEmpty();
+                    count += page.getPositionCount();
+                }
+            } finally {
+                source.close();
+            }
+        }
+        assertThat(count).isEqualTo(ROW_COUNT);
+    }
+
+    @Test
+    void selectedHistoricalSchemaProjectsOriginalColumnAfterAdditiveEvolution() throws Exception {
+        var id = Identifier.create(DATABASE, "historical_projection");
+        catalog.createTable(id, Schema.newBuilder()
+                .column("id", DataTypes.BIGINT()).column("label", DataTypes.STRING())
+                .primaryKey("id").option("bucket", "1").build(), false);
+        var table = catalog.getTable(id);
+        var initial = table.newBatchWriteBuilder();
+        try (var writer = initial.newWrite(); var commit = initial.newCommit()) {
+            writer.write(GenericRow.of(7L, BinaryString.fromString("selected-original")));
+            commit.commit(writer.prepareCommit());
+        }
+        catalog.alterTable(id, List.of(org.apache.paimon.schema.SchemaChange.addColumn(
+                "later_field", DataTypes.STRING())), false);
+        var current = (PaimonTableHandle) metadata.getTableHandle(SESSION,
+                new SchemaTableName(DATABASE, "historical_projection"));
+        var binding = metadata.bindRead(SESSION, current.withTimeTravelSnapshot("1"));
+        var handle = binding.handle();
+        var columns = metadata.getColumnHandles(SESSION, handle);
+        assertThat(columns).containsOnlyKeys("id", "label");
+        var splitSource = splitManager.getSplits(TX, SESSION, handle, NO_FILTER, NO_CONSTRAINT);
+        var values = new ArrayList<String>();
+        try {
+            while (!splitSource.isFinished()) {
+                for (ConnectorSplit split : splitSource.getNextBatch(10)) {
+                    var source = pageSourceProvider.createPageSource(
+                            TX, SESSION, split, handle, List.of(columns.get("label")), NO_FILTER);
+                    try {
+                        for (Page page : drainSource(source)) {
+                            assertThat(page.columns()).containsExactly("label");
+                            for (var row : page.rows()) values.add(row.getString("label"));
+                        }
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splitSource.close();
+        }
+        assertThat(values).containsExactly("selected-original");
+    }
+
+    @Test
+    void exactHistoricalTimestampProjectionPreservesMillisecondAndNanosecondValues() throws Exception {
+        var id = Identifier.create(DATABASE, "timestamp_projection");
+        catalog.createTable(id, Schema.newBuilder()
+                .column("id", DataTypes.BIGINT())
+                .column("event_ms", DataTypes.TIMESTAMP(3))
+                .column("event_ns", DataTypes.TIMESTAMP(9))
+                .primaryKey("id").option("bucket", "1").build(), false);
+        var millisecond = java.time.LocalDateTime.of(2026, 12, 9, 1, 2, 3, 987_000_000);
+        var nanosecond = millisecond.withNano(987_654_321);
+        var table = catalog.getTable(id);
+        var initial = table.newBatchWriteBuilder();
+        try (var writer = initial.newWrite(); var commit = initial.newCommit()) {
+            writer.write(GenericRow.of(7L, org.apache.paimon.data.Timestamp.fromLocalDateTime(millisecond),
+                    org.apache.paimon.data.Timestamp.fromLocalDateTime(nanosecond)));
+            commit.commit(writer.prepareCommit());
+        }
+        var latest = catalog.getTable(id).newBatchWriteBuilder();
+        try (var writer = latest.newWrite(); var commit = latest.newCommit()) {
+            writer.write(GenericRow.of(7L, org.apache.paimon.data.Timestamp.fromLocalDateTime(millisecond.plusDays(1)),
+                    org.apache.paimon.data.Timestamp.fromLocalDateTime(nanosecond.plusDays(1))));
+            commit.commit(writer.prepareCommit());
+        }
+        var current = (PaimonTableHandle) metadata.getTableHandle(SESSION,
+                new SchemaTableName(DATABASE, "timestamp_projection"));
+        var bound = metadata.bindRead(SESSION, current.withTimeTravelSnapshot("1"));
+        var columns = metadata.getColumnHandles(SESSION, bound.handle());
+        var splits = splitManager.getSplits(TX, SESSION, bound.handle(), NO_FILTER, NO_CONSTRAINT);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!splits.isFinished()) {
+                for (var split : splits.getNextBatch(8)) {
+                    var source = pageSourceProvider.createPageSource(TX, SESSION, split, bound.handle(),
+                            List.of(columns.get("event_ns"), columns.get("event_ms")), NO_FILTER);
+                    try {
+                        rows.addAll(drainSource(source).stream().flatMap(page -> page.rows().stream()).toList());
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splits.close();
+        }
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getTimestamp("event_ms")).isEqualTo(millisecond);
+            assertThat(row.getTimestamp("event_ns")).isEqualTo(nanosecond);
+        });
+    }
+
+    @Test
+    void sdkNarrowIntegersUseCanonicalNativePage() throws Exception {
+        var bound = scalarProjection("narrow_scalar_projection");
+        var columns = metadata.getColumnHandles(SESSION, bound.handle());
+        var splits = splitManager.getSplits(TX, SESSION, bound.handle(), NO_FILTER, NO_CONSTRAINT);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!splits.isFinished()) {
+                for (var split : splits.getNextBatch(8)) {
+                    var source = pageSourceProvider.createPageSource(TX, SESSION, split, bound.handle(),
+                            List.of(columns.get("tiny"), columns.get("small")), NO_FILTER);
+                    try {
+                        assertThat(source.preferredFormat())
+                                .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.NATIVE);
+                        while (!source.isFinished()) {
+                            var page = source.getNextNativePage();
+                            if (page == null) continue;
+                            try (page) {
+                                rows.addAll(org.pangrova.batch.codec.ConnectorBinaryPageCodec.toPage(page).rows());
+                            }
+                        }
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splits.close();
+        }
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getRaw("tiny")).isEqualTo(-7);
+            assertThat(row.getRaw("small")).isEqualTo(300);
+        });
+    }
+
+    @Test
+    void sdkRichScalarProjectionRetainsValuesInExistingTypedRowRepresentation() throws Exception {
+        var bound = scalarProjection("rich_scalar_projection");
+        var columns = metadata.getColumnHandles(SESSION, bound.handle());
+        var splits = splitManager.getSplits(TX, SESSION, bound.handle(), NO_FILTER, NO_CONSTRAINT);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!splits.isFinished()) {
+                for (var split : splits.getNextBatch(8)) {
+                    var source = pageSourceProvider.createPageSource(TX, SESSION, split, bound.handle(),
+                            List.of(columns.get("weight"), columns.get("amount"), columns.get("bytes"),
+                                    columns.get("event_ns")), NO_FILTER);
+                    try {
+                        assertThat(source.getNextNativePage()).isNull();
+                        assertThat(source.preferredFormat())
+                                .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+                        assertThat(source.isFinished()).isFalse();
+                        rows.addAll(drainSource(source).stream().flatMap(page -> page.rows().stream()).toList());
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splits.close();
+        }
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getRaw("weight")).isEqualTo(1.25f);
+            assertThat(row.getRaw("amount")).isEqualTo(new java.math.BigDecimal("12.34"));
+            assertThat((byte[]) row.getRaw("bytes")).containsExactly((byte) 1, (byte) 2, (byte) 3);
+            assertThat(row.getTimestamp("event_ns")).isEqualTo(
+                    java.time.LocalDateTime.of(2026, 12, 9, 1, 2, 3, 123_456_789));
+        });
+    }
+
+    @Test
+    void sdkNestedRowsArraysAndMapsRetainTypedValues() throws Exception {
+        var id = Identifier.create(DATABASE, "nested_projection");
+        var detailType = DataTypes.ROW(DataTypes.FIELD(20, "label", DataTypes.STRING()),
+                DataTypes.FIELD(21, "payload", DataTypes.BYTES()));
+        var itemType = DataTypes.ROW(DataTypes.FIELD(22, "name", DataTypes.STRING()),
+                DataTypes.FIELD(23, "score", DataTypes.SMALLINT()));
+        catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                .column("detail", detailType).column("items", DataTypes.ARRAY(itemType))
+                .column("media", DataTypes.MAP(DataTypes.STRING(), DataTypes.BYTES()))
+                .primaryKey("id").option("bucket", "1").build(), false);
+        var table = catalog.getTable(id);
+        var converter = new org.pangrova.connector.paimon.write.PaimonRowConverter(table.rowType());
+        var initial = table.newBatchWriteBuilder();
+        try (var writer = initial.newWrite(); var commit = initial.newCommit()) {
+            var media = new java.util.LinkedHashMap<String, byte[]>();
+            media.put("depth", new byte[]{4, 5});
+            media.put("missing", null);
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 7L)
+                    .put("detail", new org.pangrova.types.value.ColumnValue.RowValue(
+                            List.of("rgb", new byte[]{1, 2, 3})))
+                    .putRaw("items", java.util.Arrays.asList(List.of("frame", 42), null))
+                    .putRaw("media", media).build()));
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 9L).build()));
+            commit.commit(writer.prepareCommit());
+        }
+        var bound = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new SchemaTableName(DATABASE, id.getObjectName())));
+        var columns = metadata.getColumnHandles(SESSION, bound.handle());
+        var splits = splitManager.getSplits(TX, SESSION, bound.handle(), NO_FILTER, NO_CONSTRAINT);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!splits.isFinished()) {
+                for (var split : splits.getNextBatch(8)) {
+                    var source = pageSourceProvider.createPageSource(TX, SESSION, split, bound.handle(),
+                            List.of(columns.get("media"), columns.get("detail"), columns.get("items"),
+                                    columns.get("id")), NO_FILTER);
+                    try {
+                        assertThat(source.preferredFormat())
+                                .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+                        assertThat(source.getNextNativePage()).isNull();
+                        rows.addAll(drainSource(source).stream().flatMap(page -> page.rows().stream()).toList());
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splits.close();
+        }
+        rows.sort(java.util.Comparator.comparingLong(row -> row.getLong("id")));
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0).getLong("id")).isEqualTo(7L);
+        var detail = (org.pangrova.types.value.ColumnValue.RowValue) rows.get(0).get("detail");
+        assertThat(detail.fields().get(0)).isEqualTo("rgb");
+        assertThat((byte[]) detail.fields().get(1)).containsExactly((byte) 1, (byte) 2, (byte) 3);
+        var items = (org.pangrova.types.value.ColumnValue.ArrayValue) rows.get(0).get("items");
+        assertThat(items.elements()).isEqualTo(java.util.Arrays.asList(List.of("frame", 42), null));
+        var media = (org.pangrova.types.value.ColumnValue.MapValue) rows.get(0).get("media");
+        assertThat(media.entries()).hasSize(2);
+        assertThat((byte[]) media.entries().get("depth")).containsExactly((byte) 4, (byte) 5);
+        assertThat(media.entries().containsKey("missing")).isTrue();
+        assertThat(media.entries().get("missing")).isNull();
+        assertThat(rows.get(1).getLong("id")).isEqualTo(9L);
+        assertThat(rows.get(1).getRaw("detail")).isNull();
+        assertThat(rows.get(1).getRaw("items")).isNull();
+        assertThat(rows.get(1).getRaw("media")).isNull();
+    }
+
+    @Test
+    void sdkDateProjectionUsesCanonicalLocalDateAcrossEpochAndNulls() throws Exception {
+        var beforeEpoch = java.time.LocalDate.of(1969, 12, 31);
+        var afterEpoch = java.time.LocalDate.of(2026, 12, 9);
+        var rows = readTemporalRows("date_projection", "day", DataTypes.DATE(), beforeEpoch, afterEpoch);
+        assertThat(rows.get(0).getDate("day")).isEqualTo(beforeEpoch);
+        assertThat(rows.get(1).getDate("day")).isEqualTo(afterEpoch);
+        assertThat(rows.get(2).getRaw("day")).isNull();
+    }
+
+    @Test
+    void sdkTimeProjectionUsesCanonicalLocalTimeAtProviderPrecision() throws Exception {
+        var midnight = java.time.LocalTime.MIDNIGHT;
+        var late = java.time.LocalTime.of(23, 59, 59, 123_000_000);
+        var rows = readTemporalRows("time_projection", "event_time", DataTypes.TIME(3), midnight, late);
+        assertThat(rows.get(0).getTime("event_time")).isEqualTo(midnight);
+        assertThat(rows.get(1).getTime("event_time")).isEqualTo(late);
+        assertThat(rows.get(2).getRaw("event_time")).isNull();
+    }
+
+    private List<TypedRow> readTemporalRows(String name, String field, org.apache.paimon.types.DataType type,
+            Object first, Object second) throws Exception {
+        var id = Identifier.create(DATABASE, name);
+        catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                .column(field, type).primaryKey("id").option("bucket", "1").build(), false);
+        var table = catalog.getTable(id);
+        var converter = new org.pangrova.connector.paimon.write.PaimonRowConverter(table.rowType());
+        var initial = table.newBatchWriteBuilder();
+        try (var writer = initial.newWrite(); var commit = initial.newCommit()) {
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 1L).putRaw(field, first).build()));
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 2L).putRaw(field, second).build()));
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 3L).build()));
+            commit.commit(writer.prepareCommit());
+        }
+        var bound = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new SchemaTableName(DATABASE, id.getObjectName())));
+        var columns = metadata.getColumnHandles(SESSION, bound.handle());
+        var splits = splitManager.getSplits(TX, SESSION, bound.handle(), NO_FILTER, NO_CONSTRAINT);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!splits.isFinished()) {
+                for (var split : splits.getNextBatch(8)) {
+                    var source = pageSourceProvider.createPageSource(TX, SESSION, split, bound.handle(),
+                            List.of(columns.get(field), columns.get("id")), NO_FILTER);
+                    try {
+                        assertThat(source.preferredFormat())
+                                .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+                        assertThat(source.getNextNativePage()).isNull();
+                        rows.addAll(drainSource(source).stream().flatMap(page -> page.rows().stream()).toList());
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splits.close();
+        }
+        rows.sort(java.util.Comparator.comparingLong(row -> row.getLong("id")));
+        assertThat(rows).hasSize(3);
+        return List.copyOf(rows);
+    }
+
+    private static org.pangrova.connector.api.metadata.table.ConnectorReadSelection scalarProjection(String name)
+            throws Exception {
+        var id = Identifier.create(DATABASE, name);
+        catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                .column("tiny", DataTypes.TINYINT()).column("small", DataTypes.SMALLINT())
+                .column("weight", DataTypes.FLOAT()).column("amount", DataTypes.DECIMAL(10, 2))
+                .column("bytes", DataTypes.BYTES()).column("event_ns", DataTypes.TIMESTAMP(9))
+                .primaryKey("id").option("bucket", "1").build(), false);
+        var initial = catalog.getTable(id).newBatchWriteBuilder();
+        try (var writer = initial.newWrite(); var commit = initial.newCommit()) {
+            writer.write(GenericRow.of(7L, (byte) -7, (short) 300, 1.25f,
+                    org.apache.paimon.data.Decimal.fromBigDecimal(new java.math.BigDecimal("12.34"), 10, 2),
+                    new byte[]{1, 2, 3}, org.apache.paimon.data.Timestamp.fromLocalDateTime(
+                            java.time.LocalDateTime.of(2026, 12, 9, 1, 2, 3, 123_456_789))));
+            commit.commit(writer.prepareCommit());
+        }
+        return metadata.bindRead(SESSION, metadata.getTableHandle(SESSION, new SchemaTableName(DATABASE, name)));
     }
 
     @Test

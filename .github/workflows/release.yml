@@ -10,10 +10,16 @@ on:
         description: Tag-shaped name for assembly verification (does not publish)
         required: true
         type: string
+      isolated_connectors:
+        description: Stage all supported connectors as isolated plugins and replay their SDK probes (candidate only)
+        required: false
+        type: boolean
+        default: false
 
 env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_tag || github.ref_name }}
   RELEASE_CANDIDATE: ${{ github.event_name == 'workflow_dispatch' }}
+  RELEASE_ISOLATED_CONNECTORS: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_connectors }}
   MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
 
 jobs:
@@ -24,6 +30,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -77,6 +85,8 @@ jobs:
             classifier: osx-aarch_64
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6
@@ -106,10 +116,6 @@ jobs:
           path: validated-bundle
           digest-mismatch: error
 
-      - name: Set up QEMU for the Linux production build
-        if: runner.os == 'Linux'
-        uses: docker/setup-qemu-action@v4
-
       - name: Set up Buildx for the Linux production build
         if: runner.os == 'Linux'
         uses: docker/setup-buildx-action@v4
@@ -119,6 +125,10 @@ jobs:
         env:
           DOCKER_PLATFORM: ${{ matrix.platform.docker-platform }}
         run: |
+          case "$RUNNER_ARCH/$DOCKER_PLATFORM" in
+            X64/linux/amd64|ARM64/linux/arm64) ;;
+            *) echo "::error::Expected a native Linux runner for $DOCKER_PLATFORM, got $RUNNER_ARCH"; exit 1 ;;
+          esac
           # The pinned Dockerfile enables PANGROVA_PRODUCTION_BUILD and runs
           # package-native-lib.sh --production (architecture and ABI checks).
           docker buildx build -f deploy/docker/Dockerfile.native-build \
@@ -175,6 +185,7 @@ jobs:
           set -euo pipefail
           mode=()
           if [[ "$RELEASE_CANDIDATE" == true ]]; then mode=(--candidate); fi
+          if [[ "$RELEASE_ISOLATED_CONNECTORS" == true ]]; then mode+=(--all-isolated-connectors); fi
           python3 deploy/release/package-release.py assemble --project . "${mode[@]}" \
             --source "$GITHUB_SHA" --tag "$RELEASE_TAG" --classifier "$CLASSIFIER" \
             --native-dir validated-native --bundle-dir validated-bundle \
@@ -198,6 +209,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up packaging Python
         uses: actions/setup-python@v7
@@ -216,6 +229,7 @@ jobs:
           set -euo pipefail
           mode=()
           if [[ "$RELEASE_CANDIDATE" == true ]]; then mode=(--candidate); fi
+          if [[ "$RELEASE_ISOLATED_CONNECTORS" == true ]]; then mode+=(--all-isolated-connectors); fi
           python3 deploy/release/package-release.py collect --project . "${mode[@]}" \
             --artifact-root artifacts --output release-assets \
             --source "$GITHUB_SHA" --tag "$RELEASE_TAG" --run-id "$GITHUB_RUN_ID" \

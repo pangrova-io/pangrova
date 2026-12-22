@@ -1,5 +1,7 @@
 package org.pangrova.persistence.materialization.postgresql;
 
+import org.pangrova.materialization.api.domain.ReaderPin;
+import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldOutcome;
 import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.pangrova.connector.api.materialization.SourceRef;
@@ -67,14 +69,42 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
                 if (!existing.orElseThrow().reservation().equals(reservation)) throw conflict();
                 return RetainedReadHoldOutcome.REPLAYED;
             }
-            try (var insert = connection.prepareStatement(INSERT)) {
-                for (var selection : reservation.selections()) {
-                    bind(insert, reservation.scope(), selection);
-                    if (insert.executeUpdate() != 1) throw conflict();
-                }
-            }
+            insert(connection, reservation);
             return RetainedReadHoldOutcome.RESERVED;
         });
+    }
+
+    @Override
+    public MaterializationRetainedReadHolds reserveInterval(MaterializationRetainedReadHolds requested,
+            ReaderPin reader) {
+        var scope = requested.scope();
+        var base = scope.base().orElseThrow();
+        if (!reader.generation().equals(base.generation()) || !ReaderId.refreshAttempt(scope.attempt()).equals(
+                reader.reader()) || !reader.owner().equals("materialization-attempt:" + scope.attempt().value())) {
+            throw new IllegalArgumentException("Interval reader differs from its original generation or attempt");
+        }
+        return sql.inTransaction("reserve original interval with reader", connection -> {
+            lockScope(connection, scope);
+            var existing = read(connection, scope.attempt());
+            if (existing.isPresent()) {
+                var original = existing.orElseThrow().reservation();
+                if (!requested.sameObservedInterval(original)) throw conflict();
+                return original;
+            }
+            JdbcMaterializationReaderPins.pinIntervalReader(connection, reader);
+            insert(connection, requested);
+            return read(connection, scope.attempt()).orElseThrow().reservation();
+        });
+    }
+
+    private static void insert(Connection connection, MaterializationRetainedReadHolds reservation)
+            throws SQLException {
+        try (var insert = connection.prepareStatement(INSERT)) {
+            for (var selection : reservation.selections()) {
+                bind(insert, reservation.scope(), selection);
+                if (insert.executeUpdate() != 1) throw conflict();
+            }
+        }
     }
 
     @Override

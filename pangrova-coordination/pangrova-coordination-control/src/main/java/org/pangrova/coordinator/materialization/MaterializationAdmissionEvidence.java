@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.materialization.AffectedKeyMembership;
@@ -12,6 +13,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
@@ -31,6 +33,7 @@ import org.pangrova.materialization.api.domain.RefreshPlan;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
@@ -141,7 +144,7 @@ final class MaterializationAdmissionEvidence {
             }
             requireRolePin(source, RetainedReadRole.TARGET, source.target());
         } else {
-            requirePin(attempt, source.target());
+            requirePin(attempt, source.target(), source.provider());
         }
     }
 
@@ -158,7 +161,10 @@ final class MaterializationAdmissionEvidence {
         }
         var previous = source.base().orElseThrow();
         return switch (plan.kind()) {
-            case INCREMENTAL_AFFECTED_KEY -> qualifyAffected(attempt, plan, source, target, previous, reads);
+            case INCREMENTAL_AFFECTED_KEY -> qualifyAffected(attempt, plan, source, target, previous, reads,
+                    ChangeSetMode.AFFECTED_KEY);
+            case INCREMENTAL_CDC -> qualifyAffected(attempt, plan, source, target, previous, reads,
+                    ChangeSetMode.CDC);
             case INCREMENTAL_PARTITION_REPLACE -> qualifyInterval(attempt, plan, source, target, previous, reads,
                     ChangeSetMode.PARTITION_REPLACE);
             case INCREMENTAL_APPEND_ONLY -> qualifyInterval(attempt, plan, source, target, previous, reads,
@@ -168,16 +174,17 @@ final class MaterializationAdmissionEvidence {
     }
 
     private static QualifiedChanges qualifyAffected(RefreshAttempt attempt, RefreshPlan plan, RetainedInput source,
-            SourceRef target, BaseRead previous, Map<String, Member> reads) {
-        var change = requireChange(attempt, plan, source, target, previous, ChangeSetMode.AFFECTED_KEY);
-        requirePin(attempt, previous.before());
+            SourceRef target, BaseRead previous, Map<String, Member> reads, ChangeSetMode mode) {
+        var change = requireChange(attempt, plan, source, target, previous, mode);
+        requirePin(attempt, previous.before(), source.provider());
         var keys = change.affectedKeys().orElseThrow();
-        String digest = keys.fingerprint(target, source.target().tenant(), change.fromSnapshot(), change.toSnapshot());
+        String digest = keys.fingerprint(mode, target, source.target().tenant(),
+                change.fromSnapshot(), change.toSnapshot());
         var proof = source.provider().verify(previous.before(), source.target(), change);
-        if (!Sha256Digests.equalSha256(digest, change.planFingerprint()) || !proof.complete()
-                || !Sha256Digests.equalSha256(AffectedKeyMembership.verificationFingerprint(digest),
+        if (!proof.complete() || proof.mode() != mode || !Sha256Digests.equalSha256(digest, change.planFingerprint())
+                || !Sha256Digests.equalSha256(AffectedKeyMembership.verificationFingerprint(mode, digest),
                         proof.proofFingerprint())) {
-            throw new IllegalArgumentException("Affected-key membership changed before admission");
+            throw new IllegalArgumentException("Grouping membership changed before admission");
         }
         if (keys.keys().isEmpty()) reads.clear();
         return new QualifiedChanges(Optional.of(digest), Optional.empty(),
@@ -256,12 +263,40 @@ final class MaterializationAdmissionEvidence {
         });
     }
 
-    private static void requirePin(RefreshAttempt attempt, PinnedSource pin) {
+    private static void requirePin(RefreshAttempt attempt, PinnedSource pin, SourceProvider provider) {
         if (!attempt.object().tenant().value().equals(pin.tenant())
                 || !attempt.id().value().toString().equals(pin.pinOwner())
-                || !"iceberg".equals(pin.source().connectorId())) {
-            throw new IllegalArgumentException("Admission requires this attempt's exact retained Iceberg source");
+                || !MaterializationSourceReadAdmission.supportsOriginalReadContract(pin.source(), provider)) {
+            throw new IllegalArgumentException("Admission requires this attempt's exact qualified retained source");
         }
+    }
+
+    /** Reopens the original published version through the connector SPI; the held read must resolve to that base. */
+    static MaterializationPlanAdmission.BaseEvidence reopenPublishedBase(NativeMaterializationCommits commits,
+            CatalogRegistry registry, QuerySession query, Generation generation) {
+        var origin = commits.publishedBase(generation).orElseThrow(() ->
+                new IllegalArgumentException("Incremental base lacks its original admitted publication"));
+        var table = generation.physicalTable();
+        var tenant = generation.object().tenant().value();
+        var deployment = RetainedCatalogDeployment.open(registry, table.catalog(), tenant)
+                .requireExpected(origin.identity().catalogSha256());
+        var session = SessionContextConverter.toConnectorSession(query, table.catalog(), table.schema());
+        var connector = registry.metadataForQuery(table.catalog(), session);
+        var name = new SchemaTableName(table.schema(), table.table());
+        var handle = connector.getPhysicalTableHandle(session, name)
+                .withTimeTravelSnapshot(Long.toString(origin.publishedSnapshot()));
+        var selected = connector.bindRead(session, handle);
+        var live = connector.getTableIdentity(session, selected.handle()).orElseThrow();
+        var exact = selected.schemaIdentity().orElseThrow().tableIdentity();
+        // Catalog/UUID/location prove it is still the same table. Only the selected snapshot owns its schema.
+        if (!live.format().equals(exact.format()) || !live.formatTableUuid().equals(exact.formatTableUuid())
+                || !live.location().equals(exact.location()) || selected.snapshotId().orElseThrow()
+                        != origin.publishedSnapshot()
+                || !origin.identity().equals(physical(deployment.fingerprint(), exact))) {
+            throw new IllegalArgumentException("Held physical base differs from its original admitted publication");
+        }
+        deployment.verifyCurrent();
+        return origin;
     }
 
     private static MaterializationPlanAdmission.BaseEvidence appendBase(RefreshAttempt attempt, RetainedInput source,
@@ -269,7 +304,7 @@ final class MaterializationAdmissionEvidence {
         if (source.roleHolds().isPresent()) {
             requireRolePin(source, RetainedReadRole.BASE_PHYSICAL, base.physical());
         } else {
-            requirePin(attempt, base.physical());
+            requirePin(attempt, base.physical(), source.provider());
         }
         var table = base.generation().physicalTable();
         var pinned = base.physical().source();
@@ -328,7 +363,7 @@ final class MaterializationAdmissionEvidence {
     }
 
     static MaterializationPlanAdmission.PhysicalIdentity physical(String catalog, TableIdentity identity) {
-        if (!"ICEBERG".equals(identity.format())) {
+        if (!ConnectorFormat.ICEBERG.formatName().equals(identity.format())) {
             throw new IllegalArgumentException("Unsupported output format identity");
         }
         return new MaterializationPlanAdmission.PhysicalIdentity(catalog, UUID.fromString(identity.formatTableUuid()),

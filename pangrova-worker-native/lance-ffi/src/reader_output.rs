@@ -6,6 +6,7 @@ use arrow_schema::ffi::FFI_ArrowSchema;
 pub(crate) const MAX_BATCH_ROWS: u64 = 1_048_576;
 const DEFAULT_BATCH_ROWS: usize = 8192;
 pub(crate) const ROW_POSITION: &str = "$pangrova$row_position";
+pub(crate) const STABLE_ROW_ID: &str = "$pangrova$stable_row_id";
 
 pub(crate) type ExportedBatch = (ffi::FFI_ArrowArray, FFI_ArrowSchema);
 

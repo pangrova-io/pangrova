@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -9,6 +10,22 @@
 namespace pangrova::resource {
 
 enum class ArtifactObjectProvider { S3, OSS };
+
+// Transport selection only: this helper never grants a provider or an
+// artifact operation. The existing scoped owner remains authoritative.
+inline std::optional<ArtifactObjectProvider> artifactObjectProviderForUri(std::string_view uri) noexcept {
+  if (uri.starts_with("s3://")) return ArtifactObjectProvider::S3;
+  if (uri.starts_with("oss://")) return ArtifactObjectProvider::OSS;
+  return std::nullopt;
+}
+
+inline std::string_view artifactObjectProviderScheme(ArtifactObjectProvider provider) {
+  switch (provider) {
+    case ArtifactObjectProvider::S3: return "s3://";
+    case ArtifactObjectProvider::OSS: return "oss://";
+  }
+  throw std::invalid_argument("Unknown artifact object provider");
+}
 
 // Immutable original provider observation. This typed identity carries no
 // storage admission: a scoped backend independently owns deployment, tenant,
@@ -19,13 +36,12 @@ class ArtifactObjectRevision final {
       uint64_t size, std::string sha256)
       : provider_(provider), uri_(std::move(uri)), version_(std::move(version)),
         size_(size), sha256_(std::move(sha256)) {
-    std::string_view scheme;
-    switch (provider_) {
-      case ArtifactObjectProvider::S3: scheme = "s3://"; break;
-      case ArtifactObjectProvider::OSS: scheme = "oss://"; break;
-      default: throw std::invalid_argument("Unknown artifact object provider");
-    }
-    if (!uri_.starts_with(scheme) || uri_.size() <= scheme.size()
+    const auto scheme = artifactObjectProviderScheme(provider_);
+    const auto object = std::string_view(uri_).starts_with(scheme)
+        ? std::string_view(uri_).substr(scheme.size()) : std::string_view{};
+    const auto separator = object.find('/');
+    if (!uri_.starts_with(scheme) || separator == std::string_view::npos
+        || separator == 0 || separator == object.size() - 1
         || version_.empty() || version_ == "null" || version_.size() > 1024
         || size_ == 0 || sha256_.size() != 32) {
       throw std::invalid_argument("Incomplete versioned artifact object identity");

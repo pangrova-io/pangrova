@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
-import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+import org.pangrova.metadata.testinfra.VersionedIndexReportFixture;
+import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.NativeOutputAbsence;
 
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.connector.api.enums.CommitEventType;
@@ -13,6 +14,7 @@ import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
+import org.pangrova.coordinator.indexing.ddl.NativeIndexOutputFixture;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.output.GenerationOutput;
@@ -72,13 +74,17 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
     static QuerySession actor() {
         return new QuerySession("native-maintenance-subject", Map.of(),
                 new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     record OriginalPublication(String jobId,
             org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest active,
             org.pangrova.persistence.generation.api.job.SnapshotPinIntent pin) {}
 
+    private final VersionedIndexReportFixture reports;
     final DataSource db;
     final CatalogRegistry registry;
     final JdbcIndexMetadataStore indexes;
@@ -110,11 +116,11 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
                 CatalogState.ACTIVE, Map.of(), "", Set.of(TENANT)));
         accessors = new ConnectorAccessorResolver(registry);
         coordinator = NativeIndexCoverageLifecycleIntegrationTest.buildCoordinator();
-        service = new DurableIndexBuildService(jobs, indexes, registry, directory.toUri().toString(), session -> {
+        service = new DurableIndexBuildService(jobs, indexes, registry, NativeIndexOutputFixture.ROOT, session -> {
             var actual = accessors.forSession(session).resolveSnapshotPinProvider();
-            return (org.pangrova.connector.api.index.SnapshotPinProvider) Proxy.newProxyInstance(
-                    org.pangrova.connector.api.index.SnapshotPinProvider.class.getClassLoader(),
-                    new Class<?>[] {org.pangrova.connector.api.index.SnapshotPinProvider.class},
+            return (org.pangrova.connector.api.metadata.SnapshotPinProvider) Proxy.newProxyInstance(
+                    org.pangrova.connector.api.metadata.SnapshotPinProvider.class.getClassLoader(),
+                    new Class<?>[] {org.pangrova.connector.api.metadata.SnapshotPinProvider.class},
                     (proxy, method, arguments) -> {
                         try {
                             var result = method.invoke(actual, arguments);
@@ -127,10 +133,11 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
                             throw failure.getCause();
                         }
                     });
-        });
+        }, NativeIndexOutputFixture::admit);
         config = new IndexingConfig(directory.toString(), false, null,
                 new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, autoRebuild, 2), null));
         checker = checker(autoRebuild, "native-maintenance");
+        reports = new VersionedIndexReportFixture(directory);
     }
 
     IndexConsistencyChecker checker(boolean autoRebuild, String leader) {
@@ -272,6 +279,27 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
         assertThat(jobs.findSnapshotPinForJob(TENANT, original.jobId())).contains(oldPin);
     }
 
+    void reclaimRetiredOutputs(OriginalPublication original, Instant cutoff) {
+        Instant now = cutoff.plus(Duration.ofHours(2));
+        assertThat(jobs.claimSnapshotPinCleanup(TENANT, original.pin().pinOwner(), cutoff, cutoff, now)).isEmpty();
+        var publication = indexes.pollNativeRetiredPublications(TENANT, cutoff, 1).get(0);
+        assertThat(publication.jobId()).isEqualTo(original.jobId());
+        assertThat(publication.pinOwner()).isEqualTo(original.pin().pinOwner());
+        indexes.withIndexLifecycleLock(INDEX, () -> {
+            Runnable current = () -> assertThat(jobs.findSnapshotPinForJob(TENANT, original.jobId())
+                    .orElseThrow().state()).isEqualTo(SnapshotPinState.PINNED);
+            assertThat(indexes.reserveNativeRetirementAttempt(publication, current)).isTrue();
+            assertThat(indexes.sealNativeRetirement(publication, cutoff, current)).isFalse();
+            var outputs = indexes.readPendingNativeOutputs(publication, 4, current).orElseThrow();
+            assertThat(outputs).hasSize(3);
+            var observations = outputs.stream().map(output -> new NativeOutputAbsence(publication, output,
+                    reports.reclaim(output.revision(), output.checksumSha256()))).toList();
+            assertThat(indexes.recordNativeOutputAbsence(publication, 4, observations, cutoff, current)).isTrue();
+            assertThat(indexes.readPendingNativeOutputs(publication, 4, current).orElseThrow()).isEmpty();
+            assertThat(indexes.sealNativeRetirement(publication, cutoff, current)).isTrue();
+        });
+    }
+
     void ageUnboundIntent(String owner) throws Exception {
         var old = java.time.OffsetDateTime.ofInstant(Instant.now().minus(Duration.ofHours(2)),
                 java.time.ZoneOffset.UTC);
@@ -309,7 +337,7 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
             // and durable owner are real, test object reports do not claim Native IO.
             var canonical = lease.splits().get(0);
             String sourceId = canonical.dataObjectId();
-            assertThat(jobs.completePage(GenerationArtifactReportFixture.completion(job, lease, List.of(
+            assertThat(jobs.completePage(reports.publish(job, lease, List.of(
                             fixtureOutput(job.stagingUri(), sourceId, "HNSW_GRAPH", 0),
                             fixtureOutput(job.stagingUri(), sourceId, "RAW_VECTORS", 1),
                             fixtureOutput(job.stagingUri(), sourceId, "ROW_LOCATORS", 2)),
@@ -330,7 +358,7 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
 
     @Override public void close() {
         org.pangrova.common.lifecycle.ResourceCloser.closeAll(null, checker::close, coordinator::close,
-                service::close, registry::shutdown);
+                service::close, registry::shutdown, reports::close);
     }
 
 }

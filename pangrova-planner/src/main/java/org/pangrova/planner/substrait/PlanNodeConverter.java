@@ -6,6 +6,7 @@ import org.pangrova.planner.exception.SubstraitConversionException;
 import org.pangrova.planner.metadata.PlanTable;
 import org.pangrova.planner.exchange.ExchangeInputLeafDetail;
 import org.pangrova.planner.extension.GenerateSeriesRelDetail;
+import org.pangrova.planner.extension.LateralGenerateSeriesRelDetail;
 
 import io.substrait.expression.Expression;
 import io.substrait.expression.ExpressionCreator;
@@ -15,6 +16,7 @@ import io.substrait.extension.ExtensionCollector;
 import io.substrait.relation.ImmutableFetch;
 import io.substrait.relation.ImmutableFilter;
 import io.substrait.relation.ExtensionLeaf;
+import io.substrait.relation.ExtensionSingle;
 import io.substrait.relation.ImmutableJoin;
 import io.substrait.relation.ImmutableNamedScan;
 import io.substrait.relation.ImmutableProject;
@@ -61,6 +63,8 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexCorrelVariable;
+import org.apache.calcite.rex.RexFieldAccess;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
@@ -143,7 +147,9 @@ public final class PlanNodeConverter {
                 Map.entry(LogicalTableFunctionScan.class,
                         n -> visitTableFunction((LogicalTableFunctionScan) n)),
                 Map.entry(LogicalSort.class, n -> visitSort((LogicalSort) n)),
-                Map.entry(LogicalJoin.class, n -> visitJoin((LogicalJoin) n)),
+                Map.entry(LogicalJoin.class, n -> visitJoin((LogicalJoin) n, singleMatchJoins.remove(n))),
+                Map.entry(MergeMutationLowering.SingleMatch.class,
+                        n -> visitJoin((LogicalJoin) n.getInput(0), true)),
                 Map.entry(PangrovaSortMergeJoin.class,
                         n -> physicalJoinConverter.visitMergeJoin((PangrovaSortMergeJoin) n)),
                 Map.entry(PangrovaHashJoin.class, n -> physicalJoinConverter.visitHashJoin((PangrovaHashJoin) n)),
@@ -162,7 +168,7 @@ public final class PlanNodeConverter {
                 Map.entry(LogicalIntersect.class, n -> setConverter.visitIntersect((LogicalIntersect) n, this::visit)),
                 Map.entry(LogicalMinus.class, n -> setConverter.visitMinus((LogicalMinus) n, this::visit)),
                 Map.entry(LogicalWindow.class, n -> visitWindow((LogicalWindow) n)),
-                Map.entry(LogicalCorrelate.class, n -> correlateConverter.convert((LogicalCorrelate) n)),
+                Map.entry(LogicalCorrelate.class, n -> visitCorrelate((LogicalCorrelate) n)),
                 Map.entry(Uncollect.class, n -> unnestConverter.convert((Uncollect) n)),
                 Map.entry(LogicalTableModify.class, n -> dmlConverter.convert((LogicalTableModify) n)),
                 Map.entry(PangrovaExchange.class, n -> physicalJoinConverter.visitExchange((PangrovaExchange) n)));
@@ -285,25 +291,62 @@ public final class PlanNodeConverter {
                 .initialSchema(ns).build();
     }
 
-    private Rel visitTableFunction(LogicalTableFunctionScan scan) {
-        if (!scan.getInputs().isEmpty() || !(scan.getCall() instanceof RexCall call)
-                || !call.getOperator().getName().equalsIgnoreCase("GENERATE_SERIES")) {
-            throw unsupported("TableFunctionScan: " + scan.getCall());
+    private Rel visitCorrelate(LogicalCorrelate correlate) {
+        var series = GenerateSeriesRelDetail.invocation(correlate.getRight());
+        if (series.isEmpty()) {
+            return correlateConverter.convert(correlate);
         }
-        List<Long> arguments = call.getOperands().stream().map(argument -> {
-            if (!(argument instanceof RexLiteral literal)) {
-                throw unsupported("GENERATE_SERIES requires constant integer arguments");
+        if (correlate.getJoinType() != JoinRelType.INNER) {
+            throw unsupported("GENERATE_SERIES requires CROSS JOIN LATERAL");
+        }
+        Rel input = visit(correlate.getLeft());
+        var fields = input.getRecordType().fields();
+        List<Expression> arguments = new java.util.ArrayList<>();
+        for (RexNode argument : series.orElseThrow().getOperands()) {
+            if (argument instanceof RexLiteral) {
+                long value = seriesLiteral(argument);
+                if (arguments.size() == 2 && value == 0) {
+                    throw new IllegalArgumentException("GENERATE_SERIES: step must not be zero");
+                }
+                arguments.add(ExpressionCreator.i64(false, value));
+            } else if (argument instanceof RexFieldAccess field
+                    && field.getReferenceExpr() instanceof RexCorrelVariable variable
+                    && variable.id.equals(correlate.getCorrelationId())
+                    && correlate.getRequiredColumns().get(field.getField().getIndex())) {
+                int index = field.getField().getIndex();
+                var type = fields.get(index);
+                if (!(type instanceof io.substrait.type.Type.I32 || type instanceof io.substrait.type.Type.I64)) {
+                    throw unsupported("GENERATE_SERIES fields must be INTEGER or BIGINT");
+                }
+                arguments.add(FieldReference.newRootStructReference(index, type));
+            } else {
+                throw unsupported("GENERATE_SERIES requires integer literals or direct lateral input fields");
             }
-            var value = literal.getValueAs(java.math.BigDecimal.class);
-            if (value == null) {
-                throw unsupported("GENERATE_SERIES requires non-NULL integer arguments");
-            }
-            try {
-                return value.longValueExact();
-            } catch (ArithmeticException e) {
-                throw unsupported("GENERATE_SERIES argument exceeds BIGINT range");
-            }
-        }).toList();
+        }
+        var detail = new LateralGenerateSeriesRelDetail("generate_series_" + nextGenerateSeriesId++, arguments,
+                buildNamedStruct(correlate.getRowType()));
+        return ExtensionSingle.from(detail, input).build();
+    }
+
+    private long seriesLiteral(RexNode argument) {
+        if (!(argument instanceof RexLiteral literal)) {
+            throw unsupported("GENERATE_SERIES requires constant integer arguments");
+        }
+        var value = literal.getValueAs(java.math.BigDecimal.class);
+        if (value == null) {
+            throw unsupported("GENERATE_SERIES requires non-NULL integer arguments");
+        }
+        try {
+            return value.longValueExact();
+        } catch (ArithmeticException e) {
+            throw unsupported("GENERATE_SERIES argument exceeds BIGINT range");
+        }
+    }
+
+    private Rel visitTableFunction(LogicalTableFunctionScan scan) {
+        var call = GenerateSeriesRelDetail.invocation(scan)
+                .orElseThrow(() -> unsupported("TableFunctionScan: " + scan.getCall()));
+        List<Long> arguments = call.getOperands().stream().map(this::seriesLiteral).toList();
         var detail = new GenerateSeriesRelDetail("generate_series_" + nextGenerateSeriesId++, arguments,
                 buildNamedStruct(scan.getRowType()));
         return ExtensionLeaf.from(detail).build();
@@ -347,10 +390,10 @@ public final class PlanNodeConverter {
         return b.build();
     }
 
-    private Rel visitJoin(LogicalJoin join) {
+    private Rel visitJoin(LogicalJoin join, boolean singleMatch) {
         Rel left = visit(join.getLeft());
         Rel right = visit(join.getRight());
-        Join.JoinType joinType = singleMatchJoins.remove(join)
+        Join.JoinType joinType = singleMatch
                 ? Join.JoinType.LEFT_SINGLE : mapJoinType(join.getJoinType());
 
         // Non-equi (theta) joins: emit JoinRel with condition.

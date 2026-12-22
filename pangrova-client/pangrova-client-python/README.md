@@ -22,8 +22,10 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as c
 ```
 
 `Client.submit` supports positional value parameters using the Pangrova SQL
-lexer and typed literals. It does **not** create a server-side prepared
-statement. A result stream can only be opened once; successfully reaching
+lexer and typed literals. Use `SqlArray("VARCHAR", ["label", None])` for an
+explicitly typed ordinary array, including nested arrays and empty arrays.
+`datetime.time` binds as a microsecond-precision SQL TIME. The SDK does
+**not** create a server-side prepared statement. A result stream can only be opened once; successfully reaching
 Flight EOF is followed by a Coordinator terminal check. An abandoned iterator
 does not claim a query succeeded. Use `query.cancel()` then
 `query.wait("DRAINED")` when physical release evidence is needed. A managed
@@ -36,3 +38,24 @@ for authentication, SQL/session/query-control, client parity and local validatio
 The same guide links the governed FILE/Stage and immutable Dataset readers.
 PyTorch and other training frameworks are optional application integrations,
 not SDK runtime dependencies.
+
+For a release-qualified stable physical Dataset, `pangrova.dataset_physical.read_physical_dataset_page`
+streams checked Arrow batches into a caller-owned uncommitted draft with
+`schema(schema)` and `append(batch)` methods. It returns a candidate checkpoint
+only after the original Flight stream reaches terminal FINISHED and its read
+close is acknowledged. Publish the draft and checkpoint atomically in your own
+application; discard the draft on any failure. No page-sized tuple, automatic
+checkpoint commit, or training framework dependency is required.
+
+For a release-qualified single-source Lance S3 Dataset, use
+`pangrova.dataset_blob.read_dataset_blob_window` to read one exact historical Blob
+window. Supply the immutable Dataset manifest, direct column name, source stable
+row ID, offset and length. `DatasetBlobCell.data` is `None` for a NULL cell,
+`b""` for an empty window, or immutable bytes. A window is limited to 64 KiB;
+retention, source permissions and release qualification are enforced by the
+Coordinator. This is the bounded REST read, not a Flight page.
+
+For standard Arrow supply to numeric training consumers, see the external
+[PyTorch example](../../examples/python/pytorch_arrow.py) and
+[JAX example](../../examples/python/jax_arrow.py). They own framework-specific
+tensor conversion and preserve the SDK's immutable Dataset and stream lifetime.

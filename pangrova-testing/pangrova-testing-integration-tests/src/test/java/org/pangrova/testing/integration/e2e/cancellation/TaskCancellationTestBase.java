@@ -4,7 +4,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;

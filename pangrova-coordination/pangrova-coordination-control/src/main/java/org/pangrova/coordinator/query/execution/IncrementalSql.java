@@ -38,10 +38,12 @@ record IncrementalSql(Analysis analysis, QuerySession session) {
         var base = new TableRef(new Identifier(parts));
         var rows = new Query(false,
                 List.of(new AllColumns(), new ExpressionItem(Literal.ofString("INSERT"), Optional.of("_change_type"))),
-                List.of(base), Optional.empty(), List.of(), Optional.empty(), List.of(), Optional.empty());
+                List.of(base), List.of(), Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(),
+                List.of(), Optional.empty(), Optional.empty(), Optional.empty());
         var query = new Query(false, changes.selectItems(),
-                List.of(TableRef.derived(rows, Optional.of(table.table()))),
-                changes.where(), List.of(), Optional.empty(), changes.orderBy(), changes.limit());
+                List.of(TableRef.derived(rows, Optional.of(table.table()))), List.of(),
+                changes.where(), List.of(), Optional.empty(), Optional.empty(), List.of(), changes.orderBy(),
+                Optional.empty(), changes.limit(), Optional.empty());
         // The source is a physical relation selected by the bound range, so textual view expansion
         // must not replace it. Keep the submitted SQL for audit and admission identity.
         return new IncrementalSql(new Analysis(input.sql(), query, input.sql(), List.of()),

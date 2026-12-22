@@ -1,10 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
-import org.pangrova.query.runtime.QueryManager;
-import org.pangrova.query.runtime.QueryManagerContext;
-
 import org.pangrova.coordinator.resilience.resilience4j.ResilienceRegistry;
-import org.pangrova.coordinator.resilience.degradation.DegradationManager;
-import org.pangrova.coordinator.enums.DegradationLevel;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -20,7 +15,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>Integration points verified:
  * <ul>
  *   <li>CircuitBreaker → RemoteTaskDispatcher (via CircuitBreakerPolicy SPI)</li>
- *   <li>DegradationManager → QueryManager (via QueryManagerContext)</li>
  * </ul>
  */
 class ResilienceModuleIntegrationTest {
@@ -61,10 +55,6 @@ class ResilienceModuleIntegrationTest {
         assertThat(bootstrap.isStarted()).isTrue();
         assertThat(bootstrap.getQueryManager()).isNotNull();
 
-        // Verify DegradationManager is wired and allows queries in healthy state
-        DegradationManager dm = new DegradationManager();
-        DegradationLevel level = dm.evaluateDegradation(1.0, 0.0);
-        assertThat(dm.checkQueryAllowed(level)).isTrue();
     }
 
     @Test
@@ -87,19 +77,6 @@ class ResilienceModuleIntegrationTest {
         // but recordFailure must not throw, proving the instance is functional.
         // The full tripping behavior is tested in ResilienceRegistryTest.
         assertThat(cb.allowRequest(target)).isTrue();
-    }
-
-    @Test
-    void degradationManager_criticalLevelRejectsQueries() {
-        DegradationManager manager = new DegradationManager();
-
-        DegradationLevel critical = manager.evaluateDegradation(0.05, 0.99);
-        assertThat(critical).isEqualTo(DegradationLevel.CRITICAL);
-        assertThat(manager.checkQueryAllowed(critical)).isFalse();
-
-        DegradationLevel healthy = manager.evaluateDegradation(1.0, 0.0);
-        assertThat(healthy).isEqualTo(DegradationLevel.NONE);
-        assertThat(manager.checkQueryAllowed(healthy)).isTrue();
     }
 
     @Test

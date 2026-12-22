@@ -1,9 +1,13 @@
 package org.pangrova.coordinator.task;
 
+import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.coordinator.task.TaskReportPublication.Fact;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.protocol.v2.TaskKind;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashMap;
@@ -24,6 +28,11 @@ final class TaskIdentityRegistry {
     // completion registry. All mutations below are local; no RPC runs here.
     @javax.annotation.concurrent.GuardedBy("this")
     private final HashMap<String, Scope> scopes = new HashMap<>();
+    @javax.annotation.concurrent.GuardedBy("this")
+    private final HashMap<String, CoordinatorTaskTracker.RealtimeInitialWriteDrain> realtimeInitialWrites =
+            new HashMap<>();
+    @javax.annotation.concurrent.GuardedBy("this")
+    private boolean realtimeInitialWritesClosed;
     private final java.util.function.LongSupplier clock;
     private volatile java.util.function.Consumer<String> connectorOperationExited = ignored -> { };
 
@@ -55,8 +64,16 @@ final class TaskIdentityRegistry {
         }
     }
 
+    private void requireOpenWorkerIssuance(String queryId) {
+        requireOpenQuery(queryId);
+        if (scopes.get(queryId).realtimeInitialWriteSealed) {
+            throw new IllegalStateException("Original realtime initial Worker issuance is sealed");
+        }
+    }
+
     synchronized void registerLogicalTask(String queryId, Runnable publication) {
         openQuery(queryId);
+        requireOpenWorkerIssuance(queryId);
         publication.run(); // Local identity publication only: never JNI, RPC or connector I/O.
     }
 
@@ -229,12 +246,12 @@ final class TaskIdentityRegistry {
             throw new IllegalArgumentException("request.attempt must not be null");
         }
         TaskAttemptDescriptor issued = TaskAttemptDescriptor.from(canonicalAttempt);
-        requireOpenQuery(canonicalAttempt.getQueryOrJobId());
+        requireOpenWorkerIssuance(canonicalAttempt.getQueryOrJobId());
         Scope scope = scopes.get(canonicalAttempt.getQueryOrJobId());
         var scheduled = scope.scheduled.get(taskId);
         if (scheduled == null) {
             scheduled = new org.pangrova.query.api.journal.TaskStateEvent(
-                    TaskJournalEventContext.create(canonicalAttempt, 0L, System.currentTimeMillis()),
+                    TaskJournalEventContext.scheduled(request.taskRequest(), System.currentTimeMillis()),
                     canonicalAttempt.getQueryOrJobId(), taskId, null, "SCHEDULED", canonicalAttempt.getStageId(), 0L);
         }
         if (!identities.containsKey(taskId) && identities.size()
@@ -283,7 +300,7 @@ final class TaskIdentityRegistry {
     synchronized void bindTarget(SubmitTaskRequest request, WorkerInfo worker) {
         String taskId = request.taskRequest().getAttempt().getTaskId();
         Identity existing = requireIdentity(request);
-        requireOpenQuery(request.taskRequest().getAttempt().getQueryOrJobId());
+        requireOpenWorkerIssuance(request.taskRequest().getAttempt().getQueryOrJobId());
         if (existing.drainReceipt() != null) {
             throw new IllegalStateException("Drained task cannot acquire another dispatch target");
         }
@@ -309,6 +326,16 @@ final class TaskIdentityRegistry {
         if (!task.getAttempt().getQueryOrJobId().equals(queryId) || task.getSplitsCount() == 0
                 || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ) return null;
         return new CoordinatorTaskTracker.IssuedTask(identity.request(), identity.worker(), java.util.Optional.empty());
+    }
+
+    /** One local observation of an exact entered Flight task before any accepted physical release. */
+    boolean retainsDirectReadResult(SubmitTaskRequest request, WorkerInfo worker) {
+        var task = request.taskRequest();
+        var identity = identities.get(task.getAttempt().getTaskId());
+        return identity != null && identity.entered() && identity.drainReceipt() == null
+                && identity.directReadResult()
+                && request.equals(identity.request()) && worker.equals(identity.worker())
+                && task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ;
     }
 
     int placementLoad(WorkerExecutionIdentity worker, int heartbeatInFlight) {
@@ -391,7 +418,7 @@ final class TaskIdentityRegistry {
 
     synchronized void enterDispatch(SubmitTaskRequest request) {
         Identity existing = requireIdentity(request);
-        requireOpenQuery(request.taskRequest().getAttempt().getQueryOrJobId());
+        requireOpenWorkerIssuance(request.taskRequest().getAttempt().getQueryOrJobId());
         if (existing.worker() == null || existing.entered() || existing.drainReceipt() != null) {
             throw new IllegalStateException("Task lacks an unentered exact dispatch target");
         }
@@ -403,19 +430,114 @@ final class TaskIdentityRegistry {
                 new Identity(existing.attempt(), existing.request(), existing.drainReceipt(), existing.worker(), true));
     }
 
+    synchronized boolean originalDispatchAcknowledged(String taskId) {
+        Identity identity = identities.get(taskId);
+        if (identity == null) return false;
+        if (identity.drainReceipt() != null) return true;
+        if (identity.request() == null) return false;
+        Scope scope = scopes.get(identity.request().taskRequest().getAttempt().getQueryOrJobId());
+        return scope != null && scope.acknowledgedOriginalDispatches.contains(taskId);
+    }
+
+    /** Replays the same entered task without acquiring another placement grant or concurrent transport owner. */
+    synchronized boolean beginOriginalDispatch(SubmitTaskRequest request, WorkerInfo worker) {
+        String taskId = request.taskRequest().getAttempt().getTaskId();
+        String queryId = request.taskRequest().getAttempt().getQueryOrJobId();
+        Identity current = identities.get(taskId);
+        if (current != null && current.drainReceipt() != null) {
+            if (!request.taskRequest().getAttempt().equals(current.drainReceipt().getAttempt())) {
+                throw new IllegalStateException("Replay changed the already drained attempt");
+            }
+            return false;
+        }
+        Identity existing = requireIdentity(request);
+        requireOpenWorkerIssuance(queryId);
+        if (existing.worker() == null || !existing.worker().workerId().equals(worker.workerId())
+                || !existing.worker().host().equals(worker.host())
+                || existing.worker().httpPort() != worker.httpPort()
+                || !existing.worker().workerExecutionIdentity().equals(worker.workerExecutionIdentity())) {
+            throw new IllegalStateException("Replay target differs from the original physical Worker");
+        }
+        Scope scope = scopes.get(queryId);
+        if (existing.drainReceipt() != null || scope.acknowledgedOriginalDispatches.contains(taskId)
+                || scope.originalDispatches.contains(taskId)) {
+            return false;
+        }
+        if (!existing.entered()) enterDispatch(request);
+        scope.originalDispatches.add(taskId);
+        scope.operations++;
+        return true;
+    }
+
+    synchronized void finishOriginalDispatch(SubmitTaskRequest request, boolean acknowledged) {
+        String taskId = request.taskRequest().getAttempt().getTaskId();
+        String queryId = request.taskRequest().getAttempt().getQueryOrJobId();
+        Scope scope = scopes.get(queryId);
+        if (scope == null || !scope.originalDispatches.remove(taskId) || scope.operations <= 0) {
+            throw new IllegalStateException("Original transport operation lost its retained ownership");
+        }
+        scope.operations--;
+        Identity identity = identities.get(taskId);
+        if (acknowledged && identity != null && identity.drainReceipt() == null) {
+            scope.acknowledgedOriginalDispatches.add(taskId);
+        }
+    }
+
     private static PreparedWorkerGrants.Attempt preparedAttempt(SubmitTaskRequest request, WorkerInfo worker) {
         return PreparedWorkerGrants.Attempt.observe(request.taskRequest().getAttempt(),
                 worker.workerExecutionIdentity());
     }
 
     private static long grantBytes(SubmitTaskRequest request) {
-        var grant = request.taskRequest().getResourceGrant();
-        long nativeBytes = grant.getNativeMemoryBytes();
-        long bufferBytes = grant.getShuffleBufferBytes();
-        if (nativeBytes < 0 || bufferBytes < 0) {
-            throw new IllegalArgumentException("Task memory grant exceeds signed byte accounting");
+        return TaskMemoryGrant.totalBytes(request.taskRequest().getResourceGrant());
+    }
+
+    synchronized CoordinatorTaskTracker.RealtimeInitialWriteDrain sealRealtimeInitialWrite(
+            String queryId, String taskId, String workerId) {
+        requireOpenRealtimeInitialWrites();
+        Scope scope = requireMetadataScope(queryId);
+        Identity sink = identities.get(taskId);
+        if (scope.sealed || scope.realtimeInitialWriteSealed || !scope.tasks.contains(taskId)
+                || sink == null || !sink.entered() || !sink.realtimeInitialWrite()
+                || !workerId.equals(sink.workerId()) || sink.deadline() <= 0) {
+            throw new IllegalStateException("Realtime initial write lacks its exact admitted Worker result");
         }
-        return Math.addExact(nativeBytes, bufferBytes);
+        // The already successful private native write cannot issue again. The original parent
+        // statement/connector fence remains active for its independent control-plane continuation.
+        scope.realtimeInitialWriteSealed = true;
+        var wait = new CoordinatorTaskTracker.RealtimeInitialWriteDrain(sink.deadline());
+        realtimeInitialWrites.put(queryId, wait);
+        return wait;
+    }
+
+    synchronized CoordinatorTaskTracker.RealtimeInitialWriteDrain settledRealtimeInitialWrite(String queryId) {
+        var wait = realtimeInitialWrites.get(queryId);
+        if (wait == null) return null;
+        Scope scope = scopes.get(queryId);
+        if (scope == null || scope.sealed || scope.cleanupClaimed || !scope.originalDispatches.isEmpty()
+                || hasPendingReport(scope) || taskWithoutDrain(scope) != null
+                || scope.publications.values().stream().anyMatch(fact -> fact.operations != 0)) {
+            return null;
+        }
+        return wait;
+    }
+
+    synchronized void forgetRealtimeInitialWriteDrain(String queryId,
+            CoordinatorTaskTracker.RealtimeInitialWriteDrain wait) {
+        realtimeInitialWrites.remove(queryId, wait);
+    }
+
+    synchronized void requireOpenRealtimeInitialWrites() {
+        if (realtimeInitialWritesClosed) {
+            throw new IllegalStateException("Original realtime CREATE continuation is closed");
+        }
+    }
+
+    synchronized List<CoordinatorTaskTracker.RealtimeInitialWriteDrain> closeRealtimeInitialWrites() {
+        realtimeInitialWritesClosed = true;
+        var waits = List.copyOf(realtimeInitialWrites.values());
+        realtimeInitialWrites.clear();
+        return waits;
     }
 
     synchronized List<CoordinatorTaskTracker.IssuedTask> sealQuery(String queryId) {
@@ -552,9 +674,9 @@ final class TaskIdentityRegistry {
 
     private static boolean sameExecutionDrain(org.pangrova.protocol.v2.TaskReport first,
             org.pangrova.protocol.v2.TaskReport second) {
-        var observed = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+        var observed = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                 .compactExecutionDrainReceipt(first);
-        var retained = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+        var retained = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
                 .compactExecutionDrainReceipt(second);
         if (observed.equals(retained)) {
             return true;
@@ -689,7 +811,7 @@ final class TaskIdentityRegistry {
             throw new IllegalArgumentException("Execution drain receipt lacks its exact issued authority");
         }
         String taskId = report.getAttempt().getTaskId();
-        org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report);
+        org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report);
         identities.compute(taskId, (ignored, existing) -> {
             if (existing == null || !request.equals(retainedRequest(taskId, existing))) {
                 throw new IllegalStateException("Execution drain receipt has no exact live task request");
@@ -704,7 +826,7 @@ final class TaskIdentityRegistry {
                     + org.pangrova.protocol.constants.TerminalReportDeliveryPolicy.ACK_RETENTION.toNanos();
             Identity drained = new Identity(existing.attempt(), existing.request(), report, existing.worker(),
                     existing.entered(), existing.workerId(), existing.deadline(), ackDeadline,
-                    existing.directReadResult());
+                    existing.directReadResult(), existing.realtimeInitialWrite());
             Scope scope = scopes.get(report.getAttempt().getQueryOrJobId());
             if (scope == null || scope.retired || scope.cleanupClaimed) {
                 throw new IllegalStateException("Execution drain has no live observer ownership scope");
@@ -714,6 +836,7 @@ final class TaskIdentityRegistry {
             // cancellation receipts that have no report publication fact.
             releaseWorkerLoad(existing);
             scope.pendingDrainNotifications.put(taskId, report);
+            scope.acknowledgedOriginalDispatches.remove(taskId);
             return drained;
         });
     }
@@ -759,9 +882,21 @@ final class TaskIdentityRegistry {
         }
     }
 
+    private static boolean isRealtimeInitialWrite(SubmitTaskRequest request) {
+        if (request == null || request.taskRequest().getTaskKind() != TaskKind.TASK_KIND_WRITE) {
+            return false;
+        }
+        var lance = request.taskRequest().getExecutionOptions().getWrite().getOutputBinding().getLance();
+        return lance.getSchemaProfile()
+                    == LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT
+                && lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                && lance.getExpectedReadVersion() == 0 && lance.hasOrdinaryFile();
+    }
+
     private record Identity(TaskAttemptDescriptor attempt, SubmitTaskRequest request,
                             org.pangrova.protocol.v2.TaskReport drainReceipt, WorkerInfo worker, boolean entered,
-                            String workerId, long deadline, long ackDeadline, boolean directReadResult) {
+                            String workerId, long deadline, long ackDeadline,
+                            boolean directReadResult, boolean realtimeInitialWrite) {
         private Identity(TaskAttemptDescriptor attempt, SubmitTaskRequest request,
                          org.pangrova.protocol.v2.TaskReport drainReceipt, WorkerInfo worker, boolean entered) {
             this(attempt, request, drainReceipt, worker, entered,
@@ -771,13 +906,15 @@ final class TaskIdentityRegistry {
                             && !request.taskRequest().getExecutionOptions().hasWrite()
                             && (request.taskRequest().getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
                             || request.taskRequest().getTaskKind()
-                                    == org.pangrova.protocol.v2.TaskKind.TASK_KIND_SHUFFLE_READ));
+                                    == TaskKind.TASK_KIND_SHUFFLE_READ),
+                    isRealtimeInitialWrite(request));
         }
 
         private Identity compact() {
             return new Identity(attempt, null,
-                    org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(drainReceipt),
-                    null, entered, workerId, deadline, ackDeadline, directReadResult);
+                    org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals
+                            .compactExecutionDrainReceipt(drainReceipt),
+                    null, entered, workerId, deadline, ackDeadline, directReadResult, realtimeInitialWrite);
         }
     }
 
@@ -786,6 +923,7 @@ final class TaskIdentityRegistry {
         private final Set<String> tasks = new HashSet<>();
         private final HashMap<String, org.pangrova.query.api.journal.TaskStateEvent> scheduled = new HashMap<>();
         private boolean sealed;
+        private boolean realtimeInitialWriteSealed;
         private boolean retired;
         private long deadline;
         private int operations;
@@ -795,6 +933,8 @@ final class TaskIdentityRegistry {
         // normal task compaction keeps only its physical exit identity.
         private final HashMap<String, org.pangrova.protocol.v2.TaskReport> pendingDrainNotifications = new HashMap<>();
         private final Set<String> notifyingDrains = new HashSet<>();
+        private final Set<String> originalDispatches = new HashSet<>();
+        private final Set<String> acknowledgedOriginalDispatches = new HashSet<>();
 
         private Scope(String queryId) {
             connectorAuthority = new IssuedConnectorAuthority(queryId, this);

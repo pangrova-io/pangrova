@@ -82,6 +82,8 @@ class RowDeleteFilterFactoryTest : public ::testing::Test {
  protected:
   static std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
 
+  static void TearDownTestSuite() { pool_.reset(); }
+
   static void SetUpTestSuite() {
     pool_ = pangrova::test::testLeafPool("velox_factory_test");
   }

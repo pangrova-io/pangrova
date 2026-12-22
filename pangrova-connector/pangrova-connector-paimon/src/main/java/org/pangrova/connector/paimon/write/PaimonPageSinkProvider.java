@@ -29,11 +29,6 @@ public class PaimonPageSinkProvider implements ConnectorPageSinkProvider {
     private final Catalog catalog;
     private final String tempDir;
 
-    /** Test-only constructor with default temp directory. */
-    public PaimonPageSinkProvider(Catalog catalog) {
-        this(catalog, System.getProperty("java.io.tmpdir") + "/paimon-io");
-    }
-
     public PaimonPageSinkProvider(Catalog catalog, String tempDir) {
         this.catalog = catalog;
         this.tempDir = tempDir;
@@ -97,6 +92,7 @@ public class PaimonPageSinkProvider implements ConnectorPageSinkProvider {
         }
         var table = PaimonTableIdentity.requireSame(fresh, handle.tableUuid(), handle.tableLocation(),
                 handle.schemaFingerprint(), "Paimon write");
+        PaimonOrdinaryBucketWriteLayout.require(table);
         var staged = handle.stagedFileNames();
         return table.copy(Map.of(CoreOptions.DATA_FILE_PREFIX.key(), staged.dataPrefix(),
                 CoreOptions.CHANGELOG_FILE_PREFIX.key(), staged.changelogPrefix()));

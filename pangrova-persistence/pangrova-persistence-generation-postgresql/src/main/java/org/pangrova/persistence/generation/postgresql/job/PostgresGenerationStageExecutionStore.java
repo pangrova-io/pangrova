@@ -11,6 +11,7 @@ import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
+import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
@@ -21,6 +22,7 @@ import org.pangrova.persistence.generation.postgresql.exchange.PostgresGeneratio
 import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries.PageInputs;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 
 import javax.sql.DataSource;
 import java.time.Instant;
@@ -62,6 +64,35 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
             var evidence = PostgresGenerationStageExchangeStore.lockAndLoadValidatedEvidence(connection, authority);
             var job = findJob(connection, key.tenantId(), key.jobId(), true).orElseThrow();
             return new PreparedExecution(authority, job, evidence);
+        });
+    }
+
+    @Override
+    public boolean cancelRevokedExecution(GenerationJobKey key, ExecutionAnchor anchor, Instant now) {
+        Objects.requireNonNull(now, "now");
+        if (!key.executionId().equals(anchor.executionId())) {
+            throw new IllegalArgumentException("DAG rejection belongs to another durable job");
+        }
+        return inTransaction("settle revoked durable graph", connection -> {
+            // A delayed exception is not authority to cancel. Recheck under the shared publication
+            // lock before taking the exact execution and job locks, just as for a new window.
+            try {
+                transactionAuthority.requireCurrent(connection, key.tenantId(), key.jobId());
+                return false;
+            } catch (AuthorizationDeniedException denied) {
+                var graph = INPUTS.findDispatchSpec(connection, key.tenantId(), key.jobId()).orElseThrow().stageGraph();
+                if (graph.purpose() != GenerationGraphPurpose.RELATIONAL_EXPORT || graph.exchanges().isEmpty()) {
+                    throw new IllegalArgumentException("Revocation requires a durable relational graph");
+                }
+                executionFence.requireAnchor(connection, key.tenantId(), key.jobId(), anchor);
+                var job = findJob(connection, key.tenantId(), key.jobId(), true).orElseThrow();
+                if (terminal(job.state())) return false;
+                boolean cancelled = PostgresGenerationRevocation.cancel(connection, key.tenantId(), key.jobId(),
+                        normalizeFailure(denied.getMessage()), now);
+                // Lock waits must not let a lease expire unnoticed. Roll back both job and pages.
+                executionFence.requireAnchor(connection, key.tenantId(), key.jobId(), anchor);
+                return cancelled;
+            }
         });
     }
 
@@ -231,8 +262,7 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
             if (page.kind() != stage.pageKind()) {
                 throw new IllegalStateException("Durable page kind differs from its graph");
             }
-            if (PostgresGenerationPageClaim.attemptsExhausted(page)) {
-                failExhaustedPage(connection, page, claim.now());
+            if (PostgresGenerationPageClaim.stopReissue(connection, page, claim.now())) {
                 return List.of();
             }
         }
@@ -314,7 +344,7 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
         });
     }
 
-    private static void requireIssuedLease(PostgresGenerationJobStoreMappings.PageRow page,
+    static void requireIssuedLease(PostgresGenerationJobStoreMappings.PageRow page,
             GenerationLease lease, Instant now) {
         boolean coordinates = page.stageId() == lease.stageId() && page.partitionId() == lease.partitionId()
                 && page.pageOrdinal() == lease.pageOrdinal() && page.kind() == lease.kind();

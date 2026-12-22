@@ -1,14 +1,9 @@
 package org.pangrova.connector.paimon;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.util.Arrays;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.SerializationFeature;
+import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.apache.paimon.Snapshot;
-import org.apache.paimon.rest.requests.CommitTableRequest;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -21,7 +16,6 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 @Internal
 public final class PaimonRetainedPublicationTag {
     private static final String PREFIX = "pangrova_publication_v1_";
-    private static final int MAX_WIRE = 4 * 1024 * 1024;
 
     private PaimonRetainedPublicationTag() {}
 
@@ -34,29 +28,7 @@ public final class PaimonRetainedPublicationTag {
 
     /** The accepted canonical wire and independently sealed publication must identify the same SDK snapshot. */
     public static Snapshot requireSnapshot(PaimonRetainedPublication publication, byte[] requestWire) {
-        if (requestWire.length == 0 || requestWire.length > MAX_WIRE) {
-            throw new IllegalArgumentException("Invalid retained SDK request size");
-        }
-        CommitTableRequest request;
-        try {
-            request = JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.readValue(requestWire, CommitTableRequest.class);
-            var canonical = JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.writer()
-                    .with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsBytes(request);
-            if (!Arrays.equals(canonical, requestWire)) {
-                throw new IllegalArgumentException("Noncanonical retained SDK request");
-            }
-        } catch (IOException failure) {
-            throw new UncheckedIOException("Cannot decode accepted Paimon SDK receipt", failure);
-        }
-        var root = publication.root();
-        var snapshot = request.getSnapshot();
-        if (!publication.requestSha256().equals(PaimonSnapshotCommitPolicy.requestDigest(request))
-                || !root.tableUuid().toString().equals(request.getTableId())
-                || snapshot == null || snapshot.id() != publication.snapshot()
-                || snapshot.schemaId() != root.schemaId() || !publication.fingerprint().equals(snapshot.commitUser())) {
-            throw new IllegalStateException("SDK request differs from the accepted Paimon publication");
-        }
-        return snapshot;
+        return PaimonAcceptedSnapshot.require(publication, requestWire);
     }
 
     /** Same checked primitive exercised with a genuine local SDK table; never grants catalog authority. */
@@ -84,8 +56,17 @@ public final class PaimonRetainedPublicationTag {
         return tag;
     }
 
+    static boolean publicationTag(String name) {
+        return name != null && name.regionMatches(true, 0, PREFIX, 0, PREFIX.length());
+    }
+
     static void requireOrdinaryTag(String tag) {
-        if (tag != null && tag.startsWith(PREFIX)) {
+        // The SDK embeds names in a single path component, including for delete and rollback.
+        if (tag != null && (tag.indexOf('/') >= 0 || tag.indexOf('\\') >= 0)) {
+            throw new IllegalArgumentException("Paimon references require one path component");
+        }
+        SnapshotPinTags.requireOrdinaryReference(tag);
+        if (publicationTag(tag)) {
             throw new IllegalArgumentException("Publication retention tag is reserved for the catalog authority");
         }
     }

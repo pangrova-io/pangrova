@@ -145,7 +145,7 @@ class SqlSessionDurableQueryIntegrationTest extends ContainerTestBase {
                     mutation.selection(), READ_KEY)).isInstanceOf(PangrovaClientException.class);
             assertThatThrownBy(() -> setOwner.client.submitSessionQuery(SELECT, Map.of(),
                     opened.selection(), "new-stale")).isInstanceOfSatisfying(PangrovaClientException.class,
-                            failure -> assertThat(failure.errorCode()).isEqualTo("SQL_SESSION_REVISION_CONFLICT"));
+                            failure -> assertThat(failure.errorCode()).isEqualTo("SESSION_REVISION_CONFLICT"));
 
             readOwner.resumeDispatch();
             await().atMost(Duration.ofSeconds(8)).until(() -> readOwner.anchors.isQueryRetired(accepted.queryId()));

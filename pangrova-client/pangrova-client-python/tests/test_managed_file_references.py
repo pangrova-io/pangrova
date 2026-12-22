@@ -37,7 +37,9 @@ def reference(row: dict) -> ManagedFileReference:
 
 class MetadataFlight(flight.FlightServerBase):
     def __init__(self, rows):
-        super().__init__(location="grpc://127.0.0.1:0")
+        self.endpoint_host = "127.0.0.1"
+        self.endpoint_protocol = "grpc"
+        super().__init__(location=f"{self.endpoint_protocol}://{self.endpoint_host}:0")
         self.rows = rows
         self.calls = 0
 

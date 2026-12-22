@@ -72,7 +72,7 @@ class StuckBuildRecoveryPagingIntegrationTest {
         var observedStore = observe(store, first, next, pageSizes, failover);
         var config = new IndexingConfig(directory.toString(), false, null, null);
         var strategies = new IndexEngineRegistry(List.of());
-        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies.providers()));
+        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies.providers()), true);
         try (var coordinator = new IndexBuildCoordinator(new IndexBuildContext(
                 config, strategies, new IndexStorageManager(), serializer), null)) {
             var context = new IndexCommitContext(observedStore, new IndexBuildServices(coordinator, null),

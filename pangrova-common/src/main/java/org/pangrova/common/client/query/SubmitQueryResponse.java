@@ -1,5 +1,6 @@
 package org.pangrova.common.client.query;
 
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.enums.ResultDisposition;
 
@@ -27,7 +28,8 @@ public record SubmitQueryResponse(
         if (queryId == null || queryId.isBlank()) {
             throw new IllegalArgumentException("queryId must not be null or blank");
         }
-        state = QueryStatusResponse.requireCanonicalState(state);
+        QueryLifecycleState lifecycle = QueryStatusResponse.canonicalState(state);
+        state = lifecycle.wireValue();
         if (resultDisposition == null) {
             throw new IllegalArgumentException("resultDisposition must not be null");
         }
@@ -35,9 +37,15 @@ public record SubmitQueryResponse(
             throw new IllegalArgumentException("Submission cannot contain a recovered disposition");
         }
         resultDisposition.validateEndpoint(resultEndpoint);
-        if (resultDisposition == ResultDisposition.PENDING && QueryStatusResponse.isTerminalState(state)) {
+        if (resultDisposition == ResultDisposition.PENDING && lifecycle.terminal()) {
             throw new IllegalArgumentException("PENDING must not survive terminal completion");
         }
         columnNames = columnNames == null ? List.of() : List.copyOf(columnNames);
     }
+
+    /** The canonical state, so a client switches on the contract instead of a spelling. */
+    public QueryLifecycleState lifecycleState() {
+        return QueryLifecycleState.require(state);
+    }
+
 }

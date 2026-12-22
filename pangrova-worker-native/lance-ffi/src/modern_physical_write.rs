@@ -32,6 +32,8 @@ pub(crate) struct AllocatedPhysicalWriter {
     phase: Phase,
     drain: LanceCWriteDrainEvidence,
     payload_release: Option<Arc<AtomicBool>>,
+    /// The original staging failure that must stay visible after the drained cleanup.
+    failure: Option<String>,
 }
 
 impl AllocatedPhysicalWriter {
@@ -44,7 +46,7 @@ impl AllocatedPhysicalWriter {
         )?;
         let stage = ModernStagedWriter::open_for_plan(config.directory, &plan)
             .map_err(|error| error.to_string())?;
-        Ok(Self { storage, plan, stage, phase: Phase::Open, drain: LanceCWriteDrainEvidence::default(), payload_release: None })
+        Ok(Self { storage, plan, stage, phase: Phase::Open, drain: LanceCWriteDrainEvidence::default(), payload_release: None, failure: None })
     }
 
     pub(crate) async fn write(&mut self, batch: RecordBatch) -> Result<(), String> {
@@ -52,7 +54,11 @@ impl AllocatedPhysicalWriter {
             return Err("Physical writer is closed or failed".into());
         }
         self.phase = Phase::Failed;
-        self.stage.write_native_rows(&batch).await.map_err(|error| error.to_string())?;
+        if let Err(error) = self.stage.write_native_rows(&batch).await {
+            let message = error.to_string();
+            self.failure = Some(message.clone());
+            return Err(message);
+        }
         self.phase = Phase::Open;
         Ok(())
     }
@@ -64,8 +70,15 @@ impl AllocatedPhysicalWriter {
             _ => return Err("Physical writer has published or failed".into()),
         }
         self.phase = Phase::Failed;
-        let size = self.stage.finish().await.map_err(|error| error.to_string())?
-            .map_or(0, |facts| facts.size_bytes);
+        let finished = match self.stage.finish().await {
+            Ok(facts) => facts,
+            Err(error) => {
+                let message = error.to_string();
+                self.failure = Some(message.clone());
+                return Err(message);
+            }
+        };
+        let size = finished.map_or(0, |facts| facts.size_bytes);
         self.phase = Phase::Sealed(size);
         Ok(size)
     }
@@ -85,18 +98,29 @@ impl AllocatedPhysicalWriter {
         };
         if size == 0 { return Err("Physical publication requires nonempty encoded bytes".into()); }
         self.phase = Phase::Failed;
-        let facts = self.stage.closed_facts().map_err(|error| error.to_string())?;
-        let stage = self.stage.closed_stage().map_err(|error| error.to_string())?;
-        let digest = stage.load(payload.as_mut_slice())?;
-        if digest != facts.content_sha256 {
-            return Err("Physical payload differs from the closed SDK encoding".into());
-        }
-        let (major, minor) = stage.version()?;
-        let receipt = file_receipt(&self.plan.binding, &facts.metrics, size, major, minor, &digest)?;
+        let staged = (|| -> Result<_, String> {
+            let facts = self.stage.closed_facts().map_err(|error| error.to_string())?;
+            let stage = self.stage.closed_stage().map_err(|error| error.to_string())?;
+            let digest = stage.load(payload.as_mut_slice())?;
+            if digest != facts.content_sha256 {
+                return Err("Physical payload differs from the closed SDK encoding".into());
+            }
+            let (major, minor) = stage.version()?;
+            let receipt = file_receipt(&self.plan.binding, &facts.metrics, size, major, minor, &digest)?;
+            Ok(receipt)
+        })();
+        let receipt = match staged {
+            Ok(receipt) => receipt,
+            Err(message) => {
+                self.failure = Some(message.clone());
+                return Err(message);
+            }
+        };
         let uri = &self.plan.binding.files[0].opaque_location;
         let (store, path) = self.storage.ordinary_object_store(uri).await?;
         // One conditional create, exactly the allocated object. No check-and-
-        // overwrite fallback, publication inference or second storage owner.
+        // overwrite fallback, publication inference or second storage owner. A
+        // collision leaves nothing staged or published, so the drain stays silent.
         let (bytes, released) = payload.into_tracked_bytes();
         self.payload_release = Some(released);
         store.put_opts(&path, bytes.into(), PutOptions {
@@ -104,7 +128,7 @@ impl AllocatedPhysicalWriter {
             ..Default::default()
         }).await.map_err(|error| format!("Immutable physical file creation failed: {error}"))?;
         self.phase = Phase::Published;
-        Ok(fragment(&self.plan.binding, &self.plan.attempt, &facts.metrics, vec![receipt]).encode_to_vec())
+        Ok(fragment(&self.plan.binding, &self.plan.attempt, self.stage.metrics(), vec![receipt]).encode_to_vec())
     }
 
     pub(crate) fn resource_usage(&self) -> ResourceUsage {
@@ -124,7 +148,30 @@ impl AllocatedPhysicalWriter {
             Phase::Sealed(size) => size != 0,
             Phase::Published => self.stage.metrics().rows != 0,
             Phase::Drained => return Ok(()),
-            Phase::Failed => return Err("Official SDK failure drain is not yet proven".into()),
+            Phase::Failed => {
+                // Every SDK operation of this writer completes on the calling thread: the
+                // encoder writes into the local spill and publication is one awaited
+                // conditional create, so a failure leaves no detached task to join. The two
+                // owners that can remain are the Native payload and the open local handle.
+                if self
+                    .payload_release
+                    .as_ref()
+                    .is_some_and(|status| !status.load(Ordering::Acquire))
+                {
+                    return Err("Official provider still retains the Native payload owner".into());
+                }
+                self.stage.abort_failed_stage().map_err(|error| error.to_string())?;
+                self.drain.encoders_and_uploads_joined = 1;
+                self.drain.staging_publication = 0;
+                self.drain.private_stage_cleaned = 1;
+                self.phase = Phase::Drained;
+                // A poisoned staging failure stays visible exactly once; the drained
+                // writer then accepts further close calls without repeating it.
+                if let Some(failure) = self.failure.take() {
+                    return Err(failure);
+                }
+                return Ok(());
+            }
         };
         if self.payload_release.as_ref().is_some_and(|status| !status.load(Ordering::Acquire)) {
             return Err("Official provider still retains the Native payload owner".into());

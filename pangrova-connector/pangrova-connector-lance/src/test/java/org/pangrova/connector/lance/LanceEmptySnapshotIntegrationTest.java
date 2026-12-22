@@ -44,7 +44,8 @@ class LanceEmptySnapshotIntegrationTest extends ContainerTestBase {
         var published = metadata.getTableHandle(session, initial.table());
         assertThatThrownBy(() -> metadata.changeColumnType(session, published, "id",
                 org.pangrova.types.enums.PangrovaType.BIGINT))
-                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("qualified Native commit");
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("Native dataset control port");
         assertThatThrownBy(() -> metadata.changeColumnType(session, selected.handle(), "id",
                 org.pangrova.types.enums.PangrovaType.BIGINT))
                 .hasMessageContaining("exact durable evidence");

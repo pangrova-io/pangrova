@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.file.importing;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StagePublicationMode;
@@ -211,7 +212,8 @@ public final class StageImportCurrentAuthority implements StageImportJobService.
             throw denied();
         }
         var target = deps.tables().apply(id).filter(table -> table.isUsable()
-                && "lance".equalsIgnoreCase(table.format()) && table.formatTableUuid() != null
+                && ConnectorFormat.LANCE.formatName().equalsIgnoreCase(table.format())
+                && table.formatTableUuid() != null
                 && table.catalogIncarnationId() != null && table.catalogRevision() != null)
                 .orElseThrow(StageImportCurrentAuthority::denied);
         deps.tableAccess().checkCanInsertIntoTable(subject, target.catalog(), target.schema(), target.table());

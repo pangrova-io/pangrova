@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 
 
@@ -65,39 +66,73 @@ def image_provenance(path, source, native, manifest, expected_image):
             "bundleSha256": values["bundle.sha256"]}
 
 
+def require_checkout(checkout, source):
+    observed = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+    require(observed == source, "checkout differs from CI source revision")
+    # Native builds generate untracked/ignored binaries. Modified tracked build
+    # inputs are not evidence of the recorded commit, regardless of HEAD.
+    clean = subprocess.run(["git", "-C", str(checkout), "diff",
+                            "--no-ext-diff", "--quiet", "HEAD", "--"], check=False)
+    require(clean.returncode == 0, "tracked checkout differs from CI source revision")
+
+
+def capture_exporter(args, native, checkout, source):
+    require(args.inventory.name == "actual-native-catalogue.bin"
+            and args.exporter is not None and os.access(args.exporter, os.X_OK)
+            and args.test_report is None and args.runtime_manifest is None
+            and args.image_provenance is None, "expected current-source function exporter capture")
+    require(not os.path.lexists(args.inventory), "function catalogue must be freshly captured")
+    exporter = file_record(args.exporter)
+    # Accept only stdout of the actual invocation, without modifying it or
+    # reading a pre-existing catalogue. Publish only after the process
+    # succeeds and both build products still match their recorded digests.
+    with tempfile.TemporaryDirectory(prefix=".native-catalogue-", dir=args.inventory.parent) as directory:
+        captured = Path(directory) / args.inventory.name
+        with captured.open("xb") as output:
+            subprocess.run([str(args.exporter.resolve()), "--catalogue"], check=True, stdout=output)
+        inventory = file_record(captured)
+        require(file_record(args.exporter) == exporter and file_record(args.native_library) == native,
+                "Native build products changed during capture")
+        require_checkout(checkout, source)
+        os.link(captured, args.inventory)
+    return inventory, exporter
+
+
 def capture(args, environment, checkout):
     source = environment.get("GITHUB_SHA", "")
     run = environment.get("GITHUB_RUN_ID", "")
     attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
     require(re.fullmatch(r"[0-9a-f]{40}", source) and re.fullmatch(r"[1-9][0-9]*", run)
             and re.fullmatch(r"[1-9][0-9]*", attempt), "exact CI run identity required")
-    observed = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
-                              check=True, capture_output=True, text=True).stdout.strip()
-    require(observed == source, "checkout differs from CI source revision")
+    require_checkout(checkout, source)
+    if os.path.lexists(args.output):
+        raise FileExistsError(args.output)
     require(re.fullmatch(r"(linux|osx)-(x86_64|aarch_64|aarch64|arm64)", args.platform),
             "unknown native platform")
     native = file_record(args.native_library)
     result = {"schemaVersion": 1, "kind": args.kind, "sourceRevision": source,
               "runId": run, "runAttempt": attempt, "platform": args.platform,
-              "inventory": file_record(args.inventory), "nativeLibrary": native}
+              "nativeLibrary": native}
     if args.kind == "function-catalogue":
-        require(args.inventory.name == "actual-native-catalogue.bin"
-                and args.exporter is not None and os.access(args.exporter, os.X_OK)
-                and args.test_report is None and args.runtime_manifest is None
-                and args.image_provenance is None, "expected current-source function exporter capture")
+        inventory, exporter = capture_exporter(args, native, checkout, source)
         result.update(producer="pangrova_function_export --catalogue",
-                      exporter=file_record(args.exporter))
+                      inventory=inventory,
+                      exporter=exporter)
     else:
         require(args.kind == "worker-inventory" and args.platform == "linux-x86_64"
                 and args.inventory.name == "actual-native-capability-inventory.bin"
                 and args.exporter is None, "expected packaged Worker handshake capture")
         manifest = file_record(args.runtime_manifest)
         result.update(producer="NativeCapabilityHandshakeE2ETest",
+                      inventory=file_record(args.inventory),
                       testReport=handshake_report(args.test_report),
                       runtimeManifest=manifest,
                       imageProvenance=image_provenance(
                           args.image_provenance, source, native, manifest,
                           environment.get("PANGROVA_E2E_IMAGE_ID")))
+    # Verify the tracked source once more after execution/receipt validation.
+    require_checkout(checkout, source)
     # Only selected provenance attributes are retained, never raw test logs,
     # arbitrary process properties, credentials, or environment variables.
     with args.output.open("x", encoding="utf-8") as output:
@@ -109,7 +144,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kind", required=True, choices=("function-catalogue", "worker-inventory"))
     parser.add_argument("--platform", required=True)
-    parser.add_argument("--inventory", required=True, type=Path)
+    parser.add_argument("--inventory", required=True, type=Path,
+                        help="Fresh exporter output path or existing Worker handshake output")
     parser.add_argument("--native-library", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--exporter", type=Path)

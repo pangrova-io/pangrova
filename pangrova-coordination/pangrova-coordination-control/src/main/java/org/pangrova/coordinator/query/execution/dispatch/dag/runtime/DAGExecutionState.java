@@ -3,12 +3,14 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.runtime;
 import com.google.protobuf.ByteString;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.coordinator.indexing.read.OfficialRankedReadPlan;
 import org.pangrova.execution.task.StageDispatchRecord;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
 import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.coordinator.query.stage.StageDAG;
 import org.pangrova.planner.analysis.CompiledStagePlan;
+import org.pangrova.coordinator.query.task.observation.SynchronousInsertObservation;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.execution.stage.QueryExecutionScope;
 import org.pangrova.planner.analysis.AuthorizedStageGraph;
@@ -17,6 +19,7 @@ import org.pangrova.common.api.annotation.Internal;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -32,9 +35,10 @@ public record DAGExecutionState(StageExecutionContext execution, StageDAG dag, S
         ConcurrentHashMap<Integer, DispatchResult> results, CompletableFuture<DispatchResult> completion,
         AtomicBoolean cancelled, AtomicInteger runningStageCount, AtomicInteger downstreamWakeups,
         ConcurrentHashMap<Integer, Throwable> dispatchFailures, Consumer<DispatchResult> resultReadySink,
-        List<BuildFilterGate> buildFilters) {
+        List<BuildFilterGate> buildFilters, Optional<SynchronousInsertObservation> synchronousInsert) {
     public DAGExecutionState {
         buildFilters = List.copyOf(buildFilters);
+        synchronousInsert = java.util.Objects.requireNonNull(synchronousInsert, "synchronousInsert");
     }
 
     @Override
@@ -52,10 +56,17 @@ public record DAGExecutionState(StageExecutionContext execution, StageDAG dag, S
     public static DAGExecutionState create(StageExecutionContext execution, StageDAG dag, SqlCompiler compiler,
             WorkerSelector selector, DurableStageRuntime durable, Consumer<DispatchResult> sink,
             List<BuildFilterGate> buildFilters) {
+        return create(execution, dag, compiler, selector, durable, sink, buildFilters, Optional.empty());
+    }
+
+    /** Retains the compiler's original synchronous INSERT observation only for this live query. */
+    public static DAGExecutionState create(StageExecutionContext execution, StageDAG dag, SqlCompiler compiler,
+            WorkerSelector selector, DurableStageRuntime durable, Consumer<DispatchResult> sink,
+            List<BuildFilterGate> buildFilters, Optional<SynchronousInsertObservation> synchronousInsert) {
         return new DAGExecutionState(execution, dag, compiler, selector, durable, new CopyOnWriteArrayList<>(),
                 new ConcurrentHashMap<>(), new CompletableFuture<>(), new AtomicBoolean(), new AtomicInteger(),
                 new AtomicInteger(),
-                new ConcurrentHashMap<>(), sink, buildFilters);
+                new ConcurrentHashMap<>(), sink, buildFilters, synchronousInsert);
     }
     public String queryId() { return execution.executionId(); }
     public QuerySession session() { return execution.requireLiveSession(); }
@@ -97,6 +108,13 @@ public record DAGExecutionState(StageExecutionContext execution, StageDAG dag, S
         List<String> columns = plan.stagePlan().fieldNames();
         if (dag.findDownstreamEdge(plan.stageId()) == null && !preOptColumnNames.isEmpty()) {
             columns = List.copyOf(preOptColumnNames);
+        }
+        if (plan.stagePlan() instanceof OfficialRankedReadPlan.LiveStage ranked) {
+            if (durable != null || context == null || context.writeConfig() != null
+                    || !dag.stageEdges().isEmpty() || dag.stages().size() != 1) {
+                throw new IllegalStateException("Private ranked read requires one original live output stage");
+            }
+            return ranked.compile(session(), columns);
         }
         var fragment = plan.stagePlan().requireLiveFragment();
         var text = LiveFullTextProducer.requirement(fragment, context);

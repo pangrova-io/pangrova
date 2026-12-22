@@ -262,8 +262,6 @@ class IndexConsistencyCheckerStaleRebuildTest {
         // ── Unused interface methods ──
         @Override public void registerIndex(IndexDescriptor d) {}
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) { return List.of(); }
-        @Override public List<IndexDescriptor> findReadyIndexesForColumns(
-                String tenantId, String c, String s, String t, List<String> cols, boolean includeStale) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
         @Override public void purgeIndex(String id) {}
         @Override public void batchRegisterIndexFiles(String owner, List<IndexFileMapping> m) {}
@@ -271,7 +269,6 @@ class IndexConsistencyCheckerStaleRebuildTest {
         @Override public void removeIndexFileMapping(String id, String path) {}
 
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
-        @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(
                 String tenantId, String c, String s, String t, String col) { return List.of(); }

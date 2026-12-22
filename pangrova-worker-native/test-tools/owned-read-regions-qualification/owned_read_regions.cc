@@ -3,6 +3,8 @@
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/RetainedPoolBuffer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/TaskPayloadReadRanges.h"
+#include "engine/resource/TaskVectorReadRanges.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +22,7 @@
 #include <vector>
 
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 using namespace pangrova::resource;
@@ -188,6 +191,255 @@ ssize_t readLocal(int descriptor, char* destination, size_t bytes, off_t offset)
   do { received = ::pread(descriptor, destination, bytes, offset); }
   while (received < 0 && errno == EINTR);
   return received;
+}
+
+struct BorrowedRange {
+  BorrowedRange(char* data, size_t size) : data_(data), size_(size) {}
+  char* data() const noexcept { return data_; }
+  size_t size() const noexcept { return size_; }
+  char* data_;
+  size_t size_;
+};
+
+uint64_t actualVectorRead(int descriptor, uint64_t offset, const std::vector<BorrowedRange>& ranges) {
+  std::array<char, 64 * 1024> skipped{};
+  std::vector<iovec> vectors;
+  uint64_t span = 0;
+  for (const auto& range : ranges) {
+    span += range.size();
+    if (range.data()) {
+      vectors.push_back({range.data(), range.size()});
+    } else {
+      for (size_t remaining = range.size(); remaining != 0;) {
+        const auto count = std::min(skipped.size(), remaining);
+        vectors.push_back({skipped.data(), count});
+        remaining -= count;
+      }
+    }
+  }
+  require(span <= kExactReadRangeBytes, "Actual vector transfer exceeded its bounded span");
+  ssize_t observed;
+  do {
+    observed = ::preadv(descriptor, vectors.data(), static_cast<int>(vectors.size()), offset);
+  } while (observed < 0 && errno == EINTR);
+  require(observed >= 0, "Actual local preadv failed");
+  return static_cast<uint64_t>(observed);
+}
+
+void actualBorrowedVector(int descriptor, uint64_t start, size_t bytes) {
+  constexpr size_t mib = 1024 * 1024;
+  constexpr size_t prefix = 6 * mib;
+  constexpr size_t gap = 3 * mib;
+  std::vector<char> first(prefix), second(bytes - prefix - gap);
+  const std::vector<BorrowedRange> ranges{{first.data(), first.size()}, {nullptr, gap},
+      {second.data(), second.size()}};
+  auto budget = std::make_shared<TaskObjectReadBudget>(bytes);
+  unsigned calls = 0;
+  {
+    auto operation = budget->begin(bytes);
+    const auto count = readBoundedTaskVector(start, ranges, operation,
+        [&](uint64_t offset, const std::vector<BorrowedRange>& window) {
+          require(offset == start + calls * kExactReadRangeBytes && budget->activeReads() == 1,
+              "Actual vector lost its logical position or owner");
+          ++calls;
+          return actualVectorRead(descriptor, offset, window);
+        }, [&] { require(budget->activeReads() == 1, "Vector owner was released before completion"); });
+    require(count == bytes, "Actual borrowed vector span differs");
+  }
+  for (size_t i = 0; i < first.size(); ++i) {
+    require(first[i] == static_cast<char>((start + i) % 251), "Actual vector first destination differs");
+  }
+  for (size_t i = 0; i < second.size(); ++i) {
+    require(second[i] == static_cast<char>((start + prefix + gap + i) % 251),
+        "Actual vector second destination lost skipped range");
+  }
+  const auto counters = budget->snapshot();
+  require(calls == 3 && counters.requested_bytes == bytes && counters.returned_bytes == bytes
+      && counters.payload_calls == 3 && counters.failed_calls == 0 && budget->activeReads() == 0,
+      "Actual vector joined request/return accounting differs");
+  // Ordinary EOF is part of the original borrowed-vector API. Preserve the
+  // first short physical result and do not open the next bounded window.
+  auto eofBudget = std::make_shared<TaskObjectReadBudget>(bytes);
+  calls = 0;
+  {
+    auto operation = eofBudget->begin(bytes);
+    const auto count = readBoundedTaskVector(start + bytes - 1, ranges, operation,
+        [&](uint64_t offset, const std::vector<BorrowedRange>& window) {
+          ++calls;
+          return actualVectorRead(descriptor, offset, window);
+        }, [] {});
+    require(count == 1, "Actual short EOF vector result differs");
+  }
+  require(calls == 1 && eofBudget->requestedBytes() == bytes && eofBudget->completedReturnedBytes() == 1
+      && eofBudget->snapshot().payload_calls == 1 && eofBudget->activeReads() == 0,
+      "Short ordinary vector read started a later window or lost original accounting");
+  std::cout << "PASS real POSIX preadv 19 MiB + 137 logical vector, 3 MiB skipped, "
+               "3 bounded joined calls, correct borrower positions and ordinary EOF" << '\n';
+}
+
+void actualExactBorrowedVector(int descriptor, uint64_t start) {
+  constexpr size_t smallCount = 2050;
+  constexpr size_t smallBytes = 64;
+  constexpr size_t gap = 3 * 1024 * 1024;
+  constexpr size_t largeBytes = 9 * 1024 * 1024 + 137;
+  constexpr size_t tailCount = 1025;
+  std::vector<char> small(smallCount * smallBytes), large(largeBytes), tail(tailCount);
+  std::vector<BorrowedRange> ranges;
+  for (size_t i = 0; i < smallCount; ++i) {
+    ranges.emplace_back(small.data() + i * smallBytes, smallBytes);
+    if (i % 127 == 0) ranges.emplace_back(nullptr, 0);
+  }
+  ranges.emplace_back(nullptr, gap);
+  ranges.emplace_back(nullptr, 0);
+  ranges.emplace_back(large.data(), large.size());
+  for (size_t i = 0; i < tailCount; ++i) ranges.emplace_back(tail.data() + i, 1);
+  const uint64_t largeStart = start + small.size() + gap;
+  const uint64_t tailStart = largeStart + large.size();
+  constexpr auto window = kExactBorrowedScratchBytes;
+  const std::array<std::pair<uint64_t, uint64_t>, 7> expected{{
+      {start, window}, {start + window, window}, {start + 2 * window, 2 * smallBytes},
+      {largeStart, kExactReadRangeBytes}, {largeStart + kExactReadRangeBytes, largeBytes - kExactReadRangeBytes},
+      {tailStart, 1024}, {tailStart + 1024, 1}}};
+  const uint64_t payload = small.size() + large.size() + tail.size();
+  auto budget = std::make_shared<TaskObjectReadBudget>(payload);
+  auto memory = std::make_shared<PoolEvidence>();
+  auto pool = std::make_shared<CountingPool>(memory, window);
+  size_t calls = 0;
+  {
+    auto operation = budget->begin(payload);
+    readBoundedExactBorrowedVector(start, ranges,
+        [&](uint64_t offset, uint64_t count, char* destination) {
+          require(calls < expected.size() && expected[calls].first == offset
+              && expected[calls].second == count && budget->activeReads() == 1,
+              "Exact vector fetched a gap or lost original byte window");
+          if (offset >= largeStart && offset < tailStart) {
+            require(destination == large.data() + (offset - largeStart) && memory->live == 0,
+                "Large exact vector destination was copied through scratch");
+          }
+          operation.startCall();
+          const auto observed = readLocal(descriptor, destination, count, offset);
+          require(observed == static_cast<ssize_t>(count), "Actual local exact vector range was short");
+          operation.completeCall(count);
+          ++calls;
+        }, [&](uint64_t count) {
+          return std::make_unique<Payload>(pool, count);
+        }, [&] { require(budget->activeReads() == 1, "Exact vector lost its joined task owner"); });
+  }
+  const auto requireBytes = [](const std::vector<char>& bytes, uint64_t offset) {
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      require(bytes[i] == static_cast<char>((offset + i) % 251), "Exact borrowed vector bytes differ");
+    }
+  };
+  requireBytes(small, start);
+  requireBytes(large, largeStart);
+  requireBytes(tail, tailStart);
+  const auto stats = budget->snapshot();
+  require(calls == expected.size() && stats.requested_bytes == payload && stats.returned_bytes == payload
+      && stats.payload_calls == calls && stats.failed_calls == 0 && budget->activeReads() == 0,
+      "Exact vector changed original byte reservation or joined call accounting");
+  require(memory->live == 0 && memory->peak == window && memory->allocations == 4
+      && memory->frees == memory->allocations, "Exact vector scratch was not bounded by the original task pool");
+  std::cout << "PASS exact borrowed contiguous local ranges: 3077 separate requests -> "
+            << calls << " joined calls, skips never read, " << payload << " exact bytes and "
+            << memory->peak << " maximum charged scratch bytes\n";
+
+  // Ordinary constrained task pool: optional scratch must not make existing
+  // borrowed reads depend on extra capacity or repeat any provider request.
+  auto tightMemory = std::make_shared<PoolEvidence>();
+  auto tightPool = std::make_shared<CountingPool>(tightMemory, 0);
+  auto tightBudget = std::make_shared<TaskObjectReadBudget>(smallBytes * 2);
+  std::array<char, smallBytes> left{}, right{};
+  const std::vector<BorrowedRange> tightRanges{{left.data(), left.size()}, {right.data(), right.size()}};
+  calls = 0;
+  {
+    auto operation = tightBudget->begin(smallBytes * 2);
+    readBoundedExactBorrowedVector(start, tightRanges,
+        [&](uint64_t offset, uint64_t count, char* destination) {
+          require(offset == start + calls * smallBytes && count == smallBytes,
+              "Constrained exact vector lost its direct-read position");
+          operation.startCall();
+          const auto received = readLocal(descriptor, destination, count, offset);
+          require(received == static_cast<ssize_t>(count), "Constrained actual local read was short");
+          operation.completeCall(count);
+          ++calls;
+        }, [&](uint64_t count) -> std::unique_ptr<Payload> {
+          try { return std::make_unique<Payload>(tightPool, count); }
+          catch (const std::bad_alloc&) { return {}; }
+        }, [&] { require(tightBudget->activeReads() == 1, "Constrained exact vector lost owner"); });
+  }
+  require(calls == 2 && tightMemory->live == 0 && tightMemory->allocations == 0
+      && tightBudget->snapshot().payload_calls == 2 && tightBudget->completedReturnedBytes() == smallBytes * 2
+      && std::equal(left.begin(), left.end(), small.begin())
+      && std::equal(right.begin(), right.end(), small.begin() + smallBytes),
+      "Optional scratch exhausted changed ordinary direct exact read");
+  std::cout << "PASS zero-headroom optional scratch preserves direct joined exact reads\n";
+}
+
+void actualBorrowedPayload() {
+  constexpr uint64_t start = 13;
+  constexpr size_t bytes = 2 * kExactReadRangeBytes + 3 * 1024 * 1024 + 137;
+  const auto close = [](std::FILE* file) { (void)std::fclose(file); };
+  std::unique_ptr<std::FILE, decltype(close)> file(std::tmpfile(), close);
+  require(static_cast<bool>(file), "Cannot create actual Native large-read fixture");
+  const auto dataAt = [](uint64_t position) { return static_cast<char>(position % 251); };
+  std::array<char, 64 * 1024> scratch{};
+  for (uint64_t offset = 0; offset < start + bytes;) {
+    const auto count = std::min<uint64_t>(scratch.size(), start + bytes - offset);
+    for (uint64_t i = 0; i < count; ++i) scratch[i] = dataAt(offset + i);
+    require(std::fwrite(scratch.data(), 1, count, file.get()) == count, "Cannot write large-read fixture");
+    offset += count;
+  }
+  require(std::fflush(file.get()) == 0, "Cannot flush large-read fixture");
+  const auto descriptor = ::fileno(file.get());
+  require(descriptor >= 0, "Cannot obtain large-read source descriptor");
+  // The same component used by production borrowed pread and task-owned
+  // regions writes directly into the caller's existing contiguous allocation.
+  std::vector<char> destination(bytes);
+  auto budget = std::make_shared<TaskObjectReadBudget>(bytes);
+  unsigned calls = 0;
+  {
+    auto operation = budget->begin(bytes);
+    readBoundedTaskPayload(start, destination, operation,
+        [&](uint64_t offset, std::span<char> window) -> std::string_view {
+          require(offset == start + calls * kExactReadRangeBytes
+              && window.data() == destination.data() + (offset - start)
+              && window.size() <= kExactReadRangeBytes
+              && budget->activeReads() == 1,
+              "Large borrowed read lost destination offset or original ownership");
+          const auto received = readLocal(descriptor, window.data(), window.size(), offset);
+          require(received == static_cast<ssize_t>(window.size()), "Actual large local read ended early");
+          ++calls;
+          return {window.data(), window.size()};
+        }, [&] { require(budget->activeReads() == 1, "Large read lost ownership"); });
+  }
+  for (size_t i = 0; i < destination.size(); ++i) {
+    require(destination[i] == dataAt(start + i), "Actual large borrowed payload differs");
+  }
+  const auto stats = budget->snapshot();
+  require(calls == 3 && stats.payload_calls == 3 && stats.requested_bytes == bytes
+      && stats.returned_bytes == bytes && stats.failed_calls == 0 && budget->activeReads() == 0,
+      "Actual large Native borrowed-read accounting differs");
+  // Some actual ReadFile implementations supply a separate borrowed view.
+  // Copy that observed view into the requested caller span, without a second
+  // whole-payload allocation or a second provider request.
+  auto alternateBudget = std::make_shared<TaskObjectReadBudget>(scratch.size());
+  {
+    auto operation = alternateBudget->begin(scratch.size());
+    readBoundedTaskPayload(start, std::span<char>(destination.data(), scratch.size()), operation,
+        [&](uint64_t offset, std::span<char> window) -> std::string_view {
+          const auto received = readLocal(descriptor, scratch.data(), window.size(), offset);
+          require(received == static_cast<ssize_t>(window.size()), "Actual alternate local view read ended early");
+          return {scratch.data(), window.size()};
+        }, [] {});
+  }
+  require(std::equal(scratch.begin(), scratch.end(), destination.begin())
+      && alternateBudget->completedReturnedBytes() == scratch.size()
+      && alternateBudget->snapshot().payload_calls == 1,
+      "Actual alternate backend result view did not complete caller destination");
+  std::cout << "PASS actual borrowed 19 MiB + 137 file read: 3 joined <=8 MiB ranges, "
+               "one caller payload, exact accounting and alternate view" << '\n';
+  actualBorrowedVector(descriptor, start, bytes);
+  actualExactBorrowedVector(descriptor, start);
 }
 
 void completeRegionPreflight() {
@@ -435,10 +687,16 @@ void actualSingleCallComparison() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 1 && (argc != 2 || std::string_view(argv[1]) != "region-preflight")) return 2;
+  if (argc != 1 && (argc != 2 || (std::string_view(argv[1]) != "region-preflight"
+      && std::string_view(argv[1]) != "bounded-payload"))) return 2;
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "bounded-payload") {
+      actualBorrowedPayload();
+      return 0;
+    }
     completeRegionPreflight();
     if (argc == 2) return 0;
+    actualBorrowedPayload();
     retainedActualPayload();
     stagedFailureAndPublication();
     actualBoundedRangeAccounting();

@@ -1,18 +1,22 @@
 package org.pangrova.connector.paimon;
 
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.SplitGenerator;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -24,12 +28,15 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.function.Consumer;
@@ -80,23 +87,52 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
             Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores,
             Consumer<PaimonRetainedPublication> requireOwner) throws IOException {
-        return open(accepted, members, location, stores, requireOwner, () -> {});
+        return open(accepted, location, requireOwner, () -> {},
+                () -> PaimonCatalogAppendSession.openAccepted(accepted, members, location, stores));
     }
 
-    static PaimonRetainedFileScan open(PaimonAcceptedRequest accepted,
+    static PaimonRetainedFileScan openOrdered(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint) throws IOException {
+        return open(accepted, location, requireOwner, checkpoint,
+                () -> PaimonCatalogAppendSession.openOrderedAccepted(accepted, members, location, stores, checkpoint));
+    }
+
+    static PaimonRetainedFileScan openPaged(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members,
+            java.util.function.Function<String, java.util.Optional<CatalogObjectMembership.Receipt>> member,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint) throws IOException {
+        return open(accepted, location, requireOwner, checkpoint, true,
+                () -> PaimonCatalogAppendSession.openPointAccepted(accepted, members, location, stores, checkpoint,
+                        () -> requireOwner.accept(accepted.accepted()), member));
+    }
+
+    @FunctionalInterface
+    private interface AcceptedInputOpen {
+        PaimonCatalogAppendSession.AcceptedInput open() throws IOException;
+    }
+
+    private static PaimonRetainedFileScan open(PaimonAcceptedRequest accepted, ObjectLocation location,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint, AcceptedInputOpen inputOpen)
+            throws IOException {
+        return open(accepted, location, requireOwner, checkpoint, false, inputOpen);
+    }
+
+    private static PaimonRetainedFileScan open(PaimonAcceptedRequest accepted, ObjectLocation location,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint, boolean segmented,
+            AcceptedInputOpen inputOpen) throws IOException {
         checkpoint.run();
         var publication = Objects.requireNonNull(accepted, "accepted publication").accepted();
         var owner = Objects.requireNonNull(requireOwner, "retained owner validation");
         PaimonCatalogAppendSession.requireRetainedRoute(publication.root().scope(), location);
         owner.accept(publication);
         checkpoint.run();
-        var input = PaimonCatalogAppendSession.openAccepted(accepted, members, location, stores, checkpoint);
+        var input = inputOpen.open();
         try {
             checkpoint.run();
-            var prepared = prepare(accepted, input, location, checkpoint);
+            var prepared = prepare(accepted, input, location, checkpoint, segmented);
             owner.accept(publication);
             checkpoint.run();
             return new PaimonRetainedFileScan(input, prepared, publication, owner);
@@ -114,7 +150,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     public synchronized org.pangrova.connector.api.metadata.table.ConnectorReadSelection readSelection() {
         requireActiveOwner();
         if (selection == null) {
-            var selected = PaimonRetainedReadSelection.from(publication, prepared.table(), prepared.ordered().size());
+            var selected = PaimonRetainedReadSelection.from(publication, prepared.table(), prepared.statistics());
             requireActiveOwner();
             selection = selected;
         }
@@ -124,6 +160,31 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     synchronized org.apache.paimon.types.RowType rowType() {
         requireActiveOwner();
         return prepared.table().rowType();
+    }
+
+    /** A detached single-file split, admitted only after the complete SDK plan and closure agree. */
+    record ScalarFile(SnapshotDataFile file, DataSplit split, PaimonRetainedObjects.Member original) {}
+
+    synchronized List<ScalarFile> scalarFiles(Runnable checkpoint) throws IOException {
+        requireActiveOwner();
+        var inventory = input.io().retainedInventory();
+        var result = new ArrayList<ScalarFile>();
+        for (var split : prepared.ordered()) {
+            checkpoint.run();
+            var file = requireFile(split);
+            var raw = file.raw();
+            var original = inventory.findMember(raw.path()).orElseThrow();
+            var selected = singleFile(file.sdk(), file.metadata());
+            if (!original.revision().equals(file.revision())
+                    || !selected.convertToRawFiles().orElseThrow().equals(List.of(raw))
+                    || !"parquet".equalsIgnoreCase(file.metadata().fileFormat())) {
+                throw new IOException("Scalar Paimon source differs from the accepted Parquet revision");
+            }
+            result.add(new ScalarFile(new SnapshotDataFile(raw.path(), raw.rowCount(), raw.fileSize(), "parquet"),
+                    selected, original));
+        }
+        requireActiveOwner();
+        return List.copyOf(result);
     }
 
     /** Whole files in canonical URI order for deterministic file checkpointing, not SQL row order. */
@@ -149,10 +210,42 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     public synchronized PaimonRetainedFileRead.Candidate nativeCandidate(Split expected,
             SourceCatalogDeclaration catalog) {
         requireActiveOwner();
-        var file = requireFile(expected);
-        var candidate = new PaimonRetainedFileRead.Candidate(file.ordinal(), nativeDescriptor(file, catalog));
+        var candidate = nativeCandidate(requireFile(expected), catalog);
         requireActiveOwner();
         return candidate;
+    }
+
+    /**
+     * Reconcile and transfer at most one immutable descriptor cohort at a time.
+     * The live retained owner and checkpoint surround each metadata operation, including the callback.
+     * A failed or incomplete visit never certifies the SDK's complete inventory.
+     */
+    synchronized void visitNativeCandidates(SourceCatalogDeclaration catalog, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) {
+        Objects.requireNonNull(checkpoint);
+        Objects.requireNonNull(visitor);
+        var ordered = prepared.ordered();
+        requireActiveOwner();
+        for (int start = 0; start < ordered.size(); start += PaimonRetainedFileRead.MAX_BATCH) {
+            checkpoint.run();
+            requireActiveOwner();
+            int end = Math.min(ordered.size(), start + PaimonRetainedFileRead.MAX_BATCH);
+            var batch = new ArrayList<PaimonRetainedFileRead.Candidate>(end - start);
+            for (int index = start; index < end; index++) {
+                checkpoint.run();
+                batch.add(nativeCandidate(requireFile(ordered.get(index)), catalog));
+            }
+            checkpoint.run();
+            visitor.accept(List.copyOf(batch));
+            checkpoint.run();
+            requireActiveOwner();
+        }
+        checkpoint.run();
+        requireActiveOwner();
+    }
+
+    private PaimonRetainedFileRead.Candidate nativeCandidate(File file, SourceCatalogDeclaration catalog) {
+        return new PaimonRetainedFileRead.Candidate(file.ordinal(), nativeDescriptor(file, catalog));
     }
 
     private org.pangrova.protocol.v2.DataSplit nativeDescriptor(File file, SourceCatalogDeclaration catalog) {
@@ -198,7 +291,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     }
 
     static DataSplit singleFile(DataSplit original, DataFileMeta selected) {
-        // Paimon 1.4.1's public DataSplit builder preserves the same physical
+        // The official SDK's public DataSplit builder preserves the same physical
         // partition/bucket context as filterDataFile, without rescanning every
         // sibling file on each completed-file checkpoint. No deletion file is admitted.
         return DataSplit.builder().withSnapshot(original.snapshotId()).withPartition(original.partition())
@@ -231,7 +324,8 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     /** The accepted inventory's canonical URI order is also the immutable PG ordinal order. */
     private record IndexedReceipt(CatalogObjectMembership.Receipt receipt, long ordinal) {}
 
-    private record Prepared(FileStoreTable table, ReadBuilder builder, List<Split> ordered, Map<String, File> byId) {
+    private record Prepared(FileStoreTable table, ReadBuilder builder, List<Split> ordered, Map<String, File> byId,
+            TableStatistics statistics) {
         Prepared {
             ordered = List.copyOf(ordered);
             byId = Map.copyOf(byId);
@@ -239,37 +333,122 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
 
         static Prepared of(FileStoreTable table, ReadBuilder builder, List<File> files) {
             var index = new HashMap<String, File>();
+            long rows = 0;
+            long bytes = 0;
             for (var file : files) {
+                rows = Math.addExact(rows, file.identity().rows());
+                bytes = Math.addExact(bytes, file.metadata().fileSize());
                 if (index.putIfAbsent(file.identity().id(), file) != null) {
                     throw new IllegalStateException("Duplicate Paimon retained file identity");
                 }
             }
-            return new Prepared(table, builder, files.stream().map(File::identity).toList(), index);
+            return new Prepared(table, builder, files.stream().map(File::identity).toList(), index,
+                    new TableStatistics(rows, bytes, files.size(), Map.of()));
         }
     }
 
     private static Prepared prepare(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
-            ObjectLocation location, Runnable checkpoint) throws IOException {
+            ObjectLocation location, Runnable checkpoint, boolean segmented) throws IOException {
         checkpoint.run();
         Snapshot snapshot = input.loader().load().orElseThrow();
         checkpoint.run();
         var bound = PaimonRetainedSchema.open(input.head(), accepted.accepted().root().schemaFingerprint(), snapshot,
                 input.io(), PaimonManifestClosure.Budget.maximum());
-        checkpoint.run();
-        var verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, input, snapshot, bound, checkpoint);
+        return prepare(accepted, input, location, checkpoint, snapshot, bound, segmented);
+    }
+
+    private static Prepared prepare(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
+            ObjectLocation location, Runnable checkpoint, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            boolean segmented) throws IOException {
         checkpoint.run();
         var table = FileStoreTableFactory.create(input.io(), new Path(input.head().tableRoot()), bound.schema(),
                 PaimonCatalogAppendSession.environment(input.loader(), null));
         var builder = table.newReadBuilder();
-        checkpoint.run();
-        var splits = reconcile(accepted.accepted(), snapshot, verified, builder.newScan().plan().splits(), location,
-                checkpoint);
+        PaimonSnapshotCommitPolicy.VerifiedSelection verified;
+        Iterable<org.apache.paimon.table.source.Split> selected;
+        if (segmented && table.primaryKeys().isEmpty()
+                && PaimonManifestClosure.ordinaryCompaction(table.coreOptions())) {
+            var slices = PaimonSnapshotCommitPolicy.segmentedSelection(
+                    input.head(), snapshot, bound, input.io(), input.loader().compactionHistory(), checkpoint);
+            verified = slices.proof();
+            if (!verified.membership().matches(accepted.accepted())) {
+                throw new IOException("Paimon SDK slices differ from the original accepted closure");
+            }
+            selected = sdkSlices(table, snapshot, verified, slices.sdkFiles(), checkpoint);
+        } else {
+            verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, input, snapshot, bound, checkpoint);
+            checkpoint.run();
+            selected = builder.newScan().plan().splits();
+        }
+        var splits = reconcile(accepted.accepted(), snapshot, verified, selected, location, checkpoint);
         checkpoint.run();
         return Prepared.of(table, builder, splits);
     }
 
+    private record PhysicalSlice(BinaryRow partition, int bucket, int totalBuckets) {}
+
+    private static Iterable<org.apache.paimon.table.source.Split> sdkSlices(FileStoreTable table, Snapshot snapshot,
+            PaimonSnapshotCommitPolicy.VerifiedSelection verified, Map<String, DataFileMeta> sdk,
+            Runnable checkpoint) {
+        var slices = new LinkedHashMap<PhysicalSlice, List<DataFileMeta>>();
+        for (var receipt : verified.receipts()) {
+            checkpoint.run();
+            var file = verified.dataFiles().get(receipt.uri());
+            if (file == null) continue;
+            var slice = new PhysicalSlice(file.partition(), file.bucket(), file.totalBuckets());
+            slices.computeIfAbsent(slice, ignored -> new ArrayList<>())
+                    .add(Objects.requireNonNull(sdk.get(receipt.uri())));
+        }
+        // The verified manifest contributed exact original Metadata; the SDK owns split generation.
+        // Iterate one physical group at a time without re-scanning the snapshot for each group.
+        var generator = table.newSnapshotReader().splitGenerator();
+        return () -> new Iterator<>() {
+            private final Iterator<Map.Entry<PhysicalSlice, List<DataFileMeta>>> groups = slices.entrySet().iterator();
+            private Iterator<org.apache.paimon.table.source.Split> splits =
+                    List.<org.apache.paimon.table.source.Split>of().iterator();
+
+            @Override public boolean hasNext() {
+                while (!splits.hasNext() && groups.hasNext()) {
+                    checkpoint.run();
+                    var group = groups.next();
+                    splits = splitSlice(table, snapshot, generator, group.getKey(), group.getValue()).iterator();
+                    checkpoint.run();
+                }
+                return splits.hasNext();
+            }
+
+            @Override public org.apache.paimon.table.source.Split next() {
+                if (!hasNext()) throw new NoSuchElementException();
+                return splits.next();
+            }
+        };
+    }
+
+    private static List<org.apache.paimon.table.source.Split> splitSlice(FileStoreTable table, Snapshot snapshot,
+            SplitGenerator generator, PhysicalSlice group, List<DataFileMeta> files) {
+        var path = table.store().pathFactory().bucketPath(group.partition(), group.bucket()).toString();
+        return generator.splitForBatch(files).stream().<org.apache.paimon.table.source.Split>map(split ->
+                DataSplit.builder().withSnapshot(snapshot.id()).withPartition(group.partition())
+                        .withBucket(group.bucket()).withBucketPath(path).withTotalBuckets(group.totalBuckets())
+                        .withDataFiles(split.files).isStreaming(false).rawConvertible(split.rawConvertible).build())
+                .toList();
+    }
+
+    /** Borrow an already-open original input; its caller retains the close and owner obligations. */
+    static void readAcceptedRows(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
+            ObjectLocation location, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            Consumer<PaimonRetainedPublication> owner, Consumer<InternalRow> rows) throws Exception {
+        var publication = accepted.accepted();
+        owner.accept(publication);
+        var prepared = prepare(accepted, input, location, () -> {}, snapshot, bound, false);
+        var scan = new PaimonRetainedFileScan(input, prepared, publication, owner);
+        for (var split : scan.splits()) scan.read(split, rows);
+        owner.accept(publication);
+    }
+
     private static List<File> reconcile(PaimonRetainedPublication accepted, Snapshot snapshot,
-            PaimonSnapshotCommitPolicy.VerifiedSelection verified, List<org.apache.paimon.table.source.Split> sdk,
+            PaimonSnapshotCommitPolicy.VerifiedSelection verified,
+            Iterable<org.apache.paimon.table.source.Split> sdk,
             ObjectLocation location, Runnable checkpoint) throws IOException {
         checkpoint.run();
         var primary = new HashMap<>(verified.dataFiles());

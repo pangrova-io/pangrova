@@ -6,7 +6,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.coordinator.feature.TrainingDatasetRetentionMaintenance;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.generation.api.publication.GenerationManifest;
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 
@@ -32,12 +32,12 @@ final class DatasetRetentionPollOracle {
             sql.execute("ANALYZE training_dataset_reclaim_members");
             sql.execute("ALTER FUNCTION dataset_reclaim_receipt(artifact_build_outputs) "
                     + "RENAME TO original_receipt_digest");
-            sql.execute("CREATE TABLE observed_digests(statement_text text)");
+            sql.execute("CREATE TABLE observed_digests(statement_text text, depth int)");
             sql.execute("""
                     CREATE FUNCTION dataset_reclaim_receipt(o artifact_build_outputs) RETURNS bytea
                     LANGUAGE plpgsql VOLATILE STRICT AS $$
                     BEGIN
-                        INSERT INTO observed_digests VALUES(current_query());
+                        INSERT INTO observed_digests VALUES(current_query(),pg_trigger_depth());
                         RETURN original_receipt_digest(o);
                     END $$
                     """);
@@ -49,34 +49,34 @@ final class DatasetRetentionPollOracle {
             assertThat(acknowledged.add(receipt.objectId())).isTrue();
         };
         assertThat(poll(store, jobs, manifest, created, storage)).isFalse();
-        assertThat(digests(db)).isZero();
+        requireDigests(db, 0, 0);
         var expired = created.plusSeconds(61);
         assertThat(poll(store, jobs, manifest, expired, storage)).isTrue();
         assertThat(acknowledged).hasSize(4);
-        assertThat(digests(db)).isEqualTo(8);
+        requireDigests(db, 4, 4);
         var stores = ModelAuthorityFixtures.artifacts();
-        var restarted = AiInfrastructureStores.trainingDatasets(db, stores.builds(db), stores.authority(),
+        var restarted = DataCatalogStores.trainingDatasets(db, stores.builds(db), stores.authority(),
                 new JdbcExecutionTransactionFence());
         assertThat(poll(restarted, jobs, manifest, expired, storage)).isFalse();
-        assertThat(digests(db)).isEqualTo(8);
+        requireDigests(db, 4, 4);
         unavailable.set(true);
         assertThat(poll(restarted, jobs, manifest, expired.plusSeconds(1), storage)).isFalse();
-        assertThat(digests(db)).isEqualTo(12);
+        requireDigests(db, 8, 4);
         unavailable.set(false);
         assertThat(poll(restarted, jobs, manifest, expired.plusSeconds(900), storage)).isFalse();
-        assertThat(digests(db)).isEqualTo(12);
+        requireDigests(db, 8, 4);
         var due = expired.plusSeconds(901);
         for (int before = 4; before < 257; before += 4) {
             int count = Math.min(4, 257 - before);
             assertThat(poll(restarted, jobs, manifest, due, storage)).isEqualTo(before + count < 257);
             assertThat(acknowledged).hasSize(before + count);
-            assertThat(digests(db)).isEqualTo(2 * (before + count) + 4);
+            requireDigests(db, before + count + 4, before + count);
             if (before == 244) requireIndexedPagePlan(db, manifest);
             due = due.plusSeconds(1);
         }
         assertThat(restarted.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
         assertThat(poll(restarted, jobs, manifest, due, storage)).isFalse();
-        assertThat(digests(db)).isEqualTo(518);
+        requireDigests(db, 261, 257);
     }
 
     private static boolean poll(TrainingDatasetLifecycleStore store, GenerationJobStore jobs,
@@ -87,15 +87,39 @@ final class DatasetRetentionPollOracle {
                         manifest.generation(), manifest.sourceSnapshot()).orElseThrow(),
                 (version, receipts, ack) -> receipts.forEach(receipt -> {
                     storage.accept(receipt);
-                    ack.accept(receipt);
+                    ack.accept(observed(receipt));
                 }), Clock.fixed(now, ZoneOffset.UTC)).poll();
     }
 
-    private static int digests(DataSource db) throws SQLException {
+    /** Fixture only. The SDK-backed fixture independently supplies an actual provider observation. */
+    static TrainingDatasetLifecycleStore.ArtifactReclaimCompletion observed(
+            TrainingDatasetLifecycleStore.ArtifactReclaim receipt) {
+        var revision = receipt.exactRevision().orElseGet(() -> new org.pangrova.common.file.ExactObjectRevision(
+                org.pangrova.common.enums.StorageType.S3, "a".repeat(64),
+                java.net.URI.create(receipt.uri()).getRawPath().substring(1),
+                receipt.s3VersionId(), receipt.sizeBytes()));
+        return new TrainingDatasetLifecycleStore.ArtifactReclaimCompletion(receipt,
+                new org.pangrova.common.file.ExactObjectReclaimEvidence(revision, receipt.checksumSha256(),
+                        org.pangrova.common.enums.ExactObjectReclaimObservation.ALREADY_ABSENT,
+                        org.pangrova.common.enums.ExactObjectAbsenceReason.NO_SUCH_VERSION));
+    }
+
+    // A successful ACK rechecks the seal in the UPDATE predicate and independently in V375's
+    // BEFORE trigger. A failed storage call can only consume the bounded candidate SELECT.
+    private static void requireDigests(DataSource db, int candidates, int acknowledgements) throws SQLException {
         try (var connection = db.getConnection(); var query = connection.createStatement();
-                var rows = query.executeQuery("SELECT count(*) FROM observed_digests")) {
+                var rows = query.executeQuery("""
+                        SELECT count(*),
+                            count(*) FILTER (WHERE depth=0 AND statement_text LIKE 'SELECT o.*%'),
+                            count(*) FILTER (WHERE depth=0 AND statement_text LIKE 'UPDATE artifact_build_outputs%'),
+                            count(*) FILTER (WHERE depth=1 AND statement_text LIKE 'UPDATE artifact_build_outputs%')
+                        FROM observed_digests
+                        """)) {
             assertThat(rows.next()).isTrue();
-            return rows.getInt(1);
+            assertThat(rows.getInt(1)).isEqualTo(candidates + 2 * acknowledgements);
+            assertThat(rows.getInt(2)).isEqualTo(candidates);
+            assertThat(rows.getInt(3)).isEqualTo(acknowledgements);
+            assertThat(rows.getInt(4)).isEqualTo(acknowledgements);
         }
     }
 

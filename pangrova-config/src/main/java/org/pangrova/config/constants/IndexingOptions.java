@@ -24,6 +24,10 @@ public final class IndexingOptions {
             ConfigOptions.key("indexing.build.max-concurrent-per-tenant")
                     .intType().defaultValue(2)
                     .withDescription("Maximum admitted scalar builds for one tenant").build();
+    public static final ConfigOption<Integer> BUILD_MAX_PENDING =
+            ConfigOptions.key("indexing.build.max-pending")
+                    .intType().defaultValue(64)
+                    .withDescription("Maximum deferred scalar builds retained while dispatch is at capacity").build();
     public static final ConfigOption<Long> CACHE_SIZE_BYTES = ConfigOptions.key("indexing.cache.size-bytes")
             .longType().defaultValue(-1L)
             .withDescription("Coordinator scalar evaluation cache bytes; "
@@ -34,17 +38,6 @@ public final class IndexingOptions {
     public static final ConfigOption<Long> EVAL_TIMEOUT_MS = ConfigOptions.key("indexing.eval.timeout-ms")
             .longType().defaultValue(5_000L)
             .withDescription("Timeout for one scalar split evaluation").build();
-    public static final ConfigOption<Integer> EVAL_CIRCUIT_FAILURE_THRESHOLD =
-            ConfigOptions.key("indexing.eval.circuit-failure-threshold")
-                    .intType().defaultValue(5)
-                    .withDescription("Failures before the scalar evaluation circuit opens").build();
-    public static final ConfigOption<Integer> EVAL_CIRCUIT_OPEN_SECONDS =
-            ConfigOptions.key("indexing.eval.circuit-open-seconds")
-                    .intType().defaultValue(60)
-                    .withDescription("Seconds the scalar evaluation circuit stays open").build();
-    public static final ConfigOption<Boolean> EVAL_INCLUDE_STALE = ConfigOptions.key("indexing.eval.include-stale")
-            .booleanType().defaultValue(true)
-            .withDescription("Allow conservative evaluation hints for STALE scalar indexes").build();
     public static final ConfigOption<Integer> GC_INTERVAL_MINUTES = ConfigOptions.key("indexing.gc.interval-minutes")
             .intType().defaultValue(60)
             .withDescription("Interval between index garbage-collection passes").build();
@@ -108,9 +101,8 @@ public final class IndexingOptions {
 
     public static final List<ConfigOption<?>> ALL = List.of(
             BUILD_THREAD_POOL_SIZE, BUILD_PARALLELISM, BUILD_BATCH_FLUSH_SIZE,
-            BUILD_MAX_CONCURRENT_PER_TENANT, CACHE_SIZE_BYTES, EVAL_PARALLELISM,
-            EVAL_TIMEOUT_MS, EVAL_CIRCUIT_FAILURE_THRESHOLD, EVAL_CIRCUIT_OPEN_SECONDS,
-            EVAL_INCLUDE_STALE, GC_INTERVAL_MINUTES, GC_GRACE_PERIOD_MINUTES,
+            BUILD_MAX_CONCURRENT_PER_TENANT, BUILD_MAX_PENDING, CACHE_SIZE_BYTES, EVAL_PARALLELISM,
+            EVAL_TIMEOUT_MS, GC_INTERVAL_MINUTES, GC_GRACE_PERIOD_MINUTES,
             COMMIT_LISTENER_ENABLED, COMMIT_LISTENER_POLL_BATCH_SIZE,
             CONSISTENCY_CHECK_INTERVAL_MINUTES, CONSISTENCY_REBUILD_THRESHOLD,
             CONSISTENCY_AUTO_REBUILD_ENABLED, CONSISTENCY_STUCK_MULTIPLIER,

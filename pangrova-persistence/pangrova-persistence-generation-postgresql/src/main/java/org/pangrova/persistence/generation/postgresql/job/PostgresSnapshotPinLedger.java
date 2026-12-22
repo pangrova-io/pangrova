@@ -36,19 +36,47 @@ final class PostgresSnapshotPinLedger {
             + "index_id,generation,attempt_id,source_id,source_snapshot,principal,authorization_scope_bytes,"
             + "state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'INTENDED',?,?) ON CONFLICT DO NOTHING";
     private static final String FIND_PIN_SQL = "SELECT " + COLUMNS
-            + " FROM artifact_snapshot_pins WHERE tenant_id=? AND pin_owner=?";
+            + " FROM artifact_snapshot_pins WHERE owner_kind='INDEX' AND tenant_id=? AND pin_owner=?";
     private static final String FIND_PIN_FOR_UPDATE_SQL = FIND_PIN_SQL + " FOR UPDATE";
     private static final String FIND_PIN_FOR_JOB_SQL = "SELECT " + COLUMNS
-            + " FROM artifact_snapshot_pins WHERE tenant_id=? AND job_id=?";
+            + " FROM artifact_snapshot_pins WHERE owner_kind='INDEX' AND tenant_id=? AND job_id=?";
     private static final Duration CLEANUP_RETRY_DELAY = Duration.ofMinutes(15);
+    private static final String HAS_PUBLISHED_OUTPUT_OBLIGATION = """
+            EXISTS (
+                SELECT 1 FROM artifact_build_jobs original
+                WHERE original.tenant_id=p.tenant_id AND original.job_id=p.job_id
+                  AND original.state='PUBLISHED' AND original.native_index_reclaimed_at IS NULL
+                  AND original.artifact_type IN ('TEXT_INDEX','VECTOR_INDEX')
+                  AND (original.published_object_count>0 OR EXISTS (
+                      SELECT 1 FROM artifact_build_outputs o
+                      WHERE o.tenant_id=original.tenant_id AND o.job_id=original.job_id)))
+            OR EXISTS (
+                SELECT 1 FROM index_generation_manifests m
+                JOIN index_descriptors d ON d.index_id=m.index_id AND d.tenant_id=p.tenant_id
+                WHERE m.index_id=p.index_id AND m.generation=p.generation
+                  AND m.source_id=p.source_id AND m.source_snapshot=p.source_snapshot
+                  AND m.object_count>0 AND m.artifact_type IN ('TEXT_INDEX','VECTOR_INDEX')
+                  AND (m.state<>'RETIRED' OR NOT EXISTS (
+                      SELECT 1 FROM artifact_build_jobs terminal
+                      WHERE terminal.tenant_id=p.tenant_id AND terminal.job_id=p.job_id
+                        AND terminal.artifact_id=p.index_id AND terminal.staging_generation=m.generation::text
+                        AND terminal.source_id=m.source_id AND terminal.source_snapshot=m.source_snapshot
+                        AND terminal.artifact_type=m.artifact_type AND terminal.manifest_sha256=m.manifest_sha256
+                        AND terminal.published_object_count=m.object_count
+                        AND terminal.published_total_bytes=m.total_bytes
+                        AND terminal.native_index_reclaimed_at IS NOT NULL)))
+            """;
     private static final String CLEANUP_ELIGIBILITY_SQL = """
              FROM artifact_snapshot_pins p
             LEFT JOIN artifact_build_jobs j ON j.tenant_id=p.tenant_id AND j.job_id=p.job_id
-            WHERE p.state IN ('INTENDED','PINNED','RELEASING')
+            WHERE p.owner_kind='INDEX' AND p.state IN ('INTENDED','PINNED','RELEASING')
               AND (p.state<>'INTENDED' OR p.job_id IS NULL)
               AND (p.cleanup_retry_at IS NULL OR p.cleanup_retry_at<=?)
               AND NOT EXISTS (SELECT 1 FROM artifact_snapshot_pin_references r
                   WHERE r.tenant_id=p.tenant_id AND r.pin_owner=p.pin_owner)
+              AND NOT (\
+            """ + HAS_PUBLISHED_OUTPUT_OBLIGATION + """
+            )
               AND (
                 p.state='RELEASING'
                 OR (p.job_id IS NULL AND p.created_at<=? AND NOT EXISTS (
@@ -95,14 +123,14 @@ final class PostgresSnapshotPinLedger {
             CROSS JOIN LATERAL (
                 SELECT COUNT(*) AS pin_count, MIN(created_at) AS oldest
                 FROM (SELECT created_at FROM artifact_snapshot_pins
-                      WHERE state=states.state ORDER BY created_at LIMIT ?) AS bounded
+                      WHERE owner_kind='INDEX' AND state=states.state ORDER BY created_at LIMIT ?) AS bounded
             ) AS observed
             ORDER BY states.state
             """;
 
     private static final String UNBOUND_RECOVERY_ELIGIBILITY_SQL = " FROM artifact_snapshot_pins p "
             + "JOIN index_descriptors d ON d.index_id=p.index_id AND d.tenant_id=p.tenant_id "
-            + "WHERE p.job_id IS NULL AND p.state IN ('INTENDED','PINNED') "
+            + "WHERE p.owner_kind='INDEX' AND p.job_id IS NULL AND p.state IN ('INTENDED','PINNED') "
             + "AND p.updated_at<=? AND ((d.state='BUILDING' AND d.generation=p.generation "
             + "AND d.build_snapshot_id=p.source_snapshot AND d.native_submission_attempt_id=p.attempt_id) OR "
             + "(d.state IN ('READY','STALE') AND EXISTS (SELECT 1 FROM index_generation_builds b "
@@ -117,7 +145,7 @@ final class PostgresSnapshotPinLedger {
             + "JOIN artifact_build_jobs j ON j.tenant_id=p.tenant_id AND j.job_id=p.job_id "
             + "JOIN index_descriptors d ON d.index_id=p.index_id AND d.state<>'DROPPED' "
             + "JOIN execution_anchor a ON a.execution_id=? "
-            + "WHERE p.tenant_id=? AND p.index_id=? AND p.generation=? "
+            + "WHERE p.owner_kind='INDEX' AND p.tenant_id=? AND p.index_id=? AND p.generation=? "
             + "AND p.source_snapshot=? AND p.state='PINNED' AND j.state='PUBLISHED' "
             + "AND j.staging_generation=? FOR UPDATE OF p";
 
@@ -161,7 +189,7 @@ final class PostgresSnapshotPinLedger {
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE artifact_snapshot_pins SET state='PINNED', pinned_at=COALESCE(pinned_at,?), "
-                        + "updated_at=? WHERE tenant_id=? AND pin_owner=? "
+                        + "updated_at=? WHERE owner_kind='INDEX' AND tenant_id=? AND pin_owner=? "
                         + "AND (state='PINNED' OR (state='INTENDED' AND job_id IS NULL))")) {
             setInstant(statement, 1, now);
             setInstant(statement, 2, now);
@@ -178,7 +206,8 @@ final class PostgresSnapshotPinLedger {
         SnapshotPinState state;
         boolean bound;
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT state,job_id FROM artifact_snapshot_pins WHERE tenant_id=? AND pin_owner=? FOR UPDATE")) {
+                "SELECT state,job_id FROM artifact_snapshot_pins "
+                        + "WHERE owner_kind='INDEX' AND tenant_id=? AND pin_owner=? FOR UPDATE")) {
             statement.setString(1, tenantId);
             statement.setString(2, pinOwner);
             try (ResultSet row = statement.executeQuery()) {
@@ -190,12 +219,13 @@ final class PostgresSnapshotPinLedger {
             }
         }
         if (state == SnapshotPinState.RELEASED || (state == SnapshotPinState.INTENDED && bound)
-                || hasReference(connection, tenantId, pinOwner)) {
+                || hasReference(connection, tenantId, pinOwner)
+                || hasPublishedOutputObligation(connection, tenantId, pinOwner)) {
             return false;
         }
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE artifact_snapshot_pins SET state='RELEASING', pinned_at=COALESCE(pinned_at,?), "
-                        + "updated_at=? WHERE tenant_id=? AND pin_owner=? "
+                        + "updated_at=? WHERE owner_kind='INDEX' AND tenant_id=? AND pin_owner=? "
                         + "AND state IN ('INTENDED','PINNED','RELEASING')")) {
             setInstant(statement, 1, now);
             setInstant(statement, 2, now);
@@ -204,6 +234,19 @@ final class PostgresSnapshotPinLedger {
             statement.executeUpdate();
         }
         return true;
+    }
+
+    private static boolean hasPublishedOutputObligation(Connection connection, String tenantId, String pinOwner)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT (" + HAS_PUBLISHED_OUTPUT_OBLIGATION + ") FROM artifact_snapshot_pins p "
+                        + "WHERE p.owner_kind='INDEX' AND p.tenant_id=? AND p.pin_owner=?")) {
+            statement.setString(1, tenantId);
+            statement.setString(2, pinOwner);
+            try (ResultSet row = statement.executeQuery()) {
+                return row.next() && row.getBoolean(1);
+            }
+        }
     }
 
     static Optional<SnapshotPinIntent> claimCleanup(
@@ -228,7 +271,8 @@ final class PostgresSnapshotPinLedger {
             return Optional.empty();
         }
         try (PreparedStatement statement = connection.prepareStatement(
-                "UPDATE artifact_snapshot_pins SET cleanup_retry_at=? WHERE tenant_id=? AND pin_owner=?")) {
+                "UPDATE artifact_snapshot_pins SET cleanup_retry_at=? "
+                        + "WHERE owner_kind='INDEX' AND tenant_id=? AND pin_owner=?")) {
             setInstant(statement, 1, now.plus(CLEANUP_RETRY_DELAY));
             statement.setString(2, tenantId);
             statement.setString(3, pinOwner);
@@ -242,7 +286,7 @@ final class PostgresSnapshotPinLedger {
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE artifact_snapshot_pins SET state='RELEASED', "
                         + "released_at=COALESCE(released_at,?), updated_at=? "
-                        + "WHERE tenant_id=? AND pin_owner=? AND state='RELEASING'")) {
+                        + "WHERE owner_kind='INDEX' AND tenant_id=? AND pin_owner=? AND state='RELEASING'")) {
             setInstant(statement, 1, now);
             setInstant(statement, 2, now);
             statement.setString(3, tenantId);
@@ -296,7 +340,7 @@ final class PostgresSnapshotPinLedger {
         }
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE artifact_snapshot_pins SET job_id=?, updated_at=? "
-                        + "WHERE tenant_id=? AND pin_owner=? AND state='PINNED'")) {
+                        + "WHERE owner_kind='INDEX' AND tenant_id=? AND pin_owner=? AND state='PINNED'")) {
             statement.setString(1, job.jobId());
             setInstant(statement, 2, Instant.now());
             statement.setString(3, job.tenantId());
@@ -394,7 +438,8 @@ final class PostgresSnapshotPinLedger {
         // Persist scheduling progress before connector IO so a persistently unavailable
         // source does not monopolize the oldest bounded batch.
         try (PreparedStatement statement = connection.prepareStatement(
-                "UPDATE artifact_snapshot_pins SET updated_at=? WHERE tenant_id=? AND pin_owner=?")) {
+                "UPDATE artifact_snapshot_pins SET updated_at=? "
+                        + "WHERE owner_kind='INDEX' AND tenant_id=? AND pin_owner=?")) {
             setInstant(statement, 1, now);
             statement.setString(2, tenantId);
             statement.setString(3, pinOwner);
@@ -425,6 +470,9 @@ final class PostgresSnapshotPinLedger {
                 }
             }
         }
+        // The previous statement locked the exact pin. Recheck publication
+        // state in a new READ COMMITTED snapshot before admitting a new holder.
+        requireRetainablePublication(connection, tenantId, pinOwner, executionId);
         try (PreparedStatement statement = connection.prepareStatement(
                 "INSERT INTO artifact_snapshot_pin_references (tenant_id,pin_owner,execution_id) "
                         + "VALUES (?,?,?) ON CONFLICT DO NOTHING")) {
@@ -432,6 +480,37 @@ final class PostgresSnapshotPinLedger {
             statement.setString(2, pinOwner);
             statement.setString(3, executionId);
             statement.executeUpdate();
+        }
+    }
+
+    private static void requireRetainablePublication(Connection connection, String tenantId,
+            String pinOwner, String executionId) throws SQLException {
+        if (connection.getAutoCommit()
+                        || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+            throw new IllegalStateException("Native index retention requires a fresh original-owner transaction");
+        }
+        try (var statement = connection.prepareStatement("""
+                SELECT 1 FROM artifact_snapshot_pins p
+                JOIN artifact_build_jobs j ON j.tenant_id=p.tenant_id AND j.job_id=p.job_id
+                JOIN index_descriptors d ON d.index_id=p.index_id AND d.tenant_id=p.tenant_id
+                WHERE p.tenant_id=? AND p.pin_owner=? AND p.owner_kind='INDEX' AND p.state='PINNED'
+                  AND d.state<>'DROPPED' AND j.state='PUBLISHED'
+                  AND (
+                    EXISTS (SELECT 1 FROM artifact_snapshot_pin_references r
+                        WHERE r.tenant_id=p.tenant_id AND r.pin_owner=p.pin_owner AND r.execution_id=?)
+                    OR EXISTS (SELECT 1 FROM index_generation_manifests m
+                        WHERE m.index_id=p.index_id AND m.generation=p.generation AND m.state='ACTIVE'
+                          AND m.source_id=p.source_id AND m.source_snapshot=p.source_snapshot
+                          AND m.artifact_type=j.artifact_type AND m.manifest_sha256=j.manifest_sha256))
+                """)) {
+            statement.setString(1, tenantId);
+            statement.setString(2, pinOwner);
+            statement.setString(3, executionId);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) {
+                    throw new IllegalStateException("Retired Native index cannot admit a new snapshot holder");
+                }
+            }
         }
     }
 

@@ -32,7 +32,6 @@ class CriticalTestExclusionGuardTest {
     private static final List<String> CRITICAL_TEST_CLASSES = List.of(
             "PipelineIntegrationTest",
             "QueryDispatcherTest",
-            "CoordinatorQueryLifecycleTest",
             "QueryStateMachinePropertyTest",
             "StageFragmenterTest",
             "StageFragmenterPropertyTest",

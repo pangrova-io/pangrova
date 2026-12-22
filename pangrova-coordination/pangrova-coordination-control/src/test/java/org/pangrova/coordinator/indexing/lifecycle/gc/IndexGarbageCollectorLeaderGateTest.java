@@ -54,6 +54,7 @@ class IndexGarbageCollectorLeaderGateTest {
 
         GcResult result = gc.runGc();
 
+        assertThat(result.started()).isFalse();
         assertThat(result.orphanedCount()).isZero();
         assertThat(result.purgedCount()).isZero();
         assertThat(env.store.listStaleCallCount.get())
@@ -72,6 +73,7 @@ class IndexGarbageCollectorLeaderGateTest {
 
         GcResult result = gc.runGc();
 
+        assertThat(result.started()).isTrue();
         assertThat(env.store.listStaleCallCount.get())
                 .as("runGc must query stale mappings when leader")
                 .isPositive();
@@ -87,7 +89,7 @@ class IndexGarbageCollectorLeaderGateTest {
         var config = new IndexingConfig("/tmp/test-idx", false, null, null);
         var resolver = buildResolver();
         var deps = new IndexGcContext(store, new IndexStorageManager(),
-                descriptor -> new org.pangrova.indexing.storage.LocalFileSystemAccessor(), config, null);
+                descriptor -> new org.pangrova.testing.testkit.LocalFileSystemAccessor(), config, null);
         gc = new IndexGarbageCollector(deps, null, null);
 
         gc.runGc();
@@ -95,6 +97,18 @@ class IndexGarbageCollectorLeaderGateTest {
         assertThat(store.listStaleCallCount.get())
                 .as("runGc must execute when no leader election is configured")
                 .isPositive();
+    }
+
+    @Test
+    void scheduledEntryUsesOnlyItsOriginalIndexLease() {
+        var env = createEnv(true);
+        gc = env.gc;
+        gc.runSafe();
+        int scans = env.store.listStaleCallCount.get();
+        assertThat(scans).isPositive();
+        env.lease.active = false;
+        gc.runSafe();
+        assertThat(env.store.listStaleCallCount.get()).isEqualTo(scans);
     }
 
     // ── Test infrastructure ─────────────────────────────────────────────
@@ -106,9 +120,9 @@ class IndexGarbageCollectorLeaderGateTest {
         var config = new IndexingConfig("/tmp/test-idx", false, null, null);
         var resolver = buildResolver();
         var deps = new IndexGcContext(store, new IndexStorageManager(),
-                descriptor -> new org.pangrova.indexing.storage.LocalFileSystemAccessor(), config, null);
+                descriptor -> new org.pangrova.testing.testkit.LocalFileSystemAccessor(), config, null);
         var collector = new IndexGarbageCollector(deps, null, leaderElection);
-        return new TestEnv(collector, store);
+        return new TestEnv(collector, store, lease);
     }
 
     private static ConnectorAccessorResolver buildResolver() {
@@ -118,25 +132,26 @@ class IndexGarbageCollectorLeaderGateTest {
         return new ConnectorAccessorResolver(registry);
     }
 
-    record TestEnv(IndexGarbageCollector gc, TrackingIndexMetadataStore store) {}
+    record TestEnv(IndexGarbageCollector gc, TrackingIndexMetadataStore store, ControllableLease lease) {}
 
     static final class ControllableLease implements DistributedLease {
-        private final boolean allowAcquire;
+        private boolean active;
+        private LeaseEntry current;
 
         ControllableLease(boolean allowAcquire) {
-            this.allowAcquire = allowAcquire;
+            this.active = allowAcquire;
         }
 
         @Override
         public Optional<LeaseEntry> tryAcquire(String k, String h, Duration d) {
-            return allowAcquire
-                    ? Optional.of(new LeaseEntry(k, h, 1, Instant.now(), Instant.now().plus(d)))
-                    : Optional.empty();
+            if (!active) return Optional.empty();
+            current = new LeaseEntry(k, h, 1, Instant.now(), Instant.now().plus(d));
+            return Optional.of(current);
         }
 
         @Override
         public boolean tryRenew(String k, String h, long e, Duration d) {
-            return allowAcquire;
+            return active && current != null && current.epoch() == e;
         }
 
         @Override
@@ -144,7 +159,7 @@ class IndexGarbageCollectorLeaderGateTest {
 
         @Override
         public Optional<LeaseEntry> currentHolder(String k) {
-            return Optional.empty();
+            return active ? Optional.ofNullable(current) : Optional.empty();
         }
 
     }
@@ -164,8 +179,6 @@ class IndexGarbageCollectorLeaderGateTest {
                 findActiveIndexGeneration(String id) { return Optional.empty(); }
         @Override public Optional<IndexDescriptor> findIndex(String id) { return Optional.empty(); }
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) { return List.of(); }
-        @Override public List<IndexDescriptor> findReadyIndexesForColumns(
-                String tenantId, String c, String s, String t, List<String> cols, boolean includeStale) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
         @Override public void purgeIndex(String id) {}
         @Override public void batchRegisterIndexFiles(String owner, List<IndexFileMapping> m) {}
@@ -179,16 +192,12 @@ class IndexGarbageCollectorLeaderGateTest {
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
 
         @Override
-        public List<IndexFileMapping> listStaleFileMappings(long ms) {
+        public StaleMappingPage loadStaleMappingPage(long ms, Instant createdBefore, int limit) {
             listStaleCallCount.incrementAndGet();
-            return List.of();
+            return new StaleMappingPage(0, 0, 0, 0, List.of(), true);
         }
 
-        @Override
-        public List<IndexFileMapping> listStaleFileMappings(long ms, Instant createdBefore) {
-            listStaleCallCount.incrementAndGet();
-            return List.of();
-        }
+        @Override public boolean completeStaleMappingPage(StaleMappingPage page) { return true; }
 
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(

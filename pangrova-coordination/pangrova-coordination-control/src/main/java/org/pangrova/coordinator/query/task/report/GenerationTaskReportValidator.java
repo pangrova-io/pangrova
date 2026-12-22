@@ -7,8 +7,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import org.pangrova.protocol.storage.NativeIndexOutputStorageContract;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.ArtifactObject;
@@ -50,7 +51,7 @@ final class GenerationTaskReportValidator {
             TabularOutputCohortContract.requireReportBytes(status.getSerializedSize());
             cohort.orElseThrow().requireReportSchema(work);
         }
-        validateOutputs(work, output, cohort);
+        validateOutputs(work, output, cohort, expected.taskRequest().getSecurity().getTenantId());
         validateUsage(work, expected.taskRequest().hasResourceGrant()
                 ? expected.taskRequest().getResourceGrant() : null, cohort.isPresent());
     }
@@ -149,7 +150,7 @@ final class GenerationTaskReportValidator {
 
     private static void validateOutputs(
             ArtifactWorkReport work, ArtifactWriteBinding target,
-            java.util.Optional<TabularOutputCohortContract> cohort) {
+            java.util.Optional<TabularOutputCohortContract> cohort, String tenantId) {
         if (work.getOutputsCount() == 0) {
             throw invalid("artifact report has no immutable outputs");
         }
@@ -161,14 +162,14 @@ final class GenerationTaskReportValidator {
         Set<String> locations = new HashSet<>();
         Set<Integer> ordinals = new HashSet<>();
         for (ArtifactObject object : work.getOutputsList()) {
-            validateOutput(object, target, objectIds, locations, ordinals, cohort.isPresent());
+            validateOutput(object, target, objectIds, locations, ordinals, cohort.isPresent(), tenantId);
             if (object.getScope()
                     == ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT) {
                 actualSources.add(object.getSourceObjectId());
             }
         }
         cohort.ifPresent(contract -> contract.requireOutputs(target.getWorkUnitId(),
-                work.getOutputsList().stream().map(GenerationArtifactReportEvidence::output).toList()));
+                work.getOutputsList().stream().map(contract::projectReportOutput).toList()));
         if (!actualSources.equals(expectedSources)) {
             throw invalid("artifact report source coverage differs from its work page");
         }
@@ -202,12 +203,19 @@ final class GenerationTaskReportValidator {
 
     private static void validateOutput(
             ArtifactObject object, ArtifactWriteBinding target,
-            Set<String> objectIds, Set<String> locations, Set<Integer> ordinals, boolean ordered) {
+            Set<String> objectIds, Set<String> locations, Set<Integer> ordinals, boolean ordered, String tenantId) {
+        boolean index = target.getArtifactType().equals("TEXT_INDEX")
+                || target.getArtifactType().equals("VECTOR_INDEX");
+        if (index) {
+            // The target comes from the retained original SubmitTaskRequest, not the Worker report.
+            NativeIndexOutputStorageContract.requireOriginalReceipt(tenantId, target, tenantId, target, object);
+        }
         String prefix = target.getStagingUri().endsWith("/")
                 ? target.getStagingUri() : target.getStagingUri() + "/";
         if (!hasValidOutputIdentity(object, prefix)
-                || (object.hasExactRevision() && !ordered)
+                || (object.hasExactRevision() && !ordered && !index)
                 || !hasValidOutputContent(object, target)
+                || (!index && !validStorageVersion(object, target))
                 || !objectIds.add(object.getObjectId())
                 || !locations.add(object.getOpaqueUri())
                 || !ordinals.add(object.getOrdinal())) {
@@ -238,11 +246,18 @@ final class GenerationTaskReportValidator {
                         == org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy
                                 .ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)
                 && isSha256(object.getChecksum())
-                && object.getEncryptionKeyRef().equals(target.getEncryptionKeyRef())
-                && validS3Version(object, target);
+                && object.getEncryptionKeyRef().equals(target.getEncryptionKeyRef());
     }
 
-    private static boolean validS3Version(ArtifactObject object, ArtifactWriteBinding target) {
+    private static boolean validStorageVersion(ArtifactObject object, ArtifactWriteBinding target) {
+        if (target.hasStorageAuthority()
+                && ArtifactStorageAuthorityContract.isOssCandidate(target.getStorageAuthority())) {
+            return target.getTabularOutputCohort()
+                    == org.pangrova.protocol.v2.TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
+                    && ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(
+                    target.getStorageAuthority(), object).isPresent()
+                    && object.getSizeBytes() <= ArtifactStorageAuthorityContract.MAX_VERSIONED_OBJECT_BYTES;
+        }
         String version = object.getS3VersionId();
         ArtifactStorageAuthorityContract.requireTypedRevision(target.getStorageAuthority(), object);
         if (target.hasStorageAuthority()) {

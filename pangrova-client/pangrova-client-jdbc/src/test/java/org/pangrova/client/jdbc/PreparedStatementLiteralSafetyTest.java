@@ -115,7 +115,7 @@ class PreparedStatementLiteralSafetyTest {
             }
         };
 
-        assertThat(renderPublicBoundValue(value)).isEqualTo("SELECT TIME '10:30:45'");
+        assertThat(renderPublicBoundValue(value)).isEqualTo("SELECT TIME '10:30:45.000000'");
     }
 
     @Test

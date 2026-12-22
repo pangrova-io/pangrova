@@ -42,14 +42,18 @@ NativeRuntimeConfig parseNativeConfig(const std::vector<uint8_t>& data) {
     if (proto.ram_cache_bytes() > 0) {
       config.ram_cache_bytes = proto.ram_cache_bytes();
     }
-    if (proto.ssd_cache_bytes() > 0) {
-      config.ssd_cache_bytes = proto.ssd_cache_bytes();
-    }
-    if (!proto.ssd_cache_path().empty()) {
-      config.ssd_cache_path = proto.ssd_cache_path();
-    }
+    config.ssd_cache_bytes = proto.ssd_cache_bytes();
+    config.ssd_cache_path = proto.ssd_cache_path();
+    config.ssd_shards = proto.ssd_shards();
+    config.checkpoint_interval_bytes = proto.checkpoint_interval_bytes();
+    config.validateSsdSettings();
     if (proto.artifact_cache_bytes() > 0) {
       config.artifact_cache_bytes = proto.artifact_cache_bytes();
+    }
+    config.artifact_tenant_bytes = proto.artifact_tenant_bytes();
+    if (config.artifact_tenant_bytes < 0 ||
+        config.artifact_tenant_bytes > config.artifact_cache_bytes) {
+      throw std::invalid_argument("Invalid per-tenant artifact disk capacity");
     }
     if (!proto.artifact_cache_path().empty()) {
       config.artifact_cache_path = proto.artifact_cache_path();

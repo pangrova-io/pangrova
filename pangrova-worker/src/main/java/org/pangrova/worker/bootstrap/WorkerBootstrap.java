@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 
@@ -48,17 +50,412 @@ public final class WorkerBootstrap {
 
     /** Installs the production Worker-local connector plugin runtime. */
     public void installProductionCatalogRuntime() {
+        installProductionCatalogRuntime(java.util.Optional.empty(), java.util.Optional.empty());
+    }
+
+    /** Explicit independent Paimon role for the same registered private task channel. */
+    public void installQualifiedPaimonCatalogRuntime(
+            WorkerCatalogRuntime.OriginalPaimonRole role) {
+        installProductionCatalogRuntime(java.util.Optional.of(role), java.util.Optional.empty());
+    }
+
+    /** Both independent roles use the existing registered private task channel. */
+    public void installQualifiedOriginalSdkCatalogRuntime(
+            java.util.Optional<WorkerCatalogRuntime.OriginalPaimonRole> paimon,
+            java.util.Optional<WorkerCatalogRuntime.OriginalIcebergRole> iceberg) {
+        installProductionCatalogRuntime(paimon, iceberg);
+    }
+
+    private void installProductionCatalogRuntime(java.util.Optional<WorkerCatalogRuntime.OriginalPaimonRole> paimon,
+            java.util.Optional<WorkerCatalogRuntime.OriginalIcebergRole> iceberg) {
         lifecycle.beginConfiguration();
         try {
             requireUninstalledCatalog();
-            refs.setCatalogResourceResolver(
-                    org.pangrova.worker.catalog.WorkerCatalogRuntime.discover(
-                            config.coordinatorUrl(),
-                            config.internalAuthSecret(),
-                            Thread.currentThread().getContextClassLoader(), config.pluginDirectory()));
+            var loader = Thread.currentThread().getContextClassLoader();
+            boolean tls = config.transportSecurityConfig().fileCustodyTlsPort() != 0;
+            if (paimon.isPresent() || iceberg.isPresent()) {
+                if (!tls || config.pluginDirectory().isEmpty()) {
+                    throw new IllegalStateException(
+                            "Original SDK roles require registered mTLS and private plugins");
+                }
+                refs.setCatalogResourceResolver(WorkerCatalogRuntime.discoverQualifiedSdkRoles(
+                        config.coordinatorUrl(), config.internalAuthSecret(), loader,
+                        config.pluginDirectory().orElseThrow(), paimon, iceberg));
+            } else {
+                refs.setCatalogResourceResolver(WorkerCatalogRuntime.discover(
+                        config.coordinatorUrl(), config.internalAuthSecret(), loader, config.pluginDirectory(), tls));
+            }
         } finally {
             lifecycle.configured();
         }
+    }
+
+    /** The private preparation role can only be installed before registration on the original COPY listener. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedExactStagePreparation(ExactStagePreparationQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Exact FILE preparation requires authenticated COPY mTLS");
+            }
+            refs.installExactStagePreparation(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Retains independent frozen FILE read release evidence before Worker registration. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedFrozenStageRead(
+            org.pangrova.worker.bootstrap.ownership.WorkerFrozenStageReadDeployment deployment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Frozen FILE read requires authenticated COPY mTLS");
+            }
+            refs.installFrozenStageRead(deployment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Retained FILE query release is absent by default and only installed on private COPY mTLS. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedRetainedStageFileRead(
+            org.pangrova.worker.bootstrap.ownership.WorkerRetainedStageFileDeployment deployment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Retained FILE requires authenticated COPY mTLS");
+            }
+            refs.installRetainedStageFileRead(deployment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Explicit trusted release installation; normal Worker startup keeps this read owner absent. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedRealtimeHistoryRead(
+            org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0) {
+                throw new IllegalStateException("Retained event history requires its original registered mTLS owner");
+            }
+            refs.setRealtimeHistoryQualification(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** The trusted signed cohort is independent of the REST window and ordinary Dataset reads. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedRetainedBlobFlight(
+            org.pangrova.worker.catalog.NativeRetainedBlobResultQualification.Enrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (!config.workerId().equals(enrollment.workerId())
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Retained Blob Flight requires its enrolled authenticated read owner");
+            }
+            refs.setRetainedBlobEnrollment(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Explicit independent readonly release injection; never inferred from active storage or write authority. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOriginalOssBlobRead(String enrolledWorkerId,
+            org.pangrova.protocol.catalog.LanceOssBlobReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Retained OSS Blob read requires the original catalog and mTLS");
+            }
+            if (!config.workerId().equals(enrolledWorkerId)) {
+                throw new IllegalArgumentException("Retained OSS Blob read belongs to another Worker");
+            }
+            refs.installOriginalOssBlobReadQualification(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** The selected-partition proof alone never admits a stable mutation task. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOriginalOssMutation(
+            org.pangrova.protocol.catalog.LanceOssStableMutationQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            refs.installOriginalOssMutationQualification(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Explicit original OSS Dataset read, independently signed and never inferred from Blob or write roles. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOriginalOssSelectedRead(
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Retained OSS Dataset read requires the original catalog and mTLS");
+            }
+            refs.installOriginalOssSelectedQualification(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Installs a separate verified history role, without admitting plain Paimon reads or extra storage. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedPaimonSnapshotHistory(
+            org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Paimon snapshot history requires registered catalog control and mTLS");
+            }
+            refs.installPaimonSnapshotHistory(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Independently accepted original Paimon OSS logical owner; storage configuration is not qualification. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedPaimonOssLogicalRead(
+            org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Paimon OSS logical read requires the original catalog and mTLS");
+            }
+            refs.installPaimonOssLogicalRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Trusted host only; no independent registration can be created by a task. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedNativeIndexWrite(WorkerComponentRefs.NativeIndexWriteEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            refs.installNativeIndexWrite(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Separate trusted read enrollment; it does not accept a writer's release evidence. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedNativeIndexRead(WorkerComponentRefs.NativeIndexReadEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            refs.installNativeIndexRead(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    private void requireNativeIndexHost() {
+        if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+            throw new IllegalStateException("Native index role requires registered catalog control and mTLS");
+        }
+    }
+
+    /** Installs the independently accepted Iceberg equality profile on the original packaged Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedIcebergEqualityRead(
+            org.pangrova.protocol.catalog.IcebergEqualityReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Iceberg equality READ requires registered catalog control and mTLS");
+            }
+            refs.installIcebergEqualityRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Installs only independently accepted external read evidence on the original packaged Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedExternalLanceRead(
+            org.pangrova.protocol.catalog.ExternalLanceReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("external Lance READ requires registered catalog control and mTLS");
+            }
+            refs.installExternalLanceRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Installs only independently accepted external read evidence on the original packaged Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedExternalPaimonRead(
+            org.pangrova.protocol.catalog.ExternalPaimonReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("external Paimon READ requires registered catalog control and mTLS");
+            }
+            refs.installExternalPaimonRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Installs only independently accepted mixed-read evidence on the original packaged Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedIcebergMixedRead(
+            org.pangrova.protocol.catalog.IcebergMixedReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Iceberg mixed READ requires registered catalog control and mTLS");
+            }
+            refs.installIcebergMixedRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Explicit independent original official index role injection; no inventory alone authorizes it. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOfficialIndex(String enrolledWorkerId,
+            java.util.List<org.pangrova.protocol.catalog.LanceOfficialIndexQualification> roles) {
+        lifecycle.beginConfiguration();
+        try {
+            if (!config.workerId().equals(enrolledWorkerId)
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Official index roles require the original registered mTLS catalog");
+            }
+            refs.installOfficialIndexQualifications(roles);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Installs the independently accepted scalar publication role before the Worker registers. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedScalarIndex(String enrolledWorkerId,
+            org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification role) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Scalar index roles require the original registered mTLS catalog");
+            }
+            if (!config.workerId().equals(enrolledWorkerId)) {
+                throw new IllegalArgumentException("Scalar index role belongs to another Worker");
+            }
+            refs.installScalarIndexQualification(role);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Explicit independently accepted scalar selected-read role, distinct from build and observe. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedScalarIndexRead(String enrolledWorkerId,
+            org.pangrova.protocol.catalog.LanceScalarIndexReadQualification role) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Scalar index read requires the original registered mTLS catalog");
+            }
+            if (!config.workerId().equals(enrolledWorkerId)) {
+                throw new IllegalArgumentException("Scalar read role belongs to another Worker");
+            }
+            refs.installScalarReadQualification(role);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Installs one authenticated original maintenance role before the Worker can register. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedLanceFinalization(
+            org.pangrova.worker.bootstrap.ownership.WorkerLanceFinalizationDeployment deployment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Lance finalization requires the original private Worker deployment");
+            }
+            refs.installLanceFinalization(deployment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** Installs the independent authenticated planning role before Worker registration. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedLanceRecordedPlanning(
+            org.pangrova.worker.bootstrap.ownership.WorkerLanceRecordedPlanningDeployment deployment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Lance planning requires the original private Worker deployment");
+            }
+            refs.installLanceRecordedPlanning(deployment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /**
+     * Publishes the real local process identity before verified startup roles are installed.
+     * No listeners, registration, or execution are started by this operation.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity prepareLocalAdmissionIdentity() {
+        lifecycle.beginConfiguration();
+        try {
+            return ensureAdmissionIncarnation().identity();
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    private org.pangrova.common.lifecycle.ProcessIncarnationStore ensureAdmissionIncarnation() {
+        if (refs.admissionIncarnation() == null) {
+            refs.setAdmissionIncarnation(org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
+                    java.nio.file.Path.of(config.admissionStateDirectory())));
+        }
+        return refs.admissionIncarnation();
     }
 
     /** Executes the ordered startup sequence. */
@@ -75,19 +472,8 @@ public final class WorkerBootstrap {
     }
 
     private void startPhases() {
-        refs.setAdmissionIncarnation(org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
-                java.nio.file.Path.of(config.admissionStateDirectory())));
+        ensureAdmissionIncarnation();
         observability.initialize(config);
-        // Task 148: create the shared MemoryArbitrator BEFORE native init
-        // so NativeMemoryCoordinator and WorkerResourceBootstrap share a
-        // single unified memory budget (fixes dual-arbitrator split).
-        var rc = config.resourceConfig();
-        var tenantTracker = new org.pangrova.worker.resource.tenant.TenantResourceTracker();
-        var sharedArbitrator =
-                new org.pangrova.worker.resource.memory.MemoryArbitrator(
-                        rc.memoryBudgetBytes(), rc.systemReservedBytes(), tenantTracker);
-        refs.setMemoryArbitrator(sharedArbitrator);
-        refs.setTenantResourceTracker(tenantTracker);
         NativeCacheConfig nativeCacheConfig = buildNativeCacheConfig(config.cacheConfig());
         // Create the node pool before installing the Native callback, so every
         // subsequent Native allocation is charged to the same node cap as
@@ -101,8 +487,16 @@ public final class WorkerBootstrap {
         // been installed successfully. A Worker must never advertise a
         // governed relation whose callback registration failed or was disabled.
         loadNativeCapabilities(refs, functionConfig);
+        refs.realtimeHistoryQualification().ifPresent(qualification ->
+                qualification.requireInventory(refs.nativeCapabilityInventory()));
+        refs.retainedBlobEnrollment().ifPresent(role ->
+                role.requireInventory(config.workerId(), refs.nativeCapabilityInventory()));
+        if (refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs) {
+            catalogs.requireSdkWriteInventory(refs.nativeCapabilityInventory());
+        }
+        refs.requireOfficialIndexInventory();
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);
-        WorkerResourceBootstrap.startWorkerMetrics(refs, observability);
+        refs.setWorkerMetrics(WorkerResourceBootstrap.startWorkerMetrics(refs, observability));
         WorkerTaskBootstrap.startTaskManager(config, refs, observability);
         WorkerHttpBootstrap.startHttp(config, refs, observability, started, fileAudit);
         WorkerHeartbeatBootstrap.register(config, refs);
@@ -198,6 +592,7 @@ public final class WorkerBootstrap {
                 cc.checkpointIntervalBytes(),
                 cc.artifactCachePath(),
                 cc.artifactCacheBytes(),
+                cc.artifactTenantBytes(),
                 cc.artifactIndexMemoryBytes());
     }
 
@@ -244,18 +639,36 @@ public final class WorkerBootstrap {
         }
     }
 
-    /** Installs the exact Worker-JVM execution backend before task manager startup. */
-    public void setWorkerExecutedTaskBackend(
+    /** Installs a Worker-JVM execution backend before task manager startup. Task kinds must not overlap. */
+    public void registerWorkerExecutedTaskBackend(
             org.pangrova.worker.execution.WorkerExecutedTaskBackend backend) {
         lifecycle.beginConfiguration();
         try {
-            if (refs.workerExecutedTaskBackend() != null) {
-                throw new IllegalStateException("Worker-executed task backend already installed");
-            }
-            refs.setWorkerExecutedTaskBackend(
-                    checkNotNull(backend, "backend must not be null"));
+            refs.addWorkerExecutedTaskBackend(checkNotNull(backend, "backend must not be null"));
         } finally {
             lifecycle.configured();
+        }
+    }
+
+    /**
+     * Installs explicitly trusted, deployment-qualified compaction resources into the existing
+     * Worker task owner before startup. No ordinary connector discovery activates this capability.
+     * The Native rewrite role transfers output through the deployment's own object-store accessors,
+     * so the factory is supplied rather than defaulted; a backend without it cannot stage bytes.
+     */
+    public void installCompactionResources(
+            java.util.Collection<? extends org.pangrova.protocol.maintenance.CompactionWorkerResources> providers,
+            int maxConcurrent, int queueCapacity, Runnable closeDeployment,
+            java.util.function.Supplier<org.pangrova.worker.file.ObjectStoreAccessorFactory> objectStores) {
+        var backend = new org.pangrova.worker.maintenance.WorkerCompactionTaskBackend(
+                providers, maxConcurrent, queueCapacity, closeDeployment,
+                refs::memoryArbitrator, refs::nodeMemoryPool,
+                () -> config.resourceConfig().spillDirectory(), objectStores);
+        try {
+            registerWorkerExecutedTaskBackend(backend);
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, backend::close);
+            throw failure;
         }
     }
 

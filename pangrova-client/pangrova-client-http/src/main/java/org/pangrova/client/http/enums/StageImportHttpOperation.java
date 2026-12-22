@@ -5,6 +5,7 @@ import org.pangrova.client.http.constants.HttpStatusCodes;
 /** HTTP method and response status for Stage import lifecycle commands. */
 public enum StageImportHttpOperation {
     SUBMIT("POST", HttpStatusCodes.ACCEPTED),
+    RETIRE_DISPLACED("POST", HttpStatusCodes.OK),
     STATUS("GET", HttpStatusCodes.OK),
     SOURCES("GET", HttpStatusCodes.OK),
     CANCEL("DELETE", HttpStatusCodes.ACCEPTED);

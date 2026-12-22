@@ -1,12 +1,16 @@
 package org.pangrova.testing.integration.e2e.connector;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
+import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.parquet.Parquet;
@@ -316,7 +320,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
     }
 
     @Test
-    void missingQualityRunnerRejectsActualNativeWriteAndPersistsFailedAudit() throws Exception {
+    void missingQualityRunnerRejectsActualNativeWriteWithoutFabricatingMeasurements() throws Exception {
         String table = "controlled_quality_runner";
         String source = PAIMON + "." + SCHEMA + "." + table;
         sqlRunner.executeDdl("CREATE TABLE " + source + " (id BIGINT)");
@@ -338,23 +342,18 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
                     .contains("was not evaluated", "no authorized data-plane");
             assertThat(sqlRunner.execute("SELECT id FROM " + source))
                     .singleElement().satisfies(row -> assertThat(row.getLong("id")).isEqualTo(1L));
+            assertThat(persisted.getRule(ruleId)).hasValueSatisfying(rule ->
+                    assertThat(rule.tableId()).isEqualTo(owner.tableId()));
             try (var connection = stateStoreDataSource().getConnection();
-                    var query = connection.prepareStatement("SELECT table_id,passed,total_rows,failed_rows,"
-                            + "error_message FROM quality_check_results WHERE rule_id=?")) {
+                    var query = connection.prepareStatement("SELECT 1 FROM quality_check_results WHERE rule_id=?")) {
                 query.setLong(1, ruleId);
                 try (var audit = query.executeQuery()) {
-                    assertThat(audit.next()).isTrue();
-                    assertThat(audit.getObject("table_id", java.util.UUID.class)).isEqualTo(owner.tableId());
-                    assertThat(audit.getBoolean("passed")).isFalse();
-                    assertThat(audit.getLong("total_rows")).isZero();
-                    assertThat(audit.getLong("failed_rows")).isZero();
-                    assertThat(audit.getString("error_message")).contains("was not evaluated");
-                    assertThat(audit.next()).isFalse();
+                    assertThat(audit.next()).as("An unavailable runner cannot report measured rows").isFalse();
                 }
             }
         } finally {
             configureWriteQualityGate(null);
-            persisted.deleteRule(ruleId);
+            assertThat(rules.deleteRule(rules.getRule(ruleId).orElseThrow())).isTrue();
             sqlRunner.executeDdl("DROP TABLE " + source);
         }
     }
@@ -447,8 +446,49 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
         String table = "control_external_equality_delete";
         Table external = externalCatalog.createTable(identifier(table), TABLE_SCHEMA);
         append(external, 41L);
+        external.newRowDelta().addDeletes(writeExternalEqualityDelete(external, 41L)).commit();
+
+        assertUnqualifiedEqualityDeleteRead(table);
+    }
+
+    @Test
+    void unqualifiedIcebergMixedSnapshotFailsClosedBeforeNativeExecution() throws Exception {
+        String name = "control_external_mixed_delete";
+        Table external = externalCatalog.buildTable(identifier(name), TABLE_SCHEMA)
+                .withProperty("format-version", "2").create();
+        var data = append(external, 41L, 42L, 43L);
+        String dataPath = data.path().toString();
+        var position = writeExternalPositionDelete(external, dataPath);
+        var equality = writeExternalEqualityDelete(external, 41L);
+        external.newRowDelta().addDeletes(position).addDeletes(equality).commit();
+        long snapshot = external.currentSnapshot().snapshotId();
+        try (var tasks = external.newScan().useSnapshot(snapshot).planFiles()) {
+            assertThat(tasks).singleElement().satisfies(task -> {
+                assertThat(task.file().path().toString()).isEqualTo(dataPath);
+                assertThat(task.deletes()).extracting(DeleteFile::content)
+                        .containsExactlyInAnyOrder(FileContent.POSITION_DELETES, FileContent.EQUALITY_DELETES);
+            });
+        }
+
+        assertUnqualifiedEqualityDeleteRead(name);
+    }
+
+    private static DeleteFile writeExternalPositionDelete(Table table, String dataPath) throws Exception {
+        var output = table.io().newOutputFile(table.location() + "/data/external-position-delete.parquet");
+        var writer = Parquet.writeDeletes(output)
+                .setAll(table.properties())
+                .metricsConfig(MetricsConfig.forPositionDelete())
+                .withSpec(table.spec())
+                .buildPositionWriter();
+        try (writer) {
+            writer.write(PositionDelete.create().set(dataPath, 1L));
+        }
+        return writer.toDeleteFile();
+    }
+
+    private static DeleteFile writeExternalEqualityDelete(Table external, long id) throws Exception {
         var deleted = GenericRecord.create(TABLE_SCHEMA);
-        deleted.setField("id", 41L);
+        deleted.setField("id", id);
         var deleteWriter = Parquet.writeDeletes(external.io().newOutputFile(
                         external.location() + "/data/external-equality-delete.parquet"))
                 .forTable(external).withSpec(external.spec())
@@ -456,8 +496,10 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
                 .equalityFieldIds(new int[] {1}).rowSchema(TABLE_SCHEMA)
                 .buildEqualityWriter();
         try (deleteWriter) { deleteWriter.write(deleted); }
-        external.newRowDelta().addDeletes(deleteWriter.toDeleteFile()).commit();
+        return deleteWriter.toDeleteFile();
+    }
 
+    private void assertUnqualifiedEqualityDeleteRead(String table) {
         assertThat(sqlRunner.executeExpectingError("SELECT id FROM " + fqn(table)).message())
                 .contains("equality deletes").contains(table);
         assertThat(sqlRunner.executeExpectingError("SELECT COUNT(*) FROM " + fqn(table)).message())

@@ -126,6 +126,41 @@ TEST(RetrievalFusionTest, IndependentRankingAndRepresentativeSurviveRepartition)
   }
 }
 
+TEST(RetrievalFusionTest, AlreadyRankedAndLateInversionUseIdenticalCanonicalFusion) {
+  const auto sources = twoSources();
+  std::vector<Candidate> ranked;
+  // Source-rank order is independent of arrival interleaving. Deliberately
+  // include equal scores, overlapping keys and a partially absent source.
+  for (int i = 0; i < 128; ++i) {
+    const auto key = std::to_string(1000 + i);
+    ranked.push_back({key, "vector", double(i / 4), ranked.size()});
+    if (i % 5 != 0) {
+      ranked.push_back({key, "text", -double(i / 4), ranked.size()});
+    }
+  }
+  std::vector<Candidate> reordered = ranked;
+  // This is a late equal-score stable-key inversion rather than a change in
+  // scores: skipping a sort on score alone would change RRF and payload ranks.
+  std::swap(reordered.at(reordered.size() - 1), reordered.at(reordered.size() - 3));
+  for (const bool linear : {false, true}) {
+    for (const size_t limit : {size_t{32}, size_t{128}}) {
+      const auto run = [&](const std::vector<Candidate>& input) {
+        return linear ? RetrievalFusion::linear(input, sources, limit, input.size(), 2)
+                      : RetrievalFusion::rrf(input, sources, 60, limit, input.size(), 2);
+      };
+      const auto expected = run(ranked);
+      const auto actual = run(reordered);
+      ASSERT_EQ(actual.size(), expected.size());
+      ASSERT_EQ(expected.size(), limit);
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(actual[i].stable_key, expected[i].stable_key);
+        EXPECT_DOUBLE_EQ(actual[i].fused_score, expected[i].fused_score);
+        EXPECT_EQ(actual[i].representative_ordinal, expected[i].representative_ordinal);
+      }
+    }
+  }
+}
+
 TEST(RetrievalFusionTest, ScratchAllocationsDrainOnSuccessCancellationAndBudgetFailure) {
   std::vector<Candidate> rows;
   const auto sources = twoSources();
@@ -314,6 +349,39 @@ TEST(RetrievalFusionTest, BoundedSelectionMatchesFullRankingOfLongBinaryKeys) {
       };
       check_prefix(rrf, full_rrf);
       check_prefix(linear, full_linear);
+    }
+  }
+}
+
+TEST(RetrievalFusionTest, SmallTopKDoesNotReserveTheFullDistinctKeyPointerArray) {
+  const std::vector<SourceConfig> sources{{"vector", ScoreDirection::kHigherIsBetter}};
+  std::vector<Candidate> rows;
+  constexpr size_t count = 4096;
+  for (size_t i = 0; i < count; ++i) {
+    rows.push_back({"key" + std::to_string(i), "vector", double(i % 29), i});
+  }
+  for (bool linear : {false, true}) {
+    const auto run = [&](size_t k, resource::OwnerMemoryResource& memory) {
+      return linear ? RetrievalFusion::linear(rows, sources, k, count, 1, memory)
+                    : RetrievalFusion::rrf(rows, sources, 60, k, count, 1, memory);
+    };
+    velox::ArtifactInputMemory full(resource::standaloneHeapResource(), 4 * 1024 * 1024);
+    const auto oracle = run(count, full);
+    ASSERT_EQ(oracle.size(), count);
+    ASSERT_EQ(full.liveBytes(), 0);
+    // Allow all real aggregation costs, but not a distinct-key-sized
+    // selection array on top of them. Derive the grant from this same runtime
+    // so allocator node sizes are not hard-coded for one standard library.
+    const auto savings = count * sizeof(RankedRow) + count / 2 * sizeof(void*);
+    ASSERT_GT(full.peakBytes(), savings);
+    velox::ArtifactInputMemory bounded(resource::standaloneHeapResource(), full.peakBytes() - savings);
+    const auto best = run(7, bounded);
+    ASSERT_EQ(best.size(), 7);
+    EXPECT_EQ(bounded.liveBytes(), 0);
+    for (size_t i = 0; i < best.size(); ++i) {
+      EXPECT_EQ(best[i].stable_key, oracle[i].stable_key);
+      EXPECT_EQ(best[i].fused_score, oracle[i].fused_score);
+      EXPECT_EQ(best[i].representative_ordinal, oracle[i].representative_ordinal);
     }
   }
 }

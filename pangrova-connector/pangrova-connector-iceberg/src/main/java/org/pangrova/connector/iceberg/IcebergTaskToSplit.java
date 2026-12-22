@@ -3,8 +3,10 @@ package org.pangrova.connector.iceberg;
 import org.pangrova.connector.iceberg.handle.IcebergDeleteFile;
 import org.pangrova.connector.iceberg.handle.IcebergSplit;
 import org.pangrova.connector.iceberg.read.IcebergExpressionToSubstrait;
+import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields;
 import org.pangrova.connector.api.metadata.table.ColumnMapping;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
@@ -12,6 +14,10 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Types;
+import org.pangrova.common.text.Utf8Order;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DataSplit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,6 +58,41 @@ final class IcebergTaskToSplit {
                                 + ", data file " + task.file().path() + ")");
             }
         }
+        return build(task, qualifiedTableName, readMode, snapshotId, fromSnapshotId, toSnapshotId,
+                tableSchema, columnMappings, extractTypedDeleteFiles(task, tableSchema));
+    }
+
+    /** Only a previously verified SDK closure is eligible for the reserved candidate identity. */
+    DataSplit convertRetainedEqualityCandidate(FileScanTask task, String qualifiedTableName, long snapshotId,
+            Schema tableSchema, List<ColumnMapping> mappings, CatalogExecutionBinding catalog, String root,
+            IcebergRetainedEqualityInputs closure) {
+        var base = retainedEqualityBase(task, qualifiedTableName, snapshotId, tableSchema, mappings, catalog,
+                root, closure);
+        return closure.positions().isEmpty()
+                ? ExactSourceReadContract.sealIcebergEqualityCandidate(base, closure.dependencyDetails())
+                : ExactSourceReadContract.sealIcebergMixedCandidate(base, closure.dependencyDetails());
+    }
+
+    DataSplit retainedEqualityBase(FileScanTask task, String qualifiedTableName, long snapshotId,
+            Schema tableSchema, List<ColumnMapping> mappings, CatalogExecutionBinding catalog, String root,
+            IcebergRetainedEqualityInputs closure) {
+        if (!task.file().location().equals(closure.data().uri())
+                || !java.util.Objects.equals(task.file().dataSequenceNumber(), closure.dataSequence())
+                || task.deletes().size() != closure.deletes().size() + closure.positions().size()) {
+            throw new IllegalArgumentException("Iceberg equality closure differs from the SDK task");
+        }
+        var split = build(task, qualifiedTableName, "TIME_TRAVEL", snapshotId, 0, 0,
+                tableSchema, mappings, List.of()).toDataSplit().toBuilder().setCatalog(catalog).build();
+        var partitions = split.getPartitionValuesList().stream()
+                .sorted((left, right) -> Utf8Order.compareUnsigned(left.getColumnName(), right.getColumnName()))
+                .toList();
+        var ordinary = split.toBuilder().clearPartitionValues().addAllPartitionValues(partitions).build();
+        return ExactSourceReadContract.attachIceberg(ordinary, closure.data().revision(), root);
+    }
+
+    private IcebergSplit build(FileScanTask task, String qualifiedTableName, String readMode,
+            long snapshotId, long fromSnapshotId, long toSnapshotId, Schema tableSchema,
+            List<ColumnMapping> columnMappings, List<IcebergDeleteFile> deleteFiles) {
         byte[] residualPredicate = expressionConverter.convert(task.residual(), tableSchema)
                 .orElse(new byte[0]);
         long dataSeqNum = task.file().dataSequenceNumber() != null
@@ -64,7 +105,7 @@ final class IcebergTaskToSplit {
                 .tableName(qualifiedTableName)
                 .dataFileSizeBytes(task.file().fileSizeInBytes())
                 .scanEstimate(task.sizeBytes(), task.estimatedRowsCount())
-                .partitionValues(extractPartitionValues(task))
+                .partitionValues(extractPartitionValues(task, tableSchema))
                 .snapshotId(snapshotId)
                 .dataSequenceNumber(dataSeqNum)
                 .specId(task.spec().specId())
@@ -72,7 +113,7 @@ final class IcebergTaskToSplit {
                 .readMode(readMode)
                 .fromSnapshotId(fromSnapshotId)
                 .toSnapshotId(toSnapshotId)
-                .deleteFiles(extractTypedDeleteFiles(task))
+                .deleteFiles(deleteFiles)
                 .columnMappings(columnMappings)
                 .residualPredicate(residualPredicate)
                 .build();
@@ -108,14 +149,15 @@ final class IcebergTaskToSplit {
      * Extracts partition values from a FileScanTask, evaluating hidden partition
      * transforms (year/month/day/hour/bucket/truncate) on the Java side.
      *
-     * <p>For identity partitions, the source column name is used as the key.
+     * <p>For identity partitions the selected schema, not the original partition spec,
+     * supplies the top-level column name for the source ID.
      * For hidden transforms, the partition field name (e.g., "date_year") is used
      * as the key, and the transform-evaluated value is already available in the
      * StructLike partition data from the Iceberg SDK.</p>
      *
      * <p>Validates: Requirements R4.2, R4.3</p>
      */
-    private Map<String, String> extractPartitionValues(FileScanTask task) {
+    private Map<String, String> extractPartitionValues(FileScanTask task, Schema selected) {
         StructLike partition = task.file().partition();
         PartitionSpec spec = task.spec();
         if (partition.size() == 0) {
@@ -127,16 +169,24 @@ final class IcebergTaskToSplit {
         for (int i = 0; i < limit; i++) {
             PartitionField field = fields.get(i);
             Object value = partition.get(i, Object.class);
-            values.put(field.name(), value == null ? "null" : value.toString());
-            logHiddenTransform(field, spec.schema(), value);
+            String name = field.name();
+            if (field.transform().isIdentity()) {
+                // A dropped or nested source cannot supply a top-level constant. The string
+                // transport has no null marker, so never inject a literal "null" for SQL NULL.
+                var source = selected.asStruct().field(field.sourceId());
+                if (source == null || value == null) continue;
+                name = source.name();
+            } else {
+                logHiddenTransform(field, spec.schema(), value);
+            }
+            if (values.putIfAbsent(name, value == null ? "null" : value.toString()) != null) {
+                throw new IllegalArgumentException("Ambiguous Iceberg partition column: " + name);
+            }
         }
         return values;
     }
 
     private void logHiddenTransform(PartitionField field, Schema schema, Object value) {
-        if (field.transform().isIdentity()) {
-            return;
-        }
         Types.NestedField sourceField = schema.findField(field.sourceId());
         if (sourceField != null) {
             LOG.debug("event=hidden_partition_evaluated field={} source_column={} transform={} value={}",
@@ -151,23 +201,27 @@ final class IcebergTaskToSplit {
      * <p>Maps Iceberg SDK DeleteFile objects to IcebergDeleteFile records,
      * preserving delete type, equality fields, and sequence numbers.</p>
      */
-    private List<IcebergDeleteFile> extractTypedDeleteFiles(FileScanTask task) {
+    private static List<IcebergDeleteFile> extractTypedDeleteFiles(FileScanTask task, Schema selectedSchema) {
         if (task.deletes().isEmpty()) {
             return List.of();
         }
         List<IcebergDeleteFile> result = new ArrayList<>();
         for (DeleteFile deleteFile : task.deletes()) {
             String deleteType = resolveDeleteType(deleteFile);
-            List<String> equalityFields = extractEqualityFields(deleteFile, task);
+            List<IcebergEqualityKeyFields.EqualityFieldMapping> keys =
+                    deleteFile.content() == FileContent.EQUALITY_DELETES
+                    ? IcebergEqualityKeyFields.bind(deleteFile.equalityFieldIds(), task.spec().schema(), selectedSchema)
+                    : List.of();
             String dvFilePath = "DELETION_VECTOR".equals(deleteType)
                     ? deleteFile.path().toString() : "";
             result.add(new IcebergDeleteFile(
                     deleteFile.path().toString(),
                     deleteType,
-                    equalityFields,
+                    IcebergEqualityKeyFields.stableNames(keys),
                     deleteFile.recordCount(),
                     deleteFile.dataSequenceNumber(),
-                    dvFilePath));
+                    dvFilePath,
+                    keys.stream().map(IcebergEqualityKeyFields.EqualityFieldMapping::id).toList()));
         }
         return result;
     }
@@ -182,21 +236,6 @@ final class IcebergTaskToSplit {
             case EQUALITY_DELETES -> "EQUALITY";
             default -> "POSITION";
         };
-    }
-
-    private List<String> extractEqualityFields(DeleteFile deleteFile, FileScanTask task) {
-        if (deleteFile.equalityFieldIds() == null || deleteFile.equalityFieldIds().isEmpty()) {
-            return List.of();
-        }
-        Schema schema = task.spec().schema();
-        List<String> fieldNames = new ArrayList<>();
-        for (int fieldId : deleteFile.equalityFieldIds()) {
-            Types.NestedField field = schema.findField(fieldId);
-            if (field != null) {
-                fieldNames.add(field.name());
-            }
-        }
-        return fieldNames;
     }
 
     /**

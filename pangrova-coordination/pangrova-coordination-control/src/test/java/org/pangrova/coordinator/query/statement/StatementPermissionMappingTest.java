@@ -173,7 +173,10 @@ class StatementPermissionMappingTest {
     // ── Helpers ──
 
     private void executeDirect(StatementDispatcher dispatcher, Statement stmt) {
-        var session = new QuerySession("q-perm", Map.of(), USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var session = new QuerySession("q-perm", Map.of(), USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         dispatcher.executeDirect(stmt, null, "q-perm", session);
     }
 
@@ -230,8 +233,10 @@ class StatementPermissionMappingTest {
 
     private static CreateTableStatement createTableStmt() {
         return new CreateTableStatement(TABLE,
-                List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"))),
-                false, List.of(), List.of(), Optional.empty(), Map.of());
+                List.of(new CreateTableStatement.ColumnDefinition("id",
+                        org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"), true, Optional.empty(),
+                Optional.empty())),
+                false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
     }
 
     private static AlterTableStatement alterTableStmt() {

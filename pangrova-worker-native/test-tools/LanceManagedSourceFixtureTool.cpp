@@ -86,7 +86,8 @@ class Writer final {
   ~Writer() {
     if (value_) {
       LanceCWriteDrainEvidence evidence{};
-      if (lance_ffi_writer_drain(value_, &evidence) == 0) lance_ffi_writer_destroy(value_);
+      lance_ffi_writer_drain(value_, &evidence);
+      lance_ffi_writer_destroy(value_); // local disposal does not acknowledge SDK cleanup
     }
   }
   void write(const arrow::RecordBatch& batch) {

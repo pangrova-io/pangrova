@@ -1,0 +1,327 @@
+package org.pangrova.testing.integration.e2e.speculation;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.client.query.QueryStatusResponse;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.JsonMapperFactory;
+
+import javax.sql.DataSource;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+/** Packaged public SQL plus real Remote Shuffle; signs only an isolated fixture, never release evidence. */
+@org.pangrova.testing.testkit.E2ETest
+@org.junit.jupiter.api.parallel.ResourceLock("pangrova-shuffle-acceptance-aws-properties")
+class OriginalRemoteResultRecoveryE2ETest extends org.pangrova.testing.testkit.ContainerTestBase {
+    private static final Duration WAIT = Duration.ofMinutes(2);
+    private static final String TABLE = "spec_catalog.default.original_result_recovery";
+
+    @Test
+    void sameAuthenticatedRetryRunsOnlyTheUntouchedNativeResultAfterCoordinatorExit() throws Exception {
+        run(false);
+    }
+
+    @Test
+    void sameAuthenticatedRetryKeepsAlreadyIssuedAdaptiveJoinTasks() throws Exception {
+        run(true);
+    }
+
+    @Test
+    void sameAuthenticatedRetryStartsOnlyTheUntouchedAdaptiveComputeAndResult() throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                verifyUnissuedCompute(processes);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Original adaptive recovery diagnostics: " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void run(boolean adaptiveJoin) throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                verify(processes, adaptiveJoin);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Original result recovery diagnostics: " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private record QueryCase(String sql, List<Long> values, boolean adaptiveJoin) {
+        QueryCase {
+            values = List.copyOf(values);
+        }
+    }
+
+    private static QueryCase seedQuery(IndependentLocalProcesses processes, boolean adaptiveJoin) throws Exception {
+        if (!adaptiveJoin) {
+            processes.command("CREATE TABLE " + TABLE + " (payload BIGINT)", ResultProtocol.GRPC_TLS);
+            for (long value = 1; value <= 12; value++) {
+                processes.command("INSERT INTO " + TABLE + " VALUES (" + value + ")", ResultProtocol.GRPC_TLS);
+            }
+            return new QueryCase("SELECT COUNT(*), SUM(payload) FROM " + TABLE, List.of(12L, 78L), false);
+        }
+        String left = TABLE + "_left";
+        String right = TABLE + "_right";
+        RemoteShuffleSqlCoalescingE2ETest.seedJoinInput(processes, left, 100, 2);
+        RemoteShuffleSqlCoalescingE2ETest.seedJoinInput(processes, right, 200, 3);
+        String sql = "SELECT COUNT(*), SUM(COALESCE(l.payload, 0) + COALESCE(r.payload, 0)) FROM "
+                + left + " l FULL OUTER JOIN " + right + " r ON l.id = r.id";
+        return new QueryCase(sql, List.of(8L, 1826L), true);
+    }
+
+    private static void verify(IndependentLocalProcesses processes, boolean adaptiveJoin) throws Exception {
+        processes.startCoordinatorAndFirstWorker();
+        processes.createSourceCatalog();
+        var selected = seedQuery(processes, adaptiveJoin);
+        processes.startSecondWorker();
+        var baseline = processes.query(selected.sql(), ResultProtocol.GRPC_TLS);
+        assertThat(RemoteShuffleSqlCoalescingE2ETest.resultRows(baseline.output())).containsExactly(
+                selected.values().stream().map(String::valueOf).toList());
+        await("ordinary comparison query drained before isolated restart").atMost(WAIT).untilAsserted(() -> {
+            assertThat(processes.status(baseline.queryId()).drained()).isTrue();
+            assertThat(processes.activeTenantReservations()).isZero();
+            assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
+        });
+        var observed = processes.originalResultFixtureReport(Map.of(
+                "fixtureOnly", true, "baselineQuery", baseline.queryId(), "transport", "GRPC_TLS",
+                "adaptiveJoin", adaptiveJoin));
+        processes.qualifyOriginalResultForIsolatedRestart(observed);
+        processes.restartStageCoordinatorKeepingWorkers(() -> { });
+
+        String key = UUID.randomUUID().toString();
+        String keyDigest = Sha256Digests.sha256Hex(key);
+        DataSource database = processes.metadataDataSource();
+        try (var barrier = OriginalStageIssuanceBarrier.installForOriginalResult(database, keyDigest);
+                var client = processes.coordinatorClientBuilder().build()) {
+            String id = client.submitQuery(selected.sql(), Map.of(), key).queryId();
+            await("original terminal issuance waits in PostgreSQL").atMost(WAIT)
+                    .until(() -> barrier.blockedBackend().isPresent());
+            int output = originalOutput(database, id, keyDigest);
+            var previous = OriginalStageIssuanceBarrier.committedTasks(database, id);
+            assertThat(previous).isNotEmpty().noneMatch(task -> task.stageId() == output)
+                    .extracting(OriginalStageIssuanceBarrier.Issuance::workerId)
+                    .contains("local-worker-1", "local-worker-2");
+            var adaptive = selected.adaptiveJoin()
+                    ? Optional.of(observeAdaptiveJoin(processes, database, id, output, previous))
+                    : Optional.<AdaptivePublication>empty();
+            long previousFence = previous.get(0).ownerFence();
+            assertThat(previous).allMatch(task -> task.ownerFence() == previousFence);
+            processes.restartStageCoordinatorKeepingWorkers(() -> {
+                // The database backend can outlive its dead JDBC client while waiting for the test's lock.
+                // Cancel only the fixture transaction observed on this isolated advisory lock before releasing it.
+                barrier.cancelBlockedIssuance();
+                await("old transaction rolled back before removing the barrier").atMost(WAIT)
+                        .until(() -> barrier.blockedBackend().isEmpty());
+                assertThat(OriginalStageIssuanceBarrier.committedTasks(database, id)).isEqualTo(previous);
+                barrier.close();
+            });
+            assertRecoveredStream(processes, database, selected, key, id, output, previous, previousFence);
+            if (adaptive.isPresent()) {
+                var original = adaptive.orElseThrow();
+                assertThat(readAdaptivePublication(database, id, original.stage())).isEqualTo(original);
+            }
+        }
+    }
+
+    private static void verifyUnissuedCompute(IndependentLocalProcesses processes) throws Exception {
+        processes.startCoordinatorAndFirstWorker();
+        processes.createSourceCatalog();
+        var selected = seedQuery(processes, true);
+        processes.startSecondWorker();
+        var baseline = processes.query(selected.sql(), ResultProtocol.GRPC_TLS);
+        assertThat(RemoteShuffleSqlCoalescingE2ETest.resultRows(baseline.output())).containsExactly(
+                selected.values().stream().map(String::valueOf).toList());
+        await("baseline SQL releases its own Worker resources").atMost(WAIT).untilAsserted(() -> {
+            assertThat(processes.status(baseline.queryId()).drained()).isTrue();
+            assertThat(processes.activeTenantReservations()).isZero();
+            assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
+        });
+        var report = processes.originalResultFixtureReport(Map.of(
+                "fixtureOnly", true, "baselineQuery", baseline.queryId(), "transport", "GRPC_TLS",
+                "unissuedAdaptiveCompute", true));
+        processes.qualifyOriginalResultForIsolatedRestart(report, true);
+        processes.restartStageCoordinatorKeepingWorkers(() -> { });
+        String key = "fixture-" + UUID.randomUUID();
+        String digest = Sha256Digests.sha256Hex(key);
+        var database = processes.metadataDataSource();
+        try (var barrier = OriginalStageIssuanceBarrier.installForOriginalCompute(database, digest);
+                var client = processes.coordinatorClientBuilder().build()) {
+            String id = client.submitQuery(selected.sql(), Map.of(), key).queryId();
+            await("old compute has not allocated its output").atMost(WAIT)
+                    .until(() -> barrier.blockedBackend().isPresent());
+            int output = originalOutput(database, id, digest);
+            int compute = originalCompute(database, id, digest);
+            var previous = OriginalStageIssuanceBarrier.committedTasks(database, id);
+            assertThat(previous).isNotEmpty().noneMatch(task -> task.stageId() == output || task.stageId() == compute)
+                    .extracting(OriginalStageIssuanceBarrier.Issuance::workerId)
+                    .contains("local-worker-1", "local-worker-2");
+            long fence = previous.get(0).ownerFence();
+            assertThat(previous).allMatch(task -> task.ownerFence() == fence);
+            processes.restartStageCoordinatorKeepingWorkers(() -> {
+                barrier.cancelBlockedIssuance();
+                await("old allocation transaction rolls back").atMost(WAIT)
+                        .until(() -> barrier.blockedBackend().isEmpty());
+                assertThat(OriginalStageIssuanceBarrier.committedTasks(database, id)).isEqualTo(previous);
+                barrier.close();
+            });
+            assertRecoveredStream(processes, database, selected, key, id, output, previous, fence, compute);
+            assertThat(readAdaptivePublication(database, id, compute).commit()).isNotBlank();
+        }
+    }
+
+    private static void assertRecoveredStream(IndependentLocalProcesses processes, DataSource database,
+            QueryCase selected, String key, String id, int output, List<OriginalStageIssuanceBarrier.Issuance> previous,
+            long previousFence) throws Exception {
+        assertRecoveredStream(processes, database, selected, key, id, output, previous, previousFence, -1);
+    }
+
+    private static void assertRecoveredStream(IndependentLocalProcesses processes, DataSource database,
+            QueryCase selected, String key, String id, int output, List<OriginalStageIssuanceBarrier.Issuance> previous,
+            long previousFence, int compute) throws Exception {
+        var status = new AtomicReference<QueryStatusResponse>();
+        try (var fresh = processes.coordinatorClientBuilder().build()) {
+            await("same authenticated receipt gets the actual Native result").atMost(WAIT)
+                    .ignoreExceptionsMatching(failure -> failure
+                            instanceof org.pangrova.common.client.exception.PangrovaClientException pending
+                            && List.of("NOT_FOUND", "QUERY_RECOVERY_PENDING").contains(pending.errorCode()))
+                    .untilAsserted(() -> {
+                        assertThat(fresh.submitQuery(selected.sql(), Map.of(), key).queryId()).isEqualTo(id);
+                        var current = fresh.getQueryStatus(id);
+                        assertThat(current.state()).isNotIn("FAILED", "CANCELLED");
+                        assertThat(current.resultEndpoint()).isNotNull();
+                        status.set(current);
+                    });
+            assertThat(status.get().resultEndpoint().protocol()).isEqualTo(ResultProtocol.GRPC_TLS.value());
+            assertRecoveredAdmissions(database, id, output, previous, previousFence, compute);
+            var values = new ArrayList<Number>();
+            try (var cursor = fresh.openResult(status.get().resultEndpoint(),
+                    System.currentTimeMillis() + WAIT.toMillis())) {
+                assertThat(cursor.next()).isTrue();
+                for (int i = 0; i < 2; i++) values.add((Number) cursor.value(i));
+                assertThat(cursor.next()).isFalse();
+            }
+            assertThat(values.stream().map(Number::longValue)).containsExactlyElementsOf(selected.values());
+        }
+        await("complete result, task and remote object drain").atMost(WAIT).untilAsserted(() -> {
+            var terminal = processes.status(id);
+            assertThat(terminal.state()).isEqualTo("FINISHED");
+            assertThat(terminal.drained()).isTrue();
+            assertRecoveredAdmissions(database, id, output, previous, previousFence, compute);
+            assertThat(processes.activeTenantReservations()).isZero();
+            assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
+        });
+        assertThat(processes.reports().forwardingFailures()).isEmpty();
+    }
+
+    private record AdaptivePublication(int stage, String registration, String commit) {}
+
+    private static AdaptivePublication observeAdaptiveJoin(IndependentLocalProcesses processes, DataSource database,
+            String id, int output, List<OriginalStageIssuanceBarrier.Issuance> previous) throws Exception {
+        var decision = Pattern.compile("event=shuffle_input_coalesced queryId=" + Pattern.quote(id)
+                + " stageId=(\\d+) sourcePartitions=4 consumers=1 inputs=2");
+        var match = decision.matcher(processes.coordinatorLog());
+        assertThat(match.find()).as("Original two-input Native coalescing decision").isTrue();
+        int stage = Integer.parseInt(match.group(1));
+        assertThat(stage).isNotEqualTo(output);
+        assertThat(previous.stream().filter(task -> task.stageId() == stage)).singleElement()
+                .satisfies(task -> assertThat(task.partitionId()).isZero());
+        return readAdaptivePublication(database, id, stage);
+    }
+
+    private static AdaptivePublication readAdaptivePublication(DataSource database, String id, int stage)
+            throws Exception {
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
+                SELECT witness ->> 'registration', witness ->> 'publication'
+                FROM query_state_journal q,
+                     LATERAL jsonb_each(q.live_read_shuffle_evidence) as envelope(coordinate, witness)
+                WHERE q.query_id = ? AND q.state = 'QUEUED' AND split_part(coordinate, ':', 1) = ?
+                """)) {
+            statement.setString(1, id);
+            statement.setString(2, Integer.toString(stage));
+            try (var row = statement.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                var retained = new AdaptivePublication(stage, row.getString(1), row.getString(2));
+                assertThat(retained.registration()).isNotBlank();
+                assertThat(retained.commit()).isNotBlank();
+                var mapper = JsonMapperFactory.shared();
+                var registration = mapper.readTree(HexFormat.of().parseHex(retained.registration()));
+                assertThat(registration.path("producerCount").asInt()).isEqualTo(1);
+                assertThat(registration.path("publication").path("stageId").asInt()).isEqualTo(stage);
+                var commit = mapper.readTree(HexFormat.of().parseHex(retained.commit()));
+                assertThat(commit.path("contentSha256").asText()).matches("[0-9a-f]{64}");
+                assertThat(row.next()).isFalse();
+                return retained;
+            }
+        }
+    }
+
+    private static void assertRecoveredAdmissions(DataSource database, String id, int output,
+            List<OriginalStageIssuanceBarrier.Issuance> previous, long previousFence, int compute) throws Exception {
+        var admitted = OriginalStageIssuanceBarrier.committedTasks(database, id);
+        assertThat(admitted.stream().filter(task -> task.stageId() != output && task.stageId() != compute))
+                .containsExactlyElementsOf(previous);
+        if (compute >= 0) {
+            assertThat(admitted.stream().filter(task -> task.stageId() == compute)).singleElement().satisfies(task -> {
+                assertThat(task.ownerFence()).isGreaterThan(previousFence);
+                assertThat(task.partitionId()).isZero();
+                assertThat(previous).anyMatch(producer -> producer.workerId().equals(task.workerId())
+                        && producer.workerIncarnation().equals(task.workerIncarnation()));
+            });
+        }
+        assertThat(admitted.stream().filter(task -> task.stageId() == output)).singleElement().satisfies(task -> {
+            assertThat(task.ownerFence()).isGreaterThan(previousFence);
+            assertThat(previous).anyMatch(producer -> producer.workerId().equals(task.workerId())
+                    && producer.workerIncarnation().equals(task.workerIncarnation()));
+        });
+    }
+
+    private static int originalCompute(DataSource database, String id, String digest) throws Exception {
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
+                SELECT (convert_from(live_read_checkpoint, 'UTF8')::jsonb->'resultProducers'->>0)::integer
+                  FROM query_state_journal WHERE query_id = ? AND idempotency_key_digest = ? AND state='QUEUED'
+                """)) {
+            statement.setString(1, id);
+            statement.setString(2, digest);
+            try (var row = statement.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                int producer = row.getInt(1);
+                assertThat(row.wasNull()).isFalse();
+                assertThat(row.next()).isFalse();
+                return producer;
+            }
+        }
+    }
+
+    private static int originalOutput(DataSource database, String id, String digest) throws Exception {
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
+                SELECT (convert_from(live_read_checkpoint, 'UTF8')::jsonb->>'resultStage')::integer
+                FROM query_state_journal WHERE query_id = ? AND idempotency_key_digest = ? AND state='QUEUED'
+                """)) {
+            statement.setString(1, id);
+            statement.setString(2, digest);
+            try (var row = statement.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                int result = row.getInt(1);
+                assertThat(row.wasNull()).isFalse();
+                assertThat(row.next()).isFalse();
+                return result;
+            }
+        }
+    }
+}

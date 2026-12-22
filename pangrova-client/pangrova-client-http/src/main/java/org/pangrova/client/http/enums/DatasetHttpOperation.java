@@ -6,6 +6,7 @@ import org.pangrova.client.http.constants.HttpStatusCodes;
 public enum DatasetHttpOperation {
     VERSION("GET", HttpExchangePurpose.DATASET_METADATA, HttpStatusCodes.OK),
     PAGE("POST", HttpExchangePurpose.DATASET_METADATA, HttpStatusCodes.OK),
+    SUBMIT_MERGE("POST", HttpExchangePurpose.DATASET_READ, HttpStatusCodes.ACCEPTED),
     OPEN("POST", HttpExchangePurpose.DATASET_READ, HttpStatusCodes.OK),
     CLOSE("DELETE", HttpExchangePurpose.DATASET_READ, HttpStatusCodes.NO_CONTENT);
 

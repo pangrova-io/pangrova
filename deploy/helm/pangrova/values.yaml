@@ -151,6 +151,8 @@ indexing:
     storageClass: ""
 config:
   coordinator: |
+    connector:
+      plugin-directory: /opt/pangrova/lib/coordinator/plugins
     coordinator:
       id: "coordinator-1"
       host: "0.0.0.0"
@@ -183,6 +185,8 @@ config:
       enabled: false
       base-path: "/opt/pangrova/indexes"
   worker: |
+    connector:
+      plugin-directory: /opt/pangrova/lib/worker/plugins
     worker:
       host: "0.0.0.0"
       port: 8081

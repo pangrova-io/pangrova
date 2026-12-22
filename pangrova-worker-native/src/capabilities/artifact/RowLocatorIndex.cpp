@@ -41,27 +41,23 @@ void RowLocatorIndex::load(
   bool contiguous = true;
   uint64_t first = std::numeric_limits<uint64_t>::max();
   uint64_t last = 0;
-  const auto actual_count = RowLocatorSidecar::visitPhysicalRowPositions(
-      path, expected_count, [&](uint64_t node, uint64_t position) {
-        checkpoint();
-        if (position > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-          throw std::runtime_error("ANN physical locator is invalid");
-        }
-        const auto ordinal = static_cast<size_t>(node);
-        if (ordinal != 0) {
-          const auto previous = positions[ordinal - 1];
-          if (position == previous) {
-            throw std::runtime_error("ANN physical locator is duplicated");
-          }
-          ascending &= position > previous;
-          contiguous &= position == previous + 1;
-        }
-        first = std::min(first, position);
-        last = std::max(last, position);
-        positions.at(ordinal) = position;
-      });
-  if (actual_count != expected_count) {
-    throw std::runtime_error("ANN row-locator count differs from the graph");
+  RowLocatorSidecar::readExactPhysicalRowPositions(path, positions, checkpoint);
+  for (size_t ordinal = 0; ordinal < positions.size(); ++ordinal) {
+    checkpoint();
+    const uint64_t position = positions[ordinal];
+    if (position > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      throw std::runtime_error("ANN physical locator is invalid");
+    }
+    if (ordinal != 0) {
+      const auto previous = positions[ordinal - 1];
+      if (position == previous) {
+        throw std::runtime_error("ANN physical locator is duplicated");
+      }
+      ascending &= position > previous;
+      contiguous &= position == previous + 1;
+    }
+    first = std::min(first, position);
+    last = std::max(last, position);
   }
 
   auto order = Order::FORWARD_ONLY;
@@ -119,9 +115,15 @@ void RowLocatorIndex::load(
       // Preserve the existing forward-only scratch/validation path for an
       // unordered source; it does not retain an inverse representation.
       auto ordered = positions;
-      std::sort(ordered.begin(), ordered.end());
+      std::sort(ordered.begin(), ordered.end(), [&](uint64_t left, uint64_t right) {
+        check();
+        return left < right;
+      });
       checkpoint();
-      if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
+      if (std::adjacent_find(ordered.begin(), ordered.end(), [&](uint64_t left, uint64_t right) {
+            check();
+            return left == right;
+          }) != ordered.end()) {
         throw std::runtime_error("ANN physical locator is duplicated");
       }
     }

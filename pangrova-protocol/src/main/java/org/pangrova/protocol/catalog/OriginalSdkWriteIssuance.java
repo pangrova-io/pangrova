@@ -7,10 +7,24 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 
 import java.util.HexFormat;
+import java.util.List;
 
-/** Exact original file allocated before SDK Worker dispatch, independent of final commit fingerprint. */
+/** Exact original file inventory allocated before SDK Worker dispatch, independent of final commit fingerprint. */
 @Internal
 public interface OriginalSdkWriteIssuance {
+    /** Each format-owned allocation is permanently attributable to one original execution kind. */
+    default org.pangrova.protocol.v2.TaskKind originalTaskKind() {
+        return org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE;
+    }
+
+    /** Ordinary SDK allocations do not carry a CDC source contract. */
+    default void requireCdcSource(org.pangrova.protocol.v2.CdcIngestBinding source) {
+        throw new IllegalArgumentException("SDK allocation has no original CDC source contract");
+    }
+
+    /** Some fixed original SDK mutation cohorts own exactly one issued writer. */
+    default boolean requiresExclusiveWriter() { return false; }
+
     String format();
     SourceCatalogDeployment deployment();
     String tenant();
@@ -20,6 +34,8 @@ public interface OriginalSdkWriteIssuance {
     CatalogObjectMembership.Scope scope();
     String outputHandleSha256();
     String uri();
+    /** Ordered, immutable original output inventory. Singleton providers keep their existing allocation. */
+    default List<String> uris() { return List.of(uri()); }
     String executionId();
     String taskId();
     String generation();

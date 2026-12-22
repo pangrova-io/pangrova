@@ -123,6 +123,33 @@ public record Schedule(
     }
 
     /**
+     * Records success but requests a new window when a published upstream generation was
+     * not consumed by the current head. The old leased window keeps its original receipt.
+     *
+     * @param completedAt publication instant of the completed command
+     * @param observedAt durable observation instant of the unconsumed dependency
+     * @return newly due, unleased schedule with exactly one version advance
+     */
+    public Schedule recordSuccessWithPendingDependency(Instant completedAt, Instant observedAt) {
+        if (state != ScheduleState.ACTIVE || lease.isEmpty() || observedAt == null) {
+            throw new IllegalArgumentException("Pending dependency requires an active claimed schedule");
+        }
+        var ordinary = recordSuccess(completedAt);
+        var desired = ordinary.nextDueAt().orElseThrow();
+        if (desired.isAfter(observedAt)) {
+            desired = observedAt;
+        }
+        // A different durable due timestamp is required for a new command id.
+        // The repository persists microsecond precision.
+        var distinctWindow = nextDueAt.orElseThrow().plus(1, java.time.temporal.ChronoUnit.MICROS);
+        if (desired.isBefore(distinctWindow)) {
+            desired = distinctWindow;
+        }
+        return new Schedule(object, targetLag, Optional.of(desired), Optional.of(completedAt), 0,
+                state, Optional.empty(), version + 1);
+    }
+
+    /**
      * Records a failed attempt and schedules a retry.
      *
      * @param retryAt next retry instant
