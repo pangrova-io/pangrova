@@ -924,6 +924,24 @@ reader following a committed shard opens only the remaining Dataset range.
 This is not a deployed Native Worker or a distributed training benchmark.
 
 
+### Declare nested numeric sample arrays
+
+Declare a projected scalar array explicitly in the Training Dataset definition,
+for example `"schema": {"sample_id": "BIGINT", "point_xyz": "ARRAY(ARRAY(DOUBLE))"}`.
+The declaration must match both the SQL plan and the serialized physical type.
+The rest of the Dataset flow is unchanged: define, publish, acquire an
+authorized read, and open the published Arrow stream through the Python SDK.
+
+The published physical schema binds the array and element nullability as
+planned by SQL. Treat a missing array, an empty array and an array with a null
+element as three different observations; do not replace nulls with numeric
+zeros unless the training application explicitly requires that policy.
+Arrays do not encode tensor axis order, units or shape constraints; keep those
+as data fields and validate them in the consumer. This contract allows up to
+eight levels of unparameterized scalar arrays, not arbitrary structs, maps,
+FILE arrays or managed-Blob lookalikes. Deployments must qualify each
+connector and read strategy against their actual Arrow/Native path.
+
 ### Read a batch of independently verified media slices
 
 When a reviewed sample manifest supplies the exact current FILE identity,

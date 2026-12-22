@@ -157,7 +157,7 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
-    void retainedSingletonAllowsTheExactManagedBlobRowButNotGenericNestedTypes() {
+    void retainedSingletonPreservesTheExactManagedBlobRowContract() {
         var blob = DEFINITION.replace("MATERIALIZED", "SNAPSHOT")
                 .replace("VARCHAR", "ROW(data VARBINARY, uri VARCHAR)");
         assertThat(validator.validate(blob).schemaJson()).contains("ROW(data VARBINARY, uri VARCHAR)");
@@ -190,7 +190,47 @@ class TrainingDatasetDefinitionValidatorTest {
                 .hasMessageContaining("exact data/uri ROW layout");
     }
 
+    @Test
+    void arraysPreservePhysicalElementTypesDepthAndNullability() {
+        var nullable = io.substrait.proto.Type.Nullability.NULLABILITY_NULLABLE;
+        var required = io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED;
+        var leaf = io.substrait.proto.Type.newBuilder().setI64(
+                io.substrait.proto.Type.I64.newBuilder().setNullability(nullable)).build();
+        var array = io.substrait.proto.Type.newBuilder().setList(io.substrait.proto.Type.List.newBuilder()
+                .setNullability(required).setType(leaf)).build();
+        var nested = io.substrait.proto.Type.newBuilder().setList(io.substrait.proto.Type.List.newBuilder()
+                .setNullability(nullable).setType(array)).build();
+        var schema = io.substrait.proto.NamedStruct.newBuilder().addNames("payload")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder().setNullability(required).addTypes(nested))
+                .build();
+        var definition = validator.validate(DEFINITION.replace("id,label", "payload")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "\"payload\":\"ARRAY(ARRAY(BIGINT))\""));
+        var physical = validator.verifyCompiled(definition, projection(schema, "ARRAY(ARRAY(BIGINT))"));
+        assertThat(java.util.Base64.getDecoder().decode(physical.base64())).isEqualTo(schema.toByteArray());
+        assertThat(physical.sha256()).isEqualTo(Sha256Digests.sha256Hex(schema.toByteArray()));
+
+        var wrongDepth = schema.toBuilder().setStruct(schema.getStruct().toBuilder().setTypes(0, array)).build();
+        assertThatThrownBy(() -> validator.verifyCompiled(definition, projection(wrongDepth, "ARRAY(ARRAY(BIGINT))")))
+                .hasMessageContaining("declared array differs");
+        assertThatThrownBy(() -> validator.verifyCompiled(definition, projection(schema, "ARRAY(ARRAY(VARCHAR))")))
+                .hasMessageContaining("declared array differs");
+    }
+
+    @Test
+    void arraysRefuseFileUnverifiedStructAndExcessiveNestingBeforePlanning() {
+        for (String forbidden : List.of("ARRAY(FILE)", "ARRAY(FILE MANAGED)",
+                "ARRAY(STRUCT(data VARBINARY, uri VARCHAR))", "ARRAY(VARCHAR(64))",
+                "ARRAY(".repeat(9) + "BIGINT" + ")".repeat(9))) {
+            assertThatThrownBy(() -> validator.validate(DEFINITION.replace("VARCHAR", forbidden)))
+                    .hasMessageContaining("ARRAY");
+        }
+    }
+
     private static AuthorizedRelation blobProjection(io.substrait.proto.NamedStruct schema) {
+        return projection(schema, "ROW");
+    }
+
+    private static AuthorizedRelation projection(io.substrait.proto.NamedStruct schema, String type) {
         var table = new QualifiedTableName("lake", "raw", "source");
         var read = io.substrait.proto.Rel.newBuilder().setRead(io.substrait.proto.ReadRel.newBuilder()
                 .setBaseSchema(schema).setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
@@ -205,7 +245,7 @@ class TrainingDatasetDefinitionValidatorTest {
                 new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()),
                 List.of(source), columns, List.of(), List.of(), 0, 0);
         var graph = new AuthorizedStageGraph(StageTerminalPurpose.RELATIONAL_EXPORT, List.of(stage), List.of());
-        return new AuthorizedRelation(plan.toByteArray(), List.of(source), columns, List.of("ROW"), "fixture", true,
+        return new AuthorizedRelation(plan.toByteArray(), List.of(source), columns, List.of(type), "fixture", true,
                 Map.of("lake.raw.source", schema.toByteArray()), Map.of(), graph);
     }
 
