@@ -4,7 +4,9 @@
 
 <h1 align="center">Pangrova</h1>
 
-<p align="center"><strong>Distributed SQL for open lakehouses.</strong></p>
+<p align="center"><strong>The Open Multimodal Data Foundation for Analytics and AI</strong></p>
+
+<p align="center">Manage, store, query, and serve versioned tables, media, and sensor data for analytics and AI training.</p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="Apache 2.0" /></a>
@@ -18,10 +20,21 @@
   <a href="docs/getting-started/roadmap.md">Roadmap</a>
 </p>
 
-Pangrova is an open-source distributed SQL engine and data foundation for open
-lakehouses. It brings relational analytics, governed file and table data, and
-snapshot-aware retrieval to existing lakehouse assets through a shared query
-and governance framework.
+## Available Today
+
+Pangrova is an open-source distributed SQL engine for open lakehouses. Analyze
+Apache Iceberg and Apache Paimon tables and managed Lance datasets, and use
+scalar, vector, and full-text retrieval on supported query paths. See the
+[connector capability matrix](docs/getting-started/connectors/index.md) and the
+[multimodal data pilot](docs/getting-started/clients/multimodal-pilot.md).
+
+## What We're Building
+
+We're building an open foundation where teams can turn the same governed data
+into analytical insights, reproducible training datasets, and replayable
+episodes for robotics and autonomous driving. See the
+[roadmap](docs/getting-started/roadmap.md) for work in progress and qualification
+goals.
 
 ## The Name
 
