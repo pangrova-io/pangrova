@@ -375,7 +375,10 @@ and NumPy for satellite, and pydicom 3 and NumPy for DICOM. The synthetic
 fixtures do not require or qualify MVTec AD, EuroSAT or clinical data.
 For `ros2-mcap`, use the external `mcap-ros2-support` package. The driving
 cases use Pillow and, for KITTI matrix projection, NumPy. They are generated
-locally and do not assert real-dataset licensing or data coverage.
+locally and do not assert real-dataset licensing or data coverage. The LeRobot
+example uses `lerobot[dataset]==0.7.1`, compatible PyArrow, CPU Torch, NumPy and
+PyAV. It is a passive data example, does not command robots and can run with
+`HF_HUB_OFFLINE=1`. Keep both its metadata and data shards together.
 
 | Case | Fixture | Independent replay check |
 | --- | --- | --- |
@@ -390,6 +393,7 @@ locally and do not assert real-dataset licensing or data coverage.
 | `ros2-mcap` | ROS 2 MCAP with RGB/depth images and joint state CDR | Nine decoded records, all required topic/tick pairs, distinct native event/publish/log clocks |
 | `kitti` | Three synthetic KITTI-raw-shaped frames with original calibration and binary XYZI | Left-camera projection matches three known pixel locations; rejects all three behind-camera points |
 | `nuscenes` | One synthetic nuScenes-shaped camera/LiDAR keyframe | Linked sample-data, pose and label tokens, exact 2.5 ms offset and known global annotation |
+| `lerobot` | Full external LeRobot v3 dataset exported from explicit Arrow RGB-D observations | Official LeRobot reader reopens two episodes, six ticks and 12 independent lossless camera/depth views, starting at the episode boundary |
 
 The audio case is a synthetic tone, not a speech-recognition accuracy test.
 The OCR citation test does not claim RAG retrieval accuracy. Reuse the same
@@ -398,7 +402,7 @@ known constant-frame-rate fixture, not arbitrary media timestamp layouts.
 No training, model inference or rendering is executed on the storage cluster.
 
 ```bash
-CASE=text  # or image-text, audio, ocr, video, defect, satellite, dicom, ros2-mcap, kitti, nuscenes
+CASE=text  # or image-text, audio, ocr, video, defect, satellite, dicom, ros2-mcap, kitti, nuscenes, lerobot
 PREFIX="${CASE}-$(python -c 'import uuid; print(uuid.uuid4().hex)')"
 python examples/python/multimodal_training_cases.py prepare "$CASE" \
   --directory "$CASE-input" --manifest "$CASE-manifest.json"

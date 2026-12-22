@@ -15,6 +15,7 @@ import struct
 import wave
 
 from multimodal_document_video import prepare_page, prepare_video, verify_page, verify_video
+from multimodal_lerobot_case import prepare_lerobot, verify_lerobot
 from multimodal_robotics_cases import (
     prepare_kitti, prepare_mcap, prepare_nuscenes, verify_kitti, verify_mcap, verify_nuscenes,
 )
@@ -150,6 +151,7 @@ CASES = {
     "ros2-mcap": (prepare_mcap, verify_mcap),
     "kitti": (prepare_kitti, verify_kitti),
     "nuscenes": (prepare_nuscenes, verify_nuscenes),
+    "lerobot": (prepare_lerobot, verify_lerobot),
 }
 
 

@@ -108,6 +108,11 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
         self.roundtrip("nuscenes", {"scenes": 1, "camera_lidar_pairs": 1,
                                     "labelled_objects": 1, "sensor_offset_us": 2500})
 
+    @unittest.skipUnless(importlib.util.find_spec("lerobot") and importlib.util.find_spec("pyarrow"),
+                         "external robot example needs LeRobot and PyArrow")
+    def test_lerobot_v3_actual_reader_reopens_two_cameras_across_episode_boundary(self):
+        self.roundtrip("lerobot", {"episodes": 2, "ticks": 6, "rgbd_views": 12})
+
     def test_domain_failure_is_not_a_successful_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
