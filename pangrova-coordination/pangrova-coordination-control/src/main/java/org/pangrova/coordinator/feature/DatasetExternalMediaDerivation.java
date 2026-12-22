@@ -1,6 +1,8 @@
 package org.pangrova.coordinator.feature;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -10,12 +12,31 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 /** References an already published original input and an immutable proved derived-media output roster. */
 record DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
-        String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers) {
+        String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers,
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<Approval> annotationApprovals) {
+
+    record Approval(UUID annotationId, UUID eventId, String annotationSha256) {
+        Approval {
+            Objects.requireNonNull(annotationId);
+            Objects.requireNonNull(eventId);
+            Sha256Digests.requireSha256(annotationSha256, "approved annotation revision");
+        }
+    }
+
+    DatasetExternalMediaDerivation(Input original, Input supersedes, String programVersion, String programSha256,
+            String parametersSha256, String modelSha256, String outputSchemaSha256, Map<String, String> outputMembers) {
+        this(original, supersedes, programVersion, programSha256, parametersSha256, modelSha256, outputSchemaSha256,
+                outputMembers, List.of());
+    }
     record Input(String catalog, String schema, String dataset, long version, String manifestSha256,
             String mediaRootSha256) {
         Input {
@@ -51,6 +72,15 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
         if (outputMembers.isEmpty() || outputMembers.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS) {
             throw invalid("Derived media requires the complete bounded output roster");
         }
+        annotationApprovals = List.copyOf(annotationApprovals).stream()
+                .sorted(Comparator.comparing(Approval::annotationId)).toList();
+        if (annotationApprovals.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS
+                || annotationApprovals.stream().map(Approval::annotationId).distinct().count()
+                        != annotationApprovals.size()
+                || annotationApprovals.stream().map(Approval::eventId).distinct().count()
+                        != annotationApprovals.size()) {
+            throw invalid("Derived media requires bounded distinct original annotation approvals");
+        }
         for (var digest : outputMembers.values()) {
             Sha256Digests.requireSha256(digest, "derived media output member");
         }
@@ -60,13 +90,19 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
 
     static DatasetExternalMediaDerivation read(JsonNode node, DatasetExternalMediaManifest.Declaration declaration) {
         try {
-            if (node == null || !node.isObject() || node.size() != 8
+            if (!(node instanceof ObjectNode recipe) || !(recipe.size() == 8 && !recipe.has("annotationApprovals")
+                    || recipe.size() == 9 && recipe.path("annotationApprovals").isArray()
+                            && !recipe.path("annotationApprovals").isEmpty())
                     || !node.path("outputMembers").isObject()
                     || node.path("outputMembers").size() != declaration.members().size()) {
                 throw new IllegalArgumentException("Derived output does not cover its declaration");
             }
+            var normalized = recipe.deepCopy();
+            if (!normalized.has("annotationApprovals")) {
+                normalized.putArray("annotationApprovals");
+            }
             var bound = CanonicalJsonMapper.readExactValueUnchecked(
-                    node.toString(), DatasetExternalMediaDerivation.class);
+                    normalized.toString(), DatasetExternalMediaDerivation.class);
             var originalDigests = declaration.members().stream().collect(Collectors.toUnmodifiableMap(
                     DatasetExternalMediaManifest.DeclaredMember::memberId,
                     DatasetExternalMediaManifest.DeclaredMember::objectSha256));

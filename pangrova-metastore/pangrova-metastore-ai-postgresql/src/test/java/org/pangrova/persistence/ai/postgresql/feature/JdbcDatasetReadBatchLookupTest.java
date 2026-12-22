@@ -99,6 +99,58 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
     }
 
     @Test
+    void derivedPublicationSelectsOnlyExactlyApprovedCurrentAnnotations() throws Exception {
+        verifyDerivedAnnotationEligibility(MigratedPostgres.create());
+    }
+
+    static void verifyDerivedAnnotationEligibility(DataSource db) {
+        var lifecycle = store(db);
+        var staged = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/labels.json", "exact-v1", 100);
+        var member = new DatasetExternalMediaManifest.DeclaredMember("labels", UUID.randomUUID(), NOW,
+                "media", UUID.randomUUID(), 3, "labels.json", staged, "a".repeat(64), 64, 36);
+        var declaration = new DatasetExternalMediaManifest.Declaration(List.of(member));
+        var source = enroll(lifecycle, "tenant-a", "approved-source", Optional.of(declaration));
+        var root = publishMedia(lifecycle, source, member);
+        var sourceKey = source.cohort().definition().key();
+        var target = new Target(source.publication().manifestSha256(), root.sha256(), member.memberId(), 64, 36,
+                "b".repeat(64));
+        var stream = UUID.randomUUID();
+        var submit = new Command(UUID.randomUUID(), stream, null, Action.SUBMIT, target, "f".repeat(64));
+        lifecycle.appendExternalMediaAnnotation(sourceKey, submit, "annotator", NOW);
+        var approve = new Command(UUID.randomUUID(), stream, submit.eventId(), Action.APPROVE, target,
+                submit.annotationSha256());
+        var approvedRecipe = deriveMediaRecipe(source, root.sha256(), "approved-annotation");
+        approvedRecipe.putArray("annotationApprovals").addObject().put("annotationId", stream.toString())
+                .put("eventId", approve.eventId().toString()).put("annotationSha256", approve.annotationSha256());
+        var allowed = enroll(lifecycle, "tenant-a", "allowed-annotation", 1, Optional.of(declaration),
+                Optional.empty(), Optional.of(approvedRecipe));
+        assertThatThrownBy(() -> publishMedia(lifecycle, allowed, member))
+                .hasStackTraceContaining("no current exact original annotation approval");
+        assertThat(lifecycle.externalMedia(allowed.cohort().definition().key())).isEmpty();
+        lifecycle.appendExternalMediaAnnotation(sourceKey, approve, "independent-reviewer", NOW);
+        var mismatchedRecipe = approvedRecipe.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) mismatchedRecipe.path("annotationApprovals").get(0))
+                .put("annotationSha256", "9".repeat(64));
+        var mismatched = enroll(lifecycle, "tenant-a", "different-annotation-content", 1, Optional.of(declaration),
+                Optional.empty(), Optional.of(mismatchedRecipe));
+        assertThatThrownBy(() -> publishMedia(lifecycle, mismatched, member))
+                .hasStackTraceContaining("no current exact original annotation approval");
+        assertThat(lifecycle.externalMedia(mismatched.cohort().definition().key())).isEmpty();
+        var derived = publishMedia(lifecycle, allowed, member);
+        var withdrawal = new Command(UUID.randomUUID(), stream, approve.eventId(), Action.WITHDRAW, target,
+                submit.annotationSha256());
+        lifecycle.appendExternalMediaAnnotation(sourceKey, withdrawal, "independent-reviewer", NOW);
+        var blocked = enroll(lifecycle, "tenant-a", "blocked-annotation", 1, Optional.of(declaration),
+                Optional.empty(), Optional.of(approvedRecipe));
+        assertThatThrownBy(() -> publishMedia(lifecycle, blocked, member))
+                .hasStackTraceContaining("no current exact original annotation approval");
+        assertThat(lifecycle.externalMedia(blocked.cohort().definition().key())).isEmpty();
+        var restarted = store(db);
+        assertThat(restarted.externalMedia(allowed.cohort().definition().key())).contains(derived);
+        assertThat(restarted.externalMedia(sourceKey)).contains(root);
+    }
+
+    @Test
     void derivedMediaRevisionsHaveOneOriginalRetainedPredecessorAndOneSuccessor() throws Exception {
         verifyDerivedMediaRevisionChain(MigratedPostgres.create());
     }

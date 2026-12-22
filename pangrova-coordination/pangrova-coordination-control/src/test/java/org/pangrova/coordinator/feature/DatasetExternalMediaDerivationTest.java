@@ -66,6 +66,27 @@ class DatasetExternalMediaDerivationTest {
                 .hasMessageContaining("same logical Dataset");
     }
 
+    @Test
+    void historicalRecipesKeepTheirExactCanonicalShapeAndNewApprovalsAreCanonicalAndDistinct() throws Exception {
+        var old = recipe();
+        var original = DatasetExternalMediaDerivation.read(old, declaration());
+        var canonical = CanonicalJsonMapper.writeValueAsString(original);
+        assertThat(CanonicalJsonMapper.readTree(canonical)).isEqualTo(old);
+        var modified = old.deepCopy();
+        var selected = modified.putArray("annotationApprovals");
+        selected.addObject().put("annotationId", "32d63946-b272-4893-b10b-51e99de0f014")
+                .put("eventId", "e1576ea3-79cb-43b7-8eee-16bb6f3c69bd").put("annotationSha256", "a".repeat(64));
+        var approved = DatasetExternalMediaDerivation.read(modified, declaration());
+        assertThat(approved.annotationApprovals()).hasSize(1);
+        assertThat(CanonicalJsonMapper.readTree(CanonicalJsonMapper.writeValueAsString(approved))).isEqualTo(modified);
+        selected.add(selected.get(0).deepCopy());
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.read(modified, declaration()))
+                .hasMessageContaining("derived-media recipe");
+        selected.removeAll();
+        assertThatThrownBy(() -> DatasetExternalMediaDerivation.read(modified, declaration()))
+                .hasMessageContaining("derived-media recipe");
+    }
+
     private static com.fasterxml.jackson.databind.node.ObjectNode recipe() throws Exception {
         return (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readTree("""
                 {"original":{"catalog":"lake","schema":"training","dataset":"original","version":3,

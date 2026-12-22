@@ -1582,3 +1582,11 @@ The server records the authenticated actor and time; `actor` is not an accepted 
 No label bytes, object paths, or storage credentials are carried in the review request.
 An approval or withdrawal changes the review journal, not an immutable published Dataset.
 Read permissions are still evaluated on each use; review does not authorize raw media access.
+
+To require an approval for a new derived publication, add a nonempty
+`annotationApprovals` array to the existing `external_media_derivation` recipe.
+Each item contains `annotationId`, the exact approval `eventId`, and
+`annotationSha256`. All are for the recipe's original Dataset release and media
+root. A SUBMIT or REJECT event, a withdrawn approval, an unrelated release, and a
+different annotation checksum are rejected in the same transaction that
+publishes the new proof root. A prior publication is not retroactively edited.
