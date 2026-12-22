@@ -4,6 +4,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.governance.api.lineage.ExternalMediaInputReadReceipt;
 import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -61,13 +62,15 @@ final class DatasetReadLineage {
             List<DatasetExternalMediaWindowBatch.SelectedPart> actual) {
         var id = key.id();
         var name = new QualifiedTableName(id.catalogName(), id.schemaName(), id.datasetName());
-        bind(state, name.toString(), new SourceSnapshot(null,
-                externalMediaIdentity(manifestSha256, rootSha256, actual)));
+        var version = new SourceSnapshot(null, manifestSha256);
+        var receipt = externalMediaReceipt(rootSha256, actual);
+        state.bindLineageMetadata(new QueryLineageMetadata(List.of(
+                new QueryLineageMetadata.Dataset("pangrova", name.toString(), List.of(), version, receipt)),
+                List.of()));
     }
 
-    static String externalMediaIdentity(String manifestSha256, String rootSha256,
+    static ExternalMediaInputReadReceipt externalMediaReceipt(String rootSha256,
             List<DatasetExternalMediaWindowBatch.SelectedPart> actual) {
-        Sha256Digests.requireSha256(manifestSha256, "external media lineage manifest");
         Sha256Digests.requireSha256(rootSha256, "external media lineage root");
         if (actual.isEmpty() || actual.size() > DatasetExternalMediaWindowBatch.MAX_WINDOWS) {
             throw new IllegalArgumentException("External media lineage requires the actual bounded response");
@@ -80,7 +83,7 @@ final class DatasetReadLineage {
                     .put("length", part.length()).put("sha256", part.windowSha256());
         }
         String selection = Sha256Digests.sha256Hex(CanonicalJsonMapper.writeValueAsStringUnchecked(ranges));
-        return "external-media-v1:" + manifestSha256 + ":" + rootSha256 + ":" + selection;
+        return new ExternalMediaInputReadReceipt(rootSha256, selection);
     }
 
     private static void bind(QueryStateMachine state, String logicalName, SourceSnapshot revision) {

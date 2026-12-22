@@ -14,10 +14,18 @@ public record DatasetRef(
     String namespace,
     String name,
     List<ColumnLineage> columnLineage,
-    SourceSnapshot sourceSnapshot
+    SourceSnapshot sourceSnapshot,
+    ExternalMediaInputReadReceipt inputReadReceipt
 ) {
+    public DatasetRef(String namespace, String name, List<ColumnLineage> columnLineage, SourceSnapshot sourceSnapshot) {
+        this(namespace, name, columnLineage, sourceSnapshot, null);
+    }
+
     public DatasetRef {
         columnLineage = columnLineage == null ? List.of() : List.copyOf(columnLineage);
+        if (inputReadReceipt != null) {
+            inputReadReceipt.requireSnapshot(sourceSnapshot);
+        }
     }
 
     /**

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pangrova-io.github.io/pangrova/schemas/lineage/external-media-read-v1.json",
+  "title": "Pangrova external media input read evidence",
+  "description": "An original media root and ordered proved-slice digest for one run input, not a Dataset version.",
+  "type": "object",
+  "required": ["_producer", "_schemaURL", "mediaRootSha256", "orderedSlicesSha256"],
+  "properties": {
+    "_producer": { "type": "string", "format": "uri" },
+    "_schemaURL": { "type": "string", "format": "uri" },
+    "mediaRootSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "orderedSlicesSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "additionalProperties": false
+}

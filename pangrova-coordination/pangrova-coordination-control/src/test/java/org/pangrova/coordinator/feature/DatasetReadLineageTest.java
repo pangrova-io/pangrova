@@ -65,16 +65,16 @@ class DatasetReadLineageTest {
         var next = mediaPart("second-camera", "label-from-caller", 9, (byte) 4);
         var prior = mediaPart("private-member", "request-label", 9, (byte) 3);
         var proved = List.of(next, prior);
-        String identity = DatasetReadLineage.externalMediaIdentity(manifest, root, proved);
-        assertThat(identity).startsWith("external-media-v1:" + manifest + ":" + root + ":")
-                .doesNotContain("second-camera", "private-member", "request-label", "label-from-caller");
-        assertThat(DatasetReadLineage.externalMediaIdentity(manifest, root, List.of(prior, next)))
-                .isNotEqualTo(identity);
-        assertThat(DatasetReadLineage.externalMediaIdentity(manifest, root, List.of(
-                mediaPart("second-camera", "fresh-label", 9, (byte) 4), prior))).isEqualTo(identity);
+        var receipt = DatasetReadLineage.externalMediaReceipt(root, proved);
+        assertThat(receipt.mediaRootSha256()).isEqualTo(root);
+        assertThat(receipt.orderedSlicesSha256()).doesNotContain(
+                "second-camera", "private-member", "request-label", "label-from-caller");
+        assertThat(DatasetReadLineage.externalMediaReceipt(root, List.of(prior, next))).isNotEqualTo(receipt);
+        assertThat(DatasetReadLineage.externalMediaReceipt(root, List.of(
+                mediaPart("second-camera", "fresh-label", 9, (byte) 4), prior))).isEqualTo(receipt);
         DatasetReadLineage.bindExternalMedia(state, key, manifest, root, proved);
         terminal(state, new QueryLineageMetadata.Dataset("pangrova", "lake.ml.training", List.of(),
-                new SourceSnapshot(null, identity)));
+                new SourceSnapshot(null, manifest), receipt));
     }
 
     private static DatasetExternalMediaWindowBatch.SelectedPart mediaPart(String member, String request,
