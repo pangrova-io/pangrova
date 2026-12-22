@@ -213,7 +213,13 @@ final class TrainingDatasetDefinitionValidator {
                 mutable.set(EXTERNAL_MEDIA, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(declaration)));
                 if (mediaQuality) {
                     var policy = DatasetExternalMediaQualityPolicy.read(root.get(MEDIA_QUALITY), declaration);
-                    mutable.set(MEDIA_QUALITY, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(policy)));
+                    var frozenPolicy = (com.fasterxml.jackson.databind.node.ObjectNode)
+                            STRICT.readTree(CanonicalJsonMapper.writeValueAsString(policy));
+                    if (policy.cohorts().isEmpty()) {
+                        // Preserve the exact previously published policy representation.
+                        frozenPolicy.remove("cohorts");
+                    }
+                    mutable.set(MEDIA_QUALITY, frozenPolicy);
                 }
                 if (mediaDerivation) {
                     var recipe = DatasetExternalMediaDerivation.read(root.get(MEDIA_DERIVATION), declaration);

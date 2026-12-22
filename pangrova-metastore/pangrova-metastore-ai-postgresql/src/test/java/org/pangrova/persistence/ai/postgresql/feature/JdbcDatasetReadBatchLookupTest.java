@@ -3,6 +3,7 @@ package org.pangrova.persistence.ai.postgresql.feature;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Action;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Command;
@@ -340,6 +341,55 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 key, frozen.publication(), intent, root, Optional.of(changedUse), NOW))
                 .hasMessageContaining("does not match its immutable policy");
         assertThat(restarted.externalMediaQuality(key)).contains(decision);
+    }
+
+    @Test
+    void databaseRejectsAClaimedPassingDecisionForAReviewedCohortSplitAcrossDistinctBytes() throws Exception {
+        verifyReviewedCohortPublication(MigratedPostgres.create());
+    }
+
+    static void verifyReviewedCohortPublication(DataSource db) {
+        var lifecycle = store(db);
+        var originals = List.of("first", "second").stream().map(name -> {
+            var path = name + ".bin";
+            var object = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/" + path, "version", 100);
+            return new DatasetExternalMediaManifest.DeclaredMember(name, UUID.randomUUID(), NOW, "media",
+                    UUID.randomUUID(), 3, path, object, org.pangrova.common.crypto.Sha256Digests.sha256Hex(name), 0, 20);
+        }).toList();
+        var declaration = new DatasetExternalMediaManifest.Declaration(originals);
+        verifyCohortDecision(lifecycle, declaration, "cohort-blocked", "TEST");
+        verifyCohortDecision(lifecycle, declaration, "cohort-admitted", "TRAIN");
+    }
+
+    private static void verifyCohortDecision(JdbcTrainingDatasetLifecycleStore lifecycle,
+            DatasetExternalMediaManifest.Declaration declaration, String name, String secondSplit) {
+        var policy = CanonicalJsonMapper.readValueUnchecked("""
+                {"revision":"review-v1","allowedUses":["TRAINING"],"minimumCounts":{"TRAIN":1},
+                 "assignments":[{"memberId":"first","groupId":"one","split":"TRAIN"},
+                                {"memberId":"second","groupId":"two","split":"%s"}],
+                 "cohorts":[{"id":"reviewed","kind":"REVIEWED_NEAR_DUPLICATE","evidenceSha256":"%s",
+                             "members":["first","second"]}]}
+                """.formatted(secondSplit, "e".repeat(64)), com.fasterxml.jackson.databind.JsonNode.class);
+        var frozen = enroll(lifecycle, "tenant-a", name, Optional.of(declaration), Optional.of(policy));
+        var key = frozen.cohort().definition().key();
+        var horizon = frozen.cohort().definition().retentionUntil();
+        var root = new DatasetExternalMediaManifest(frozen.logical().definitionSha256(), horizon,
+                declaration.members().stream().map(member ->
+                        member.prove(member.object(), member.objectSha256(), horizon)).toList());
+        var decision = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
+                frozen.logical().definitionSha256(), root.sha256(), DatasetDefinitionJson.fragmentSha256(policy),
+                List.of("TRAINING"), "TRAIN".equals(secondSplit) ? Map.of("TRAIN", 2) : Map.of("TRAIN", 1, "TEST", 1));
+        if ("TRAIN".equals(secondSplit)) {
+            lifecycle.markSnapshotPublishedWithExternalMedia(
+                    key, frozen.publication(), frozen.cohort().intent(), root, Optional.of(decision), NOW);
+            assertThat(lifecycle.externalMediaQuality(key)).contains(decision);
+        } else {
+            assertThatThrownBy(() -> lifecycle.markSnapshotPublishedWithExternalMedia(
+                    key, frozen.publication(), frozen.cohort().intent(), root, Optional.of(decision), NOW))
+                    .hasStackTraceContaining("Frozen media cohort crosses splits");
+            assertThat(lifecycle.externalMedia(key)).isEmpty();
+            assertThat(lifecycle.find(key).orElseThrow().state()).isNotEqualTo(TrainingDatasetState.PUBLISHED);
+        }
     }
 
     @Test

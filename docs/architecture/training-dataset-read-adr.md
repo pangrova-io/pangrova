@@ -241,9 +241,20 @@ metadata with the immutable definition, proof and policy digests, the
 declared usage and measured split counts. An absent or mismatched decision
 cannot publish a quality-enabled version, and retries cannot replace
 an accepted decision. Old non-quality roots remain read-only and no approval
-is synthesized for them. Allowed-use entries are policy metadata,
-not a substitute for authorization. Decoder quality, near-duplicate review
-and independent release sign-off are separate from these exact structural checks.
+is synthesized for them. Allowed-use entries are policy metadata, not a substitute for authorization.
+
+A policy may also declare overlapping `cohorts` in addition to each member's
+primary business group. Each cohort has an `id`, a `kind` (document, episode,
+drive, or reviewed near-duplicate), an `evidenceSha256` covering the external
+review, and the exact original `members`. Supply the reviewed candidate groups
+from your independent workflow; this does not run a similarity model or replace
+its quality evaluation. Every member of each cohort must belong to the same
+split. The Coordinator and the original PostgreSQL proof-root transaction
+reject cross-split or foreign membership even when byte digests differ. Missing
+cohorts leave previous canonical policy bytes unchanged.
+
+Decoder quality, the external candidate model's measured precision and
+recall, and independent release sign-off remain separate qualifications.
 
 The existing authorized retained Dataset reader can retrieve the exact
 metadata-only passing decision with

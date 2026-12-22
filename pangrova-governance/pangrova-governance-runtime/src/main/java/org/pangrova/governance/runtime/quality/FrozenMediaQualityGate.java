@@ -20,7 +20,8 @@ public final class FrozenMediaQualityGate {
     public enum AllowedUse { TRAINING, EVALUATION }
 
     public enum Violation {
-        DUPLICATE_INTERVAL, CROSS_SPLIT_GROUP, CROSS_SPLIT_OVERLAP, SPLIT_BELOW_MINIMUM, EMPTY_MEDIA
+        DUPLICATE_INTERVAL, CROSS_SPLIT_GROUP, CROSS_SPLIT_OVERLAP, SPLIT_BELOW_MINIMUM, EMPTY_MEDIA,
+        CROSS_SPLIT_COHORT
     }
 
     /** Binds each original member to a declared business grouping and split. */
@@ -32,15 +33,43 @@ public final class FrozenMediaQualityGate {
         }
     }
 
+    public enum CohortKind { DOCUMENT, EPISODE, DRIVE, REVIEWED_NEAR_DUPLICATE }
+
+    /** One explicitly reviewed overlapping business or content cohort, not a generated similarity decision. */
+    public record Cohort(String id, CohortKind kind, String evidenceSha256, List<String> members) {
+        public Cohort {
+            requireIdentifier(id);
+            Objects.requireNonNull(kind);
+            Sha256Digests.requireSha256(evidenceSha256, "frozen media cohort review evidence");
+            members = List.copyOf(members).stream().sorted().toList();
+            if (members.size() < 2 || members.size() > MAX_MEMBERS
+                    || members.stream().distinct().count() != members.size()) {
+                throw new IllegalArgumentException("A frozen media cohort requires distinct bounded members");
+            }
+            members.forEach(FrozenMediaQualityGate::requireIdentifier);
+        }
+
+        @Override public List<String> members() { return List.copyOf(members); }
+    }
+
     /** Explicit policy including the allowed-use metadata and minimum independent split sizes. */
     public record Policy(String revision, List<AllowedUse> allowedUses, Map<Split, Integer> minimumCounts,
-            List<Assignment> assignments) {
+            List<Assignment> assignments, List<Cohort> cohorts) {
+        public Policy(String revision, List<AllowedUse> allowedUses, Map<Split, Integer> minimumCounts,
+                List<Assignment> assignments) {
+            this(revision, allowedUses, minimumCounts, assignments, List.of());
+        }
+
         public Policy {
             requireIdentifier(revision);
             allowedUses = List.copyOf(allowedUses).stream().distinct().sorted().toList();
             minimumCounts = Map.copyOf(minimumCounts);
             assignments = List.copyOf(assignments).stream().sorted(Comparator.comparing(Assignment::memberId))
                     .toList();
+            cohorts = List.copyOf(cohorts).stream().sorted(Comparator.comparing(Cohort::id)).toList();
+            if (cohorts.size() > MAX_MEMBERS || cohorts.stream().map(Cohort::id).distinct().count() != cohorts.size()) {
+                throw new IllegalArgumentException("Frozen media cohort identities must be distinct and bounded");
+            }
             if (allowedUses.isEmpty() || assignments.isEmpty() || assignments.size() > MAX_MEMBERS
                     || assignments.stream().map(Assignment::memberId).distinct().count() != assignments.size()
                     || minimumCounts.isEmpty()
@@ -54,6 +83,8 @@ public final class FrozenMediaQualityGate {
         @Override public Map<Split, Integer> minimumCounts() { return Map.copyOf(minimumCounts); }
 
         @Override public List<Assignment> assignments() { return List.copyOf(assignments); }
+
+        @Override public List<Cohort> cohorts() { return List.copyOf(cohorts); }
 
     }
 
@@ -138,6 +169,9 @@ public final class FrozenMediaQualityGate {
             }
             intervals.add(new Interval(member.contentSha256(), member.offset(), end, declared.split()));
         }
+        if (separatesCohort(policy)) {
+            violations.add(Violation.CROSS_SPLIT_COHORT);
+        }
         if (overlapsAcrossSplits(intervals)) {
             violations.add(Violation.CROSS_SPLIT_OVERLAP);
         }
@@ -155,6 +189,25 @@ public final class FrozenMediaQualityGate {
                 .collect(java.util.stream.Collectors.toUnmodifiableSet()).equals(originalMemberIds)) {
             throw new IllegalArgumentException("Media quality policy must cover every original frozen member exactly");
         }
+        for (var cohort : policy.cohorts()) {
+            if (!originalMemberIds.containsAll(cohort.members())) {
+                throw new IllegalArgumentException(
+                        "Media quality cohort must use only its exact original frozen roster");
+            }
+        }
+    }
+
+    private static boolean separatesCohort(Policy policy) {
+        var byMember = new HashMap<String, Split>();
+        policy.assignments().forEach(assignment -> byMember.put(assignment.memberId(), assignment.split()));
+        for (var cohort : policy.cohorts()) {
+            var members = cohort.members();
+            var first = byMember.get(members.get(0));
+            if (members.stream().anyMatch(member -> byMember.get(member) != first)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean overlapsAcrossSplits(List<Interval> intervals) {

@@ -59,6 +59,30 @@ class FrozenMediaQualityGateTest {
         assertThat(report.allowsPublication()).isFalse();
     }
 
+    @Test
+    void overlappingReviewedCohortBlocksDistinctObjectsEvenWhenBusinessGroupsAreIndependent() {
+        var members = List.of(new Member("one", "a".repeat(64), 0, 3), new Member("two", "b".repeat(64), 0, 3),
+                new Member("three", "c".repeat(64), 0, 3));
+        var assignment = List.of(new Assignment("one", "road-a", Split.TRAIN),
+                new Assignment("two", "road-b", Split.TRAIN), new Assignment("three", "road-c", Split.TEST));
+        var first = new FrozenMediaQualityGate.Cohort("document", FrozenMediaQualityGate.CohortKind.DOCUMENT,
+                "7".repeat(64), List.of("one", "two"));
+        var second = new FrozenMediaQualityGate.Cohort("dups", FrozenMediaQualityGate.CohortKind.REVIEWED_NEAR_DUPLICATE,
+                "8".repeat(64), List.of("two", "three"));
+        var good = new Policy("v2", List.of(AllowedUse.TRAINING), Map.of(Split.TRAIN, 2, Split.TEST, 1),
+                assignment, List.of(first));
+        assertThat(FrozenMediaQualityGate.evaluate("b".repeat(64), "c".repeat(64), "d".repeat(64), good, members)
+                .allowsPublication()).isTrue();
+        var bad = new Policy("v2", good.allowedUses(), good.minimumCounts(), assignment, List.of(first, second));
+        assertThat(FrozenMediaQualityGate.evaluate("b".repeat(64), "c".repeat(64), "d".repeat(64), bad, members)
+                .violations()).containsExactly(Violation.CROSS_SPLIT_COHORT);
+        var foreign = new FrozenMediaQualityGate.Cohort("foreign", FrozenMediaQualityGate.CohortKind.DRIVE,
+                "9".repeat(64), List.of("one", "different-candidate"));
+        assertThatThrownBy(() -> FrozenMediaQualityGate.requireExactRoster(
+                new Policy("v2", good.allowedUses(), good.minimumCounts(), assignment, List.of(foreign)),
+                java.util.Set.of("one", "two", "three"))).hasMessageContaining("original frozen roster");
+    }
+
     private static Policy policy(String groupOne, String groupTwo) {
         return new Policy("v1", List.of(AllowedUse.TRAINING), Map.of(Split.TRAIN, 1, Split.TEST, 1),
                 List.of(new Assignment("one", groupOne, Split.TRAIN), new Assignment("two", groupTwo, Split.TEST)));

@@ -226,6 +226,20 @@ class TrainingDatasetDefinitionValidatorTest {
         assignments.insert(0, last);
         assertThat(validator.validate(json.toString()).sha256()).isEqualTo(permitted.sha256());
 
+        var cohort = policy.putArray("cohorts").addObject().put("id", "externally-reviewed-family")
+                .put("kind", "REVIEWED_NEAR_DUPLICATE").put("evidenceSha256", "e".repeat(64));
+        var nearMembers = cohort.putArray("members").add("b").add("a");
+        var cross = validator.validate(json.toString());
+        assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(cross, provedMedia(cross)))
+                .hasMessageContaining("CROSS_SPLIT_COHORT");
+        nearMembers.remove(0);
+        nearMembers.add("b");
+        assertThat(validator.validate(json.toString()).sha256()).isEqualTo(cross.sha256());
+        nearMembers.set(0, com.fasterxml.jackson.databind.node.TextNode.valueOf("different-candidate"));
+        assertThatThrownBy(() -> validator.validate(json.toString())).hasMessageContaining("exact roster");
+        policy.remove("cohorts");
+        assertThat(validator.validate(json.toString()).sha256()).isEqualTo(permitted.sha256());
+
         first.put("groupId", "episode-2");
         var invalid = validator.validate(json.toString());
         assertThatThrownBy(() -> DatasetExternalMediaQualityPolicy.requirePublication(invalid, provedMedia(invalid)))

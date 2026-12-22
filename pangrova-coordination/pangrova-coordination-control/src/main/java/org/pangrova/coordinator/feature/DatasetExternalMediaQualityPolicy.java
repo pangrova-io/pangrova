@@ -8,6 +8,8 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.AllowedUse;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Assignment;
+import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Cohort;
+import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.CohortKind;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Member;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Policy;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Split;
@@ -46,7 +48,8 @@ final class DatasetExternalMediaQualityPolicy {
                 assignments.add(new Assignment(text(assignment, "memberId"), text(assignment, "groupId"),
                         Split.valueOf(text(assignment, "split"))));
             });
-            var policy = new Policy(text(value, "revision"), uses, minimum, assignments);
+            var policy = new Policy(text(value, "revision"), uses, minimum, assignments,
+                    readCohorts(value.path("cohorts"), declaration.members().size()));
             FrozenMediaQualityGate.requireExactRoster(policy,
                     declaration.members().stream().map(DatasetExternalMediaManifest.DeclaredMember::memberId)
                             .collect(Collectors.toUnmodifiableSet()));
@@ -78,8 +81,35 @@ final class DatasetExternalMediaQualityPolicy {
         });
     }
 
+    private static java.util.List<Cohort> readCohorts(JsonNode value, int requiredMembers) {
+        if (value.isMissingNode()) {
+            return java.util.List.of();
+        }
+        if (!value.isArray() || value.isEmpty() || value.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS) {
+            throw new IllegalArgumentException("Media cohorts must be explicit and bounded");
+        }
+        var cohorts = new ArrayList<Cohort>(value.size());
+        for (var cohort : value) {
+            var rawMembers = cohort.path("members");
+            if (!cohort.isObject() || cohort.size() != 4 || !rawMembers.isArray()
+                    || rawMembers.size() < 2 || rawMembers.size() > requiredMembers) {
+                throw new IllegalArgumentException("Invalid media cohort or member count");
+            }
+            var members = new ArrayList<String>(rawMembers.size());
+            for (var member : rawMembers) {
+                if (!member.isTextual()) {
+                    throw new IllegalArgumentException("Invalid media cohort member");
+                }
+                members.add(member.textValue());
+            }
+            cohorts.add(new Cohort(text(cohort, "id"), CohortKind.valueOf(text(cohort, "kind")),
+                    text(cohort, "evidenceSha256"), members));
+        }
+        return cohorts;
+    }
+
     private static void requireShape(JsonNode value, int requiredMembers) {
-        if (value == null || !value.isObject() || value.size() != 4
+        if (value == null || !value.isObject() || value.size() != (value.has("cohorts") ? 5 : 4)
                 || !value.path("allowedUses").isArray()
                 || value.path("allowedUses").size() > AllowedUse.values().length
                 || !value.path("minimumCounts").isObject()
