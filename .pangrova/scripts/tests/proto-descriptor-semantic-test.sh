@@ -111,7 +111,7 @@ assert "semantic manifest missing" in result.stderr
 
 # A second schema owner is still rejected by the actual gate.
 semantic.write_bytes(original_semantic)
-duplicate = root / "pangrova-worker-native/proto/pangrova/v2/fixture.proto"
+duplicate = root / "pangrova-velox/proto/pangrova/v2/fixture.proto"
 duplicate.parent.mkdir(parents=True)
 duplicate.write_text(schema)
 result = run()

@@ -1054,7 +1054,7 @@ def system_panorama() -> None:
         prow(body, MX + lw + 26, ly + 4, MX + CWD, chips, accent)
         ly += 68
     pband(body, MX, ly + 6, CWD, 136, "NON-MAVEN COMPONENTS", "#0F172A", "#F8FAFC")
-    ptile(body, MX + 8, ly + 52, 620, 76, "pangrova-worker-native (CMake)",
+    ptile(body, MX + 8, ly + 52, 620, 76, "pangrova-velox (CMake)",
           ["9 OBJECT targets → one shared library", "tests mirror the layout under test/"], "#0F172A", tsize=14, lh=17)
     ptile(body, 700, ly + 52, 620, 76, "lance-ffi (Rust staticlib)",
           ["lance-c-ffi C ABI consumed by C++", "sdk-tests/modern-catalog = qualification only"], TEAL, tsize=14, lh=17)
@@ -1113,7 +1113,7 @@ def system_panorama() -> None:
     y = phead(body, y, "4", "Native runtime and wiring status",
               "Native code never imports Java-side services; the Worker JVM supplies lifecycle, "
               "policy, secrets, and governed provider networking.")
-    pband(body, MX, y, 1000, 372, "NATIVE TARGETS — pangrova-worker-native/src", AMBER, "#FFFCF6")
+    pband(body, MX, y, 1000, 372, "NATIVE TARGETS — pangrova-velox/src", AMBER, "#FFFCF6")
     targets = [
         ("jni/", "entry points, reference ownership, runtime init"),
         ("command/", "typed command dispatch, handles, Flight services"),
@@ -1165,7 +1165,7 @@ def system_panorama() -> None:
     body.append(f'<text x="{MX + 24}" y="{y + 98}" font-size="12" fill="{PS}">'
                 f'Solid border = wired in production assembly. Dashed = optional provider or target. '
                 f'Sources: .pangrova/modules.yaml, pangrova-server mains, protocol/v2, '
-                f'pangrova-worker-native/CMakeLists.txt, etc/*.yml.</text>')
+                f'pangrova-velox/CMakeLists.txt, etc/*.yml.</text>')
     height = y + 138
 
     lines = svg_open(height, "Pangrova system panorama",

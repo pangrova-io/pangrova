@@ -339,7 +339,7 @@ versions for SDK-managed data and manifest objects.
   presented as unrestricted multi-GiB managed import. Extend the shared
   provider multipart publication contract rather than build a second uploader.
 - Native OSS has an opt-in range reader under
-  `pangrova-worker-native/test-tools/oss-range-qualification`. It matches an
+  `pangrova-velox/test-tools/oss-range-qualification`. It matches an
   admitted split to its exact Worker-local tenant/catalog authority and bounds
   bytes, calls and deadline through lease retirement. Each admitted range
   consumes the existing Native task-wide object-read budget, including

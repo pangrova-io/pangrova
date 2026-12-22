@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = ROOT / "deploy/docker/Dockerfile.native-build"
-ATOMIC_PATCH = "pangrova-worker-native/patches/velox-darwin-atomic-link.patch"
+ATOMIC_PATCH = "pangrova-velox/patches/velox-darwin-atomic-link.patch"
 
 
 def copy_source_exists(root: Path, source: str) -> bool:
@@ -35,6 +35,44 @@ class DockerNativeBootstrapTest(unittest.TestCase):
             for source in copy[:-1]:
                 with self.subTest(source=source):
                     self.assertTrue(copy_source_exists(ROOT, source), f"missing Docker build input: {source}")
+
+    def test_native_rename_excludes_only_local_build_and_dependency_residue(self):
+        legacy = "pangrova-worker-native"
+        current = "pangrova-velox"
+        build_paths = ("build/Makefile", "build-debug/build.ninja", "deps-install/receipt",
+                       "deps-download/archive.tar.gz")
+        source_paths = (f"{legacy}/README.md", f"{legacy}/src/Unexpected.cpp",
+                        f"{current}/CMakeLists.txt", f"{current}/src/Expected.cpp",
+                        f"examples/{legacy}/build/Makefile")
+        # Git uses its own matcher on disk, independent of a developer's global ignore rules.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", "--template=", str(root)], check=True)
+            (root / ".gitignore").write_bytes((ROOT / ".gitignore").read_bytes())
+            expected_git = {f"{module}/{path}" for module in (legacy, current) for path in build_paths}
+            for name in (*expected_git, *source_paths):
+                p = root / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            result = subprocess.run(
+                ["git", "-c", "core.excludesFile=/dev/null", "check-ignore", "--stdin"],
+                cwd=root, input="".join(f"{name}\n" for name in (*expected_git, *source_paths)),
+                capture_output=True, text=True, check=True,
+            )
+            # The existing Git glob **/build-*/ and dependency exclusions
+            # intentionally protect other generated paths too.
+            self.assertEqual(set(result.stdout.splitlines()), expected_git)
+        # Require literal, descendant-scoped context exclusions so ordinary source
+        # and other modules are not masked, and forbid late override rules.
+        rules = [line.strip() for line in (ROOT / ".dockerignore").read_text().splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        expected_docker = {f"{module}/{path}" for module in (legacy, current)
+                           for path in ("build", "build-*", "deps-download", "deps-install")}
+        self.assertLessEqual(expected_docker, set(rules))
+        for module in (legacy, current):
+            self.assertNotIn(module, rules)
+            self.assertNotIn(f"{module}/**", rules)
+            self.assertFalse(any(line.startswith(f"!{module}/") for line in rules))
 
     def test_copy_source_patterns_require_an_existing_match(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -78,19 +116,19 @@ class DockerNativeBootstrapTest(unittest.TestCase):
     def test_production_foundation_cache_is_independent_of_velox_registry_changes(self):
         foundation, velox = self.split_native_cache_inputs(self.instructions)
         for path in (
-            "pangrova-worker-native/bin/setup-native-build-env.sh",
-            "pangrova-worker-native/cmake/dependency-checks/re2/",
+            "pangrova-velox/bin/setup-native-build-env.sh",
+            "pangrova-velox/cmake/dependency-checks/re2/",
             "deploy/docker/build-static-system-deps.sh",
-            "pangrova-worker-native/jni_exported_symbols.map",
+            "pangrova-velox/jni_exported_symbols.map",
         ):
             self.assertIn(path, foundation)
         for path in (
-            "pangrova-worker-native/bin/apply-velox-patches.sh",
-            "pangrova-worker-native/bin/record-function-provenance.sh",
-            "pangrova-worker-native/bin/materialize-velox-patch.py",
-            "pangrova-worker-native/patches/velox-runtime.json",
-            "pangrova-worker-native/patches/velox-runtime-*.patch",
-            "pangrova-worker-native/tools/function-contracts/FunctionGenerationIdentity.cpp",
+            "pangrova-velox/bin/apply-velox-patches.sh",
+            "pangrova-velox/bin/record-function-provenance.sh",
+            "pangrova-velox/bin/materialize-velox-patch.py",
+            "pangrova-velox/patches/velox-runtime.json",
+            "pangrova-velox/patches/velox-runtime-*.patch",
+            "pangrova-velox/tools/function-contracts/FunctionGenerationIdentity.cpp",
             "pangrova-protocol/tools/function-contracts/generate_execution_selection.py",
             "pangrova-protocol/src/main/resources/function-contracts/execution-selection.json",
         ):
@@ -98,7 +136,7 @@ class DockerNativeBootstrapTest(unittest.TestCase):
             self.assertNotIn(path, foundation)
 
     def test_premature_registry_copy_invalidates_the_foundation_cache(self):
-        for path in ("pangrova-worker-native/patches/velox-runtime-*.patch",
+        for path in ("pangrova-velox/patches/velox-runtime-*.patch",
                      "pangrova-protocol/src/main/resources/function-contracts/execution-selection.json"):
             with self.subTest(path=path):
                 early = next(line for line in self.instructions if line.startswith("COPY ") and path in line)
@@ -113,7 +151,7 @@ class DockerNativeBootstrapTest(unittest.TestCase):
         self.assertIsNotNone(url)
         for mode in ("build", "asan"):
             with self.subTest(mode=mode):
-                script = ROOT / f"pangrova-worker-native/bin/setup-native-{mode}-env.sh"
+                script = ROOT / f"pangrova-velox/bin/setup-native-{mode}-env.sh"
                 self.assertIn('export ARROW_LZ4_URL="${ARROW_LZ4_URL:-' + url[0] + '}"',
                               script.read_text())
 
@@ -121,7 +159,7 @@ class DockerNativeBootstrapTest(unittest.TestCase):
         url = "https://codeload.github.com/google/snappy/tar.gz/refs/tags/1.1.10"
         for mode in ("build", "asan"):
             with self.subTest(mode=mode):
-                script = ROOT / f"pangrova-worker-native/bin/setup-native-{mode}-env.sh"
+                script = ROOT / f"pangrova-velox/bin/setup-native-{mode}-env.sh"
                 self.assertIn('export ARROW_SNAPPY_URL="${ARROW_SNAPPY_URL:-' + url + '}"',
                               script.read_text())
 
@@ -205,13 +243,13 @@ class DockerNativeBootstrapTest(unittest.TestCase):
         self.exercise_pinned_fetch("unavailable")
 
     def test_production_builds_and_link_checks_pic_boost_and_curl(self):
-        boost_patch = "pangrova-worker-native/patches/velox-linux-production-pic-boost.patch"
+        boost_patch = "pangrova-velox/patches/velox-linux-production-pic-boost.patch"
         velox_bootstrap = next(i for i, line in enumerate(self.instructions)
                                if line.startswith("RUN ") and "PANGROVA_NATIVE_BUILD_PHASE=velox" in line)
         self.assertIn(f"COPY {boost_patch} /workspace/{boost_patch}",
                       self.instructions[:velox_bootstrap])
         self.assertEqual((ROOT / boost_patch).read_text().count("cflags=-fPIC cxxflags=-fPIC"), 2)
-        bootstrap = (ROOT / "pangrova-worker-native/bin/setup-native-build-env.sh").read_text()
+        bootstrap = (ROOT / "pangrova-velox/bin/setup-native-build-env.sh").read_text()
         self.assertIn('git apply "$boost_patch"', bootstrap)
         curl = (ROOT / "deploy/docker/build-static-curl.sh").read_text()
         self.assertIn("-DCMAKE_POSITION_INDEPENDENT_CODE=ON", curl)
@@ -258,7 +296,7 @@ class DockerNativeBootstrapTest(unittest.TestCase):
                       "folly-2026.01.05-openssl-const.patch",
                       "folly-2026.01.05-spookyhash-alignment.patch"):
             with self.subTest(patch=patch):
-                self.assertIn(f"pangrova-worker-native/patches/{patch}", copies)
+                self.assertIn(f"pangrova-velox/patches/{patch}", copies)
 
 
 if __name__ == "__main__":

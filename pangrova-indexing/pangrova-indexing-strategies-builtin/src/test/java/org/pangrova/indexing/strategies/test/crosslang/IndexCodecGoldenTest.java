@@ -21,7 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Acts as a stand-in for full Java-writer / native-reader integration when
  * the native build is unavailable in CI. The native side has its own decoder
- * tests against the same hex fixtures (mirrored under pangrova-worker-native).
+ * tests against the same hex fixtures (mirrored under pangrova-velox).
  * Any divergence between writer and reader will break this test, gating the
  * change before it reaches the cross-language pipeline.</p>
  */

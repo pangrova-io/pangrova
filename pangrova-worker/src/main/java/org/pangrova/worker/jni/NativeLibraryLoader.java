@@ -139,7 +139,7 @@ public final class NativeLibraryLoader {
         if (resource == null) {
             throw new UnsatisfiedLinkError(
                     "Native library not found on classpath: " + resourcePath
-                    + ". For local development, run pangrova-worker-native/bin/package-native-lib.sh"
+                    + ". For local development, run pangrova-velox/bin/package-native-lib.sh"
                     + " before Maven copies the packaged resource."
                     + " For production, ensure pangrova-native-bundle JAR is on the classpath.");
         }

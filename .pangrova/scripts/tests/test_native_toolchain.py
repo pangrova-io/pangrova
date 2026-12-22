@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 ACTION = ROOT / ".github/actions/setup-native-build/action.yml"
 MACOS_CACHE_ACTION = ROOT / ".github/actions/setup-macos-native-cache/action.yml"
-BOOTSTRAP = ROOT / "pangrova-worker-native/bin/setup-native-build-env.sh"
+BOOTSTRAP = ROOT / "pangrova-velox/bin/setup-native-build-env.sh"
 
 
 def action_script(name, action_path=ACTION):
@@ -687,7 +687,7 @@ esac
         self.assertIn('folly-2026.01.05-openssl-const.patch', source)
         self.assertLess(source.index('apply_folly_source_patches "$DEPENDENCY_DIR/folly"'),
                         source.index('cmake_install_dir folly'))
-        const_patch = (ROOT / 'pangrova-worker-native/patches/'
+        const_patch = (ROOT / 'pangrova-velox/patches/'
                        'folly-2026.01.05-openssl-const.patch').read_text()
         for patched_file in ('folly/io/async/ssl/OpenSSLUtils.cpp',
                              'folly/ssl/OpenSSLCertUtils.cpp'):
@@ -696,13 +696,13 @@ esac
         self.assertIn('fizz-2026.01.05-openssl-const.patch', source)
         self.assertIn('folly-2026.01.05-libcxx-exception-path.patch', source)
         self.assertIn('apply_dependency_source_patches "$dir"', source)
-        exception_patch = (ROOT / 'pangrova-worker-native/patches/'
+        exception_patch = (ROOT / 'pangrova-velox/patches/'
                            'folly-2026.01.05-libcxx-exception-path.patch').read_text()
         self.assertIn('folly/lang/Exception.cpp', exception_patch)
-        wangle_patch = (ROOT / 'pangrova-worker-native/patches/'
+        wangle_patch = (ROOT / 'pangrova-velox/patches/'
                         'wangle-2026.01.05-openssl-const.patch').read_text()
         self.assertIn('wangle/ssl/SSLUtil.cpp', wangle_patch)
-        fizz_patch = (ROOT / 'pangrova-worker-native/patches/'
+        fizz_patch = (ROOT / 'pangrova-velox/patches/'
                       'fizz-2026.01.05-openssl-const.patch').read_text()
         self.assertIn('fizz/protocol/test/CertUtil.h', fizz_patch)
 

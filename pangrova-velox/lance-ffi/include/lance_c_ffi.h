@@ -2,7 +2,7 @@
  * lance_c_ffi.h — C-compatible API for Lance file format read/write/scan.
  *
  * This header declares the public C ABI exported by liblance_c_ffi.a (Rust).
- * C++ consumers (LanceBatchReader/Writer in pangrova-worker-native) include this
+ * C++ consumers (LanceBatchReader/Writer in pangrova-velox) include this
  * header and link against the static library.
  *
  * Data exchange uses the Arrow C Data Interface (ArrowArray + ArrowSchema).

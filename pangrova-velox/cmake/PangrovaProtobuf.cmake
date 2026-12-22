@@ -49,7 +49,7 @@ endif()
 if(NOT _PROTOC)
   message(FATAL_ERROR
     "protoc not found in hermetic prefix or Velox build tree.\n"
-    "Run: ./pangrova-worker-native/bin/setup-native-build-env.sh\n"
+    "Run: ./pangrova-velox/bin/setup-native-build-env.sh\n"
     "Then: source ~/.pangrova/env.sh\n"
     "System protobuf is intentionally blocked to prevent version conflicts.")
 endif()
@@ -119,7 +119,7 @@ endif()
 if(NOT _PB_RESOLVED)
   message(FATAL_ERROR
     "libprotobuf not found in hermetic prefix or Velox build tree.\n"
-    "Run: ./pangrova-worker-native/bin/setup-native-build-env.sh\n"
+    "Run: ./pangrova-velox/bin/setup-native-build-env.sh\n"
     "Then: source ~/.pangrova/env.sh\n"
     "System protobuf is intentionally blocked to prevent version conflicts.")
 endif()

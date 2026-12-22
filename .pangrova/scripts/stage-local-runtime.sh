@@ -54,7 +54,7 @@ cd "$root"
 maven_python="${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3.12}"
 
 if [[ "$skip_maven" != --skip-maven ]]; then
-    bash pangrova-worker-native/bin/package-native-lib.sh "$native_library"
+    bash pangrova-velox/bin/package-native-lib.sh "$native_library"
     echo "Building the ${classifier} Native classifier bundle"
     mvn -B -q -pl pangrova-native-bundle -am package -DskipTests \
         -Dpangrova.function-contract.python="$maven_python" \

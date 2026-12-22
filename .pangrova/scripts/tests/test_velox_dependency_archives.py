@@ -16,9 +16,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[3]
-PATCH = ROOT / 'pangrova-worker-native/patches/velox-verified-dependency-archives.patch'
-BOOST_SOURCE = ROOT / 'pangrova-worker-native/bin/prepare-boost-source.sh'
-BOOST_PATCH = ROOT / 'pangrova-worker-native/patches/velox-linux-boost-release-source.patch'
+PATCH = ROOT / 'pangrova-velox/patches/velox-verified-dependency-archives.patch'
+BOOST_SOURCE = ROOT / 'pangrova-velox/bin/prepare-boost-source.sh'
+BOOST_PATCH = ROOT / 'pangrova-velox/patches/velox-linux-boost-release-source.patch'
 RELEASE = 'https://github.com/protocolbuffers/protobuf/releases/download/v21.8/protobuf-all-21.8.tar.gz'
 
 
@@ -114,14 +114,14 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.assertEqual(list(self.deps.glob('.protobuf.*')), [])
 
     def test_bootstrap_applies_patch_and_container_stages_it_before_build(self):
-        script = (ROOT / 'pangrova-worker-native/bin/setup-native-build-env.sh').read_text()
+        script = (ROOT / 'pangrova-velox/bin/setup-native-build-env.sh').read_text()
         docker = (ROOT / 'deploy/docker/Dockerfile.native-build').read_text()
         name = PATCH.name
         self.assertLess(script.index('local archive_patch='), script.index(name))
         self.assertLess(script.index(name), script.index('./scripts/setup-ubuntu.sh'))
         self.assertIn('git apply --reverse --check "$verified_archive_patch"', script)
         self.assertIn('git apply --check "$verified_archive_patch"', script)
-        copy = f'COPY pangrova-worker-native/patches/{name} /workspace/pangrova-worker-native/patches/{name}'
+        copy = f'COPY pangrova-velox/patches/{name} /workspace/pangrova-velox/patches/{name}'
         self.assertIn(copy, docker)
         self.assertLess(docker.index(copy), docker.index('PANGROVA_NATIVE_BUILD_PHASE=velox'))
 
@@ -219,7 +219,7 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
                 self.assertEqual(list(self.deps.glob('.boost-release.*')), [])
 
     def test_boost_pinned_source_is_wired_for_every_platform(self):
-        script = (ROOT / 'pangrova-worker-native/bin/setup-native-build-env.sh').read_text()
+        script = (ROOT / 'pangrova-velox/bin/setup-native-build-env.sh').read_text()
         docker = (ROOT / 'deploy/docker/Dockerfile.native-build').read_text()
         start = script.index('local boost_source_patch=')
         self.assertLess(start, script.index('if [[ "$PANGROVA_PRODUCTION_BUILD" == "ON" ]]', start))
@@ -230,7 +230,7 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.assertIn('export VELOX_ARCHIVE_CACHE=', script[:start])
         self.assertIn('bash "${PANGROVA_BOOST_PREPARE_SCRIPT:?}" "${BOOST_VERSION}" '
                       '"${DEPENDENCY_DIR}" || return 1', BOOST_PATCH.read_text())
-        for file in [BOOST_SOURCE, BOOST_PATCH, ROOT / 'pangrova-worker-native/dependency-versions.txt']:
+        for file in [BOOST_SOURCE, BOOST_PATCH, ROOT / 'pangrova-velox/dependency-versions.txt']:
             name = str(file.relative_to(ROOT))
             copy = f'COPY {name} /workspace/{name}'
             self.assertLess(docker.index(copy), docker.index('PANGROVA_NATIVE_BUILD_PHASE=velox'))

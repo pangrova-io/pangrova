@@ -23,7 +23,7 @@ class CleanDevArtifactsTest(unittest.TestCase):
             resource.parent.mkdir(parents=True)
             resource.touch()
             output = module / "target/classes"
-            native = root / "pangrova-worker-native/build-asan"
+            native = root / "pangrova-velox/build-asan"
             for path in (output, native):
                 path.mkdir(parents=True)
             subprocess.run(["bash", str(SCRIPT), "--all", "--quiet"], cwd=root, check=True)
@@ -41,7 +41,7 @@ class CleanDevArtifactsTest(unittest.TestCase):
             active = root / "pangrova-family/pangrova-family-api"
             (active / "target/classes").mkdir(parents=True)
             (active / "pom.xml").touch()
-            cargo = root / "pangrova-worker-native/lance-ffi"
+            cargo = root / "pangrova-velox/lance-ffi"
             (cargo / "target/release").mkdir(parents=True)
             (cargo / "Cargo.toml").touch()
             subprocess.run(["bash", str(SCRIPT), "--quiet"], cwd=root, check=True)

@@ -11,7 +11,7 @@ updates:
           - "@docusaurus/*"
 
   - package-ecosystem: "cargo"
-    directory: "/pangrova-worker-native/lance-ffi"
+    directory: "/pangrova-velox/lance-ffi"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5

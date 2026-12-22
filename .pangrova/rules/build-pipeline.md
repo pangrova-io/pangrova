@@ -21,7 +21,7 @@ startup and re-prepend its directory before configuring Velox, because a shim
 without its Modules directory aborts configuration. CI jobs never install native prerequisites
 ad hoc; they call `.github/actions/setup-native-build`, which installs that contract
 on Ubuntu (build-essential, autotools, rustup with the channel pinned by
-`pangrova-worker-native/lance-ffi/rust-toolchain.toml`) or reuses the macOS
+`pangrova-velox/lance-ffi/rust-toolchain.toml`) or reuses the macOS
 image's tools and an installed Homebrew LLVM 15+ (installing only missing
 formulae without upgrading bottles) and then runs `--check-tools`, so a missing
 tool fails fast with its name. Keep the Velox pin in `dependency-versions.txt`
@@ -32,8 +32,8 @@ toolchains on standard runners before building and caches four layers:
 dependency archives, the `native-deps`/`deps-install` prefixes, the Velox build
 layer (`_build/release/_deps`, `lib` and `CMakeCache.txt`), and the bounded
 compiler cache (`~/.cache/ccache`). Keys are layered: archives by
-`pangrova-worker-native/dependency-versions.txt`, prefixes by that lock plus the
-toolchain action and `pangrova-worker-native/patches/*`, the Velox layer by the
+`pangrova-velox/dependency-versions.txt`, prefixes by that lock plus the
+toolchain action and `pangrova-velox/patches/*`, the Velox layer by the
 lock, the patches and the function-selection contract, and ccache per commit
 with a restore prefix, so a patch edit recompiles only patched translation
 units. The whole `~/.pangrova/velox` tree must not be cached: it exceeds the
@@ -74,17 +74,17 @@ mvn -q -DskipTests package                          # package
 
 ## Native
 
-For an initial setup, `./pangrova-worker-native/bin/build-native.sh` installs
+For an initial setup, `./pangrova-velox/bin/build-native.sh` installs
 the environment, configures, builds and packages. It does not run tests. For an
 existing setup, activate it and use the individual steps below. Reconfigure
 when inputs change. Reuse the build directory for incremental compilation.
 
 ```bash
 source "${PANGROVA_HOME:-$HOME/.pangrova}/env.sh"
-./pangrova-worker-native/bin/build-lance-ffi.sh    # required before every fresh configure; --all for all platforms
-cmake --preset dev-release -S pangrova-worker-native
-cmake --build pangrova-worker-native/build --parallel
-python3 pangrova-worker-native/bin/run-native-tests.py -- --no-tests=error
+./pangrova-velox/bin/build-lance-ffi.sh    # required before every fresh configure; --all for all platforms
+cmake --preset dev-release -S pangrova-velox
+cmake --build pangrova-velox/build --parallel
+python3 pangrova-velox/bin/run-native-tests.py -- --no-tests=error
 ```
 
 For a targeted rerun, append `-R IcebergManifestEntryReaderTest` or the matching
@@ -117,19 +117,19 @@ or fabricate findings. Supply Velox, protobuf v25.3, Abseil and Folly (with
 
 ```bash
 export VELOX_BUILD_DIR=/path/to/asan/velox/build
-cmake --preset dev-asan -S pangrova-worker-native \
+cmake --preset dev-asan -S pangrova-velox \
   -DPANGROVA_ASAN_PROTOBUF_LIB=/path/to/asan/libprotobuf.a \
   -Dabsl_DIR=/path/to/asan/absl/lib/cmake/absl \
   -DPANGROVA_ASAN_FOLLY_PREFIX=/path/to/asan/folly/install
-cmake --build pangrova-worker-native/build-asan --parallel
-python3 pangrova-worker-native/bin/run-native-tests.py --build-dir pangrova-worker-native/build-asan
+cmake --build pangrova-velox/build-asan --parallel
+python3 pangrova-velox/bin/run-native-tests.py --build-dir pangrova-velox/build-asan
 ```
 
-UBSan uses `dev-ubsan` and `--build-dir pangrova-worker-native/build-ubsan`. On macOS,
-pass `CMAKE_PROJECT_folly_INCLUDE=<repo>/pangrova-worker-native/cmake/AsanFollyCompat.cmake`
+UBSan uses `dev-ubsan` and `--build-dir pangrova-velox/build-ubsan`. On macOS,
+pass `CMAKE_PROJECT_folly_INCLUDE=<repo>/pangrova-velox/cmake/AsanFollyCompat.cmake`
 to Folly's configure. On arm64 with Folly v2026.01.05.00 and LLVM 17.0.6, use
-[the Darwin LLVM preparation script](../../pangrova-worker-native/bin/build-darwin-llvm-function-prefix.py)
-and [the matching ASan Folly build script](../../pangrova-worker-native/bin/build-darwin-asan-folly.py).
+[the Darwin LLVM preparation script](../../pangrova-velox/bin/build-darwin-llvm-function-prefix.py)
+and [the matching ASan Folly build script](../../pangrova-velox/bin/build-darwin-asan-folly.py).
 Keep their output and qualification evidence in a separate build location; verify the
 actual compiler and instrumented dependency cohort before using it. Qualification
 applies to the measured artifact only.
@@ -140,7 +140,7 @@ recoverable sanitizer diagnostic even when CTest succeeds.
 ### Packaging
 
 ```bash
-./pangrova-worker-native/bin/package-native-lib.sh
+./pangrova-velox/bin/package-native-lib.sh
 # → pangrova-worker/src/main/resources/META-INF/native/{os}/{arch}/libpangrova_native.*
 ```
 
@@ -165,7 +165,7 @@ regression is planned, let it cover activation smoke. If diagnosing smoke
 alone, supply the same runtime and fixture inputs as the production job.
 
 ```bash
-./pangrova-worker-native/bin/package-native-lib.sh
+./pangrova-velox/bin/package-native-lib.sh
 mvn -q -pl pangrova-worker,pangrova-testing/pangrova-testing-integration-tests -am test
 mvn -q -Pnative-runtime,full-regression -pl pangrova-testing/pangrova-testing-integration-tests \
   -Dtest=ActivationSmokeE2ETest -DfailIfNoTests=true test
