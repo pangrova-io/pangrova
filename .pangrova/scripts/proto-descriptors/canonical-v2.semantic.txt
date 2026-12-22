@@ -4427,6 +4427,32 @@ file {
     field { name: "output_schema" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
   }
   message_type {
+    name: "TemporalMatchKey"
+    field { name: "reference_ordinal" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "referenceOrdinal" proto3_optional: true }
+    field { name: "observation_ordinal" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "observationOrdinal" proto3_optional: true }
+    oneof_decl { name: "_reference_ordinal" }
+    oneof_decl { name: "_observation_ordinal" }
+  }
+  message_type {
+    name: "TemporalMatchDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "group_keys" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TemporalMatchKey" json_name: "groupKeys" }
+    field { name: "reference_time_ordinal" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "referenceTimeOrdinal" proto3_optional: true }
+    field { name: "observation_time_ordinal" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "observationTimeOrdinal" proto3_optional: true }
+    field { name: "observation_sequence_ordinal" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "observationSequenceOrdinal" proto3_optional: true }
+    field { name: "observation_id_ordinal" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 3 json_name: "observationIdOrdinal" proto3_optional: true }
+    field { name: "mode" number: 7 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.TemporalMatchMode" json_name: "mode" }
+    field { name: "tolerance_ns" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "toleranceNs" proto3_optional: true }
+    field { name: "left_outer" number: 9 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "leftOuter" }
+    field { name: "max_input_rows" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maxInputRows" }
+    field { name: "max_input_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maxInputBytes" }
+    oneof_decl { name: "_reference_time_ordinal" }
+    oneof_decl { name: "_observation_time_ordinal" }
+    oneof_decl { name: "_observation_sequence_ordinal" }
+    oneof_decl { name: "_observation_id_ordinal" }
+    oneof_decl { name: "_tolerance_ns" }
+  }
+  message_type {
     name: "RelationDetailEnvelope"
     field { name: "schema_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "schemaVersion" }
     field { name: "retrieval_source" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetrievalSourceDetail" oneof_index: 0 json_name: "retrievalSource" }
@@ -4440,6 +4466,7 @@ file {
     field { name: "enforce_single_row" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.EnforceSingleRowDetail" oneof_index: 0 json_name: "enforceSingleRow" }
     field { name: "training_read" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TrainingReadDetail" oneof_index: 0 json_name: "trainingRead" }
     field { name: "retained_blob_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetainedBlobReadDetail" oneof_index: 0 json_name: "retainedBlobRead" }
+    field { name: "temporal_match" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TemporalMatchDetail" oneof_index: 0 json_name: "temporalMatch" }
     oneof_decl { name: "detail" }
   }
   enum_type {
@@ -4461,6 +4488,12 @@ file {
     value { name: "EXCHANGE_DISTRIBUTION_BROADCAST" number: 2 }
     value { name: "EXCHANGE_DISTRIBUTION_ROUND_ROBIN" number: 3 }
     value { name: "EXCHANGE_DISTRIBUTION_SINGLETON" number: 4 }
+  }
+  enum_type {
+    name: "TemporalMatchMode"
+    value { name: "TEMPORAL_MATCH_MODE_UNSPECIFIED" number: 0 }
+    value { name: "TEMPORAL_MATCH_MODE_AT_OR_BEFORE" number: 1 }
+    value { name: "TEMPORAL_MATCH_MODE_NEAREST" number: 2 }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"
