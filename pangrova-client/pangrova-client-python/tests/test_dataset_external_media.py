@@ -9,7 +9,7 @@ import unittest
 from pangrova import Client, PangrovaError, ProtocolError
 from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
 from pangrova.dataset_external_media import (
-    ExternalMediaWindowRequest, discover_external_media, get_external_media_quality, iter_external_media_pages,
+    ExternalMediaPageCheckpoint, ExternalMediaWindowRequest, discover_external_media, get_external_media_quality, iter_external_media_pages,
     read_external_media_members,
     read_external_media_window,
     read_external_media_windows,
@@ -95,6 +95,58 @@ class DatasetExternalMediaTest(unittest.TestCase):
             mode = "over-limit"
             with self.assertRaisesRegex(ProtocolError, "page chain exceeds"):
                 discover_external_media(client, self.snapshot())
+
+    def test_resume_revalidates_prior_authorized_page_before_yielding_new_members(self):
+        fixture = CoordinatorFixture()
+        trace = []
+        revoked = False
+        changed = False
+
+        def reply(method, path, body):
+            query = parse_qs(urlparse(path).query)
+            page = int(query["page"][0])
+            trace.append(page)
+            if page:
+                self.assertEqual(query["mediaRootSha256"], [self.root])
+            if revoked:
+                return 403, {"error": "revoked"}
+            members = [{"memberId": f"clip-{index:03d}", "offset": index, "length": 1,
+                        "objectSha256": "d" * 64} for index in range(page * 8, min(page * 8 + 8, 129))]
+            if changed and page == 15:
+                members[-1]["memberId"] = "clip-127-different"
+            return 200, {"manifestSha256": self.manifest, "mediaRootSha256": self.root, "page": page,
+                         "nextPage": page + 1 if page < 16 else None, "members": members}
+
+        fixture.override = reply
+        frozen = self.snapshot()
+        with coordinator(fixture) as url:
+            with Client(url, token="fixture", allow_insecure=True) as client:
+                pages = iter_external_media_pages(client, frozen)
+                for ordinal in range(16):
+                    root, members = next(pages)
+                pages.close()
+                checkpoint = ExternalMediaPageCheckpoint(
+                    frozen.manifest_sha256, root, ordinal + 1, members[-1].member_id)
+            trace.clear()
+            with Client(url, token="fixture", allow_insecure=True) as client:
+                resumed = list(iter_external_media_pages(client, frozen, resume_after=checkpoint))
+                self.assertEqual([member.member_id for _, page in resumed for member in page], ["clip-128"])
+                self.assertEqual(trace, [15, 16])
+                trace.clear()
+                changed = True
+                with self.assertRaisesRegex(ProtocolError, "authorized prior page"):
+                    next(iter_external_media_pages(client, frozen, resume_after=checkpoint))
+                self.assertEqual(trace, [15])
+                trace.clear()
+                revoked = True
+                with self.assertRaises(PangrovaError):
+                    next(iter_external_media_pages(client, frozen, resume_after=checkpoint))
+                self.assertEqual(trace, [15])
+                trace.clear()
+                foreign = ExternalMediaPageCheckpoint("f" * 64, self.root, 16, "clip-127")
+                with self.assertRaisesRegex(ValueError, "immutable Dataset manifest"):
+                    next(iter_external_media_pages(client, frozen, resume_after=foreign))
+                self.assertEqual(trace, [])
 
     def test_wrong_root_and_revocation_do_not_deliver_bytes_or_retry(self):
         fixture = CoordinatorFixture()

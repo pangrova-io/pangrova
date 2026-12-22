@@ -458,7 +458,12 @@ call uses the original authenticated root and requires contiguous page numbers
 and strictly ordered unique member IDs. Treat the output as provisional until
 the iterator exhausts normally: later revocation, an invalid page or a changed
 root stops delivery. Use `discover_external_media` when an operation needs an
-all-or-nothing complete roster.
+all-or-nothing complete roster. To resume a previously consumed nonterminal
+page, persist an `ExternalMediaPageCheckpoint` only after processing that page:
+its snapshot SHA-256, media root SHA-256, next ordinal, and final member ID.
+Pass it as `resume_after` on a new client. The SDK reopens the preceding page
+under current authorization before emitting the next one. A checkpoint is
+not permission to bypass a revoked read or use another root.
 
 This does not increase the original provider proof byte budget, per-window
 byte limit, or independently reviewed quality/lineage roster limits.

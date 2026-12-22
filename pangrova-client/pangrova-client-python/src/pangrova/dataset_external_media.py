@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from base64 import b64decode
 from binascii import Error as Base64Error
+from collections.abc import Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 from re import fullmatch
@@ -62,6 +63,23 @@ class ExternalMediaManifest:
             raise ValueError("Invalid retained Dataset external media manifest")
 
 
+@dataclass(frozen=True, slots=True)
+class ExternalMediaPageCheckpoint:
+    """Caller-owned progress, not a read grant; resume revalidates the prior boundary on the server."""
+
+    manifest_sha256: str
+    media_root_sha256: str
+    next_page: int
+    last_member_id: str
+
+    def __post_init__(self) -> None:
+        if (not _digest(self.manifest_sha256) or not _digest(self.media_root_sha256)
+                or type(self.next_page) is not int or not 1 <= self.next_page < _MAX_PAGES
+                or not isinstance(self.last_member_id, str) or not self.last_member_id
+                or len(self.last_member_id.encode("utf-8")) > 128):
+            raise ValueError("Invalid external media checkpoint")
+
+
 def _path(dataset: SnapshotDatasetManifest) -> str:
     if not isinstance(dataset, SnapshotDatasetManifest) or len(dataset.source_versions) != 1:
         raise ValueError("External retained media requires its original singleton Snapshot Dataset")
@@ -81,14 +99,22 @@ def discover_external_media(
     return ExternalMediaManifest(dataset, root, tuple(members))
 
 
-def iter_external_media_pages(client: Client, dataset: SnapshotDatasetManifest, *, timeout: float | None = None):
+def iter_external_media_pages(
+    client: Client, dataset: SnapshotDatasetManifest, *, timeout: float | None = None,
+    resume_after: ExternalMediaPageCheckpoint | None = None,
+) -> Iterator[tuple[str, tuple[ExternalMediaMember, ...]]]:
     """Yield root and one validated page at a time; normal exhaustion confirms the complete roster."""
     path = _path(dataset)
     deadline = _dataset_deadline(timeout)
     _check_expiry(dataset.retention_until)
-    root = None
+    if resume_after is not None and (
+            not isinstance(resume_after, ExternalMediaPageCheckpoint)
+            or resume_after.manifest_sha256 != dataset.manifest_sha256):
+        raise ValueError("External media checkpoint differs from the immutable Dataset manifest")
+    root = None if resume_after is None else resume_after.media_root_sha256
     previous = b""
-    for page in range(_MAX_PAGES):
+    boundary = -1 if resume_after is None else resume_after.next_page - 1
+    for page in range(max(0, boundary), _MAX_PAGES):
         _check_expiry(dataset.retention_until)
         parameters = {"manifestSha256": dataset.manifest_sha256, "page": page}
         if root is not None:
@@ -124,6 +150,10 @@ def iter_external_media_pages(client: Client, dataset: SnapshotDatasetManifest, 
                 raise ValueError
             if successor is not None and page + 1 == _MAX_PAGES:
                 raise ProtocolError("External Dataset media page chain exceeds its bound")
+            if page == boundary:
+                if successor != resume_after.next_page or members[-1].member_id != resume_after.last_member_id:
+                    raise ProtocolError("External media checkpoint differs from its authorized prior page")
+                continue
             yield root, tuple(members)
             if successor is None:
                 return
