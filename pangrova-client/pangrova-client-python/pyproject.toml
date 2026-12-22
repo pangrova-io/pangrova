@@ -12,6 +12,7 @@ readme = "README.md"
 
 [project.optional-dependencies]
 arrow = ["pyarrow>=20,<21"]
+tensor = ["pyarrow>=20,<21", "numpy>=1.26"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

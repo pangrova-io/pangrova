@@ -342,6 +342,42 @@ class TrainingDatasetDefinitionValidatorTest {
         }
     }
 
+    @Test
+    void fixedTensorIsBoundToTheExactOriginalBinaryProjectionAndBoundedShape() {
+        String fixture = DEFINITION.replace("id,label", "payload").replace("MATERIALIZED", "SNAPSHOT")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "\"payload\":\"VARBINARY\"")
+                .replace("\"lineage\":", """
+                        "tensor_columns":{"payload":{"dtype":"float32","shape":[2,3],
+                        "axes":["height","width"],"byte_order":"big","unit":"mm"}},"lineage":
+                        """);
+        var definition = validator.validate(fixture);
+        var required = io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED;
+        var binary = io.substrait.proto.Type.newBuilder().setBinary(
+                io.substrait.proto.Type.Binary.newBuilder().setNullability(required));
+        var schema = io.substrait.proto.NamedStruct.newBuilder().addNames("payload")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder().setNullability(required).addTypes(binary))
+                .build();
+        var bound = validator.verifyCompiled(definition, projection(schema, "VARBINARY"));
+        assertThat(bound.sha256()).isEqualTo(Sha256Digests.sha256Hex(schema.toByteArray()));
+        var changed = validator.validate(fixture.replace("\"big\"", "\"little\""));
+        assertThat(changed.sha256()).isNotEqualTo(definition.sha256());
+        var wrong = schema.toBuilder().setStruct(schema.getStruct().toBuilder().setTypes(0,
+                io.substrait.proto.Type.newBuilder().setI64(
+                        io.substrait.proto.Type.I64.newBuilder().setNullability(required)))).build();
+        assertThatThrownBy(() -> validator.verifyCompiled(definition, projection(wrong, "VARBINARY")))
+                .hasMessageContaining("binary type");
+        assertThatThrownBy(() -> validator.validate(fixture.replace("[2,3]", "[16777216,16777216]")))
+                .hasMessageContaining("Invalid fixed Tensor");
+        assertThatThrownBy(() -> validator.validate(fixture.replace("\"height\",\"width\"", "\"x\",\"x\"")))
+                .hasMessageContaining("Invalid fixed Tensor");
+        assertThatThrownBy(() -> validator.validate(fixture.replace("VARBINARY", "VARCHAR")))
+                .hasMessageContaining("requires declared VARBINARY");
+        assertThatThrownBy(() -> validator.validate(fixture.replace("SNAPSHOT", "MATERIALIZED")))
+                .hasMessageContaining("SNAPSHOT Dataset contract");
+        assertThat(validator.validate(fixture.replace("[2,3]", "[0,3]")).sha256())
+                .isNotEqualTo(definition.sha256());
+    }
+
     private static AuthorizedRelation blobProjection(io.substrait.proto.NamedStruct schema) {
         return projection(schema, "ROW");
     }

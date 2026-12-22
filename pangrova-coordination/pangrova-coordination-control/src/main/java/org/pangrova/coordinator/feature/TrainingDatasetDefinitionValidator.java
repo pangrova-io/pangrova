@@ -191,6 +191,7 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("Dataset requires explicit read_strategy SNAPSHOT or MATERIALIZED");
             }
             boolean externalMedia = fields.remove(EXTERNAL_MEDIA);
+            boolean tensors = fields.remove(TrainingDatasetTensorLayout.FIELD);
             if (!DATASET_FIELDS.equals(fields)) {
                 throw invalid("Dataset definition must contain only and all supported fields");
             }
@@ -211,6 +212,16 @@ final class TrainingDatasetDefinitionValidator {
             String query = text(root, "source_query");
             requireSchema(root.path("schema"), strategy == TrainingDatasetReadStrategy.SNAPSHOT
                     && selected.size() == 1);
+            if (tensors) {
+                if (strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
+                    throw invalid("Fixed Tensor columns require the original SNAPSHOT Dataset contract");
+                }
+                try {
+                    TrainingDatasetTensorLayout.read(root);
+                } catch (IllegalArgumentException malformedTensor) {
+                    throw invalid(malformedTensor.getMessage());
+                }
+            }
             requireLineage(root.path("lineage"), selected);
             Instant deadline = retentionDeadline(root.path("retention_until_epoch_ms"));
             JsonNode canonical = DatasetDefinitionJson.canonicalize(root);
@@ -357,6 +368,12 @@ final class TrainingDatasetDefinitionValidator {
     private static void requireOutputSchema(Definition definition, AuthorizedRelation relation,
             io.substrait.proto.NamedStruct outputSchema) throws java.io.IOException {
         JsonNode declared = CanonicalJsonMapper.readTree(definition.schemaJson());
+        for (var tensor : TrainingDatasetTensorLayout.read(STRICT.readTree(definition.canonicalJson()))) {
+            int ordinal = relation.outputNames().indexOf(tensor.column());
+            if (ordinal < 0 || !outputSchema.getStruct().getTypes(ordinal).hasBinary()) {
+                throw invalid("Tensor Dataset projection must compile to the Native binary type");
+            }
+        }
         if (declared.size() != relation.outputNames().size()) {
             throw invalid("Training Dataset declared schema differs from compiled source");
         }

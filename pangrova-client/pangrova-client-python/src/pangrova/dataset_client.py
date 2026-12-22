@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from .client import Client, QueryBatchStream, _positive
 from ._arrow_ipc import require_ipc_output, CompleteIpcOutput, write_ipc_batches
+from .dataset_tensor import parse_tensor_layouts
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
@@ -36,6 +37,7 @@ from .dataset import (
 )
 
 if TYPE_CHECKING:
+    from numpy import ndarray
     from pyarrow import RecordBatchReader, Schema
 
 _ORDER_VERSION = "artifact-manifest-order-v1"
@@ -149,10 +151,13 @@ def _version_status(catalog: str, schema: str, name: str, version: int, response
                 physical["contractVersion"], physical["planSha256"], physical["maxPageRows"])
         except (TypeError, ValueError) as exc:
             raise ProtocolError("Invalid qualified physical Dataset metadata") from exc
+    tensors = parse_tensor_layouts(response.get("tensorColumns"), columns)
+    if tensors and (state != "PUBLISHED" or strategy != "SNAPSHOT"):
+        raise ProtocolError("Fixed tensor metadata requires the published snapshot")
     return DatasetVersionStatus(catalog, schema, name, version, state, strategy, capability, manifest,
                                 schema_digest, columns, retention, sources,
                                 row_count=rows, order_version=order, generation=generation, job_id=job,
-                                physical_read=descriptor)
+                                physical_read=descriptor, tensor_columns=tensors)
 
 
 def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
@@ -169,7 +174,7 @@ def _snapshot_manifest(status: DatasetVersionStatus) -> SnapshotDatasetManifest:
         raise ProtocolError("Published snapshot lacks its immutable manifest")
     manifest = SnapshotDatasetManifest(status.catalog, status.schema, status.name, status.version,
         status.manifest_sha256, status.schema_sha256, status.columns, status.retention_until_epoch_ms,
-        status.source_versions, status.physical_read)
+        status.source_versions, status.physical_read, status.tensor_columns)
     _check_expiry(manifest.retention_until)
     return manifest
 
@@ -683,6 +688,45 @@ def iter_dataset_batches(client_factory: Callable[[], Client],
             with closing(batches()) as converted:
                 yield converted
 
+
+
+@contextmanager
+def iter_dataset_tensor_batches(client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
+                                *, timeout: float | None = None
+                                ) -> Iterator[Iterator[tuple[int | None, int | None,
+                                                           dict[str, tuple[ndarray | None, ...]]]]]:
+    """Borrow typed, readonly tensor views from the existing authenticated Dataset batch stream."""
+    if not isinstance(manifest, SnapshotDatasetManifest) or not manifest.tensor_columns:
+        raise ValueError("An original snapshot manifest with fixed Tensor columns is required")
+    from pyarrow.types import is_binary, is_large_binary
+
+    deadline = _dataset_deadline(timeout)
+    with client_factory() as client:
+        identity = (manifest.catalog, manifest.schema, manifest.name, manifest.version)
+        _, response = client._request_json("GET", _version_path(*identity), timeout=_remaining_timeout(deadline))
+        current = _snapshot_manifest(_version_status(*identity, response))
+        if manifest != current:
+            raise ProtocolError("Tensor schema differs from the exact published Dataset manifest")
+        with _open_snapshot_dataset(client, manifest, deadline) as stream:
+            positions = {layout.column: stream.schema.get_field_index(layout.column)
+                         for layout in manifest.tensor_columns}
+            for pos in positions.values():
+                if pos < 0 or not (is_binary(stream.schema.field(pos).type)
+                                   or is_large_binary(stream.schema.field(pos).type)):
+                    raise ProtocolError("Tensor Dataset output is not the original Arrow binary field")
+
+            def views():
+                for batch in stream:
+                    columns = {}
+                    for layout in manifest.tensor_columns:
+                        field = batch.column(positions[layout.column])
+                        columns[layout.column] = tuple(
+                            layout.view(memoryview(scalar.as_buffer()) if scalar.is_valid else None)
+                            for scalar in field)
+                    yield None, None, columns
+
+            with closing(views()) as batches:
+                yield batches
 
 def _ordered_reader_batches(first: RecordBatch, stream) -> Iterator[RecordBatch]:
     try:

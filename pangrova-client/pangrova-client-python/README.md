@@ -59,3 +59,46 @@ For standard Arrow supply to numeric training consumers, see the external
 [PyTorch example](../../examples/python/pytorch_arrow.py) and
 [JAX example](../../examples/python/jax_arrow.py). They own framework-specific
 tensor conversion and preserve the SDK's immutable Dataset and stream lifetime.
+
+### Fixed tensor columns in retained Dataset snapshots
+
+Install the optional tensor dependencies with `pip install 'pangrova[tensor]'`. A
+published snapshot can opt in to fixed, uncompressed, C-order arrays. Its
+original Dataset SQL projection must physically produce a `VARBINARY` field.
+For a two-by-three depth image, include this fragment in the Dataset definition:
+
+```json
+{
+  "schema": {"depth": "VARBINARY"},
+  "tensor_columns": {
+    "depth": {
+      "dtype": "uint16", "shape": [2, 3], "axes": ["height", "width"],
+      "byte_order": "little", "unit": "mm"
+    }
+  }
+}
+```
+
+The server checks the shape, axis order, byte-width bounds and compiled schema,
+and returns the descriptor with the exact published version. Reading uses the
+ordinary authenticated Dataset REST and Arrow Flight stream:
+
+```python
+from pangrova.dataset_client import get_snapshot_dataset_manifest, iter_dataset_tensor_batches
+
+with client_factory() as client:  # the same authenticated Client factory used for other Dataset reads
+    manifest = get_snapshot_dataset_manifest(client, "lake", "training", "rgbd", 1)
+
+with iter_dataset_tensor_batches(client_factory, manifest) as batches:
+    for _, _, columns in batches:
+        for depth in columns["depth"]:
+            if depth is not None:
+                print(depth.shape, depth.dtype)
+```
+
+The tensor reader verifies the same published descriptor and each Arrow buffer
+length before handing out a read-only NumPy view. SQL NULL is still `None`;
+a valid zero-extent tensor is an array, and numeric zero is still a value.
+A snapshot has no stable row ordinals. The server does not inspect all cell
+values at publication or convert endianness; variable-length tensors,
+compressed data, and external blobs use separate contracts.

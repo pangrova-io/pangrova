@@ -537,6 +537,28 @@ class TrainingDatasetsResourceTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void fixedTensorMetadataContainsOnlyThePublishedLogicalLayout() throws Exception {
+        var source = new SourceVersion("lake.raw.samples", "ICEBERG", "1");
+        var tensor = new org.pangrova.coordinator.feature.TrainingDatasetTensorLayout(
+                "depth", "uint16", List.of(2, 3), List.of("height", "width"), "big", "mm", 12);
+        var metadata = new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
+                "PUBLISHED", null, "a".repeat(64), "b".repeat(64), List.of("depth"), null,
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of(source), null, null,
+                List.of(tensor));
+        var mapper = JsonMapperFactory.create();
+        var tree = mapper.readTree(mapper.writeValueAsBytes(metadata));
+        assertThat(tree.path("tensorColumns")).isEqualTo(mapper.readTree("""
+                [{"column":"depth","dtype":"uint16","shape":[2,3],"axes":["height","width"],
+                  "byteOrder":"big","unit":"mm","byteLength":12}]
+                """));
+        assertThat(mapper.readTree(mapper.writeValueAsBytes(lineageMetadata())).has("tensorColumns")).isFalse();
+        assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
+                "PUBLISHED", null, "a".repeat(64), "b".repeat(64), List.of("another"), null,
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of(source), null, null,
+                List.of(tensor))).hasMessageContaining("exact snapshot projection");
+    }
+
     static TrainingDatasetsResource.VersionMetadata lineageMetadata() {
         var definition = new Definition(new Key(new TrainingDatasetId("tenant", "lake", "training", "samples"), 7),
                 new Source("lake.raw.a", "9007199254740993", "ICEBERG", "private-uuid",

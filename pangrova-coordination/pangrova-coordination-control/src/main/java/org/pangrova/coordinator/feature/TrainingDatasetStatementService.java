@@ -1311,7 +1311,12 @@ public final class TrainingDatasetStatementService {
 
     /** Authorized logical version and its immutable enrolled source set, never a public read grant. */
     public record VersionDescription(Version version, List<SourceVersion> sourceVersions,
-            java.util.Optional<TrainingDatasetLifecycleStore.PublishedArrowSchema> arrowSchema) {
+            java.util.Optional<TrainingDatasetLifecycleStore.PublishedArrowSchema> arrowSchema,
+            List<TrainingDatasetTensorLayout> tensorColumns) {
+        public VersionDescription(Version version, List<SourceVersion> sourceVersions,
+                java.util.Optional<TrainingDatasetLifecycleStore.PublishedArrowSchema> arrowSchema) {
+            this(version, sourceVersions, arrowSchema, List.of());
+        }
         public VersionDescription(Version version, List<SourceVersion> sourceVersions) {
             this(version, sourceVersions, java.util.Optional.empty());
         }
@@ -1319,6 +1324,7 @@ public final class TrainingDatasetStatementService {
         public VersionDescription {
             Objects.requireNonNull(version, "Dataset version");
             Objects.requireNonNull(arrowSchema, "optional Arrow schema");
+            tensorColumns = List.copyOf(tensorColumns);
             sourceVersions = List.copyOf(sourceVersions);
             if (sourceVersions.isEmpty() || sourceVersions.size() > DatasetSourceHold.MAX_SOURCES
                     || !sourceVersions.get(0).equals(SourceVersion.from(version.definition().source()))) {
@@ -1361,7 +1367,8 @@ public final class TrainingDatasetStatementService {
         if (!version.definition().retentionUntil().isAfter(clock.instant())) {
             throw invalid("Training Dataset retention promise expired while retrieving schema");
         }
-        return new VersionDescription(version, description.sourceVersions(), java.util.Optional.of(proof));
+        return new VersionDescription(version, description.sourceVersions(), java.util.Optional.of(proof),
+                description.tensorColumns());
     }
 
     java.util.Optional<DatasetPhysicalRead> describePublicPhysical(Key key, QuerySession caller,
@@ -1468,7 +1475,24 @@ public final class TrainingDatasetStatementService {
             jobs.loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
         }
         var sourceVersions = members.stream().map(member -> SourceVersion.from(member.hold().source())).toList();
-        return new VersionDescription(refresh(version), sourceVersions);
+        Version current = refresh(version);
+        var tensorColumns = current.state() == TrainingDatasetState.PUBLISHED
+                ? publishedTensorColumns(candidate) : List.<TrainingDatasetTensorLayout>of();
+        return new VersionDescription(current, sourceVersions, java.util.Optional.empty(), tensorColumns);
+    }
+
+    private static List<TrainingDatasetTensorLayout> publishedTensorColumns(TrainingDatasetVersion logical) {
+        var definition = CanonicalJsonMapper.readValueUnchecked(
+                logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        if (!definition.has(TrainingDatasetTensorLayout.FIELD)) {
+            return List.of();
+        }
+        String canonical = CanonicalJsonMapper.writeValueAsStringUnchecked(
+                org.pangrova.ai.control.feature.DatasetDefinitionJson.canonicalize(definition));
+        if (!Sha256Digests.equalSha256(Sha256Digests.sha256Hex(canonical), logical.definitionSha256())) {
+            throw invalid("Tensor Dataset layout differs from the original immutable definition");
+        }
+        return TrainingDatasetTensorLayout.read(definition);
     }
 
     /** Revokes new reads while preserving acknowledged retention and physical drain. */
