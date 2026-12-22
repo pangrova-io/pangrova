@@ -413,14 +413,14 @@
 <text x="84" y="2577" font-size="12.5" fill="#64748B">tests mirror the layout under test/</text>
 <rect x="700" y="2516" width="620" height="76" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
 <rect x="700" y="2516" width="4" height="76" rx="2" fill="#0D9488"/>
-<text x="716" y="2540" font-size="14" font-weight="700" fill="#111827">lance-ffi (Rust staticlib)</text>
+<text x="716" y="2540" font-size="14" font-weight="700" fill="#111827">pangrova-lance (Rust staticlib)</text>
 <text x="716" y="2560" font-size="12.5" fill="#64748B">lance-c-ffi C ABI consumed by C++</text>
 <text x="716" y="2577" font-size="12.5" fill="#64748B">sdk-tests/modern-catalog = qualification only</text>
 <rect x="1392" y="2516" width="600" height="76" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
 <rect x="1392" y="2516" width="4" height="76" rx="2" fill="#0D9488"/>
-<text x="1408" y="2540" font-size="14" font-weight="700" fill="#111827">filesystem-transport (Rust)</text>
-<text x="1408" y="2560" font-size="12.5" fill="#64748B">second native crate in the same tree</text>
-<text x="1408" y="2577" font-size="12.5" fill="#64748B">staged into the Worker by package-native-lib.sh</text>
+<text x="1408" y="2540" font-size="14" font-weight="700" fill="#111827">pangrova-filesystem-native (Rust)</text>
+<text x="1408" y="2560" font-size="12.5" fill="#64748B">Format-neutral filesystem crate</text>
+<text x="1408" y="2577" font-size="12.5" fill="#64748B">Linked into the same sealed Rust archive</text>
 <rect x="60" y="2626" width="48" height="31" rx="9" fill="#1E1B4B"/>
 <text x="84" y="2647" font-size="15" font-weight="800" fill="#FFFFFF" text-anchor="middle">3</text>
 <text x="124" y="2649" font-size="22" font-weight="800" fill="#111827">Statement lifecycle — one SELECT</text>
@@ -536,7 +536,7 @@
 <text x="86" y="3580" font-size="13.5" font-weight="700" fill="#D97706">udf/</text>
 <text x="250" y="3580" font-size="13.5" fill="#64748B">native UDF registry, JVM scalar callbacks</text>
 <text x="86" y="3604" font-size="13.5" font-weight="700" fill="#D97706">lance/</text>
-<text x="250" y="3604" font-size="13.5" fill="#64748B">Lance batch reader/writer over lance-ffi</text>
+<text x="250" y="3604" font-size="13.5" fill="#64748B">Lance batch reader/writer over the pangrova-lance C ABI</text>
 <text x="86" y="3628" font-size="13.5" font-weight="700" fill="#D97706">spatial/</text>
 <text x="250" y="3628" font-size="13.5" fill="#64748B">spatial functions (absent from the rules table)</text>
 <rect x="84" y="3656" width="160.99999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>

@@ -3,6 +3,8 @@
 FROM native_build AS native-release
 WORKDIR /workspace
 COPY pangrova-velox/ /expected/pangrova-velox/
+COPY pangrova-lance/ /expected/pangrova-lance/
+COPY pangrova-filesystem/pangrova-filesystem-native/ /expected/pangrova-filesystem/pangrova-filesystem-native/
 COPY pangrova-protocol/src/main/proto/ /expected/pangrova-protocol/src/main/proto/
 COPY pangrova-protocol/src/main/proto-imports/ /expected/pangrova-protocol/src/main/proto-imports/
 COPY .pangrova/scripts/proto-descriptors/ /expected/.pangrova/scripts/proto-descriptors/

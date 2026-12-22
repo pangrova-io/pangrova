@@ -191,7 +191,7 @@ jobs:
         with:
           log: native-lance
           title: Lance FFI build failed
-          command: bash -x pangrova-velox/bin/build-lance-ffi.sh
+          command: bash -x pangrova-lance/bin/build-lance-ffi.sh
 
       - name: CMake configure (${{ inputs.preset }})
         uses: ./.github/actions/run-native-step

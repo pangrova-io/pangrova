@@ -389,7 +389,7 @@ class StructuralPolicyTest(unittest.TestCase):
                 'bash -x ./pangrova-velox/bin/setup-native-build-env.sh'),
             'Build required Lance C FFI': (
                 'native-lance', 'Lance FFI build failed',
-                'bash -x ./pangrova-velox/bin/build-lance-ffi.sh'),
+                'bash -x ./pangrova-lance/bin/build-lance-ffi.sh'),
             'CMake configure': (
                 'native-configure', 'CMake configure failed',
                 'source ~/.pangrova/env.sh\ncmake --preset dev-release'),

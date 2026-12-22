@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[3] / "pangrova-velox/bin/lance-ffi-provenance.py"
+SCRIPT = Path(__file__).resolve().parents[3] / "pangrova-lance/bin/lance-ffi-provenance.py"
 SPEC = importlib.util.spec_from_file_location("lance_provenance", SCRIPT)
 PROVENANCE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROVENANCE)
@@ -36,18 +36,18 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name) / "source"
-        self.native = self.root / "pangrova-velox"
-        self.crate = self.native / "lance-ffi"
+        self.native = self.root / "pangrova-lance"
+        self.crate = self.native
         for name in ("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
                      ".cargo/config.toml", "src/lib.rs"):
             self.write(self.crate / name, name)
-        self.transport = self.native / "filesystem-transport"
+        self.transport = self.root / "pangrova-filesystem/pangrova-filesystem-native"
         self.write(self.transport / "Cargo.toml", "transport manifest")
         self.write(self.transport / "build.rs", "canonical transport protocol")
         self.write(self.transport / "src/lib.rs", "format-neutral transport")
         self.header = self.crate / "include/lance_c_ffi.h"
         self.write(self.header, HEADER)
-        self.filesystem_header = self.header.with_name("pangrova_fs_ffi.h")
+        self.filesystem_header = self.transport / "include/pangrova_fs_ffi.h"
         self.write(self.filesystem_header, FILESYSTEM_HEADER)
         self.write(self.native / "bin/build-lance-ffi.sh", "build the official SDK")
         self.write(self.native / "bin/lance-ffi-provenance.py", "verify official inputs")
@@ -126,7 +126,7 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
 
     def test_shared_native_filesystem_is_part_of_the_compiled_inputs(self):
         captured = PROVENANCE.inputs(self.root)
-        transport = "pangrova-velox/filesystem-transport"
+        transport = "pangrova-filesystem/pangrova-filesystem-native"
         self.assertEqual(captured[f"{transport}/Cargo.toml"],
                          PROVENANCE.digest(self.transport / "Cargo.toml"))
         self.assertEqual(captured[f"{transport}/build.rs"],

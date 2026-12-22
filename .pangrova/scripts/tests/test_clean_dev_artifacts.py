@@ -41,7 +41,7 @@ class CleanDevArtifactsTest(unittest.TestCase):
             active = root / "pangrova-family/pangrova-family-api"
             (active / "target/classes").mkdir(parents=True)
             (active / "pom.xml").touch()
-            cargo = root / "pangrova-velox/lance-ffi"
+            cargo = root / "pangrova-lance"
             (cargo / "target/release").mkdir(parents=True)
             (cargo / "Cargo.toml").touch()
             subprocess.run(["bash", str(SCRIPT), "--quiet"], cwd=root, check=True)

@@ -2,7 +2,7 @@
 # ==============================================================================
 # build-lance-ffi.sh — Build the official Lance 15 C FFI static library
 #
-# Produces liblance_c_ffi.a in lance-ffi/target/<target>/release/
+# Produces liblance_c_ffi.a in pangrova-lance/target/<target>/release/
 # The CMake build (FindLanceCFFI.cmake) auto-detects this location.
 #
 # Usage:
@@ -13,7 +13,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LANCE_FFI_DIR="${SCRIPT_DIR}/../lance-ffi"
+LANCE_FFI_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 die() {
   printf 'ERROR: %s\n' "$*" >&2
@@ -21,7 +21,7 @@ die() {
 }
 
 if [ ! -f "${LANCE_FFI_DIR}/Cargo.toml" ]; then
-  die "lance-ffi/Cargo.toml not found at ${LANCE_FFI_DIR}"
+  die "pangrova-lance/Cargo.toml not found at ${LANCE_FFI_DIR}"
 fi
 
 command -v cargo >/dev/null 2>&1 || die "cargo not found; install the pinned Rust toolchain"

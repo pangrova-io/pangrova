@@ -21,17 +21,16 @@ def digest(path):
 
 
 def inputs(root):
-    native = root / "pangrova-velox"
-    crate = native / "lance-ffi"
+    crate = root / "pangrova-lance"
     files = [crate / name for name in ("Cargo.toml", "Cargo.lock", "build.rs",
                                       "rust-toolchain.toml", ".cargo/config.toml")]
-    transport = native / "filesystem-transport"
-    files += [native / "bin/build-lance-ffi.sh", native / "bin/lance-ffi-provenance.py",
+    transport = root / "pangrova-filesystem/pangrova-filesystem-native"
+    files += [crate / "bin/build-lance-ffi.sh", crate / "bin/lance-ffi-provenance.py",
               transport / "Cargo.toml", transport / "build.rs"]
     # build.rs uses skip_protoc_run(): prost consumes these bytes, not the
     # .proto sources. Bind both sides before Cargo and at configure/link time.
     files.append(root / ".pangrova/scripts/proto-descriptors/canonical-v2.descriptor")
-    for directory in (crate / "src", crate / "include", transport / "src",
+    for directory in (crate / "src", crate / "include", transport / "src", transport / "include",
                       root / "pangrova-protocol/src/main/proto",
                       root / "pangrova-protocol/src/main/proto-imports"):
         if not directory.is_dir():
@@ -58,10 +57,18 @@ def archive_inspector(crate, require_compiler):
     return shutil.which("llvm-nm") or "nm"
 
 
-def official_abi_surface(header, archive, crate, *, require_compiler):
+def filesystem_header_for(root, lance_header):
+    """Source builds use the filesystem owner; installed kits carry both headers."""
+    source_lance_header = root / "pangrova-lance/include/lance_c_ffi.h"
+    if lance_header.resolve() == source_lance_header.resolve():
+        return root / "pangrova-filesystem/pangrova-filesystem-native/include/pangrova_fs_ffi.h"
+    return lance_header.with_name("pangrova_fs_ffi.h")
+
+
+def official_abi_surface(header, filesystem_header, archive, crate, *, require_compiler):
     headers = {
         "lance_ffi_": header,
-        "pangrova_fs_": header.with_name("pangrova_fs_ffi.h"),
+        "pangrova_fs_": filesystem_header,
     }
     declared = set()
     for prefix, source_header in headers.items():
@@ -115,16 +122,17 @@ def seal(root, archive, header, target, captured, link_log=None):
     before = json.loads(captured.read_text())
     if before != inputs(root):
         raise ValueError("Lance inputs changed during compilation; rebuild before linking")
-    expected_header = root / "pangrova-velox/lance-ffi/include/lance_c_ffi.h"
-    filesystem_header = header.with_name("pangrova_fs_ffi.h")
-    if digest(filesystem_header) != digest(expected_header.with_name(filesystem_header.name)):
+    expected_header = root / "pangrova-lance/include/lance_c_ffi.h"
+    filesystem_header = filesystem_header_for(root, header)
+    expected_filesystem_header = filesystem_header_for(root, expected_header)
+    if digest(filesystem_header) != digest(expected_filesystem_header):
         raise ValueError("Native filesystem installed header differs from its source")
     if digest(header) != digest(expected_header):
         raise ValueError("Lance installed header differs from its source")
-    official_abi_surface(header, archive, root / "pangrova-velox/lance-ffi", require_compiler=True)
+    official_abi_surface(header, filesystem_header, archive, root / "pangrova-lance", require_compiler=True)
     receipt = {"version": 1, "target": target, "inputs": before,
                "archive_sha256": digest(archive), "header_sha256": digest(header),
-               "filesystem_header_sha256": digest(header.with_name("pangrova_fs_ffi.h"))}
+               "filesystem_header_sha256": digest(filesystem_header)}
     if link_log is not None:
         receipt["native_link_flags"] = read_compiler_link_note(link_log, target)
     path = Path(str(archive) + ".provenance.json")
@@ -134,16 +142,17 @@ def seal(root, archive, header, target, captured, link_log=None):
 
 
 def verify(root, archive, header, target, *, show_link_flags=False):
+    filesystem_header = filesystem_header_for(root, header)
     path = Path(str(archive) + ".provenance.json")
     receipt = json.loads(path.read_text())
     expected = {"version": 1, "target": target, "inputs": inputs(root),
                 "archive_sha256": digest(archive), "header_sha256": digest(header),
-               "filesystem_header_sha256": digest(header.with_name("pangrova_fs_ffi.h"))}
+               "filesystem_header_sha256": digest(filesystem_header)}
     if "native_link_flags" in receipt:
         expected["native_link_flags"] = validated_link_flags(receipt["native_link_flags"], target)
     if receipt != expected:
         raise ValueError("Lance archive/header/source provenance differs; rebuild with build-lance-ffi.sh")
-    official_abi_surface(header, archive, root / "pangrova-velox/lance-ffi", require_compiler=False)
+    official_abi_surface(header, filesystem_header, archive, root / "pangrova-lance", require_compiler=False)
     if show_link_flags:
         if "native_link_flags" not in expected:
             raise ValueError("Sealed release archive has no native-link receipt")
@@ -153,7 +162,7 @@ def verify(root, archive, header, target, *, show_link_flags=False):
 
 def verify_official_resolution(root, metadata):
     """Validate the actual selected official SDK graph, not all optional lock entries."""
-    manifest = (root / "pangrova-velox/lance-ffi/Cargo.toml").resolve()
+    manifest = (root / "pangrova-lance/Cargo.toml").resolve()
     declared = manifest.read_text()
 
     def declared_version(name):
@@ -193,7 +202,7 @@ def verify_official_resolution(root, metadata):
         raise ValueError("Expected the pinned official Object Store at the SDK adapter")
 
     transport = [entry for entry in root_dependencies if entry["name"] == "pangrova-native-filesystem"]
-    transport_manifest = (root / "pangrova-velox/filesystem-transport/Cargo.toml").resolve()
+    transport_manifest = (root / "pangrova-filesystem/pangrova-filesystem-native/Cargo.toml").resolve()
     if len(transport) != 1 or transport[0]["source"] is not None or \
             Path(transport[0]["manifest_path"]).resolve() != transport_manifest:
         raise ValueError("Expected the local format-neutral Native filesystem transport")
