@@ -31,7 +31,12 @@ GitHub Pages deployment marker.
 
 The official site is https://pangrova-io.github.io/pangrova/, deployed by
 `.github/workflows/deploy-website.yml` on every push to `main` that changes `docs/`
-or `website/`. For a private repository an organization owner must enable Pages once
+or `website/`, the root README, or the Pages build configuration. Builds can
+proceed independently. The production deployment lock is shared by main
+pushes and manual main runs; while holding that lock, the runner compares the
+artifact's source commit with the current main publication inputs. A stale
+artifact is not deployed, but unrelated code-only commits do not block a valid
+website release. For a private repository an organization owner must enable Pages once
 (Settings → Pages → Source: GitHub Actions), which requires a plan that
 includes Pages; the deployment token cannot create the site itself. Pull
 requests build and typecheck the site without deploying. Builds default to the
