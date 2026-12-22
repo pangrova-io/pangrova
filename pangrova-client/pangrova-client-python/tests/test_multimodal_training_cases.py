@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -68,6 +69,15 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
 
     def test_pcm_sample_and_interval(self):
         self.roundtrip("audio", {"utterances": 1, "pcm_frames": 16000, "fixture": "synthetic-tone-not-asr"})
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL") and shutil.which("tesseract") and shutil.which("pdftoppm"),
+                         "external OCR case needs Pillow, Tesseract and Poppler")
+    def test_ocr_citation_reopens_exact_raster(self):
+        self.roundtrip("ocr", {"pdf_pages": 1, "ocr_chunks": 1, "citation": "policy-p1"})
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "external video case requires FFmpeg")
+    def test_video_reopens_exact_half_open_frame_window(self):
+        self.roundtrip("video", {"source_frames": 40, "clip_frames": 20, "clip_id": "motion-01"})
 
     def test_domain_failure_is_not_a_successful_replay(self):
         with tempfile.TemporaryDirectory() as tmp:

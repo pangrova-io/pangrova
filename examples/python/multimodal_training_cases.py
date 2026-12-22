@@ -14,6 +14,8 @@ from pathlib import Path
 import struct
 import wave
 
+from multimodal_document_video import prepare_page, prepare_video, verify_page, verify_video
+
 
 def _write_jsonl(path, rows):
     with path.open("x", encoding="utf-8") as stream:
@@ -134,6 +136,8 @@ CASES = {
     "text": (_prepare_text, _verify_text),
     "image-text": (_prepare_image_text, _verify_image_text),
     "audio": (_prepare_audio, _verify_audio),
+    "ocr": (prepare_page, verify_page),
+    "video": (prepare_video, verify_video),
 }
 
 

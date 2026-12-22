@@ -368,19 +368,26 @@ and Arrow extra, and the existing strict live acceptance gate remains separate.
 The case CLI builds a tiny authorized synthetic input and checks domain semantics
 independently of the stored checksum. Run each case under a fresh Stage prefix
 and a separate local directory. Use Python's standard library for text and
-audio, and install Pillow in the external application for image/text.
+audio, and install Pillow in the external application for image/text. For OCR use
+Pillow 10.1 or newer, Poppler and Tesseract with English language data.
+For video, install FFmpeg with its built-in MPEG-4 encoder.
 
 | Case | Fixture | Independent replay check |
 | --- | --- | --- |
 | `text` | Two source manuals and one grounded instruction/answer dialogue | Source ID, role order and answer provenance |
 | `image-text` | JPEG, product-caption table and visual dialogue | Caption/image join, decoded RGB shape and color, visual prompt and response |
 | `audio` | One-second 16 kHz mono PCM signal and an interval manifest | PCM format, exact sample count, known signal sample, half-open duration |
+| `ocr` | Raster PDF, OCR text and page mapping | Exact first-page citation, decoded raster digest and known text |
+| `video` | Four-second 10 fps synthetic MP4 and a 1–3 s window | 40 source frames; the 20 selected frames equal an independently indexed frame-hash slice |
 
 The audio case is a synthetic tone, not a speech-recognition accuracy test.
+The OCR citation test does not claim RAG retrieval accuracy. Reuse the same
+Poppler version when comparing raster digests. The video test selects a
+known constant-frame-rate fixture, not arbitrary media timestamp layouts.
 No training, model inference or rendering is executed on the storage cluster.
 
 ```bash
-CASE=text  # or image-text, audio
+CASE=text  # or image-text, audio, ocr, video
 PREFIX="${CASE}-$(python -c 'import uuid; print(uuid.uuid4().hex)')"
 python examples/python/multimodal_training_cases.py prepare "$CASE" \
   --directory "$CASE-input" --manifest "$CASE-manifest.json"
