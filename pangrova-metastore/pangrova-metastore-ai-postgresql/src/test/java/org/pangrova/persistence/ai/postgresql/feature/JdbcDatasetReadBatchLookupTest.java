@@ -4,6 +4,9 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Action;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Command;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Target;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
@@ -44,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -293,6 +297,99 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         assertThat(restarted.externalMedia(key)).contains(root);
         assertThat(restarted.externalMedia(otherKey)).contains(otherRoot);
         assertThat(restarted.find(otherKey).orElseThrow().snapshot()).contains(other.publication());
+    }
+
+    @Test
+    void recordsOnlyIndependentExactAnnotationTransitionsAndPreservesTheOriginalRelease() throws Exception {
+        verifyExternalMediaAnnotationReview(MigratedPostgres.create());
+    }
+
+    static void verifyExternalMediaAnnotationReview(DataSource db) throws Exception {
+        var store = store(db);
+        var staged = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/media.bin", "exact-v1", 100);
+        var member = new DatasetExternalMediaManifest.DeclaredMember("sample-1", UUID.randomUUID(), NOW,
+                "media", UUID.randomUUID(), 3, "media.bin", staged, "a".repeat(64), 64, 36);
+        var frozen = enroll(store, "tenant-a", "annotation-workflow",
+                Optional.of(new DatasetExternalMediaManifest.Declaration(List.of(member))));
+        var key = frozen.cohort().definition().key();
+        var horizon = frozen.cohort().definition().retentionUntil();
+        var root = new DatasetExternalMediaManifest(frozen.logical().definitionSha256(), horizon,
+                List.of(member.prove(staged, member.objectSha256(), horizon)));
+        store.markSnapshotPublishedWithExternalMedia(key, frozen.publication(), frozen.cohort().intent(),
+                root, Optional.empty(), NOW);
+
+        var target = new Target(frozen.publication().manifestSha256(), root.sha256(), member.memberId(),
+                64, 36, "b".repeat(64));
+        var stream = UUID.randomUUID();
+        var submitted = new Command(UUID.randomUUID(), stream, null, Action.SUBMIT, target, "e".repeat(64));
+        var first = store.appendExternalMediaAnnotation(key, submitted, "annotator", NOW);
+        var restarted = store(db);
+        assertThat(restarted.appendExternalMediaAnnotation(key, submitted, "annotator", NOW.plusMillis(1)))
+                .isEqualTo(first);
+        assertThatThrownBy(() -> restarted.appendExternalMediaAnnotation(key, submitted, "other-actor", NOW))
+                .hasMessageContaining("original authenticated action");
+        var wrongRoot = new Target(target.manifestSha256(), "d".repeat(64), target.memberId(), 64, 36,
+                target.taxonomySha256());
+        var bad = new Command(UUID.randomUUID(), stream, null, Action.SUBMIT, wrongRoot, submitted.annotationSha256());
+        assertThatThrownBy(() -> restarted.appendExternalMediaAnnotation(key, bad, "annotator", NOW))
+                .hasMessageContaining("differs from the original release");
+        var outOfBounds = new Target(target.manifestSha256(), target.mediaRootSha256(), target.memberId(), 63, 36,
+                target.taxonomySha256());
+        var wrongExtent = new Command(UUID.randomUUID(), UUID.randomUUID(), null, Action.SUBMIT, outOfBounds,
+                submitted.annotationSha256());
+        assertThatThrownBy(() -> restarted.appendExternalMediaAnnotation(key, wrongExtent, "annotator", NOW))
+                .hasMessageContaining("outside the exact published sample");
+
+        var approved = new Command(UUID.randomUUID(), stream, submitted.eventId(), Action.APPROVE, target,
+                submitted.annotationSha256());
+        assertThatThrownBy(() -> restarted.appendExternalMediaAnnotation(key, approved, "annotator", NOW))
+                .hasMessageContaining("non-independent");
+        var rejection = new Command(UUID.randomUUID(), stream, submitted.eventId(), Action.REJECT, target,
+                submitted.annotationSha256());
+        assertThat(restarted.appendExternalMediaAnnotation(key, approved, "reviewer", NOW).actor())
+                .isEqualTo("reviewer");
+        assertThatThrownBy(() -> restarted.appendExternalMediaAnnotation(key, rejection, "other-reviewer", NOW))
+                .hasMessageContaining("original review target");
+        assertConcurrentAnnotationDecision(db, key, target);
+
+        var withdrawal = new Command(UUID.randomUUID(), stream, approved.eventId(), Action.WITHDRAW, target,
+                submitted.annotationSha256());
+        assertThat(restarted.appendExternalMediaAnnotation(key, withdrawal, "reviewer", NOW).command())
+                .isEqualTo(withdrawal);
+        assertThat(restarted.appendExternalMediaAnnotation(key, submitted, "annotator", NOW)).isEqualTo(first);
+        assertThat(restarted.find(key).orElseThrow().readManifestSha256()).contains(target.manifestSha256());
+        assertThat(restarted.externalMedia(key)).contains(root);
+        assertThatThrownBy(() -> restarted.appendExternalMediaAnnotation(key, withdrawal, "reviewer", horizon))
+                .hasMessageContaining("expired");
+    }
+
+    private static void assertConcurrentAnnotationDecision(DataSource db, Key key, Target target) throws Exception {
+        var stream = UUID.randomUUID();
+        var submitted = new Command(UUID.randomUUID(), stream, null, Action.SUBMIT, target, "f".repeat(64));
+        store(db).appendExternalMediaAnnotation(key, submitted, "annotator", NOW);
+        var start = new java.util.concurrent.CyclicBarrier(2);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var decisions = new ArrayList<java.util.concurrent.Future<Boolean>>();
+            for (Action action : List.of(Action.APPROVE, Action.REJECT)) {
+                decisions.add(pool.submit(() -> {
+                    start.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    var candidate = new Command(UUID.randomUUID(), stream, submitted.eventId(), action, target,
+                            submitted.annotationSha256());
+                    try {
+                        store(db).appendExternalMediaAnnotation(key, candidate, "reviewer-" + action, NOW);
+                        return true;
+                    } catch (IllegalArgumentException conflict) {
+                        assertThat(conflict).hasMessageContaining("original review target");
+                        return false;
+                    }
+                }));
+            }
+            assertThat(decisions.get(0).get(15, java.util.concurrent.TimeUnit.SECONDS))
+                    .isNotEqualTo(decisions.get(1).get(15, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test

@@ -12,6 +12,7 @@ import org.pangrova.ai.control.feature.CatalogExportRequest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
@@ -894,6 +895,13 @@ public final class JdbcTrainingDatasetLifecycleStore
             DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
             Instant now) {
         return markSnapshotPublished(key, publication, intent, Optional.of(manifest), quality, now);
+    }
+
+    @Override
+    public DatasetExternalMediaAnnotation.Event appendExternalMediaAnnotation(Key key,
+            DatasetExternalMediaAnnotation.Command command, String actor, Instant now) {
+        return transaction(connection ->
+                JdbcDatasetExternalMediaAnnotationEvents.append(connection, key, command, actor, now));
     }
 
     @Override

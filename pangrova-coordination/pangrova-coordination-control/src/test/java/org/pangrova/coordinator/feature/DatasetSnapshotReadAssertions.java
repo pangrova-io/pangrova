@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.query.api.session.QuerySession;
 
@@ -17,9 +18,9 @@ public final class DatasetSnapshotReadAssertions {
      * Exercises the owning module's exact internal read preparation and durable replay.
      * No connector authority, Worker task, or data endpoint leaves the assertion boundary.
      */
-    public static void requirePreparedRead(TrainingDatasetStatementService statements, ReadRequest request,
+    public static void requirePreparedRead(TrainingDatasetStatementService statements,
+            TrainingDatasetLifecycleStore lifecycle, ReadRequest request,
             QuerySession reader, Map<String, String> snapshots, Instant now) {
-        var lifecycle = statements.lifecycle();
         var read = statements.snapshotRead(request.key(), reader, request.manifestSha256());
         var fence = read.session().snapshotReadFence().orElseThrow();
         assertThat(fence.sourceCount()).isEqualTo(snapshots.size());

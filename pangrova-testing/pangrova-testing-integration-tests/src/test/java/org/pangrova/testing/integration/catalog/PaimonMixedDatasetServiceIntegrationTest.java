@@ -279,7 +279,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
                     var manifest = published.readManifestSha256().orElseThrow();
                     request = ReadRequest.snapshot(key, manifest, "alice", readId, published.definition().columns(),
                             anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(), now.plusSeconds(60));
-                    DatasetSnapshotReadAssertions.requirePreparedRead(reopened, request, reader, snapshots, now);
+                    DatasetSnapshotReadAssertions.requirePreparedRead(reopened, reopenedStore, request, reader, snapshots, now);
                     verifySelectedSourceRows(reopenedStore, key, factory, selectedPaimon, iceberg, snapshots);
                     assertThat(reopenedStore.requestClose("tenant", readId, "alice", now).orElseThrow().state())
                             .isEqualTo(TrainingDatasetReadState.CLOSING);

@@ -19,6 +19,7 @@ import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -721,6 +722,62 @@ public final class TrainingDatasetsResource {
         var range = new DatasetExternalMediaWindowBatch.Request(window.path("requestId").textValue(),
                 new StageObjectRetention.Window(window.path("offset").longValue(), window.path("length").intValue()));
         return new DatasetExternalMediaWindowBatch.SelectedRequest(window.path("memberId").textValue(), range);
+    }
+
+    /** Records one authenticated human review decision without storing any external label bytes. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/annotation-events")
+    public void appendExternalMediaAnnotation(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var caller = session(context);
+        var command = parseExternalMediaAnnotation(request);
+        reads.appendExternalMediaAnnotation(key(caller, catalog, schema, name, version), command, caller)
+                .whenComplete((result, failure) -> {
+                    if (failure != null) {
+                        resumeFailure(response, failure);
+                    } else {
+                        response.resume(noStore(Response.ok(result)).build());
+                    }
+                });
+    }
+
+    static DatasetExternalMediaAnnotation.Command parseExternalMediaAnnotation(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 6 || !request.has("predecessor")) {
+            throw new IllegalArgumentException("Invalid external Dataset annotation event");
+        }
+        var target = request.path("target");
+        if (!target.isObject() || target.size() != 6
+                || !target.path("offset").isIntegralNumber() || !target.path("offset").canConvertToLong()
+                || !target.path("length").isIntegralNumber() || !target.path("length").canConvertToLong()) {
+            throw new IllegalArgumentException("Invalid external Dataset annotation target");
+        }
+        var prior = request.path("predecessor").isNull() ? null : annotationUuid(request, "predecessor");
+        var exactTarget = new DatasetExternalMediaAnnotation.Target(annotationText(target, "manifestSha256"),
+                annotationText(target, "mediaRootSha256"), annotationText(target, "memberId"),
+                target.path("offset").longValue(), target.path("length").longValue(),
+                annotationText(target, "taxonomySha256"));
+        return new DatasetExternalMediaAnnotation.Command(annotationUuid(request, "eventId"),
+                annotationUuid(request, "annotationId"), prior,
+                DatasetExternalMediaAnnotation.Action.valueOf(annotationText(request, "action")), exactTarget,
+                annotationText(request, "annotationSha256"));
+    }
+
+    private static UUID annotationUuid(JsonNode value, String field) {
+        var text = annotationText(value, field);
+        var id = UUID.fromString(text);
+        if (!id.toString().equals(text)) {
+            throw new IllegalArgumentException("External Dataset annotation IDs require canonical UUID");
+        }
+        return id;
+    }
+
+    private static String annotationText(JsonNode value, String field) {
+        if (!value.path(field).isTextual()) {
+            throw new IllegalArgumentException("Invalid external Dataset annotation text field");
+        }
+        return value.path(field).textValue();
     }
 
     /** Describes only the immutable passing evidence for this exact retained Dataset. */

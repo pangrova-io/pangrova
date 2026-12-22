@@ -12,6 +12,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
@@ -257,11 +258,64 @@ public final class TrainingDatasetStatementService {
         return servingPolicy;
     }
 
-    /** Shared lifecycle authority used by exact fenced read dispatch. */
-    public TrainingDatasetLifecycleStore lifecycle() {
-        return lifecycle;
+    // The original authority provides exact operations rather than exporting its writable store.
+    Optional<TrainingDatasetLifecycleStore.ReadLease> readLeaseByExecution(String executionId) {
+        return lifecycle.findReadByExecution(executionId);
     }
 
+    TrainingDatasetLifecycleStore.ReadLease checkSnapshotRead(
+            TrainingDatasetLifecycleStore.ReadRequest request, Instant now) {
+        return lifecycle.requireCurrentSnapshotRead(request, now);
+    }
+
+    TrainingDatasetLifecycleStore.ReadLease prepareReadLease(
+            TrainingDatasetLifecycleStore.ReadRequest request, Intent intent, Instant now) {
+        return lifecycle.prepareRead(request, intent, now);
+    }
+
+    TrainingDatasetLifecycleStore.ReadLease prepareQualificationReadLease(
+            TrainingDatasetLifecycleStore.ReadRequest request, Intent intent, Instant now) {
+        return lifecycle.prepareMaterializedQualificationRead(request, intent, now);
+    }
+
+    boolean activateReadLease(TrainingDatasetLifecycleStore.ReadRequest request, Instant now) {
+        return lifecycle.activateRead(request, now);
+    }
+
+    Optional<TrainingDatasetLifecycleStore.ReadLease> closeReadLease(
+            String tenant, String executionId, String principal, Instant now) {
+        return lifecycle.requestClose(tenant, executionId, principal, now);
+    }
+
+    boolean acknowledgeReadDrain(TrainingDatasetLifecycleStore.ReadRequest request, Instant now) {
+        return lifecycle.recordDrained(request, now);
+    }
+
+    DatasetRealtimeHistoryManifest.Stored reopenHistoryManifest(
+            RetainedHistoryRead history, Clock operationClock, String expectedPlanSha256) {
+        return DatasetRealtimeHistoryManifest.reopen(history, lifecycle, operationClock, expectedPlanSha256);
+    }
+
+    void checkPreparingHistory(TrainingDatasetLifecycleStore.ReadRequest lease, Clock operationClock) {
+        DatasetRealtimeHistoryManifest.requirePreparing(lifecycle, lease, operationClock);
+    }
+
+    DatasetRealtimeHistoryManifest.Stored prepareHistoryManifest(RetainedHistoryRead history,
+            TrainingDatasetLifecycleStore.ReadRequest lease, RealtimeEventHistoryAuthority.ReadPlanner historyPlanner,
+            RealtimeEventHistoryAuthority.HistoryReadGrant grant,
+            RealtimeEventHistoryAuthority.HistoryReadTarget target,
+            Clock operationClock) {
+        return DatasetRealtimeHistoryManifest.prepare(
+                history, lifecycle, lease, historyPlanner, grant, target, operationClock);
+    }
+
+    <T> void reconcileReadLeases(TrainingDatasetReadReconciler reconciler,
+            java.util.concurrent.ConcurrentNavigableMap<String, T> localReads,
+            java.util.function.Function<T, TrainingDatasetLifecycleStore.ReadRequest> requestOf,
+            java.util.function.Predicate<String> queryRetired, Consumer<String> cancelRead,
+            Consumer<TrainingDatasetLifecycleStore.ReadLease> closeRead, Clock operationClock) {
+        reconciler.poll(localReads, requestOf, lifecycle, queryRetired, cancelRead, closeRead, operationClock);
+    }
 
     /** Public creation admits only a qualified source/strategy. */
     public Version create(CreateTrainingDatasetStatement statement, QuerySession session) {
@@ -833,6 +887,68 @@ public final class TrainingDatasetStatementService {
         requireCurrent.run();
         return requests.stream().map(request -> Objects.requireNonNull(parts.get(request.request().requestId())))
                 .toList();
+    }
+
+    DatasetExternalMediaAnnotation.Event recordExternalMediaAnnotation(Key key, QuerySession caller,
+            DatasetExternalMediaAnnotation.Command command, Runnable requireJournalOwnership) {
+        var target = command.target();
+        var authorized = annotationReviewAuthority(key, caller, target.manifestSha256());
+        var declaration = authorized.declaration().members();
+        int index = 0;
+        while (index < declaration.size() && !declaration.get(index).memberId().equals(target.memberId())) {
+            index++;
+        }
+        if (index == declaration.size()) {
+            throw invalid("Annotation must target an authorized original media member");
+        }
+        var page = externalMediaPage(key, authorized, index / DatasetExternalMediaManifest.MAX_PAGE_MEMBERS,
+                target.mediaRootSha256());
+        target.requireMember(page.members().get(index % DatasetExternalMediaManifest.MAX_PAGE_MEMBERS));
+        requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(),
+                List.of(declaration.get(index)));
+        if (!authorized.equals(annotationReviewAuthority(key, caller, target.manifestSha256()))) {
+            throw invalid("Original annotation review authority changed before recording the decision");
+        }
+        requireJournalOwnership.run();
+        return lifecycle.appendExternalMediaAnnotation(key, command, principal(caller), clock.instant());
+    }
+
+    private ExternalMediaAuthority annotationReviewAuthority(Key key, QuerySession caller, String manifestSha256) {
+        requireExternalMediaRole();
+        var id = key.id();
+        principal(caller);
+        if (!id.tenantId().equals(caller.tenantId())) {
+            throw denied();
+        }
+        authorizeTarget(key, caller);
+        var logical = catalog.findTrainingDataset(id, key.version()).orElseThrow(
+                () -> invalid("Training Dataset version does not exist"));
+        var original = requireVersion(key);
+        var horizon = original.definition().retentionUntil();
+        if (original.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || original.state() != TrainingDatasetState.PUBLISHED || !horizon.isAfter(clock.instant())
+                || original.readManifestSha256()
+                        .filter(observed -> Sha256Digests.equalSha256(observed, manifestSha256)).isEmpty()) {
+            throw invalid("Annotation requires the original retained Dataset release");
+        }
+        var members = authorizePublicSources(original, logical, caller);
+        var hold = DatasetRetainedSourceAuthority.requireSinglePinned(original, members);
+        var source = hold.source();
+        authorizeReviewMetadata(access, caller.userIdentity(),
+                TrainingDatasetSourceRetention.name(source));
+        // Metadata review has no row/byte route and must not impersonate the original owner.
+        retention.ownerValidator(original, members).accept(hold);
+        var declaration = TrainingDatasetDefinitionValidator.externalMedia(
+                validator.validatePublic(logical.definitionJson(), false)).orElseThrow(
+                        () -> invalid("Dataset has no declared external media"));
+        return new ExternalMediaAuthority(logical.definitionSha256(), horizon, declaration);
+    }
+
+    static void authorizeReviewMetadata(AccessControl access, org.pangrova.security.api.identity.UserIdentity reviewer,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName source) {
+        var authorization = access.beginReadAuthorization(reviewer);
+        authorization.requireSelect(source.catalog(), source.schema(), source.table());
+        authorization.requireUnfilteredMetadata(source.catalog(), source.schema(), source.table());
     }
 
     Optional<DatasetExternalMediaQualityDecision> externalMediaQualityDescription(Key key, QuerySession caller,

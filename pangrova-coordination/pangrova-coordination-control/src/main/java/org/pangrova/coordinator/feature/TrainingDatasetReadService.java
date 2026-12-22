@@ -5,6 +5,7 @@ import org.pangrova.coordinator.feature.enums.DatasetBlobStorage;
 import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
@@ -86,7 +87,6 @@ import java.util.function.Predicate;
 @Internal
 public final class TrainingDatasetReadService {
     private final TrainingDatasetStatementService statements;
-    private final TrainingDatasetLifecycleStore lifecycle;
     private final ReadSubmitter submitRead;
     private final MetadataSubmitter submitMetadataWrite;
     private final AcceptedWriteSubmitter submitAcceptedWrite;
@@ -264,7 +264,6 @@ public final class TrainingDatasetReadService {
         this.statements = Objects.requireNonNull(statements);
         this.historyRole = Objects.requireNonNull(historyRole);
         this.originalHistoryReceipts = Objects.requireNonNull(originalHistoryReceipts);
-        lifecycle = this.statements.lifecycle();
         QueryManager queryOwner = Objects.requireNonNull(queries);
         QueryDispatcher executionOwner = Objects.requireNonNull(execution);
         CoordinatorTaskTracker taskOwner = Objects.requireNonNull(tracker);
@@ -574,7 +573,7 @@ public final class TrainingDatasetReadService {
                 cancelRead.accept(readId);
                 throw new IllegalStateException("Training range did not establish a readable result");
             }
-            var lease = lifecycle.findReadByExecution(readId).orElseThrow();
+            var lease = statements.readLeaseByExecution(readId).orElseThrow();
             var request = lease.request();
             if (lease.state() != TrainingDatasetReadState.ACTIVE || !request.expiresAt().isAfter(clock.instant())
                     || !request.key().equals(range.key(caller.tenantId()))
@@ -1073,6 +1072,19 @@ public final class TrainingDatasetReadService {
         @Override public List<DatasetExternalMediaWindowBatch.SelectedPart> windows() { return List.copyOf(windows); }
     }
 
+    /** Admits a human review through the original Dataset write/query owner and its authenticated session. */
+    public CompletionStage<DatasetExternalMediaAnnotation.Event> appendExternalMediaAnnotation(
+            Key key, DatasetExternalMediaAnnotation.Command command, QuerySession caller) {
+        requireSnapshotIdentity(key, command.target().manifestSha256(), caller);
+        return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA ANNOTATION", submitMetadataWrite,
+                (session, state) -> statements.recordExternalMediaAnnotation(key, session, command, () -> {
+                    if (session.queryAuthority().orElseThrow().isClosed() || !state.hasJournalOwnership()
+                            || !state.journalGrant().expiresAt().isAfter(clock.instant())) {
+                        throw new IllegalStateException("Annotation review execution has retired");
+                    }
+                }));
+    }
+
     /** Returns a metadata-only original passing receipt under the current retained Dataset read admission. */
     public CompletionStage<Optional<DatasetExternalMediaQualityDecision>> externalMediaQuality(
             Key key, String manifestSha256, String mediaRootSha256, QuerySession caller) {
@@ -1268,7 +1280,7 @@ public final class TrainingDatasetReadService {
         }
         return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET RETAINED HISTORY SUCCESSOR", session -> {
             var history = statements.retainedHistoryRead(key, session, manifestSha256);
-            var plan = DatasetRealtimeHistoryManifest.reopen(history, lifecycle, clock, confirmedStage.planSha256());
+            var plan = statements.reopenHistoryManifest(history, clock, confirmedStage.planSha256());
             plan.manifest().requireCheckpoint(confirmedStage);
             var next = plan.manifest().resume(confirmedStage);
             next.ifPresent(plan.manifest()::requireCheckpoint);
@@ -1383,9 +1395,9 @@ public final class TrainingDatasetReadService {
 
     private ReadRequest requireRetainedSnapshotLease(org.pangrova.protocol.v2.TaskRequest task) {
         var attempt = task.getAttempt();
-        var observed = lifecycle.findReadByExecution(attempt.getQueryOrJobId()).orElseThrow();
+        var observed = statements.readLeaseByExecution(attempt.getQueryOrJobId()).orElseThrow();
         var lease = observed.request();
-        var current = lifecycle.requireCurrentSnapshotRead(lease, clock.instant());
+        var current = statements.checkSnapshotRead(lease, clock.instant());
         var owner = attempt.getExecutionOwner();
         if ((current.state() != TrainingDatasetReadState.PREPARING
                     && current.state() != TrainingDatasetReadState.ACTIVE)
@@ -1412,8 +1424,8 @@ public final class TrainingDatasetReadService {
         var read = history.read();
         // A supplied stage checkpoint belongs to an already sealed history, never to first observation.
         var resumed = from.map(cursor -> {
-            DatasetRealtimeHistoryManifest.requirePreparing(lifecycle, lease, clock);
-            return DatasetRealtimeHistoryManifest.reopen(history, lifecycle, clock, cursor.planSha256());
+            statements.checkPreparingHistory(lease, clock);
+            return statements.reopenHistoryManifest(history, clock, cursor.planSha256());
         });
         var planner = historyPlanner(history.descriptor());
         var role = requireHistoryRole();
@@ -1429,9 +1441,9 @@ public final class TrainingDatasetReadService {
             throw new IllegalStateException("Original retained event stage exceeds its current Worker memory grant");
         }
         var plan = resumed.orElseGet(() ->
-                DatasetRealtimeHistoryManifest.prepare(history, lifecycle, lease, planner, grant, target, clock));
+                statements.prepareHistoryManifest(history, lease, planner, grant, target, clock));
         var member = plan.requireMember(from);
-        if (resumed.isPresent()) DatasetRealtimeHistoryManifest.requirePreparing(lifecycle, lease, clock);
+        if (resumed.isPresent()) statements.checkPreparingHistory(lease, clock);
         var stage = member.descriptor();
         var split = stage.split();
         long bytes = DatasetRealtimeHistoryManifest.readBytes(split);
@@ -1485,7 +1497,7 @@ public final class TrainingDatasetReadService {
                     if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || !request.key().equals(key)
                             || !request.principal().equals(caller.userIdentity().principal())
                             || !Sha256Digests.equalSha256(request.manifestSha256(), manifestSha256)
-                            || !lifecycle.activateRead(request, clock.instant())) {
+                            || !statements.activateReadLease(request, clock.instant())) {
                         throw new IllegalStateException("Dataset snapshot read lost its exact admission");
                     }
                     if (pending.directResult != null) requireHeldDirectResult(pending, result.resultEndpoint());
@@ -1524,7 +1536,7 @@ public final class TrainingDatasetReadService {
                 throw new IllegalStateException("Dataset snapshot read identity was already issued");
             }
             if (state.isTerminal()) throw new IllegalStateException("Dataset snapshot read was cancelled");
-            var lease = lifecycle.prepareRead(request, read.intent(), now);
+            var lease = statements.prepareReadLease(request, read.intent(), now);
             if (lease.state() != TrainingDatasetReadState.PREPARING || !lease.request().equals(request)) {
                 throw new IllegalStateException("Dataset snapshot read preparation differs from exact query owner");
             }
@@ -1645,7 +1657,7 @@ public final class TrainingDatasetReadService {
             return bound;
         }, journal);
         var issued = partitions.dispatch(exact, worker, bound -> {
-            var prepared = lifecycle.findReadByExecution(lease.readId()).orElseThrow();
+            var prepared = statements.readLeaseByExecution(lease.readId()).orElseThrow();
             if (state.isTerminal() || !lease.expiresAt().isAfter(clock.instant())
                     || prepared.state() != TrainingDatasetReadState.PREPARING || !prepared.request().equals(lease)) {
                 throw new IllegalStateException("Dataset physical read no longer admits a Worker task");
@@ -1660,7 +1672,7 @@ public final class TrainingDatasetReadService {
         var result = DirectReadResult.require(issued, worker, ack);
         var outcome = result.admit(state,
                 () -> heldDirectResult(pending, result, result.endpoint()),
-                () -> !activateMaterialized || lifecycle.activateRead(pending.request, clock.instant()));
+                () -> !activateMaterialized || statements.activateReadLease(pending.request, clock.instant()));
         pending.directResult = result;
         return outcome;
     }
@@ -1783,8 +1795,8 @@ public final class TrainingDatasetReadService {
                 }
                 var intent = publication.version().intent().orElseThrow();
                 var prepared = admission == MaterializedReadAdmission.QUALIFICATION
-                        ? lifecycle.prepareMaterializedQualificationRead(leaseRequest, intent, clock.instant())
-                        : lifecycle.prepareRead(leaseRequest, intent, clock.instant());
+                        ? statements.prepareQualificationReadLease(leaseRequest, intent, clock.instant())
+                        : statements.prepareReadLease(leaseRequest, intent, clock.instant());
                 if (prepared.state() != TrainingDatasetReadState.PREPARING || !prepared.request().equals(leaseRequest)
                         || !prepared.generation().equals(publication.manifest().generation())) {
                     throw new IllegalStateException("Training read preparation differs from exact issued authority");
@@ -1874,7 +1886,7 @@ public final class TrainingDatasetReadService {
 
     /** Persists close intent; only an exact physical drain proof releases the read lease. */
     public void close(String tenant, String readId, String principal) {
-        lifecycle.requestClose(tenant, readId, principal, clock.instant())
+        statements.closeReadLease(tenant, readId, principal, clock.instant())
                 .filter(lease -> lease.state() != TrainingDatasetReadState.DRAINED)
                 .ifPresent(this::closeReadLease);
     }
@@ -1889,8 +1901,8 @@ public final class TrainingDatasetReadService {
 
     /** Observes local close intents and recovers durable retired reads after coordinator loss. */
     public void pollCloseRequests() {
-        readReconciler.poll(localReads, pending -> pending.request,
-                lifecycle, queryRetired, cancelRead, this::closeReadLease, clock);
+        statements.reconcileReadLeases(readReconciler, localReads, pending -> pending.request,
+                queryRetired, cancelRead, this::closeReadLease, clock);
     }
 
     private void localDrained(TaskReport report) {
@@ -1903,7 +1915,7 @@ public final class TrainingDatasetReadService {
             // not an unlocked existence check. A lost commit response cannot
             // hide a concurrently committing prepared lease from this proof.
             // A false response means that no lease exists after serialization.
-            lifecycle.recordDrained(request, clock.instant());
+            statements.acknowledgeReadDrain(request, clock.instant());
             pending.drained = true;
             localReads.remove(request.readId(), pending);
         }
@@ -1911,14 +1923,14 @@ public final class TrainingDatasetReadService {
 
     /** The recovery poll calls this only after validating the original exact task admission seal. */
     public void recoveredDrained(TaskReport report) {
-        var lease = lifecycle.findReadByExecution(report.getAttempt().getQueryOrJobId());
+        var lease = statements.readLeaseByExecution(report.getAttempt().getQueryOrJobId());
         lease.filter(value -> value.request().strategy() == TrainingDatasetReadStrategy.MATERIALIZED)
                 .ifPresent(value -> recordDrained(value.request(), report));
     }
 
     private void recordDrained(ReadRequest request, TaskReport report) {
         verifyDrain(request, report);
-        if (!lifecycle.recordDrained(request, clock.instant())) {
+        if (!statements.acknowledgeReadDrain(request, clock.instant())) {
             throw new IllegalStateException("Exact training read drain was not persisted");
         }
     }

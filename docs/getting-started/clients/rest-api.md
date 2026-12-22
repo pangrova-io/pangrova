@@ -1540,3 +1540,45 @@ returns actual native index descriptors, including the 32-bit generation
 field. `listBranches` and `listTags` retain their connector-defined native
 schemas. Unavailable relations are reported by the actual query; the client
 does not emulate them.
+
+## Review an exact retained-media annotation
+
+External review tools can record human actions with
+`POST /v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/external-media/annotation-events`.
+Use the same authenticated, TLS-protected Dataset connection as other metadata routes.
+The action requires the original retained Dataset authority, its existing ALTER permission
+and current access to the exact original Stage member. Do not share bearer credentials
+between annotators and reviewers.
+
+For an initial submission send these fields (replace every placeholder with the exact
+observed identity or checksum):
+
+```json
+{
+  "eventId": "1d121460-d041-4244-a27a-33c5407136b3",
+  "annotationId": "eb14b672-d704-4af8-b107-3abde6cb66d8",
+  "predecessor": null,
+  "action": "SUBMIT",
+  "annotationSha256": "<sha256 of the external annotation revision>",
+  "target": {
+    "manifestSha256": "<retained Dataset release sha256>",
+    "mediaRootSha256": "<retained media proof root sha256>",
+    "memberId": "cam",
+    "offset": 4294967296,
+    "length": 2,
+    "taxonomySha256": "<external taxonomy sha256>"
+  }
+}
+```
+
+The absolute byte interval must be inside the original published member. To approve or
+reject, an independently authenticated reviewer sends a new `eventId`, the original
+target, checksum and `annotationId`, and the preceding event ID as `predecessor`.
+`WITHDRAW` extends the exact current approved decision. A new `SUBMIT` can follow a
+decided revision only with a different annotation checksum. Retries must replay the original
+event ID, body and identity. Competing actions against a superseded head are rejected.
+The server records the authenticated actor and time; `actor` is not an accepted input.
+
+No label bytes, object paths, or storage credentials are carried in the review request.
+An approval or withdrawal changes the review journal, not an immutable published Dataset.
+Read permissions are still evaluated on each use; review does not authorize raw media access.

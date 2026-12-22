@@ -558,6 +558,10 @@ public interface TrainingDatasetLifecycleStore {
     Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
             DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality, Instant now);
 
+    /** Records one idempotent human review against the original retained media release. */
+    DatasetExternalMediaAnnotation.Event appendExternalMediaAnnotation(Key key,
+            DatasetExternalMediaAnnotation.Command command, String actor, Instant now);
+
     /** Retrieves metadata-only passing evidence from the original immutable proof root. */
     Optional<DatasetExternalMediaQualityDecision> externalMediaQuality(Key key);
 

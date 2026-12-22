@@ -4,6 +4,7 @@ import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation.Action;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -35,6 +36,30 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TrainingDatasetsResourceTest {
+
+    @Test
+    void annotationEventRequiresAnExactAnchorAndNeverAcceptsAnActorFromTheCallerBody() {
+        var request = JsonMapperFactory.create().createObjectNode()
+                .put("eventId", "1d121460-d041-4244-a27a-33c5407136b3")
+                .put("annotationId", "eb14b672-d704-4af8-b107-3abde6cb66d8")
+                .putNull("predecessor").put("action", "SUBMIT").put("annotationSha256", "a".repeat(64));
+        var target = request.putObject("target").put("manifestSha256", "b".repeat(64))
+                .put("mediaRootSha256", "c".repeat(64)).put("memberId", "相机-1")
+                .put("offset", 4_294_967_296L).put("length", 2).put("taxonomySha256", "d".repeat(64));
+        var parsed = TrainingDatasetsResource.parseExternalMediaAnnotation(request);
+        assertThat(parsed.action()).isEqualTo(Action.SUBMIT);
+        assertThat(parsed.target().memberId()).isEqualTo("相机-1");
+        assertThat(parsed.target().offset()).isEqualTo(4_294_967_296L);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                request.deepCopy().put("actor", "another-user"))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                request.deepCopy().put("action", "APPROVE"))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(
+                request.deepCopy().put("annotationId", "0-0-0-0-0"))).isInstanceOf(IllegalArgumentException.class);
+        target.put("objectPath", "hidden");
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaAnnotation(request))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 
     @Test
     void externalMediaRequestRequiresExactRootsAndABoundedWindow() throws Exception {
