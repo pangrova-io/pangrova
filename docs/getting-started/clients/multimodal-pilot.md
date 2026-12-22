@@ -423,6 +423,32 @@ run the restore and case verifier again. To publish an index or materialized
 Dataset, use the deployed SQL and Flight procedure below; the loopback case
 tests prove FILE transport and local semantics, not that production step.
 
+### Opt-in: reopen real SO-101 episode boundaries offline
+
+The synthetic `lerobot` case above does not need third-party downloads. For an
+additional real-data control, the dataset publisher lists
+[SO-101 Auto Pick-and-Place v1 at the pinned revision](https://huggingface.co/datasets/legalaspro/so101_pickplace_auto_v1/tree/5f6a8322afe3a65ac82388bbdae08f3924e68339)
+as Apache-2.0. It includes two RGB cameras and joint/action telemetry, not
+depth images or raw ROS bags. Use only the seven paths in the verification
+script: metadata, one Parquet shard and two video shards (about 422 MB combined).
+Keep the source files outside the repository. The script verifies each SHA-256,
+does not download data itself, and does not run in default CI.
+
+Use LeRobot `0.7.1` with its dataset dependencies and install a Pangrova wheel
+built from the checkout under test, not an editable or source-path install:
+
+```bash
+python pangrova-client/pangrova-client-python/acceptance/lerobot_real_so101.py /path/to/so101-files
+```
+
+The opt-in result compares six out-of-order rows across episodes 0 and 1
+(621 and 617 frames) with original Parquet telemetry and verifies twelve decoded
+RGB frames against independent PyAV decoding. It also checks four real encoded
+camera packet windows across a fresh SDK client, using the same frozen fixture
+root, and rejects a substituted root. That transport uses a loopback TLS
+fixture: it does not qualify deployed Coordinator/Worker, native readers,
+production storage, or full-dataset throughput.
+
 ## Preflight a frozen selection before submitting a release
 
 Have the application produce a bounded JSON member list with exactly
