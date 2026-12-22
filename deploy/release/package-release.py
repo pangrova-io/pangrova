@@ -226,7 +226,7 @@ def copy_source_tree(project, name, destination):
 def validate_distribution(distribution, bundle_name, bundle_sha):
     for role in ROLE_MAINS:
         entries = read_role_classpath(distribution, role)
-        bundles = [entry for entry in entries if entry.name.startswith("pangrova-native-bundle-")]
+        bundles = [entry for entry in entries if entry.name.startswith("pangrova-bundle-")]
         if role == "coordinator":
             if bundles:
                 fail("Coordinator must not include the Worker JNI classifier")
@@ -471,7 +471,7 @@ def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, r
     release_version = validate_release_version(tag, maven_version, candidate)
     empty_output(output)
     raw = exact_file(native_dir, native_name(classifier))
-    bundle = exact_file(bundle_dir, f"pangrova-native-bundle-{maven_version}-{classifier}.jar")
+    bundle = exact_file(bundle_dir, f"pangrova-bundle-{maven_version}-{classifier}.jar")
     raw_sha, bundle_sha = check_native(raw, bundle, classifier)
     root_name = f"pangrova-{release_version}-{classifier}"
     metadata = {
@@ -544,7 +544,7 @@ def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_versi
             fail(f"Release archive missing packaging verification: {classifier}")
         filenames = {
             "native": native_name(classifier, qualified=True),
-            "bundle": f"pangrova-native-bundle-{maven_version}-{classifier}.jar",
+            "bundle": f"pangrova-bundle-{maven_version}-{classifier}.jar",
             "archive": root_name + ".tar.gz",
         }
         if {path.name for path in directory.iterdir()} != {descriptor.name, *filenames.values()}:

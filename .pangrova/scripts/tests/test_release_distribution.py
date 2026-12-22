@@ -253,7 +253,7 @@ class ReleaseDistributionTest(unittest.TestCase):
         directory.mkdir(parents=True, exist_ok=True)
         raw = directory / release.native_name(classifier, qualified)
         raw.write_bytes(content if content is not None else native_header(classifier))
-        bundle = directory / f"pangrova-native-bundle-{VERSION}-{classifier}.jar"
+        bundle = directory / f"pangrova-bundle-{VERSION}-{classifier}.jar"
         with ZipFile(bundle, "w") as jar:
             for name, data in (members if members is not None else
                                [(native_member(classifier), raw.read_bytes())]):
@@ -697,7 +697,7 @@ public class ObjectStoreProviders {
 
         bundle_dir = self.root / "bundle"
         bundle_dir.mkdir()
-        bundle = bundle_dir / f"pangrova-native-bundle-{VERSION}-{classifier}.jar"
+        bundle = bundle_dir / f"pangrova-bundle-{VERSION}-{classifier}.jar"
         jar(bundle, "fixture.native", entries=[(native_member(classifier), raw)])
         common = self.root / "common-dependency.jar"
         jar(common, "fixture.common", [role_type, factory_type, storage_contract, inventory_type, contract_type,

@@ -150,7 +150,7 @@ architecture and filename elsewhere):
 
 ```bash
 dir="$PWD/pangrova-worker/src/main/resources/META-INF/native/osx/aarch64"
-mvn -q -pl pangrova-native-bundle -Dnative.platform.classifier=osx-aarch_64 \
+mvn -q -pl pangrova-bundle -Dnative.platform.classifier=osx-aarch_64 \
   -Dnative.resource.os=osx -Dnative.resource.arch=aarch64 -Dnative.resource.dir="$dir" \
   -Dnative.library.path="$dir/libpangrova_native.dylib" clean install
 ```
@@ -182,7 +182,7 @@ blocks its dependents while independent checks may continue.
 3. Native ASan (and UBSan where selected): zero findings.
 4. `package-native-lib.sh` and classifier install.
 5. Install the current reactor artifacts for independent processes. With the
-   classifier installed, use `mvn -q -Pnative-runtime -DskipTests install -pl '!pangrova-native-bundle'`.
+   classifier installed, use `mvn -q -Pnative-runtime -DskipTests install -pl '!pangrova-bundle'`.
 6. Follow `production-regression` in `.github/workflows/ci.yml`. Use its
    same-source production image, runtime manifest, immutable AI fixture,
    Worker capability capture and complete `Run full regression` invocation.

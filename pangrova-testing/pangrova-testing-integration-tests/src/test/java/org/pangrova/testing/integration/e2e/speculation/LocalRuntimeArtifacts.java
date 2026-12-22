@@ -99,7 +99,7 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         Path cli = unique(cliJars, "pangrova-client-cli-", "-exec.jar");
         if (cliJars.size() != 1) throw new IllegalStateException("CLI directory must contain only its executable");
         String manifestHash = hash(manifestPath);
-        Path bundle = unique(jars, "pangrova-native-bundle-",
+        Path bundle = unique(jars, "pangrova-bundle-",
                 "-" + platform.classifier() + ".jar");
         String nativeEntry = nativeEntry();
         verifyOrigin(imageMode, lib, nativeLibrary, manifestPath, bundle, platform.classifier(),
@@ -136,11 +136,11 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         // same verified archive can share the decompression work, never the manifest check.
         Set<String> verifiedNativeArchives = new HashSet<>();
         verifyNativeEntries(jars, bundle, nativeEntry, expected, archiveHashes, verifiedNativeArchives);
-        Path workerBundle = unique(workerJars, "pangrova-native-bundle-",
+        Path workerBundle = unique(workerJars, "pangrova-bundle-",
                 "-" + platform.classifier() + ".jar");
         verifyNativeEntries(workerJars, workerBundle, nativeEntry, expected, archiveHashes, verifiedNativeArchives);
         if (privateRoles) {
-            Path standaloneBundle = unique(standaloneJars, "pangrova-native-bundle-",
+            Path standaloneBundle = unique(standaloneJars, "pangrova-bundle-",
                     "-" + platform.classifier() + ".jar");
             verifyNativeEntries(standaloneJars, standaloneBundle, nativeEntry, expected,
                     archiveHashes, verifiedNativeArchives);

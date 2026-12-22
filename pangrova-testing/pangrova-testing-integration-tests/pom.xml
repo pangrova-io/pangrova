@@ -590,7 +590,7 @@
                      project profile cannot supply this transitive dependency. -->
                 <dependency>
                     <groupId>org.pangrova</groupId>
-                    <artifactId>pangrova-native-bundle</artifactId>
+                    <artifactId>pangrova-bundle</artifactId>
                     <classifier>${os.detected.classifier}</classifier>
                     <scope>test</scope>
                 </dependency>

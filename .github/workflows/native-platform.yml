@@ -465,7 +465,7 @@ jobs:
 
       - name: Install classifier JAR to local repo
         run: |
-          mvn -B install -pl pangrova-native-bundle \
+          mvn -B install -pl pangrova-bundle \
             -Dnative.platform.classifier=${{ fromJSON(inputs.platform).classifier }} \
             -Dnative.resource.dir=${{ github.workspace }}/pangrova-worker/src/main/resources/META-INF/native/${{ fromJSON(inputs.platform).os }}/${{ fromJSON(inputs.platform).arch }} \
             -Dnative.resource.os=${{ fromJSON(inputs.platform).os }} \
@@ -501,8 +501,8 @@ jobs:
       - name: Upload classifier JAR
         uses: actions/upload-artifact@v7
         with:
-          name: native-bundle-${{ fromJSON(inputs.platform).classifier }}
-          path: pangrova-native-bundle/target/pangrova-native-bundle-*-${{ fromJSON(inputs.platform).classifier }}.jar
+          name: pangrova-bundle-${{ fromJSON(inputs.platform).classifier }}
+          path: pangrova-bundle/target/pangrova-bundle-*-${{ fromJSON(inputs.platform).classifier }}.jar
           if-no-files-found: error
           retention-days: 1
 

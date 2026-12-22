@@ -1289,7 +1289,7 @@ def stage(project, library, qualify_lance=False, install_lance=False, qualify_pa
                 raise ValueError(f"Ambiguous {role} runtime JAR name: {name}")
             if ((role == "worker" and name.startswith(("pangrova-planner-", "pangrova-server-coordinator-",
                                                       "pangrova-coordination-control-")))
-                    or (role == "coordinator" and name.startswith(("pangrova-worker-", "pangrova-server-worker-", "pangrova-native-bundle-")))
+                    or (role == "coordinator" and name.startswith(("pangrova-worker-", "pangrova-server-worker-", "pangrova-bundle-")))
                     or name.startswith("pangrova-testing-")):
                 raise ValueError(f"Unexpected {role} runtime dependency: {name}")
             check_contents(role, source, application, contents)
