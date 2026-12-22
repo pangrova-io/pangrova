@@ -1,5 +1,8 @@
 package org.pangrova.protocol.write;
 
+import org.pangrova.protocol.catalog.PhysicalFileWriteReceipts;
+import org.pangrova.protocol.catalog.NativeWriteBinder;
+
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import org.junit.jupiter.api.Test;

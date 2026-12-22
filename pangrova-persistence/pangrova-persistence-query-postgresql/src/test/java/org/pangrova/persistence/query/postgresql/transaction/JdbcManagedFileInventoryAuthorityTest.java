@@ -46,6 +46,36 @@ class JdbcManagedFileInventoryAuthorityTest {
     private static final byte[] MANIFEST = HexFormat.of().parseHex("dd".repeat(32));
 
     @Test
+    void ordinaryRowMutationPublicationRequiresItsOriginalPositiveVersionAndLiveOwner() throws Exception {
+        var source = MigratedPostgres.create();
+        for (String mode : List.of("UPDATE", "MERGE")) {
+            var current = intent(source, "current-" + mode, 1, mode, new byte[]{1});
+            var initial = intent(source, "initial-" + mode, 0, mode, new byte[]{2});
+            try (var connection = source.getConnection()) {
+                connection.setAutoCommit(false);
+                long token = current.owner().fencingToken();
+                assertThatThrownBy(() -> JdbcWriteCommitJournal.markOrdinarySourcePublication(
+                        connection, current.entry(), token + 1)).isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> JdbcWriteCommitJournal.markOrdinarySourcePublication(
+                        connection, initial.entry(), initial.owner().fencingToken()))
+                        .isInstanceOf(IllegalStateException.class);
+                JdbcWriteCommitJournal.markOrdinarySourcePublication(connection, current.entry(), token);
+                try (var query = connection.prepareStatement("""
+                        SELECT query_id FROM write_commit_journal WHERE write_mode=? AND publication_started
+                        """)) {
+                    query.setString(1, mode);
+                    try (var result = query.executeQuery()) {
+                        assertThat(result.next()).isTrue();
+                        assertThat(result.getString(1)).isEqualTo(current.entry().queryId());
+                        assertThat(result.next()).isFalse();
+                    }
+                }
+                connection.rollback();
+            }
+        }
+    }
+
+    @Test
     void exactWinnerEvidenceAndAppendInheritanceRemainConservativeForUnknownWrites() throws Exception {
         var source = MigratedPostgres.create();
         String incarnation = UUID.randomUUID().toString();

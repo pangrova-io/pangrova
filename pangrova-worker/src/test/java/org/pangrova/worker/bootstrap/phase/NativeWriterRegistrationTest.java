@@ -7,6 +7,7 @@ import org.pangrova.batch.api.page.Page;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.worker.write.NativeWriteExecutor;
+import org.pangrova.worker.write.WriteMetrics;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.AfterEach;
@@ -37,8 +38,10 @@ class NativeWriterRegistrationTest {
 
     private WorkerComponentRefs initializedRefs() {
         WorkerComponentRefs refs = new WorkerComponentRefs();
-        NativeRuntimeBootstrap.initialize(org.pangrova.testing.nativefixture.TestShuffleServiceConfig.config(
-                org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.withDefaults("writer-registration")), refs);
+        var config = org.pangrova.testing.nativefixture.TestShuffleServiceConfig.config(
+                org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.withDefaults("writer-registration"));
+        WorkerResourceBootstrap.startResources(config, refs);
+        NativeRuntimeBootstrap.initialize(config, refs);
         nativeRefs = refs;
         return refs;
     }
@@ -49,7 +52,7 @@ class NativeWriterRegistrationTest {
         refs.setNativeAvailable(false);
         refs.setCatalogResourceResolver(buildStubResolver());
 
-        WorkerTaskBootstrap.registerNativeWriter(refs);
+        WorkerTaskBootstrap.registerNativeWriter(refs, WriteMetrics.disabled());
 
         assertThat(refs.nativeWriteExecutor()).isNull();
     }
@@ -59,7 +62,7 @@ class NativeWriterRegistrationTest {
         WorkerComponentRefs refs = new WorkerComponentRefs();
         refs.setNativeAvailable(true);
 
-        assertThatThrownBy(() -> WorkerTaskBootstrap.registerNativeWriter(refs))
+        assertThatThrownBy(() -> WorkerTaskBootstrap.registerNativeWriter(refs, WriteMetrics.disabled()))
                 .isInstanceOf(org.pangrova.common.exception.BootstrapFailedException.class)
                 .hasMessageContaining("NativeWriter");
     }
@@ -70,7 +73,7 @@ class NativeWriterRegistrationTest {
         WorkerComponentRefs refs = initializedRefs();
         refs.setCatalogResourceResolver(buildStubResolver());
 
-        WorkerTaskBootstrap.registerNativeWriter(refs);
+        WorkerTaskBootstrap.registerNativeWriter(refs, WriteMetrics.disabled());
 
         assertThat(refs.nativeWriteExecutor()).isNotNull();
         assertThat(refs.nativeWriteExecutor().activeSessionCount()).isZero();
@@ -82,7 +85,7 @@ class NativeWriterRegistrationTest {
         WorkerComponentRefs refs = initializedRefs();
         refs.setCatalogResourceResolver(buildStubResolver());
 
-        WorkerTaskBootstrap.registerNativeWriter(refs);
+        WorkerTaskBootstrap.registerNativeWriter(refs, WriteMetrics.disabled());
 
         NativeWriteExecutor writer = refs.nativeWriteExecutor();
         assertThat(writer).isNotNull();

@@ -29,7 +29,7 @@ final class IcebergPartitionReadSelector {
         var entries = IcebergFileReadSelector.selectEntries(base, frozen);
         String location = metadata.metadataFileLocation();
         var snapshots = new IcebergSystemTableHandle(base, IcebergSystemTableKind.SNAPSHOTS,
-                metadata.uuid(), location, frozen.io().newInputFile(location).getLength());
+                metadata.uuid(), location, frozen.io().newInputFile(location).getLength(), java.util.Optional.empty());
         var inputs = List.of(
                 ConnectorDerivedQuery.Input.metadata("pg_entries", IcebergReadBinder.bind(tables, entries),
                         MetadataTableKind.ENTRIES),

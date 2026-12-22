@@ -38,7 +38,7 @@ public final class QueryOwnershipTracker {
     private static final Logger LOG = LoggerFactory.getLogger(QueryOwnershipTracker.class);
 
     private final CoordinatorTaskTracker taskTracker;
-    private final TaskCancelRetrier cancelRetrier;
+    private final TaskCancelRetrier.CancelTask cancelTask;
     private final AtomicReference<OwnershipSnapshot> ownershipSnapshot = new AtomicReference<>();
     private final ConcurrentHashMap<String, ConnectorMetadataScope> queryAuthorities =
             new ConcurrentHashMap<>();
@@ -54,10 +54,10 @@ public final class QueryOwnershipTracker {
     public QueryOwnershipTracker(CoordinatorTaskTracker taskTracker,
                                  WorkerManager workerManager,
                                  CatalogRegistry catalogRegistry,
-                                 TaskCancelRetrier cancelRetrier) {
+                                 TaskCancelRetrier.CancelTask cancelTask) {
         this.taskTracker = checkNotNull(taskTracker, "taskTracker must not be null");
         checkNotNull(workerManager, "workerManager must not be null");
-        this.cancelRetrier = checkNotNull(cancelRetrier, "cancelRetrier must not be null");
+        this.cancelTask = checkNotNull(cancelTask, "cancelTask must not be null");
     }
 
     /**
@@ -96,14 +96,26 @@ public final class QueryOwnershipTracker {
 
     /** Acquires fresh ownership and an authorized durable slot as one grant when capacity is supplied. */
     Ownership acquireQueryOwnership(String queryId, String tenantId, java.util.OptionalInt capacity) {
+        return acquire(queryId, tenantId, capacity, null);
+    }
+
+    Ownership acquireQualityRead(String queryId, String tenantId, ExecutionAnchor parent) {
+        return acquire(queryId, tenantId, java.util.OptionalInt.empty(), java.util.Objects.requireNonNull(parent));
+    }
+
+    private Ownership acquire(String queryId, String tenantId, java.util.OptionalInt capacity,
+            ExecutionAnchor qualityParent) {
         OwnershipSnapshot snapshot = ownershipSnapshot.get();
         if (snapshot == null) {
-            if (capacity.isPresent()) throw new IllegalStateException("Durable query admission requires ownership");
+            if (capacity.isPresent() || qualityParent != null) {
+                throw new IllegalStateException("Durable query admission requires ownership");
+            }
             return new Ownership(true, OptionalLong.empty());
         }
         try {
-            var acquired = snapshot.service().acquireQueryOwnership(queryId, snapshot.coordinatorId(),
-                    tenantId, capacity);
+            var acquired = qualityParent == null
+                    ? snapshot.service().acquireQueryOwnership(queryId, snapshot.coordinatorId(), tenantId, capacity)
+                    : snapshot.service().acquireQualityRead(queryId, tenantId, qualityParent);
             if (acquired.isEmpty()) {
                 LOG.warn("event=query_ownership_denied queryId={} coordinatorId={}",
                         queryId, snapshot.coordinatorId());
@@ -118,6 +130,26 @@ public final class QueryOwnershipTracker {
                     queryId, snapshot.coordinatorId(), failure.getMessage());
             return new Ownership(false, OptionalLong.empty());
         }
+    }
+
+    /** Reuses the exact adopted grant; never acquires an execution or a second tenant slot. */
+    Optional<ExecutionAnchor> liveLocalRecoveryClaim(ExecutionAnchor claim) {
+        var snapshot = ownershipSnapshot.get();
+        if (snapshot == null || !snapshot.coordinatorId().equals(claim.ownerId())
+                || !claim.ownerId().equals(snapshot.service().getLocalNodeId())) return Optional.empty();
+        ExecutionAnchor live;
+        try {
+            live = snapshot.service().requireExecutionAnchor(claim.executionId());
+        } catch (IllegalStateException absent) {
+            return Optional.empty();
+        }
+        if (!claim.executionId().equals(live.executionId()) || !claim.ownerId().equals(live.ownerId())
+                || !claim.ownerIncarnation().equals(live.ownerIncarnation())
+                || claim.fencingToken() != live.fencingToken()
+                || !snapshot.service().validateDurableExecutionToken(live.executionId(), live.fencingToken())) {
+            return Optional.empty();
+        }
+        return Optional.of(live);
     }
 
     /** Releases a candidate grant without claiming or cleaning a local issued query. */
@@ -176,12 +208,8 @@ public final class QueryOwnershipTracker {
             if (issued.drainReceipt().isPresent()) continue;
             WorkerInfo worker = checkNotNull(issued.worker(), "Issued task has no exact dispatch target");
             String taskId = issued.request().taskRequest().getAttempt().getTaskId();
-            cancelRetrier.cancelWithRetry(queryId, taskId, worker.host(), worker.httpPort());
+            cancelTask.cancelWithRetry(queryId, taskId, worker.host(), worker.httpPort());
         }
-    }
-
-    public TaskCancelRetrier cancelRetrier() {
-        return cancelRetrier;
     }
 
     void registerConnectorAuthority(org.pangrova.connector.api.metadata.ConnectorMetadataScope authority) {

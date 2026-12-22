@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
@@ -67,6 +68,36 @@ class ReaderPinLeasesTest {
         ReaderPin pin = repository.findReaderPins(first).get(0);
         assertThat(pin.expiresAt()).isEqualTo(clock.now().plus(LEASE));
         assertThat(pin.heartbeatAt()).isEqualTo(clock.now());
+    }
+
+    @Test
+    void renewsOnlyOwnedLiveQueriesInBoundedBatchesAcrossScannedGenerations() {
+        List<QueryId> active = new ArrayList<>();
+        for (int i = 0; i < 513; i++) {
+            var query = new QueryId("ordinary-reader-" + i);
+            active.add(query);
+            leases.acquire(first, query, "alice");
+            leases.acquire(second, query, "alice");
+        }
+        var foreign = new QueryId("other-coordinator");
+        active.add(foreign);
+        repository.pinReader(new ReaderPin(first, ReaderId.query(foreign), "bob", NOW.plus(LEASE), NOW));
+        clock.advance(LEASE.dividedBy(2));
+
+        leases.renew(active);
+
+        assertThat(repository.queryRenewalBatchSizes()).containsExactly(256, 256, 1);
+        assertThat(repository.findReaderPins(first)).filteredOn(pin -> !pin.reader().equals(ReaderId.query(foreign)))
+                .hasSize(513).allSatisfy(pin -> {
+                    assertThat(pin.expiresAt()).isEqualTo(clock.now().plus(LEASE));
+                    assertThat(pin.heartbeatAt()).isEqualTo(clock.now());
+                });
+        assertThat(repository.findReaderPins(second)).hasSize(513).allSatisfy(pin -> {
+            assertThat(pin.expiresAt()).isEqualTo(clock.now().plus(LEASE));
+            assertThat(pin.heartbeatAt()).isEqualTo(clock.now());
+        });
+        assertThat(repository.findReaderPins(first)).filteredOn(pin -> pin.reader().equals(ReaderId.query(foreign)))
+                .singleElement().satisfies(pin -> assertThat(pin.expiresAt()).isEqualTo(NOW.plus(LEASE)));
     }
 
     @Test

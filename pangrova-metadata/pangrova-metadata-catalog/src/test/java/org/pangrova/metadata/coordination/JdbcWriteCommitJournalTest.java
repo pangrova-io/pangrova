@@ -161,7 +161,9 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
     void cdcSourceIdentityRoundTripsAndIsImmutable() throws SQLException {
         CdcSourceCommitIdentity source = new CdcSourceCommitIdentity("stream-orders", "epoch-7",
                 List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 1, 40, 50),
-                        new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty(), Optional.empty());
+                        new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)),
+                Optional.empty(), Optional.empty(), Optional.of(ObservedCdcCheckpointFixture.source("epoch-7")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, source);
         WriteCommitEntry entry = cdcEntry(source);
 
         journal.recordIntent(entry);
@@ -185,9 +187,11 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
     }
 
     @Test
-    void cdcSourceIdentityRequiresACompleteRangeArray() {
+    void cdcSourceIdentityRequiresACompleteRangeArray() throws SQLException {
         CdcSourceCommitIdentity source = new CdcSourceCommitIdentity("stream-orders", "epoch-7",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty(), Optional.empty());
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)),
+                Optional.empty(), Optional.empty(), Optional.of(ObservedCdcCheckpointFixture.source("epoch-7")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, source);
         WriteCommitEntry entry = cdcEntry(source);
         journal.recordIntent(entry);
 
@@ -198,11 +202,13 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
                                     + "timestamp_ms,fragments,write_mode,idempotency_key,tenant_id,"
                                     + "base_snapshot_id,write_output_binding,commit_fingerprint,principal,"
                                     + "deferred_authorization_scope,execution_fencing_token,"
-                                    + "cdc_stream_id,cdc_source_epoch,cdc_offset_ranges) "
+                                    + "cdc_stream_id,cdc_source_epoch,cdc_offset_ranges,"
+                                    + "cdc_source_provider,cdc_source_incarnation) "
                                     + "SELECT ?,catalog_name,table_name,state,timestamp_ms,fragments,"
                                     + "write_mode,idempotency_key,tenant_id,base_snapshot_id,"
                                     + "write_output_binding,?,principal,deferred_authorization_scope,"
-                                    + "execution_fencing_token,cdc_stream_id,cdc_source_epoch,'[]' "
+                                    + "execution_fencing_token,cdc_stream_id,cdc_source_epoch,'[]',"
+                                    + "cdc_source_provider,cdc_source_incarnation "
                                     + "FROM write_commit_journal WHERE query_id=?")) {
                 statement.setString(1, "q-invalid-cdc");
                 statement.setString(2, "0".repeat(64));

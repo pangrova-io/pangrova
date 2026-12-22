@@ -48,6 +48,11 @@ perform no PostgreSQL stream discovery query. Batch admission, publication and
 offset acknowledgement still validate the current revision under their existing
 durable fences.
 
+Within one bounded read, Worker and coordinator ingestion accept sparse offsets
+and interleaved partitions, not reordered deliveries within a partition.
+A repeated or descending offset aborts staging without a successful range
+receipt or source acknowledgement. A new attempt starts at its own exact seek.
+
 The JDBC offset batch store owns one connection and commits the complete batch
 only after all writes succeed. SQL exceptions, runtime exceptions, and Errors
 trigger rollback; a rollback exception is suppressed on the original failure.
@@ -248,6 +253,19 @@ Each publication cycle admits up to 1,000 offsets per partition. The journal
 records only those ranges, and acknowledgement leaves later offsets for
 subsequent cycles.
 
+The source SPI receives an explicit logical byte budget as well as a record
+count. Production Worker and local ingestion derive the buffer components from
+the admitted JVM grant (one eighth of the grant, capped at 16 MiB per
+component). Source delivery counts both key and value bytes. Kafka clamps its
+configured fetch windows and retains unread positions when a poll is split
+into additional complete-record pages. Its fetch limits are advisory for the
+first broker batch; the delivery check is authoritative for the records handed
+to ingestion. Ordered connector mutations continue to stage a complete admitted
+range within the payload budget; append ingestion can stage multiple pages.
+Retained connector commit fragments also have bounded total bytes and count.
+These are logical buffer controls, not a claim that decoder objects, SDK
+buffers or total resident JVM memory equal the raw payload size.
+
 ### 2.4 CDC vs SQL Write: Transaction Orchestration Comparison
 
 The production relational DML path uses Native Workers to produce fragments for
@@ -274,9 +292,10 @@ Both roles bind the persisted stream creator and durable execution owner before 
 MAINTENANCE claims a new execution identity directly through the durable lease acquisition
 transaction. Recovery can reuse the exact live lease held by the same process.
 During MAINTENANCE staging, each poll and private-file batch checks interruption, the task
-deadline, and the locally observed maintenance term. The runtime rechecks PostgreSQL ownership
-and stream revision before accepting the staged fragments into the journal, again before catalog
-publication, and before acknowledging offsets.
+deadline, and the locally observed maintenance term. After staging, the runtime checks the
+durable execution owner and stream revision on both sides of the broker inventory read.
+It checks them again before catalog publication. Offset acknowledgement checks the execution
+owner and locks the running stream revision in PostgreSQL.
 COMBINED also binds the selected Worker incarnation before dispatch. A local
 terminal-report waiter is registered before dispatch and detached when the
 batch stops waiting, including on timeout or interruption. A later validated
@@ -321,6 +340,13 @@ and observes that its source is caught up, later passes with identical source of
 the same maintenance term and stream revision skip checkpoint and committed-offset reads.
 Changed source offsets, a new stream revision or term, and failures invalidate the idle
 observation. New work reloads the durable checkpoint and offsets before admission.
+The next bounded batch starts with the oldest pending partition, selected from
+the current checkpoint's persisted offset advancement order; an idle partition
+does not consume a scheduling window. Actual committed acknowledgements update
+the advancement timestamp together with the offsets, while a replay that
+advances no offset leaves that timestamp unchanged. A new Coordinator reopens
+this scheduling hint without any process-local continuation. The hint does not
+establish offsets, source identity, watermark evidence, or publication authority.
 
 Both paths use the same write journal and connector publication context.
 Independent process tests exercise Kafka offsets with Paimon and Iceberg,
@@ -350,7 +376,13 @@ phases, or ambiguous outcomes are safe across both Iceberg and Paimon.
 
 The journal records tenant, source ranges, table identity, base snapshot, attempt
 and ownership fence before publishing a snapshot. Paimon stages UPDATE before
-and after images as native row kinds in one merge. Iceberg stages one ordered
+and after images as native row kinds in one ordered range and SDK MERGE
+fragment. Its SDK assigns row sequences within each writer; independent
+writers opened from the same snapshot do not impose a shared key-event order.
+The Paimon output handle therefore requires the existing bounded single-range
+contract for MERGE, including across multiple source polls. Cross-partition
+mutation ordering is not qualified; INSERT-only staging remains independent.
+Iceberg stages one ordered
 range against the allocated snapshot. It resolves each full before-image to a
 live position or an earlier staged row, then emits one fragment containing
 position delete files and surviving after-images. The Coordinator publishes
@@ -368,54 +400,64 @@ scans with positional deletes apply them before predicate and runtime filters
 can change row positions.
 See [Worker CDC publication and recovery](distributed-writes.md#worker-cdc-publication-and-recovery).
 
+### 2.6 Distributed Stream Recovery
+
+The legacy caller-driven stream-recovery loop prototype was never installed in a
+production scheduler and has been retired.
+Production CDC recovery is owned by Coordinator-managed `CdcStreamExecution`
+and `CdcWriteCommitCoordinator` over durable source cursors, fenced publication
+and the original ACK order; see
+[Worker CDC publication and recovery](distributed-writes.md#worker-cdc-publication-and-recovery).
+
+The materialization kernel provides a complementary `MaterializationRecoveryScheduler`
+that wraps the `MaterializationReconciler` in a recovery-pass entry point. The
+same repository observation identifies BUILDING attempts whose execution anchor
+is no longer live and supplies reconciliation. Production role installation is
+a separate qualification step. See
+[materialization recovery](#26-distributed-stream-recovery) below.
+
 ### 2.9 TableMaintenance
 
-Table owns this internal asynchronous interface in `org.pangrova.table.api.maintenance`
+Table owns this internal synchronous, execution-owner interface in `org.pangrova.table.api.maintenance`
 and the periodic scheduler in `org.pangrova.table.maintenance`. Coordinator composition
 supplies `CoordinatorTableMaintenance` through the existing controlled-table policy
 and lease path; catalog-qualified `CALL` maintenance uses the same authority. The
 current startup flag and leader-gated scheduling behavior remain unchanged. Streaming
-does not depend on Table: the generic CDC loop only emits its existing synchronous
-write-completion notification before source acknowledgement, not a durable commit
-or maintenance receipt. See [Maintenance SQL](../sql-reference/maintenance.md).
+does not depend on Table: Coordinator-managed CDC publication records its own
+fenced write commit journal and source checkpoint rather than a durable table
+maintenance receipt. See [Maintenance SQL](../sql-reference/maintenance.md).
 
 A unified table maintenance interface supporting compaction, orphan cleanup, and snapshot expiration.
 
+The private Lance OSS ordinary rewrite ABI is separate from the S3 entry.
+It opens the exact original V2 manifest and complete immutable receipt inventory
+under the same catalog revision and a bounded Worker-owned lease. Its SDK
+output is local staging only; it grants neither OSS object writes nor catalogue
+publication. A cross-provider receipt is not a fallback. Worker selection,
+durable output verification and publication must be qualified in the original
+maintenance lifecycle before this route is available in production.
+
+A separately configured `lance-ordinary` Worker stage can borrow the existing
+authenticated maintenance channel when the trusted deployment installs the
+matching Coordinator endpoint. For its current S3 cohort, every operation
+reopens the exact issued task for the registered Worker, and the remote source
+is rebound to that attempt, table, manifest and complete receipt digest. The
+connector receives a bounded stage callback, not a mutable catalog. Discovery
+does not activate the role, and this control transport excludes OSS stages.
+
 ```java
 /**
- * Table Maintenance SPI - unified interface for table maintenance operations.
- * Future-based operation results; the current Coordinator adapter performs
- * connector procedures synchronously before returning the future.
+ * Table Maintenance SPI — the caller owns the actual execution until return.
+ * requireActive checks the admitted scheduler deadline/stop request before
+ * starting new physical work. It does not establish physical drain.
  */
 public interface TableMaintenance {
-
-    /**
-     * Execute compaction asynchronously.
-     * Merges small files and equality delete files into larger data files.
-     */
-    CompletableFuture<CompactionResult> compactAsync(String tableName);
-
-    /**
-     * Clean orphan files asynchronously.
-     * Removes files not referenced by any snapshot.
-     */
-    CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan);
-
-    /**
-     * Expire old snapshots asynchronously.
-     */
-    CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan);
-
-    /**
-     * Get current maintenance status for a table.
-     */
+    CompactionResult compact(String tableName, Runnable requireActive);
+    OrphanCleanupResult cleanOrphans(String tableName, Duration olderThan, Runnable requireActive);
+    SnapshotExpirationResult expireSnapshots(String tableName, Duration olderThan, Runnable requireActive);
     MaintenanceStatus getMaintenanceStatus(String tableName);
-
-    CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName);
+    ScheduledMaintenanceOutcome runScheduledMaintenance(String tableName, Runnable requireActive);
 }
-
-
-
 
 public record MaintenanceStatus(
     String tableName,
@@ -648,7 +690,7 @@ WHERE event_time <= CURRENT_WATERMARK('iceberg.db.events')
 GROUP BY TUMBLE(event_time, INTERVAL '1' HOUR);
 ```
 
-### 5.3 Watermark Tracker
+### 5.3 Watermark Store
 
 Embedded Java applications can use the in-memory or PostgreSQL watermark stores
 through the streaming persistence API. PostgreSQL also provides an independent
@@ -657,50 +699,14 @@ Coordinator-managed CDC records fenced publication and source checkpoints in the
 write commit journal.
 
 ```java
-/**
- * Watermark tracker
- */
-public class WatermarkTracker {
-
-    private final Map<String, Instant> tableWatermarks = new ConcurrentHashMap<>();
-    private final WatermarkStore store;
-
-    /**
-     * Update the Watermark
-     */
-    public void updateWatermark(String tableName, Instant watermark) {
-        Instant current = tableWatermarks.get(tableName);
-
-        // The Watermark can only advance, not go backward
-        if (current == null || watermark.isAfter(current)) {
-            tableWatermarks.put(tableName, watermark);
-            store.persist(tableName, watermark);
-        }
-    }
-
-    /**
-     * Infer the Watermark from data
-     */
-    public Instant inferWatermark(String tableName, List<Record> records,
-                                   WatermarkConfig config) {
-        // Find the maximum event time
-        Instant maxEventTime = records.stream()
-            .map(r -> r.getTimestamp(config.getWatermarkColumn()))
-            .max(Instant::compareTo)
-            .orElse(Instant.MIN);
-
-        // Subtract the lateness tolerance
-        return maxEventTime.minus(config.getWatermarkDelay());
-    }
-
-    /**
-     * Get the current Watermark
-     */
-    public Instant getWatermark(String tableName) {
-        return tableWatermarks.getOrDefault(tableName, Instant.MIN);
-    }
-}
+WatermarkStore store = new InMemoryWatermarkStore(); // or the PostgreSQL-backed store
+Instant recorded = store.advance("orders", proposed); // atomically keeps the later position
+Optional<Instant> watermark = store.load("orders");    // empty until a position exists
 ```
+
+`WatermarkStore.advance` never regresses a source and returns the stored position.
+`CdcWatermarkState` separately reports the eligibility and progress of the durable
+CDC watermark policy.
 
 ---
 
@@ -933,7 +939,7 @@ See [14 §7](./observability.md) for structured logging format.
 > source acknowledgement, with a failure window between the two operations.
 
 
-> **TableMaintenance Authoritative Definition**: The authoritative source is Table's internal `org.pangrova.table.api.maintenance.TableMaintenance`; §2.9 describes its async interface. All references in [00 §5.1](./overview.md) and [02 §13.2](./query-execution.md) have been updated to match the async signatures here. Method names use `*Async` suffix with `CompletableFuture<*>` return types.
+> **TableMaintenance authoritative definition:** Table's internal `org.pangrova.table.api.maintenance.TableMaintenance` is a caller-owned synchronous execution contract. [Query execution §13.2](./query-execution.md) describes the same contract. A scheduler deadline requests cooperative stop and interrupts the original local owner, but keeps its slot until that actual call exits; it does not prove independent Worker drain or format publication.
 
 
 > **Watermark State Machine (§5, design only)**:

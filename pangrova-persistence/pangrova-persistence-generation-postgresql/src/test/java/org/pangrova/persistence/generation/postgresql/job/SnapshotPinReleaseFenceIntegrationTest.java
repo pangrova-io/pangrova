@@ -162,6 +162,44 @@ class SnapshotPinReleaseFenceIntegrationTest extends ContainerTestBase {
         assertThat(pinState()).isEqualTo("RELEASING");
     }
 
+
+    @Test
+    void retiredNativeOutputKeepsOriginalPinUntilProviderReceipt() throws Exception {
+        Instant cutoff = NOW.plusSeconds(21);
+        try (var connection = dataSource.getConnection()) {
+            execute(connection, """
+                    INSERT INTO index_generation_manifests
+                    (index_id,generation,source_id,source_snapshot,artifact_type,format_id,format_major,
+                     format_minor,schema_sha256,writer_build_id,object_count,row_count,total_bytes,
+                     manifest_sha256,publication_epoch,state,published_at,retired_at,retirement_reason)
+                    VALUES (?,0,'lake.raw.items','snapshot-a','TEXT_INDEX','pangrova.bm25.segment',1,0,?,
+                            'writer-a',1,1,1,?,1,'RETIRED',?,?,'superseded')
+                    """, INDEX, "a".repeat(64), "b".repeat(64), NOW, NOW.plusSeconds(20));
+            execute(connection, """
+                    INSERT INTO artifact_build_pages
+                    (tenant_id,job_id,page_id,stage_id,partition_id,page_ordinal,page_kind,state,next_available_at,
+                     max_attempts,created_at,updated_at,execution_owner_id,execution_owner_incarnation,execution_owner_token)
+                    VALUES (?,?,'original-page',0,0,0,'SOURCE_MAP','SUCCEEDED',?,1,?,?,'coordinator-a','incarnation-a',1)
+                    """, TENANT, JOB, NOW, NOW, NOW);
+            execute(connection, """
+                    INSERT INTO artifact_build_outputs
+                    (tenant_id,job_id,page_id,object_id,opaque_uri,object_role,source_object_id,object_ordinal,
+                     object_scope,size_bytes,row_count,checksum_sha256,exact_revision_provider,
+                     exact_revision_scope_sha256,exact_revision_key,exact_revision_version)
+                    VALUES (?,?,'original-page','segment-1','oss://warehouse/staging/segment-1','TEXT_SEGMENT',
+                            'source-1',0,'SOURCE_OBJECT',1,1,?,'OSS',?,'staging/segment-1','original-version')
+                    """, TENANT, JOB, "c".repeat(64), "d".repeat(64));
+            connection.setAutoCommit(false);
+            assertThat(PostgresSnapshotPinLedger.cleanupCandidates(connection, 10, cutoff, cutoff))
+                    .as("unacknowledged original Native output must remain retained").isEmpty();
+            assertThat(PostgresSnapshotPinLedger.claimCleanup(
+                    connection, TENANT, OWNER, cutoff, cutoff, cutoff)).isEmpty();
+            assertThat(PostgresSnapshotPinLedger.beginRelease(connection, TENANT, OWNER, cutoff)).isFalse();
+            connection.commit();
+        }
+        assertThat(pinState()).isEqualTo("PINNED");
+    }
+
     @Test
     void failedOldestCleanupClaimCannotStarveLaterEligiblePin() throws Exception {
         String second = "artifact-b:generation:0:attempt:orphan";

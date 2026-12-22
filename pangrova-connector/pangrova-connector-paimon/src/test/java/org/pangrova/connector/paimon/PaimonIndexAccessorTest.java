@@ -122,6 +122,75 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
     }
 
     @Test
+    void delayedFileStatisticsSelectTheCommitSnapshotAndHistoricalColumnNames() throws Exception {
+        createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full"));
+        writeRows(new StoredRow(11L, "north", "2026-12-04", "first"));
+        var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
+        var snapshots = metadata.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
+        String first = Long.toString(snapshotId());
+        var firstFile = snapshots.listFilesAtSnapshot(first).get(0).path();
+
+        catalog.alterTable(IDENTIFIER, List.of(SchemaChange.renameColumn("payload", "renamed")), false);
+        catalog.invalidateTable(IDENTIFIER);
+        writeRows(new StoredRow(13L, "south", "2026-12-05", "second"));
+        String second = Long.toString(snapshotId());
+        assertThat(second).isNotEqualTo(first);
+        var secondFile = snapshots.diffFiles(first, second).added().get(0).path();
+
+        var observedFirst = metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
+                first, List.of(firstFile, secondFile));
+        assertThat(observedFirst).singleElement().satisfies(file -> {
+            assertThat(file.snapshotId()).isEqualTo(first);
+            assertThat(file.dataFilePath()).isEqualTo(firstFile);
+            assertThat(file.rowCount()).isOne();
+            var payload = statistic(file.columnStatistics(), "payload");
+            assertThat(payload.minValue()).isEqualTo("first");
+            assertThat(payload.maxValue()).isEqualTo("first");
+            assertThat(payload.nullCount()).isZero();
+        });
+        var observedSecond = metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
+                second, List.of(secondFile));
+        assertThat(observedSecond).singleElement().satisfies(file -> {
+            assertThat(file.snapshotId()).isEqualTo(second);
+            assertThat(file.dataFilePath()).isEqualTo(secondFile);
+            assertThat(statistic(file.columnStatistics(), "renamed").minValue()).isEqualTo("second");
+        });
+        assertThat(metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
+                Long.toString(Long.MAX_VALUE), List.of(firstFile))).isEmpty();
+    }
+
+    @Test
+    void expiredNumberedSnapshotUsesOnlyItsRetainedTag() throws Exception {
+        createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full"));
+        writeRows(new StoredRow(11L, "north", "2026-12-04", "first"));
+        var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
+        var snapshots = metadata.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
+        long oldSnapshot = snapshotId();
+        String exact = Long.toString(oldSnapshot);
+        var file = snapshots.listFilesAtSnapshot(exact).get(0).path();
+        var owner = new org.pangrova.connector.api.index.SnapshotPinOwner("index", 0, "attempt");
+        var pins = metadata.getIndexSupport().orElseThrow().getSnapshotPinProvider().orElseThrow();
+        pins.pinSnapshot("index_catalog", DATABASE, TABLE_NAME, exact, owner);
+        writeRows(new StoredRow(13L, "south", "2026-12-05", "second"));
+        String current = Long.toString(snapshotId());
+        assertThat(current).isNotEqualTo(exact);
+
+        new PaimonProcedureExecutor(catalog, warehouse.resolve("expiration-spill").toString())
+                .execute("expire_snapshots", Map.of("arg0", DATABASE + "." + TABLE_NAME, "retain_max", "1"));
+        assertThat(((FileStoreTable) freshTable()).snapshotManager().snapshotExists(oldSnapshot)).isFalse();
+        assertThat(metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, exact, List.of(file)))
+                .singleElement().satisfies(stats -> {
+                    assertThat(stats.snapshotId()).isEqualTo(exact);
+                    assertThat(stats.dataFilePath()).isEqualTo(file);
+                    assertThat(statistic(stats.columnStatistics(), "payload").minValue()).isEqualTo("first");
+                });
+        pins.unpinSnapshot("index_catalog", DATABASE, TABLE_NAME, exact, owner);
+        assertThat(metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, exact, List.of(file))).isEmpty();
+        assertThat(metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME, current, List.of(file)))
+                .singleElement().satisfies(stats -> assertThat(stats.snapshotId()).isEqualTo(current));
+    }
+
+    @Test
     void reportsRealDenseSdkStatisticsByColumnAndPreservesUnknownCounts() throws Exception {
         createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full",
                 "metadata.stats-dense-store", "true", "fields.region.stats-mode", "none",
@@ -243,7 +312,9 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
                 .isInstanceOf(IllegalArgumentException.class);
         try (var reader = support.getColumnValueReader(source, files).orElseThrow()) {
             assertThatThrownBy(() -> reader.readColumns(missing.path(), List.of("id")))
-                    .isInstanceOf(IOException.class).hasMessageContaining("Failed to read columns");
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Data file is absent from the selected Paimon snapshot")
+                    .hasMessageContaining(missing.path());
         }
     }
 

@@ -13,6 +13,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
@@ -141,10 +142,26 @@ class IcebergDdlOperationsDefaultValueTest {
     }
 
     @Test
-    void toIcebergLiteral_unsupportedType_throwsIllegalArgument() {
-        assertThatThrownBy(() -> IcebergDdlOperations.toIcebergLiteral(new byte[]{1, 2, 3}))
+    void addColumnWithBinaryDefaultPreservesBytesAfterReload() {
+        IcebergTableHandle handle = buildHandle("db", "test_table");
+        byte[] bytes = {0, 1, (byte) 0xff};
+        IcebergDdlOperations.addColumn(catalog, handle, "payload", PangrovaType.VARBINARY, bytes);
+
+        var field = catalog.loadTable(TableIdentifier.of("db", "test_table")).schema().findField("payload");
+        assertThat(field.type()).isEqualTo(Types.BinaryType.get());
+        assertThat(field.initialDefault()).isEqualTo(ByteBuffer.wrap(bytes));
+        assertThat(field.writeDefault()).isEqualTo(ByteBuffer.wrap(bytes));
+    }
+
+    @Test
+    void unsupportedDefaultDoesNotAddColumn() {
+        IcebergTableHandle handle = buildHandle("db", "test_table");
+        assertThatThrownBy(() -> IcebergDdlOperations.addColumn(
+                catalog, handle, "invalid_payload", PangrovaType.VARBINARY, new Object()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unsupported default value type");
+        assertThat(catalog.loadTable(TableIdentifier.of("db", "test_table"))
+                .schema().findField("invalid_payload")).isNull();
     }
 
     @Test
@@ -169,6 +186,7 @@ class IcebergDdlOperationsDefaultValueTest {
 
     private IcebergTableHandle buildHandle(String schema, String table) {
         Table icebergTable = catalog.loadTable(TableIdentifier.of(schema, table));
+        var captured = ((org.apache.iceberg.HasTableOperations) icebergTable).operations().current();
         return new IcebergTableHandle(
                 schema, table,
                 icebergTable.location(),
@@ -178,6 +196,8 @@ class IcebergDdlOperationsDefaultValueTest {
                 2,
                 icebergTable.properties(),
                 IcebergTableHandle.READ_MODE_FULL,
-                0L, 0L, IcebergTableHandle.NO_LIMIT);
+                0L, 0L, IcebergTableHandle.NO_LIMIT,
+                captured.metadataFileLocation(),
+                org.apache.iceberg.TableMetadataParser.toJson(captured));
     }
 }

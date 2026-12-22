@@ -17,6 +17,24 @@ class MaterializationRuntimeAdmissionIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void reopensOriginalPublishedPhysicalBaseAfterAFurtherIcebergAppend() throws Exception {
+        AffectedKeyInsertReadFenceIntegrationTest.exercise(MigratedPostgres.create(), warehouse,
+                java.util.Optional.of(true), MaterializationRuntimeQualification.ORIGINAL_BASE_REOPEN);
+    }
+
+    @Test
+    void preservesLinkedIcebergGenerationEvenWithExactCommitEvidence() throws Exception {
+        AffectedKeyInsertReadFenceIntegrationTest.exercise(MigratedPostgres.create(), warehouse,
+                java.util.Optional.of(true), MaterializationRuntimeQualification.ORIGINAL_BASE_LINKED);
+    }
+
+    @Test
+    void retiresOnlyTheOriginalAdmittedIcebergGeneration() throws Exception {
+        AffectedKeyInsertReadFenceIntegrationTest.exercise(MigratedPostgres.create(), warehouse,
+                java.util.Optional.of(true), MaterializationRuntimeQualification.ORIGINAL_BASE_RETIREMENT);
+    }
+
+    @Test
     void affectedKeysUseBothOriginalPhysicalSnapshotsBeforeDispatch() throws Exception {
         AffectedKeyInsertReadFenceIntegrationTest.verifyAffectedRuntimeAdmission(MigratedPostgres.create(), warehouse,
                 false);

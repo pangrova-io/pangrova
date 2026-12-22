@@ -89,13 +89,8 @@ class QueryAuditServiceTest {
     // -- Helpers --
 
     private static QueryAuditRecord buildRecord(String queryId, boolean success) {
-        return new QueryAuditRecord(
-                queryId, "user-1", "SELECT 1", "tenant-a",
-                2, 4,
-                100L, 200L, 1024L, 0L,
-                500L, 100L, 2048L, 512L,
-                0L, 0L,
-                Instant.now(), success);
+        return new QueryAuditRecord(queryId, "user-1", "SELECT 1", "tenant-a",
+                2, 4L, 100L, 1024L, 500L, 200L, Instant.now(), success);
     }
 
     /**

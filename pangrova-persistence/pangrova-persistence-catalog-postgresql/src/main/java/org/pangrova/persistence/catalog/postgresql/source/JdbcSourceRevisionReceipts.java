@@ -6,6 +6,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceWinnerReceipt;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -68,8 +69,13 @@ final class JdbcSourceRevisionReceipts {
         // Data files and aggregate/manifest objects have no proven write version.
         String root = URI.create(reservation.base().datasetUri()).getRawPath().substring(1)
                 .replaceAll("/+$", "");
-        return Optional.of(new ExactObjectRevision(StorageType.S3, scope, root + "/" + object.relativePath(),
-                object.s3VersionId(), object.sizeBytes()));
+        var revision = new ExactObjectRevision(StorageType.S3, scope, root + "/" + object.relativePath(),
+                object.s3VersionId(), object.sizeBytes());
+        if (checksumRequired) {
+            new SourceWinnerReceipt(object.relativePath(), revision, object.winnerChecksumSha256())
+                    .requireOriginal(reservation.base().datasetUri(), scope);
+        }
+        return Optional.of(revision);
     }
 
     static Optional<ExactObjectRevision> restore(ResultSet result) throws SQLException {

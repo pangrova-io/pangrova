@@ -50,7 +50,6 @@ import org.pangrova.protocol.v2.shuffle.ShuffleAccessOperation;
 import org.pangrova.protocol.v2.shuffle.ShuffleServiceGrpc;
 import org.pangrova.shuffle.api.ShuffleCommitReceipt;
 import org.pangrova.shuffle.api.ShuffleExecutionOwner;
-import org.pangrova.shuffle.api.ShuffleHandle;
 import org.pangrova.shuffle.api.coordinator.ShuffleLifecycleEvidence;
 import org.pangrova.shuffle.api.ShufflePublication;
 import org.pangrova.shuffle.api.ShuffleRegistration;
@@ -330,6 +329,72 @@ class PangrovaShuffleCoordinatorTest {
             assertThat(service.finalizations).hasSize(3);
             assertThat(observed.get()).isEqualTo(2);
         }
+    }
+
+    @Test
+    void releasingOriginalObserverLeavesRemoteAllocationAndOtherObserverUntouched() throws Exception {
+        var service = new RecordingShuffleService();
+        var request = registration("release-observation", 2, 2, 3, 1L);
+        var observed = new AtomicInteger();
+        var original = countingEvidence(observed);
+        var unrelated = countingEvidence(new AtomicInteger());
+        try (var running = RunningService.start(service); var manager = manager(running.port())) {
+            manager.bindDurableEvidence(request.queryId(), original);
+            var handle = manager.registerShuffle(request);
+            assertThat(observed.get()).isEqualTo(1);
+            manager.releaseEvidence(request.queryId(), unrelated);
+            assertThatThrownBy(() -> manager.bindDurableEvidence(request.queryId(), unrelated))
+                    .hasMessageContaining("different durable shuffle control binding");
+            manager.releaseEvidence(request.queryId(), original);
+            var publication = new ShufflePublication(
+                    request.queryId(), request.stageId(), request.planEpoch(), handle.shuffleId());
+            assertThat(manager.commitShuffle(publication).publication()).isEqualTo(publication);
+            assertThat(observed.get()).isEqualTo(1);
+            assertThat(service.registrations).hasSize(1);
+            assertThat(service.finalizations).hasSize(1);
+            assertThat(service.cleanups).isEmpty();
+        }
+    }
+
+    @Test
+    void reattachedObserverReceivesTheSameCachedAllocationWithoutAnotherRegistration() throws Exception {
+        var service = new RecordingShuffleService();
+        var request = registration("reuse-observed-allocation", 2, 2, 3, 1L);
+        var first = new AtomicInteger();
+        var second = new AtomicInteger();
+        var original = countingEvidence(first);
+        try (var running = RunningService.start(service); var manager = manager(running.port())) {
+            manager.bindDurableEvidence(request.queryId(), original);
+            var handle = manager.registerShuffle(request);
+            manager.releaseEvidence(request.queryId(), original);
+            manager.bindDurableEvidence(request.queryId(), countingEvidence(second));
+
+            assertThat(manager.registerShuffle(request).shuffleId()).isEqualTo(handle.shuffleId());
+            assertThat(manager.registerShuffle(request).shuffleId()).isEqualTo(handle.shuffleId());
+            assertThat(first.get()).isEqualTo(1);
+            assertThat(second.get()).isEqualTo(1);
+            assertThat(service.registrations).hasSize(1);
+        }
+    }
+
+    private static ShuffleLifecycleEvidence countingEvidence(AtomicInteger observed) {
+        return new ShuffleLifecycleEvidence() {
+            @Override
+            public Optional<Allocation> restoredAllocation(ShuffleRegistration registration) {
+                return Optional.empty();
+            }
+
+            @Override
+            public void registered(ShuffleRegistration registration, Allocation allocation, ShuffleExecutionOwner owner) {
+                observed.incrementAndGet();
+            }
+
+            @Override
+            public void finalized(ShuffleRegistration registration, Allocation allocation, ShuffleExecutionOwner owner,
+                    ShuffleCommitReceipt receipt, byte[] response) {
+                observed.incrementAndGet();
+            }
+        };
     }
 
     @Test

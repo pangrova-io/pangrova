@@ -127,7 +127,7 @@ class NativeExchangeTransportExternalIntegrationTest extends ContainerTestBase {
         assertThat(grouped.stream().mapToLong(Long::longValue).sum()).isEqualTo(45L + 66L + 78L);
     }
 
-    @Test void consumesCertifiedSubrangeBetweenWholePartitionsInOneNativeInput() throws Exception {
+    @Test void resumesCertifiedSubrangeBetweenWholePartitionsInOneNativeInput() throws Exception {
         var producer = service.registerProducer();
         var attempt = producer.request().getAttempt();
         int prefixRows = 1 << 20;
@@ -161,15 +161,24 @@ class NativeExchangeTransportExternalIntegrationTest extends ContainerTestBase {
                         .setTotalBytes(selected.bytes()).setTotalRows(selected.rows())
                         .setManifestSha256(ByteString.copyFrom(HexFormat.of().parseHex(selected.manifestSha256()))))
                 .build();
+        var wire = service.wire(0);
+        wire.unavailableBeforeNextReadTerminal.set(true);
         assertThat(consume(request, input(binding))).containsExactlyInAnyOrder(0L, 1L,
                 0L, 1L, 2L, 0L, 1L, 2L, 3L);
-        assertThat(service.wire(0).requests.stream().map(frame -> frame.message())
+        assertThat(wire.unavailableBeforeNextReadTerminal.get()).isFalse();
+        var reads = wire.requests.stream().map(ShuffleWireRelay.Frame::message)
                 .filter(ReadPartitionRequest.class::isInstance).map(ReadPartitionRequest.class::cast)
-                .filter(ReadPartitionRequest::hasReadRange).toList()).singleElement().satisfies(read -> {
-                    assertThat(read.getPartitionId()).isEqualTo(1);
-                    assertThat(read.getStartSequence()).isEqualTo(8);
-                    assertThat(read.getReadRange().getEndSequenceExclusive()).isEqualTo(9);
-                });
+                .filter(ReadPartitionRequest::hasReadRange).toList();
+        assertThat(reads).hasSize(2);
+        var original = reads.get(0);
+        assertThat(original.getPartitionId()).isEqualTo(1);
+        assertThat(original.getStartSequence()).isEqualTo(8);
+        assertThat(original.getReadRange().getEndSequenceExclusive()).isEqualTo(9);
+        var resumed = reads.get(1);
+        // Transport can fail before the original chunk is consumed. Either safe cursor
+        // must preserve the authority and the Native result above must not duplicate rows.
+        assertThat(resumed.getStartSequence()).isIn(8L, 9L);
+        assertThat(resumed).isEqualTo(original.toBuilder().setStartSequence(resumed.getStartSequence()).build());
     }
 
     private List<Long> readRange(ActualShuffleService.AdmittedProducer producer,
@@ -182,7 +191,7 @@ class NativeExchangeTransportExternalIntegrationTest extends ContainerTestBase {
 
     private List<Long> consume(TaskRequest request, ExchangeInputBinding binding) throws Exception {
         var admitted = request.toBuilder().addExchangeInputs(binding).build();
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(admitted);
+        org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(admitted);
         long handle = nativeRuntime.createPending(admitted);
         transport.bindInputs(handle, admitted.getAttempt(), admitted.getExchangeInputsList());
         nativeRuntime.startReadable(handle);

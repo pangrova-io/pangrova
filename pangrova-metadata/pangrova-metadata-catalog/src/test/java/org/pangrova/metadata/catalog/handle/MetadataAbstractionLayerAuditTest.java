@@ -14,6 +14,7 @@ import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
@@ -243,6 +244,20 @@ class MetadataAbstractionLayerAuditTest {
         }
 
         @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            // This stub models a read-only listing: it has no schema registry that a creation could be observed in.
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
+        }
+
+        @Override
         public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName) {
             return List.of(new SchemaTableName("default", "t1"));
         }
@@ -254,7 +269,7 @@ class MetadataAbstractionLayerAuditTest {
 
         @Override
         public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-            return new ConnectorTableMetadata(new SchemaTableName("default", "t1"), List.of(), Map.of());
+            return new ConnectorTableMetadata(new SchemaTableName("default", "t1"), List.of(), List.of(), Map.of());
         }
 
         @Override

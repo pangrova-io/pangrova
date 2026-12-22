@@ -74,7 +74,7 @@ final class DynamicTablePlanRewriter {
                     org.pangrova.planner.rule.CteReferenceCounter.count(cteQuery);
             for (var ref : refs) {
                 if (org.pangrova.planner.rule.CTEMaterializationRule.shouldMaterialize(
-                        ref.cteCost(), ref.referenceCount())) {
+                        ref.cteCost(), ref.referenceCount(), -1)) {
                     LOG.info("event=cte_materialization_candidate cte={} references={} "
                                     + "inlineCost={} materializeCost={}",
                             ref.cteName(), ref.referenceCount(),

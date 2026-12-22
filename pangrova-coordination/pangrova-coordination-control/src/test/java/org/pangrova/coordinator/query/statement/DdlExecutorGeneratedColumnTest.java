@@ -29,6 +29,7 @@ import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -98,7 +99,8 @@ class DdlExecutorGeneratedColumnTest {
 
         assertThatThrownBy(() -> executor.executeCreateTable(tableWithSource(
                 new CreateTableStatement.ColumnDefinition(
-                        "payload", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARBINARY")),
+                        "payload", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARBINARY"), true,
+                        Optional.empty(), Optional.empty()),
                 generated("embedding", List.of("payload"), true)), statementSession()))
                 .hasMessageContaining("must be VARCHAR, CHAR, or STRING");
 
@@ -126,7 +128,8 @@ class DdlExecutorGeneratedColumnTest {
         CreateTableStatement statement = new CreateTableStatement(
                 Identifier.of("test_cat", "default", "docs"),
                 List.of(new CreateTableStatement.ColumnDefinition(
-                        "title", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"))),
+                        "title", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"), true,
+                        Optional.empty(), Optional.empty())),
                 false, List.of(), List.of(), List.of(), false,
                 Optional.empty(), Map.of(
                         GeneratedColumnMetadataCodec.PAYLOAD_PROPERTY, "spoofed"));
@@ -161,7 +164,8 @@ class DdlExecutorGeneratedColumnTest {
     private static CreateTableStatement table(
             CreateTableStatement.ColumnDefinition generated) {
         return tableWithSource(new CreateTableStatement.ColumnDefinition(
-                "title", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR")), generated);
+                "title", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"), true, Optional.empty(),
+                Optional.empty()), generated);
     }
 
     private static CreateTableStatement tableWithSource(
@@ -171,7 +175,8 @@ class DdlExecutorGeneratedColumnTest {
                 Identifier.of("test_cat", "default", "docs"),
                 List.of(source,
                         new CreateTableStatement.ColumnDefinition(
-                                "body", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING")),
+                                "body", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING"), true,
+                                Optional.empty(), Optional.empty()),
                         generated),
                 false, List.of(), List.of(), List.of(), false,
                 Optional.empty(), Map.of());
@@ -230,6 +235,21 @@ class DdlExecutorGeneratedColumnTest {
         public List<SchemaTableName> listTables(
                 ConnectorSession session, Optional<String> schemaName) {
             return created == null ? List.of() : List.of(created.table());
+        }
+
+        @Override
+        public void createSchema(
+                ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
 
         @Override

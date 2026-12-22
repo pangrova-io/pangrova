@@ -9,6 +9,7 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.SerializationException;
@@ -109,6 +110,7 @@ public final class WorkerRegistrationClient implements AutoCloseable {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .header("Content-Type", "application/json")
+                .header(ApiVersion.HEADER_NAME, String.valueOf(ApiVersion.CURRENT))
                 .timeout(HTTP_TIMEOUT)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body));
         if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
@@ -134,6 +136,7 @@ public final class WorkerRegistrationClient implements AutoCloseable {
                 .uri(URI.create(url))
                 .timeout(HTTP_TIMEOUT)
                 .header("Content-Type", "application/json")
+                .header(ApiVersion.HEADER_NAME, String.valueOf(ApiVersion.CURRENT))
                 .method("DELETE", HttpRequest.BodyPublishers.ofByteArray(identity))
                 .build();
         if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {

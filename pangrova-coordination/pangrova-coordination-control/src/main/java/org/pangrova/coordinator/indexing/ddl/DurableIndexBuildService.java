@@ -37,7 +37,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.storage.NativeIndexArtifactLayout;
@@ -86,12 +86,36 @@ public final class DurableIndexBuildService implements AutoCloseable {
     private final Function<ConnectorSession, SnapshotPinProvider> pinProviders;
     private final ConnectorMetadataCompilation sourceCompilation;
     private final ArtifactSnapshotPinValidator snapshotValidator;
+    private final VersionedIndexOutputAdmission outputAdmission;
 
-    /** Creates the sole durable Native index compiler over catalog and metadata authority. */
+    /** Deployment-owned writer admission, not a connector's source-read authorization. */
+    @FunctionalInterface
+    public interface VersionedIndexOutputAdmission {
+        AdmittedIndexOutput require(String tenantId, NativeIndexArtifactLayout.AttemptIdentity originalAttempt);
+    }
+
+    public record AdmittedIndexOutput(org.pangrova.protocol.v2.ArtifactStorageAuthority authority,
+            long readBytes, long writeBytes) {
+        public AdmittedIndexOutput {
+            authority = Objects.requireNonNull(authority, "authority").toBuilder().build();
+            if (readBytes <= 0 || writeBytes <= 0) {
+                throw new IllegalArgumentException("Versioned Native index requires dedicated transfer limits");
+            }
+        }
+
+        @Override
+        public org.pangrova.protocol.v2.ArtifactStorageAuthority authority() {
+            return authority.toBuilder().build();
+        }
+    }
+
+    /** Construct the original durable builder with its versioned output admission policy. */
     public DurableIndexBuildService(
             GenerationJobStore store, IndexMetadataStore indexMetadataStore,
             CatalogRegistry catalogRegistry, String baseArtifactUri,
-            Function<ConnectorSession, SnapshotPinProvider> pinProviders) {
+            Function<ConnectorSession, SnapshotPinProvider> pinProviders,
+            VersionedIndexOutputAdmission outputAdmission) {
+        this.outputAdmission = Objects.requireNonNull(outputAdmission, "versioned index output admission");
         this.store = Objects.requireNonNull(store, "store must not be null");
         this.indexMetadataStore = Objects.requireNonNull(indexMetadataStore, "indexMetadataStore must not be null");
         this.catalogRegistry = Objects.requireNonNull(
@@ -188,6 +212,12 @@ public final class DurableIndexBuildService implements AutoCloseable {
                 .requiredPreviousSource(descriptor, indexMetadataStore, explicitDdl);
         var identity = NativeIndexArtifactLayout.attempt(tenantId, descriptor, attempt);
         String jobId = identity.jobId();
+        String stagingUri = artifactLayout.stagingUri(identity);
+        var admitted = Objects.requireNonNull(outputAdmission.require(tenantId, identity),
+                "Authorized versioned Native index output");
+        if (!stagingUri.equals(admitted.authority().getRootUri())) {
+            throw new IllegalArgumentException("Native index output scope differs from its original attempt");
+        }
         String sourceId = String.join(".", table.catalog(), table.schema(), table.table());
         var authority = new GenerationSubmissionAuthority(tenantId, session.getUser(),
                 DeferredAuthorizationScope.raw(table, Set.copyOf(descriptor.columnNames()), table));
@@ -215,6 +245,11 @@ public final class DurableIndexBuildService implements AutoCloseable {
                     existing.sourceSnapshot()).orElseThrow(() -> new IllegalStateException(
                             "Bound Native submission has no physical owner proof; explicit rebuild required"));
             NativeIndexBuildSource.requireReplacementSource(existingProof, previousSource);
+            DurableIndexBuildSubmission.requireStoredOutput(
+                    store.findDispatchSpec(tenantId, existing.jobId()).orElseThrow(() ->
+                            new IllegalStateException("Bound Native index output has no stored dispatch plan")),
+                    new DurableIndexBuildSubmission.VersionedOutput(admitted.authority(),
+                            admitted.readBytes(), admitted.writeBytes()));
             return existing.jobId();
         }
         previousSource.filter(NativeIndexReplacementSource::requiresCurrentOwner).ifPresent(previous ->
@@ -228,7 +263,6 @@ public final class DurableIndexBuildService implements AutoCloseable {
         var splits = compiled.splits();
         GenerationPlan plan = build.plan();
         String generation = Integer.toString(descriptor.generation());
-        String stagingUri = artifactLayout.stagingUri(identity);
         String idempotencyKey = identity.idempotencyKey(descriptor.buildSnapshotId());
         Map<String, String> properties = descriptor.properties();
         int maxAttempts = boundedInt(properties, "max_attempts", 5, 1, 100);
@@ -247,7 +281,9 @@ public final class DurableIndexBuildService implements AutoCloseable {
                 new DurableIndexBuildSubmission.Definition(
                         tenantId, session.getUser(), jobId, descriptor, table, compiled.sourceProof(), plan,
                         build.artifactType(), build.properties(), pages, generation,
-                        stagingUri, idempotencyKey, grant, now));
+                        stagingUri, idempotencyKey, grant, now),
+                new DurableIndexBuildSubmission.VersionedOutput(admitted.authority(),
+                        admitted.readBytes(), admitted.writeBytes()));
         compiled.deployment().verifyCurrent();
         store.createSnapshotPinnedJob(
                 submission.job(), submission.dispatch(), pages, intent.pinOwner());
@@ -264,7 +300,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
         var metadata = deployment.queryCatalog(session).metadata();
         var selectedBeforePin = NativeIndexBuildSource.select(table, intent.sourceSnapshot(), session, metadata);
         metadata.validateReadBinding(session, selectedBeforePin);
-        var proofBeforePin = NativeIndexBuildSource.requireSourceProof(metadata, selectedBeforePin);
+        var proofBeforePin = NativeIndexBuildSource.requireSourceProof(metadata, session, selectedBeforePin);
         NativeIndexBuildSource.requireReplacementSource(proofBeforePin, previousSource);
         deployment.verifyCurrent();
         if (!emptySnapshot) {
@@ -279,7 +315,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
         deployment.verifyCurrent();
         var selected = NativeIndexBuildSource.select(table, intent.sourceSnapshot(), session, metadata);
         metadata.validateReadBinding(session, selected);
-        var proof = NativeIndexBuildSource.requireSourceProof(metadata, selected);
+        var proof = NativeIndexBuildSource.requireSourceProof(metadata, session, selected);
         NativeIndexBuildSource.requireSameSourceProof(proofBeforePin, proof);
         NativeIndexBuildSource.requireReplacementSource(proof, previousSource);
         NativeBuildSpec build = prepareBuild(descriptor, table, selected);
@@ -292,7 +328,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
                 table, intent.sourceSnapshot(), session, selected, deployment);
         metadata.validateReadBinding(session, selected);
         NativeIndexBuildSource.requireSameSourceProof(
-                proof, NativeIndexBuildSource.requireSourceProof(metadata, selected));
+                proof, NativeIndexBuildSource.requireSourceProof(metadata, session, selected));
         deployment.verifyCurrent();
         return new CompiledNativeSource(build, List.copyOf(splits), proof, deployment);
     }

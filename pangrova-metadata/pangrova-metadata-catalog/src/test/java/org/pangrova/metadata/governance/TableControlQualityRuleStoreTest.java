@@ -54,6 +54,23 @@ class TableControlQualityRuleStoreTest {
     }
 
     @Test
+    void strictCreationRejectsDuplicateNamesWithoutOverwritingOriginalDefinition() {
+        var table = control.find("cat", "db", "orders").orElseThrow();
+        var original = rule(1, "orders");
+        var admitted = new DataQualityRule(original.ruleId(), original.ruleName(), original.catalogName(),
+                original.schemaName(), original.tableName(), original.checkExpression(), original.severity(),
+                original.message(), original.enabled(), original.schedule(), original.createdAt(), original.updatedAt(),
+                original.executionIdentity(), table.tableId());
+        rules.createRule(admitted);
+        var replacement = new DataQualityRule(2, admitted.ruleName(), "cat", "db", "orders", "id > 100",
+                Severity.WARNING, "changed", true, null, Instant.EPOCH, Instant.EPOCH,
+                admitted.executionIdentity(), table.tableId());
+        assertThatThrownBy(() -> rules.createRule(replacement)).hasMessageContaining("Failed to save quality rule");
+        assertThat(rules.getRule(1)).contains(admitted);
+        assertThat(rules.getRule(2)).isEmpty();
+    }
+
+    @Test
     void renameAndNameReuseKeepIndependentPoliciesWithoutRewritingRuleNames() {
         rules.saveRule(rule(1, "orders"));
         var original = rules.getRule(1).orElseThrow();
@@ -71,7 +88,8 @@ class TableControlQualityRuleStoreTest {
         assertThatThrownBy(() -> rules.saveRule(original)).hasMessageContaining("replaced");
         assertThatThrownBy(() -> rules.saveRule(rule(1, "orders")))
                 .hasMessageContaining("another stable table identity");
-        persisted.deleteRule(1);
+        assertThatThrownBy(() -> rules.deleteRule(original)).hasMessageContaining("replaced");
+        assertThat(persisted.deleteRule(original)).isTrue();
         assertThatThrownBy(() -> rules.saveRule(rule(1, "orders")))
                 .hasMessageContaining("another stable table identity");
         assertThat(rules.getRulesForTable("cat", "db", "orders")).singleElement()
@@ -117,7 +135,8 @@ class TableControlQualityRuleStoreTest {
         assertThatThrownBy(() -> rules.saveResult(new QualityCheckResult(0, 1, "positive", "orders", Severity.ERROR,
                 Instant.EPOCH, true, 2, 0, 1, null, replacement.tableId())))
                 .hasMessageContaining("another stable table identity");
-        persisted.deleteRule(1);
+        assertThatThrownBy(() -> rules.deleteRule(original)).hasMessageContaining("replaced");
+        assertThat(persisted.deleteRule(original)).isTrue();
         rules.saveResult(new QualityCheckResult(0, 1, "positive", "orders", Severity.ERROR, Instant.EPOCH,
                 false, 2, 1, 1, "late evaluation after rule deletion", original.tableId()));
         try (var connection = source.getConnection(); var query = connection.prepareStatement(

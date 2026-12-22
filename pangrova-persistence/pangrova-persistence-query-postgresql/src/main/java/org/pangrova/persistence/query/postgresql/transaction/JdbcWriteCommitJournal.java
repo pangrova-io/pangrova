@@ -15,6 +15,7 @@ import org.pangrova.common.file.CopyFileCommitClaim;
 import org.pangrova.common.file.CopyFilePublication;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.security.codec.authorization.OriginalCreateAuthorizationReceiptCodec;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -124,6 +125,23 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 WHEN EXISTS (SELECT 1 FROM transition) THEN 1
                 ELSE 0 END
             """;
+    // Only the independently idempotent event-table operation can resume the exact original started intent.
+    // The existing anchor and journal locks still require the current fencing token on every claim.
+    private static final String CLAIM_REALTIME_EVENT_PUBLICATION = LOCK_OWNED_INTENT + """
+            , transition AS (
+                UPDATE write_commit_journal journal SET publication_started = true
+                FROM target JOIN authority ON authority.execution_id = target.query_id
+                WHERE journal.query_id = target.query_id AND target.state = 'PENDING'
+                    AND journal.write_mode = 'CDC_EVENT_APPEND' AND journal.cdc_stream_id IS NOT NULL
+                    AND journal.cdc_source_provider IS NOT NULL AND journal.cdc_source_incarnation IS NOT NULL
+                    AND journal.published_version IS NULL AND journal.manifest_sha256 IS NULL
+                RETURNING journal.query_id
+            )
+            SELECT CASE
+                WHEN NOT EXISTS (SELECT 1 FROM authority) THEN -1
+                WHEN EXISTS (SELECT 1 FROM transition) THEN 1
+                ELSE -2 END
+            """;
     private static final String ABORT_UNSTARTED_PUBLICATION = LOCK_OWNED_INTENT + """
             , transition AS (
                 UPDATE write_commit_journal journal SET state = 'ABORTED', staging_drain_token = 0
@@ -169,13 +187,75 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                     + "cdc_source_provider, cdc_source_incarnation "
                     + "FROM write_commit_journal WHERE state = 'PENDING' AND query_id IN (";
 
-    private static final String SELECT_CDC_CHECKPOINT = """
+    private static final String CDC_RECEIPTS = """
             SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges::text,
                 cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text,
                 cdc_source_provider, cdc_source_incarnation
             FROM write_commit_receipts
             WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state IN ('PENDING', 'COMMITTED')
-            ORDER BY (state = 'PENDING') DESC, cdc_checkpoint_timestamp_ms DESC, query_id DESC LIMIT 1
+            """;
+    // Endpoints and intervening rows share one MVCC snapshot. Global ordinals can have gaps for
+    // rollbacks or other streams, so only membership within the fenced stream determines adjacency.
+    private static final String CDC_HISTORY_SCOPE = """
+            WITH commits AS NOT MATERIALIZED (
+                SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_commit_ordinal,
+                    cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text,
+                    cdc_source_provider, cdc_source_incarnation, write_mode, realtime_merge_base,
+                    realtime_merge_predecessor, realtime_merge_rows, realtime_merge_stages, realtime_merge_bytes,
+                    tenant_id, catalog_name, table_name, base_snapshot_id
+                FROM write_commit_receipts
+                WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state = 'COMMITTED'
+            )
+            SELECT * FROM commits
+            WHERE NOT EXISTS (SELECT 1 FROM commits WHERE cdc_commit_ordinal IS NULL)
+            """;
+    // V218 validates nonempty range evidence and V332 requires every decoded row to have a terminal receipt.
+    // Include trailing control receipts for authorization and continuity. Missing proof must never be skipped.
+    private static final String CDC_EVENT_HEAD = CDC_HISTORY_SCOPE + """
+                AND cdc_commit_ordinal >= (
+                    SELECT cdc_commit_ordinal FROM commits
+                    WHERE cdc_source_provider IS NULL OR cdc_event_time_evidence IS NULL
+                       OR EXISTS (SELECT 1 FROM jsonb_array_elements(cdc_event_time_evidence::jsonb->'ranges') r
+                                  WHERE (r->>'decodedEnvelopes')::bigint IS DISTINCT FROM 0)
+                    ORDER BY cdc_commit_ordinal DESC LIMIT 1)
+            ORDER BY cdc_commit_ordinal ASC LIMIT ?
+            """;
+    // Keep every trailing control even when it has no joined publication. A changed head is
+    // admissible only for the exact original commit named by its accepted generation plan.
+    private static final String CDC_EVENT_PROGRESS = """
+            SELECT c.*, active.published_version, active.row_count FROM (
+            """ + CDC_EVENT_HEAD + """
+            ) c LEFT JOIN LATERAL (
+                SELECT p.published_version,p.row_count
+                FROM managed_source_publications b
+                JOIN managed_source_heads h
+                    USING(catalog_name,catalog_incarnation,tenant_id,schema_name,table_name,table_id,
+                          generation,dataset_uri)
+                JOIN managed_source_publications p
+                    USING(catalog_name,catalog_incarnation,tenant_id,schema_name,table_name,table_id,
+                          generation,dataset_uri)
+                LEFT JOIN managed_realtime_merge_plans m ON m.fingerprint=p.fingerprint
+                WHERE b.fingerprint=c.realtime_merge_base AND b.state='ACCEPTED'
+                  AND b.tenant_id=c.tenant_id AND b.catalog_name=c.catalog_name
+                  AND b.schema_name||'.'||b.table_name=c.table_name AND b.published_version=c.base_snapshot_id
+                  AND p.state='ACCEPTED' AND p.published_version=h.visible_version AND p.base_revision+1=h.revision
+                  AND p.schema_sha256=h.schema_sha256 AND p.row_count=h.row_count AND p.payload=h.payload
+                  AND ((p.published_version=2 AND p.realtime_initialization AND p.row_count=0)
+                    OR (p.published_version=3 AND p.base_version=2 AND NOT p.realtime_initialization
+                        AND p.payload=m.target_payload AND p.row_count>0))
+                  AND (p.fingerprint=b.fingerprint OR (p.inherited_membership=b.fingerprint
+                    AND p.base_version=b.published_version AND m.commit_fingerprint=c.commit_fingerprint))
+            ) active ON true ORDER BY c.cdc_commit_ordinal
+            """;
+    private static final String CDC_HISTORY = CDC_HISTORY_SCOPE + """
+                AND (?::text IS NULL OR cdc_commit_ordinal >=
+                     (SELECT cdc_commit_ordinal FROM commits WHERE query_id = ?))
+                AND cdc_commit_ordinal <= (SELECT cdc_commit_ordinal FROM commits WHERE query_id = ?)
+            ORDER BY cdc_commit_ordinal ASC LIMIT ?
+            """;
+    private static final String CHECKPOINT_ORDER = """
+            ORDER BY (state = 'PENDING') DESC, cdc_commit_ordinal DESC NULLS LAST,
+                     cdc_checkpoint_timestamp_ms DESC, query_id DESC LIMIT 1
             """;
 
     /** Predicate shared by journal and execution retirement for the write row aliased as w. */
@@ -236,6 +316,10 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
     @Override
     public WriteCommitState recordIntent(WriteCommitEntry entry) {
         Objects.requireNonNull(entry, "entry must not be null");
+        if (OriginalCreateAuthorizationReceiptCodec.MODE.equals(entry.writeMode())) {
+            throw new IllegalArgumentException("Original CREATE needs its dedicated admitted transaction");
+        }
+        requireSynchronousWrite(entry);
         if (entry.state() != WriteCommitState.PENDING) {
             throw new IllegalArgumentException("Only PENDING write intents may be recorded");
         }
@@ -243,8 +327,42 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 entry.authorizationReceipt().authorizationScope()).equals(entry.authorizationReceipt())) {
             throw new IllegalArgumentException("Write receipt declaration differs from its canonical scope");
         }
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(INSERT_ENTRY)) {
+        try (Connection conn = dataSource.getConnection()) {
+            return recordIntent(conn, entry);
+        } catch (SQLException e) {
+            LOG.error("event=write_commit_intent_failed queryId={} error={}",
+                    entry.queryId(), e.getMessage(), e);
+            throw new JournalWriteException(
+                    "Failed to record write commit intent for queryId=" + entry.queryId(), e,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    /** The already fenced CREATE owner records its original intent on the namespace/seed preparation transaction. */
+    public static WriteCommitState recordOriginalCreateIntent(Connection connection, WriteCommitEntry entry)
+            throws SQLException {
+        requireOriginalCreate(entry);
+        if (entry.state() != WriteCommitState.PENDING || connection.getAutoCommit()) {
+            throw new IllegalArgumentException("Original CREATE requires a pending transactional intent");
+        }
+        return recordIntent(connection, entry);
+    }
+
+    private static void requireOriginalCreate(WriteCommitEntry entry) {
+        var target = entry.authorizationReceipt().declaration().table();
+        if (!entry.catalogName().equals(target.catalog())
+                || !entry.tableName().equals(target.schema() + "." + target.table())
+                || !OriginalCreateAuthorizationReceiptCodec.MODE.equals(entry.writeMode())
+                || entry.baseSnapshotId() != -1 || entry.copyFile() != null || entry.cdcSource() != null
+                || entry.publication() != null || !entry.fragments().isEmpty() || entry.executionFencingToken() <= 0
+                || !OriginalCreateAuthorizationReceiptCodec.decode(entry.authorizationReceipt().authorizationScope())
+                        .receipt().equals(entry.authorizationReceipt())) {
+            throw new IllegalArgumentException("Expected exact original ordinary CREATE intent");
+        }
+    }
+
+    private static WriteCommitState recordIntent(Connection conn, WriteCommitEntry entry) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(INSERT_ENTRY)) {
             int parameter = 1;
             ps.setString(parameter++, entry.queryId()); // exact compact identity lookup
             ps.setString(parameter++, entry.queryId()); // redo INSERT
@@ -320,12 +438,6 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             LOG.info("event=write_commit_intent_resolved queryId={} catalog={} table={} state={}",
                     entry.queryId(), entry.catalogName(), entry.tableName(), state);
             return state;
-        } catch (SQLException e) {
-            LOG.error("event=write_commit_intent_failed queryId={} error={}",
-                    entry.queryId(), e.getMessage(), e);
-            throw new JournalWriteException(
-                    "Failed to record write commit intent for queryId=" + entry.queryId(), e,
-                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
         }
     }
 
@@ -539,6 +651,16 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
     }
 
     @Override
+    public boolean claimRealtimeEventPublication(WriteCommitEntry intent, long fencingToken) {
+        if (intent.state() != WriteCommitState.PENDING || intent.cdcSource() == null
+                || intent.cdcSource().physicalSource().isEmpty() || intent.copyFile() != null
+                || !org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE.equals(intent.writeMode())) {
+            throw new IllegalArgumentException("Realtime publication needs the original pending event intent");
+        }
+        return applyPublicationGate(CLAIM_REALTIME_EVENT_PUBLICATION, intent, fencingToken);
+    }
+
+    @Override
     public boolean abortBeforePublication(WriteCommitEntry intent, long fencingToken) {
         return applyPublicationGate(ABORT_UNSTARTED_PUBLICATION, intent, fencingToken);
     }
@@ -569,6 +691,32 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
         }
     }
 
+    /**
+     * Existing query owner transaction: a durable failed/cancelled terminal with no original task
+     * issuance, pending write or compact write receipt. The caller holds its exact execution lock
+     * and current authenticated local owner drain; absence alone is never a terminal proof.
+     */
+    public static boolean originalWriteNeverIssued(Connection connection,
+            org.pangrova.execution.api.ownership.ExecutionAnchor expected) throws SQLException {
+        if (connection.getAutoCommit()) throw new IllegalArgumentException("Original proof requires a transaction");
+        try (var statement = connection.prepareStatement("""
+                SELECT EXISTS (SELECT 1 FROM query_state_journal WHERE query_id=? AND coordinator_id=?
+                    AND state IN ('FAILED','CANCELLED') AND terminal_outcome IS NOT NULL)
+                    AND NOT EXISTS (SELECT 1 FROM task_state_journal WHERE query_id=?)
+                    AND NOT EXISTS (SELECT 1 FROM write_commit_journal WHERE query_id=?)
+                    AND NOT EXISTS (SELECT 1 FROM write_commit_receipts WHERE query_id=?)
+                """)) {
+            statement.setString(1, expected.executionId());
+            statement.setString(2, expected.ownerId());
+            statement.setString(3, expected.executionId());
+            statement.setString(4, expected.executionId());
+            statement.setString(5, expected.executionId());
+            try (var row = statement.executeQuery()) {
+                return row.next() && row.getBoolean(1);
+            }
+        }
+    }
+
     /** Locks and decodes the real redo intent on the source catalog's publication connection. */
     public static WriteCommitEntry lockIntent(Connection connection, String queryId) throws SQLException {
         if (connection.getAutoCommit()) throw new IllegalArgumentException("Intent lock requires a transaction");
@@ -577,6 +725,30 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new IllegalStateException("Publication requires a durable write intent");
                 return readEntry(result);
+            }
+        }
+    }
+
+    /** Marks publication inside the transaction that enrolls the exact ordinary source reservation. */
+    public static void markOrdinarySourcePublication(Connection connection, WriteCommitEntry intent,
+            long currentToken) throws SQLException {
+        if (connection.getAutoCommit()) throw new IllegalStateException("Expected a source reservation transaction");
+        try (var claim = connection.prepareStatement(LOCK_OWNED_INTENT + """
+                UPDATE write_commit_journal j SET publication_started=true
+                FROM target JOIN authority ON authority.execution_id=target.query_id
+                WHERE j.query_id=target.query_id AND target.state='PENDING' AND j.write_mode=?
+                  AND j.base_snapshot_id=?
+                  AND (j.write_mode IN ('INSERT','OVERWRITE') OR (j.write_mode IN ('UPDATE','MERGE')
+                      AND j.base_snapshot_id>0 AND j.copy_claim_key IS NULL AND j.cdc_stream_id IS NULL))
+                  AND j.published_version IS NULL AND j.manifest_sha256 IS NULL
+                """)) {
+            claim.setString(1, intent.queryId());
+            claim.setLong(2, currentToken);
+            claim.setString(3, intent.commitFingerprint());
+            claim.setString(4, intent.writeMode());
+            claim.setLong(5, intent.baseSnapshotId());
+            if (claim.executeUpdate() != 1) {
+                throw new IllegalStateException("Ordinary source reservation lost its original pending write intent");
             }
         }
     }
@@ -600,6 +772,65 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             statement.setBytes(6, publication.manifestSha256());
             if (statement.executeUpdate() != 1) {
                 throw new IllegalStateException("Source publication conflicts with intent");
+            }
+        }
+    }
+
+    /** The verified empty SDK metadata pointer and original CREATE receipt become visible in one transaction. */
+    public static void commitOriginalCreate(Connection connection, WriteCommitEntry intent) throws SQLException {
+        requireOriginalCreate(intent);
+        if (connection.getAutoCommit()) throw new IllegalArgumentException("Original CREATE must join its owner");
+        try (var statement = connection.prepareStatement("""
+                UPDATE write_commit_journal SET state='COMMITTED',publication_started=TRUE
+                 WHERE query_id=? AND commit_fingerprint=? AND write_mode='CREATE_TABLE' AND base_snapshot_id=-1
+                   AND state='PENDING' AND published_version IS NULL AND manifest_sha256 IS NULL
+                   AND copy_claim_key IS NULL AND cdc_stream_id IS NULL
+                """)) {
+            statement.setString(1, intent.queryId());
+            statement.setString(2, intent.commitFingerprint());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Original CREATE completion conflicts with its exact intent");
+            }
+        }
+    }
+
+    /** Complete an already proved original empty CDC range on the same fenced catalog transaction. */
+    public static void commitOriginalCdcNoChange(Connection connection, WriteCommitEntry intent) throws SQLException {
+        if (connection.getAutoCommit() || intent.cdcSource() == null || intent.cdcSource().ranges().size() != 1
+                || intent.cdcSource().physicalSource().isEmpty() || intent.copyFile() != null
+                || !java.util.List.of("INSERT", "MERGE").contains(intent.writeMode()) || intent.baseSnapshotId() <= 0) {
+            throw new IllegalArgumentException("Original empty CDC completion requires its exact fenced range");
+        }
+        try (var statement = connection.prepareStatement("""
+                UPDATE write_commit_journal SET state='COMMITTED'
+                WHERE query_id=? AND commit_fingerprint=? AND state IN ('PENDING','COMMITTED')
+                  AND NOT publication_started AND published_version IS NULL AND manifest_sha256 IS NULL
+                """)) {
+            statement.setString(1, intent.queryId());
+            statement.setString(2, intent.commitFingerprint());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Original empty CDC completion conflicts with its journal");
+            }
+        }
+    }
+
+    /** Complete an already proved original zero-row APPEND on the same fenced catalog transaction. */
+    public static void commitOriginalAppendNoChange(Connection connection, WriteCommitEntry intent)
+            throws SQLException {
+        if (connection.getAutoCommit() || intent.cdcSource() != null || intent.copyFile() != null
+                || !"INSERT".equals(intent.writeMode()) || intent.baseSnapshotId() < -1
+                || intent.fragments().isEmpty()) {
+            throw new IllegalArgumentException("Original empty APPEND requires its exact fenced ordinary intent");
+        }
+        try (var statement = connection.prepareStatement("""
+                UPDATE write_commit_journal SET state='COMMITTED'
+                WHERE query_id=? AND commit_fingerprint=? AND state IN ('PENDING','COMMITTED')
+                  AND NOT publication_started AND published_version IS NULL AND manifest_sha256 IS NULL
+                """)) {
+            statement.setString(1, intent.queryId());
+            statement.setString(2, intent.commitFingerprint());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Original empty APPEND completion conflicts with its journal");
             }
         }
     }
@@ -678,15 +909,124 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     @Override
     public Optional<CdcWriteCheckpoint> findCdcCheckpoint(String tenantId, String streamId, String sourceEpoch) {
+        return checkpoint(tenantId, streamId, sourceEpoch, CDC_RECEIPTS + CHECKPOINT_ORDER);
+    }
+
+    @Override
+    public Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(
+            String tenantId, String streamId, String sourceEpoch) {
+        return checkpoint(tenantId, streamId, sourceEpoch,
+                CDC_RECEIPTS + "AND state = 'COMMITTED' AND cdc_commit_ordinal IS NOT NULL " + CHECKPOINT_ORDER);
+    }
+
+    @Override
+    public Optional<CdcEventProgress> committedCdcEventProgress(String tenantId, String streamId, String sourceEpoch) {
         try (var connection = dataSource.getConnection();
-                var statement = connection.prepareStatement(SELECT_CDC_CHECKPOINT)) {
+                var statement = connection.prepareStatement(CDC_EVENT_PROGRESS)) {
+            bindEventHead(statement, tenantId, streamId, sourceEpoch);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next() || rows.getObject("published_version") == null) return Optional.empty();
+                long source = rows.getLong("base_snapshot_id");
+                long committed = rows.getLong("realtime_merge_rows");
+                long stages = rows.getLong("realtime_merge_stages");
+                long bytes = rows.getLong("realtime_merge_bytes");
+                long base = rows.getLong("published_version");
+                long baseRows = rows.getLong("row_count");
+                return Optional.of(new CdcEventProgress(readHistoryFromFirst(rows), source,
+                        committed, stages, bytes, base, baseRows));
+            }
+        } catch (SQLException failure) {
+            throw new JournalWriteException("Cannot resolve the committed event progress", failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    private static void bindEventHead(PreparedStatement statement, String tenantId, String streamId,
+            String sourceEpoch) throws SQLException {
+        statement.setString(1, tenantId);
+        statement.setString(2, streamId);
+        statement.setString(3, sourceEpoch);
+        statement.setInt(4, MAX_CDC_HISTORY_BATCHES + 1);
+    }
+
+    @Override
+    public List<CdcWriteCheckpoint> committedCdcEventHead(String tenantId, String streamId, String sourceEpoch) {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(CDC_EVENT_HEAD)) {
+            bindEventHead(statement, tenantId, streamId, sourceEpoch);
+            return readHistory(statement);
+        } catch (SQLException failure) {
+            throw new JournalWriteException("Cannot resolve the committed event head", failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    @Override
+    public List<CdcWriteCheckpoint> committedCdcRange(String tenantId, String streamId, String sourceEpoch,
+            Optional<String> firstExecutionId, String lastExecutionId) {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(CDC_HISTORY)) {
+            statement.setString(1, tenantId);
+            statement.setString(2, streamId);
+            statement.setString(3, sourceEpoch);
+            statement.setString(4, firstExecutionId.orElse(null));
+            statement.setString(5, firstExecutionId.orElse(null));
+            statement.setString(6, lastExecutionId);
+            statement.setInt(7, MAX_CDC_HISTORY_BATCHES + 1);
+            return readHistory(statement);
+        } catch (SQLException failure) {
+            throw new JournalWriteException("Cannot resolve the committed CDC history range", failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    private static List<CdcWriteCheckpoint> readHistory(java.sql.PreparedStatement statement) throws SQLException {
+        try (var rows = statement.executeQuery()) {
+            return rows.next() ? readHistoryFromFirst(rows) : List.of();
+        }
+    }
+
+    private static List<CdcWriteCheckpoint> readHistoryFromFirst(ResultSet rows) throws SQLException {
+        var result = new ArrayList<CdcWriteCheckpoint>();
+        String previousData = null;
+        String base = null;
+        do {
+            if (result.size() == MAX_CDC_HISTORY_BATCHES) {
+                throw new IllegalArgumentException("CDC history range exceeds its batch bound");
+            }
+            var checkpoint = readCheckpoint(rows);
+            // An explicit interval may start mid-prefix. Every later data receipt must
+            // extend the same accepted publication, even across control-only commits.
+            if ("CDC_EVENT_APPEND".equals(rows.getString("write_mode")) && !checkpoint.provenEmptyEvents()) {
+                String current = rows.getString("realtime_merge_base");
+                long decoded = checkpoint.cdcSource().eventTimeEvidence().orElseThrow().ranges().stream()
+                        .mapToLong(range -> range.decodedEnvelopes()).reduce(0L, Math::addExact);
+                if (current == null || rows.getLong("realtime_merge_rows") != decoded
+                        || previousData != null && (!current.equals(base)
+                        || !previousData.equals(rows.getString("realtime_merge_predecessor")))) {
+                    throw new IllegalStateException(
+                            "Retained event interval has no complete original merge prefix");
+                }
+                previousData = checkpoint.commitFingerprint();
+                base = current;
+            }
+            result.add(checkpoint);
+        } while (rows.next());
+        return List.copyOf(result);
+    }
+
+    private static CdcWriteCheckpoint readCheckpoint(ResultSet row) throws SQLException {
+        return new CdcWriteCheckpoint(row.getString("query_id"), row.getString("commit_fingerprint"),
+                WriteCommitState.valueOf(row.getString("state")), readCdcSource(row));
+    }
+
+    private Optional<CdcWriteCheckpoint> checkpoint(String tenantId, String streamId, String sourceEpoch,
+            String statementSql) {
+        try (var connection = dataSource.getConnection();
+                var statement = connection.prepareStatement(statementSql)) {
             statement.setString(1, tenantId);
             statement.setString(2, streamId);
             statement.setString(3, sourceEpoch);
             try (var result = statement.executeQuery()) {
-                return result.next() ? Optional.of(new CdcWriteCheckpoint(result.getString("query_id"),
-                        result.getString("commit_fingerprint"), WriteCommitState.valueOf(result.getString("state")),
-                        readCdcSource(result))) : Optional.empty();
+                return result.next() ? Optional.of(readCheckpoint(result)) : Optional.empty();
             }
         } catch (SQLException failure) {
             throw new JournalWriteException("Cannot resolve the durable CDC checkpoint", failure,
@@ -723,6 +1063,38 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             }
         } catch (SQLException failure) {
             throw new JournalWriteException("Cannot read deferred work acknowledgement", failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    private static boolean requireSynchronousWrite(WriteCommitEntry entry) {
+        boolean synchronous = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .requireCompletedSynchronousWriteIfPresent(entry.authorizationReceipt(), entry.queryId(),
+                        entry.fragments());
+        if (synchronous && (!"INSERT".equals(entry.writeMode()) || entry.copyFile() != null
+                || entry.cdcSource() != null)) {
+            throw new IllegalArgumentException("Synchronous generated write requires its original ordinary INSERT");
+        }
+        return synchronous;
+    }
+
+    @Override
+    public void acknowledgeSynchronousGeneratedWrite(String fingerprint) {
+        var entry = findByFingerprint(fingerprint).orElseThrow(() ->
+                new IllegalStateException("Synchronous acknowledgement needs its original committed intent"));
+        if (entry.state() != WriteCommitState.COMMITTED || !requireSynchronousWrite(entry)) {
+            throw new IllegalStateException("Synchronous acknowledgement needs a COMMITTED Native output proof");
+        }
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
+                "UPDATE write_commit_journal SET deferred_work_acknowledged=TRUE "
+                        + "WHERE commit_fingerprint=? AND state='COMMITTED' AND deferred_authorization_scope=?")) {
+            statement.setString(1, fingerprint);
+            statement.setBytes(2, entry.authorizationReceipt().authorizationScope());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Synchronous write receipt changed before its acknowledgement");
+            }
+        } catch (SQLException failure) {
+            throw new JournalWriteException("Cannot acknowledge synchronous generated write", failure,
                     JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
         }
     }
@@ -826,7 +1198,11 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 rs.getString("idempotency_key"),
                 rs.getString("tenant_id"),
                 rs.getString("principal"),
-                DeferredAuthorizationScopeCodec.decodeWriteReceipt(rs.getBytes("deferred_authorization_scope")),
+                OriginalCreateAuthorizationReceiptCodec.MODE.equals(rs.getString("write_mode"))
+                        ? OriginalCreateAuthorizationReceiptCodec.decode(rs.getBytes("deferred_authorization_scope"))
+                                .receipt()
+                        : DeferredAuthorizationScopeCodec.decodeWriteReceipt(
+                                rs.getBytes("deferred_authorization_scope")),
                 rs.getLong("base_snapshot_id"),
                 rs.getBytes("write_output_binding"),
                 rs.getString("commit_fingerprint"),

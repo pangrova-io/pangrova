@@ -1,0 +1,94 @@
+-- The ordinary APPEND cohort remains in its original V191/V192 publication and exact
+-- inherited membership. Other provider routes and physical state transitions are unchanged.
+ALTER TABLE managed_source_publications
+    DROP CONSTRAINT managed_source_exact_route_shape,
+    ADD CONSTRAINT managed_source_exact_route_shape CHECK (
+        exact_revision_scope_sha256 IS NULL OR (
+            exact_revision_scope_sha256 ~ '^[0-9a-f]{64}$' AND
+            (dataset_uri LIKE 's3://%' OR
+             (dataset_uri LIKE 'oss://%' AND exact_receipt_protocol=3
+              AND published_version=base_version+1
+              AND ((base_version=0 AND inherited_membership IS NULL)
+                   OR (base_version>0 AND inherited_membership IS NOT NULL))))));
+
+-- Transaction names retain the exact original fingerprint UUID and accepted base version.
+CREATE OR REPLACE FUNCTION ordinary_final_transaction_relative(fingerprint TEXT) RETURNS TEXT
+LANGUAGE sql STABLE STRICT AS $$
+    SELECT '_transactions/'||p.base_version::text||'-'||substr($1,1,8)||'-'||substr($1,9,4)||
+        '-4'||substr($1,14,3)||'-'||
+        to_hex((get_byte(decode($1,'hex'),8)&63)|128)||substr($1,19,2)||
+        '-'||substr($1,21,12)||'.txn'
+    FROM managed_source_publications p WHERE p.fingerprint=$1
+$$;
+
+CREATE OR REPLACE FUNCTION require_current_ordinary_final_owner(owner_fingerprint TEXT)
+RETURNS managed_source_publications LANGUAGE plpgsql AS $$
+DECLARE original managed_source_publications%ROWTYPE;
+BEGIN
+    SELECT p.* INTO original FROM managed_source_publications p
+      JOIN managed_source_exact_closure_intents ci ON ci.fingerprint=p.fingerprint
+      JOIN write_commit_journal w ON w.query_id=p.execution_id AND w.commit_fingerprint=p.fingerprint
+      JOIN execution_anchor x ON x.execution_id=p.execution_id
+      JOIN managed_source_heads h ON h.catalog_name=p.catalog_name AND h.catalog_incarnation=p.catalog_incarnation
+          AND h.tenant_id=p.tenant_id AND h.schema_name=p.schema_name AND h.table_name=p.table_name
+      JOIN table_control_registry z ON z.catalog_name=p.catalog_name AND z.catalog_incarnation_id=p.catalog_incarnation
+          AND z.catalog_revision=p.catalog_revision AND z.schema_name=p.schema_name AND z.table_name=p.table_name
+      JOIN table_control_name_reservation n ON n.table_id=z.table_id
+      JOIN catalog_definitions d ON d.name=p.catalog_name AND d.incarnation_id=p.catalog_incarnation
+          AND d.revision=p.catalog_revision
+      WHERE p.fingerprint=owner_fingerprint AND p.state IN ('PREPARING','PREPARED')
+        AND p.published_version=p.base_version+1
+        AND ((p.base_version=0 AND p.inherited_membership IS NULL)
+            OR (p.base_version>0 AND EXISTS (
+                SELECT 1 FROM managed_source_publications b
+                JOIN managed_source_exact_closure_seals bs ON bs.fingerprint=b.fingerprint
+                JOIN iceberg_object_owners bo ON bo.ordinary_publication_fingerprint=b.fingerprint
+                    AND bo.fingerprint=b.fingerprint
+                WHERE b.fingerprint=p.inherited_membership AND b.state='ACCEPTED'
+                  AND b.published_version=p.base_version AND b.published_version=b.base_version+1
+                  AND b.catalog_name=p.catalog_name AND b.catalog_incarnation=p.catalog_incarnation
+                  AND b.catalog_revision=p.catalog_revision AND b.tenant_id=p.tenant_id
+                  AND b.table_id=p.table_id AND b.dataset_uri=p.dataset_uri AND b.generation=p.generation
+                  AND b.schema_sha256=p.schema_sha256 AND b.exact_receipt_protocol=3
+                  AND b.exact_revision_scope_sha256=p.exact_revision_scope_sha256
+            )))
+        AND p.dataset_uri LIKE 'oss://%' AND p.exact_receipt_protocol=3
+        AND p.manifest_relative_path='_pangrova/prepared/'||p.fingerprint||'.manifest'
+        AND ci.base_membership IS NOT DISTINCT FROM p.inherited_membership AND ci.scope_sha256=p.exact_revision_scope_sha256
+        AND h.table_id=p.table_id AND h.dataset_uri=p.dataset_uri AND h.generation=p.generation
+        AND h.revision=p.base_revision AND h.visible_version=p.base_version AND h.schema_sha256=p.schema_sha256
+        AND z.state='ACTIVE' AND z.ownership_mode='MANAGED' AND z.format='LANCE'
+        AND z.format_table_uuid=p.table_id AND z.format_location=p.dataset_uri
+        AND n.catalog_name=z.catalog_name AND n.schema_name=z.schema_name AND n.table_name=z.table_name
+        AND d.state='ACTIVE' AND d.provider='lance'
+        AND w.tenant_id=p.tenant_id AND w.catalog_name=p.catalog_name AND w.table_name=p.schema_name||'.'||p.table_name
+        AND w.base_snapshot_id=p.base_version AND w.write_mode='INSERT' AND w.state='PENDING' AND w.publication_started
+        AND w.published_version IS NULL AND w.owner_id=p.intent_owner_id
+        AND w.owner_incarnation=p.intent_owner_incarnation AND w.execution_fencing_token=p.intent_owner_token
+        AND x.expires_at>clock_timestamp() AND x.recovery_drain_state<>2
+        AND (x.fencing_token>w.execution_fencing_token OR
+            (x.fencing_token=w.execution_fencing_token AND x.owner_id=w.owner_id
+                AND x.owner_incarnation=w.owner_incarnation))
+        AND EXISTS (
+            SELECT 1 FROM iceberg_object_owners o
+            JOIN physical_write_issuance_inventory i ON i.event_id=o.worker_write_issuance_event
+            JOIN write_commit_reserved_objects data ON data.fingerprint=o.fingerprint
+                AND data.ordinary_slot_role='DATA' AND data.state='VERIFIED'
+            JOIN write_commit_reserved_objects txn ON txn.fingerprint=o.fingerprint
+                AND txn.ordinary_slot_role='TRANSACTION' AND txn.state='VERIFIED'
+            WHERE i.query_id=p.execution_id
+                AND (i.physical_write_allocation->>'baseSnapshotId')=p.base_version::text
+                AND o.worker_write_scope_sha256=p.exact_revision_scope_sha256
+                AND data.control_table_id=z.table_id AND txn.control_table_id=z.table_id
+                AND data.storage_scope=p.exact_revision_scope_sha256 AND txn.storage_scope=data.storage_scope
+                AND (i.retired OR EXISTS (
+                    SELECT 1 FROM task_state_journal t WHERE t.query_id=i.query_id AND t.task_id=i.task_id
+                        AND t.worker_id=i.worker_id AND t.coordinator_id=i.coordinator_id
+                        AND t.owner_incarnation=i.owner_incarnation AND t.owner_fencing_token=i.owner_fencing_token
+                        AND t.state='FINISHED' AND t.report_sequence>0)))
+        FOR SHARE OF p,ci,w,x,h,z,n,d;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Final ordinary metadata requires its original pending publication and terminal slots';
+    END IF;
+    RETURN original;
+END $$;

@@ -2,6 +2,7 @@ package org.pangrova.query.api.journal;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 
 import java.util.Arrays;
 import java.util.Objects;

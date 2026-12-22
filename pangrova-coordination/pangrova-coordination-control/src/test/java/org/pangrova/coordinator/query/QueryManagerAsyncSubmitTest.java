@@ -181,6 +181,153 @@ class QueryManagerAsyncSubmitTest {
     }
 
     @Test
+    void finishedDatasetTaskDoesNotPublishResultlessBeforeItsFlightAcknowledgement() throws Exception {
+        var endpoint = new ResultEndpoint("localhost", 9090, "training-page", "grpc");
+        var entered = new CountDownLatch(1);
+        var ack = new CompletableFuture<org.pangrova.query.lifecycle.QueryDispatchOutcome>();
+        String queryId = "native-dataset-page";
+        var pending = queryManager.submitAdmittedRead(queryId, "DATASET PHYSICAL PAGE", testSession(queryId),
+                (state, session) -> {
+                    state.tryTransition(QueryState.PLANNING);
+                    state.tryTransition(QueryState.SCHEDULING);
+                    state.markReadOnlyTaskExecution();
+                    state.requireStreamResultBeforeFinish();
+                    entered.countDown();
+                    return ack.thenApply(result -> {
+                        state.tryTransition(QueryState.RUNNING);
+                        return result;
+                    });
+                }).toCompletableFuture();
+        assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+        var state = queryManager.getStateMachine(queryId);
+        queryManager.onAllTasksFinished(queryId);
+        assertThat(pending).isNotDone();
+        assertThat(state.status().disposition()).isEqualTo(org.pangrova.common.enums.ResultDisposition.PENDING);
+        assertThat(state.getState()).isEqualTo(QueryState.SCHEDULING);
+
+        ack.complete(org.pangrova.query.lifecycle.QueryDispatchOutcome.stream(endpoint));
+        assertThat(pending.get(2, TimeUnit.SECONDS).resultEndpoint()).isEqualTo(endpoint);
+        assertThat(state.terminalStateReady().get(2, TimeUnit.SECONDS)).isEqualTo(QueryState.FINISHED);
+        assertThat(state.status().endpoint()).isEqualTo(endpoint);
+    }
+
+    @Test
+    void recoveredReadPublishesOnlyAfterCommitAndDoesNotFinishBeforeTheStream() {
+        var retry = recoveredRetry("recovered-stream");
+        var claim = recoveryClaim(retry.session().queryId());
+        var endpoint = new ResultEndpoint("localhost", 9090, "retained-partition", "grpc");
+        var remoteCleanup = new java.util.concurrent.atomic.AtomicInteger();
+        queryManager.setShuffleCleanupPending(grant -> {
+            throw new AssertionError("Recovered reads must not invoke the fresh Shuffle seal");
+        });
+        var outcome = new CompletableFuture<Void>();
+        var resultReady = new AtomicReference<java.util.function.Consumer<ResultEndpoint>>();
+        var adopted = queryManager.continueRecoveredRead(claim, retry, (state, commit, ready) -> {
+            assertThat(queryManager.getStateMachine(claim.executionId())).isNull();
+            commit.run();
+            assertThat(queryManager.getStateMachine(claim.executionId())).isSameAs(state);
+            resultReady.set(ready);
+            return outcome;
+        }, grant -> {
+            assertThat(grant).isEqualTo(claim);
+            assertThat(queryManager.getStateMachine(claim.executionId()).getState()).isEqualTo(QueryState.FINISHED);
+            remoteCleanup.incrementAndGet();
+            return true;
+        });
+        assertThat(adopted.toCompletableFuture().join()).isTrue();
+        assertThat(outcome).isNotDone();
+        var state = queryManager.getStateMachine(claim.executionId());
+        queryManager.onAllTasksFinished(claim.executionId());
+        assertThat(state.getState()).isEqualTo(QueryState.SCHEDULING);
+        assertThat(state.status().disposition()).isEqualTo(ResultDisposition.PENDING);
+        resultReady.get().accept(endpoint);
+        outcome.complete(null);
+        assertThat(state.getState()).isEqualTo(QueryState.FINISHED);
+        assertThat(state.status().endpoint()).isEqualTo(endpoint);
+        assertThat(remoteCleanup.get()).isOne();
+    }
+
+    @Test
+    void rejectedRecoveredReadNeverPublishesTheOriginalInTheLocalRegistry() {
+        var retry = recoveredRetry("uncommitted-stream");
+        var claim = recoveryClaim(retry.session().queryId());
+        var attempted = queryManager.continueRecoveredRead(claim, retry, (state, commit, ready) ->
+                CompletableFuture.failedFuture(new IllegalStateException("No durable issuance")), grant -> {
+                    throw new AssertionError("Unissued read cannot clean inherited resources");
+                });
+        assertThatThrownBy(() -> attempted.toCompletableFuture().join()).hasRootCauseMessage("No durable issuance");
+        assertThat(queryManager.getStateMachine(claim.executionId())).isNull();
+        assertThat(queryManager.getActiveQueryCount()).isZero();
+    }
+
+    @Test
+    void synchronousRecoveryLinkageFailureReleasesOnlyTheUnissuedLocalCandidate() {
+        var retry = recoveredRetry("unlinked-stream");
+        var claim = recoveryClaim(retry.session().queryId());
+        var linkage = new LinkageError("Fixture dispatch linkage");
+        var attempted = queryManager.continueRecoveredRead(claim, retry, (state, commit, ready) -> {
+            throw linkage;
+        }, grant -> {
+            throw new AssertionError("Unissued read cannot clean inherited resources");
+        });
+        assertThatThrownBy(() -> attempted.toCompletableFuture().join()).hasCause(linkage);
+        assertThat(queryManager.getStateMachine(claim.executionId())).isNull();
+        assertThat(queryManager.getActiveQueryCount()).isZero();
+
+        var retried = queryManager.continueRecoveredRead(claim, retry, (state, commit, ready) -> {
+            commit.run();
+            return CompletableFuture.completedFuture(null);
+        }, grant -> true);
+        assertThat(retried.toCompletableFuture().join()).isTrue();
+        assertThat(queryManager.getStateMachine(claim.executionId())).isNotNull();
+    }
+
+    private static QueryManager.OrdinaryQueryRetry recoveredRetry(String id) {
+        var identity = new org.pangrova.security.api.identity.UserIdentity("user", java.util.Set.of(),
+                java.util.Map.of(), java.time.Instant.EPOCH);
+        var request = new org.pangrova.query.api.journal.QueryAcceptanceRequest(
+                "user", "0".repeat(64), "1".repeat(64));
+        var accepted = org.pangrova.query.api.journal.QueryAcceptance.pending(request, id, 1000);
+        return new QueryManager.OrdinaryQueryRetry(accepted, request, "SELECT 1",
+                testSession(id).withUserIdentity(identity).withTenantId("tenant"));
+    }
+
+    private static org.pangrova.execution.api.ownership.ExecutionAnchor recoveryClaim(String queryId) {
+        var now = java.time.Instant.now();
+        return new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                queryId, "successor", "new", 2, now, now.plusSeconds(30));
+    }
+
+    @Test
+    void serverOwnedWriteUsesNormalQueryOwnerAndWriteReadiness() throws Exception {
+        var queryId = "original-input-write";
+        var joined = new CompletableFuture<org.pangrova.query.lifecycle.QueryDispatchOutcome>();
+        var owner = new AtomicReference<QueryStateMachine>();
+        var pending = queryManager.submitAdmittedWrite(queryId, "INSERT PRIVATE ORIGINAL INPUT", testSession(queryId),
+                (state, session) -> {
+                    assertThat(queryManager.getStateMachine(queryId)).isSameAs(state);
+                    assertThat(session.queryAuthority()).isPresent();
+                    assertThat(session.queryId()).isEqualTo(queryId);
+                    owner.set(state);
+                    state.tryTransition(QueryState.PLANNING);
+                    state.tryTransition(QueryState.SCHEDULING);
+                    state.tryTransition(QueryState.RUNNING);
+                    state.markWriteDispatchReady();
+                    return joined;
+                }).toCompletableFuture();
+        var submitted = pending.get(2, TimeUnit.SECONDS);
+        assertThat(submitted.queryId()).isEqualTo(queryId);
+        assertThat(submitted.resultDisposition()).isEqualTo(ResultDisposition.PENDING);
+        assertThat(executionStartedLatch.getCount()).isOne();
+        var state = owner.get();
+        state.markNoResult();
+        state.tryTransition(QueryState.FINISHING);
+        state.tryTransition(QueryState.FINISHED);
+        joined.complete(org.pangrova.query.lifecycle.QueryDispatchOutcome.none());
+        assertThat(queryManager.getQueryState(queryId)).contains(QueryState.FINISHED);
+    }
+
+    @Test
     void writeDispatchReturnsPendingBeforeLongCommit() throws Exception {
         CountDownLatch commit = new CountDownLatch(1);
         QueryDispatcher dispatcher = new SlowQueryDispatcher(new CountDownLatch(1), commit) {
@@ -483,7 +630,10 @@ class QueryManagerAsyncSubmitTest {
             assertThatThrownBy(() -> manager.submitQuery(queryId, "THIS IS NOT VALID SQL !!!",
                     new QuerySession(queryId, java.util.Map.of(),
                             new org.pangrova.security.api.identity.UserIdentity("test-user", java.util.Set.of("public"),
-                                    java.util.Map.of(), java.time.Instant.EPOCH), "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())))
+                                    java.util.Map.of(), java.time.Instant.EPOCH), "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                            new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                            java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                            java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())))
                     .isInstanceOf(org.pangrova.parser.api.exception.ParseException.class);
             assertThat(manager.getQueryState(queryId)).contains(QueryState.FAILED);
             assertThat(manager.getQueryError(queryId)).isPresent();
@@ -589,15 +739,15 @@ class QueryManagerAsyncSubmitTest {
     // ── Helpers ──
 
     private boolean awaitQueryTerminal(String queryId, long timeoutMs) throws Exception {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            var state = queryManager.getQueryState(queryId);
-            if (state.isPresent() && isTerminal(state.get())) {
-                return true;
-            }
-            Thread.sleep(20);
+        try {
+            org.awaitility.Awaitility.await().pollInterval(java.time.Duration.ofMillis(20))
+                    .atMost(java.time.Duration.ofMillis(timeoutMs))
+                    .until(() -> queryManager.getQueryState(queryId).map(QueryManagerAsyncSubmitTest::isTerminal)
+                            .orElse(false));
+            return true;
+        } catch (org.awaitility.core.ConditionTimeoutException timeout) {
+            return false;
         }
-        return false;
     }
 
     private static boolean isTerminal(QueryState state) {
@@ -607,7 +757,10 @@ class QueryManagerAsyncSubmitTest {
     }
 
     private static QuerySession testSession(String queryId) {
-        return new QuerySession(queryId, null, null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        return new QuerySession(queryId, null, null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     /**

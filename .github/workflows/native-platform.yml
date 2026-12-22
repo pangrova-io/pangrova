@@ -14,219 +14,60 @@ on:
 
 env:
   MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
-  NATIVE_LIB_DIR: ${{ github.workspace }}/pangrova-worker-native/build
+  NATIVE_LIB_DIR: ${{ github.workspace }}/pangrova-velox/build
 
 jobs:
-  # Hosted jobs have a six-hour lifetime. Build macOS prerequisites in
-  # two bounded jobs, then transfer only this run's verified build outputs
-  # to the existing Native test matrix. A cold cache must not consume the
-  # same job's compile/test budget.
-  macos-native-core:
-    name: macOS Native prerequisites
+  macos-s3-trust-evidence:
+    name: Observe macOS S3 fixture trust
+    if: ${{ !inputs.sdk-only && fromJSON(inputs.platform).name == 'osx-aarch_64' && github.event_name == 'pull_request' }}
     runs-on: ${{ fromJSON(inputs.platform).runner }}
-    if: fromJSON(inputs.platform).os == 'osx'
     permissions:
-      actions: read
       contents: read
-    outputs:
-      cached-sdk-run: ${{ steps.cached-sdk.outputs.run }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: ./.github/actions/setup-native-build
-      - uses: ./.github/actions/setup-macos-native-cache
-      - name: Find a compatible SDK from the default branch
-        id: cached-sdk
-        if: '!inputs.sdk-only'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PLATFORM: ${{ fromJSON(inputs.platform).name }}
-        run: |
-          key=$(bash .pangrova/scripts/macos-native-stage.sh cache-key sdk)
-          index="macos-sdk-index-$PLATFORM-$key"
-          runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
-            -f name="$index" -f per_page=30 \
-            --jq '.artifacts | sort_by(.created_at) | reverse | .[] |
-              select(.expired == false and .workflow_run.head_branch == "main" and
-                     .workflow_run.repository_id != null and
-                     .workflow_run.repository_id == .workflow_run.head_repository_id) |
-              .workflow_run.id')
-          for run in $runs; do
-            path=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
-              --jq 'select(.head_branch == "main" and (.event == "push" or .event == "schedule" or
-                     .event == "workflow_dispatch")) | .path')
-            case "$path" in
-              .github/workflows/ci.yml|.github/workflows/native-deps-baseline.yml) ;;
-              *) continue ;;
-            esac
-            archive=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
-              --jq ".artifacts[] | select(.expired == false and .name == \"macos-sdk-$PLATFORM\" and
-                       (.expires_at | fromdateiso8601) > (now + 86400)) | .id")
-            if [[ "$archive" =~ ^[0-9]+$ ]]; then
-              echo "run=$run" >> "$GITHUB_OUTPUT"
-              echo "SDK inputs and toolchain match the retained artifact from run $run."
-              exit 0
-            fi
-          done
-          echo "No compatible SDK is retained. Build the pinned dependencies on this runner."
+      - name: Record scoped trust observations (not SDK qualification)
+        run: python3 pangrova-velox/test-tools/oss-range-qualification/darwin_s3_trust_probe.py --observe
 
-      - name: Cache macOS prerequisite compiler results
-        if: steps.cached-sdk.outputs.run == ''
-        id: core-compiler-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/ccache
-          key: pangrova-macos-core-ccache-v1-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: |
-            pangrova-macos-core-ccache-v1-${{ runner.arch }}-
-      - name: Cache macOS prerequisite source archives
-        if: steps.cached-sdk.outputs.run == ''
-        uses: actions/cache@v6
-        with:
-          path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
-      - name: Build canonical prerequisite packages
-        if: steps.cached-sdk.outputs.run == ''
-        uses: ./.github/actions/run-native-step
-        with:
-          log: macos-native-core
-          title: macOS Native prerequisite build failed
-          command: PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-worker-native/bin/setup-native-build-env.sh
-      - name: Save completed macOS prerequisite compiler results
-        if: steps.cached-sdk.outputs.run == '' && steps.core-compiler-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/ccache
-          key: ${{ steps.core-compiler-cache.outputs.cache-primary-key }}
-      - name: Package same-run prerequisite outputs
-        if: steps.cached-sdk.outputs.run == ''
-        env:
-          PANGROVA_MACOS_STAGE_ARCHIVES: ${{ inputs.sdk-only && '1' || '0' }}
-        run: bash .pangrova/scripts/macos-native-stage.sh pack core "$RUNNER_TEMP/macos-core"
-      - name: Upload macOS prerequisite outputs
-        if: steps.cached-sdk.outputs.run == ''
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-core-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/macos-core/
-          overwrite: true
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-
+  # A scheduled baseline builds the SDK on one runner; ordinary validation
+  # uses that same action inside the runner that actually compiles and tests.
   macos-native-sdk:
     name: macOS Native SDK
     runs-on: ${{ fromJSON(inputs.platform).runner }}
-    needs: macos-native-core
-    if: fromJSON(inputs.platform).os == 'osx' && needs.macos-native-core.outputs.cached-sdk-run == ''
+    if: inputs.sdk-only && fromJSON(inputs.platform).os == 'osx'
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: ./.github/actions/setup-native-build
       - uses: ./.github/actions/setup-macos-native-cache
-      - name: Download same-run prerequisite outputs
-        uses: actions/download-artifact@v4
+      - name: Prepare and retain the pinned Native SDK
+        uses: ./.github/actions/prepare-macos-native-sdk
         with:
-          name: macos-core-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/macos-core
-      - name: Verify and restore prerequisite outputs
-        run: bash .pangrova/scripts/macos-native-stage.sh restore core "$RUNNER_TEMP/macos-core"
-      - name: Cache macOS SDK compiler results
-        id: sdk-compiler-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/ccache
-          key: pangrova-macos-sdk-ccache-v1-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: |
-            pangrova-macos-sdk-ccache-v1-${{ runner.arch }}-
-      - name: Cache macOS dependency archives
-        if: '!inputs.sdk-only'
-        uses: actions/cache@v6
-        with:
-          path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
-      - name: Build Velox and Arrow Flight from verified prerequisites
-        uses: ./.github/actions/run-native-step
-        with:
-          log: macos-native-sdk
-          title: macOS Native SDK build failed
-          command: SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-worker-native/bin/setup-native-build-env.sh
-      - name: Save completed macOS SDK compiler results
-        if: steps.sdk-compiler-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/ccache
-          key: ${{ steps.sdk-compiler-cache.outputs.cache-primary-key }}
-      - name: Package the Native SDK
-        run: bash .pangrova/scripts/macos-native-stage.sh pack sdk "$RUNNER_TEMP/macos-sdk"
-      - name: Upload macOS Native SDK outputs
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-sdk-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/macos-sdk/
-          overwrite: true
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: ${{ github.ref == 'refs/heads/main' && 14 || 1 }}
-
-      - name: Record the reusable SDK input fingerprint
-        if: github.ref == 'refs/heads/main'
-        id: sdk-index
-        shell: bash
-        env:
-          PLATFORM: ${{ fromJSON(inputs.platform).name }}
-        run: |
-          key=$(shasum -a 256 "$RUNNER_TEMP/macos-sdk/cache-identity.txt" | cut -d' ' -f1)
-          echo "name=macos-sdk-index-$PLATFORM-$key" >> "$GITHUB_OUTPUT"
-
-      - name: Index the retained SDK for compatible runs
-        if: github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.sdk-index.outputs.name }}
-          path: ${{ runner.temp }}/macos-sdk/cache-identity.txt
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Package dependency baseline (macOS)
-        if: inputs.sdk-only
-        env:
-          PLATFORM: ${{ fromJSON(inputs.platform).name }}
-        run: |
-          if ! command -v zstd >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
-          fi
-          archive="$RUNNER_TEMP/native-deps-$PLATFORM.tar.zst"
-          tar --zstd -cf "$archive" -C "$HOME/.pangrova" \
-            native-deps velox/deps-install velox/archive-cache velox/_build/release/_deps
-          du -h "$archive"
-
-      - name: Upload dependency baseline artifact (macOS)
-        if: inputs.sdk-only
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-deps-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/native-deps-${{ fromJSON(inputs.platform).name }}.tar.zst
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+          platform: ${{ inputs.platform }}
+          sdk-only: 'true'
 
   native-build:
     name: Build and test
     runs-on: ${{ fromJSON(inputs.platform).runner }}
-    needs: [macos-native-core, macos-native-sdk]
-    if: >-
-      ${{ !cancelled() && !inputs.sdk-only && (fromJSON(inputs.platform).os == 'linux' ||
-      needs.macos-native-sdk.result == 'success' ||
-      (needs.macos-native-core.result == 'success' && needs.macos-native-core.outputs.cached-sdk-run != '')) }}
+    if: ${{ !cancelled() && !inputs.sdk-only }}
+    env:
+      CCACHE_COMPILERCHECK: content
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Native fixture JDK
         uses: actions/setup-java@v6
@@ -244,48 +85,43 @@ jobs:
 
       - name: Cache dependency archives
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        id: linux-archives-cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
+          key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
 
       - name: Cache native dependency prefixes
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        id: linux-prefix-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.pangrova/native-deps
             ~/.pangrova/velox/deps-install
-          key: pangrova-v1-deps-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-worker-native/patches/*') }}
+          key: pangrova-v1-deps-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-velox/patches/*') }}
 
       - name: Cache Velox build layer
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        id: linux-velox-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.pangrova/velox/_build/release/_deps
             ~/.pangrova/velox/_build/release/lib
             ~/.pangrova/velox/_build/release/CMakeCache.txt
-          key: pangrova-v1-velox-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt', 'pangrova-worker-native/patches/velox-*.patch', 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json') }}
+          key: pangrova-v1-velox-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', 'pangrova-velox/patches/velox-*.patch', 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json') }}
 
       - name: Cache compiler results
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        id: linux-compiler-cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
           key: pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-${{ github.sha }}
           restore-keys: |
             pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
-
-      - name: Restore macOS Native compiler results
-        if: runner.os == 'macOS'
-        id: macos-native-compiler-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/ccache
-          key: pangrova-macos-native-ccache-v1-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: |
-            pangrova-macos-native-ccache-v1-${{ runner.arch }}-
+            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-
 
       - name: Restore Linux dependency baseline image
         # Opt-in: set repository variable PANGROVA_NATIVE_DEPS_IMAGE=ghcr.
@@ -296,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          revision="$(tr -d '\n' < pangrova-worker-native/dependency-versions.txt | sha256sum | cut -c1-16)"
+          revision="$(tr -d '\n' < pangrova-velox/dependency-versions.txt | sha256sum | cut -c1-16)"
           image="ghcr.io/$owner/pangrova-native-deps:deps-${{ fromJSON(inputs.platform).name }}-$revision"
           if ! echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
             echo "::warning::cannot authenticate to ghcr.io; using caches only"
@@ -321,97 +157,76 @@ jobs:
         if: runner.os == 'macOS'
         uses: ./.github/actions/setup-macos-native-cache
 
-      - name: Download the selected Native SDK
+      - name: Prepare verified Native SDK on the test runner
         if: runner.os == 'macOS'
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/prepare-macos-native-sdk
         with:
-          name: macos-sdk-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/macos-sdk
-          github-token: ${{ needs.macos-native-core.outputs.cached-sdk-run != '' && github.token || '' }}
-          run-id: ${{ needs.macos-native-core.outputs.cached-sdk-run || github.run_id }}
-          digest-mismatch: error
+          platform: ${{ inputs.platform }}
+          sdk-only: 'false'
 
-      - name: Verify and restore the Native SDK
+      - name: Restore macOS Native compiler results
         if: runner.os == 'macOS'
-        shell: bash
-        env:
-          CACHED_SDK_RUN: ${{ needs.macos-native-core.outputs.cached-sdk-run }}
-        run: |
-          if [[ -n "$CACHED_SDK_RUN" ]]; then
-            bash .pangrova/scripts/macos-native-stage.sh restore-cached sdk "$RUNNER_TEMP/macos-sdk"
-          else
-            bash .pangrova/scripts/macos-native-stage.sh restore sdk "$RUNNER_TEMP/macos-sdk"
-          fi
+        id: macos-native-compiler-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: pangrova-macos-native-ccache-v1-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            pangrova-macos-native-ccache-v1-${{ runner.arch }}-
 
       - name: Setup native build environment
-        run: |
-          set -o pipefail
-          report_failure() {
-            local log="$1" title="$2" escaped
-            {
-              printf '### %s\n```text\n' "$title"
-              df -h /
-              uname -a
-              free -m 2>/dev/null || vm_stat
-              tail -n 160 "$log"
-              printf '```\n'
-            } >> "$GITHUB_STEP_SUMMARY"
-            # Logs need admin, and GitHub caps annotations per step. Escape the
-            # entire tail into one annotation so the actual error stays visible.
-            escaped="$({ df -h /; uname -a; free -m 2>/dev/null || vm_stat; \
-              printf '%s\n' '--- last command lines ---'; tail -n 25 "$log"; \
-              printf '%s\n' '--- error diagnostics ---'; \
-              grep -E -i 'error:|fatal error|CMake Error|undefined reference|ld: |cannot find|No space left|Killed|ninja: build stopped|command not found|Failed to|FAILED:' "$log" \
-                | tail -n 80 || true; } \
-              | sed -e 's/%/%25/g' -e 's/\r/%0D/g' \
-              | awk 'length {printf "%s%%0A", $0}')"
-            printf '::error::%s\n' "${escaped:0:60000}"
-          }
-          # The macOS SDK job built and verified these exact outputs.
-          # Linux retains its existing bootstrap. Do not skip any Native tests.
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            export SKIP_DEPS=1 SKIP_VELOX=1
-          fi
-          if ! bash -x ./pangrova-worker-native/bin/setup-native-build-env.sh 2>&1 \
-              | tee "$RUNNER_TEMP/native-setup.log"; then
-            report_failure "$RUNNER_TEMP/native-setup.log" "Native setup failed"
-            exit 1
-          fi
+        id: native-setup
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-setup
+          title: Native setup failed
+          command: |
+            # macOS already verified both outputs on this runner.
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              export SKIP_DEPS=1 SKIP_VELOX=1
+            fi
+            bash -x ./pangrova-velox/bin/setup-native-build-env.sh
+
+      # Only save validated prerequisites, independently of downstream qualification.
+      - name: Save Linux dependency archives
+        if: success() && runner.os == 'Linux' && steps.native-setup.outcome == 'success' && steps.linux-archives-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.pangrova/velox/archive-cache
+          key: ${{ steps.linux-archives-cache.outputs.cache-primary-key }}
+
+      - name: Save Linux native dependency prefixes
+        if: success() && runner.os == 'Linux' && steps.native-setup.outcome == 'success' && steps.linux-prefix-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.pangrova/native-deps
+            ~/.pangrova/velox/deps-install
+          key: ${{ steps.linux-prefix-cache.outputs.cache-primary-key }}
+
+      - name: Save Linux Velox build layer
+        if: success() && runner.os == 'Linux' && steps.native-setup.outcome == 'success' && steps.linux-velox-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.pangrova/velox/_build/release/_deps
+            ~/.pangrova/velox/_build/release/lib
+            ~/.pangrova/velox/_build/release/CMakeCache.txt
+          key: ${{ steps.linux-velox-cache.outputs.cache-primary-key }}
 
       - name: Build required Lance C FFI
-        run: |
-          set -o pipefail
-          report_failure() {
-            local log="$1" title="$2" escaped
-            {
-              printf '### %s\n```text\n' "$title"
-              df -h /
-              uname -a
-              free -m 2>/dev/null || vm_stat
-              tail -n 160 "$log"
-              printf '```\n'
-            } >> "$GITHUB_STEP_SUMMARY"
-            escaped="$({ df -h /; uname -a; free -m 2>/dev/null || vm_stat; \
-              printf '%s\n' '--- last command lines ---'; tail -n 25 "$log"; \
-              printf '%s\n' '--- error diagnostics ---'; \
-              grep -E -i 'error:|fatal error|CMake Error|undefined reference|ld: |cannot find|No space left|Killed|ninja: build stopped|command not found|Failed to|FAILED:' "$log" \
-                | tail -n 80 || true; } \
-              | sed -e 's/%/%25/g' -e 's/\r/%0D/g' \
-              | awk 'length {printf "%s%%0A", $0}')"
-            printf '::error::%s\n' "${escaped:0:60000}"
-          }
-          if ! bash -x ./pangrova-worker-native/bin/build-lance-ffi.sh 2>&1 \
-              | tee "$RUNNER_TEMP/native-lance.log"; then
-            report_failure "$RUNNER_TEMP/native-lance.log" "Lance FFI build failed"
-            exit 1
-          fi
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-lance
+          title: Lance FFI build failed
+          command: bash -x ./pangrova-lance/bin/build-lance-ffi.sh
 
       - name: CMake configure
         uses: ./.github/actions/run-native-step
         with:
           log: native-configure
           title: CMake configure failed
-          working-directory: pangrova-worker-native
+          working-directory: pangrova-velox
           command: |
             source ~/.pangrova/env.sh
             cmake --preset dev-release
@@ -423,7 +238,7 @@ jobs:
         with:
           log: native-oss-sdk
           title: Native OSS component qualification failed
-          working-directory: pangrova-worker-native
+          working-directory: pangrova-velox
           command: cmake --build build --target pangrova_oss_range_qualification
 
       - name: Seal actual Native OSS qualification artifacts
@@ -443,7 +258,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: native-oss-sdk-${{ fromJSON(inputs.platform).name }}
-          path: pangrova-worker-native/build/oss-range-qualification/artifact/
+          path: pangrova-velox/build/oss-range-qualification/artifact/
           if-no-files-found: error
           overwrite: true
           retention-days: 30
@@ -454,9 +269,25 @@ jobs:
         with:
           log: native-build
           title: Native CMake build failed
-          working-directory: pangrova-worker-native
+          working-directory: pangrova-velox
           command: |
             cmake --build build --target all
+
+      # Keep compiler results after a successful build even if qualification fails later.
+      # Cache content never replaces this run's catalogue, JNI or CTest gates.
+      - name: Save completed Linux Native compiler results
+        if: success() && runner.os == 'Linux' && steps.native-cmake-build.outcome == 'success' && steps.linux-compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.linux-compiler-cache.outputs.cache-primary-key }}
+
+      - name: Save completed macOS Native compiler results
+        if: success() && runner.os == 'macOS' && steps.native-cmake-build.outcome == 'success' && steps.macos-native-compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.macos-native-compiler-cache.outputs.cache-primary-key }}
 
       # Retain actual current-source catalogue bytes before any later comparison
       # can stop the job. This is evidence, not an automatic golden update.
@@ -471,7 +302,6 @@ jobs:
           capture="$RUNNER_TEMP/native-catalogue"
           mkdir "$capture"
           exporter="$NATIVE_LIB_DIR/pangrova_function_export"
-          "$exporter" --catalogue > "$capture/actual-native-catalogue.bin"
           python3 .pangrova/scripts/record-native-capability-capture.py \
             --kind function-catalogue --platform "$PLATFORM" \
             --inventory "$capture/actual-native-catalogue.bin" \
@@ -487,17 +317,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Save completed macOS Native compiler results
-        if: runner.os == 'macOS' && steps.macos-native-compiler-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/ccache
-          key: ${{ steps.macos-native-compiler-cache.outputs.cache-primary-key }}
-
       - name: Report native link inputs
         if: failure() && steps.native-cmake-build.outcome == 'failure'
         shell: bash
-        working-directory: pangrova-worker-native
+        working-directory: pangrova-velox
         env:
           NATIVE_LIBRARY: libpangrova_native.${{ fromJSON(inputs.platform).lib-ext }}
         run: |
@@ -505,15 +328,41 @@ jobs:
             ninja -C build -t commands "$NATIVE_LIBRARY" | tail -n 1
           fi
 
-      - name: Report compiler cache usage
-        run: ccache --show-stats || true
-        working-directory: pangrova-worker-native
-
       - name: Enforce native layout and JNI boundary
+        id: native-layout
         run: ./.pangrova/scripts/check-native-boundaries.sh
 
       - name: Verify JNI symbol symmetry
+        id: native-jni
         run: ./.pangrova/scripts/jni-symbol-symmetry.sh
+
+      - name: Compare the unmodified Native catalogue with the checkout contract
+        id: native-catalogue-compare
+        shell: bash
+        run: |
+          if java -cp "$(cat "$RUNNER_TEMP/native-java-fixture/classpath.txt")" \
+              org.pangrova.testing.testkit.function.ActualNativeCatalogue \
+              --ci-classify "$RUNNER_TEMP/native-catalogue/actual-native-catalogue.bin"; then
+            exit 0
+          else
+            status=$?
+          fi
+          if [[ "$status" == 42 ]]; then
+            echo 'catalogue-content-mismatch=true' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      - name: Diagnose a Native catalogue content mismatch
+        if: >-
+          failure() && !cancelled() && github.event_name == 'pull_request' &&
+          steps.native-cmake-build.outcome == 'success' && steps.native-catalogue-capture.outcome == 'success' &&
+          steps.native-layout.outcome == 'success' && steps.native-jni.outcome == 'success' &&
+          steps.native-catalogue-compare.outcome == 'failure' &&
+          steps.native-catalogue-compare.outputs.catalogue-content-mismatch == 'true'
+        timeout-minutes: 3
+        run: |
+          ctest --test-dir pangrova-velox/build --no-tests=error --output-on-failure --timeout 30 \
+            -R '^FunctionRegistryOwnedSnapshotTest[.](OverwritingLiveSimpleEntryKeepsTheAdmittedValueAndFactoryOwner|EqualPriorityDistinctSimpleOverloadsHaveOneStableLiveAndOwnedWinner)$'
 
       - name: Prepare Docker for macOS Native tests
         if: runner.os == 'macOS'
@@ -525,10 +374,56 @@ jobs:
         with:
           log: native-tests
           title: Native tests failed
-          working-directory: pangrova-worker-native
+          working-directory: pangrova-velox
           command: |
             python3 bin/run-native-tests.py --prepared-java "$RUNNER_TEMP/native-java-fixture" \
               -- --output-junit test-results.xml
+
+      - name: Report Native cache and phase evidence
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          LINUX_ARCHIVES: ${{ steps.linux-archives-cache.outputs.cache-hit }}
+          LINUX_PREFIX: ${{ steps.linux-prefix-cache.outputs.cache-hit }}
+          LINUX_VELOX: ${{ steps.linux-velox-cache.outputs.cache-hit }}
+          LINUX_COMPILER: ${{ steps.linux-compiler-cache.outputs.cache-hit }}
+          MACOS_COMPILER: ${{ steps.macos-native-compiler-cache.outputs.cache-hit }}
+          NATIVE_SETUP: ${{ steps.native-setup.outcome }}
+          NATIVE_BUILD: ${{ steps.native-cmake-build.outcome }}
+          NATIVE_CATALOGUE: ${{ steps.native-catalogue-compare.outcome }}
+          NATIVE_TESTS: ${{ steps.native-tests.outcome }}
+        run: |
+          cache_status() {
+            case "$1" in
+              true) printf 'exact hit' ;;
+              false) printf 'prefix match' ;;
+              *) printf 'no match' ;;
+            esac
+          }
+          {
+            echo '### Native cache and phase evidence'
+            echo '| Step | Result |'
+            echo '|---|---|'
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              printf '| Dependency archive cache | %s |\n' "$(cache_status "$LINUX_ARCHIVES")"
+              printf '| Dependency prefix cache | %s |\n' "$(cache_status "$LINUX_PREFIX")"
+              printf '| Velox build cache | %s |\n' "$(cache_status "$LINUX_VELOX")"
+              printf '| Compiler cache | %s |\n' "$(cache_status "$LINUX_COMPILER")"
+            else
+              printf '| Compiler cache | %s |\n' "$(cache_status "$MACOS_COMPILER")"
+            fi
+            printf '| Native setup | %s |\n' "${NATIVE_SETUP:-not started}"
+            printf '| CMake build | %s |\n' "${NATIVE_BUILD:-not started}"
+            printf '| Native catalogue comparison | %s |\n' "${NATIVE_CATALOGUE:-not started}"
+            printf '| CTest | %s |\n' "${NATIVE_TESTS:-not started}"
+            echo
+            if command -v ccache >/dev/null && [[ -d "$HOME/.cache/ccache" ]]; then
+              echo 'Compiler cache counters (may include restored history):'
+              echo '~~~text'
+              ccache --show-stats || true
+              echo '~~~'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload native test results
         if: always()
@@ -536,21 +431,21 @@ jobs:
         with:
           name: native-test-results-${{ fromJSON(inputs.platform).name }}
           path: |
-            pangrova-worker-native/build/test-results.xml
-            pangrova-worker-native/build/Testing/LanceFixture/*/*.log
+            pangrova-velox/build/test-results.xml
+            pangrova-velox/build/Testing/LanceFixture/*/*.log
             ${{ runner.temp }}/native-java-fixture/java-build.log
           retention-days: 7
 
       - name: Verify successful Native tests emitted their report
         if: ${{ !cancelled() && steps.native-tests.outcome == 'success' }}
-        run: test -s pangrova-worker-native/build/test-results.xml
+        run: test -s pangrova-velox/build/test-results.xml
 
       - name: Publish native test report
-        if: ${{ !cancelled() && hashFiles('pangrova-worker-native/build/test-results.xml') != '' }}
+        if: ${{ !cancelled() && hashFiles('pangrova-velox/build/test-results.xml') != '' }}
         uses: dorny/test-reporter@v3
         with:
           name: Native Tests (${{ fromJSON(inputs.platform).name }})
-          path: pangrova-worker-native/build/test-results.xml
+          path: pangrova-velox/build/test-results.xml
           reporter: java-junit
           only-summary: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
           fail-on-error: true
@@ -559,14 +454,14 @@ jobs:
         run: |
           ls -la build/libpangrova_native.${{ fromJSON(inputs.platform).lib-ext }}
           echo "Native library built successfully"
-        working-directory: pangrova-worker-native
+        working-directory: pangrova-velox
 
       # Stage and build classifier JAR for downstream java-build job
       - name: Stage native library for classifier JAR
         run: |
           RESOURCE_DIR=pangrova-worker/src/main/resources/META-INF/native/${{ fromJSON(inputs.platform).os }}/${{ fromJSON(inputs.platform).arch }}
           mkdir -p "${RESOURCE_DIR}"
-          cp pangrova-worker-native/build/libpangrova_native.${{ fromJSON(inputs.platform).lib-ext }} "${RESOURCE_DIR}/"
+          cp pangrova-velox/build/libpangrova_native.${{ fromJSON(inputs.platform).lib-ext }} "${RESOURCE_DIR}/"
 
       - name: Install classifier JAR to local repo
         run: |
@@ -582,7 +477,8 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: native-library-${{ fromJSON(inputs.platform).name }}
-          path: pangrova-worker-native/build/libpangrova_native.*
+          path: pangrova-velox/build/libpangrova_native.*
+          if-no-files-found: error
           retention-days: 1
 
       - name: Stage Java Native test runtime
@@ -607,7 +503,53 @@ jobs:
         with:
           name: native-bundle-${{ fromJSON(inputs.platform).classifier }}
           path: pangrova-native-bundle/target/pangrova-native-bundle-*-${{ fromJSON(inputs.platform).classifier }}.jar
+          if-no-files-found: error
           retention-days: 1
+
+      # The canonical build above remains unchanged. Link the already pinned
+      # official OSS SDK only into the isolated qualification variant after
+      # all canonical binaries and test reports are sealed.
+      - name: Build independently linked Native OSS qualification
+        if: fromJSON(inputs.platform).name == 'linux-x86_64'
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-oss-linked-qualification
+          title: Native OSS linked qualification failed
+          working-directory: pangrova-velox
+          command: |
+            source ~/.pangrova/env.sh
+            cmake --preset dev-release -DPANGROVA_LINK_OSS_READER=ON
+            cmake --build build --target pangrova_native
+
+      - name: Seal independently linked Native OSS qualification
+        if: fromJSON(inputs.platform).name == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/native-oss-linked"
+          mkdir "$stage"
+          cp "$NATIVE_LIB_DIR/libpangrova_native.so" "$NATIVE_LIB_DIR/CMakeCache.txt" "$stage/"
+          grep -Fx 'CMAKE_BUILD_TYPE:STRING=Release' "$stage/CMakeCache.txt"
+          grep -Fx 'PANGROVA_LINK_OSS_READER:BOOL=ON' "$stage/CMakeCache.txt"
+          printf '%s\n' "$GITHUB_SHA" > "$stage/source.commit"
+          sdk="$NATIVE_LIB_DIR/oss-range-qualification"
+          mapfile -t archives < <(find "$sdk" -type f -path '*/sdk-build-*/lib/libalibabacloud-oss-cpp-sdk.a')
+          test "${#archives[@]}" -eq 1
+          cmp "${archives[0]}" "$sdk/artifact/libalibabacloud-oss-cpp-sdk.a"
+          (cd "$sdk/artifact" && sha256sum -c SHA256SUMS)
+          cp "$sdk/artifact/SHA256SUMS" "$stage/official-sdk.sha256"
+          # libstdc++ may tag the std::string return type in the demangled name.
+          nm --defined-only -C "$stage/libpangrova_native.so" \
+            | grep -E 'pangrova::resource::OssProviderSession::putVersioned(\[abi:cxx11\])?\(' >/dev/null
+          (cd "$stage" && sha256sum libpangrova_native.so CMakeCache.txt source.commit official-sdk.sha256 > SHA256SUMS)
+
+      - name: Upload independently linked Native OSS qualification
+        if: fromJSON(inputs.platform).name == 'linux-x86_64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-oss-linked-qualification-linux-x86_64
+          path: ${{ runner.temp }}/native-oss-linked/
+          if-no-files-found: error
+          retention-days: 7
 
   native-validation:
     name: Require Native build and tests

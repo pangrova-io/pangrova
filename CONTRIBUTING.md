@@ -6,15 +6,17 @@ covered by the [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities usi
 
 ## Development setup
 
-Use JDK 17, Maven 3.9+, and Python 3.10+. Native builds require CMake, Ninja, a C++20 compiler and the
+Use JDK 17, Maven 3.9+, and Python 3.11+ for repository development and its
+verification scripts. This is separate from the Python client requirement
+(Python 3.10+). Native builds require CMake, Ninja, a C++20 compiler and the
 platform prerequisites reported by the native bootstrap. Docker is required for
 container tests; a matching native bundle is required for Worker query execution.
 
 ```bash
 git clone https://github.com/pangrova-io/pangrova.git
 cd pangrova
-./pangrova-worker-native/bin/setup-native-build-env.sh --check-tools
-./pangrova-worker-native/bin/build-native.sh
+./pangrova-velox/bin/setup-native-build-env.sh --check-tools
+./pangrova-velox/bin/build-native.sh
 mvn clean install -DskipTests
 ```
 
@@ -55,14 +57,21 @@ Never hand-edit generated protocol sources, disable tests, or hide failures with
 fallback behavior. Tests use real collaborators, small fakes, TestContainers and
 jqwik; mock frameworks are not used.
 
-Start with a focused check, then broaden according to the development rule:
+Batch related changes locally. Choose the relevant commands below at the
+appropriate stage. Use focused checks while coding, then run the required
+integration tests, E2E and smoke together on the combined candidate before
+the final commit. Push the verified batch together. See the
+[testing guide](docs/contributing/testing.md#4-test-selection-and-e2e).
 
 ```bash
-# Affected module and its prerequisites
+# Fast compile for a batch with upstream changes
+mvn -q -pl pangrova-coordination/pangrova-coordination-control -am test-compile
+
+# Module and prerequisite tests when selected for integration
 mvn -q -pl pangrova-coordination/pangrova-coordination-control -am test
 
 # Native tests after building and packaging the matching library
-python3 pangrova-worker-native/bin/run-native-tests.py
+python3 pangrova-velox/bin/run-native-tests.py
 
 # Website/docs changes
 cd website

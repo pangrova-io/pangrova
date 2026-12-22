@@ -31,7 +31,10 @@ import java.util.Objects;
 /**
  * Legacy explicit persistence access, retained for historical callers and records.
  * The storage server assembles only DataCatalogStores; no evaluation service is installed.
+ *
+ * @deprecated Historical explicit access only. Data callers use {@link DataCatalogStores}.
  */
+@Deprecated(forRemoval = false)
 public record AiInfrastructureStores(
         EvaluationStore evaluations,
         FeatureCatalogStore features,

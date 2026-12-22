@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -8,6 +9,7 @@ import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
@@ -35,6 +37,8 @@ final class IcebergRefOperations {
     static void createBranch(Table icebergTable, IcebergTableHandle handle, String branchName,
             org.pangrova.connector.api.metadata.BranchCreationOptions options) {
         java.util.Objects.requireNonNull(options, "options");
+        SnapshotPinTags.requireOrdinaryReference(branchName);
+        options.sourceTag().ifPresent(SnapshotPinTags::requireOrdinaryReference);
         long snapshot;
         if (options.sourceSnapshotId().isPresent()) {
             snapshot = options.sourceSnapshotId().getAsLong();
@@ -56,6 +60,7 @@ final class IcebergRefOperations {
 
     /** Drops an existing branch from the table. */
     static void dropBranch(Table icebergTable, IcebergTableHandle handle, String branchName) {
+        SnapshotPinTags.requireOrdinaryReference(branchName);
         icebergTable.manageSnapshots()
                 .removeBranch(branchName)
                 .commit();
@@ -71,7 +76,7 @@ final class IcebergRefOperations {
     static ConditionalBranchDropResult dropBranchIfSnapshotMatches(
             Catalog catalog, Table icebergTable, IcebergTableHandle handle,
             String branchName, long expectedSnapshotId) {
-        if (branchName == null || branchName.isBlank()
+        if (branchName == null || branchName.isBlank() || SnapshotPinTags.reservedReference(branchName)
                 || SnapshotRef.MAIN_BRANCH.equals(branchName) || expectedSnapshotId <= 0) {
             return ConditionalBranchDropResult.REF_CHANGED;
         }
@@ -136,13 +141,32 @@ final class IcebergRefOperations {
     static ConditionalBranchDropResult commitBranchRemoval(
             TableOperations operations, TableMetadata base, IcebergTableHandle handle,
             String branchName, long expectedSnapshotId) {
-        if (branchName == null || branchName.isBlank()
+        if (branchName == null || branchName.isBlank() || SnapshotPinTags.reservedReference(branchName)
                 || SnapshotRef.MAIN_BRANCH.equals(branchName) || expectedSnapshotId <= 0) {
             return ConditionalBranchDropResult.REF_CHANGED;
         }
         SnapshotRef ref = base.ref(branchName);
         if (ref == null || !ref.isBranch() || ref.snapshotId() != expectedSnapshotId) {
             return ConditionalBranchDropResult.REF_CHANGED;
+        }
+        // A matching head alone does not bind the table that was authorized or the TTL policy
+        // that selected this branch. A fresh base can name a replacement at the same snapshot.
+        if (handle.metadataFileLocation().isBlank() || handle.formatMetadataJson().isBlank()
+                || !handle.metadataFileLocation().equals(base.metadataFileLocation())
+                || !handle.tableLocation().equals(base.location())
+                || base.uuid() == null || !base.uuid().equals(TableMetadataParser.fromJson(
+                        handle.metadataFileLocation(), handle.formatMetadataJson()).uuid())) {
+            return ConditionalBranchDropResult.RETRYABLE_CONFLICT;
+        }
+        // The table TTL may be shorter than a branch's explicit RETAIN interval.
+        // Apply Iceberg's reference age to the head snapshot on this same checked base.
+        Long lifetimeMillis = ref.maxRefAgeMs();
+        if (lifetimeMillis != null) {
+            Snapshot head = base.snapshot(expectedSnapshotId);
+            if (head == null || lifetimeMillis <= 0) return ConditionalBranchDropResult.FAILED;
+            if (head.timestampMillis() >= System.currentTimeMillis() - lifetimeMillis) {
+                return ConditionalBranchDropResult.RETAINED;
+            }
         }
         TableMetadata updated = TableMetadata.buildFrom(base).removeRef(branchName).build();
         try {
@@ -163,6 +187,7 @@ final class IcebergRefOperations {
 
     /** Creates a tag at the table's current snapshot. */
     static void createTag(Table icebergTable, IcebergTableHandle handle, String tagName) {
+        SnapshotPinTags.requireOrdinaryReference(tagName);
         Snapshot current = requireCurrentSnapshot(icebergTable, handle, "tag", tagName);
         icebergTable.manageSnapshots()
                 .createTag(tagName, current.snapshotId())
@@ -173,6 +198,7 @@ final class IcebergRefOperations {
 
     /** Drops an existing tag from the table. */
     static void dropTag(Table icebergTable, IcebergTableHandle handle, String tagName) {
+        SnapshotPinTags.requireOrdinaryReference(tagName);
         icebergTable.manageSnapshots()
                 .removeTag(tagName)
                 .commit();

@@ -392,6 +392,11 @@
       "purpose": "Interactive SQL shell and script mode"
     },
     {
+      "path": "getting-started/clients/client-capability-matrix.md",
+      "audience": "application-developers",
+      "purpose": "Verified capability surface of the four clients, with a code anchor or an explicit unsupported cell for every entry"
+    },
+    {
       "path": "getting-started/clients/jdbc.md",
       "audience": "application-developers",
       "purpose": "JDBC driver, connection strings, and pooling"

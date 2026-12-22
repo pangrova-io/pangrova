@@ -71,11 +71,12 @@ final class E2eCurrentAuthority {
         roles.createRole(Role.of(SQL_ROLE));
         roles.grantRoleToUser(UserRoleAssignment.of(principal, SQL_ROLE));
         var grants = new JdbcGrantStore(dataSource);
-        if (grants.listGrantsForRoles(Set.of(SQL_ROLE)).isEmpty()) {
+        var existing = grants.listGrantsForRoles(Set.of(SQL_ROLE));
+        if (existing.stream().noneMatch(grant -> grant.privilege() == Privilege.ALL
+                && grant.coversTable("*", "*", "*"))) {
             grants.addGrant(PrivilegeGrant.of(SQL_ROLE, Privilege.ALL, "TABLE", "*", "*", "*", null));
         }
-        if (grants.listGrantsForRoles(Set.of(SQL_ROLE)).stream()
-                .noneMatch(grant -> grant.privilege() == Privilege.MANAGE_STORAGE_PROFILE
+        if (existing.stream().noneMatch(grant -> grant.privilege() == Privilege.MANAGE_STORAGE_PROFILE
                         && grant.coversStorageProfile("*"))) {
             grants.addGrant(PrivilegeGrant.of(SQL_ROLE, Privilege.MANAGE_STORAGE_PROFILE,
                     "STORAGE_PROFILE", "*", null, null, null));
@@ -96,6 +97,26 @@ final class E2eCurrentAuthority {
         var roles = roles(dataSource);
         roles.createRole(Role.of(MODEL_ADMIN_ROLE));
         roles.createRole(Role.of(MODEL_USAGE_ROLE));
+        var grants = new JdbcGrantStore(dataSource);
+        if (grants.listGrantsForRoles(Set.of(SQL_ROLE)).stream()
+                .noneMatch(grant -> grant.privilege() == Privilege.USAGE_MODEL
+                        && grant.coversModel("*"))) {
+            grants.addGrant(PrivilegeGrant.of(SQL_ROLE, Privilege.USAGE_MODEL, "MODEL", "*", null, null, null));
+        }
+        // The registry decides model authority from these grants alone, so provisioning the roles
+        // without them would leave the E2E user unable to register or invoke any model.
+        if (grants.listGrantsForRoles(Set.of(MODEL_ADMIN_ROLE)).stream()
+                .noneMatch(grant -> grant.privilege() == Privilege.MANAGE_MODEL
+                        && grant.coversModel("*"))) {
+            grants.addGrant(PrivilegeGrant.of(MODEL_ADMIN_ROLE, Privilege.MANAGE_MODEL, "MODEL", "*",
+                    null, null, null));
+        }
+        if (grants.listGrantsForRoles(Set.of(MODEL_USAGE_ROLE)).stream()
+                .noneMatch(grant -> grant.privilege() == Privilege.USAGE_MODEL
+                        && grant.coversModel("*"))) {
+            grants.addGrant(PrivilegeGrant.of(MODEL_USAGE_ROLE, Privilege.USAGE_MODEL, "MODEL", "*",
+                    null, null, null));
+        }
         roles.grantRoleToUser(UserRoleAssignment.of(principal, MODEL_ADMIN_ROLE));
         roles.grantRoleToUser(UserRoleAssignment.of(principal, MODEL_USAGE_ROLE));
     }
@@ -110,7 +131,8 @@ final class E2eCurrentAuthority {
     static GeneratedValueMaterializationCoordinator generatedValues(GeneratedServices services) {
         var submissions = ModelAuthorityFixtures.artifacts().generatedSubmissions(services.dataSource());
         var selector = new DefaultWorkerSelector(services.workers(), services.scheduler(),
-                null, configuredSpillBudget(1024L * 1024 * 1024), services.models());
+                null, configuredSpillBudget(1024L * 1024 * 1024), services.models(),
+                services.accessControl());
         var builds = new DurableGeneratedValueBuildService(services.builds(), submissions,
                 new SnapshotGenerationSplitPlanner(services.catalogs()), selector, services.artifactUri(), services.catalogs(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         return new GeneratedValueMaterializationCoordinator(services.catalogs(), builds,
@@ -126,5 +148,6 @@ final class E2eCurrentAuthority {
 
     record GeneratedServices(DataSource dataSource, CatalogRegistry catalogs, GenerationJobStore builds,
                              WriteCommitJournal journal, WorkerManager workers, TaskScheduler scheduler,
-                             EmbeddingModelRegistry models, String artifactUri) {}
+                             EmbeddingModelRegistry models, String artifactUri,
+                             AccessControl accessControl) {}
 }

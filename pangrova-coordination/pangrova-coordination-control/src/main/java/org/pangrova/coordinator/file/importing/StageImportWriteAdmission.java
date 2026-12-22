@@ -6,6 +6,7 @@ import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.parser.api.ast.InsertStatement;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
@@ -17,6 +18,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Stream;
 import java.util.stream.Collectors;
 
 /** Re-derives the exact admitted kernel SQL and FILE rows from durable V160/V165 evidence. */
@@ -24,9 +28,25 @@ public final class StageImportWriteAdmission {
     private final StageImportJobStore jobs;
     private final StageImportStore imports;
     private final StageImportJobService.Authority authority;
+    private final Optional<FrozenAdmission> frozen;
+
+    public record FrozenAdmission(ManagedFileCapabilityKeyring keys,
+            Function<FrozenStageNativeInput.Prepared, StageImportStore.FrozenNativeClaim> writer) {
+        public FrozenAdmission {
+            Objects.requireNonNull(keys);
+            Objects.requireNonNull(writer);
+        }
+    }
 
     public StageImportWriteAdmission(StageImportJobStore jobs, StageImportStore imports,
                                      StageImportJobService.Authority authority) {
+        this(jobs, imports, authority, Optional.empty());
+    }
+
+    /** Installs an independently qualified private placement resolver without changing governed admission. */
+    public StageImportWriteAdmission(StageImportJobStore jobs, StageImportStore imports,
+            StageImportJobService.Authority authority, Optional<FrozenAdmission> frozen) {
+        this.frozen = Objects.requireNonNull(frozen);
         this.jobs = Objects.requireNonNull(jobs);
         this.imports = Objects.requireNonNull(imports);
         this.authority = Objects.requireNonNull(authority);
@@ -38,7 +58,6 @@ public final class StageImportWriteAdmission {
         var permit = session.stageImportWrite().orElseThrow(StageImportWriteAdmission::denied);
         var job = jobs.owned(permit.importId(), permit.parentAnchor());
         var submission = job.submission();
-        if (submission.publicationMode() != StagePublicationMode.GOVERNED_CONTENT) throw denied();
         requireJob(job, session);
         var actor = authority.current(submission);
         if (actor == null || !submission.principal().equals(actor.principal()) || !actor.groups().isEmpty()) {
@@ -46,13 +65,29 @@ public final class StageImportWriteAdmission {
         }
         var manifest = job.manifest().orElseThrow();
         if (!permit.manifestSha256().equals(manifest.sha256())) throw denied();
+        if (submission.publicationMode() == StagePublicationMode.EXACT_VERSIONED) {
+            var installed = frozen.orElseThrow(StageImportWriteAdmission::denied);
+            var prepared = FrozenStageNativeInput.requireStarted(imports, manifest, actor, permit.parentAnchor(),
+                    installed.keys());
+            var claim = imports.observeFrozenNativeClaim(manifest.importId(), manifest.sha256(), actor,
+                    permit.parentAnchor()).orElseThrow(StageImportWriteAdmission::denied);
+            if (!claim.equals(installed.writer().apply(prepared))) throw denied();
+            var expected = prepared.nativePermit(claim);
+            requirePlan(permit, expected, prepared.binding(), prepared.rows(), session, originalSql, statement);
+            requireManagedColumn(metadata, prepared.binding().fileColumn(),
+                    prepared.rows().rows().stream().map(StageImportRows.FileRow::mimeType));
+            return;
+        }
+        if (submission.publicationMode() != StagePublicationMode.GOVERNED_CONTENT) throw denied();
         var state = imports.read(manifest.importId(), manifest.sha256(), actor, permit.parentAnchor());
         var binding = state.writeBinding().orElseThrow(StageImportWriteAdmission::denied);
         if (state.aborted() || state.published().isPresent()) throw denied();
         var plan = StageImportRows.plan(manifest, state.verified(), state.joinedSources(),
                 submission.destination().target());
-        requirePlan(permit, binding, manifest, plan, session, originalSql, statement);
-        requireManagedColumn(metadata, binding.fileColumn(), state);
+        var expected = permit(binding, manifest.importId(), manifest.sha256(), permit.parentAnchor());
+        requirePlan(permit, expected, binding, plan, session, originalSql, statement);
+        requireManagedColumn(metadata, binding.fileColumn(),
+                state.verified().stream().map(copy -> copy.receipt().mimeType()));
     }
 
     private static void requireJob(StageImportJobStore.Job job, QuerySession session) {
@@ -63,10 +98,10 @@ public final class StageImportWriteAdmission {
                 || !session.userIdentity().groups().isEmpty() || job.manifest().isEmpty()) throw denied();
     }
 
-    private static void requirePlan(StageImportWritePermit permit, StageImportStore.StageWriteIntent binding,
-            org.pangrova.file.api.importing.StageImportManifest manifest, StageImportRows.Plan plan,
-            QuerySession session, String originalSql, InsertStatement statement) {
-        if (!permit.equals(permit(binding, manifest.importId(), manifest.sha256(), permit.parentAnchor()))
+    private static void requirePlan(StageImportWritePermit permit, StageImportWritePermit expected,
+            StageImportStore.StageWriteIntent binding, StageImportRows.Plan plan, QuerySession session,
+            String originalSql, InsertStatement statement) {
+        if (!permit.equals(expected)
                 || !plan.childExecutionId().equals(session.queryId()) || !plan.sql().equals(originalSql)
                 || !plan.sqlSha256().equals(binding.sqlSha256())
                 || !plan.rowManifestSha256().equals(binding.rowManifestSha256())
@@ -85,7 +120,7 @@ public final class StageImportWriteAdmission {
     }
 
     private static void requireManagedColumn(ConnectorTableMetadata metadata, String column,
-                                             StageImportStore.State state) {
+                                             Stream<String> mimeTypes) {
         var properties = metadata.properties();
         try {
             if (!metadata.columns().contains(column) || !metadata.fileColumns().contains(
@@ -100,8 +135,8 @@ public final class StageImportWriteAdmission {
         var whitelist = Arrays.stream(allowed.split(",")).map(String::trim)
                 .map(value -> value.toLowerCase(Locale.ROOT)).filter(value -> !value.isBlank())
                 .collect(Collectors.toUnmodifiableSet());
-        if (!whitelist.isEmpty() && state.verified().stream().anyMatch(copy ->
-                !whitelist.contains(copy.receipt().mimeType().toLowerCase(Locale.ROOT)))) {
+        if (!whitelist.isEmpty()
+                && mimeTypes.anyMatch(mimeType -> !whitelist.contains(mimeType.toLowerCase(Locale.ROOT)))) {
             throw denied();
         }
     }

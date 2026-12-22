@@ -143,6 +143,83 @@ class PangrovaDriverConnectionPropertiesTest {
     }
 
     @Test
+    void connect_trustStoreWithoutTls_failsInsteadOfIgnoringTheStore() {
+        Properties info = new Properties();
+        info.setProperty("sslTrustStore", directory.resolve("unopened.jks").toString());
+        assertThatThrownBy(() -> new PangrovaDriver().connect(BASE_URL, info))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("require 'ssl=true'");
+    }
+
+    @Test
+    void connect_trustStoreWithSslFalse_failsInsteadOfConnectingInPlainText() {
+        Properties info = new Properties();
+        info.setProperty("ssl", "false");
+        info.setProperty("sslTrustStore", directory.resolve("unopened.jks").toString());
+        info.setProperty("sslTrustStorePassword", "changeit");
+        assertThatThrownBy(() -> new PangrovaDriver().connect(BASE_URL, info))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("require 'ssl=true'");
+    }
+
+    @Test
+    void connect_trustStorePasswordWithoutStore_failsClosed() {
+        Properties info = new Properties();
+        info.setProperty("ssl", "true");
+        info.setProperty("sslTrustStorePassword", "changeit");
+        assertThatThrownBy(() -> new PangrovaDriver().connect(BASE_URL, info))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("requires 'sslTrustStore'");
+    }
+
+    @Test
+    void connect_documentedPropertyUnderAnotherCase_failsInsteadOfBeingInactive() {
+        Properties tls = new Properties();
+        tls.setProperty("SSL", "true");
+        assertThatThrownBy(() -> new PangrovaDriver().connect(BASE_URL, tls))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("must be spelled 'ssl'");
+        Properties credential = new Properties();
+        credential.setProperty("Password", "hunter2");
+        assertThatThrownBy(() -> new PangrovaDriver().connect(BASE_URL, credential))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("must be spelled 'password'");
+    }
+
+    @Test
+    void connect_uppercaseUnknownSecurityProperty_failsClosed() {
+        Properties info = new Properties();
+        info.setProperty("SSLKeyStore", "/tmp/ignored");
+        assertThatThrownBy(() -> new PangrovaDriver().connect(BASE_URL, info))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("Unknown security property");
+    }
+
+    @Test
+    void connect_urlStatingOnePropertyTwice_failsClosed() {
+        assertThatThrownBy(() -> new PangrovaDriver().connect(BASE_URL + "?ssl=true&ssl=false", null))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("more than once");
+    }
+
+    @Test
+    void connect_urlPropertyWithoutAValue_failsClosed() {
+        assertThatThrownBy(() -> new PangrovaDriver().connect(BASE_URL + "?ssl", null))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("Malformed Pangrova JDBC URL property");
+    }
+
+    @Test
+    void connect_urlUserinfoAndNestedCatalogPath_failClosed() {
+        assertThatThrownBy(() -> new PangrovaDriver().connect("jdbc:pangrova://user@localhost:8080", null))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("must not embed userinfo");
+        assertThatThrownBy(() -> new PangrovaDriver().connect(BASE_URL + "/catalog/schema", null))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("one catalog name");
+    }
+
+    @Test
     void connect_unknownNonSecurityProperty_ignored() throws SQLException {
         Properties info = new Properties();
         info.setProperty("applicationName", "my-bi-tool");
@@ -171,14 +248,30 @@ class PangrovaDriverConnectionPropertiesTest {
     }
 
     @Test
-    void getPropertyInfo_prefillsCurrentValues() {
+    void getPropertyInfo_prefillsNonSecretValuesAndNeverEchoesSecrets() {
         PangrovaDriver driver = new PangrovaDriver();
         Properties info = new Properties();
         info.setProperty("token", "abc");
+        info.setProperty("password", "hunter2");
+        info.setProperty("sslTrustStorePassword", "changeit");
+        info.setProperty("resultTlsPrivateKey", "/etc/pangrova/result-key.pem");
+        info.setProperty("connectTimeoutMs", "1500");
         DriverPropertyInfo[] infos = driver.getPropertyInfo(BASE_URL, info);
-        DriverPropertyInfo tokenInfo = java.util.Arrays.stream(infos)
-                .filter(i -> i.name.equals("token"))
-                .findFirst().orElseThrow();
-        assertThat(tokenInfo.value).isEqualTo("abc");
+
+        assertThat(property(infos, "connectTimeoutMs").value).isEqualTo("1500");
+        for (String secret : java.util.List.of("token", "password", "sslTrustStorePassword", "resultTlsPrivateKey")) {
+            assertThat(property(infos, secret).value).as(secret + " must not be echoed").isNull();
+        }
+    }
+
+    @Test
+    void getPropertyInfo_neverEchoesSecretsTakenFromTheUrlQuery() {
+        PangrovaDriver driver = new PangrovaDriver();
+        DriverPropertyInfo[] infos = driver.getPropertyInfo(BASE_URL + "?token=url-secret", null);
+        assertThat(property(infos, "token").value).isNull();
+    }
+
+    private static DriverPropertyInfo property(DriverPropertyInfo[] infos, String name) {
+        return java.util.Arrays.stream(infos).filter(i -> i.name.equals(name)).findFirst().orElseThrow();
     }
 }

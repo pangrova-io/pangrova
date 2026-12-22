@@ -35,7 +35,7 @@ import org.slf4j.LoggerFactory;
  * ownership registry govern local concurrency; the lease backend governs the cluster.</p>
  */
 @ThreadSafe
-public class HighAvailabilityCoordinationService implements AutoCloseable {
+public class HighAvailabilityCoordinationService implements LocalExecutionOwnership, AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(HighAvailabilityCoordinationService.class);
     private static final MetricAttributes LOCAL_RETIREMENT = MetricAttributes.of("path", "local");
@@ -155,8 +155,16 @@ public class HighAvailabilityCoordinationService implements AutoCloseable {
             LOG.debug("event=leader_election_rejected candidate={}", coordinatorId);
             return false;
         }
+        // Reentrant acquisition preserves the old deadline, which can precede the first
+        // scheduled heartbeat after a restart. Confirm a full term on the backend clock
+        // before publishing leadership or activating any singleton work.
+        var grant = acquired.orElseThrow();
+        if (!leaseElection.tryRenew(coordinatorId, grant.epoch(), config.leaseTimeoutMs())) {
+            LOG.info("event=leader_grant_expired candidate={} epoch={}", coordinatorId, grant.epoch());
+            return false;
+        }
         try {
-            onLeaderAcquired(acquired.orElseThrow());
+            onLeaderAcquired(grant);
             return true;
         } catch (RuntimeException | Error failure) {
             // The grant is real even if publishing its role failed. Seal local leadership first.
@@ -254,7 +262,19 @@ public class HighAvailabilityCoordinationService implements AutoCloseable {
         if (authority != null && !authority.coordinatorId().equals(coordinatorId)) {
             return Optional.empty();
         }
-        return ownership.acquire(queryId, coordinatorId, requireLocalIncarnation(), tenantId, capacity);
+        return ownership.acquire(queryId, coordinatorId, requireLocalIncarnation(), tenantId, capacity, null);
+    }
+
+    /** Acquires a distinct read grant under the original tenant reservation, never through a cached grant. */
+    public Optional<ExecutionAnchorStore.QueryAcquisition> acquireQualityRead(
+            String queryId, String tenantId, ExecutionAnchor parent) {
+        Objects.requireNonNull(parent, "parent");
+        var authority = processAuthority;
+        if (authority == null || !authority.coordinatorId().equals(parent.ownerId())) {
+            return Optional.empty();
+        }
+        return ownership.acquire(queryId, authority.coordinatorId(), requireLocalIncarnation(), tenantId,
+                java.util.OptionalInt.empty(), parent);
     }
 
     /** Completes only a query fenced to this exact local process. */

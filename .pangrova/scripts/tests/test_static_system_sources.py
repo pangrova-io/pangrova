@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[3] / "deploy/docker/prepare-static-system-sources.sh"
 
 
+@unittest.skipUnless(shutil.which("dpkg-source"), "dpkg-source not available (Linux-only tool)")
 class StaticSystemSourcesTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

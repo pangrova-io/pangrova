@@ -18,7 +18,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -79,6 +81,9 @@ public final class JdbcStreamOffsetStore {
                 WITH ORDINALITY AS part(value,ordinal)
             WHERE receipt.commit_fingerprint=? AND receipt.tenant_id=? AND receipt.cdc_stream_id=?
                 AND receipt.cdc_source_epoch=? AND receipt.cdc_write AND receipt.state='COMMITTED'
+                AND (receipt.write_mode<>'CDC_EVENT_APPEND' OR realtime_event_terminal_cohort(
+                    receipt.query_id,receipt.commit_fingerprint,receipt.base_snapshot_id,
+                    receipt.cdc_event_time_evidence,NULL))
             ORDER BY part.ordinal
             FOR SHARE OF receipt
             """;
@@ -454,6 +459,48 @@ public final class JdbcStreamOffsetStore {
         statement.setArray(5, conn.createArrayOf("varchar", topics));
         statement.setArray(6, conn.createArrayOf("integer", partitions));
         statement.setArray(7, conn.createArrayOf("bigint", committed));
+    }
+
+    /**
+     * Advisory order for the next bounded publication. The stored timestamp changes only
+     * on initial positioning or an actual advancing committed acknowledgement. A replay
+     * that leaves offsets unchanged also leaves this order unchanged.
+     * The exact current stream revision is checked; these keys never supply offset authority.
+     */
+    public List<TopicPartitionOffset> partitionAdvanceOrder(StreamState expected) {
+        Objects.requireNonNull(expected, "expected stream");
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                lockCurrentCheckpoint(connection, expected);
+                var order = readPartitionAdvanceOrder(connection, expected.streamName());
+                connection.commit();
+                return List.copyOf(order);
+            } catch (SQLException | RuntimeException | Error failure) {
+                rollbackAfterFailure(connection, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new StreamingStoreException("Failed to read CDC scheduling order for stream="
+                    + expected.streamName(), failure);
+        }
+    }
+
+    private static List<TopicPartitionOffset> readPartitionAdvanceOrder(Connection connection, String streamName)
+            throws SQLException {
+        var order = new ArrayList<TopicPartitionOffset>();
+        try (var statement = connection.prepareStatement("""
+                SELECT topic, partition_id FROM ingestion_stream_offsets
+                WHERE stream_name=? ORDER BY updated_at,topic COLLATE "C",partition_id
+                """)) {
+            statement.setString(1, streamName);
+            try (var rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    order.add(new TopicPartitionOffset(rows.getString("topic"), rows.getInt("partition_id")));
+                }
+            }
+        }
+        return order;
     }
 
     /** Load the last durable next offsets, without advancing the checkpoint. */

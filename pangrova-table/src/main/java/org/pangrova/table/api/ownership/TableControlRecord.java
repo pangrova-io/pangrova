@@ -41,6 +41,7 @@ public record TableControlRecord(
         String versionToken,
         Instant versionObservedAt,
         String ownerPrincipal,
+        String observationTenant,
         Map<String, String> properties,
         String sourceSignature,
         Instant createdAt,
@@ -49,6 +50,9 @@ public record TableControlRecord(
         Instant lastMaintainedAt) {
 
     public TableControlRecord {
+        if (observationTenant != null && observationTenant.isBlank()) {
+            throw new IllegalArgumentException("An observation tenant must be nonblank");
+        }
         Objects.requireNonNull(tableId, "tableId");
         catalog = requireText(catalog, "catalog");
         schema = requireText(schema, "schema");
@@ -97,6 +101,7 @@ public record TableControlRecord(
                 .metadataRevision(metadataRevision)
                 .version(versionToken, versionObservedAt)
                 .ownerPrincipal(ownerPrincipal)
+                .observationTenant(observationTenant)
                 .properties(properties)
                 .sourceSignature(sourceSignature)
                 .createdAt(createdAt)
@@ -119,6 +124,7 @@ public record TableControlRecord(
     public boolean matchesRegistration(TableControlRecord current) {
         return current != null && tableId.equals(current.tableId())
                 && tableRef().equals(current.tableRef())
+                && Objects.equals(observationTenant, current.observationTenant())
                 && metadataRevision == current.metadataRevision() && state == current.state();
     }
 
@@ -149,6 +155,7 @@ public record TableControlRecord(
         private String versionToken;
         private Instant versionObservedAt;
         private String ownerPrincipal = "";
+        private String observationTenant;
         private Map<String, String> properties = Map.of();
         private String sourceSignature;
         private Instant createdAt;
@@ -220,6 +227,12 @@ public record TableControlRecord(
             return this;
         }
 
+        /** Bind the namespace supplied by the authenticated creation or adoption session. */
+        public Builder observationTenant(String value) {
+            this.observationTenant = value;
+            return this;
+        }
+
         public Builder ownerPrincipal(String value) {
             this.ownerPrincipal = value == null ? "" : value;
             return this;
@@ -260,7 +273,7 @@ public record TableControlRecord(
             return new TableControlRecord(
                     tableId, catalog, schema, table, format, formatTableUuid, formatLocation,
                     ownershipMode, state, provenance, catalogIncarnationId, catalogRevision,
-                    metadataRevision, versionToken, versionObservedAt, ownerPrincipal,
+                    metadataRevision, versionToken, versionObservedAt, ownerPrincipal, observationTenant,
                     properties, sourceSignature, createdAt, updatedAt, lastSyncedAt,
                     lastMaintainedAt);
         }

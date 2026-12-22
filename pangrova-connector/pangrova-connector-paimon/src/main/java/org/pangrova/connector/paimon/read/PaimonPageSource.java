@@ -13,6 +13,7 @@ import org.pangrova.batch.codec.ConnectorBinaryPageCodec;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
@@ -34,9 +35,10 @@ public final class PaimonPageSource implements ConnectorPageSource {
 
     private final RecordReader<InternalRow> reader;
     private final Closeable lease;
-    private final List<PaimonColumnHandle> projectedColumns;
-    private final RowType rowType;
-    private final Map<Integer, Integer> fieldIdToOrdinal;
+    private final int[] projectedOrdinals;
+    private final DataType[] projectedTypes;
+    private final List<String> columnNames;
+    private final PageOutputFormat preferredFormat;
     private final int batchSize;
     private RecordReader.RecordIterator<InternalRow> currentBatch;
     private boolean finished;
@@ -50,8 +52,8 @@ public final class PaimonPageSource implements ConnectorPageSource {
             Closeable lease) {
         this.reader = reader;
         this.lease = java.util.Objects.requireNonNull(lease, "lease");
-        this.projectedColumns = List.copyOf(projectedColumns);
-        this.rowType = rowType;
+        var columns = List.copyOf(projectedColumns);
+        this.columnNames = columns.stream().map(PaimonColumnHandle::name).toList();
         this.batchSize = batchSize > 0 ? batchSize : DEFAULT_BATCH_SIZE;
         this.finished = false;
         List<DataField> fields = rowType.getFields();
@@ -59,12 +61,21 @@ public final class PaimonPageSource implements ConnectorPageSource {
         for (int i = 0; i < fields.size(); i++) {
             ordinalMap.put(fields.get(i).id(), i);
         }
-        this.fieldIdToOrdinal = Map.copyOf(ordinalMap);
-        for (PaimonColumnHandle column : projectedColumns) {
-            if (!fieldIdToOrdinal.containsKey(column.fieldId())) {
+        this.projectedOrdinals = new int[columns.size()];
+        this.projectedTypes = new DataType[columns.size()];
+        for (int i = 0; i < columns.size(); i++) {
+            var column = columns.get(i);
+            Integer ordinal = ordinalMap.get(column.fieldId());
+            if (ordinal == null) {
                 throw new IllegalArgumentException("Field ID not found: " + column.fieldId());
             }
+            projectedOrdinals[i] = ordinal;
+            projectedTypes[i] = fields.get(ordinal).type();
         }
+        // Select the existing lossless JVM page representation before consuming any rows.
+        this.preferredFormat = !columnNames.isEmpty() && java.util.Arrays.stream(projectedTypes)
+                .map(PaimonRowExtractor::canonicalValueClass).allMatch(ConnectorBinaryPageCodec::supportsRawClass)
+                ? PageOutputFormat.NATIVE : PageOutputFormat.ROW;
     }
 
     @Override
@@ -77,20 +88,17 @@ public final class PaimonPageSource implements ConnectorPageSource {
             finished = true;
             return null;
         }
-        List<String> columnNames = projectedColumns.stream()
-                .map(PaimonColumnHandle::name)
-                .toList();
         return new Page(columnNames, rows);
     }
 
     @Override
     public PageOutputFormat preferredFormat() {
-        return PageOutputFormat.NATIVE;
+        return preferredFormat;
     }
 
     @Override
     public NativePage getNextNativePage() {
-        if (finished) {
+        if (finished || preferredFormat != PageOutputFormat.NATIVE) {
             return null;
         }
         List<TypedRow> rows = readBatch();
@@ -98,9 +106,6 @@ public final class PaimonPageSource implements ConnectorPageSource {
             finished = true;
             return null;
         }
-        List<String> columnNames = projectedColumns.stream()
-                .map(PaimonColumnHandle::name)
-                .toList();
         Page page = new Page(columnNames, rows);
         return ConnectorBinaryPageCodec.fromPage(page);
     }
@@ -166,14 +171,9 @@ public final class PaimonPageSource implements ConnectorPageSource {
 
     private TypedRow extractRow(InternalRow row) {
         TypedRow.Builder builder = TypedRow.builder();
-        List<DataField> fields = rowType.getFields();
-        for (PaimonColumnHandle col : projectedColumns) {
-            Integer ordinal = fieldIdToOrdinal.get(col.fieldId());
-            if (ordinal == null) {
-                throw new IllegalArgumentException("Field ID not found: " + col.fieldId());
-            }
-            builder.putRaw(col.name(),
-                    PaimonRowExtractor.getValue(row, ordinal, fields.get(ordinal).type()));
+        for (int i = 0; i < projectedOrdinals.length; i++) {
+            builder.put(columnNames.get(i),
+                    PaimonRowExtractor.getColumnValue(row, projectedOrdinals[i], projectedTypes[i]));
         }
         return builder.build();
     }

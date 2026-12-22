@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.api.metadata.DeleteFilter;
+import org.pangrova.connector.api.write.ExactValueCoercion;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -110,7 +111,7 @@ final class IcebergDeleteFilterTranslator {
             return coerceBigDecimal(bd, type);
         }
         if (value instanceof Number num) {
-            return coerceNumber(num, type);
+            return coerceNumber(num, type, column);
         }
         return value;
     }
@@ -128,12 +129,12 @@ final class IcebergDeleteFilterTranslator {
         return bd;
     }
 
-    private static Object coerceNumber(Number num, Type type) {
+    private static Object coerceNumber(Number num, Type type, String column) {
         return switch (type.typeId()) {
-            case DOUBLE -> num instanceof Double ? num : num.doubleValue();
-            case FLOAT -> num instanceof Float ? num : num.floatValue();
-            case LONG -> num instanceof Long ? num : num.longValue();
-            case INTEGER -> num instanceof Integer ? num : num.intValue();
+            case DOUBLE -> num instanceof Double ? num : ExactValueCoercion.toDouble(num, column);
+            case FLOAT -> num instanceof Float ? num : ExactValueCoercion.toFloat(num, column);
+            case LONG -> num instanceof Long ? num : ExactValueCoercion.toLong(num, column);
+            case INTEGER -> num instanceof Integer ? num : ExactValueCoercion.toInt(num, column);
             default -> num;
         };
     }

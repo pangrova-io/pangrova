@@ -1,0 +1,1 @@
+{"id":2,"database":"raw","table":"events","pkNames":["id"],"isDdl":false,"type":"UPDATE","es":1700000000000,"ts":1700000000001,"sql":null,"sqlType":{"region":12,"value":7,"id":8},"mysqlType":{"region":"varchar(16)","value":"float","id":"double"},"data":[{"region":"q","value":"9.0","id":"4.6116860184273879E18"}],"old":[{"value":"4.0","region":"x"}],"gtid":null}

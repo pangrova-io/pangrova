@@ -34,6 +34,17 @@ interface ShuffleLifecycleStore extends ShuffleCleanupStore, AutoCloseable {
     ReadAdmission openRead(String queryId, ExecutionOwnerIdentity owner, String shuffleId, int partitionId,
             long startSequence, ReadRange range, long readUntilMs, long drainMillis);
 
+    /** The provider path preserves the exact consumer attempt through acquisition and subsequent frame admission. */
+    default ReadAdmission openTaskRead(TaskAttemptId consumer, String shuffleId, int partitionId,
+            long startSequence, ReadRange range, long readUntilMs, long drainMillis) {
+        return openRead(consumer.getQueryOrJobId(), consumer.getExecutionOwner(),
+                shuffleId, partitionId, startSequence, range, readUntilMs, drainMillis);
+    }
+
+    default long grantTaskReadWindow(TaskAttemptId consumer, String shuffleId, long readUntilMs, UUID id) {
+        return grantReadWindow(consumer.getQueryOrJobId(), consumer.getExecutionOwner(), id);
+    }
+
     /** Renews frame and object-read admission under the exact live owner and pin. */
     long grantReadWindow(String queryId, ExecutionOwnerIdentity owner, UUID id);
 
@@ -61,15 +72,18 @@ interface ShuffleLifecycleStore extends ShuffleCleanupStore, AutoCloseable {
             ExecutionOwnerIdentity owner,
             long expiresAtMs);
 
-    /** Validates an exact task against the locked allocation and renews both durable expiries. */
-    void renewTaskAccess(String shuffleId, ExecutionOwnerIdentity owner, long expiresAtMs,
-            TaskAttemptId attempt, CapabilityOperation operation);
+    /** Ordinary data renewal or the bounded, read-only authorization for a reserved original result. */
+    long renewTaskAccess(String shuffleId, ExecutionOwnerIdentity owner, long expiresAtMs,
+            TaskAttemptId attempt, CapabilityOperation operation, boolean coordinatorPeer);
 
     Allocation register(RegisterCommand command);
 
     Optional<Allocation> findAllocation(String shuffleId);
 
     FinalizeResult finalizeShuffle(FinalizeCommand command);
+
+    /** Reads only exact original finalized metadata; it cannot transfer any allocation authority. */
+    FinalizeResult observeFinalized(ShuffleServiceModel.FinalizedObservation request);
 
     String beginManifestWrite(Allocation allocation, String objectKey, long recoveryDelayMs);
 

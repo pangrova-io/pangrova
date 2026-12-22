@@ -18,7 +18,8 @@ import java.util.Optional;
 import org.pangrova.execution.stage.intent.RerankIntent;
 import org.pangrova.execution.stage.intent.RetrievalGenerationIntent;
 import org.pangrova.execution.stage.intent.RetrievalMergeIntent;
-import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.planner.rerank.RerankerPlanNode;
@@ -41,11 +42,11 @@ public final class RetrievalIntentCollector {
     private static final double DEFAULT_BM25_K1 = 1.2;
     private static final double DEFAULT_BM25_B = 0.75;
 
-    private final WorkerManager workerManager;
+    private final WorkerSelector workerSelector;
 
-    /** Creates a collector using the active Worker inventory for exact reranker binding. */
-    public RetrievalIntentCollector(WorkerManager workerManager) {
-        this.workerManager = workerManager;
+    /** Binds rerankers through the placement authority that gates governed model usage. */
+    public RetrievalIntentCollector(WorkerSelector workerSelector) {
+        this.workerSelector = workerSelector;
     }
 
     /** Builds immutable artifact intents for indexed vector and full-text sources. */
@@ -192,7 +193,7 @@ public final class RetrievalIntentCollector {
 
     /** Resolves and fences an optional Cross-Encoder model for Native reranking. */
     public java.util.Optional<RerankIntent> collectRerankIntent(
-            Optional<RerankerPlanNode> rerankerPlan) {
+            Optional<RerankerPlanNode> rerankerPlan, UserIdentity user) {
         if (rerankerPlan.isEmpty()) {
             return java.util.Optional.empty();
         }
@@ -234,14 +235,14 @@ public final class RetrievalIntentCollector {
                             + "final query LIMIT");
         }
         org.pangrova.protocol.v2.ModelAvailability availability = resolveRerankModel(
-                cross.orElseThrow().modelName());
+                cross.orElseThrow().modelName(), user);
         org.pangrova.protocol.v2.VersionedRef model = availability.getModel();
         org.pangrova.protocol.v2.CapabilityLimits limits = availability.getLimits();
-        LogicalType outputType = availability.getCapabilityContractsList().stream()
-                .filter(contract -> org.pangrova.protocol.capability.CapabilityIdentities.matches(
-                        contract.getCapability(),
+        org.pangrova.protocol.v2.ModelCapabilityContract contract =
+                availability.getCapabilityContractsList().stream()
+                .filter(value -> org.pangrova.protocol.capability.CapabilityIdentities.matches(
+                        value.getCapability(),
                         BuiltInCapabilityCatalog.crossEncoderRerankPlanRef()))
-                .map(org.pangrova.protocol.v2.ModelCapabilityContract::getOutputType)
                 .findFirst()
                 .orElseThrow(() -> new PangrovaException(
                         PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
@@ -252,19 +253,18 @@ public final class RetrievalIntentCollector {
                 model.getId(),
                 model.getVersion(),
                 model.getSignatureSha256().toByteArray(),
-                outputType,
+                contract.getBindingContractSha256().toByteArray(),
+                contract.getOutputType(),
                 limits,
                 plan.queryText(),
                 textSources.get(0).scoringNode().column()));
     }
 
     private org.pangrova.protocol.v2.ModelAvailability resolveRerankModel(
-            String modelName) {
+            String modelName, UserIdentity user) {
         try {
-            return org.pangrova.scheduler.placement.ExactModelResolver.resolve(
-                    workerManager.getActiveWorkers().stream()
-                            .map(org.pangrova.coordinator.worker.WorkerInfo::capabilityInventory).toList(),
-                    modelName, BuiltInCapabilityCatalog.crossEncoderRerankPlanRef());
+            return workerSelector.resolveExactModel(modelName,
+                    BuiltInCapabilityCatalog.crossEncoderRerankPlanRef(), user);
         } catch (org.pangrova.scheduler.api.exception.NoAvailableWorkerException unavailable) {
             throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Cannot bind Cross-Encoder: " + unavailable.getMessage(), unavailable);

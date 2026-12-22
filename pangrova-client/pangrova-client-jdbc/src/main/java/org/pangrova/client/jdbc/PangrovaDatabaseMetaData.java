@@ -20,8 +20,6 @@ import java.util.List;
  */
 public final class PangrovaDatabaseMetaData implements DatabaseMetaData {
 
-    private static final String DATABASE_PRODUCT_NAME = "Pangrova";
-    private static final String DATABASE_PRODUCT_VERSION = "0.1.0";
     private static final String DRIVER_NAME = "Pangrova JDBC Driver";
     private static final String DRIVER_VERSION = "0.1.0";
 
@@ -35,8 +33,26 @@ public final class PangrovaDatabaseMetaData implements DatabaseMetaData {
 
     // --- Basic Info ---
 
-    @Override public String getDatabaseProductName() throws SQLException { return DATABASE_PRODUCT_NAME; }
-    @Override public String getDatabaseProductVersion() throws SQLException { return DATABASE_PRODUCT_VERSION; }
+    @Override public String getDatabaseProductName() throws SQLException { return connection.serverInfo().serverName(); }
+
+    @Override
+    public String getDatabaseProductVersion() throws SQLException {
+        String version = connection.serverInfo().serverVersion();
+        if (version == null) throw new SQLFeatureNotSupportedException("Coordinator build version is unavailable");
+        return version;
+    }
+
+    private int databaseVersionPart(int index) throws SQLException {
+        String[] parts = getDatabaseProductVersion().split("[-+]", 2)[0].split("[.]", 3);
+        if (parts.length <= index || !parts[index].matches("[0-9]+")) {
+            throw new SQLFeatureNotSupportedException("Coordinator build lacks a numeric version component");
+        }
+        try {
+            return Integer.parseInt(parts[index]);
+        } catch (NumberFormatException overflow) {
+            throw new SQLFeatureNotSupportedException("Coordinator version component exceeds the JDBC range", overflow);
+        }
+    }
     @Override public String getDriverName() throws SQLException { return DRIVER_NAME; }
     @Override public String getDriverVersion() throws SQLException { return DRIVER_VERSION; }
     @Override public int getDriverMajorVersion() { return 0; }
@@ -318,8 +334,8 @@ public final class PangrovaDatabaseMetaData implements DatabaseMetaData {
         return holdability == ResultSet.CLOSE_CURSORS_AT_COMMIT;
     }
     @Override public int getResultSetHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
-    @Override public int getDatabaseMajorVersion() { return 0; }
-    @Override public int getDatabaseMinorVersion() { return 1; }
+    @Override public int getDatabaseMajorVersion() throws SQLException { return databaseVersionPart(0); }
+    @Override public int getDatabaseMinorVersion() throws SQLException { return databaseVersionPart(1); }
     @Override public int getJDBCMajorVersion() { return 4; }
     @Override public int getJDBCMinorVersion() { return 2; }
     @Override public int getSQLStateType() { return DatabaseMetaData.sqlStateSQL; }

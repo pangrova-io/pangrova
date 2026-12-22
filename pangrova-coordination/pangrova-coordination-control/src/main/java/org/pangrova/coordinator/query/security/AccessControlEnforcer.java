@@ -20,6 +20,7 @@ import org.pangrova.planner.security.ColumnMaskApplier;
 import org.pangrova.planner.security.RowFilterApplier;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.authorization.AccessControl;
+import org.pangrova.security.api.authorization.ModelAccessControl;
 import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -347,6 +348,11 @@ public final class AccessControlEnforcer {
     /** Metadata-table contents belong to the base table, never a separate grant. */
     private static String authorizedReadTable(String table) {
         return org.pangrova.connector.api.enums.MetadataTableKind.baseTableName(table);
+    }
+
+    /** The same access-control authority, for placement that must not widen model reach. */
+    public ModelAccessControl modelAuthority() {
+        return accessControl;
     }
 
     private void rejectAnonymous(UserIdentity identity) {

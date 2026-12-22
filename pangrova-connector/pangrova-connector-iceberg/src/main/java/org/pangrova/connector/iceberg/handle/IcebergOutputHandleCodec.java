@@ -18,7 +18,8 @@ import java.util.TreeMap;
 public final class IcebergOutputHandleCodec implements ConnectorOutputHandleCodec {
 
     public static final String TYPE_URL = "pangrova.io/connector/iceberg/output-handle";
-    public static final int VERSION = 5;
+    public static final int VERSION = 6;
+    public static final int ISSUED_ORDINARY_VERSION = 5;
     private static final int MAX_STRING_BYTES = 16 * 1024 * 1024;
     private static final int MAX_PARTITIONS = 4096;
 
@@ -33,9 +34,23 @@ public final class IcebergOutputHandleCodec implements ConnectorOutputHandleCode
     }
 
     @Override
+    public boolean supportsDecodeVersion(int version) {
+        return version == VERSION || version == ISSUED_ORDINARY_VERSION;
+    }
+
+    @Override
     public byte[] serialize(ConnectorOutputTableHandle handle) {
+        return serializeVersion(handle, VERSION);
+    }
+
+    /** Used only to verify the exact bytes of an already-issued ordinary durable request. */
+    public byte[] serializeVersion(ConnectorOutputTableHandle handle, int version) {
+        requireVersion(version);
         if (!(handle instanceof IcebergOutputTableHandle iceberg)) {
             throw new IllegalArgumentException("Expected IcebergOutputTableHandle");
+        }
+        if (version == ISSUED_ORDINARY_VERSION && iceberg.requiresOriginalSdkPublication()) {
+            throw new IllegalArgumentException("Original SDK publication is not an ordinary v5 output");
         }
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -52,6 +67,7 @@ public final class IcebergOutputHandleCodec implements ConnectorOutputHandleCode
             writeString(out, iceberg.overwriteScope().name());
             writePartitions(out, iceberg.staticPartitions());
             writePartitions(out, iceberg.declarationProperties());
+            if (version == VERSION) out.writeByte(iceberg.requiresOriginalSdkPublication() ? 1 : 0);
             out.flush();
             return bytes.toByteArray();
         } catch (IOException impossible) {
@@ -67,7 +83,8 @@ public final class IcebergOutputHandleCodec implements ConnectorOutputHandleCode
             IcebergOutputTableHandle handle = new IcebergOutputTableHandle(
                     readString(in), readString(in), readString(in), readString(in),
                     readString(in), readString(in), in.readInt(), in.readLong(), readString(in),
-                    readOverwriteScope(in), readPartitions(in), readPartitions(in));
+                    readOverwriteScope(in), readPartitions(in), readPartitions(in),
+                    version == VERSION && readOriginalPublication(in));
             if (in.available() != 0) {
                 throw new IllegalArgumentException("Trailing bytes in Iceberg output handle");
             }
@@ -87,8 +104,16 @@ public final class IcebergOutputHandleCodec implements ConnectorOutputHandleCode
                 .toList();
     }
 
+    private static boolean readOriginalPublication(DataInputStream in) throws IOException {
+        int value = in.readUnsignedByte();
+        if (value != 0 && value != 1) {
+            throw new IllegalArgumentException("Invalid original Iceberg publication marker");
+        }
+        return value == 1;
+    }
+
     private static void requireVersion(int version) {
-        if (version != VERSION) {
+        if (version != VERSION && version != ISSUED_ORDINARY_VERSION) {
             throw new IllegalArgumentException("Unsupported Iceberg output handle version: " + version);
         }
     }

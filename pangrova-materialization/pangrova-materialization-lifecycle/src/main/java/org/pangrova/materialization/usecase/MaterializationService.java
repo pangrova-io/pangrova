@@ -3,6 +3,7 @@ package org.pangrova.materialization.usecase;
 import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
 import org.pangrova.materialization.api.enums.SchedulePauseAction;
 import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
+import org.pangrova.materialization.api.enums.MaterializationKind;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -10,11 +11,13 @@ import java.util.Optional;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.domain.Principal;
+import org.pangrova.materialization.api.domain.SourceVector;
 import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.identity.StrategyId;
@@ -255,9 +258,10 @@ public final class MaterializationService {
     public MaterializationOutcome setRefreshMode(SetRefreshMode command) {
         MaterializationObject header = ports.repository().findObject(command.object())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
+        // The SQL/API contract defines an empty incremental strategy as automatic selection,
+        // not an instruction to keep the old pin. The durable intent below freezes this request.
         Optional<StrategyId> strategy = command.mode() == RefreshMode.INCREMENTAL
-                ? command.strategy().or(() -> header.incrementalStrategy())
-                : Optional.empty();
+                ? command.strategy() : Optional.empty();
         AttemptCommandIntent.ModeChange intent = new AttemptCommandIntent.ModeChange(
                 command.mode(), command.strategy(), strategy);
         Optional<MaterializationCommandReceipt> receipt = ports.repository().findMaterializationCommand(
@@ -303,7 +307,11 @@ public final class MaterializationService {
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
         PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), command.mode(),
-                definition, header.definer(), definition.definerGroups(), definition.sessionProperties());
+                definition, header.definer(), definition.definerGroups(), definition.sessionProperties(),
+                publishedInterval(header, command.mode(), strategy,
+                        () -> header.publishedGeneration().flatMap(ports.repository()::findGeneration)
+                                .orElseThrow(() -> MaterializationException.evidenceMismatch(
+                                        "Mode change requires its published base"))));
         resolutionPolicy.requireConfiguration(command.mode(), strategy, planned.supportedRefreshKinds());
         return attemptExecutor.execute(header, definition, planned,
                 command.requester(), definition.sessionProperties(), command.commandId(), intent,
@@ -393,7 +401,7 @@ public final class MaterializationService {
     public MaterializationOutcome refresh(RefreshMaterialization command) {
         var intent = new AttemptCommandIntent.Refresh(command.trigger(),
                 command.scheduleClaim().flatMap(claim -> claim.schedule().nextDueAt()));
-        Optional<AttemptCommandReceipt> receipt = ports.repository().findAttemptCommand(
+        Optional<MaterializationCommandReceipt> receipt = ports.repository().findMaterializationCommand(
                 command.object().tenant(), command.commandId());
         MaterializationObject header = ports.repository().findObject(command.object())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
@@ -401,9 +409,17 @@ public final class MaterializationService {
             ports.authorizer().requireManage(command.object(), command.requester(), MaterializationAction.REFRESH);
         }
         if (receipt.isPresent()) {
-            var original = receipt.orElseThrow();
+            var stored = receipt.orElseThrow();
+            stored.requireScope(header, command.requester());
+            if (stored instanceof UnchangedCommandReceipt unchanged) {
+                if (command.trigger() != TriggerKind.MANUAL
+                        || !(unchanged.requestedIntent() instanceof AttemptCommandIntent.NoWorkRefresh)) {
+                    throw MaterializationException.requestRejected("command has a different original refresh intent");
+                }
+                return replay(unchanged, header);
+            }
+            var original = (AttemptCommandReceipt) stored;
             original.requireIntent(MaterializationAttemptAdmission.RESERVED, command.trigger());
-            original.requireScope(header, command.requester());
             original.requireInvocation(intent);
             if (original.publication().isPresent()) {
                 return replay(original, header);
@@ -420,12 +436,61 @@ public final class MaterializationService {
         DefinitionRevision definition = ports.repository()
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
+        if (receipt.isEmpty() && command.trigger() == TriggerKind.MANUAL && manualRefreshUnchanged(
+                header, published, definition)) {
+            var noWork = new AttemptCommandIntent.NoWorkRefresh(published.sourceVector().canonicalHash());
+            return replay(ports.repository().observeUnchanged(
+                    header, command.commandId(), command.requester(), noWork), header);
+        }
         PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), header.refreshMode(),
-                definition, header.definer(), definition.definerGroups(), definition.sessionProperties());
+                definition, header.definer(), definition.definerGroups(), definition.sessionProperties(),
+                publishedInterval(header, header.refreshMode(), header.incrementalStrategy(), () -> published));
         RefreshResolution resolution = resolutionPolicy.resolve(header, planned, published);
         return attemptExecutor.execute(header, definition, planned, command.requester(),
                 definition.sessionProperties(), command.commandId(), intent, command.trigger(),
                 command.scheduleClaim(), resolution);
+    }
+
+    private boolean manualRefreshUnchanged(MaterializationObject header, Generation published,
+            DefinitionRevision definition) {
+        return UnchangedCommandReceipt.supportsManualNoWork(header)
+                && header.publishedGeneration().filter(published.id()::equals).isPresent()
+                && published.state() == GenerationState.PUBLISHED
+                && published.definitionRevision() == definition.revision()
+                && published.sourceVector().snapshots().size() == 1
+                && definition.sources().equals(published.sourceVector().snapshots().keySet())
+                && definition.dependencies().isEmpty()
+                && ports.planner().observeExactCurrent(definition, header.kind(), published.sourceVector())
+                        .filter(observed -> sameExactManualSource(published.sourceVector(), observed)).isPresent();
+    }
+
+    private static boolean sameExactManualSource(SourceVector published, SourceVector observed) {
+        if (!published.sameSnapshots(observed) || observed.snapshots().size() != 1) {
+            return false;
+        }
+        var source = published.snapshots().entrySet().iterator().next();
+        var prior = source.getValue();
+        return observed.snapshotOf(source.getKey()).filter(now -> prior.connectorId().equals(now.connectorId())
+                && prior.snapshotToken().equals(now.snapshotToken()) && prior.hasSameShape(now)).isPresent();
+    }
+
+    private static Optional<PlanningRequest.PublishedInterval> publishedInterval(
+            MaterializationObject header, RefreshMode mode, Optional<StrategyId> strategy,
+            java.util.function.Supplier<Generation> published) {
+        var kind = strategy.flatMap(PlanningRequest.PublishedInterval::kindFor);
+        if (header.kind() != MaterializationKind.DYNAMIC_TABLE || mode != RefreshMode.INCREMENTAL || kind.isEmpty()) {
+            return Optional.empty();
+        }
+        var base = published.get();
+        if (base.definitionRevision() != header.definitionRevision()) {
+            return Optional.empty();
+        }
+        if (base.state() != GenerationState.PUBLISHED
+                || !base.object().equals(header.id()) || !base.incarnation().equals(header.incarnation())
+                || header.publishedGeneration().filter(base.id()::equals).isEmpty()) {
+            throw MaterializationException.evidenceMismatch("Interval base no longer matches the published header");
+        }
+        return Optional.of(new PlanningRequest.PublishedInterval(kind.orElseThrow(), base.sourceVector()));
     }
 
     /** Records a new definition revision; the next refresh publishes it. */
@@ -455,6 +520,8 @@ public final class MaterializationService {
         PlannedDefinition planned = ports.planner().plan(new PlanningRequest(
                 command.object(), header.kind(), header.refreshMode(), command.definitionSql(), header.definer(),
                 current.definerGroups(), nextRevision, command.sessionProperties()));
+        resolutionPolicy.requireConfiguration(header.refreshMode(), header.incrementalStrategy(),
+                planned.supportedRefreshKinds());
         Instant now = ports.clock().now();
         DefinitionRevision definition = new DefinitionRevision(
                 command.object(), nextRevision, command.definitionSql(), planned.binding(),
@@ -572,6 +639,7 @@ public final class MaterializationService {
                 || generation.evidence().isEmpty() || generation.publishedAt().isEmpty()) {
             throw MaterializationException.evidenceMismatch("unchanged receipt does not own its existing generation");
         }
+        receipt.requireObservedRefreshGeneration(generation);
         return new MaterializationOutcome(header, generation, false);
     }
 

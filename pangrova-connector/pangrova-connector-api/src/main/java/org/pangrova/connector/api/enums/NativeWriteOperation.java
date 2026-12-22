@@ -7,5 +7,12 @@ import org.pangrova.common.api.annotation.Experimental;
 public enum NativeWriteOperation {
     CREATE,
     APPEND,
-    OVERWRITE
+    OVERWRITE,
+    UPDATE,
+    MERGE,
+    DELETE;
+
+    public boolean updatesStableRows() {
+        return this == UPDATE || this == MERGE;
+    }
 }

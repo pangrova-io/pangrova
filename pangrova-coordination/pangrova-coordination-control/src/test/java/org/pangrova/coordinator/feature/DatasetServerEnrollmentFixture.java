@@ -173,7 +173,10 @@ final class DatasetServerEnrollmentFixture {
             String queryId = "dataset-vector-enrollment";
             var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
             var session = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "ml"),
-                    caller.userIdentity(), caller.tenantId(), Optional.empty(), caller.traceContext())
+                    caller.userIdentity(), caller.tenantId(), Optional.empty(), caller.traceContext(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                     .withQueryAuthority(authority);
             try {
                 var fixture = new EnrollmentServices(registry, persisted, grants, policies,
@@ -248,7 +251,10 @@ final class DatasetServerEnrollmentFixture {
         var state = new QueryStateMachine();
         var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(readId));
         var reader = new QuerySession(readId, caller.sessionProperties(), caller.userIdentity(), caller.tenantId(),
-                Optional.empty(), caller.traceContext()).withQueryAuthority(authority);
+                Optional.empty(), caller.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(authority);
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
         ReadRequest request;
         try {
@@ -318,7 +324,7 @@ final class DatasetServerEnrollmentFixture {
                         + "SET snapshot_manifest_sha256=repeat('0',64)" + where))
                         .isInstanceOf(java.sql.SQLException.class);
                 assertThatThrownBy(() -> sqlStatement.executeUpdate("UPDATE training_dataset_lifecycle "
-                        + "SET public_snapshot_vector=FALSE" + where)).isInstanceOf(java.sql.SQLException.class);
+                        + "SET public_source_vector=FALSE" + where)).isInstanceOf(java.sql.SQLException.class);
             }
             assertThat(restarted.retire(key, caller).state()).isEqualTo(TrainingDatasetState.RETIRING);
             assertThat(store.claimSourceReleases(key, now)).isEmpty();
@@ -457,7 +463,10 @@ final class DatasetServerEnrollmentFixture {
         var state = new QueryStateMachine();
         var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
         var fresh = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "ml"),
-                caller.userIdentity(), caller.tenantId(), Optional.empty(), caller.traceContext())
+                caller.userIdentity(), caller.tenantId(), Optional.empty(), caller.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withQueryAuthority(authority);
         try {
             assertThat(service.createQualificationCandidate(replay, fresh)).isEqualTo(original);
@@ -526,7 +535,10 @@ final class DatasetServerEnrollmentFixture {
         var state = new QueryStateMachine();
         var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
         var fresh = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "ml"),
-                caller.userIdentity(), caller.tenantId(), Optional.empty(), caller.traceContext())
+                caller.userIdentity(), caller.tenantId(), Optional.empty(), caller.traceContext(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withQueryAuthority(authority);
         Instant now = Instant.now();
         ReadRequest request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(), queryId,

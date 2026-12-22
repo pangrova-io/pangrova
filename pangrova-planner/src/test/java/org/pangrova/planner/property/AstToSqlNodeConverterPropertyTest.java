@@ -8,6 +8,8 @@ import org.pangrova.parser.api.ast.*;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.parser.api.ast.expression.CaseExpression;
 import org.pangrova.parser.api.ast.expression.CastExpression;
+import org.pangrova.parser.api.ast.type.DataTypeSpec;
+import org.pangrova.parser.api.enums.BaseType;
 import org.pangrova.parser.api.ast.expression.ExistsExpression;
 import org.pangrova.parser.api.ast.expression.FunctionCall;
 import org.pangrova.parser.api.ast.expression.InExpression;
@@ -164,12 +166,12 @@ class AstToSqlNodeConverterPropertyTest {
                                 .map(n -> Identifier.of(n)),
                         leafExpressions().list().ofMinSize(1).ofMaxSize(3),
                         Arbitraries.of(true, false))
-                .as(FunctionCall::new);
+                .as((name, arguments, distinct) -> new FunctionCall(name, arguments, distinct, Optional.empty()));
     }
 
     private Arbitrary<Expression> starFunctionCallExpressions() {
         return Arbitraries.of("COUNT", "SUM").map(n ->
-                new StarFunctionCall(Identifier.of(n), Optional.empty()));
+                new StarFunctionCall(Identifier.of(n), Optional.empty(), Optional.empty()));
     }
 
     private Arbitrary<Expression> windowedFunctionCallExpressions() {
@@ -213,10 +215,27 @@ class AstToSqlNodeConverterPropertyTest {
     }
 
     private Arbitrary<Expression> castExpressions() {
-        return Combinators.combine(leafExpressions(),
-                        Arbitraries.of("BIGINT", "INT", "INTEGER", "VARCHAR", "STRING",
-                                "DOUBLE", "BOOLEAN", "DATE", "TIMESTAMP"))
-                .as(CastExpression::new);
+        return Combinators.combine(leafExpressions(), castTargets()).as(CastExpression::new);
+    }
+
+    /**
+     * Every declared type the parser accepts as a cast target has to reach the plan layer: the mapping is only
+     * complete if no member of the type model can fail inside it.
+     */
+    private Arbitrary<DataTypeSpec> castTargets() {
+        Arbitrary<DataTypeSpec> scalar = Arbitraries.of(BaseType.values())
+                .filter(base -> DataTypeSpec.PrimitiveType.of(base).supportsCast())
+                .map(base -> (DataTypeSpec) DataTypeSpec.PrimitiveType.of(base));
+        Arbitrary<DataTypeSpec> sized = Arbitraries.of(BaseType.VARCHAR, BaseType.CHAR, BaseType.VARBINARY)
+                .flatMap(base -> Arbitraries.integers().between(1, 1024)
+                        .map(length -> (DataTypeSpec) DataTypeSpec.PrimitiveType.of(base, length)));
+        Arbitrary<DataTypeSpec> decimal = Arbitraries.integers().between(1, DataTypeSpec.DEFAULT_DECIMAL_PRECISION)
+                .flatMap(precision -> Arbitraries.integers().between(0, precision)
+                        .map(scale -> (DataTypeSpec) new DataTypeSpec.DecimalType(precision, scale)));
+        return Arbitraries.oneOf(scalar, sized, decimal)
+                .flatMap(target -> Arbitraries.of(false, true)
+                        .map(nested -> nested
+                                ? (DataTypeSpec) new DataTypeSpec.ArrayType(target) : target));
     }
 
     private Arbitrary<Expression> unaryMinusExpressions() {
@@ -282,18 +301,23 @@ class AstToSqlNodeConverterPropertyTest {
                         simpleQueries(),
                         simpleQueries())
                 .as((name, cteBody, mainBody) -> {
-                    CteQuery.CteDefinition def = new CteQuery.CteDefinition(name, cteBody);
-                    return (Statement) new CteQuery(List.of(def), mainBody);
+                    CteQuery.CteDefinition def = new CteQuery.CteDefinition(name, List.of(), cteBody,
+                            Optional.empty(), Optional.empty());
+                    return (Statement) new CteQuery(false, List.of(def), mainBody);
                 });
     }
 
     private Arbitrary<Statement> ddlStatements() {
         return Arbitraries.oneOf(
                 identifiers().map(id -> new CreateTableStatement(id,
-                        List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))),
-                        false, List.of(), List.of(), Optional.empty(), Map.of())),
+                        List.of(new CreateTableStatement.ColumnDefinition("id",
+                                org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"), true, Optional.empty(),
+                        Optional.empty())),
+                        false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of())),
                 identifiers().map(id -> new DropTableStatement(id, false)),
-                identifiers().map(id -> new AlterTableStatement.AddColumn(id, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"))),
+                identifiers().map(id -> new AlterTableStatement.AddColumn(id, "col",
+                        org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
+                        Optional.empty(), Optional.empty())),
                 identifiers().map(id -> new AlterTableStatement.DropColumn(id, "col")),
                 identifiers().map(id -> new AlterTableStatement.RenameColumn(id, "old_col", "new_col")),
                 identifiers().map(id -> new AlterTableStatement.ChangeColumnType(id, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))),
@@ -305,7 +329,7 @@ class AstToSqlNodeConverterPropertyTest {
         return Arbitraries.oneOf(
                 identifiers().map(id -> new InsertStatement(id, Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1))))),
-                identifiers().map(id -> new InsertOverwriteStatement(id, Optional.empty(),
+                identifiers().map(id -> new InsertOverwriteStatement(id, Optional.empty(), Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1))))),
                 Combinators.combine(identifiers(), simpleQueries())
                         .as((id, q) -> (Statement) new InsertSelectStatement(id, Optional.empty(),
@@ -377,16 +401,16 @@ class AstToSqlNodeConverterPropertyTest {
                         leafExpressions().map(e -> (SelectItem) new ExpressionItem(e))
                                 .list().ofMinSize(1).ofMaxSize(3))
                 .as((distinct, items) -> new Query(distinct, items,
-                        List.of(new TableRef(Identifier.of("t"))),
-                        Optional.empty(), List.of(), Optional.empty(),
-                        List.of(), Optional.empty()));
+                        List.of(new TableRef(Identifier.of("t"))), List.of(),
+                        Optional.empty(), List.of(), Optional.empty(), Optional.empty(),
+                        List.of(), List.of(), Optional.empty(), Optional.empty(), Optional.empty()));
     }
 
     private Arbitrary<WindowSpec> windowSpecs() {
         return Combinators.combine(
                         identifierExpressions().list().ofMinSize(0).ofMaxSize(2),
                         Arbitraries.just(List.<SortItem>of()))
-                .as((partBy, orderBy) -> new WindowSpec(partBy, orderBy));
+                .as((partBy, orderBy) -> new WindowSpec(Optional.empty(), partBy, orderBy, Optional.empty()));
     }
 
     private Arbitrary<String> validDates() {

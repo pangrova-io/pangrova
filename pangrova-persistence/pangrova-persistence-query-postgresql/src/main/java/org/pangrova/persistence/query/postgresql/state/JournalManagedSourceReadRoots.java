@@ -77,7 +77,7 @@ final class JournalManagedSourceReadRoots {
                 || write.catalogRevision() != source.revision()
                 || !write.targetTable().equals(source.schema() + "." + source.table())
                 || write.baseSnapshotId() != source.snapshot()
-                || !write.objectLocation().startsWith(source.tableRoot() + "/")) {
+                || write.locations().stream().anyMatch(uri -> !uri.startsWith(source.tableRoot() + "/"))) {
             throw new IllegalArgumentException("Expected the sole original Paimon write parent");
         }
     }
@@ -86,8 +86,9 @@ final class JournalManagedSourceReadRoots {
             throws SQLException {
         try (var statement = connection.prepareStatement("""
                 SELECT 1 FROM paimon_accepted_publication_inventory p
-                JOIN paimon_catalog_initial_schemas s ON s.table_uuid=p.table_uuid AND s.branch=p.branch
-                JOIN paimon_catalog_members m ON m.fingerprint=p.fingerprint AND m.uri=s.schema_uri
+                JOIN paimon_publication_schema_receipts s ON s.fingerprint=p.fingerprint
+                  AND s.table_uuid=p.table_uuid AND s.branch=p.branch
+                  AND s.selected_revision=p.selected_revision AND s.selected_snapshot=p.selected_snapshot
                 JOIN catalog_definitions c ON c.name=p.catalog_name
                 WHERE p.fingerprint=? AND p.catalog_name=? AND p.catalog_incarnation=? AND p.catalog_revision=?
                   AND p.tenant_id=? AND p.table_uuid=? AND p.branch=? AND p.schema_name=? AND p.table_name=?
@@ -95,7 +96,6 @@ final class JournalManagedSourceReadRoots {
                   AND p.selected_revision=? AND p.selected_snapshot=? AND p.request_digest=?
                   AND p.membership_digest=? AND p.member_count=? AND s.schema_uri=? AND s.schema_sha256=?
                   AND s.schema_id=p.schema_id AND s.schema_fingerprint=p.schema_fingerprint
-                  AND m.bytes=octet_length(s.schema_wire) AND m.sha256=s.schema_sha256
                   AND c.incarnation_id=p.catalog_incarnation AND c.revision=p.catalog_revision
                   AND c.provider='paimon' AND c.state='ACTIVE'
                   AND (c.allowed_tenants IS NULL OR c.allowed_tenants='[]'::jsonb OR c.allowed_tenants ?? p.tenant_id)

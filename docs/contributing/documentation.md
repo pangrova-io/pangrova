@@ -98,12 +98,13 @@ Repository policy is discovered through `AGENTS.md` and `.pangrova/rules/`.
 `.pangrova/setup.sh --check` validates this canonical layout without creating any
 tool-specific adapter directories.
 
-Run the closest documentation checks after every structural change:
+Group related page, navigation and publication changes. Use `pnpm run check:docs`
+for quick feedback on structure when needed. Before the final commit, run the
+website build once for the batch. It includes publication, image and link checks.
 
 ```bash
 cd website
 pnpm install --frozen-lockfile
-pnpm run check:docs
 pnpm run typecheck
 pnpm run build
 

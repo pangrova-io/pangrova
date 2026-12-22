@@ -74,12 +74,16 @@ final class IcebergObjectListing implements AutoCloseable, Serializable {
         if (closed) throw new IllegalStateException("Iceberg object listing is closed");
     }
 
+    private StorageProfile profile() {
+        return new StorageProfile("iceberg-warehouse", StorageType.valueOf(scheme.toUpperCase(Locale.ROOT)),
+                bucket, base, endpoint, region, credentials, options);
+    }
+
     private void install(ObjectStoreAccessorProvider provider) {
         var type = StorageType.valueOf(scheme.toUpperCase(Locale.ROOT));
         try {
             if (provider.storageType() != type) throw new IllegalArgumentException("Wrong scoped listing provider");
-            var profile = new StorageProfile("iceberg-warehouse", type, bucket, base, endpoint, region,
-                    credentials, options);
+            var profile = profile();
             var resolved = provider.accessor(profile);
             if (resolved.storageType() != type) throw new IllegalStateException("Wrong scoped listing accessor");
             location = new ObjectLocation(profile, base);
@@ -94,8 +98,7 @@ final class IcebergObjectListing implements AutoCloseable, Serializable {
     private synchronized FileListing page(String relative, String token) {
         requireOpen();
         if (accessor == null) {
-            install(ObjectStoreProviders.open(StorageType.valueOf(scheme.toUpperCase(Locale.ROOT)),
-                    IcebergObjectListing.class.getClassLoader()));
+            install(ObjectStoreProviders.openExplicit(profile()));
         }
         return accessor.list(location, relative, token, PAGE_SIZE);
     }

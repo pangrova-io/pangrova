@@ -220,7 +220,10 @@ class StageHandlerPropertyTest {
         Stage stage = Stage.create(node, "q-test");
         StageDAG dag = StageDAG.fromNodes(List.of(node), Map.of(), List.of()).withStages("q-test");
         QuerySession session = new QuerySession(
-                "q-test", Map.of(), null, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "q-test", Map.of(), null, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return new StageLifecycleEvent(stage, dag, "q-test",
                 new org.pangrova.execution.authority.StageExecutionContext.Live(session));
     }

@@ -126,7 +126,7 @@ final class NativeCreationOwners {
         volatile boolean nativeClosedWithoutOwner;
         volatile boolean aiRegistered;
         volatile boolean externalRegistered;
-        volatile org.pangrova.worker.copy.VerifiedLocalCopySource copyInput;
+        volatile AutoCloseable copyInput;
         volatile org.pangrova.worker.copy.CopyTaskReadBudget copyReadBudget;
         volatile byte[] releaseReceipt;
         final java.util.concurrent.CompletableFuture<Void> constructionExit =

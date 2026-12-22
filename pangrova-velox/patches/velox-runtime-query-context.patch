@@ -1,0 +1,77 @@
+diff --git a/velox/core/QueryConfig.h b/velox/core/QueryConfig.h
+index 772015d..272fde3 100644
+--- a/velox/core/QueryConfig.h
++++ b/velox/core/QueryConfig.h
+@@ -21,0 +22,8 @@
++namespace facebook::velox {
++class VectorSerdeOptionsFactory;
++}
++
++namespace facebook::velox::exec {
++class FunctionRegistrySnapshot;
++}
++
+@@ -77 +85,28 @@ class QueryConfig {
+-  explicit QueryConfig(std::unordered_map<std::string, std::string> values);
++  explicit QueryConfig(
++      std::unordered_map<std::string, std::string> values,
++      std::shared_ptr<const exec::FunctionRegistrySnapshot> registry = nullptr,
++      std::shared_ptr<const VectorSerdeOptionsFactory> serdeOptionsFactory = nullptr);
++
++  const std::shared_ptr<const exec::FunctionRegistrySnapshot>&
++  functionRegistrySnapshot() const {
++    VELOX_USER_CHECK(
++        !get<bool>("require_function_registry_snapshot", false) || functionRegistry_,
++        "A required owned function registry snapshot was not supplied");
++    return functionRegistry_;
++  }
++
++  const std::shared_ptr<const VectorSerdeOptionsFactory>&
++  vectorSerdeOptionsFactory() const {
++    VELOX_USER_CHECK(
++        !requireVectorSerdeOptionsFactory() || serdeOptionsFactory_,
++        "A required query-owned vector serde options factory was not supplied");
++    return serdeOptionsFactory_;
++  }
++
++  VELOX_QUERY_CONFIG(
++      kRequireVectorSerdeOptionsFactory,
++      requireVectorSerdeOptionsFactory,
++      "require_vector_serde_options_factory",
++      bool,
++      false,
++      "Require query-owned options for each serialization operator.")
+@@ -85 +120,3 @@ class QueryConfig {
+-      std::shared_ptr<const config::IConfig> config);
++      std::shared_ptr<const config::IConfig> config,
++      std::shared_ptr<const exec::FunctionRegistrySnapshot> registry = nullptr,
++      std::shared_ptr<const VectorSerdeOptionsFactory> serdeOptionsFactory = nullptr);
+@@ -1574,0 +1612,2 @@ class QueryConfig {
++  std::shared_ptr<const exec::FunctionRegistrySnapshot> functionRegistry_;
++  std::shared_ptr<const VectorSerdeOptionsFactory> serdeOptionsFactory_;
+diff --git a/velox/core/QueryConfig.cpp b/velox/core/QueryConfig.cpp
+index 4a31862..ff1f8c7 100644
+--- a/velox/core/QueryConfig.cpp
++++ b/velox/core/QueryConfig.cpp
+@@ -51,0 +52 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
++    VELOX_REGISTER_QUERY_CONFIG(kRequireVectorSerdeOptionsFactory);
+@@ -279 +280,4 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
+-QueryConfig::QueryConfig(std::unordered_map<std::string, std::string> values)
++QueryConfig::QueryConfig(
++    std::unordered_map<std::string, std::string> values,
++    std::shared_ptr<const exec::FunctionRegistrySnapshot> registry,
++    std::shared_ptr<const VectorSerdeOptionsFactory> serdeOptionsFactory)
+@@ -282 +286,3 @@ QueryConfig::QueryConfig(std::unordered_map<std::string, std::string> values)
+-          std::make_shared<config::ConfigBase>(std::move(values))} {}
++          std::make_shared<config::ConfigBase>(std::move(values)),
++          std::move(registry),
++          std::move(serdeOptionsFactory)} {}
+@@ -286,2 +292,6 @@ QueryConfig::QueryConfig(
+-    std::shared_ptr<const config::IConfig> config)
+-    : config_{std::move(config)} {
++    std::shared_ptr<const config::IConfig> config,
++    std::shared_ptr<const exec::FunctionRegistrySnapshot> registry,
++    std::shared_ptr<const VectorSerdeOptionsFactory> serdeOptionsFactory)
++    : config_{std::move(config)},
++      functionRegistry_{std::move(registry)},
++      serdeOptionsFactory_{std::move(serdeOptionsFactory)} {

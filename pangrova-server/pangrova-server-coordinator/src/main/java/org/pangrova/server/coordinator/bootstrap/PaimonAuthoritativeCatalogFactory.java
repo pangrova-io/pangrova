@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -30,11 +31,13 @@ import org.pangrova.table.registration.TableRegistrations;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery;
 import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCatalogAuthority;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
@@ -42,6 +45,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonFrozenMemberPages;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
@@ -56,10 +60,8 @@ import javax.sql.DataSource;
 import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.Map;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.ServiceLoader;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -73,6 +75,9 @@ public final class PaimonAuthoritativeCatalogFactory {
     private final DataSource data;
     private final SecretResolver secrets;
     private final PaimonCatalogFormat format;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification dynamicHash;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification lookupMor;
     private final JdbcPaimonCatalogAuthority.Security security;
     private final JdbcPaimonRetainedPublications retained;
     private final PostgresCatalogDeploymentRepository catalogs;
@@ -81,7 +86,13 @@ public final class PaimonAuthoritativeCatalogFactory {
 
     private PaimonAuthoritativeCatalogFactory(DataSource data, SecretResolver secrets,
             CurrentModelAuthority models, PaimonCatalogFormat format,
-            TableControlRegistrationTransaction registrations) {
+            TableControlRegistrationTransaction registrations,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification dynamicHash,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification lookupMor) {
+        this.lookupMor = Objects.requireNonNull(lookupMor);
+        this.dynamicHash = Objects.requireNonNull(dynamicHash);
+        this.mow = Objects.requireNonNull(mow);
         this.data = Objects.requireNonNull(data);
         this.secrets = Objects.requireNonNull(secrets);
         this.format = Objects.requireNonNull(format);
@@ -92,17 +103,26 @@ public final class PaimonAuthoritativeCatalogFactory {
         catalogs = new PostgresCatalogDeploymentRepository(data);
     }
 
-    /** Select the actual bundled format service; no required dependency for a deployment without that plugin. */
-    public static Optional<PaimonAuthoritativeCatalogFactory> discover(DataSource data, SecretResolver secrets,
-            CurrentModelAuthority models, ClassLoader loader, TableControlStore control) {
-        var installed = ServiceLoader.load(PaimonCatalogFormat.class, loader).stream().toList();
-        if (installed.size() > 1) throw new IllegalStateException("Duplicate authoritative Paimon format services");
+    /** Compose the qualified bundled format selected by the Coordinator's role inventory. */
+    public static Optional<PaimonAuthoritativeCatalogFactory> create(DataSource data, SecretResolver secrets,
+            CurrentModelAuthority models, Optional<PaimonCatalogFormat> installed, TableControlStore control) {
+        return create(data, secrets, models, installed, control,
+                org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification.NONE,
+                org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification.NONE,
+                org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification.NONE);
+    }
+
+    static Optional<PaimonAuthoritativeCatalogFactory> create(DataSource data, SecretResolver secrets,
+            CurrentModelAuthority models, Optional<PaimonCatalogFormat> installed, TableControlStore control,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification dynamicHash,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification lookupMor) {
         if (installed.isEmpty()) return Optional.empty();
         if (!(control instanceof TableControlRegistrationTransaction registrations)) {
             throw new IllegalStateException("Authoritative Paimon requires the installed atomic table registry");
         }
-        return Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.get(0).get(),
-                registrations));
+        return Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.orElseThrow(),
+                registrations, mow, dynamicHash, lookupMor));
     }
 
     /** Compose ordinary serving handles with the actual installed private declaration verifier. */
@@ -115,7 +135,23 @@ public final class PaimonAuthoritativeCatalogFactory {
                 return serving.create(descriptor);
             }
 
+            @Override public CatalogDescriptor sealForPublication(CatalogDescriptor descriptor) {
+                return serving.sealForPublication(descriptor);
+            }
+
+            @Override
+            public Optional<ExternalIcebergReadDiscovery> externalIcebergReadDiscovery(CatalogDescriptor descriptor) {
+                return serving.externalIcebergReadDiscovery(descriptor);
+            }
+
+            @Override
+            public Optional<org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery>
+                    externalRegistrationReadDiscovery(CatalogDescriptor descriptor) {
+                return serving.externalRegistrationReadDiscovery(descriptor);
+            }
+
             @Override public void verifyPrivateMetadata(CatalogDescriptor descriptor) {
+                if (descriptor.storageContract() != null) serving.sealForPublication(descriptor);
                 authoritative.orElseThrow(() -> new IllegalStateException("No installed Paimon metadata authority"))
                         .verifyPrivateMetadata(descriptor);
             }
@@ -187,7 +223,8 @@ public final class PaimonAuthoritativeCatalogFactory {
             throw new IllegalArgumentException("Expected a canonical Training Dataset snapshot owner");
         }
         var source = hold.source();
-        if (!"PAIMON".equals(source.format()) || !UUID.fromString(source.uuid()).toString().equals(source.uuid())) {
+        if (!ConnectorFormat.PAIMON.formatName().equals(source.format())
+                || !UUID.fromString(source.uuid()).toString().equals(source.uuid())) {
             throw new IllegalStateException("Expected an exact retained Paimon source for revocation");
         }
         long snapshot = Long.parseLong(source.snapshot());
@@ -200,7 +237,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         var historical = catalogs.findCatalogDescriptorRevision(
                 original.catalog(), original.incarnation(), original.revision())
                 .orElseThrow(() -> new IllegalStateException("Original Paimon catalog declaration is unavailable"));
-        if (!tenant.equals(root.tenant()) || !"paimon".equals(historical.provider())
+        if (!tenant.equals(root.tenant()) || !ConnectorFormat.PAIMON.connectorId().equals(historical.provider())
                 || historical.state() != CatalogState.ACTIVE
                 || (!historical.allowedTenants().isEmpty() && !historical.allowedTenants().contains(tenant))
                 || !source.id().equals(original.catalog() + "." + root.schema() + "." + root.table())
@@ -227,6 +264,116 @@ public final class PaimonAuthoritativeCatalogFactory {
         return new Catalog(deployment);
     }
 
+    /** The original TaskRequest carries its immutable parent, never a name-based current selection. */
+    OriginalSdkWriteAdmission.PaimonAppend reopenWorkerAdmission(org.pangrova.protocol.v2.TaskRequest request) {
+        var binding = request.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+        var deployment = new SourceCatalogDeployment(binding.getCatalogName(), binding.getCatalogIncarnationId(),
+                binding.getCatalogRevision());
+        var descriptor = current(deployment);
+        requireStorageDescriptor(descriptor);
+        var tenant = request.getSecurity().getTenantId();
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING
+                || !"pangrova".equals(descriptor.properties().get("metastore"))
+                || tenant.isBlank() || (!descriptor.allowedTenants().isEmpty()
+                        && !descriptor.allowedTenants().contains(tenant))
+                || !CatalogExecutionBindingFactory.from(descriptor).equals(binding)) {
+            throw new IllegalArgumentException("Original Paimon task catalog differs from its serving deployment");
+        }
+        var declaration = descriptor.sourceDeclaration();
+        return format.reopenWorkerAdmission(request, declaration);
+    }
+
+    /** Worker control borrows the exact serving catalog authority; no publication port is exported. */
+    org.pangrova.protocol.catalog.PaimonCompactionAuthority.WorkerAccess stageAccess(
+            SourceCatalogDeployment deployment) {
+        var descriptor = current(deployment);
+        requireStorageDescriptor(descriptor);
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING
+                || !"pangrova".equals(descriptor.properties().get("metastore"))) {
+            throw new IllegalArgumentException("Compaction stage requires an authoritative serving Paimon catalog");
+        }
+        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority(
+                data, deployment);
+        return authority::openIssuedStage;
+    }
+
+    /** Exact catalog/tenant qualification of retained original publication, without acquiring a new lease. */
+    Optional<PreparedRecovery> preparedRecovery(
+            org.pangrova.table.api.ownership.TableControlRecord table,
+            org.pangrova.table.api.maintenance.TableMaintenanceRun run,
+            CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification) {
+        return recoveryTarget(table, run, qualification, false).map(target ->
+                (claim, lease, checkpoint) -> target.authority().recoverPreparedPublication(target.key(), run.actor(),
+                        target.original(), recoveryGrant(claim, lease), format).isPresent());
+    }
+
+    Optional<PreparedRecovery> metadataPreparationRecovery(
+            org.pangrova.table.api.ownership.TableControlRecord table,
+            org.pangrova.table.api.maintenance.TableMaintenanceRun run,
+            CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification) {
+        return recoveryTarget(table, run, qualification, true).map(target ->
+                (claim, lease, checkpoint) -> target.authority().recoverUnstartedPublication(target.key(), run.actor(),
+                        target.original(), recoveryGrant(claim, lease), target.admitted().budget(), format,
+                        () -> resolved(target.descriptor(), target.key().tenant()), mow, checkpoint).isPresent());
+    }
+
+    private record RecoveryTarget(org.pangrova.connector.api.metadata.SourceTableKey key,
+            org.pangrova.connector.api.metadata.ConnectorMaintenanceRun original,
+            org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission admitted,
+            CatalogDescriptor descriptor,
+            org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority authority) {}
+
+    private Optional<RecoveryTarget> recoveryTarget(
+            org.pangrova.table.api.ownership.TableControlRecord table,
+            org.pangrova.table.api.maintenance.TableMaintenanceRun run,
+            CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification, boolean metadataPreparation) {
+        if (!ConnectorFormat.PAIMON.formatName().equals(table.format()) || table.catalogIncarnationId() == null
+                || table.catalogRevision() == null || !table.tableId().equals(run.tableId())) {
+            return Optional.empty();
+        }
+        var deployment = new SourceCatalogDeployment(table.catalog(), table.catalogIncarnationId(),
+                table.catalogRevision());
+        var available = exactRecoveryDeployment(catalogs.getCatalogDescriptor(deployment.catalog()), deployment);
+        // An old catalog incarnation cannot publish through its replacement. Let HA yield and keep the original
+        // preparation intact rather than occupying a recovered slot with a deterministic lookup failure.
+        if (available.isEmpty()) return Optional.empty();
+        var descriptor = available.orElseThrow();
+        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
+        String tenant = run.details().get("maintenance_tenant");
+        if (tenant == null || tenant.isBlank() || !qualification.qualifies(binding, tenant)
+                || (metadataPreparation && !qualification.qualifiesMetadataPreparation(binding, tenant))) {
+            return Optional.empty();
+        }
+        var admitted = org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission.reopen(run);
+        if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(admitted.catalogSha256(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(binding.toByteArray()))) {
+            return Optional.empty();
+        }
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(tenant,
+                new SchemaTableName(table.schema(), table.table()));
+        var original = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(run.tableId(),
+                run.runId(), run.details().get("lease_holder"), Long.parseLong(run.details().get("lease_epoch")),
+                run.versionBefore());
+        return Optional.of(new RecoveryTarget(key, original, admitted, descriptor, recoveryAuthority(deployment)));
+    }
+
+    JdbcPaimonCompactionAuthority recoveryAuthority(SourceCatalogDeployment deployment) {
+        return new JdbcPaimonCompactionAuthority(data, deployment, dynamicHash, lookupMor);
+    }
+
+    private static org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant recoveryGrant(
+            org.pangrova.execution.api.ownership.ExecutionAnchor claim,
+            org.pangrova.coordination.api.lease.LeaseEntry lease) {
+        return new org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant(
+                claim, lease.holderId(), lease.epoch());
+    }
+
+    @FunctionalInterface
+    interface PreparedRecovery {
+        boolean publish(org.pangrova.execution.api.ownership.ExecutionAnchor claim,
+                org.pangrova.coordination.api.lease.LeaseEntry successor, Runnable checkpoint);
+    }
+
     private static void requireStorageDescriptor(CatalogDescriptor descriptor) {
         CatalogStorageRoutingContract.validateRaw(descriptor.provider(), descriptor.properties());
         var root = descriptor.properties().getOrDefault("warehouse", "");
@@ -238,17 +385,28 @@ public final class PaimonAuthoritativeCatalogFactory {
     private CatalogDescriptor current(SourceCatalogDeployment deployment) {
         var descriptor = catalogs.getCatalogDescriptor(deployment.catalog()).orElseThrow(
                 () -> new IllegalStateException("Authoritative Paimon catalog is unavailable"));
-        if (!"paimon".equals(descriptor.provider()) || descriptor.state() != CatalogState.ACTIVE
-                || !descriptor.incarnationId().equals(deployment.incarnation())
-                || descriptor.revision() != deployment.revision()) {
+        if (!matchesDeployment(descriptor, deployment)) {
             throw new IllegalStateException("Authoritative Paimon catalog deployment changed");
         }
         return descriptor;
     }
 
+    static Optional<CatalogDescriptor> exactRecoveryDeployment(Optional<CatalogDescriptor> descriptor,
+            SourceCatalogDeployment deployment) {
+        return descriptor.filter(value -> matchesDeployment(value, deployment));
+    }
+
+    private static boolean matchesDeployment(CatalogDescriptor descriptor, SourceCatalogDeployment deployment) {
+        return descriptor.name().equals(deployment.catalog())
+                && ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
+                && descriptor.state() == CatalogState.ACTIVE
+                && descriptor.incarnationId().equals(deployment.incarnation())
+                && descriptor.revision() == deployment.revision();
+    }
+
     private Map<String, String> resolved(CatalogDescriptor descriptor, String tenant) {
         var properties = new java.util.HashMap<String, String>();
-        descriptor.properties().forEach((key, value) ->
+        descriptor.providerProperties().forEach((key, value) ->
                 properties.put(key, SecretTemplates.resolve(secrets, value, tenant)));
         CatalogStorageRoutingContract.validateResolved(descriptor.provider(), descriptor.properties(), properties);
         return Map.copyOf(properties);
@@ -316,6 +474,58 @@ public final class PaimonAuthoritativeCatalogFactory {
             }
         }
 
+        Runnable prepareColumnAddition(StatementExecutionContext context, TableIdentity identity) {
+            var session = Objects.requireNonNull(context.session(), "live statement session");
+            var state = Objects.requireNonNull(context.stateMachine(), "live statement state");
+            var owner = state.journalGrant();
+            var actor = session.userIdentity();
+            if (!foregroundCreate(session) || !state.isOwnedBy(actor.principal()) || !state.hasJournalOwnership()
+                    || owner == null || !context.queryId().equals(session.queryId())
+                    || !context.queryId().equals(owner.executionId())
+                    || !session.tenantId().equals(state.getTenantId()) || !state.hasConnectorAuthority()
+                    || session.queryAuthority().orElse(null) != state.connectorAuthority()
+                    || !TableControlSettings.fromSystemProperties().enabled()
+                    || !ConnectorFormat.PAIMON.formatName().equals(identity.format())) {
+                throw new SecurityException("Paimon ADD COLUMN requires its original live foreground owner");
+            }
+            try (var operation = state.connectorAuthority().enterOperation()) {
+                String sql = state.getSql();
+                if (sql == null || !(createParser.parse(sql)
+                        instanceof org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn add)
+                        || add.tableName().parts().size() != 3 || add.defaultValue().isPresent()
+                        || add.embeddingSpec().isPresent() || !canonicalName(add.columnName())
+                        || !"BIGINT".equals(add.columnTypeAsString())) {
+                    throw new IllegalArgumentException("Expected a fully qualified Paimon ADD COLUMN name BIGINT");
+                }
+                var target = SessionTableNames.resolveTableRef(add.tableName().parts(), session);
+                if (!deployment.catalog().equals(target.catalog())) {
+                    throw new SecurityException("Paimon ALTER belongs to another catalog");
+                }
+                var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(),
+                        new SchemaTableName(target.schema(), target.table()));
+                // A rejected statement must not leave an UNKNOWN index operation interlocking this table.
+                var planned = jdbc.planningInput(key.tenant(), UUID.fromString(identity.formatTableUuid()));
+                var root = planned.root();
+                if (root.schemaId() != 0 || !root.schema().equals(target.schema())
+                        || !root.table().equals(target.table()) || !root.scope().tableRoot().equals(identity.location())
+                        || !root.schemaFingerprint().equals(identity.schemaFingerprint())
+                        || !root.scope().equals(format.scope(planned.declaration().properties(),
+                                root.scope().tableRoot()))) {
+                    throw new IllegalArgumentException("Paimon ADD COLUMN requires its original enrolled root");
+                }
+                var next = format.addUnpublishedBigint(root, planned.seed(), add.columnName());
+                return () -> {
+                    try (var mutation = state.connectorAuthority().enterOperation()) {
+                        jdbc.evolveUnpublished(owner, actor, sql, key, identity, planned, next, connection -> {
+                            var subject = JdbcRoleStore.read(connection, actor.principal(), actor.groups());
+                            DynamicRbacAccessControl.requireTableGrant(actor, subject.grants(), deployment.catalog(),
+                                    root.schema(), root.table(), Privilege.ALTER);
+                        });
+                    }
+                };
+            }
+        }
+
         private static boolean foregroundCreate(org.pangrova.query.api.session.QuerySession session) {
             return session.userIdentity() != null && session.tenantId() != null && !session.tenantId().isBlank()
                     && !session.internalMaterializationExecution() && session.stageImportWrite().isEmpty()
@@ -325,9 +535,17 @@ public final class PaimonAuthoritativeCatalogFactory {
 
         private static boolean ordinaryCreate(CreateTableStatement statement) {
             return statement.tableName().parts().size() == 3 && !statement.ifNotExists()
-                    && statement.primaryKeyColumns().isEmpty() && statement.sortColumns().isEmpty()
+                    && statement.sortColumns().isEmpty()
+                    && (statement.primaryKeyColumns().isEmpty()
+                            ? !statement.properties().containsKey("primary-key")
+                            : new java.util.HashSet<>(statement.primaryKeyColumns()).size()
+                                    == statement.primaryKeyColumns().size()
+                                && (!statement.properties().containsKey("primary-key")
+                                    || String.join(",", statement.primaryKeyColumns()).equals(
+                                            statement.properties().get("primary-key"))))
                     && !statement.useZOrder() && statement.comment().isEmpty()
-                    && statement.columns().stream().allMatch(column -> column.nullable()
+                    && statement.columns().stream().allMatch(column ->
+                            (column.nullable() || statement.primaryKeyColumns().contains(column.name()))
                             && column.defaultValue().isEmpty() && column.embeddingSpec().isEmpty());
         }
 
@@ -341,6 +559,13 @@ public final class PaimonAuthoritativeCatalogFactory {
             UUID table = UUID.randomUUID();
             String root = descriptor.properties().get("warehouse").replaceAll("/+$", "") + "/pg-" + table;
             var seed = format.initialSchema(definition, root);
+            // The format has already validated the complete managed S3 LOOKUP declaration.
+            // Its new level-zero rows are visible without merge-on-write maintenance.
+            if ("true".equals(definition.properties().get("deletion-vectors.enabled"))
+                    && !"lookup".equals(definition.properties().get("changelog-producer"))
+                    && !mow.qualifies(descriptor.sourceDeclaration(), tenant)) {
+                throw new IllegalArgumentException("Paimon write-only MOW requires a qualified compaction deployment");
+            }
             var catalog = resolved(descriptor, tenant);
             var source = new PaimonRetainedPublication.Root(deployment, tenant, table, "main", name.schema(),
                     name.table(), format.scope(catalog, root), 0, seed.fingerprint());
@@ -363,11 +588,13 @@ public final class PaimonAuthoritativeCatalogFactory {
 
                 @Override public void register(java.sql.Connection connection, PaimonRetainedPublication.Root root,
                         UserIdentity actor) throws java.sql.SQLException {
-                    var identity = new TableIdentity("PAIMON", root.tableUuid().toString(), root.scope().tableRoot(),
+                    var identity = new TableIdentity(ConnectorFormat.PAIMON.formatName(),
+                            root.tableUuid().toString(), root.scope().tableRoot(),
                             root.schemaFingerprint());
                     var record = TableRegistrations.freshCreatedRecord(deployment.catalog(), root.schema(),
                             root.table(), actor.principal(), identity, java.time.Instant.now(),
-                            new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision()));
+                            new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision()),
+                            root.tenant());
                     registrations.insertFresh(connection, record);
                 }
             };
@@ -385,13 +612,32 @@ public final class PaimonAuthoritativeCatalogFactory {
             return new Planned(selection, wire);
         }
 
+        /**
+         * First dispatch of an ordinary, already authorized connector allocation. The current catalog may confirm
+         * its original parent or reject it, never substitute a new head, file prefix or output payload.
+         * An issued retry must reopen its original journal instead.
+         */
+        public Planned bindAppend(String tenant, UUID table, org.pangrova.protocol.v2.WriteOutputBinding original) {
+            var input = jdbc.planAppendInput(tenant, table);
+            format.requireOriginalOutput(input.declaration(), input.selection(), original);
+            return new Planned(input.selection(), original.toByteArray());
+        }
+
+        /** The live planner may pass this query-bound allocation to its ordinary write cohort. */
+        public org.pangrova.execution.authority.OriginalSdkWritePlan dispatchPlan(ExecutionAnchor owner,
+                Planned planned) {
+            requireDeployment(planned.root().deployment());
+            return new org.pangrova.execution.authority.OriginalSdkWritePlan(owner, planned.root().tenant(),
+                    com.google.protobuf.ByteString.copyFrom(planned.outputWire()),
+                    request -> allocateWorker(planned, request), format.requiresSingleIssuedWriter(planned.seed()));
+        }
+
         /** Private original allocation for the shared durable dispatcher, never a second latest-table selection. */
-        public OriginalSdkWriteAdmission.Paimon allocateWorker(
+        public OriginalSdkWriteAdmission.PaimonAppend allocateWorker(
                 Planned planned, org.pangrova.protocol.v2.TaskRequest request) {
             requireDeployment(planned.root().deployment());
             var descriptor = current(deployment);
-            var declaration = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
-                    descriptor.allowedTenants());
+            var declaration = descriptor.sourceDeclaration();
             if (!planned.root().tenant().equals(request.getSecurity().getTenantId())
                     || (!declaration.allowedTenants().isEmpty()
                             && !declaration.allowedTenants().contains(planned.root().tenant()))
@@ -411,30 +657,65 @@ public final class PaimonAuthoritativeCatalogFactory {
             format.requireSeedOutput(input.intent(), input.seed());
             var authority = jdbc.session(owner);
             var plan = input.plan();
-            format.append(plan, input.seed(), rows, authority, resolved(current(deployment),
-                    plan.root().tenant()), drafts, request -> jdbc.publishPrepared(owner, request));
+            var callbacks = new PaimonHostCallbacks();
+            format.append(plan, input.seed(), callbacks.iterator(rows), callbacks.append(authority),
+                    resolved(current(deployment), plan.root().tenant()), drafts,
+                    callbacks.publication(request -> jdbc.publishPrepared(owner, request)));
             return jdbc.committedPublication(owner, plan);
         }
 
         /** Commit the original elected SDK Worker receipts through the same journal and parent CAS. */
+        public void finishEmptyMutation(ExecutionAnchor owner, UUID table) { jdbc.finishEmptyMutation(owner, table); }
+
+        /** Exact original zero-row APPEND completes without any SDK data or metadata publication. */
+        public void finishEmptyAppend(ExecutionAnchor owner, UUID table) { jdbc.finishEmptyAppend(owner, table); }
+
+        /** Publishes the exact original SDK-authored physical cohort. */
         public PaimonRetainedPublication appendIssued(ExecutionAnchor owner, UUID table, Path drafts) throws Exception {
             var input = jdbc.appendInput(owner, table);
-            if (input.replay()) throw new IllegalStateException("Paimon append is already prepared; replay it");
+            if (input.replay()) return recoverPrepared(owner, input);
             format.requireSeedOutput(input.intent(), input.seed());
             var plan = input.plan();
-            format.appendIssued(plan, input.seed(), jdbc.session(owner), resolved(current(deployment),
-                    plan.root().tenant()), drafts, request -> jdbc.publishPrepared(owner, request));
+            var callbacks = new PaimonHostCallbacks();
+            format.appendIssued(plan, input.seed(), callbacks.append(jdbc.session(owner)), resolved(current(deployment),
+                    plan.root().tenant()), drafts,
+                    callbacks.publication(request -> jdbc.publishPrepared(owner, request)));
             return jdbc.committedPublication(owner, plan);
+        }
+
+        /** Only the original journal's immutable preparation can cross an execution fence. */
+        boolean replaySealed(ExecutionAnchor owner, UUID table, String fingerprint) {
+            var sealed = jdbc.preparedForReplay(owner);
+            if (sealed.isEmpty()) return false;
+            var proposal = sealed.orElseThrow();
+            if (!table.equals(proposal.tableUuid()) || !fingerprint.equals(proposal.fingerprint())) {
+                throw new SecurityException("Paimon recovery differs from the sealed write intent");
+            }
+            try {
+                replay(owner, table);
+                return true;
+            } catch (RuntimeException failure) {
+                throw failure;
+            } catch (Exception failure) {
+                throw new IllegalStateException("Original Paimon SDK replay is unconfirmed", failure);
+            }
         }
 
         /** Uncertain replies replay the original sealed bytes; no schema, rows, provider or fresh write. */
         public PaimonRetainedPublication replay(ExecutionAnchor owner, UUID table) throws Exception {
             var input = jdbc.appendInput(owner, table);
             if (!input.replay()) throw new IllegalStateException("No Paimon prepared append to replay");
+            return recoverPrepared(owner, input);
+        }
+
+        /** Resume the durable decision before obtaining any storage resources or new SDK drafts. */
+        private PaimonRetainedPublication recoverPrepared(ExecutionAnchor owner,
+                JdbcPaimonCatalogAuthority.AppendInput input) throws Exception {
             format.requireSeedOutput(input.intent(), input.seed());
             var authority = jdbc.session(owner);
-            if (!format.retry(input.plan(), input.originalParent(), authority.preparations(),
-                    request -> jdbc.publishPrepared(owner, request))) {
+            var callbacks = new PaimonHostCallbacks();
+            if (!format.retry(input.plan(), input.originalParent(), callbacks.preparations(authority.preparations()),
+                    callbacks.publication(request -> jdbc.publishPrepared(owner, request)))) {
                 throw new IllegalStateException("Paimon original catalog parent changed");
             }
             return jdbc.committedPublication(owner, input.plan());
@@ -460,7 +741,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         /** Explicit durable owner admission. It grants no GC or Native execution authority. */
         public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
             requireDeployment(publication.root().deployment());
-            requireEnrolled(publication.root());
+            requireEnrolled(publication);
             retained.pin(publication, owner);
         }
 
@@ -473,7 +754,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 SnapshotPinOwner owner) {
             requireDeployment(reference.deployment());
             var publication = retained.restore(reference, owner);
-            requireEnrolled(publication.root());
+            requireEnrolled(publication);
             current(deployment);
             return publication;
         }
@@ -482,8 +763,25 @@ public final class PaimonAuthoritativeCatalogFactory {
         public void read(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
                 Consumer<TypedRow> consumer) throws Exception {
             var input = retainedInput(reference, owner);
-            format.read(input.accepted(), input.members().iterator(), input.resolvedCatalog(),
-                    proof -> retained.validate(proof, owner), consumer);
+            var callbacks = new PaimonHostCallbacks();
+            format.read(input.accepted(), callbacks.iterator(input.members()), input.resolvedCatalog(),
+                    callbacks.consumer(proof -> retained.validate(proof, owner)), callbacks.consumer(consumer));
+            requireComplete(input, owner);
+        }
+
+        /** Read one exact SDK LOOKUP COMPACT under the original durable reader, without acknowledging offsets. */
+        public void readLookupChanges(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
+                Runnable checkpoint, Consumer<PaimonCatalogFormat.LookupChange> consumer) throws Exception {
+            Objects.requireNonNull(consumer);
+            checkpoint.run();
+            var input = retainedInput(reference, owner, checkpoint, true);
+            var callbacks = new PaimonHostCallbacks();
+            format.readLookupChanges(input.accepted(), callbacks.iterator(input.members()), input.resolvedCatalog(),
+                    callbacks.consumer(proof -> {
+                        checkpoint.run();
+                        retained.validate(proof, owner);
+                    }), callbacks.consumer(consumer));
+            checkpoint.run();
             requireComplete(input, owner);
         }
 
@@ -499,13 +797,21 @@ public final class PaimonAuthoritativeCatalogFactory {
         private ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
                 Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor) throws Exception {
             Objects.requireNonNull(visitor);
-            var input = retainedInput(reference, owner, checkpoint);
+            var input = retainedInput(reference, owner, checkpoint, true);
             var publication = input.accepted().accepted();
-            var selection = format.inspect(input.accepted(), input.members().iterator(), input.resolvedCatalog(),
-                    input.declaration(), proof -> retained.validate(proof, owner), checkpoint, candidate -> {
+            var callbacks = new PaimonHostCallbacks();
+            var lookup = new PaimonRetainedMemberWindow(key -> retained.memberWindow(publication, owner, key));
+            var selection = format.inspectPaged(input.accepted(), callbacks.iterator(input.members()),
+                    callbacks.function(lookup::find),
+                    input.resolvedCatalog(), input.declaration(),
+                    callbacks.consumer(proof -> retained.validate(proof, owner)), callbacks.checkpoint(checkpoint),
+                    callbacks.consumer(candidates -> {
                         checkpoint.run();
-                        visitor.accept(retained.requireFile(publication, owner, candidate));
-                    });
+                        for (var file : retained.requireFiles(publication, owner, candidates)) {
+                            checkpoint.run();
+                            visitor.accept(file);
+                        }
+                    }));
             checkpoint.run();
             requireComplete(input, owner);
             checkpoint.run();
@@ -516,46 +822,56 @@ public final class PaimonAuthoritativeCatalogFactory {
             return selection;
         }
 
-        private record RetainedInput(PaimonAcceptedRequest accepted, List<CatalogObjectMembership.Receipt> members,
+        private record RetainedInput(PaimonAcceptedRequest accepted,
+                Iterator<CatalogObjectMembership.Receipt> members,
                 SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog) {
             private RetainedInput {
-                members = List.copyOf(members);
+                Objects.requireNonNull(members);
                 resolvedCatalog = Map.copyOf(resolvedCatalog);
             }
         }
 
         private RetainedInput retainedInput(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner) {
-            return retainedInput(reference, owner, () -> {});
+            return retainedInput(reference, owner, () -> {}, false);
         }
 
         private RetainedInput retainedInput(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
-                Runnable checkpoint) {
+                Runnable checkpoint, boolean forInspection) {
             checkpoint.run();
             var publication = restore(reference, owner);
-            var declaration = requireEnrolled(publication.root());
+            var declaration = requireEnrolled(publication);
             if (publication.memberCount() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) {
                 throw new IllegalStateException("Paimon retained membership exceeds SDK limits");
             }
             checkpoint.run();
             var accepted = retained.acceptedRequest(publication, owner);
-            var members = publication.sdkMembers(start -> retained.members(publication, owner, start, 256), checkpoint);
+            var members = forInspection ? publication.boundSdkMembers(
+                    PaimonFrozenMemberPages.open(publication.memberCount(),
+                            (start, limit) -> retained.members(publication, owner, start, limit),
+                            checkpoint), checkpoint)
+                    : publication.sdkMembers(start -> retained.members(publication, owner, start,
+                            PaimonRetainedFileRead.MAX_BATCH), checkpoint);
             return new RetainedInput(accepted, members, declaration,
                     resolved(current(deployment), publication.root().tenant()));
         }
 
         private void requireComplete(RetainedInput input, SnapshotPinOwner owner) {
+            if (input.members().hasNext()) {
+                throw new IllegalStateException("Paimon reader did not consume the complete retained membership");
+            }
             var publication = input.accepted().accepted();
             retained.validate(publication, owner);
-            if (!input.declaration().equals(requireEnrolled(publication.root()))) {
+            if (!input.declaration().equals(requireEnrolled(publication))) {
                 throw new IllegalStateException("Paimon retained catalog declaration changed during inspection");
             }
             current(deployment);
         }
 
-        private SourceCatalogDeclaration requireEnrolled(PaimonRetainedPublication.Root expected) {
-            // The head lookup proves immutable enrollment only, not which snapshot to read.
-            var enrolled = jdbc.planningInput(expected.tenant(), expected.tableUuid());
-            if (!expected.equals(enrolled.root())) {
+        private SourceCatalogDeclaration requireEnrolled(PaimonRetainedPublication publication) {
+            var expected = publication.root();
+            var enrolled = jdbc.observeExactMetadata(expected.tenant(), expected.schema(), expected.table(),
+                    publication.snapshot());
+            if (!publication.equals(enrolled.publication())) {
                 throw new IllegalStateException("Paimon retained root has no exact authoritative enrollment");
             }
             return enrolled.declaration();

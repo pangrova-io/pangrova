@@ -1,0 +1,66 @@
+name: Prepare pinned protocol toolchain
+description: Restore only pinned protoc and protobuf-java independently of reactor POM changes
+outputs:
+  cache-key:
+    value: ${{ steps.identity.outputs.key }}
+  cache-paths:
+    value: ${{ steps.identity.outputs.paths }}
+  cache-hit:
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve exact protocol toolchain cache identity
+      id: identity
+      shell: bash
+      env:
+        TOOLCHAIN_SCRIPT_SHA: ${{ hashFiles('.pangrova/scripts/proto-descriptor-diff.sh', '.github/actions/prepare-proto-toolchain/action.yml') }}
+      run: |
+        set -euo pipefail
+        version=$(sed -n 's:.*<protobuf.version>\([^<]*\)</protobuf.version>.*:\1:p' "$GITHUB_WORKSPACE/pom.xml" | head -1)
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        [[ "$TOOLCHAIN_SCRIPT_SHA" =~ ^[0-9a-f]{64}$ ]]
+        repo="${MAVEN_REPO_LOCAL:-$HOME/.m2/repository}/com/google/protobuf"
+        {
+          echo "version=$version"
+          echo "repo=$repo"
+          echo "key=pangrova-proto-tools-v1-$RUNNER_OS-$RUNNER_ARCH-$version-$TOOLCHAIN_SCRIPT_SHA"
+          echo 'paths<<PANGROVA_PROTO_PATHS'
+          echo "$repo/protoc/$version"
+          echo "$repo/protobuf-java/$version"
+          echo PANGROVA_PROTO_PATHS
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore exact protocol toolchain cache
+      id: cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.identity.outputs.paths }}
+        key: ${{ steps.identity.outputs.key }}
+
+    - name: Prepare the original pinned Maven artifacts
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        PROTO_REPO: ${{ steps.identity.outputs.repo }}
+        PROTO_VERSION: ${{ steps.identity.outputs.version }}
+      run: |
+        set -euo pipefail
+        stamp="protoc/$PROTO_VERSION/pangrova-toolchain.sha256"
+        if [[ "$CACHE_HIT" == true ]]; then
+          # A restored artifact must still be the exact bytes from the earlier verified cache.
+          (cd "$PROTO_REPO" && test -s "$stamp" && sha256sum --check --strict "$stamp")
+        fi
+        # Preserve the original pinned Maven resolver, its checksums and exact --version.
+        bash "$GITHUB_WORKSPACE/.pangrova/scripts/proto-descriptor-diff.sh" --prepare-only
+        if [[ "$CACHE_HIT" != true ]]; then
+          (
+            cd "$PROTO_REPO"
+            shopt -s nullglob
+            executables=(protoc/"$PROTO_VERSION"/protoc-"$PROTO_VERSION"-*.exe)
+            [[ ${#executables[@]} -ge 1 ]]
+            sha256sum -- "${executables[@]}" "protobuf-java/$PROTO_VERSION/protobuf-java-$PROTO_VERSION.jar" > "$stamp"
+          )
+        fi
+        # Callers save only after the independent binary and semantic descriptor gates pass.

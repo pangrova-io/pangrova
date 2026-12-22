@@ -11,11 +11,16 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.charset.StandardCharsets;
+import java.security.DigestInputStream;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.zip.CRC32;
+import java.util.zip.CheckedInputStream;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -24,7 +29,7 @@ import org.pangrova.file.api.importing.StageExactPublication.Admission;
 import org.pangrova.file.api.importing.StageExactPublication.OriginalAcknowledgement;
 import org.pangrova.file.api.importing.StageExactPublication.Reservation;
 import org.pangrova.file.api.importing.StageExactPublication.Selection;
-import org.pangrova.file.api.enums.StageTransferKind;
+import org.pangrova.file.api.importing.enums.StageTransferKind;
 import org.pangrova.file.api.importing.StageExactPublication.VerifiedReadback;
 import org.pangrova.file.api.importing.StageImportManifest.CopyReceipt;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
@@ -320,20 +325,10 @@ public final class StageExactMultipartPublication {
                     () -> authority.retainLateUpload(receipt));
             return original;
         });
-        for (int number = state.acknowledgedPartCount() + 1; number <= state.plan().partCount(); number++) {
-            var part = state.plan().part(number);
-            admission.checkpoint();
-            admission.reserveWrite(part.length());
-            admission.checkpoint();
-            authority.issuePart(reservation, part);
-            var original = uploadPart(accessor, destination, reservation, upload, draft, part, admission);
-            var receipt = new OriginalPart(reservation, upload, part, original);
-            StageExactPublication.retainIfPersistenceFails(() -> authority.acknowledgePart(receipt),
-                    () -> authority.retainLatePart(receipt));
-        }
+        var checksums = submitParts(authority, accessor, destination, state, draft, admission, upload);
         admission.checkpoint();
         authority.freezeCompletion(reservation);
-        var parts = completionParts(authority, state, admission);
+        var parts = completionParts(authority, state, admission, checksums);
         var manifest = MultipartPartManifest.forReservedTarget(upload, parts);
         admission.checkpoint();
         var revision = accessor.completeReservedMultipart(destination, reservation.relativePath(), upload,
@@ -345,7 +340,45 @@ public final class StageExactMultipartPublication {
         return original;
     }
 
-    private static List<UploadedPart> completionParts(Authority authority, State state, Admission admission) {
+    /** One bounded pass over the original draft, including already acknowledged windows on resume. */
+    private static long[] submitParts(Authority authority, ObjectStoreAccessor accessor, ObjectLocation destination,
+            State state, Path draft, Admission admission, ReservedMultipartUpload upload) throws IOException {
+        var reservation = state.reservation();
+        var checksums = new long[state.plan().partCount()];
+        var digest = Sha256Digests.sha256();
+        try (var channel = FileChannel.open(draft, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            var source = new DigestInputStream(new CheckedInput(Channels.newInputStream(channel), admission), digest);
+            for (int number = 1; number <= checksums.length; number++) {
+                var part = state.plan().part(number);
+                var crc = new CRC32();
+                var window = new ExactUploadStream(new CheckedInputStream(source, crc), part.length());
+                admission.checkpoint();
+                if (number <= state.acknowledgedPartCount()) {
+                    window.transferTo(java.io.OutputStream.nullOutputStream());
+                    window.requireConsumed();
+                } else {
+                    admission.reserveWrite(part.length());
+                    admission.checkpoint();
+                    authority.issuePart(reservation, part);
+                    var original = accessor.uploadReservedPart(destination, reservation.relativePath(), upload,
+                            number, window, part.length());
+                    window.requireConsumed();
+                    var receipt = new OriginalPart(reservation, upload, part, original);
+                    StageExactPublication.retainIfPersistenceFails(() -> authority.acknowledgePart(receipt),
+                            () -> authority.retainLatePart(receipt));
+                }
+                checksums[number - 1] = crc.getValue();
+            }
+            if (source.read() != -1 || !Sha256Digests.equalSha256(HexFormat.of().formatHex(digest.digest()),
+                    reservation.content().object().checksum())) {
+                throw new IOException("Stage multipart draft differs from original content");
+            }
+        }
+        return checksums;
+    }
+
+    private static List<UploadedPart> completionParts(Authority authority, State state, Admission admission,
+            long[] checksums) {
         var result = new ArrayList<UploadedPart>(state.plan().partCount());
         while (result.size() < state.plan().partCount()) {
             admission.checkpoint();
@@ -358,24 +391,11 @@ public final class StageExactMultipartPublication {
                     throw new IllegalStateException(
                             "Stage multipart completion receipt differs from planned byte window");
                 }
-                result.add(part);
+                result.add(new UploadedPart(part.partNumber(), part.etag(), part.size(),
+                        OptionalLong.of(checksums[part.partNumber() - 1])));
             }
         }
         return List.copyOf(result);
-    }
-
-    private static UploadedPart uploadPart(ObjectStoreAccessor accessor, ObjectLocation destination,
-            Reservation reservation, ReservedMultipartUpload upload, Path draft, Part part, Admission admission)
-            throws IOException {
-        try (var channel = FileChannel.open(draft, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
-            channel.position(part.offset());
-            var checked = new CheckedInput(Channels.newInputStream(channel), admission);
-            var window = new ExactUploadStream(checked, part.length());
-            var acknowledged = accessor.uploadReservedPart(destination, reservation.relativePath(), upload,
-                    part.number(), window, part.length());
-            window.requireConsumed();
-            return acknowledged;
-        }
     }
 
     /** Check the existing task owner/deadline throughout the bounded borrowed input. */

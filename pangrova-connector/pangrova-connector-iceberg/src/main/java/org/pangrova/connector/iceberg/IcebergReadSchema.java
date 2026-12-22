@@ -7,7 +7,7 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
-import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
@@ -30,6 +30,22 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
         }
         return selected(selectedSchema(handle, captured, snapshot), Optional.of(Map.copyOf(captured.properties())),
                 captured, null);
+    }
+
+    static IcebergReadSchema fromExternalRegistration(IcebergTableHandle handle, Table table, TableMetadata captured,
+            Snapshot snapshot) {
+        requireLocation(handle, table);
+        if (snapshot == null) throw new IllegalStateException("Missing original external Iceberg snapshot");
+        var schema = selectedSchema(handle, captured, snapshot);
+        if (captured.currentSnapshot() != null && captured.currentSnapshot().snapshotId() == snapshot.snapshotId()) {
+            return selected(schema, Optional.of(Map.copyOf(captured.properties())), captured, null);
+        }
+        var summary = snapshot.summary();
+        if (summary.containsKey(GeneratedColumnMetadataCodec.PAYLOAD_PROPERTY)
+                || summary.containsKey(GeneratedColumnMetadataCodec.SHA256_PROPERTY)) {
+            return selected(schema, Optional.of(IcebergSnapshotDeclarations.properties(summary)), captured, null);
+        }
+        throw new IllegalStateException("Historical external Iceberg has no exact frozen column declaration");
     }
 
     static IcebergReadSchema resolve(IcebergTableHandle handle, Table table) {
@@ -126,7 +142,7 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
     }
 
     static TableIdentity identity(TableMetadata metadata, String schemaJson) {
-        return new TableIdentity("ICEBERG", metadata.uuid(), metadata.location(), Sha256Digests.sha256Hex(schemaJson));
+        return IcebergTableIdentity.of(metadata, schemaJson);
     }
 
     private static Optional<Map<String, String>> creationProperties(Table table, Snapshot snapshot,

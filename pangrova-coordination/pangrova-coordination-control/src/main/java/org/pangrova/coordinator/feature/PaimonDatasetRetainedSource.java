@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
@@ -29,16 +30,16 @@ public final class PaimonDatasetRetainedSource {
      */
     public static PaimonRetainedPublication restore(Version version, SourceHoldStatus member, CatalogRegistry catalogs,
             BiFunction<Reference, SnapshotPinOwner, PaimonRetainedPublication> publications) {
+        return restore(version, member, catalogs, publications, 1);
+    }
+
+    /** Materialized access is confined to the complete confirmed source-vector caller. */
+    static PaimonRetainedPublication restore(Version version, SourceHoldStatus member, CatalogRegistry catalogs,
+            BiFunction<Reference, SnapshotPinOwner, PaimonRetainedPublication> publications, int memberCount) {
         var definition = version.definition();
         var hold = member.hold();
-        if (definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || !"PAIMON".equals(hold.source().format())
-                || (version.state() != TrainingDatasetState.PUBLISHING
-                    && version.state() != TrainingDatasetState.PUBLISHED)
-                || version.pinState() != TrainingDatasetPinState.PINNED
-                    || member.state() != TrainingDatasetPinState.PINNED
-                || version.intent().isEmpty()) {
-            throw new IllegalStateException("Paimon Dataset reference requires confirmed retained source authority");
-        }
+        boolean materialized = definition.retainedMaterializedVector(memberCount);
+        requireConfirmed(version, member, materialized);
         DatasetRetainedSourceAuthority.requireOwner(definition, hold);
         if (definition.source().id().equals(hold.source().id())
                 && !definition.sourceCatalogSha256().equals(hold.catalogSha256())) {
@@ -47,10 +48,13 @@ public final class PaimonDatasetRetainedSource {
 
         var name = TrainingDatasetSourceRetention.name(hold.source());
         var tenant = definition.key().id().tenantId();
-        var catalog = RetainedCatalogDeployment.openPaimonMetadata(catalogs, name.catalog(), tenant)
+        var catalog = (materialized
+                ? RetainedCatalogDeployment.open(catalogs, name.catalog(), tenant)
+                : RetainedCatalogDeployment.openPaimonMetadata(catalogs, name.catalog(), tenant))
                 .requireExpected(hold.catalogSha256());
+        if (materialized) TrainingDatasetSourceRetention.requireServingPaimon(catalog);
         var descriptor = catalog.descriptor();
-        if (!"paimon".equals(descriptor.provider())) {
+        if (!ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())) {
             throw new IllegalStateException("Dataset source requires its exact Paimon catalog");
         }
         long snapshot = Long.parseLong(hold.source().snapshot());
@@ -74,5 +78,18 @@ public final class PaimonDatasetRetainedSource {
         }
         catalog.verifyCurrent();
         return restored;
+    }
+    private static void requireConfirmed(Version version, SourceHoldStatus member, boolean materialized) {
+        var definition = version.definition();
+        var hold = member.hold();
+        if ((!materialized && definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT)
+                || !ConnectorFormat.PAIMON.formatName().equals(hold.source().format())
+                || (version.state() != TrainingDatasetState.PUBLISHING
+                    && version.state() != TrainingDatasetState.PUBLISHED)
+                || version.pinState() != TrainingDatasetPinState.PINNED
+                    || member.state() != TrainingDatasetPinState.PINNED
+                || version.intent().isEmpty()) {
+            throw new IllegalStateException("Paimon Dataset reference requires confirmed retained source authority");
+        }
     }
 }

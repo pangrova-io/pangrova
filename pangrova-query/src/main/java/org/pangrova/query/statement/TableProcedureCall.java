@@ -13,6 +13,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Exact target and literal arguments shared by CALL admission and execution.
@@ -22,6 +24,7 @@ import java.util.Objects;
 @Internal
 public record TableProcedureCall(String procedureName, QualifiedTableName target, Map<String, String> arguments) {
     public static final String WARMUP_PROCEDURE_NAME = "warmup_table";
+    public static final String COMPACTION_STATUS_PROCEDURE_NAME = "compaction_status";
 
     public TableProcedureCall {
         Objects.requireNonNull(procedureName, "procedureName");
@@ -29,9 +32,40 @@ public record TableProcedureCall(String procedureName, QualifiedTableName target
         arguments = Map.copyOf(arguments);
     }
 
-    /** The built-in warmup reads rows; all connector procedures retain the maintenance mutation policy. */
+    /** Built-in reads never fall through to a mutating connector procedure. */
+    public boolean isBlobRead() {
+        return "read_blob".equalsIgnoreCase(procedureName);
+    }
+
+    /** Return true for built-ins that require SELECT on the exact table. */
+    public boolean readsTableData() {
+        return isWarmup() || isBlobRead();
+    }
+
     public boolean isWarmup() {
         return WARMUP_PROCEDURE_NAME.equalsIgnoreCase(procedureName);
+    }
+
+    /** Reads the durable Worker compaction receipt without executing a connector procedure. */
+    public boolean isCompactionStatus() {
+        return COMPACTION_STATUS_PROCEDURE_NAME.equalsIgnoreCase(procedureName);
+    }
+
+    /** Returns the explicitly selected compaction run, or empty for the table's latest durable run. */
+    public Optional<UUID> compactionRunId() {
+        if (!isCompactionStatus() || arguments.size() < 1 || arguments.size() > 2) {
+            throw invalid("compaction_status requires 'schema.table' and optionally an exact run UUID");
+        }
+        if (arguments.size() == 1) return Optional.empty();
+        String id = arguments.get("arg1");
+        if (id == null) throw invalid("compaction_status requires an exact run UUID");
+        try {
+            UUID uuid = UUID.fromString(id);
+            if (!uuid.toString().equalsIgnoreCase(id)) throw new IllegalArgumentException("Noncanonical UUID");
+            return Optional.of(uuid);
+        } catch (IllegalArgumentException failure) {
+            throw invalid("compaction_status requires an exact run UUID");
+        }
     }
 
     /** Binds catalog[.namespace].procedure; the target table always belongs to that exact catalog. */
@@ -46,6 +80,19 @@ public record TableProcedureCall(String procedureName, QualifiedTableName target
         var values = statement.arguments();
         if (warmup && (values.size() < 1 || values.size() > 2)) {
             throw invalid("warmup_table requires arguments: 'schema.table' or 'schema', 'table'");
+        }
+        if ("read_blob".equalsIgnoreCase(procedure)) {
+            if (name.size() != 2 || values.size() != 6) {
+                throw invalid("read_blob requires table, column, version, stable row ID, offset and length");
+            }
+            stringArgument(values, 1);
+            for (int i = 2; i < values.size(); i++) {
+                if (!(values.get(i) instanceof Literal literal)
+                        || !(literal.value() instanceof LiteralValue.IntegerValue number)
+                        || number.value() < 0 || (i == 2 && number.value() == 0)) {
+                    throw invalid("read_blob requires an exact positive version and nonnegative integer coordinates");
+                }
+            }
         }
         String first = stringArgument(values, 0);
         QualifiedTableName target;

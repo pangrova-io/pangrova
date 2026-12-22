@@ -12,9 +12,10 @@ import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.v2.DataSplit;
 
 /** One child manifest whose parent list and own bytes are pinned for a Native $files scan. */
-public record IcebergFileTableSplit(IcebergFileTableHandle selection,
+public record IcebergFileTableSplit(String catalogName, IcebergFileTableHandle selection,
         IcebergFileTableHandle.ManifestObject manifest) implements CanonicalConnectorSplit {
     public IcebergFileTableSplit {
+        Objects.requireNonNull(catalogName, "catalogName");
         Objects.requireNonNull(selection, "selection");
         Objects.requireNonNull(manifest, "manifest");
         if (!selection.manifests().contains(manifest) || selection.manifestSelection().empty()) {
@@ -57,7 +58,8 @@ public record IcebergFileTableSplit(IcebergFileTableHandle selection,
                 .setSystemTable(system)
                 .build();
         return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
-                "iceberg", selection.tableName(), list.manifestListLocation(),
+                "iceberg", catalogName + "." + selection.baseTable().schemaName() + "." + selection.tableName(),
+                list.manifestListLocation(),
                 manifest.uri(), manifest.uri(), 0,
                 manifest.length(), Map.of(), detail));
     }

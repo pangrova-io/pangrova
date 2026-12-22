@@ -1,5 +1,7 @@
 package org.pangrova.persistence.indexing.postgresql.build;
 
+// behaviour: index.build-claim-ownership
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;

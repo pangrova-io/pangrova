@@ -2,9 +2,6 @@ package org.pangrova.common.client.session;
 
 import java.time.Duration;
 import java.util.concurrent.ThreadLocalRandom;
-import org.pangrova.common.client.exception.PangrovaClientException;
-import org.pangrova.common.client.exception.PangrovaConnectionException;
-import org.pangrova.common.client.exception.PangrovaServerException;
 
 /**
  * Immutable retry policy for transient failure handling in the REST client.
@@ -96,23 +93,6 @@ public record RetryPolicy(
         if (baseMs <= 1) return Duration.ofMillis(baseMs);
         long jitteredMs = ThreadLocalRandom.current().nextLong(baseMs) + 1;
         return Duration.ofMillis(jitteredMs);
-    }
-
-    /**
-     * Determines if the given exception represents a transient failure
-     * that should be retried.
-     *
-     * @param exception the exception to evaluate
-     * @return true if the operation should be retried
-     */
-    public static boolean isRetryable(PangrovaClientException exception) {
-        if (exception instanceof PangrovaConnectionException) {
-            return true;
-        }
-        if (exception instanceof PangrovaServerException serverEx) {
-            return isRetryableStatus(serverEx.httpStatusCode());
-        }
-        return false;
     }
 
     /**

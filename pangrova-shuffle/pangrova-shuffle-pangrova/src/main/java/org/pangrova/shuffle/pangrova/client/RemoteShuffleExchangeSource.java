@@ -6,6 +6,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import com.google.protobuf.ByteString;
 import io.grpc.Context;
+import io.grpc.Status;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.v2.BatchChunk;
 import org.pangrova.protocol.v2.Checksum;
@@ -42,6 +43,7 @@ public final class RemoteShuffleExchangeSource implements org.pangrova.shuffle.a
     private final byte[] expectedManifest;
     private final ShufflePartitionReadRange readRange;
     private RuntimeException readFailure;
+    private boolean transportResumeUsed;
     private final AtomicBoolean finished = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -115,7 +117,7 @@ public final class RemoteShuffleExchangeSource implements org.pangrova.shuffle.a
         if (!validator.hasPartialBatch()) {
             rotateAtBatchBoundary();
         }
-        ReadBatchResponse frame = read.next();
+        ReadBatchResponse frame = nextWithBoundaryResume();
         if (frame == null) {
             throw RemoteShuffleClientException.corruption("partition stream ended before its terminal frame");
         }
@@ -125,6 +127,34 @@ public final class RemoteShuffleExchangeSource implements org.pangrova.shuffle.a
             case FRAME_NOT_SET -> throw RemoteShuffleClientException.corruption(
                     "partition stream contains an empty frame");
         };
+    }
+
+    private ReadBatchResponse nextWithBoundaryResume() {
+        try {
+            return read.next();
+        } catch (RemoteShuffleClientException failure) {
+            if (closed.get() || readRange == null || transportResumeUsed || validator.hasPartialBatch()
+                    || Status.fromThrowable(failure).getCode() != Status.Code.UNAVAILABLE) {
+                throw failure;
+            }
+            // Keep the existing validator and original certified range. A partial batch
+            // may already have reached Native, so its chunks are never replayed here.
+            transportResumeUsed = true;
+            try {
+                var previous = read;
+                previous.close();
+                ownedReads.remove(previous);
+                if (closed.get()) throw failure;
+                var capability = currentCapability();
+                read = openRead(capability, validator.nextBatchSequence());
+                ownedReads.add(read);
+                activeCapability = capability;
+                return read.next();
+            } catch (RuntimeException resumeFailure) {
+                if (resumeFailure != failure) resumeFailure.addSuppressed(failure);
+                throw resumeFailure;
+            }
+        }
     }
 
     /** Returns the last completely verified batch sequence. */

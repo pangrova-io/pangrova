@@ -152,10 +152,6 @@ public final class TestWorkerInfoBuilder {
     }
 
     private static CapabilityInventory loadCanonicalInventory() {
-        try {
-            return CapabilityInventory.parseFrom(ActualNativeCatalogue.bytes());
-        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-            throw new IllegalStateException("Actual Native catalogue exporter artifact is malformed", failure);
-        }
+        return ActualNativeCatalogue.inventory();
     }
 }

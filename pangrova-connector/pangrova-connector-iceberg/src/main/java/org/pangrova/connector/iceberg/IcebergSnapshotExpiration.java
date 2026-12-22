@@ -29,9 +29,19 @@ final class IcebergSnapshotExpiration {
     }
 
     static Prepared prepare(Catalog catalog, Table table, int retainLast, Long olderThanMs) {
+        return prepare(catalog, table, retainLast, olderThanMs, java.util.Optional.empty(), () -> {});
+    }
+
+    static Prepared prepare(Catalog catalog, Table table, int retainLast, Long olderThanMs,
+            java.util.Optional<org.pangrova.connector.api.metadata.ConnectorMaintenanceRun> run,
+            Runnable requireAuthority) {
         IcebergDeclarationCommit.requireSupported(catalog, table);
         var operations = operations(table);
         var base = operations.refresh();
+        if (run.isPresent() && !run.orElseThrow().versionBefore().equals(
+                IcebergReadBinder.currentVersion(base).token())) {
+            throw new IllegalStateException("Iceberg expiration differs from the admitted table version");
+        }
         if (base.propertyAsBoolean(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED,
                 TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT)) {
             // This SDK commit option deletes old metadata independently of the expiration cleanup level.
@@ -40,7 +50,7 @@ final class IcebergSnapshotExpiration {
         }
         var selected = new BaseTable(new StaticTableOperations(base, operations.io()), table.name());
         IcebergManifestCompatibility.requireAllRetained(selected);
-        var exact = new IcebergDeclarationTableOperations(operations, base, () -> {});
+        var exact = new IcebergDeclarationTableOperations(operations, base, requireAuthority);
         return new Prepared(configure(new BaseTable(exact, table.name()), retainLast, olderThanMs), exact);
     }
 
@@ -69,6 +79,7 @@ final class IcebergSnapshotExpiration {
     }
 
     private static ExpireSnapshots configure(Table table, int retainLast, Long olderThanMs) {
+        IcebergSnapshotPinProvider.requirePermanentOwners(table);
         ExpireSnapshots expiration = table.expireSnapshots().retainLast(retainLast)
                 .cleanupLevel(ExpireSnapshots.CleanupLevel.NONE).cleanExpiredMetadata(false);
         if (olderThanMs != null) expiration.expireOlderThan(olderThanMs);

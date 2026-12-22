@@ -20,12 +20,14 @@ package org.pangrova.persistence.semantic.postgresql;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.semantic.api.exception.SemanticStoreException;
 import org.pangrova.semantic.api.identity.SemanticViewId;
 import org.pangrova.semantic.api.publication.SemanticViewPublication;
 import org.pangrova.semantic.api.version.SemanticViewStore;
 import org.pangrova.semantic.api.enums.SemanticViewValidationState;
 import org.pangrova.semantic.api.version.SemanticViewVersion;
+import org.pangrova.semantic.api.version.SemanticViewVersionStatus;
 
 import java.time.Instant;
 import java.util.List;
@@ -105,8 +107,8 @@ class JdbcSemanticViewStoreTest {
                 });
         assertThat(store.listVersionStatuses("tenant-a", "lake", "sales", 10))
                 .extracting(status -> List.of(
-                        status.version().id().viewName(),
-                        status.version().version(),
+                        status.id().viewName(),
+                        status.version(),
                         status.active(),
                         status.activeVersion().orElseThrow(),
                         status.publicationEpoch()))
@@ -114,6 +116,40 @@ class JdbcSemanticViewStoreTest {
                         List.of("revenue", 3L, true, 3L, 2L),
                         List.of("revenue", 2L, false, 3L, 2L),
                         List.of("revenue", 1L, false, 3L, 2L));
+    }
+
+    @Test
+    void statusProjectionPreservesMetadataWithoutLoadingDefinitions() {
+        var largeContent = "abcdefghijklmnop".repeat(16_384);
+        var first = "{\"definition\":\"" + largeContent + "\",\"version\":1}";
+        var next = "{\"definition\":\"" + largeContent + "\",\"version\":2}";
+        var invalid = "{\"definition\":\"" + largeContent + "\",\"version\":3}";
+        var second = new SemanticViewId("tenant-a", "lake", "sales", "z-new-view");
+        store.createVersion(new SemanticViewVersion(VIEW, 1, "semantic-owner", first,
+                Sha256Digests.sha256Hex(first), SemanticViewValidationState.VALIDATED, null, NOW));
+        store.createVersion(new SemanticViewVersion(VIEW, 2, "next-owner", next,
+                Sha256Digests.sha256Hex(next), SemanticViewValidationState.VALIDATED, null, NOW.plusSeconds(2)));
+        store.createVersion(new SemanticViewVersion(second, 1, "unpublished-owner", invalid,
+                Sha256Digests.sha256Hex(invalid), SemanticViewValidationState.INVALID,
+                "unknown measure", NOW.plusSeconds(3)));
+        store.publishVersion(VIEW, 2, OptionalLong.empty(), "release-owner", NOW.plusSeconds(4));
+
+        var statuses = store.listVersionStatuses("tenant-a", "lake", "sales", 3);
+        assertThat(statuses).hasSize(3);
+        assertThat(statuses.get(0)).isEqualTo(new SemanticViewVersionStatus(
+                VIEW, 2, "next-owner", SemanticViewValidationState.VALIDATED,
+                NOW.plusSeconds(2), OptionalLong.of(2), 1));
+        assertThat(statuses.get(1).active()).isFalse();
+        assertThat(statuses.get(1).ownerPrincipal()).isEqualTo("semantic-owner");
+        assertThat(statuses.get(2)).isEqualTo(new SemanticViewVersionStatus(
+                second, 1, "unpublished-owner", SemanticViewValidationState.INVALID,
+                NOW.plusSeconds(3), OptionalLong.empty(), 0));
+        assertThat(store.listVersionStatuses("tenant-a", "lake", "sales", 2))
+                .containsExactlyElementsOf(statuses.subList(0, 2));
+
+        assertThat(store.findVersion(VIEW, 1).orElseThrow().definitionJson())
+                .contains(largeContent);
+        assertThat(store.listVersions(VIEW)).hasSize(2);
     }
 
     @Test

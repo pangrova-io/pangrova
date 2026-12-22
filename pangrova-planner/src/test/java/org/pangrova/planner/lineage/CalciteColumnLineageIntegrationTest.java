@@ -58,6 +58,18 @@ class CalciteColumnLineageIntegrationTest {
     }
 
     @Test
+    void correlatedSeriesDependsOnItsBoundsAndKeepsTheInputColumnDirect() {
+        var columns = plan("SELECT r.id, s.n FROM lake.src r "
+                + "CROSS JOIN LATERAL TABLE(GENERATE_SERIES(r.id, r.amount, 2)) AS s(n)");
+        assertThat(columns).hasSize(2);
+        assertThat(columns.get(0).expression()).isEqualTo(ColumnDerivationKind.DIRECT);
+        assertThat(columns.get(0).sourceColumns()).containsExactly(source("src", "id"));
+        assertThat(columns.get(1).expression()).isEqualTo(ColumnDerivationKind.TRANSFORM);
+        assertThat(columns.get(1).sourceColumns())
+                .containsExactlyInAnyOrder(source("src", "id"), source("src", "amount"));
+    }
+
+    @Test
     void nestedAggregateRetainsItsKindThroughProjectionAndSort() {
         var columns = plan("SELECT total + 1 AS adjusted FROM "
                 + "(SELECT SUM(amount) AS total FROM lake.src) s ORDER BY adjusted");

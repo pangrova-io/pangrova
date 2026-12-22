@@ -1,9 +1,9 @@
 """Canonical private locator checkpoint value and local exhausted-member denial (no Arrow dependency)."""
-import importlib.util
+import pangrova
 import unittest
 from time import monotonic
 
-from qualification.dataset_locator import LocatorCheckpoint, verify_locator_page
+from pangrova._dataset_locator import LocatorCheckpoint, verify_locator_page
 from pangrova.client import QueryBatchStream
 from pangrova.dataset import DatasetReadError
 from pangrova.errors import PangrovaError
@@ -14,8 +14,12 @@ class LocatorCheckpointTest(unittest.TestCase):
     MEMBER = "b" * 64
     PREFIX = f"physical-locator-checkpoint-v1:{PLAN}:{MEMBER}:"
 
-    def test_unqualified_locator_is_not_part_of_the_sdk_package(self):
-        self.assertIsNone(importlib.util.find_spec("pangrova._dataset_locator"))
+    def test_unqualified_locator_is_private_and_not_exported_as_sdk_capability(self):
+        # The implementation now lives in the private SDK package to exercise
+        # actual Flight consumption, but remains absent from the public API.
+        for name in ("LocatorCheckpoint", "discover_physical_member", "read_and_confirm_physical_page"):
+            self.assertNotIn(name, pangrova.__all__)
+            self.assertFalse(hasattr(pangrova, name))
 
     def test_token_encodes_signed_64bit_exhausted_progress_without_credentials(self):
         for position, exhausted, suffix in (
@@ -48,7 +52,7 @@ class LocatorCheckpointTest(unittest.TestCase):
         restored = LocatorCheckpoint.from_token(checkpoint.to_token())
         stream = QueryBatchStream(self.NoQuery(), None, monotonic() + 5, None)
         with self.assertRaisesRegex(DatasetReadError, "member is exhausted"):
-            verify_locator_page(stream, restored, None, 3, 4096)
+            verify_locator_page(stream, restored, None, 3, 4096, read_id=self.NoQuery.query_id)
         with self.assertRaisesRegex(PangrovaError, "closed"):
             next(stream)
 
@@ -57,7 +61,7 @@ class LocatorCheckpointTest(unittest.TestCase):
         for rows, size in ((0, 4096), (3, 0), (True, 4096)):
             stream = QueryBatchStream(self.NoQuery(), None, monotonic() + 5, None)
             with self.assertRaisesRegex(ValueError, "bound"):
-                verify_locator_page(stream, checkpoint, None, rows, size)
+                verify_locator_page(stream, checkpoint, None, rows, size, read_id=self.NoQuery.query_id)
             with self.assertRaisesRegex(PangrovaError, "closed"):
                 next(stream)
 

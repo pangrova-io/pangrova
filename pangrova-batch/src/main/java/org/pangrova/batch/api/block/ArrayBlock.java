@@ -1,6 +1,6 @@
 package org.pangrova.batch.api.block;
 
-import org.pangrova.batch.api.enums.BlockTypeId;
+import org.pangrova.batch.api.block.enums.BlockTypeId;
 
 import org.pangrova.common.api.annotation.Experimental;
 

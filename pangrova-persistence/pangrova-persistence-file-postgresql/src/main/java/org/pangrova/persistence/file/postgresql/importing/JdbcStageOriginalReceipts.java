@@ -1,6 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
-import org.pangrova.persistence.file.postgresql.enums.StageOriginalReceiptKind;
+import org.pangrova.persistence.file.postgresql.importing.enums.StageOriginalReceiptKind;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Optional;

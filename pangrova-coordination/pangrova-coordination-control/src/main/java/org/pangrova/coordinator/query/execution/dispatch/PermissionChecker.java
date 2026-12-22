@@ -33,6 +33,7 @@ import org.pangrova.parser.api.ast.statement.DropCatalogStatement;
 import org.pangrova.parser.api.ast.statement.CreateStorageProfileStatement;
 import org.pangrova.parser.api.ast.statement.DropStorageProfileStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExternalTableStatement;
 import org.pangrova.parser.api.ast.statement.dml.DeleteStatement;
 import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
 import org.pangrova.parser.api.ast.statement.dml.UpdateStatement;
@@ -68,6 +69,25 @@ public final class PermissionChecker {
             // The task's atomic persistence operation rechecks current grant-option authority under the mutation gate.
             return;
         }
+        if (stmt instanceof org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.BackfillColumnStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.CancelBackfillStatement) {
+            checkGeneratedBackfill(stmt, context, accessControl, user);
+            return;
+        }
+        if (stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement) {
+            if (accessControl == null || user == null || context.tenantId() == null || context.tenantId().isBlank()) {
+                throw new AccessDeniedException("Quality SQL requires an authenticated tenant and access control");
+            }
+            var target = StatementTableTargets.resolve(stmt, context);
+            checkReservedDynamicTableGeneration(stmt, target);
+            accessControl.checkCanSelectFromTable(user, target.catalog(), target.schema(), target.table());
+            if (stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Create
+                    || stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop) {
+                accessControl.checkCanAlterTable(user, target.catalog(), target.schema(), target.table());
+            }
+            return;
+        }
         if (stmt instanceof DescribeTableStatement describe) {
             checkDescribe(describe, context, accessControl, user);
             return;
@@ -97,10 +117,24 @@ public final class PermissionChecker {
             checkCatalogPrivilege(stmt, accessControl, user);
             return;
         }
+        if (stmt instanceof ExternalTableStatement && (accessControl == null || user == null)) {
+            throw new AccessDeniedException(
+                    "Authenticated external table principal and access-control provider are required");
+        }
+        if (stmt instanceof org.pangrova.parser.api.ast.statement.maintenance.CallStatement call
+                && org.pangrova.query.statement.TableProcedureCall.bind(call).isBlobRead()
+                && (accessControl == null || user == null || context == null)) {
+            throw new AccessDeniedException("Reading a Blob requires an authenticated query");
+        }
         boolean viewMutation = stmt instanceof org.pangrova.parser.api.ast.statement.CreateViewStatement
                 || stmt instanceof org.pangrova.parser.api.ast.statement.DropViewStatement;
         if (viewMutation && (accessControl == null || user == null)) {
             throw new AccessDeniedException("Authenticated view principal and access-control provider are required");
+        }
+        if (stmt instanceof org.pangrova.parser.api.ast.statement.maintenance.CallStatement call
+                && org.pangrova.query.statement.TableProcedureCall.bind(call).isCompactionStatus()
+                && (accessControl == null || user == null)) {
+            throw new AccessDeniedException("Authenticated compaction history authority is required");
         }
         QualifiedTableName parts = context == null ? null
                 : StatementTableTargets.resolve(stmt, context);
@@ -126,6 +160,23 @@ public final class PermissionChecker {
         }
     }
 
+    private static void checkGeneratedBackfill(Statement statement, QuerySession context,
+            AccessControl authority, UserIdentity user) {
+        if (authority == null || user == null || context == null) {
+            throw new AccessDeniedException("Authenticated generated backfill authority is required");
+        }
+        var table = StatementTableTargets.resolve(statement, context);
+        checkReservedDynamicTableGeneration(statement, table);
+        if (statement instanceof org.pangrova.parser.api.ast.statement.CancelBackfillStatement
+                || statement instanceof org.pangrova.parser.api.ast.statement.BackfillColumnStatement) {
+            authority.checkCanAlterTable(user, table.catalog(), table.schema(), table.table());
+        } else {
+            var read = authority.beginReadAuthorization(user);
+            read.requireSelect(table.catalog(), table.schema(), table.table());
+            read.requireUnfilteredMetadata(table.catalog(), table.schema(), table.table());
+        }
+    }
+
     private static void checkDescribe(DescribeTableStatement statement, QuerySession context,
             AccessControl authority, UserIdentity user) {
         if (authority == null || user == null || context == null) {
@@ -147,7 +198,7 @@ public final class PermissionChecker {
             AccessControl accessControl, QualifiedTableName parts) {
         boolean readOnly = stmt instanceof org.pangrova.parser.api.ast.statement.maintenance.AnalyzeStatement
                 || (stmt instanceof org.pangrova.parser.api.ast.statement.maintenance.CallStatement call
-                && org.pangrova.query.statement.TableProcedureCall.bind(call).isWarmup());
+                && org.pangrova.query.statement.TableProcedureCall.bind(call).readsTableData());
         if (readOnly) {
             accessControl.checkCanSelectFromTable(user, parts.catalog(), parts.schema(), parts.table());
         } else {
@@ -282,7 +333,8 @@ public final class PermissionChecker {
             ac.checkCanDropView(user, c, s, t);
         } else if (stmt instanceof DropTableStatement) {
             ac.checkCanDropTable(user, c, s, t);
-        } else if (stmt instanceof CreateTableStatement || stmt instanceof CreateTableAsSelectStatement) {
+        } else if (stmt instanceof CreateTableStatement || stmt instanceof CreateTableAsSelectStatement
+                || stmt instanceof ExternalTableStatement.Register) {
             ac.checkCanCreateTable(user, c, s, t);
         } else if (stmt instanceof AlterTableStatement.RenameTable rename) {
             var target = QualifiedTableNames.resolveRenameTarget(rename.newName().parts(), source);

@@ -1,6 +1,5 @@
 package org.pangrova.filesystem.s3.object;
 
-import org.pangrova.testing.testkit.file.S3UploadWire;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
@@ -11,13 +10,15 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ExactMetadataObjectTransfer;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
+import org.pangrova.testing.testkit.file.S3UploadWire;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -25,7 +26,6 @@ import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.services.s3.S3Client;
 
-import javax.net.ssl.TrustManagerFactory;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.ssl.TrustManagerFactory;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -259,12 +260,30 @@ class S3ExpectedOwnerTlsTest {
     }
 
     @Test
+    void missingVersionHeaderCannotProveAnImmutableVersionOrAReplacedNullSlot() throws Exception {
+        try (var fixture = new Fixture(directory);
+                var namespace = S3VersionedObjectNamespace.takeOwnership(fixture.client(), fixture.location)) {
+            var original = namespace.firstPage("retired/", 10).versions().get(0);
+            var slot = new org.pangrova.filesystem.api.object.VersionedObjectNamespace.Version(
+                    original.scopeSha256(), original.key(), "null", false);
+            fixture.omitHeadVersion = true;
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> namespace.metadata(original))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("different object version");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> namespace.metadata(slot))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("different object version");
+            assertThat(fixture.versionQueries).containsExactly("versionId=" + VERSION, "versionId=null");
+            assertThat(fixture.calls).containsExactly("VERSIONS", "HEAD", "HEAD", "VERSIONS");
+            fixture.verifyOwner();
+        }
+    }
+
+    @Test
     void ordinaryVersionedNamespaceUsesTheSameOwnerIdentity() throws Exception {
         try (var fixture = new Fixture(directory);
                 var namespace = S3VersionedObjectNamespace.takeOwnership(fixture.client(), fixture.location)) {
             var digest = Sha256Digests.sha256().digest(DATA);
             assertThat(namespace.create("retired/object", S3ExpectedOwnerTlsTest::input, DATA.length, digest, Map.of()))
-                    .isEqualTo(org.pangrova.filesystem.api.enums.ObjectNamespaceCreateOutcome.CREATED);
+                    .isEqualTo(org.pangrova.filesystem.api.object.enums.ObjectNamespaceCreateOutcome.CREATED);
             assertThat(namespace.matches("retired/object", DATA.length, digest)).isTrue();
             try (var bytes = namespace.open("retired/object", DATA.length)) {
                 assertThat(bytes.readAllBytes()).isEqualTo(DATA);
@@ -291,6 +310,8 @@ class S3ExpectedOwnerTlsTest {
         private final List<String> owners = new CopyOnWriteArrayList<>();
         private final List<Boolean> signedOwners = new CopyOnWriteArrayList<>();
         private final List<S3UploadWire.Recorded> uploads = new CopyOnWriteArrayList<>();
+        private final List<String> versionQueries = new CopyOnWriteArrayList<>();
+        private volatile boolean omitHeadVersion;
         private volatile boolean deleted;
 
         Fixture(Path directory) throws Exception {
@@ -321,10 +342,10 @@ class S3ExpectedOwnerTlsTest {
         S3Client client(boolean singleAttempt) {
             var profile = location.profile();
             var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "secret"));
-            var builder = S3SdkClients.syncBuilder(profile.region(), URI.create(profile.endpoint()), true, credentials);
+            var builder = S3ClientRoutes.syncBuilder(profile.region(), URI.create(profile.endpoint()), true, credentials);
             ObjectStoreS3ClientPolicy.configure(builder, singleAttempt);
             builder.httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(managers::getTrustManagers));
-            return S3SdkClients.openSync(builder, profile);
+            return S3ClientRoutes.openSync(builder, profile);
         }
 
         void verifyOwner() {
@@ -343,6 +364,10 @@ class S3ExpectedOwnerTlsTest {
                 switch (operation) {
                     case "HEAD" -> {
                         metadata(exchange);
+                        if (omitHeadVersion) {
+                            versionQueries.add(exchange.getRequestURI().getRawQuery());
+                            exchange.getResponseHeaders().remove("x-amz-version-id");
+                        }
                         exchange.getResponseHeaders().set("Content-Length", Long.toString(DATA.length));
                         exchange.getResponseHeaders().set("x-amz-checksum-sha256",
                                 java.util.Base64.getEncoder().encodeToString(Sha256Digests.sha256().digest(DATA)));

@@ -8,8 +8,8 @@ import org.pangrova.indexing.api.data.CompositeIndexKey;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
 import org.pangrova.indexing.api.enums.IndexType;
-import org.pangrova.indexing.api.data.BTreeIndexData;
-import org.pangrova.indexing.api.data.BTreePage;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreePage;
 import org.pangrova.indexing.api.data.IndexData;
 import org.pangrova.connector.api.index.predicate.IndexPredicate;
 

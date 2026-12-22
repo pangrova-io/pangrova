@@ -16,6 +16,7 @@ import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.PangrovaE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 
+import java.time.LocalTime;
 import java.util.List;
 import java.util.UUID;
 import java.nio.file.Files;
@@ -51,6 +52,53 @@ class PaimonLanceNativeReadE2ETest extends PangrovaE2ETestBase {
         assertThat(rows.get(1).getRaw("embedding")).isNull();
         assertThat((float[]) rows.get(0).getRaw("embedding")).containsExactly(1.0f, -2.0f, 3.5f);
         assertThat((float[]) rows.get(2).getRaw("embedding")).containsExactly(0.0f, 4.0f, -5.0f);
+    }
+
+    @Test
+    void nullableTimePartitionsAndPrimaryKeyMergeUseExactLogicalTime() throws Exception {
+        Options options = new Options();
+        options.setString("warehouse", warehouse());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase(DATABASE, true);
+            for (boolean primary : new boolean[] {false, true}) {
+                String table = "partition_time_" + UUID.randomUUID().toString().replace("-", "");
+                var id = Identifier.create(DATABASE, table);
+                var schema = Schema.newBuilder().column("id", DataTypes.BIGINT())
+                        .column("capture_time", DataTypes.TIME(3)).column("amount", DataTypes.BIGINT())
+                        .partitionKeys("capture_time").option("bucket", "1").option("bucket-key", "id")
+                        .option("file.format", "lance");
+                if (primary) schema.primaryKey("capture_time", "id");
+                catalog.createTable(id, schema.build(), false);
+                var source = (FileStoreTable) catalog.getTable(id);
+                if (primary) {
+                    writeBatch(source, GenericRow.of(1L, 45_296_789, 10L), GenericRow.of(2L, 45_296_789, 20L));
+                    writeBatch(source, GenericRow.of(1L, 45_296_789, 30L), GenericRow.of(3L, 45_296_789, 40L));
+                    assertThat(source.newReadBuilder().newScan().plan().splits().stream()
+                            .map(org.apache.paimon.table.source.DataSplit.class::cast))
+                            .anySatisfy(split -> assertThat(split.dataFiles()).hasSize(2));
+                } else {
+                    writeBatch(source, GenericRow.of(1L, 45_296_789, 10L),
+                            GenericRow.of(2L, null, 20L), GenericRow.of(3L, 0, 30L));
+                    writeBatch(source, GenericRow.of(4L, null, 40L), GenericRow.of(5L, 86_399_999, 50L));
+                }
+                String name = CATALOG + "." + DATABASE + "." + table;
+                var rows = executeQuery("SELECT id, capture_time, amount FROM " + name + " ORDER BY id");
+                assertThat(rows).extracting(row -> row.getLong("id"))
+                        .containsExactlyElementsOf(primary ? List.of(1L, 2L, 3L) : List.of(1L, 2L, 3L, 4L, 5L));
+                assertThat(rows).extracting(row -> row.getLong("amount"))
+                        .containsExactlyElementsOf(primary ? List.of(30L, 20L, 40L) : List.of(10L, 20L, 30L, 40L, 50L));
+                assertThat(rows.get(0).getTime("capture_time")).isEqualTo(LocalTime.of(12, 34, 56, 789_000_000));
+                if (primary) {
+                    assertThat(rows).allSatisfy(row -> assertThat(row.getTime("capture_time"))
+                            .isEqualTo(LocalTime.of(12, 34, 56, 789_000_000)));
+                } else {
+                    assertThat(rows.get(1).getTime("capture_time")).isNull();
+                    assertThat(rows.get(2).getTime("capture_time")).isEqualTo(LocalTime.MIDNIGHT);
+                    assertThat(rows.get(3).getTime("capture_time")).isNull();
+                    assertThat(rows.get(4).getTime("capture_time")).isEqualTo(LocalTime.of(23, 59, 59, 999_000_000));
+                }
+            }
+        }
     }
 
     private static void writeSdkFile(String table) throws Exception {

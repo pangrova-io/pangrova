@@ -32,6 +32,11 @@ public enum MaintenanceOperation {
         }
     }
 
+    /** Canonical history and scheduling action shared by its public procedure aliases. */
+    public MaintenanceOperation canonicalAction() {
+        return isCompaction() ? COMPACT : (isOrphanCleanup() ? REMOVE_ORPHAN_FILES : this);
+    }
+
     /** Compaction is a single action even though it has two user-facing names. */
     public boolean isCompaction() {
         return this == COMPACT || this == OPTIMIZE;

@@ -8,6 +8,10 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -28,8 +32,11 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.FileAccessSignature;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
+import org.pangrova.security.api.audit.AuditEvent;
+import org.pangrova.security.api.enums.AuditEventType;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -49,14 +56,18 @@ class FileSpaceOssExactReadTest {
     @TempDir
     static Path directory;
 
+    private final java.util.Queue<AuditEvent> downloads = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final AtomicInteger heads = new AtomicInteger();
     private final AtomicInteger gets = new AtomicInteger();
     private final AtomicLong clock = new AtomicLong();
     private TestTlsAuthority authority;
     private HttpsServer server;
     private FileSpaceFileResource worker;
+    private FileAccessDescriptor grant;
     private String descriptor;
     private volatile String current;
+    private volatile String deletedVersion;
+    private final AtomicInteger deleteEvents = new AtomicInteger();
     private volatile String readVersion;
     private volatile boolean advance;
     private volatile boolean missing;
@@ -81,10 +92,13 @@ class FileSpaceOssExactReadTest {
 
     @BeforeEach
     void createWorker() throws Exception {
+        downloads.clear();
         heads.set(0);
         gets.set(0);
         clock.set(1);
         current = FIRST;
+        deletedVersion = null;
+        deleteEvents.set(0);
         readVersion = null;
         advance = false;
         missing = false;
@@ -95,8 +109,11 @@ class FileSpaceOssExactReadTest {
                 TestHttpsEndpoint.trustContext(authority.root()));
         var mapper = JsonMapperFactory.create();
         worker = new FileSpaceFileResource(new ObjectStoreAccessorFactory(List.of(provider)),
-                SECRET, mapper, clock::get, event -> {});
-        var grant = new FileAccessDescriptor("oss", StorageType.OSS, "test-bucket", "files",
+                SECRET, mapper, clock::get, event -> {
+                    if (event.eventType() == AuditEventType.FILE_DOWNLOADED) downloads.add(event);
+                    if (event.eventType() == AuditEventType.FILE_DELETED) deleteEvents.incrementAndGet();
+                });
+        grant = new FileAccessDescriptor("oss", StorageType.OSS, "test-bucket", "files",
                 "https://localhost:" + server.getAddress().getPort(), "cn-hangzhou", true,
                 "files", "data.bin", "read", EXPIRY, "00000000-0000-0000-0000-000000000001",
                 "alice", "tenant-a", "00000000-0000-0000-0000-000000000002", 1);
@@ -106,6 +123,76 @@ class FileSpaceOssExactReadTest {
     @AfterEach
     void stopWorker() {
         if (worker != null) worker.close();
+    }
+
+    @Test
+    void retirementJoinsTheSelectedVersionThroughFinalFlushAndDownloadAudit() throws Exception {
+        var flushing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var retiring = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        var sink = new ByteArrayOutputStream() {
+            @Override public void flush() throws IOException {
+                flushing.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new IOException("Download flush timed out");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(interrupted);
+                }
+            }
+        };
+        advance = true;
+        try (var response = get(FIRST, "bytes=2-4", tag(FIRST), tag(FIRST))) {
+            var stream = (StreamingOutput) response.getEntity();
+            var delivery = pool.submit(() -> {
+                stream.write(sink);
+                return sink.toString(StandardCharsets.US_ASCII);
+            });
+            assertThat(flushing.await(5, TimeUnit.SECONDS)).isTrue();
+            var close = pool.submit(() -> {
+                retiring.countDown();
+                worker.close();
+                return List.copyOf(downloads);
+            });
+            assertThat(retiring.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> close.get(150, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+            assertThat(downloads).isEmpty();
+            release.countDown();
+            assertThat(delivery.get(5, TimeUnit.SECONDS)).isEqualTo("234");
+            assertThat(close.get(5, TimeUnit.SECONDS)).extracting(AuditEvent::bytesRead).containsExactly(3L);
+            assertThat(heads).hasValue(1);
+            assertThat(gets).hasValue(1);
+            assertThat(readVersion).isEqualTo(FIRST);
+            assertThat(current).isEqualTo(SECOND);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void retirementClosesTheOpenedVersionBeforeTheHttpWriterEnters() throws IOException {
+        advance = true;
+        try (var response = get(FIRST, "bytes=2-4", tag(FIRST), tag(FIRST))) {
+            assertThat(response.getStatus()).isEqualTo(206);
+            assertThat(heads).hasValue(1);
+            assertThat(gets).hasValue(1);
+            assertThat(readVersion).isEqualTo(FIRST);
+            assertThat(current).isEqualTo(SECOND);
+
+            // The provider was opened before Jersey invoked the entity writer.
+            // Shutdown must also retire the stream that never entered delivery.
+            worker.close();
+            var sink = new ByteArrayOutputStream();
+            var stream = (StreamingOutput) response.getEntity();
+            assertThatThrownBy(() -> stream.write(sink)).isInstanceOf(IllegalStateException.class);
+            assertThat(sink.size()).isZero();
+            assertThat(downloads).isEmpty();
+            assertThat(gets).hasValue(1);
+            assertThat(deleteEvents).hasValue(0);
+        }
     }
 
     @Test
@@ -130,6 +217,21 @@ class FileSpaceOssExactReadTest {
         assertThat(heads).hasValue(2);
         assertThat(gets).hasValue(2);
         assertThat(readVersion).isEqualTo(SECOND);
+    }
+
+    @Test
+    void admittedWindowPreservesTheImmutableGenerationProvenByHead() throws IOException {
+        advance = true;
+        var window = worker.read(grant, 2, 3, FIRST);
+        try (var input = window.stream()) {
+            assertThat(window.stat().providerVersion()).isEqualTo(FIRST);
+            assertThat(window.stat().immutableVersionId()).isEqualTo(FIRST);
+            assertThat(window.stat().size()).isEqualTo(3);
+            assertThat(window.totalSize()).isEqualTo(10);
+            assertThat(new String(input.readAllBytes(), StandardCharsets.US_ASCII)).isEqualTo("234");
+        }
+        assertThat(readVersion).isEqualTo(FIRST);
+        assertThat(current).isEqualTo(SECOND);
     }
 
     @Test
@@ -193,6 +295,44 @@ class FileSpaceOssExactReadTest {
         assertThat(gets).hasValue(0);
     }
 
+    @Test
+    void listedValidatorPinsTheVersionBeforeConcurrentReplacement() throws Exception {
+        advance = true;
+        try (var removed = delete(new FileDeleteCondition(null, tag(FIRST)))) {
+            assertThat(removed.getStatus()).isEqualTo(204);
+        }
+        assertThat(current).isEqualTo(SECOND);
+        assertThat(deletedVersion).isEqualTo(FIRST);
+        assertThat(deleteEvents).hasValue(1);
+    }
+
+    @Test
+    void staleMissingAndAmbiguousIdentitiesCannotAuthorizeDeletion() {
+        assertThatThrownBy(() -> delete(null)).isInstanceOf(PangrovaException.class);
+        assertThatThrownBy(() -> delete(new FileDeleteCondition(FIRST, tag(FIRST))))
+                .isInstanceOf(PangrovaException.class);
+        assertThatThrownBy(() -> delete(new FileDeleteCondition(null, " "))).isInstanceOf(PangrovaException.class);
+        assertThat(heads).hasValue(0);
+        current = SECOND;
+        assertThatThrownBy(() -> delete(new FileDeleteCondition(null, tag(FIRST))))
+                .isInstanceOfSatisfying(PangrovaException.class, failure -> assertThat(failure.getErrorCode())
+                        .isEqualTo(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED));
+        expire = true;
+        assertThatThrownBy(() -> delete(new FileDeleteCondition(null, tag(SECOND))))
+                .isInstanceOfSatisfying(PangrovaException.class, failure -> assertThat(failure.getErrorCode())
+                        .isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
+        assertThat(deletedVersion).isNull();
+        assertThat(deleteEvents).hasValue(0);
+    }
+
+    private Response delete(FileDeleteCondition condition) throws IOException {
+        var mapper = JsonMapperFactory.create();
+        var body = mapper.valueToTree(grant);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) body).put("operation", "delete");
+        var encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(mapper.writeValueAsBytes(body));
+        return worker.delete(encoded, FileAccessSignature.sign(SECRET, encoded), condition);
+    }
+
     private Response get(String version, String range, String ifMatch, String ifRange) throws IOException {
         return worker.get(descriptor, FileAccessSignature.sign(SECRET, descriptor),
                 null, null, version, range, ifMatch, ifRange);
@@ -222,6 +362,17 @@ class FileSpaceOssExactReadTest {
                 if (advance) current = SECOND;
                 if (expire) clock.set(EXPIRY);
                 exchange.sendResponseHeaders(200, -1);
+                return;
+            }
+            if ("HEAD".equals(exchange.getRequestMethod()) && ("versionId=" + FIRST).equals(query)) {
+                metadata(exchange, FIRST, FIRST_BYTES.length);
+                exchange.sendResponseHeaders(200, -1);
+                return;
+            }
+            if ("DELETE".equals(exchange.getRequestMethod())) {
+                deletedVersion = query == null ? "UNCONDITIONAL" : query.substring("versionId=".length());
+                exchange.getResponseHeaders().set("x-oss-version-id", deletedVersion);
+                exchange.sendResponseHeaders(204, -1);
                 return;
             }
             if (!"GET".equals(exchange.getRequestMethod()) || query == null || !query.startsWith("versionId=")) {

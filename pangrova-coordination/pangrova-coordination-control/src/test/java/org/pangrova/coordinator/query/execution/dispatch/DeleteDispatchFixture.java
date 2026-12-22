@@ -42,6 +42,7 @@ import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.DeleteFilter;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -93,7 +94,10 @@ final class DeleteDispatchFixture {
         final QueryStateMachine stateMachine = new QueryStateMachine();
         final QuerySession session = new QuerySession(
                 QUERY_ID, Map.of(), new UserIdentity("delete-user", Set.of(), Map.of(),
-                        Instant.EPOCH), "delete-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                        Instant.EPOCH), "delete-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         final StatementExecutionContext context = new StatementExecutionContext(
                 stateMachine, QUERY_ID, session);
         final List<String> events = new ArrayList<>();
@@ -248,6 +252,19 @@ final class DeleteDispatchFixture {
         }
 
         @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new AssertionError("DELETE dispatch must not create schemas");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
+        }
+
+        @Override
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName name) {
             assertThat(session.getCatalog()).contains(CATALOG);
             assertThat(name).isEqualTo(TABLE);
@@ -322,7 +339,7 @@ final class DeleteDispatchFixture {
         }
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session, ConnectorOutputTableHandle handle,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session, ConnectorOutputTableHandle handle,
                                            List<byte[]> fragments) {
             throw new AssertionError("DELETE dispatch must not commit before workers finish");
         }

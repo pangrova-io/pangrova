@@ -25,7 +25,7 @@ import org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
-import org.pangrova.indexing.api.data.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.data.CompositeIndexKey;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.build.IndexBuildContext;
@@ -115,14 +115,13 @@ class PaimonHistoricalIndexRefreshIntegrationTest {
             var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null,
                     new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, true, 2), null));
             var providers = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
                     new IndexStorageManager(), serializer, new JdbcIndexBuildClaimRepository(dataSource),
                     new MetadataBackedGenerationChecker(indexes),
                     new DeferredSnapshotPinProvider(indexes, null, resolver), null), null)) {
                 var services = new IndexBuildServices(builds, null);
-                try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver),
-                        null, null)) {
+                try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null)) {
                     ddl.executeCreateIndex(new CreateIndexStatement("idx",
                             org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"),
                             COLUMNS, "BTREE", false, Map.of(), true), session());
@@ -181,7 +180,10 @@ class PaimonHistoricalIndexRefreshIntegrationTest {
 
     private static QuerySession session() {
         return new QuerySession("paimon-index", Map.of(), new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH),
-                TENANT, Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                TENANT, Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static CommitEvent event(String snapshot, CommitEventType type, SnapshotFileDelta delta) {

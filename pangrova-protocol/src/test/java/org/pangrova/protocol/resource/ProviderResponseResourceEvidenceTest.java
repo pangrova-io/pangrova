@@ -1,6 +1,6 @@
 package org.pangrova.protocol.resource;
 
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.v2.ResourceUsage;

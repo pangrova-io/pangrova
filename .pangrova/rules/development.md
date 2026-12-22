@@ -22,24 +22,50 @@ Validation is proportional to a change's blast radius. Commands are in
 
 ## Selecting Validation
 
-1. After the first edit, run the closest compile, test, syntax or lint check.
-2. Then run the owning module's suite once; `test`/`verify` already compile.
-3. Broaden to dependent modules, or the full reactor, when a shared API, parent POM,
-   dependency management, protocol or cross-module behavior changes.
-4. JNI, protobuf, Native packaging and execution-boundary changes need Native build
-   and tests, fresh packaging, Java consumers and E2E/smoke for affected paths. Native
-   memory, ownership, JNI or concurrency changes also need ASan; Java-only concurrency
-   uses Java stress/race tests.
-5. Run E2E and smoke when startup, planning/execution, transport, serialization,
-   Native loading or deployment connectivity can change. Tooling and documentation
-   edits, even under a Native directory, need only their own checks.
-6. Repeat timing-sensitive tests after concurrency or flakiness fixes.
-7. Run the repository gates relevant to changed files. Full production regression is
-   a CI requirement for runtime/build/test PRs, protected-branch pushes and releases,
-   and a local requirement for broad execution changes or when focused checks cannot
-   cover the affected boundaries.
-8. A passing full regression already includes E2E and activation smoke; rerun them
-   only when their inputs changed, they did not run, or a failure needs diagnosis.
+### During development
+
+1. Group related implementation, callers, tests and documentation across
+   contributors into a local batch. Individual edits, local commits and subtask
+   handoffs do not trigger a test cycle or push. Check sooner when a result
+   would change the design or unblock another contributor.
+2. Once the batch is testable, run the smallest relevant checks, such as a lint
+   check, contract test or focused unit test. Compile alone when execution needs
+   the assembled runtime. Record the remaining coverage for integration.
+3. The primary agent combines overlapping test selections and assigns one owner
+   per shared build or suite. Share verified outputs for identical inputs. Avoid
+   competing builds in the same directory and duplicate copies of large caches.
+
+### At integration
+
+Before the final commit, freeze the combined candidate and run the selected
+local checks, including required E2E. Select coverage from the whole diff,
+including earlier batches. Run each required suite once per applicable platform,
+configuration and artifact set. Use the broader run to cover included checks
+when the environment and selection match.
+
+- Cover the owning module and relevant repository gates. Include dependent modules
+  or the full reactor for shared APIs, parent POMs, dependency management, protocol
+  or cross-module changes. Tooling and documentation edits alone need only their
+  own checks, even under a Native directory.
+- JNI, protobuf, Native packaging and execution-boundary changes need Native build
+  and tests, fresh packaging, Java consumers and affected E2E/smoke coverage.
+  Native memory, ownership, JNI or concurrency changes also need ASan. Java-only
+  concurrency uses stress/race tests. Repeat timing-sensitive tests after
+  concurrency or flakiness fixes.
+- Include E2E and smoke for changes affecting startup, planning/execution,
+  transport, serialization, Native loading or deployment connectivity. Group
+  these checks at integration across all affected paths.
+- Full production regression remains required for runtime/build/test PRs before
+  merge, protected-branch pushes and releases. Run it locally for broad execution
+  changes or when focused checks cannot cover the affected boundaries. The full
+  reactor includes E2E and activation smoke. Preserve the separate process and
+  linked OSS selections in `build-pipeline.md`.
+
+After a fix, retest the failure first. Changes to code, tests, fixtures, build
+inputs or runtime configuration invalidate the affected results. Verify that
+the final commit matches the tested inputs. When pushing, send the batch
+together for full review validation. Require all selected gates on the final
+revision before merge, even when local checks passed.
 
 ## Failure Triage
 

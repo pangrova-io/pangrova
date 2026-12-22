@@ -134,8 +134,8 @@ final class ShuffleAccessControl {
         } else {
             capabilities.verify(previous, scope, now);
         }
-        lifecycle.renewTaskAccess(shuffleId, owner, expiry, attempt, operation);
-        return renewalResponse(scope, expiry);
+        long granted = lifecycle.renewTaskAccess(shuffleId, owner, expiry, attempt, operation, coordinatorPeer);
+        return renewalResponse(scope, granted);
     }
 
     private CapabilityScope renewControlAccess(

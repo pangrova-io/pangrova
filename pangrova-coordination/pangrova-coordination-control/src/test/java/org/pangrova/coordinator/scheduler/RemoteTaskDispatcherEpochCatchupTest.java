@@ -191,13 +191,7 @@ class RemoteTaskDispatcherEpochCatchupTest {
     }
 
     private static WorkerInfo worker(int port) {
-        return new WorkerInfo("w-epoch", "127.0.0.1", port, 0, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.1, 0, 4L * 1024 * 1024 * 1024,
-                Instant.now(), 0.9, null, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-epoch"));
+        return new WorkerInfo("w-epoch", "127.0.0.1", port, 0, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 0.9, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-epoch"));
     }
 
     private static HttpServer startServer(Responder responder) throws IOException {

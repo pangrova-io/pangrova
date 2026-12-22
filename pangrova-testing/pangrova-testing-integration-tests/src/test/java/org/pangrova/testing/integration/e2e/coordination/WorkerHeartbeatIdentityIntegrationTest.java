@@ -26,7 +26,6 @@ import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.rest.worker.HeartbeatRequest;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
-import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
@@ -124,7 +123,7 @@ class WorkerHeartbeatIdentityIntegrationTest extends ContainerTestBase {
     }
 
     private static WorkerRegistrationRequest registration(WorkerExecutionIdentity identity) throws Exception {
-        String inventory = CapabilityInventoryCodec.encode(CapabilityInventory.parseFrom(ActualNativeCatalogue.bytes()));
+        String inventory = CapabilityInventoryCodec.encode(ActualNativeCatalogue.inventory());
         return new WorkerRegistrationRequest("same-worker", "192.0.2.10", 8080, 9090, 9191, 2,
                 null, List.of(), null, inventory, identity);
     }

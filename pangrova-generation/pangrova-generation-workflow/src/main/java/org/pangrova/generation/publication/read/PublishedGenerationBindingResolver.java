@@ -16,6 +16,8 @@ import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate.PublicationRead;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput;
 import org.pangrova.protocol.generation.PublishedGenerationBindingChecksum;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.DataSplit;
@@ -146,7 +148,7 @@ public final class PublishedGenerationBindingResolver {
 
     private static ArtifactBinding bindingTemplate(
             GenerationManifest manifest, ArtifactWriteBinding writeTemplate) {
-        return ArtifactBinding.newBuilder()
+        var builder = ArtifactBinding.newBuilder()
                 .setArtifactId(manifest.artifactId())
                 .setArtifactType(manifest.artifactType())
                 .setGeneration(manifest.generation())
@@ -163,8 +165,20 @@ public final class PublishedGenerationBindingResolver {
                 .addAllDependencies(writeTemplate.getDependenciesList())
                 .setDependencySetChecksum(writeTemplate.getDependencySetChecksum())
                 .setExecutionKind(writeTemplate.getExecutionKind())
-                .setEmptyPartitionPolicy(writeTemplate.getEmptyPartitionPolicy())
-                .build();
+                .setEmptyPartitionPolicy(writeTemplate.getEmptyPartitionPolicy());
+        if (isIndex(manifest.artifactType())) {
+            if (!writeTemplate.hasStorageAuthority()) {
+                throw new IllegalStateException("Published index lacks its original read authority; rebuild the index");
+            }
+            var authority = writeTemplate.getStorageAuthority();
+            if (!writeTemplate.getStagingUri().equals(authority.getRootUri())
+                    || authority.getExactRevisionScopeSha256().size() != 32
+                    || ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority).isEmpty()) {
+                throw new IllegalStateException("Published index differs from its original versioned storage");
+            }
+            builder.setOriginalIndexStorage(authority);
+        }
+        return builder.build();
     }
 
     /** Retains source pins for physical candidate hydration until the fenced execution anchor is gone. */
@@ -173,10 +187,7 @@ public final class PublishedGenerationBindingResolver {
         requireText(tenantId, "tenantId");
         requireText(executionId, "executionId");
         bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
-                .filter(artifact -> org.pangrova.generation.api.constants.GenerationOutputTypeIds.VECTOR_INDEX
-                        .equals(artifact.getArtifactType())
-                        || org.pangrova.generation.api.constants.GenerationOutputTypeIds.TEXT_INDEX
-                        .equals(artifact.getArtifactType()))
+                .filter(artifact -> isIndex(artifact.getArtifactType()))
                 .map(artifact -> new PublicationRead(artifact.getArtifactId(), artifact.getGeneration(),
                         artifact.getSourceId(), artifact.getSourceSnapshot(), artifact.getReadEpoch()))
                 .distinct()
@@ -303,6 +314,9 @@ public final class PublishedGenerationBindingResolver {
         PublishedGenerationBindingValidator.validateObjectCoverage(
                 template, sourceObjectIds, outputs);
 
+        if (isIndex(template.getArtifactType()) && !template.hasOriginalIndexStorage()) {
+            throw new IllegalStateException("Published index lacks its original read authority; rebuild the index");
+        }
         ArtifactBinding.Builder builder = template.toBuilder();
         outputs.stream()
                 .sorted(java.util.Comparator
@@ -310,8 +324,21 @@ public final class PublishedGenerationBindingResolver {
                         .thenComparingInt(GenerationOutput::ordinal)
                         .thenComparing(GenerationOutput::objectId))
                 .map(PublishedGenerationBindingValidator::toProtocolObject)
-                .forEach(builder::addSplitObjects);
+                .forEach(object -> {
+                    if (template.hasOriginalIndexStorage()
+                            && ArtifactStorageAuthorityContract
+                                    .requireQualifiedTypedRevision(template.getOriginalIndexStorage(), object)
+                                    .isEmpty()) {
+                        throw new IllegalStateException("Published index member lacks its exact version");
+                    }
+                    builder.addSplitObjects(object);
+                });
         return PublishedGenerationBindingChecksum.sign(builder.build());
+    }
+
+    private static boolean isIndex(String artifactType) {
+        return GenerationOutputTypeIds.TEXT_INDEX.equals(artifactType)
+                || GenerationOutputTypeIds.VECTOR_INDEX.equals(artifactType);
     }
 
     private static ArtifactWriteBinding loadWriteTemplate(GenerationDispatchSpec dispatch) {

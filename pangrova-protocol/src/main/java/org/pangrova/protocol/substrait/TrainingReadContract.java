@@ -21,6 +21,15 @@ public final class TrainingReadContract {
 
     /** Returns the exact projected schema and rejects incomplete or contradictory object ranges. */
     public static NamedStruct validate(TrainingReadDetail read) {
+        return validate(read, false);
+    }
+
+    /** Validates only the exact internal candidate shape; this is not worker or public admission. */
+    public static NamedStruct validateQualifiedCandidate(TrainingReadDetail read) {
+        return validate(read, true);
+    }
+
+    private static NamedStruct validate(TrainingReadDetail read, boolean candidate) {
         if (read.getPlanNodeId().isBlank() || read.getReadId().isBlank() || read.getGeneration().isBlank()
                 || !read.getUnknownFields().asMap().isEmpty()
                 || read.getManifestSha256().size() != SHA256_BYTES
@@ -35,7 +44,11 @@ public final class TrainingReadContract {
             throw new IllegalArgumentException("Incomplete or invalid immutable Training Dataset range");
         }
         if (read.hasStorageAuthority()) {
-            ArtifactStorageAuthorityContract.validate(read.getStorageAuthority());
+            if (candidate) {
+                ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(read.getStorageAuthority());
+            } else {
+                ArtifactStorageAuthorityContract.validate(read.getStorageAuthority());
+            }
         }
         var source = new HashMap<String, SubstraitSchemaFields.Field>();
         for (var field : SubstraitSchemaFields.fields(read.getSourceSchema())) {
@@ -57,7 +70,7 @@ public final class TrainingReadContract {
         if (!schema.equals(read.getOutputSchema())) {
             throw new IllegalArgumentException("Training projection differs from the declared output schema");
         }
-        validateObjects(read);
+        validateObjects(read, candidate);
         return schema;
     }
 
@@ -75,7 +88,13 @@ public final class TrainingReadContract {
     }
 
     private static boolean validStorageIdentity(TrainingReadDetail read,
-            org.pangrova.protocol.v2.ArtifactObject object) {
+            org.pangrova.protocol.v2.ArtifactObject object, boolean candidate) {
+        if (candidate && read.hasStorageAuthority()
+                && ArtifactStorageAuthorityContract.isOssCandidate(read.getStorageAuthority())) {
+            return ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(
+                    read.getStorageAuthority(), object).isPresent()
+                    && object.getSizeBytes() <= ArtifactStorageAuthorityContract.MAX_VERSIONED_OBJECT_BYTES;
+        }
         String version = object.getS3VersionId();
         ArtifactStorageAuthorityContract.requireTypedRevision(read.getStorageAuthority(), object);
         if (!read.hasStorageAuthority()) return version.isEmpty();
@@ -89,7 +108,7 @@ public final class TrainingReadContract {
                     : version.isEmpty());
     }
 
-    private static void validateObjects(TrainingReadDetail read) {
+    private static void validateObjects(TrainingReadDetail read, boolean candidate) {
         long expected = read.getRangeStop() - read.getRangeStart();
         long rows = 0;
         var objects = new HashSet<String>();
@@ -118,7 +137,7 @@ public final class TrainingReadContract {
                     || !object.hasChecksum() || !object.getChecksum().getUnknownFields().asMap().isEmpty()
                     || object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                     || object.getChecksum().getDigest().size() != SHA256_BYTES
-                    || !validStorageIdentity(read, object)
+                    || !validStorageIdentity(read, object, candidate)
                     || start < 0 || stop < start || stop > object.getRowCount() || stop - start > expected - rows
                     || (expected == 0 && read.getObjectRangesCount() != 1)
                     || (expected > 0 && (start == stop || (i > 0 && start != 0)

@@ -58,7 +58,10 @@ class TaskRequestResultColumnTypeTest {
         var session = new QuerySession(
                 "query-result-type", Map.of(),
                 new UserIdentity("user", Set.of(), Map.of(), Instant.EPOCH),
-                "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var request = TaskRequestFactory.buildLeafTaskRequest(
                 new TaskRequestFactory.LeafTask(
                         new StageExecutionContext.Live(session), new TaskRequestFactory.FrozenStagePlan(new byte[] {1}),

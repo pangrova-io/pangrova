@@ -1,11 +1,22 @@
 package org.pangrova.server.worker.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
+import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
+import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.security.audit.LoggingAuditEventWriter;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
+import org.pangrova.server.bootstrap.VerifiedSdkWriteDeployment;
+import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
+import org.pangrova.worker.dataset.NativeRealtimeHistoryControl;
+import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,11 +46,73 @@ public final class PangrovaWorkerMain {
             PangrovaConfiguration pangrovaConfig = ServerConfigurationLoader.load(args, CLASSPATH_DEFAULT);
             WorkerBootstrapConfig config = buildBootstrapConfig(pangrovaConfig);
             validateProductionConfig(config);
+            var workerArtifact = VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class);
+            var history = VerifiedRealtimeDeployment.workerHistory(args, workerArtifact);
+            var paimon = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.PAIMON_211, args, workerArtifact)
+                    .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole(
+                            role.drafts(), 1024L * 1024 * 1024, role.qualification()));
+            var iceberg = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.ICEBERG_112, args, workerArtifact)
+                    .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole(
+                            role.drafts(), 1024L * 1024 * 1024, role.qualification()));
+            var lancePlanner = LancePlanningReleaseDeployment.load(args);
+            var lanceFinalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, pangrovaConfig);
+            var exactStage = FrozenStageWorkerReleaseDeployment.load(args, pangrovaConfig, config.fileStorageConfig());
+            var retainedStageFile = RetainedStageFileWorkerReleaseDeployment.load(
+                    args, pangrovaConfig, config.fileStorageConfig());
+            var nativeIndexWrite = WorkerNativeIndexOutputDeployment.load(args, config.workerId());
+            var nativeIndexRead = WorkerNativeIndexReadDeployment.load(args, config.workerId());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
-            bootstrap.installProductionCatalogRuntime();
-            CdcWorkerRuntimeBootstrap.install(pangrovaConfig, bootstrap);
-            Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
-            bootstrap.start();
+            try {
+                var datasets = WorkerDatasetReleaseDeployment.loadForStartup(args,
+                        bootstrap::prepareLocalAdmissionIdentity);
+                installConfiguredRoles(pangrovaConfig, bootstrap, paimon,
+                        iceberg, history, datasets.retainedBlob(),
+                        datasets.indexRoles(config.workerId()), datasets.paimonLogical(),
+                        exactStage.map(TrustedFrozenStageReadWorkerRelease.Enrollment::preparation),
+                        new QualifiedLanceCatalogRoles(datasets.lanceSelected(),
+                                lancePlanner.map(deployment -> deployment.bind(bootstrap)), lanceFinalizer));
+                var mutationKey = VerifiedRoleDeployment.argument(args, "--lance-oss-stable-mutation-trust-key");
+                var mutationManifest = VerifiedRoleDeployment.argument(args, "--lance-oss-stable-mutation-release");
+                if (mutationKey.isPresent() || mutationManifest.isPresent()) {
+                    var selected = datasets.lanceSelected().orElseThrow();
+                    var coordinator = VerifiedRoleDeployment.argument(args, "--dataset-coordinator-artifact")
+                            .orElseThrow();
+                    var verified = VerifiedRoleDeployment.verifiedLanceOssStableMutationWorker(
+                            mutationKey.orElseThrow(), mutationManifest.orElseThrow(), coordinator, workerArtifact);
+                    if (!selected.acceptance().release().equals(verified.acceptance().release())
+                            || !selected.observedArtifacts().equals(verified.observedArtifacts())) {
+                        throw new IllegalArgumentException("Original OSS mutation and reader releases differ");
+                    }
+                    bootstrap.installQualifiedOriginalOssMutation(
+                            new org.pangrova.protocol.catalog.LanceOssStableMutationQualification(
+                                    verified.acceptance().cohorts(), verified.observedArtifacts().inventorySha256()));
+                }
+                datasets.blobFlightEnrollment(config.workerId())
+                        .ifPresent(bootstrap::installQualifiedRetainedBlobFlight);
+                exactStage.ifPresent(role -> role.install(bootstrap));
+                retainedStageFile.ifPresent(bootstrap::installQualifiedRetainedStageFileRead);
+                datasets.paimonSnapshotHistory().map(PangrovaWorkerMain::paimonSnapshotHistoryQualification)
+                        .ifPresent(bootstrap::installQualifiedPaimonSnapshotHistory);
+                datasets.icebergEqualityRead().map(PangrovaWorkerMain::icebergEqualityReadQualification)
+                        .ifPresent(bootstrap::installQualifiedIcebergEqualityRead);
+                datasets.externalLanceRead().map(role -> org.pangrova.protocol.catalog.ExternalLanceReadQualification
+                        .decode(role.externalLanceReadReport(), role.acceptance().cohorts(),
+                                role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256()))
+                        .ifPresent(bootstrap::installQualifiedExternalLanceRead);
+                datasets.externalPaimonRead().map(role -> org.pangrova.protocol.catalog.ExternalPaimonReadQualification
+                        .decode(role.externalPaimonReadReport(), role.acceptance().cohorts(),
+                                role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256()))
+                        .ifPresent(bootstrap::installQualifiedExternalPaimonRead);
+                datasets.icebergMixedRead().map(PangrovaWorkerMain::icebergMixedReadQualification)
+                        .ifPresent(bootstrap::installQualifiedIcebergMixedRead);
+                nativeIndexWrite.ifPresent(bootstrap::installQualifiedNativeIndexWrite);
+                nativeIndexRead.ifPresent(bootstrap::installQualifiedNativeIndexRead);
+                Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
+                bootstrap.start();
+            } catch (Exception | Error failure) {
+                org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);
+                throw failure;
+            }
             LOG.info("event=worker_process_started workerId={}", config.workerId());
             try {
                 bootstrap.awaitShutdown();
@@ -51,6 +124,261 @@ public final class PangrovaWorkerMain {
             LOG.error("event=worker_startup_failed error={}", e.getMessage(), e);
             System.exit(1);
         }
+    }
+
+    /** Install from independently verified release evidence, not from a task or environment boolean. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installVerifiedNativeIndexWrite(WorkerBootstrap bootstrap, String workerId,
+            TrustedReleaseEvidence.VerifiedRole release,
+            org.pangrova.server.bootstrap.NativeIndexOutputConfiguration configuration) {
+        bootstrap.installQualifiedNativeIndexWrite(
+                WorkerNativeIndexOutputDeployment.enrollment(workerId, release, configuration));
+    }
+
+    /** The standard role composition also accepts an independently verified Paimon Worker role. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, java.util.Optional.empty());
+    }
+
+    /** Trusted composition supplies each original SDK role independently; ordinary startup supplies neither. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg, java.util.Optional.empty());
+    }
+
+    /** The independently accepted read-only history role uses the original registered Worker owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, java.util.Optional.empty());
+    }
+
+    /** Independently accepted read roles are installed only by this trusted Worker composition. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, TrustedOfficialIndexWorkerRelease.unavailable());
+    }
+
+    /** Explicit trusted release composition retaining every independent original read and index owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            TrustedOfficialIndexWorkerRelease officialIndex) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, java.util.Optional.empty());
+    }
+
+    /** Ordinary startup never supplies the independent original OSS Paimon logical release. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance,
+                java.util.Optional.empty());
+    }
+
+    /** The trusted deployment owner may install a separately accepted exact-only FILE preparation host. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg, realtimeHistoryAcceptance,
+                ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance, exactStageAcceptance,
+                java.util.Optional.empty());
+    }
+
+    /** Installs the independent selected OSS Dataset role only through verified same-release evidence. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssAcceptance) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg, realtimeHistoryAcceptance,
+                ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance, exactStageAcceptance,
+                new QualifiedLanceCatalogRoles(selectedOssAcceptance, java.util.Optional.empty()));
+    }
+
+    /** Installs independently accepted Lance planning along the same Worker startup path. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance,
+            QualifiedLanceCatalogRoles lanceCatalogRoles) {
+        var selectedOssAcceptance = lanceCatalogRoles.selectedOss();
+        var lancePlanner = lanceCatalogRoles.lancePlanner();
+        var lanceFinalization = lanceCatalogRoles.lanceFinalization();
+        var selectedOss = selectedOssAcceptance.map(PangrovaWorkerMain::lanceOssSelectedPartitionProof);
+        var exactStage = exactStageAcceptance.map(verified -> new ExactStagePreparationQualification(
+                verified.exactStageBackendSha256(), verified.acceptance().acceptanceSha256(),
+                verified.observedArtifacts().inventorySha256()));
+        var paimonOssRead = paimonOssLogicalReadAcceptance.map(PangrovaWorkerMain::paimonOssLogicalReadQualification);
+        var realtimeHistory = realtimeHistoryAcceptance.map(PangrovaWorkerMain::realtimeHistoryQualification);
+        var ossBlobWorker = ossBlobReadAcceptance.map(
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment::retainedBlobWorkerId);
+        var officialQualifications = officialIndex.qualifications();
+        var scalarQualification = officialIndex.scalarQualification();
+        var scalarReadQualification = officialIndex.scalarReadQualification();
+        var proofs = java.util.stream.Stream.concat(
+                java.util.stream.Stream.of(realtimeHistoryAcceptance, ossBlobReadAcceptance,
+                                paimonOssLogicalReadAcceptance, exactStageAcceptance, selectedOssAcceptance,
+                                lancePlanner.map(role -> role.release().verified()),
+                                lanceFinalization.map(role -> role.release().verified()))
+                        .flatMap(java.util.Optional::stream), officialIndex.proofs().stream()).toList();
+        if (!proofs.isEmpty()) proofs.forEach(proof -> requireSameWorkerRelease(proofs.get(0), proof));
+        if (originalPaimon.isPresent() || originalIceberg.isPresent()) {
+            bootstrap.installQualifiedOriginalSdkCatalogRuntime(originalPaimon, originalIceberg);
+        } else {
+            bootstrap.installProductionCatalogRuntime();
+        }
+        WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, lancePlanner, lanceFinalization);
+        CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
+        realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
+        ossBlobReadAcceptance.ifPresent(verified -> bootstrap.installQualifiedOriginalOssBlobRead(
+                ossBlobWorker.orElseThrow(), ossBlobReadQualification(verified)));
+        paimonOssRead.ifPresent(bootstrap::installQualifiedPaimonOssLogicalRead);
+        exactStage.ifPresent(bootstrap::installQualifiedExactStagePreparation);
+        selectedOss.ifPresent(bootstrap::installQualifiedOriginalOssSelectedRead);
+        if (!officialQualifications.isEmpty()) {
+            bootstrap.installQualifiedOfficialIndex(officialIndex.searchWorkerId(), officialQualifications);
+        }
+        scalarQualification.ifPresent(role -> bootstrap.installQualifiedScalarIndex(
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarWorkerId(
+                        officialIndex.scalar().orElseThrow()), role));
+        scalarReadQualification.ifPresent(role -> bootstrap.installQualifiedScalarIndexRead(
+                org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadWorkerId(
+                        officialIndex.scalarRead().orElseThrow()), role));
+    }
+
+    /** Optional same-release catalog installations that never activate from defaults. */
+    @org.pangrova.common.api.annotation.Internal
+    public record QualifiedLanceCatalogRoles(java.util.Optional<TrustedReleaseEvidence.VerifiedRole> selectedOss,
+            java.util.Optional<LanceRecordedPlanningWorkerRole> lancePlanner,
+            java.util.Optional<LanceFinalizationWorkerRole> lanceFinalization) {
+        /** Retains existing recorded planner and selected-read configuration. */
+        public QualifiedLanceCatalogRoles(java.util.Optional<TrustedReleaseEvidence.VerifiedRole> selectedOss,
+                java.util.Optional<LanceRecordedPlanningWorkerRole> lancePlanner) {
+            this(selectedOss, lancePlanner, java.util.Optional.empty());
+        }
+
+        public QualifiedLanceCatalogRoles {
+            java.util.Objects.requireNonNull(selectedOss);
+            java.util.Objects.requireNonNull(lancePlanner);
+            java.util.Objects.requireNonNull(lanceFinalization);
+        }
+    }
+
+    /** Creates the typed equality read profile from the original signed Worker evidence. */
+    static org.pangrova.protocol.catalog.IcebergEqualityReadQualification icebergEqualityReadQualification(
+            org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole role) {
+        var proof = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.icebergEqualityEvidence(role);
+        return org.pangrova.protocol.catalog.IcebergEqualityReadQualification.v1(proof.acceptance().cohorts(),
+                proof.acceptance().acceptanceSha256(), proof.observedArtifacts().inventorySha256());
+    }
+
+    static org.pangrova.protocol.catalog.IcebergMixedReadQualification icebergMixedReadQualification(
+            TrustedReleaseEvidence.VerifiedRole proof) {
+        if (proof.acceptance().role() != TrustedReleaseRole.ICEBERG_RETAINED_MIXED_READ) {
+            throw new IllegalArgumentException("Expected independent retained Iceberg mixed READ acceptance");
+        }
+        return new org.pangrova.protocol.catalog.IcebergMixedReadQualification(proof.acceptance().cohorts(),
+                proof.acceptance().acceptanceSha256(), proof.observedArtifacts().inventorySha256());
+    }
+
+    /** Maps only independent verified OSS selected evidence to the existing Worker admission. */
+    static org.pangrova.protocol.catalog.LanceOssSelectedReadQualification lanceOssSelectedPartitionProof(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ) {
+            throw new IllegalArgumentException("Expected independent Lance OSS selected partition acceptance");
+        }
+        return new org.pangrova.protocol.catalog.LanceOssSelectedReadQualification(
+                acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    static PaimonSnapshotHistoryQualification paimonSnapshotHistoryQualification(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY) {
+            throw new IllegalArgumentException("Expected independent Paimon snapshot history acceptance");
+        }
+        return new PaimonSnapshotHistoryQualification(acceptance.cohorts(),
+                verified.observedArtifacts().inventorySha256());
+    }
+
+    static org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalReadQualification(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ) {
+            throw new IllegalArgumentException("Expected independent original Paimon OSS logical read acceptance");
+        }
+        return new org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification(acceptance.cohorts(),
+                acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    static LanceOssBlobReadQualification ossBlobReadQualification(TrustedReleaseEvidence.VerifiedRole verified) {
+        org.pangrova.server.bootstrap.VerifiedDatasetDeployment.retainedBlobWorkerId(verified);
+        var acceptance = verified.acceptance();
+        return new LanceOssBlobReadQualification(acceptance.acceptanceSha256(),
+                verified.observedArtifacts().inventorySha256());
+    }
+
+    private static void requireSameWorkerRelease(TrustedReleaseEvidence.VerifiedRole first,
+            TrustedReleaseEvidence.VerifiedRole next) {
+        var left = first.observedArtifacts();
+        var right = next.observedArtifacts();
+        if (!first.acceptance().release().equals(next.acceptance().release())
+                || !Sha256Digests.equalSha256(left.workerSha256(), right.workerSha256())
+                || !Sha256Digests.equalSha256(left.nativeSha256(), right.nativeSha256())
+                || !Sha256Digests.equalSha256(left.inventorySha256(), right.inventorySha256())) {
+            throw new IllegalArgumentException("Read roles require the same observed Worker release");
+        }
+    }
+
+    static NativeRealtimeHistoryControl.Qualification realtimeHistoryQualification(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseRole.REALTIME_HISTORY_READ
+                || !acceptance.cohorts().equals(java.util.Set.of("S3"))) {
+            throw new IllegalArgumentException("Expected independent original S3 history-read acceptance");
+        }
+        // The existing Worker owner checks the actual advertised inventory before it can admit work.
+        return new NativeRealtimeHistoryControl.Qualification(
+                acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
     static void validateProductionConfig(WorkerBootstrapConfig config) {

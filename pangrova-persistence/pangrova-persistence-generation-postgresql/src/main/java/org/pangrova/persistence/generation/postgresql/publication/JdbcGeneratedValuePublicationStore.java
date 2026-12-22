@@ -110,6 +110,80 @@ public final class JdbcGeneratedValuePublicationStore
     }
 
     @Override
+    public Optional<GeneratedValueGenerationReference> findGenerationForDeclaration(
+            String tenantId, String sourceId, String targetColumn, String sourceSnapshot,
+            Declaration declaration) {
+        requireText(tenantId, "tenantId");
+        requireText(sourceId, "sourceId");
+        requireText(targetColumn, "targetColumn");
+        requireText(sourceSnapshot, "sourceSnapshot");
+        Objects.requireNonNull(declaration, "declaration");
+        // Bound the original unique job/dispatch lookups before decoding any declaration bytes.
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("""
+                     WITH scoped AS (
+                         SELECT tenant_id,artifact_id,generation,source_id,source_snapshot,target_column,
+                             state,publication_epoch
+                         FROM generated_value_generation_manifests
+                         WHERE tenant_id=? AND source_id=? AND LOWER(target_column)=LOWER(?) AND source_snapshot=?
+                     ), qualified AS (
+                         SELECT m.tenant_id,m.artifact_id,m.generation,m.source_id,m.source_snapshot,m.target_column
+                         FROM scoped m
+                         JOIN LATERAL (
+                             SELECT j.job_id
+                             FROM artifact_build_jobs j
+                             WHERE (j.tenant_id,j.artifact_id,j.staging_generation) =
+                                 (m.tenant_id,m.artifact_id,m.generation)
+                                 AND (j.source_id,j.source_snapshot)=(m.source_id,m.source_snapshot)
+                                 AND j.artifact_type='GENERATED_COLUMN_VALUES' AND j.state='PUBLISHED'
+                             LIMIT 1
+                         ) j ON TRUE
+                         JOIN LATERAL (
+                             SELECT s.authorization_scope_bytes
+                             FROM artifact_build_dispatch_specs s
+                             WHERE (s.tenant_id,s.job_id)=(m.tenant_id,j.job_id)
+                             LIMIT 1
+                         ) s ON TRUE
+                         WHERE (convert_from(s.authorization_scope_bytes,'UTF8')::jsonb -> 'definition')
+                             @> jsonb_build_object('catalog',CAST(? AS text),'schema',CAST(? AS text),
+                                 'table',CAST(? AS text),'schemaSha256',CAST(? AS text),
+                                 'generatedColumnsSha256',CAST(? AS text),'hasGeneratedColumns',true)
+                         ORDER BY (m.state='ACTIVE') DESC,m.publication_epoch DESC
+                         LIMIT 1
+                     )
+                     SELECT q.*,EXISTS (SELECT 1 FROM scoped) AS published
+                     FROM (VALUES (1)) observed(probe) LEFT JOIN qualified q ON TRUE
+                     """)) {
+            statement.setString(1, tenantId);
+            statement.setString(2, sourceId);
+            statement.setString(3, targetColumn);
+            statement.setString(4, sourceSnapshot);
+            statement.setString(5, declaration.catalog());
+            statement.setString(6, declaration.schema());
+            statement.setString(7, declaration.table());
+            statement.setString(8, declaration.schemaSha256());
+            statement.setString(9, declaration.generatedColumnsSha256());
+            try (ResultSet result = statement.executeQuery()) {
+                if (!result.next()) {
+                    throw new IllegalStateException("Generated declaration lookup returned no evidence");
+                }
+                if (result.getString(1) == null) {
+                    if (result.getBoolean("published")) {
+                        throw new IllegalStateException(
+                                "Generated query definition differs from the exact published declaration");
+                    }
+                    return Optional.empty();
+                }
+                return Optional.of(new GeneratedValueGenerationReference(
+                        result.getString(1), result.getString(2), result.getString(3),
+                        result.getString(4), result.getString(5), result.getString(6)));
+            }
+        } catch (SQLException failure) {
+            throw new MetastoreException("Find declared generated-value artifact failed", failure);
+        }
+    }
+
+    @Override
     public GenerationManifest publishClaimed(
             GenerationJob claimedJob, String owner, long ownerEpoch, Instant now) {
         Objects.requireNonNull(claimedJob, "claimedJob must not be null");
@@ -123,6 +197,7 @@ public final class JdbcGeneratedValuePublicationStore
             throw new IllegalArgumentException("publication owner epoch and fence must be positive");
         }
         BuiltInGenerationOutputFormats.require(claimedJob.formatId(), claimedJob.artifactType());
+        GenerationManifest commitCandidate = null;
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
@@ -134,6 +209,7 @@ public final class JdbcGeneratedValuePublicationStore
                 // Recheck after every potentially blocking publication write, before commit.
                 // Expiry here rolls back the generation, descriptor pointer and job together.
                 executionFence.requirePublication(connection, claimedJob.tenantId(), claimedJob.jobId());
+                commitCandidate = manifest;
                 connection.commit();
                 return manifest;
             } catch (SQLException | RuntimeException failure) {
@@ -141,7 +217,61 @@ public final class JdbcGeneratedValuePublicationStore
                 throw failure;
             }
         } catch (SQLException failure) {
+            // Earlier errors have no completed original mutation to confirm. A lost commit
+            // reply must never cause publication to be run again on a replacement connection.
+            if (commitCandidate != null) {
+                try {
+                    if (confirmCommittedPublication(claimedJob, owner, ownerEpoch, commitCandidate)) {
+                        return commitCandidate;
+                    }
+                } catch (SQLException | RuntimeException observation) {
+                    if (observation != failure) failure.addSuppressed(observation);
+                }
+            }
             throw new MetastoreException("Atomic generated-value publication failed", failure);
+        }
+    }
+
+    private boolean confirmCommittedPublication(GenerationJob claim, String owner, long ownerEpoch,
+            GenerationManifest original) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("""
+                     SELECT 1
+                     FROM artifact_build_jobs j
+                     JOIN generated_value_generation_manifests m
+                         ON (m.tenant_id,m.artifact_id,m.generation)=(j.tenant_id,j.artifact_id,j.staging_generation)
+                         AND (m.source_id,m.source_snapshot)=(j.source_id,j.source_snapshot)
+                     WHERE (j.tenant_id,j.job_id,j.artifact_id,j.artifact_type,j.staging_generation,
+                            j.source_id,j.source_snapshot)=(?,?,?,?,?,?,?)
+                         AND j.state='PUBLISHED'
+                         AND (j.publication_owner,j.publication_owner_epoch,j.publication_fencing_token)=(?,?,?)
+                         AND j.publication_expected_updated_at=?
+                         AND (j.manifest_sha256,j.published_object_count,j.published_row_count,j.published_total_bytes,
+                              j.published_at)=(?,?,?,?,?)
+                         AND (m.manifest_sha256,m.object_count,m.row_count,m.total_bytes,m.published_at)=
+                             (j.manifest_sha256,j.published_object_count,j.published_row_count,j.published_total_bytes,
+                              j.published_at)
+                     """)) {
+            int parameter = 1;
+            statement.setString(parameter++, original.tenantId());
+            statement.setString(parameter++, original.jobId());
+            statement.setString(parameter++, original.artifactId());
+            statement.setString(parameter++, original.artifactType());
+            statement.setString(parameter++, original.generation());
+            statement.setString(parameter++, original.sourceId());
+            statement.setString(parameter++, original.sourceSnapshot());
+            statement.setString(parameter++, owner);
+            statement.setLong(parameter++, ownerEpoch);
+            statement.setLong(parameter++, claim.publicationFencingToken());
+            setInstant(statement, parameter++, claim.publicationExpectedUpdatedAt());
+            statement.setString(parameter++, original.manifestSha256());
+            statement.setLong(parameter++, original.objectCount());
+            statement.setLong(parameter++, original.rowCount());
+            statement.setLong(parameter++, original.totalBytes());
+            setInstant(statement, parameter, original.publishedAt());
+            try (ResultSet observed = statement.executeQuery()) {
+                return observed.next();
+            }
         }
     }
 

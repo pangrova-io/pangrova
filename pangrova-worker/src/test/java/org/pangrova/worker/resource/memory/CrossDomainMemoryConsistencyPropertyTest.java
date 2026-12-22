@@ -96,7 +96,7 @@ class CrossDomainMemoryConsistencyPropertyTest {
             long amount = 1000 + (i * 500L);
             if (i % 3 == 0) {
                 // Java allocate
-                long allocated = arbitrator.requestMemory("q-" + i, amount);
+                long allocated = arbitrator.requestMemory("java", amount);
                 javaOutstanding += allocated;
             } else if (i % 3 == 1) {
                 // Native allocate
@@ -106,7 +106,7 @@ class CrossDomainMemoryConsistencyPropertyTest {
                 // Release: alternate between Java and Native
                 if (javaOutstanding > 0) {
                     long toRelease = Math.min(500, javaOutstanding);
-                    arbitrator.release("q-" + (i - 2), toRelease);
+                    arbitrator.release("java", toRelease);
                     javaOutstanding -= toRelease;
                 }
                 if (nativeOutstanding > 0) {
@@ -296,13 +296,13 @@ class CrossDomainMemoryConsistencyPropertyTest {
             long amount = 1000 + (i * 200L);
             if (i % 3 != 2) {
                 // Reserve through arbitrator (simulating pool delegation)
-                long allocated = arbitrator.requestMemory("pool-q-" + i, amount);
+                long allocated = arbitrator.requestMemory("pool-query", amount);
                 expectedUsed += allocated;
             } else {
                 // Release
                 if (expectedUsed > 0) {
                     long toRelease = Math.min(amount, expectedUsed);
-                    arbitrator.release("pool-q-" + (i - 1), toRelease);
+                    arbitrator.release("pool-query", toRelease);
                     expectedUsed -= toRelease;
                 }
             }

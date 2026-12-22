@@ -4,7 +4,7 @@ import org.pangrova.worker.enums.TaskState;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.parallel.ResourceLock;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
@@ -61,6 +61,26 @@ class TaskRetiredOwnerCancellationTest {
             tasks.manager().releaseTaskExecutor(info.taskId());
             assertThat(info.executorHandle()).isZero();
             assertThat(info.executorReleaseReceipt().bytes().toByteArray()).isEqualTo(actualReceipt);
+            assertThat(runtime.arbitrator().getUsedMemory()).isZero();
+            assertThat(runtime.nodePool().getUsedBytes()).isZero();
+        }
+    }
+
+    @Test
+    void joinedNativeReceiptReconcilesWithoutReleasingRetiredHandleAgain() throws Exception {
+        try (var runtime = new ActualNativeTaskFixture();
+             var tasks = new ActualTaskManagerFixture(runtime, "actual-retry-joined-owner")) {
+            var info = tasks.preparePending(runtime.valuesRequest(false));
+            long handle = info.executorHandle();
+            byte[] actualReceipt = runtime.executor().releaseTask(handle).orElseThrow();
+            // Simulate resuming after the release returned, and the recorded handle was
+            // retired, but before Java reconciled the actual joined receipt.
+            info.stageExecutorReleaseReceipt(actualReceipt);
+            assertThat(info.compareAndSetExecutorHandle(handle, 0)).isTrue();
+            tasks.manager().releaseTaskExecutor(info.taskId());
+            assertThat(info.executorHandle()).isZero();
+            assertThat(info.executorReleaseReceipt().bytes().toByteArray()).isEqualTo(actualReceipt);
+            assertThat(info.stagedExecutorReleaseReceipt()).isNull();
             assertThat(runtime.arbitrator().getUsedMemory()).isZero();
             assertThat(runtime.nodePool().getUsedBytes()).isZero();
         }

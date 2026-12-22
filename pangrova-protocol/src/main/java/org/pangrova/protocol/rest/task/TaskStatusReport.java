@@ -34,7 +34,8 @@ public record TaskStatusReport(
     public static final int MAX_HTTP_BODY_BYTES = 8 * 1024 * 1024;
 
     /** Maximum canonical terminal evidence accepted at the control boundary. */
-    public static final int MAX_CANONICAL_BYTES = 4 * 1024 * 1024;
+    public static final int MAX_CANONICAL_BYTES =
+            org.pangrova.protocol.task.CanonicalExecutionDrainReports.MAX_CANONICAL_BYTES;
 
     public TaskStatusReport(
             String taskId, String queryId, int stageId, int partitionId,

@@ -35,5 +35,6 @@ public enum ExpressionType {
     UNARY_MINUS,
     WINDOWED_FUNCTION_CALL,
     PARAMETER_MARKER,
+    DEFAULT_VALUE,
     SUBSCRIPT
 }

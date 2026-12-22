@@ -1,5 +1,7 @@
 package org.pangrova.protocol.task;
 
+import org.pangrova.protocol.catalog.TaskRuntimeFilterWire;
+
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;

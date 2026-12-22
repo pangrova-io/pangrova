@@ -108,6 +108,25 @@ class StageDirectoryRefreshServiceTest {
     }
 
     @Test
+    void cyclicAndOverlappingPagesNeverReplaceThePublishedGeneration() {
+        var original = index.reference(stage);
+        for (boolean cycle : List.of(true, false)) {
+            var calls = new AtomicInteger();
+            var service = service((grant, token) -> {
+                int call = calls.incrementAndGet();
+                if (call > 3) throw new AssertionError("Repeated cursor was used");
+                if (call == 1) return new FileListing(List.of(file("new.txt")), "a");
+                if (!cycle) return new FileListing(List.of(file("new.txt")), null);
+                return new FileListing(List.of(), call == 2 ? "b" : "a");
+            });
+            assertThatThrownBy(() -> service.refresh(USER, stage, "")).hasMessageContaining("repeated");
+            assertThat(calls.get()).isEqualTo(cycle ? 3 : 2);
+            assertThat(index.page(stage, null, 10)).containsExactly(file("old.txt"));
+            assertThat(index.reference(stage)).isEqualTo(original);
+        }
+    }
+
+    @Test
     void revocationBetweenPagesPreventsFurtherReadsAndPublication() {
         var original = index.reference(stage);
         var calls = new AtomicInteger();
@@ -167,7 +186,10 @@ class StageDirectoryRefreshServiceTest {
         var factory = new MetadataExecutionFactory(Map.of());
         StageTasks.register(factory, spaces, control, new FileSpaceAuditEmitter(event -> {}), refresh);
         var session = new QuerySession("directory-refresh-sql", Map.of("catalog", "media", "schema", "raw"),
-                USER, "tenant-a", Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                USER, "tenant-a", Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var context = new StatementExecutionContext(null, session.queryId(), session);
         var parser = new AntlrSqlParser();
         var previous = index.reference(stage);

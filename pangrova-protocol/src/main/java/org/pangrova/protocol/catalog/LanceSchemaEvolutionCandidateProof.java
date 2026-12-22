@@ -18,9 +18,10 @@ import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
- * Structural gate for a future Native metadata-only schema evolution producer. It consumes independently selected
+ * Structural gate for Native schema evolution. It consumes independently selected
  * manifest observations and previously admitted exact provider receipts. It is not a physical manifest
  * decoder, write authorization, preparation drain receipt, or publication/retention authority.
  */
@@ -35,18 +36,20 @@ public final class LanceSchemaEvolutionCandidateProof {
     private final AcceptedSourceClosure acceptedBase;
     private final ExactReceipt targetManifest;
     private final ExactReceipt targetTransaction;
+    private final Optional<ExactReceipt> rewrittenData;
     private final String dataMembershipSha256;
     private final long dataObjects;
 
     private LanceSchemaEvolutionCandidateProof(SourceSchemaEvolutionIntent intent, String candidateFingerprint,
             AcceptedSourceClosure acceptedBase, ExactReceipt targetManifest, ExactReceipt targetTransaction,
-            CatalogObjectMembership membership,
+            CatalogObjectMembership membership, Optional<ExactReceipt> rewrittenData,
             CatalogObjectMembership.Scope scope) {
         this.intent = intent;
         this.candidateFingerprint = candidateFingerprint;
         this.acceptedBase = acceptedBase;
         this.targetManifest = targetManifest;
         this.targetTransaction = targetTransaction;
+        this.rewrittenData = rewrittenData;
         this.dataMembershipSha256 = membership.digest(scope);
         this.dataObjects = membership.objectCount(scope);
     }
@@ -58,6 +61,7 @@ public final class LanceSchemaEvolutionCandidateProof {
     public ExactReceipt targetTransaction() { return targetTransaction; }
     public String dataMembershipSha256() { return dataMembershipSha256; }
     public long dataObjects() { return dataObjects; }
+    public Optional<ExactReceipt> rewrittenData() { return rewrittenData; }
 
     /**
      * Native must use the same qualified semantic field codec in both observations.
@@ -155,14 +159,39 @@ public final class LanceSchemaEvolutionCandidateProof {
             requireRenameLineage(rename, base.fields(), target.fields());
         } else if (intent.change() instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
             requireDropLineage(drop, base.fields(), target.fields());
+        } else if (intent.change() instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
+            requireNullableAdditionLineage(addition, base.fields(), target.fields());
+        } else if (intent.change() instanceof SourceSchemaEvolutionIntent.ChangeColumnType rewrite) {
+            requireRewriteLineage(rewrite, base.fields(), target.fields());
         } else {
-            throw new IllegalArgumentException("Unsupported metadata-only schema change");
+            throw new IllegalArgumentException("Unsupported schema change");
         }
         var original = sealDataClosure(scope, accepted.data());
-        var replacement = sealDataClosure(scope, candidate.data());
-        requireUnchangedData(scope, base.rows(), accepted.receipts(), original, replacement);
+        requireOriginalData(scope, base.rows(), accepted.receipts(), original);
+        var data = candidate.data();
+        Optional<ExactReceipt> rewrite = Optional.empty();
+        if (intent.change() instanceof SourceSchemaEvolutionIntent.ChangeColumnType) {
+            if (base.rows() < 1 || base.rows() > NativeDatasetMutationCodec.MAX_PHYSICAL_ROWS
+                    || original.objectCount(scope) != 1 || !data.receipts().hasNext()) {
+                throw new IllegalArgumentException("Rewrite requires a single bounded original DATA object");
+            }
+            var receipt = data.receipts().next();
+            if (data.receipts().hasNext() || receipt.revision().sizeBytes() <= 0
+                    || receipt.revision().sizeBytes() > NativeDatasetMutationCodec.MAX_REWRITE_BYTES
+                    || !receipt.uri().startsWith(scope.tableRoot() + "/data/")) {
+                throw new IllegalArgumentException("Rewrite requires one bounded replacement DATA object");
+            }
+            rewrite = Optional.of(receipt);
+            data = new Closure(data.selected(), List.of(receipt).iterator());
+        }
+        var replacement = sealDataClosure(scope, data);
+        boolean same = original.objectCount(scope) == replacement.objectCount(scope)
+                && Sha256Digests.equalSha256(original.digest(scope), replacement.digest(scope));
+        if (rewrite.isPresent() == same) {
+            throw new IllegalArgumentException("Schema operation differs from the exact data dependency closure");
+        }
         return new LanceSchemaEvolutionCandidateProof(intent, reservation.fingerprint(), accepted.receipts(),
-                target.manifest(), candidate.transaction(), original, scope);
+                target.manifest(), candidate.transaction(), replacement, rewrite, scope);
     }
 
     private static void requireOriginalBaseReceipts(SourceSchemaEvolutionIntent intent, BaseObservation accepted) {
@@ -173,18 +202,13 @@ public final class LanceSchemaEvolutionCandidateProof {
         }
     }
 
-    private static void requireUnchangedData(CatalogObjectMembership.Scope scope, long rows,
-            AcceptedSourceClosure accepted, CatalogObjectMembership original, CatalogObjectMembership replacement) {
+    private static void requireOriginalData(CatalogObjectMembership.Scope scope, long rows,
+            AcceptedSourceClosure accepted, CatalogObjectMembership original) {
         if ((rows > 0 && original.objectCount(scope) == 0)
                 || original.objectCount(scope) != accepted.dataObjects()
                 || !Sha256Digests.equalSha256(original.digest(scope), accepted.dataMembershipSha256())) {
             throw new IllegalArgumentException(
                     "Native base data closure differs from original durable accepted receipts");
-        }
-        if (original.objectCount(scope) != replacement.objectCount(scope)
-                || !Sha256Digests.equalSha256(original.digest(scope), replacement.digest(scope))) {
-            throw new IllegalArgumentException(
-                    "Metadata-only schema change changed the exact accepted data dependency closure");
         }
     }
 
@@ -237,6 +261,33 @@ public final class LanceSchemaEvolutionCandidateProof {
                 || receipt.bytes() <= 0 || receipt.bytes() > MAX_TRANSACTION_BYTES) {
             throw new IllegalArgumentException("Schema candidate requires its exact SDK transaction object");
         }
+    }
+
+    /** Check the new field identity and preserve every unrelated field in its original position. */
+    public static void requireRewriteLineage(SourceSchemaEvolutionIntent.ChangeColumnType change,
+            List<FieldEvidence> base, List<FieldEvidence> candidate) {
+        requireFieldTree(base);
+        requireFieldTree(candidate);
+        if (base.size() != candidate.size()
+                || base.stream().anyMatch(field -> field.id() >= change.allocatedFieldId())) {
+            throw new IllegalArgumentException("Replacement requires a fresh field ID and the same tree size");
+        }
+        boolean found = false;
+        for (int i = 0; i < base.size(); i++) {
+            var before = base.get(i);
+            var after = candidate.get(i);
+            if (before.id() == change.fieldId()) {
+                if (before.parentId() != -1 || after.parentId() != -1 || after.id() != change.allocatedFieldId()
+                        || !before.name().equals(change.sourceName()) || !after.name().equals(change.sourceName())
+                        || before.semanticSha256().equals(after.semanticSha256())) {
+                    throw new IllegalArgumentException("Type change lost the original field position or allocation");
+                }
+                found = true;
+            } else if (!before.equals(after)) {
+                throw new IllegalArgumentException("Type change altered an unrelated field");
+            }
+        }
+        if (!found) throw new IllegalArgumentException("Original field is absent");
     }
 
     /** A complete ordered rename changes exactly one top-level name and nothing else in the field tree. */
@@ -297,9 +348,23 @@ public final class LanceSchemaEvolutionCandidateProof {
         }
     }
 
+    /** The SDK must retain every original field in order and append precisely the allocated root. */
+    static void requireNullableAdditionLineage(SourceSchemaEvolutionIntent.AddNullableColumn addition,
+            List<FieldEvidence> base, List<FieldEvidence> candidate) {
+        requireFieldTree(base);
+        requireFieldTree(candidate);
+        if (candidate.size() != base.size() + 1 || !base.equals(candidate.subList(0, base.size()))) {
+            throw new IllegalArgumentException("Nullable addition changed the ordered retained field tree");
+        }
+        var added = candidate.get(base.size());
+        if (added.parentId() != -1 || added.id() != addition.fieldId() || !added.name().equals(addition.targetName())) {
+            throw new IllegalArgumentException("Nullable addition differs from its allocated root");
+        }
+    }
+
     private record Sibling(int parentId, String name) { }
 
-    private static void requireFieldTree(List<FieldEvidence> fields) {
+    static void requireFieldTree(List<FieldEvidence> fields) {
         if (fields.isEmpty() || fields.size() > MAX_FIELDS) {
             throw new IllegalArgumentException("Unqualified field tree bounds");
         }

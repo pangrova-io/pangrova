@@ -38,6 +38,40 @@ class NativeWriteReceiptOwnershipTest {
     }
 
     @Test
+    void rejectedCommitCannotAbortTheOwnerOfAnInFlightAppend() throws Exception {
+        var appending = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var sink = new WriteBatchFixtures.RowSink(page -> {
+            appending.countDown();
+            try {
+                if (!resume.await(10, TimeUnit.SECONDS)) throw new AssertionError("append timeout");
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(failure);
+            }
+        });
+        var thread = Executors.newSingleThreadExecutor();
+        try (var writer = executor(sink, "id")) {
+            var batch = WriteBatchFixtures.integers(java.util.List.of("id"), new Integer[] {1});
+            long handle = writer.beginWrite(descriptor("id"));
+            var append = thread.submit(() -> WriteBatchFixtures.append(writer, handle, batch, true, 1, 1));
+            try {
+                assertThat(appending.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> writer.commitWrite(handle))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("in progress");
+            } finally {
+                resume.countDown();
+            }
+            append.get(10, TimeUnit.SECONDS);
+            assertThat(writer.commitWrite(handle).rowsWritten()).isOne();
+            assertThat(writer.drainCommitMetadataForTask("write-task")).containsExactly(1, 2, 3);
+            assertThat(sink.events).containsExactly("finish", "close");
+        } finally {
+            thread.shutdownNow();
+        }
+    }
+
+    @Test
     void rejectedCleanupCannotTakeAnInFlightFinishReceipt() throws Exception {
         var finishing = new CountDownLatch(1);
         var resume = new CountDownLatch(1);

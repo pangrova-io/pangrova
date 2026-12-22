@@ -1,19 +1,16 @@
 package org.pangrova.testing.integration.e2e.module;
 
-import org.pangrova.coordinator.enums.CircuitBreakerPhase;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.governance.api.lineage.DatasetRef;
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.coordinator.resilience.breaker.CircuitBreaker;
-import org.pangrova.common.resilience.policy.CircuitBreakerConfig;
 import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.persistence.streaming.memory.InMemoryWatermarkStore;
-import org.pangrova.streaming.watermark.WatermarkTracker;
+import org.pangrova.streaming.api.watermark.WatermarkStore;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.pangrova.testing.integration.e2e.fixture.schema.MetadataSchemaInitializer;
@@ -79,8 +76,8 @@ class ModuleIntegrationE2ETest extends SqlE2ETestBase {
         @DisplayName("Start and complete events emitted for query lifecycle")
         void startAndCompleteEventsEmitted() {
             String queryId = "lineage-q-" + System.nanoTime();
-            List<DatasetRef> inputs = List.of(new DatasetRef("ns", "input_table", List.of()));
-            List<DatasetRef> outputs = List.of(new DatasetRef("ns", "output_table", List.of()));
+            List<DatasetRef> inputs = List.of(new DatasetRef("ns", "input_table", List.of(), null));
+            List<DatasetRef> outputs = List.of(new DatasetRef("ns", "output_table", List.of(), null));
 
             emitter.emitStartEvent(queryId, "SELECT * FROM t", inputs, outputs);
             emitter.emitCompleteEvent(queryId);
@@ -130,51 +127,6 @@ class ModuleIntegrationE2ETest extends SqlE2ETestBase {
     }
 
     // -----------------------------------------------------------------------
-    // Resilience: circuit breaker trips after N failures
-    // -----------------------------------------------------------------------
-
-    @Nested
-    @DisplayName("Resilience — Circuit Breaker")
-    class ResilienceCircuitBreaker {
-
-        @Test
-        @DisplayName("Circuit breaker trips to OPEN after failure threshold")
-        void circuitBreakerTripsAfterFailures() {
-            CircuitBreakerConfig config = new CircuitBreakerConfig(
-                    0.5, 4, 60_000L, 1, java.time.Clock.systemUTC());
-            CircuitBreaker breaker = new CircuitBreaker(config);
-
-            // 4 calls: 3 failures + 1 success = 75% failure rate > 50% threshold
-            breaker.onSuccess();
-            breaker.onFailure();
-            breaker.onFailure();
-            breaker.onFailure();
-
-            assertThat(breaker.getState())
-                    .isEqualTo(CircuitBreakerPhase.OPEN);
-            assertThat(breaker.allowRequest()).isFalse();
-        }
-
-        @Test
-        @DisplayName("Circuit breaker stays CLOSED below threshold")
-        void circuitBreakerStaysClosedBelowThreshold() {
-            CircuitBreakerConfig config = new CircuitBreakerConfig(
-                    0.5, 4, 60_000L, 1, java.time.Clock.systemUTC());
-            CircuitBreaker breaker = new CircuitBreaker(config);
-
-            // 4 calls: 1 failure + 3 successes = 25% < 50%
-            breaker.onFailure();
-            breaker.onSuccess();
-            breaker.onSuccess();
-            breaker.onSuccess();
-
-            assertThat(breaker.getState())
-                    .isEqualTo(CircuitBreakerPhase.CLOSED);
-            assertThat(breaker.allowRequest()).isTrue();
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // Streaming: watermark tracked across CDC events
     // -----------------------------------------------------------------------
 
@@ -182,11 +134,11 @@ class ModuleIntegrationE2ETest extends SqlE2ETestBase {
     @DisplayName("Streaming — Watermark Tracking")
     class StreamingWatermark {
 
-        private WatermarkTracker tracker;
+        private WatermarkStore store;
 
         @BeforeEach
         void initTracker() {
-            tracker = new WatermarkTracker(new InMemoryWatermarkStore());
+            store = new InMemoryWatermarkStore();
         }
 
         @Test
@@ -197,14 +149,12 @@ class ModuleIntegrationE2ETest extends SqlE2ETestBase {
             Instant t2 = Instant.parse("2025-01-01T00:01:00Z");
             Instant t3 = Instant.parse("2025-01-01T00:02:00Z");
 
-            tracker.updateWatermark(table, t1);
-            assertThat(tracker.getWatermark(table)).isEqualTo(t1);
-
-            tracker.updateWatermark(table, t2);
-            assertThat(tracker.getWatermark(table)).isEqualTo(t2);
-
-            tracker.updateWatermark(table, t3);
-            assertThat(tracker.getWatermark(table)).isEqualTo(t3);
+            assertThat(store.advance(table, t1)).isEqualTo(t1);
+            assertThat(store.load(table)).contains(t1);
+            assertThat(store.advance(table, t2)).isEqualTo(t2);
+            assertThat(store.load(table)).contains(t2);
+            assertThat(store.advance(table, t3)).isEqualTo(t3);
+            assertThat(store.load(table)).contains(t3);
         }
 
         @Test
@@ -214,11 +164,9 @@ class ModuleIntegrationE2ETest extends SqlE2ETestBase {
             Instant t1 = Instant.parse("2025-01-01T00:02:00Z");
             Instant t2 = Instant.parse("2025-01-01T00:01:00Z");
 
-            tracker.updateWatermark(table, t1);
-            tracker.updateWatermark(table, t2);
-
-            // Watermark should not regress
-            assertThat(tracker.getWatermark(table)).isEqualTo(t1);
+            store.advance(table, t1);
+            assertThat(store.advance(table, t2)).isEqualTo(t1);
+            assertThat(store.load(table)).contains(t1);
         }
 
         @Test
@@ -227,11 +175,11 @@ class ModuleIntegrationE2ETest extends SqlE2ETestBase {
             Instant t1 = Instant.parse("2025-01-01T00:00:00Z");
             Instant t2 = Instant.parse("2025-06-01T00:00:00Z");
 
-            tracker.updateWatermark("table_a", t1);
-            tracker.updateWatermark("table_b", t2);
+            store.advance("table_a", t1);
+            store.advance("table_b", t2);
 
-            assertThat(tracker.getWatermark("table_a")).isEqualTo(t1);
-            assertThat(tracker.getWatermark("table_b")).isEqualTo(t2);
+            assertThat(store.load("table_a")).contains(t1);
+            assertThat(store.load("table_b")).contains(t2);
         }
     }
 

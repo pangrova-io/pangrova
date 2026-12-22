@@ -45,6 +45,13 @@ public final class WorkerHttpServer {
 
     private final Server server;
     private final ServerConnector copyTaskTlsConnector;
+    private final ResourceConfig endpointConfig;
+    private boolean originalLanceFinalizationInstalled;
+    private boolean originalLancePlanningInstalled;
+    // Guarded by this: route installation ends when start or stop begins.
+    private boolean listenerLifecycleStarted;
+    private AutoCloseable frozenStageReadClose;
+    private AutoCloseable retainedStageFileReadClose;
     private final TaskResource taskResource;
     private final org.pangrova.worker.dataset.NativeDatasetControlService datasetControl;
     private final org.pangrova.worker.copy.CopyStageLeases copyStageLeases;
@@ -184,6 +191,7 @@ public final class WorkerHttpServer {
                         : new org.pangrova.worker.http.endpoint.CopyStageResource(
                                 taskManager, copyStageLeases),
                 fileSpaceResource, recluster);
+        this.endpointConfig = resourceConfig;
         ServletContainer servletContainer = new ServletContainer(resourceConfig);
         ServletContextHandler handler = new ServletContextHandler();
         handler.setContextPath("/");
@@ -223,8 +231,75 @@ public final class WorkerHttpServer {
         }
     }
 
+    /** Binds explicitly qualified maintenance to the existing client-authenticated listener before serving. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installOriginalLanceFinalization(
+            org.pangrova.worker.http.endpoint.LanceFinalizationResource endpoint) {
+        if (!server.isStopped() || copyTaskTlsConnector == null || originalLanceFinalizationInstalled) {
+            throw new IllegalStateException("Lance finalization requires an unstarted private Worker listener");
+        }
+        endpointConfig.register(checkNotNull(endpoint, "endpoint must not be null"));
+        originalLanceFinalizationInstalled = true;
+    }
+
+    /** Installs the independently authorized read-only planning route on the existing private listener. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installOriginalLancePlanning(
+            org.pangrova.worker.http.endpoint.LanceRecordedPlanningResource endpoint) {
+        if (!server.isStopped() || copyTaskTlsConnector == null || originalLancePlanningInstalled) {
+            throw new IllegalStateException("Lance planning requires an unstarted private Worker listener");
+        }
+        endpointConfig.register(checkNotNull(endpoint, "endpoint must not be null"));
+        originalLancePlanningInstalled = true;
+    }
+
+    /** Installs only an independently qualified read owner on the existing mutually authenticated listener. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installFrozenStageRead(
+            org.pangrova.worker.http.endpoint.FrozenStageReadResource endpoint, AutoCloseable resources) {
+        if (listenerLifecycleStarted || !server.isStopped()
+                || copyTaskTlsConnector == null || frozenStageReadClose != null) {
+            throw new IllegalStateException("Stage FILE read requires an unstarted private Worker listener");
+        }
+        checkNotNull(resources, "resources must not be null");
+        endpointConfig.register(checkNotNull(endpoint, "endpoint must not be null"));
+        frozenStageReadClose = resources;
+    }
+
+    /** Separately qualified retained FILE delivery never inherits a frozen publication read installation. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installRetainedStageFileRead(
+            org.pangrova.worker.http.endpoint.RetainedStageFileReadResource endpoint, AutoCloseable resources) {
+        if (listenerLifecycleStarted || !server.isStopped()
+                || copyTaskTlsConnector == null || retainedStageFileReadClose != null) {
+            throw new IllegalStateException("Retained FILE requires an unstarted private Worker listener");
+        }
+        checkNotNull(resources, "resources must not be null");
+        endpointConfig.register(checkNotNull(endpoint, "endpoint must not be null"));
+        retainedStageFileReadClose = resources;
+    }
+
+    private synchronized AutoCloseable detachRetainedStageFileReadAfterStop() {
+        if (!server.isStopped()) return null;
+        var owner = retainedStageFileReadClose;
+        retainedStageFileReadClose = null;
+        return owner;
+    }
+
+    private synchronized void beginListenerLifecycle() {
+        listenerLifecycleStarted = true;
+    }
+
+    private synchronized AutoCloseable detachFrozenStageReadOwner() {
+        listenerLifecycleStarted = true;
+        var owner = frozenStageReadClose;
+        frozenStageReadClose = null;
+        return owner;
+    }
+
     /** Starts the worker HTTP server and its connectors. */
     public void start() throws Exception {
+        beginListenerLifecycle();
         try {
             server.start();
         } catch (Exception | Error startupFailure) {
@@ -239,6 +314,8 @@ public final class WorkerHttpServer {
 
     /** Stops the server and releases endpoint resources. */
     public void stop() throws Exception {
+        // Prevent late installation, but hold the owner alive until the private listener drains.
+        var frozenStageReadOwner = detachFrozenStageReadOwner();
         Throwable failure = null;
         try {
             // Graceful drain requires a started context. A failed bind can leave the
@@ -249,7 +326,8 @@ public final class WorkerHttpServer {
             failure = stopFailure;
         }
         for (AutoCloseable endpoint : new AutoCloseable[] {
-                datasetControl, taskResource, copyStageLeases, fileSpaceClose}) {
+                datasetControl, taskResource, copyStageLeases, fileSpaceClose, frozenStageReadOwner,
+                detachRetainedStageFileReadAfterStop()}) {
             if (endpoint == null) continue;
             try {
                 endpoint.close();

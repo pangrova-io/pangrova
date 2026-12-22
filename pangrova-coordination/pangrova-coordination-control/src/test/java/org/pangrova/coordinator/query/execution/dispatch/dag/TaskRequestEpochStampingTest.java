@@ -108,7 +108,10 @@ class TaskRequestEpochStampingTest {
     void dmlWriteRequest_rejectsClientDeadlineSessionOverride() {
         var session = new QuerySession(
                 "q-deadline", Map.of("pangrova.deadline_epoch_ms", "1"),
-                identity(), "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                identity(), "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var limit = grant();
         var writeConfig = writeConfig("catalog.schema.table", "APPEND", List.of());
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
@@ -120,7 +123,10 @@ class TaskRequestEpochStampingTest {
     @Test
     void dmlWriteRequest_rejectsMissingSecurityIdentity() {
         var session = new QuerySession(
-                "q-no-identity", Map.of(), null, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                "q-no-identity", Map.of(), null, "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var writeConfig = writeConfig(
                 "catalog.schema.table", "APPEND", List.of());
 
@@ -239,7 +245,10 @@ class TaskRequestEpochStampingTest {
 
     private static QuerySession session(String queryId) {
         return new QuerySession(
-                queryId, Map.of(), identity(), "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                queryId, Map.of(), identity(), "tenant-1", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static UserIdentity identity() {

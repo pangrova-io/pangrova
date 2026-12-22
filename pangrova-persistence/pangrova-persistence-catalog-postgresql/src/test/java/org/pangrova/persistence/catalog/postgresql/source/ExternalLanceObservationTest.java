@@ -3,21 +3,35 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.filesystem.api.object.FileListing;
+import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.filesystem.api.object.MultipartUpload;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ExternalLanceObservationTest {
+    private static final String MANIFEST = "manifest";
+
     @Test
     void retainsOneImmutableOriginalObjectInventory() {
         verifyInventory("s3", StorageType.S3);
@@ -28,24 +42,93 @@ class ExternalLanceObservationTest {
         verifyInventory("oss", StorageType.OSS);
     }
 
+    @Test
+    void independentlyRequiresExactReadsBeforeStatForBothProviders() throws IOException {
+        verifyReadback("s3", StorageType.S3);
+        verifyReadback("oss", StorageType.OSS);
+    }
+
+    private static void verifyReadback(String scheme, StorageType provider) throws IOException {
+        var location = ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, provider,
+                scheme + "://lake-bucket/events", "https://" + scheme + ".fixture.example",
+                "us-east-1", Map.of(), Map.of());
+        var observation = inventory(scheme, location.revisionScopeSha256());
+        long budget = observation.objects().get(0).bytes();
+        observation.verify(location, new Readback(provider, true, "provider-version"), budget);
+        var replaced = new Readback(provider, true, "replacement");
+        assertThatThrownBy(() -> observation.verify(location, replaced, budget))
+                .isInstanceOf(IOException.class).hasMessageContaining("admitted revision");
+        var reopened = new Readback(provider, false, "provider-version");
+        assertThatThrownBy(() -> observation.verify(location, reopened, budget, () -> {}))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("External observation requires exact provider version reads");
+    }
+
     private static void verifyInventory(String scheme, StorageType provider) {
+        var observation = inventory(scheme, "a".repeat(64));
+        assertThat(observation.storageType()).isEqualTo(provider);
+    }
+
+    private static ExternalLanceObservation inventory(String scheme, String scope) {
         var deployment = new SourceCatalogDeployment("lake", "incarnation", 1);
         var key = new SourceTableKey("tenant", new SchemaTableName("raw", "events"));
         String root = scheme + "://lake-bucket/events";
         byte[] schema = "schema".getBytes(StandardCharsets.UTF_8);
-        byte[] manifest = "manifest".getBytes(StandardCharsets.UTF_8);
+        byte[] manifest = MANIFEST.getBytes(StandardCharsets.UTF_8);
         String digest = Sha256Digests.sha256Hex(manifest);
         String uri = root + "/_versions/1.manifest";
-        var receipt = new Receipt("a".repeat(64), uri, "provider-version", manifest.length, digest);
+        var receipt = new Receipt(scope, uri, "provider-version", manifest.length, digest);
         var registration = new ExternalSourceRegistration(key, "registration", root, 1,
                 HexFormat.of().parseHex(Sha256Digests.sha256Hex(schema)), HexFormat.of().parseHex(digest),
                 schema, deployment.revision());
         var original = new ArrayList<>(List.of(receipt));
         var observation = new ExternalLanceObservation(deployment, registration, uri, original);
-        assertThat(observation.storageType()).isEqualTo(provider);
         original.clear();
         assertThat(observation.objects()).containsExactly(receipt);
         assertThatThrownBy(() -> observation.objects().clear()).isInstanceOf(UnsupportedOperationException.class);
         assertThat(observation.objects()).containsExactly(receipt);
+        return observation;
+    }
+
+    private record Readback(StorageType storageType, boolean supportsExactVersionReads, String observedVersion)
+            implements ObjectStoreAccessor {
+        @Override public FileStat statRevision(ObjectLocation location, ExactObjectRevision revision) {
+            if (!supportsExactVersionReads) throw new AssertionError("Unqualified provider received a stat");
+            assertThat(revision).isEqualTo(location.exactRevision(
+                    "_versions/1.manifest", "provider-version", MANIFEST.getBytes(StandardCharsets.UTF_8).length));
+            return new FileStat(location.requireRevisionPath(storageType, revision), revision.sizeBytes(),
+                    Instant.EPOCH, null, null, observedVersion, null, observedVersion);
+        }
+
+        @Override public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision revision,
+                long offset, long length) {
+            if (!supportsExactVersionReads) throw new AssertionError("Unqualified provider received a range");
+            assertThat(observedVersion).isEqualTo(revision.versionId());
+            assertThat(offset).isZero();
+            assertThat(length).isEqualTo(revision.sizeBytes());
+            return new ByteArrayInputStream(MANIFEST.getBytes(StandardCharsets.UTF_8));
+        }
+
+        @Override public FileStat head(ObjectLocation l, String p) { throw new AssertionError(); }
+        @Override public InputStream openRange(ObjectLocation l, String p, long o, long n, String version) {
+            throw new AssertionError();
+        }
+        @Override public FileStat put(ObjectLocation l, String p, InputStream in, long n, String type) {
+            throw new AssertionError();
+        }
+        @Override public MultipartUpload beginMultipart(ObjectLocation l, String p, String type) {
+            throw new AssertionError();
+        }
+        @Override public UploadedPart uploadPart(MultipartUpload u, int part, InputStream in, long n) {
+            throw new AssertionError();
+        }
+        @Override public FileStat completeMultipart(MultipartUpload u, List<UploadedPart> parts) {
+            throw new AssertionError();
+        }
+        @Override public void abortMultipart(MultipartUpload u) { throw new AssertionError(); }
+        @Override public FileListing list(ObjectLocation l, String p, String token, int limit) {
+            throw new AssertionError();
+        }
+        @Override public void delete(ObjectLocation l, String p, String version) { throw new AssertionError(); }
     }
 }

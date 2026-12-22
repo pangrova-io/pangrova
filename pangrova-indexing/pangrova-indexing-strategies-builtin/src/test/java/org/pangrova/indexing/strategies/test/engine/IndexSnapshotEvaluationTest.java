@@ -23,20 +23,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndexSnapshotEvaluationTest {
 
     @Test
-    void bloomSnapshotMutationCannotDivergeCachedAndUncachedEvaluation() {
-        var provider = new BloomFilterStrategyProvider();
-        var codec = new BloomFilterSerializer();
-        var data = (BloomFilterIndexData) provider.build(
-                List.<List<Comparable<?>>>of(List.of("present")).iterator(), Map.of());
-        byte[] before = codec.serialize(data);
-        var prepared = provider.prepareForEvaluation(data);
-        Arrays.fill(data.filterData(), (byte) 0);
-        data.filterDataView().position(5);
-        var predicate = new EqualTo("key", "present");
-        assertThat(provider.evaluate(data, predicate)).isEqualTo(IndexEvalResult.KEEP);
-        assertThat(provider.evaluate(prepared, predicate)).isEqualTo(IndexEvalResult.KEEP);
-        assertThat(provider.evaluate(codec.deserialize(before), predicate)).isEqualTo(IndexEvalResult.KEEP);
-        assertThat(codec.serialize(data)).containsExactly(before);
+    void ngramExclusionRequiresAWholeCaseStableLiteral() {
+        var provider = new NGramBloomStrategyProvider();
+        var values = List.<List<Comparable<?>>>of(List.of("ΟΣΑ"));
+        org.assertj.core.api.Assertions.assertThatIllegalArgumentException()
+                .isThrownBy(() -> provider.build(values.iterator(), Map.of("ngram.size", "0")));
+        var data = provider.build(values.iterator(), Map.of("ngram.size", "2"));
+        // Lowercasing the literal gives final sigma. The same substring in the row has medial sigma.
+        assertThat(provider.evaluate(data, new LikePattern("key", "ΟΣ%"))).isEqualTo(IndexEvalResult.UNKNOWN);
     }
 
     @Test

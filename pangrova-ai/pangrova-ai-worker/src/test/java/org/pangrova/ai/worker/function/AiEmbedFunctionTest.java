@@ -56,6 +56,7 @@ class AiEmbedFunctionTest {
     @Test
     void embedRejectsProviderDimensionThatDiffersFromExactModelBindingBeforeIo() {
         var binding = new BoundAiInvocation("ai-embed-test", "local", "v1", new byte[32],
+                "b".repeat(32).getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 AiOperation.EMBEDDING, "query:stage:task:ai-embed-test",
                 new org.pangrova.ai.api.capability.AiRequestConstraints(1000, 0, 262144, 1048576),
                 8, 100, 400, 1048576, 4194304, 0, 383);
@@ -121,6 +122,7 @@ class AiEmbedFunctionTest {
         };
         var underTest = new AiEmbedFunction(name -> "local".equals(name) ? failing : null);
         var binding = new BoundAiInvocation("ai-embed-test", "local", "v1", new byte[32],
+                "b".repeat(32).getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 AiOperation.EMBEDDING, "query:stage:task:ai-embed-test",
                 new org.pangrova.ai.api.capability.AiRequestConstraints(1000, 0, 262144, 1048576),
                 8, 100, 400, 1048576, 4194304, 0, 8);

@@ -2,6 +2,8 @@ package org.pangrova.coordinator.generation.read;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
 import io.substrait.proto.ReadRel;
+import io.substrait.proto.Type;
+import org.pangrova.planner.metadata.PlanTable;
 import org.pangrova.planner.substrait.NativeDatasetSchemaCompiler;
 import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver.ResolvedRead;
 
@@ -19,22 +21,34 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.coordinator.generation.source.GeneratedValueSourceEvidence;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.coordinator.query.execution.split.NativeSplitAuthorizer;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
 /** Binds protected query reads to generated values of their exact SDK declaration and source snapshot. */
 public final class GeneratedValueReadResolver {
     private final GeneratedValueGenerationBindingResolver artifacts;
+    private final BiFunction<String, String, RetainedCatalogDeployment> sourceDeployment;
 
-    /** Uses the same immutable publication store and task-local generic artifact reader as other capabilities. */
-    public GeneratedValueReadResolver(GenerationJobStore builds,
-                                       GeneratedValueBuildMetadataStore metadata) {
-        this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds);
+    /** Original query-bound format observations use the actor's existing lifecycle and deployment. */
+    public GeneratedValueReadResolver(GenerationJobStore builds, GeneratedValueBuildMetadataStore metadata,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
+            CatalogRegistry catalogs) {
+        this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds, sourceValidator);
+        var registry = java.util.Objects.requireNonNull(catalogs);
+        sourceDeployment = (catalog, tenant) -> RetainedCatalogDeployment.open(registry, catalog, tenant);
     }
 
     /** Resolves unsigned read-local templates; Native consumes objects only after exact task partitioning. */
@@ -52,7 +66,7 @@ public final class GeneratedValueReadResolver {
 
     private List<GeneratedValuesOverlayPlanBinder.ReadOverlay> selectOverlays(QuerySession actor,
             List<ReadSite> reads, Map<String, List<DataSplit>> bySource,
-            Map<QualifiedTableName, ConnectorReadSelection> bindings) {
+            Map<QualifiedTableName, SplitSourceDescriptor> bindings) {
         var overlays = new ArrayList<GeneratedValuesOverlayPlanBinder.ReadOverlay>();
         Map<QualifiedTableName, ReadSource> admittedSources = new HashMap<>();
         Map<PublicationRead, Optional<ResolvedRead>> publications = new HashMap<>();
@@ -65,20 +79,21 @@ public final class GeneratedValueReadResolver {
             if (sourceSplits == null || sourceSplits.isEmpty()) continue;
             var source = admittedSources.computeIfAbsent(table,
                     key -> readSource(key, sourceSplits, bindings.get(key)));
-            requireSchema(site.read(), source.schema);
+            requireSchema(site.read(), source.schema, source.stableRowId);
             bindRead(actor, site, ordinal, source, publications, overlays);
         }
         return overlays;
     }
 
-    private static Map<QualifiedTableName, ConnectorReadSelection> selectedBindings(
+    private static Map<QualifiedTableName, SplitSourceDescriptor> selectedBindings(
             List<SplitSourceDescriptor> sources) {
-        var bindings = new HashMap<QualifiedTableName, ConnectorReadSelection>();
+        var bindings = new HashMap<QualifiedTableName, SplitSourceDescriptor>();
         for (var source : sources) {
             source.readBinding().ifPresent(binding -> {
                 var table = new QualifiedTableName(source.catalogName(), source.schemaName(), source.tableName());
-                var previous = bindings.putIfAbsent(table, binding);
-                if (previous != null && !previous.equals(binding)) {
+                var previous = bindings.putIfAbsent(table, source);
+                if (previous != null && (!previous.readBinding().orElseThrow().equals(binding)
+                        || previous.stableRowId() != source.stableRowId())) {
                     throw new IllegalStateException("Conflicting admitted read bindings for " + table);
                 }
             });
@@ -87,38 +102,68 @@ public final class GeneratedValueReadResolver {
     }
 
     private static ReadSource readSource(QualifiedTableName table, List<DataSplit> splits,
-            ConnectorReadSelection binding) {
-        if (binding == null) {
+            SplitSourceDescriptor source) {
+        if (source == null) {
             throw new IllegalStateException("Compiled read has no admitted connector binding for " + table);
         }
-        String snapshot = singleSnapshot(splits);
-        if (binding.snapshotId().isPresent()
-                && !Long.toString(binding.snapshotId().orElseThrow()).equals(snapshot)) {
-            throw new IllegalStateException("Generated query split differs from the admitted snapshot");
-        }
+        var binding = source.readBinding().orElseThrow();
         var declaration = binding.declaration().requireExactDeclaration();
         var definitions = GeneratedColumnMetadataCodec.decode(declaration.properties());
-        return new ReadSource(table, splits, snapshot, declaration, definitions);
+        return new ReadSource(table, splits, binding, declaration, definitions, source.stableRowId());
     }
 
     private void bindRead(QuerySession actor, ReadSite site, int ordinal, ReadSource source,
                           Map<PublicationRead, Optional<ResolvedRead>> publications,
                           List<GeneratedValuesOverlayPlanBinder.ReadOverlay> overlays) {
-        if (source.definitions.getDefinitionsCount() == 0) return;
-        source.captureGeneratedDeclaration();
-        for (var definition : source.definitions.getDefinitionsList()) {
+        var deferred = source.definitions.getDefinitionsList().stream().filter(definition ->
+                definition.getExecutionMode() == org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC).toList();
+        // A synchronous target is a physically stored value from its own table commit.
+        // Only the explicitly deferred definitions may consult the separate generation publication.
+        if (deferred.isEmpty()) return;
+        var snapshot = source.snapshot();
+        var declaration = source.captureGeneratedDeclaration();
+        for (var definition : deferred) {
             if (!site.usesColumn(definition.getTargetColumn())) continue;
             String node = actor.queryId() + ":generated-read:" + ordinal + ":" + definition.getTargetColumn();
-            var publication = new PublicationRead(source.table, definition.getTargetColumn(), source.snapshot);
-            var template = publications.computeIfAbsent(publication, key -> {
-                var resolved = artifacts.resolveTemplate(actor.tenantId(), key.table().toString(),
-                        key.column(), key.snapshot(), source.splits);
-                resolved.ifPresent(source::requirePublishedDeclaration);
-                return resolved;
-            });
+            var publication = new PublicationRead(source.table, definition.getTargetColumn(), snapshot);
+            var template = publications.computeIfAbsent(publication, key ->
+                    artifacts.resolveRetainedTemplate(actor.tenantId(), key.table().toString(),
+                            key.column(), key.snapshot(), source.splits, () -> sourceProof(actor, source),
+                            actor.queryId(), declaration));
             template.ifPresent(resolved -> overlays.add(new GeneratedValuesOverlayPlanBinder.ReadOverlay(
                     ordinal, site.read().getNamedTable().getNamesList(),
                     definition.getTargetColumn(), resolved.bind(node))));
+        }
+    }
+
+    private GeneratedValueGenerationBindingResolver.SourceProof sourceProof(QuerySession actor, ReadSource source) {
+        var selected = source.selected;
+        var authority = actor.queryAuthority().orElseThrow();
+        try (var operation = authority.enterOperation()) {
+            var deployment = sourceDeployment.apply(source.table.catalog(), actor.tenantId());
+            var session = SessionContextConverter.toConnectorSession(
+                    actor, source.table.catalog(), source.table.schema());
+            var owned = deployment.queryCatalog(session);
+            var descriptor = owned.handle().getDescriptor();
+            var expected = CatalogExecutionBindingFactory.from(descriptor);
+            var authorizer = NativeSplitAuthorizer.prepare(owned.handle(), session);
+            // Local files use the query-owned deployment for retention. A wire catalog is a
+            // Worker storage instruction and must never be invented for those files.
+            for (var split : source.splits) {
+                if (!descriptor.provider().equals(split.getConnectorId())
+                        || (split.hasCatalog() && !expected.equals(split.getCatalog()))
+                        || !authorizer.bind(split).equals(split)) {
+                    throw new IllegalStateException("Generated read differs from its selected deployment");
+                }
+            }
+            var metadata = owned.metadata();
+            metadata.validateReadBinding(session, selected);
+            var owner = selected.physicalOwner().isPresent() && selected.schemaIdentity().isPresent()
+                    ? selected.physicalOwner().orElseThrow()
+                    : GeneratedValueSourceEvidence.observe(session, metadata, selected).evidence().owner();
+            deployment.verifyCurrent();
+            return new GeneratedValueGenerationBindingResolver.SourceProof(
+                    new NativeSourceIdentity(selected.sourceIdentity(), owner.identity()), deployment.fingerprint());
         }
     }
 
@@ -127,40 +172,54 @@ public final class GeneratedValueReadResolver {
     private static final class ReadSource {
         private final QualifiedTableName table;
         private final List<DataSplit> splits;
-        private final String snapshot;
+        private final ConnectorReadSelection selected;
         private final ConnectorTableMetadata declaration;
         private final GeneratedColumnSet definitions;
         private final NamedStruct schema;
+        private final boolean stableRowId;
         private WriteDeclarationSnapshot digest;
 
-        private ReadSource(QualifiedTableName table, List<DataSplit> splits, String snapshot,
-                ConnectorTableMetadata declaration, GeneratedColumnSet definitions) {
+        private ReadSource(QualifiedTableName table, List<DataSplit> splits,
+                ConnectorReadSelection selected, ConnectorTableMetadata declaration, GeneratedColumnSet definitions,
+                boolean stableRowId) {
             this.table = table;
+            this.selected = selected;
             this.splits = splits;
-            this.snapshot = snapshot;
             this.declaration = declaration;
             this.definitions = definitions;
             this.schema = NativeDatasetSchemaCompiler.compile(declaration.typedColumns()).schema();
+            this.stableRowId = stableRowId;
         }
 
-        private void captureGeneratedDeclaration() {
+        /** Resolved only for deferred targets; metadata relations may enumerate distinct publications. */
+        private String snapshot() {
+            String value = singleSnapshot(splits);
+            if (selected.snapshotId().isPresent()
+                    && !Long.toString(selected.snapshotId().orElseThrow()).equals(value)) {
+                throw new IllegalStateException("Generated query split differs from the admitted snapshot");
+            }
+            return value;
+        }
+
+        private WriteDeclarationSnapshot captureGeneratedDeclaration() {
             if (digest == null) {
-                parseSnapshot(snapshot);
+                parseSnapshot(snapshot());
                 digest = WriteDeclarationSnapshot.capture(table, declaration, definitions.toByteArray(), true);
             }
-        }
-
-        private void requirePublishedDeclaration(ResolvedRead resolved) {
-            var published = resolved.definitionSnapshot().orElseThrow(() ->
-                    new IllegalStateException("Generated query publication has no declared generated definition"));
-            if (!published.declaration().equals(digest)) {
-                throw new IllegalStateException(
-                        "Generated query definition differs from the exact published declaration");
-            }
+            return digest;
         }
     }
 
-    private static void requireSchema(ReadRel read, NamedStruct actual) {
+    static void requireSchema(ReadRel read, NamedStruct actual, boolean stableRowId) {
+        if (stableRowId) {
+            var expected = actual.toBuilder().addNames(PlanTable.STABLE_ROW_ID);
+            expected.getStructBuilder().addTypes(Type.newBuilder().setI64(Type.I64.newBuilder()
+                    .setNullability(Type.Nullability.NULLABILITY_REQUIRED)));
+            if (!read.getBaseSchema().equals(expected.build())) {
+                throw new IllegalStateException("Stable row update scan differs from its exact declared schema");
+            }
+            return;
+        }
         if (!read.hasBaseSchema() || !(read.getBaseSchema().equals(actual)
                 || hasExactRetrievalIdentity(read.getBaseSchema(), actual))) {
             throw new IllegalStateException("Generated query compiled scan differs from its declared SDK schema");

@@ -31,6 +31,8 @@ class PaimonReadSchemaIdentityIntegrationTest extends PaimonDeleteFixture {
             assertThat(selected.fields()).extracting(column -> column.fieldId().orElseThrow())
                     .containsExactly(0, 1, 2, 3);
             assertThat(selected.tableIdentity().schemaFingerprint()).isEqualTo(originalSchema);
+            assertThat(historical.handle().tableIdentity()).contains(selected.tableIdentity());
+            assertThat(current.handle().tableIdentity()).contains(current.schemaIdentity().orElseThrow().tableIdentity());
             assertThat(current.schemaIdentity().orElseThrow().fields()).hasSize(5);
             assertThat(current.schemaIdentity().orElseThrow().tableIdentity().schemaFingerprint())
                     .isNotEqualTo(originalSchema);

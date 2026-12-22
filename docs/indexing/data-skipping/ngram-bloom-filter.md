@@ -6,7 +6,8 @@ description: "N-gram bloom filter index for substring (LIKE) pattern matching"
 # NGRAM_BLOOM_FILTER Index
 
 An n-gram bloom filter index indexes fixed-length character n-grams of each value in
-a Bloom filter. It is an artifact strategy for substring membership; the current Native hint path does not consume NGRAM_BLOOM_FILTER.
+a Bloom filter. A Worker can skip a file if any required gram is absent
+from its verified filter. The SQL predicate still checks all surviving rows.
 
 ## When to Use
 
@@ -41,6 +42,10 @@ WITH (
 SELECT * FROM prod.analytics.events WHERE payload LIKE '%timeout%';
 ```
 
-Patterns shorter than `ngram.size` provide no qualifying n-gram. Verify the actual plan.
+Use a positive `LIKE` with a single ASCII literal, optionally bounded by
+`%` at either end. The literal must have at least `ngram.size` characters
+and at most 4096 bytes. The Worker checks up to 64 consecutive grams.
+Negation, explicit escapes, backslashes, internal wildcards, non-ASCII
+literals and shorter patterns retain the file. The gram size must be positive.
 
 **See Also:** [Index DDL](../index-ddl.md), [BLOOM_FILTER](bloom-filter.md) for equality predicates

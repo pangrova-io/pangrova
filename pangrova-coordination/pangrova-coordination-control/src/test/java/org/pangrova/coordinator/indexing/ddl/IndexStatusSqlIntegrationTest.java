@@ -325,12 +325,12 @@ class IndexStatusSqlIntegrationTest {
                 var artifacts = GenerationAuthorityFixtures.artifacts();
                 var jobs = artifacts.builds(db);
                 var nativeService = new DurableIndexBuildService(jobs, fixture.indexes, fixture.registry,
-                        directory.resolve("native").toUri().toString(),
-                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider(),
+                        NativeIndexOutputFixture::admit);
                 var services = new IndexBuildServices(fixture.builds, nativeService);
                 try (var ddl = new IndexDdlExecutor(
-                        new IndexDdlContext(fixture.indexes, services, fixture.registry, fixture.resolver),
-                        null, fixture.access)) {
+                        new IndexDdlContext(fixture.indexes, services, fixture.registry, fixture.resolver), fixture.access)) {
                     ddl.executeCreateIndex(new CreateIndexStatement("native_empty", SQL_TABLE, List.of("embedding"),
                             "VECTOR", false, Map.of("algorithm", "HNSW", "metric", "COSINE"), true),
                             actor(TENANT, "builder"));
@@ -389,8 +389,9 @@ class IndexStatusSqlIntegrationTest {
                 var artifacts = GenerationAuthorityFixtures.artifacts();
                 var jobs = artifacts.builds(db);
                 var service = new DurableIndexBuildService(jobs, fixture.indexes, fixture.registry,
-                        directory.resolve("native").toUri().toString(),
-                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
+                        NativeIndexOutputFixture.ROOT,
+                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider(),
+                        NativeIndexOutputFixture::admit);
                 var caller = fixture.resolver.forSession(SessionContextConverter.toConnectorSession(
                         actor(TENANT, "builder"), "cat", "db"));
                 var selected = caller.selectCurrentRead("cat", new SchemaTableName("db", "items")).orElseThrow();
@@ -478,11 +479,11 @@ class IndexStatusSqlIntegrationTest {
         GenerationJob job;
         GenerationDispatchSpec dispatch;
         if (dependencies.nativeSourceIdentity(source, snapshot).isPresent()) {
-            var submission = DurableIndexBuildSubmission.create(new DurableIndexBuildSubmission.Definition(
+            var submission = NativeIndexSubmissionFixture.create(new DurableIndexBuildSubmission.Definition(
                     TENANT, "builder", jobId, descriptor, TABLE,
                     dependencies.nativeSourceIdentity(source, snapshot).orElseThrow(), plan,
                     GenerationOutputTypeIds.TEXT_INDEX, List.of(), List.of(), "0",
-                    fixture.directory.resolve(jobId).toUri().toString(), jobId, grant, now));
+                    "s3://index-fixture/staging/" + jobId, jobId, grant, now));
             job = submission.job();
             dispatch = submission.dispatch();
             var output = OperatorBindingSet.parseFrom(dispatch.stageGraph().requireStage(0).bindingSetBytes())
@@ -555,7 +556,10 @@ class IndexStatusSqlIntegrationTest {
     private static QuerySession actor(String tenant, String principal) {
         return new QuerySession("index-status-" + principal, Map.of(),
                 new UserIdentity(principal, Set.of(), Map.of(), Instant.EPOCH), tenant, Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     @FunctionalInterface
@@ -597,7 +601,7 @@ class IndexStatusSqlIntegrationTest {
                     Map.of(), "", Set.of(TENANT, OTHER_TENANT)));
             resolver = new ConnectorAccessorResolver(registry);
             var engines = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
-            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(engines.providers()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(engines.providers()), true);
             var config = new IndexingConfig(directory.toUri().toString(), false, null, null);
             builds = new IndexBuildCoordinator(new IndexBuildContext(config, engines, new IndexStorageManager(),
                     serializer, claims, new MetadataBackedGenerationChecker(indexes),
@@ -606,7 +610,7 @@ class IndexStatusSqlIntegrationTest {
         }
 
         private IndexDdlExecutor ddl(IndexMetadataStore store) {
-            return new IndexDdlExecutor(new IndexDdlContext(store, services, registry, resolver), null, access);
+            return new IndexDdlExecutor(new IndexDdlContext(store, services, registry, resolver), access);
         }
 
         void assertDigestMismatch() throws SQLException {
@@ -659,8 +663,7 @@ class IndexStatusSqlIntegrationTest {
 
         StatementResult statusWithNative(DurableIndexBuildService nativeService) {
             var nativeServices = new IndexBuildServices(builds, nativeService);
-            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, nativeServices, registry, resolver),
-                    null, access)) {
+            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, nativeServices, registry, resolver), access)) {
                 var session = actor(TENANT, "builder");
                 return new ShowIndexesTask(ddl).execute((ShowIndexesStatement) PARSER.parse(STATUS_SQL),
                         new StatementExecutionContext(null, session.queryId(), session));

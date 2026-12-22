@@ -36,7 +36,8 @@ case "${@: -1}" in
     fi
     ;;
   rsync\\ *)
-    [ "$FAILED_PHASE" != rollback-stop ] && [ "$FAILED_PHASE" != rollback-start ] || exit 1
+    [ "$FAILED_PHASE" != rollback-stop ] && [ "$FAILED_PHASE" != rollback-start ] \
+      && [ "$FAILED_PHASE" != rollback-healthy ] && [ "$FAILED_PHASE" != rollback-unhealthy ] || exit 1
     ;;
   *pangrova-worker.sh*)
     [ "$FAILED_PHASE" != rollback-start ] || exit 1
@@ -44,13 +45,18 @@ case "${@: -1}" in
 esac
 exit 0
 """,
-                "curl": "#!/usr/bin/env bash\nprintf 200\n",
+                "curl": """#!/usr/bin/env bash
+printf '%s\\n' "${@: -1}" >> "$HEALTH_TRACE"
+if [ "$FAILED_PHASE" = rollback-unhealthy ]; then printf 503; else printf 200; fi
+""",
+                "sleep": "#!/usr/bin/env bash\nexit 0\n",
             }
             for name, contents in commands.items():
                 script = stubs / name
                 script.write_text(contents, encoding="utf-8")
                 script.chmod(0o755)
             trace = root / "ssh.trace"
+            health_trace = root / "health.trace"
             install = root / ("current's install" if quoted_paths else "current")
             install.mkdir()
             if not missing_library:
@@ -66,33 +72,35 @@ exit 0
                 capture_output=True, text=True, timeout=10, check=False,
                 env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
                      "PANGROVA_HOME": str(install), "SSH_TRACE": str(trace),
-                     "BACKUP_EXIT": str(backup_exit), "FAILED_PHASE": failed_phase},
+                     "BACKUP_EXIT": str(backup_exit), "FAILED_PHASE": failed_phase,
+                     "HEALTH_TRACE": str(health_trace)},
             )
             files = sorted(str(path.relative_to(backup)) for path in backup.rglob("*"))
-            return result, trace.read_text(encoding="utf-8").splitlines(), files
+            health = health_trace.read_text(encoding="utf-8").splitlines() if health_trace.exists() else []
+            return result, trace.read_text(encoding="utf-8").splitlines(), files, health
 
     def test_backup_failure_aborts_before_mutation(self):
-        result, commands, files = self.run_upgrade(backup_exit=1)
+        result, commands, files, _ = self.run_upgrade(backup_exit=1)
         self.assertNotEqual(0, result.returncode, result.stdout)
         self.assertEqual(1, len(commands), commands)
         self.assertTrue(commands[0].startswith("mkdir "), commands)
         self.assertEqual([], files)
 
     def test_existing_backup_is_preserved_and_aborts_upgrade(self):
-        result, commands, files = self.run_upgrade(existing_backup=True)
+        result, commands, files, _ = self.run_upgrade(existing_backup=True)
         self.assertNotEqual(0, result.returncode, result.stdout)
         self.assertEqual(1, len(commands), commands)
         self.assertEqual(["previous.jar"], files)
 
     def test_copy_failure_after_creating_backup_aborts_upgrade(self):
-        result, commands, files = self.run_upgrade(missing_library=True)
+        result, commands, files, _ = self.run_upgrade(missing_library=True)
         self.assertNotEqual(0, result.returncode, result.stdout)
         self.assertIn("aborting before stopping the node", result.stdout)
         self.assertEqual(1, len(commands), commands)
         self.assertEqual([], files)
 
     def test_successful_backup_precedes_stop_and_deploy(self):
-        result, commands, files = self.run_upgrade()
+        result, commands, files, _ = self.run_upgrade()
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertTrue(commands[0].startswith("mkdir "), commands)
         self.assertEqual(["current.jar"], files)
@@ -100,14 +108,14 @@ exit 0
         self.assertTrue(commands[2].startswith("rsync "), commands)
 
     def test_stop_failure_preserves_backup_without_deploying(self):
-        result, commands, files = self.run_upgrade(failed_phase="stop")
+        result, commands, files, _ = self.run_upgrade(failed_phase="stop")
         self.assertNotEqual(0, result.returncode, result.stdout)
         self.assertIn("aborting before replacing libraries", result.stdout)
         self.assertEqual(2, len(commands), commands)
         self.assertEqual(["current.jar"], files)
 
     def test_rollback_stop_failure_preserves_backup_without_overwriting_libraries(self):
-        result, commands, files = self.run_upgrade(failed_phase="rollback-stop")
+        result, commands, files, _ = self.run_upgrade(failed_phase="rollback-stop")
         self.assertNotEqual(0, result.returncode, result.stdout)
         self.assertIn("aborting rollback before restoring libraries", result.stdout)
         self.assertEqual(4, len(commands), commands)
@@ -115,14 +123,29 @@ exit 0
         self.assertEqual(["current.jar"], files)
 
     def test_rollback_start_failure_reports_an_incomplete_rollback(self):
-        result, commands, _ = self.run_upgrade(failed_phase="rollback-start")
+        result, commands, _, _ = self.run_upgrade(failed_phase="rollback-start")
         self.assertNotEqual(0, result.returncode, result.stdout)
         self.assertIn("libraries restored, but restart failed", result.stdout)
         self.assertNotIn("Rollback complete", result.stdout)
         self.assertIn("pangrova-worker.sh --daemon", commands[-1])
 
+    def test_rollback_completion_requires_a_healthy_restarted_node(self):
+        result, commands, _, health = self.run_upgrade(failed_phase="rollback-healthy")
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertIn("Rollback complete", result.stdout)
+        self.assertIn("pangrova-worker.sh --daemon", commands[-1])
+        self.assertEqual(["http://worker.invalid:8081/v1/health"], health)
+
+    def test_rollback_restart_without_health_is_not_completion(self):
+        result, commands, _, health = self.run_upgrade(failed_phase="rollback-unhealthy")
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertIn("libraries restored, but health check failed", result.stdout)
+        self.assertNotIn("Rollback complete", result.stdout)
+        self.assertIn("pangrova-worker.sh --daemon", commands[-1])
+        self.assertEqual(["http://worker.invalid:8081/v1/health"] * 12, health)
+
     def test_quoted_paths_reach_backup_deploy_and_cleanup_as_single_arguments(self):
-        result, commands, files = self.run_upgrade(quoted_paths=True)
+        result, commands, files, _ = self.run_upgrade(quoted_paths=True)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertEqual(["current.jar"], files)
         stop, deploy, start, cleanup = map(shlex.split, commands[1:])

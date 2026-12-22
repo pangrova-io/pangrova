@@ -41,7 +41,7 @@ class FunctionBindingDeclarationsTest {
     void generateSeriesIdentityIsDeclaredForNativeTableExecution() {
         var reference = BuiltInCapabilityCatalog.generateSeriesPlanRef();
         assertThat(reference.getCapabilityId()).isEqualTo("pangrova.table.generate_series");
-        assertThat(reference.getSemanticVersion()).isEqualTo("1.0.0");
+        assertThat(reference.getSemanticVersion()).isEqualTo("2.0.0");
         assertThat(reference.getSignatureSha256()).hasSize(32);
         assertThat(reference.getImplementationBuildId()).isEmpty();
     }

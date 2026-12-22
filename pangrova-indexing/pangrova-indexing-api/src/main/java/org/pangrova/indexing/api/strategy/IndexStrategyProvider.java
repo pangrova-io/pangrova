@@ -42,24 +42,6 @@ public interface IndexStrategyProvider {
     IndexData build(Iterator<List<Comparable<?>>> values, Map<String, String> properties);
 
     /**
-     * Prepares loaded data for repeated evaluation by this provider.
-     *
-     * <p>The default is identity: preparation is an optional optimization, not
-     * a substitute for missing provider support. The result must be non-null,
-     * retain the same index type and evaluation semantics, and be safe for
-     * concurrent read-only evaluations. Neither this method nor evaluation may
-     * mutate the borrowed input. The caller retains the result until eviction;
-     * no external resource may require closing. Its estimated size must include
-     * all additionally retained buffers. Prepared data is not a wire payload and
-     * must not be passed to a payload serializer.</p>
-     *
-     * @throws IllegalArgumentException if the data is invalid for this provider
-     */
-    default IndexData prepareForEvaluation(IndexData data) {
-        return java.util.Objects.requireNonNull(data, "data");
-    }
-
-    /**
      * Evaluates whether a data file may contain rows matching the predicate,
      * based on the provided index data.
      *

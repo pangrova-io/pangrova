@@ -44,16 +44,6 @@ public final class CTEMaterializationRule {
     }
 
     /**
-     * Backward-compatible overload using fallback overhead for callers
-     * that do not have a row count estimate.
-     *
-     * @return true if materialization is cheaper than inlining
-     */
-    public static boolean shouldMaterialize(double cteCost, int referenceCount) {
-        return shouldMaterialize(cteCost, referenceCount, -1);
-    }
-
-    /**
      * Estimates materialization overhead based on CTE result size.
      * Scales linearly with row count: base bookkeeping + per-row serialization cost.
      *

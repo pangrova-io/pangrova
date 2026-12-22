@@ -1,7 +1,8 @@
 # Code Standards
 
-Naming rules are enforced in review; SPI annotations, Checkstyle and SpotBugs are
-enforced by CI.
+Review naming and ownership against these rules. CI checks generic type and
+file names with `.pangrova/scripts/check_domain_names.py` and enforces SPI
+annotations, Checkstyle and SpotBugs.
 
 ## Naming
 
@@ -142,8 +143,8 @@ when it has the same meaning and change lifecycle.
   initialization, attach native threads with an RAII guard, release every GlobalRef
   explicitly, and check `ExceptionCheck()` after each `Call*Method`.
 - C++ exceptions never cross JNI: entry points catch and convert to Java exceptions.
-- Data crosses through the Arrow C Data Interface; Java and C++ agree on column types,
-  names and nullability, and every copy is justified.
+- Follow the Arrow C Data Interface and typed IPC boundaries in `architecture.md`.
+  Java and C++ agree on column types, names and nullability. Justify every copy.
 
 ## C++
 
@@ -156,8 +157,9 @@ when it has the same meaning and change lifecycle.
 - Shared state uses `std::mutex`, `std::shared_mutex` or `std::atomic` with a
   documented lock order; never hold a lock during I/O.
 - Report failures with exceptions or `VELOX_CHECK*`/`VELOX_USER_CHECK*`/
-  `ARROW_RETURN_NOT_OK`; never ignore a status. Empty `catch (...)` is allowed only at
-  JNI entry points that convert the error. Prefer the strong exception guarantee.
+  `ARROW_RETURN_NOT_OK`. Never ignore a status or leave a catch block empty.
+  Reserve `catch (...)` for JNI entry points that translate the failure into a
+  Java exception. Prefer the strong exception guarantee.
 - Headers start with `#pragma once`, forward-declare where possible and order includes
   own → project → third-party → system. JNI-facing headers do not pull in Velox.
 - Apply `const` to non-mutating methods, read-only parameters and unchanged locals.

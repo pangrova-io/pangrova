@@ -26,16 +26,12 @@ import java.util.function.Consumer;
 import org.pangrova.planner.api.invocation.AiInvocationPlanHint;
 
 import org.apache.calcite.sql.type.SqlTypeName;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Converts Calcite RexNode expressions to Substrait Expression.
  * Handles literals, input references, function calls, CASE, CAST, and window-over expressions.
  */
 final class ExpressionConverter {
-
-    private static final Logger LOG = LoggerFactory.getLogger(ExpressionConverter.class);
 
     private static final Map<String, String> EXTRACT_UNIT_TO_FUNCTION = Map.ofEntries(
             Map.entry("YEAR", "year"), Map.entry("MONTH", "month"),
@@ -98,43 +94,20 @@ final class ExpressionConverter {
         return FieldReference.newRootStructReference(idx, type);
     }
 
-    /**
-     * Converts RexFieldAccess to a Substrait FieldReference.
-     * Handles three cases:
-     * 1. Correlated variable reference: offset by left input field count
-     * 2. Struct field access (e.g., info.age): generates nested struct_field reference
-     * 3. Nested field access (e.g., a.b.c): recursively builds nested references
-     */
+    /** Only a correlation variable addresses an outer input directly. */
     private Expression convertFieldAccess(RexFieldAccess fieldAccess) {
-        Type type = typeMapper.map(fieldAccess.getType());
         int fieldIndex = fieldAccess.getField().getIndex();
-
-        // In a Substrait JoinRel context (after decorrelation), correlated-variable
-        // field references must be offset by the left input's field count so that
-        // FieldReference indices resolve to outer-row fields, not inner-row fields.
-        if (fieldAccess.getReferenceExpr() instanceof RexCorrelVariable) {
-            return FieldReference.newRootStructReference(fieldIndex + correlateOuterFieldOffset, type);
+        var parent = fieldAccess.getReferenceExpr();
+        if (parent instanceof RexCorrelVariable) {
+            return FieldReference.newRootStructReference(
+                    fieldIndex + correlateOuterFieldOffset, typeMapper.map(fieldAccess.getType()));
         }
-
-        // Struct field access: info.age where info is a column (RexInputRef)
-        // Generate nested reference: root[rootIndex].struct_field[fieldIndex]
-        if (fieldAccess.getReferenceExpr() instanceof RexInputRef inputRef) {
-            int rootIndex = inputRef.getIndex();
-            Type structType = typeMapper.map(inputRef.getType());
-            return FieldReference.newRootStructReference(rootIndex, structType)
-                    .dereferenceStruct(fieldIndex);
-        }
-
-        // Nested field access (e.g., a.b.c) — recursively dereference
-        if (fieldAccess.getReferenceExpr() instanceof RexFieldAccess nestedAccess) {
-            LOG.debug("event=nested_field_access depth=2+ field={}", fieldAccess.getField().getName());
-            Expression inner = convertFieldAccess(nestedAccess);
-            if (inner instanceof FieldReference fr) {
-                return fr.dereferenceStruct(fieldIndex);
-            }
-        }
-
-        return FieldReference.newRootStructReference(fieldIndex, type);
+        // An ordinal inside a computed ROW belongs to that expression, even
+        // when an unrelated input column has the same ordinal and SQL type.
+        var value = convert(parent);
+        return value instanceof FieldReference reference
+                ? reference.dereferenceStruct(fieldIndex)
+                : FieldReference.newStructReference(fieldIndex, value);
     }
 
     private Expression convertCall(RexCall call) {

@@ -6,6 +6,7 @@ import org.pangrova.client.http.file.MultipartLimits;
 import org.pangrova.client.http.file.MultipartPart;
 import org.pangrova.client.http.file.MultipartReceipt;
 import org.pangrova.client.http.constants.HttpStatusCodes;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.net.UriComponents;
 import org.pangrova.filesystem.api.object.FileListing;
@@ -63,7 +64,8 @@ final class WorkerFileTransport implements AutoCloseable {
         Duration budget = grant.remaining(config.timeout());
         var request = request(grant, "head", true, budget).header("Accept", "application/json")
                 .POST(HttpRequest.BodyPublishers.noBody()).build();
-        var response = BoundedHttpExchange.bytes(client, request, FileWire.METADATA_BYTES, budget);
+        var response = BoundedHttpExchange.bytes(client, request, FileWire.METADATA_BYTES, budget,
+                HttpExchangePurpose.FILE);
         FileWire.requireStatus(response.statusCode(), HttpStatusCodes.OK);
         grant.remaining(config.timeout());
         requireOpen();
@@ -81,7 +83,8 @@ final class WorkerFileTransport implements AutoCloseable {
         var request = request(grant, "list", false, budget).header("Accept", "application/json")
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(FileWire.json(body))).build();
-        var response = BoundedHttpExchange.bytes(client, request, FileWire.LIST_BYTES, budget);
+        var response = BoundedHttpExchange.bytes(client, request, FileWire.LIST_BYTES, budget,
+                HttpExchangePurpose.FILE);
         FileWire.requireStatus(response.statusCode(), HttpStatusCodes.OK);
         grant.remaining(config.timeout());
         requireOpen();
@@ -139,7 +142,8 @@ final class WorkerFileTransport implements AutoCloseable {
                 .header("X-Pangrova-File-Descriptor", grant.descriptor())
                 .header("X-Pangrova-File-Signature", grant.signature())
                 .PUT(upload.publisher()).build();
-        var response = BoundedHttpExchange.bytes(client, request, FileWire.METADATA_BYTES, budget, upload::bind);
+        var response = BoundedHttpExchange.bytes(client, request, FileWire.METADATA_BYTES, budget, upload::bind,
+                HttpExchangePurpose.FILE);
         FileWire.requireStatus(response.statusCode(), HttpStatusCodes.OK);
         grant.remaining(config.timeout());
         requireOpen();
@@ -174,7 +178,7 @@ final class WorkerFileTransport implements AutoCloseable {
             HttpRequest request) throws IOException {
         requireOpen();
         var response = BoundedHttpExchange.bytes(client, request, FileWire.METADATA_BYTES,
-                grant.remaining(config.timeout()), source::bind);
+                grant.remaining(config.timeout()), source::bind, HttpExchangePurpose.FILE);
         FileWire.requireStatus(response.statusCode(), HttpStatusCodes.OK);
         grant.remaining(config.timeout());
         requireOpen();
@@ -218,7 +222,7 @@ final class WorkerFileTransport implements AutoCloseable {
         register(lifetime);
         try (lifetime) {
             var response = BoundedHttpExchange.bytes(client, request, FileWire.METADATA_BYTES,
-                    grant.remaining(config.timeout()), lifetime::bind);
+                    grant.remaining(config.timeout()), lifetime::bind, HttpExchangePurpose.FILE);
             FileWire.requireStatus(response.statusCode(), expectedStatus);
             grant.remaining(config.timeout());
             requireOpen();
@@ -238,7 +242,7 @@ final class WorkerFileTransport implements AutoCloseable {
                 .header("Accept", "application/octet-stream").header("Accept-Encoding", "identity");
         if (version.strongEtag() != null) builder.header("If-Match", version.strongEtag());
         if (version.size() != 0) builder.header("Range", "bytes=" + start + "-" + (stop - 1));
-        var response = BoundedHttpExchange.stream(client, builder.GET().build(), budget);
+        var response = BoundedHttpExchange.stream(client, builder.GET().build(), budget, HttpExchangePurpose.FILE);
         return acceptRange(grant, version, start, stop, expected, started, budget, response);
     }
 
@@ -250,7 +254,7 @@ final class WorkerFileTransport implements AutoCloseable {
             requireRangeHeaders(version, start, stop, expected, response);
             grant.remaining(config.timeout());
             long left = budget.toNanos() - (System.nanoTime() - started);
-            if (left <= 0) throw BoundedHttpExchange.timeout();
+            if (left <= 0) throw BoundedHttpExchange.timeout(HttpExchangePurpose.FILE);
             reader = new FileRangeReader(body, expected, config.chunkBytes(), started, budget.toNanos(),
                     grant.expiresAt(), this::release);
             register(reader, left);

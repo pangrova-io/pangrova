@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.coordinator.maintenance.contract.MaintenanceLeadership;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,7 +20,7 @@ import org.pangrova.coordination.api.lease.LeaseEntry;
  * singleton catalog/background state machines at a time. Query scheduling has
  * an independent lifecycle and never inherits this lease.</p>
  */
-public final class MaintenanceLeaderElection {
+public final class MaintenanceLeaderElection implements MaintenanceLeadership {
 
     private static final Logger LOG = LoggerFactory.getLogger(MaintenanceLeaderElection.class);
     private static final Duration LEASE_DURATION = Duration.ofSeconds(30);
@@ -52,6 +53,7 @@ public final class MaintenanceLeaderElection {
      * <p>Renewal and release carry the exact backend-issued fencing epoch.
      * Contenders cannot invent a token or preempt an unexpired holder.</p>
      */
+    @Override
     public OptionalLong acquireOrRenewEpoch() {
         LeaseEntry held = heldLease.get();
         if (held != null && lease.tryRenew(
@@ -79,6 +81,13 @@ public final class MaintenanceLeaderElection {
         LeaseEntry held = heldLease.get();
         return held != null && holdsEpoch(held.epoch())
                 ? OptionalLong.of(held.epoch()) : OptionalLong.empty();
+    }
+
+    /** Renew only this pass's original epoch; never reacquire a replacement on its behalf. */
+    public boolean renewHeldEpoch(long epoch) {
+        LeaseEntry held = heldLease.get();
+        return held != null && held.epoch() == epoch
+                && lease.tryRenew(LEASE_KEY, coordinatorId, epoch, LEASE_DURATION);
     }
 
     /** Confirms that a captured epoch is still held at a side-effecting boundary. */

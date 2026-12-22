@@ -1,8 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.streaming.enums.WatermarkState;
-
-
 import org.pangrova.common.lifecycle.ResourceCloser;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -26,7 +23,6 @@ import org.pangrova.persistence.security.api.mask.EnrichedColumnMaskStore;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.api.watermark.WatermarkStore;
-import org.pangrova.streaming.watermark.*;
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
@@ -49,7 +45,7 @@ import static org.assertj.core.api.Assertions.*;
  * Acceptance test: validates the streaming/governance chain from main() to CDC pipeline.
  *
  * <p>Chain under test: LineageEventEmitter → GovernanceContext → CDC registration →
- * WatermarkTracker → CDC pipeline governance</p>
+ * WatermarkStore → CDC pipeline governance</p>
  *
  * <p><b>Property 33: Streaming/governance chain from main() to CDC pipeline</b></p>
  */
@@ -105,17 +101,16 @@ class StreamingGovernanceChainTest extends org.pangrova.server.coordinator.testi
         }).doesNotThrowAnyException();
     }
 
-    /** P33b: updateWatermark advances watermark and transitions state to ACTIVE. */
+    /** P33b: advance stores the latest monotonic event-time position. */
     @Property(tries = 5)
     @net.jqwik.api.Tag("streaming-governance-component")
-    void watermarkUpdateAdvancesStateToActive(
+    void watermarkUpdateAdvancesStoredPosition(
             @ForAll("watermarkInstants") Instant watermark) {
 
-        WatermarkTracker tracker = createWatermarkTracker();
-        tracker.updateWatermark("table1", watermark);
+        WatermarkStore store = createWatermarkStore();
+        assertThat(store.advance("table1", watermark)).isEqualTo(watermark);
 
-        assertThat(tracker.getWatermark("table1")).isEqualTo(watermark);
-        assertThat(tracker.getState("table1")).isEqualTo(WatermarkState.ACTIVE);
+        assertThat(store.load("table1")).contains(watermark);
     }
 
     // -- JUnit scenario tests --
@@ -142,17 +137,17 @@ class StreamingGovernanceChainTest extends org.pangrova.server.coordinator.testi
         assertThat(emitter.eventsDroppedTotal()).isGreaterThan(0);
     }
 
-    /** WatermarkTracker transitions: ACTIVE on advance, STALE on regression. */
+    /** WatermarkStore preserves the later recorded position on regression. */
     @Test
-    void watermarkTrackerStateTransitions() {
-        WatermarkTracker tracker = createWatermarkTracker();
+    void watermarkStorePreservesRecordedPositionOnRegression() {
+        WatermarkStore store = createWatermarkStore();
         Instant now = Instant.now();
 
-        tracker.updateWatermark("t1", now);
-        assertThat(tracker.getState("t1")).isEqualTo(WatermarkState.ACTIVE);
+        assertThat(store.advance("t1", now)).isEqualTo(now);
+        assertThat(store.load("t1")).contains(now);
 
-        tracker.updateWatermark("t1", now.minusSeconds(60));
-        assertThat(tracker.getState("t1")).isEqualTo(WatermarkState.STALE);
+        assertThat(store.advance("t1", now.minusSeconds(60))).isEqualTo(now);
+        assertThat(store.load("t1")).contains(now);
     }
 
     /** CoordinatorBootstrap starts with streaming/governance chain intact. */
@@ -215,8 +210,8 @@ class StreamingGovernanceChainTest extends org.pangrova.server.coordinator.testi
         return emitter;
     }
 
-    private WatermarkTracker createWatermarkTracker() {
-        return new WatermarkTracker(new InMemoryWatermarkStore());
+    private WatermarkStore createWatermarkStore() {
+        return new InMemoryWatermarkStore();
     }
 
     private GovernanceContext createGovernanceContext() {
@@ -231,7 +226,7 @@ class StreamingGovernanceChainTest extends org.pangrova.server.coordinator.testi
         TagBasedSecurityPolicy policy = new TagBasedSecurityPolicy(
                 new InMemoryColumnMaskStore(), new InMemoryAuditConfigStore());
         return new GovernanceContext(new GovernanceDeps(
-                emitter, handler, policy, scheduler, ruleStore, new org.pangrova.governance.runtime.classification.ColumnTagService(
+                emitter, handler, policy, scheduler, new org.pangrova.governance.runtime.classification.ColumnTagService(
                         table -> tagTableIdentities.computeIfAbsent(table, ignored -> java.util.UUID.randomUUID()))));
     }
 

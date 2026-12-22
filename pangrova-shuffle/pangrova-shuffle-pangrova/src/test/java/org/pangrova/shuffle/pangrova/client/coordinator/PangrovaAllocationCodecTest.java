@@ -24,6 +24,9 @@ class PangrovaAllocationCodecTest {
     void decodesOnlyTheExactProviderVersionAllocationAndCoverage() {
         var descriptor = PangrovaAllocationCodec.encode("allocation", ADDRESS, ROUTES, 3);
         assertThat(PangrovaAllocationCodec.decode(new Allocation("allocation", descriptor), 3)).isEqualTo(ADDRESS);
+        var readOnly = PangrovaAllocationCodec.routes(new Allocation("allocation", descriptor), 3);
+        assertThat(readOnly.control()).isEqualTo(ADDRESS);
+        assertThat(readOnly.data()).containsExactlyElementsOf(ROUTES);
         assertThatThrownBy(() -> PangrovaAllocationCodec.decode(new Allocation("other", descriptor), 3))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> PangrovaAllocationCodec.decode(new Allocation("allocation", descriptor), 4))

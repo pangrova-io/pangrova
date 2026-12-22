@@ -1,13 +1,16 @@
 package org.pangrova.persistence.materialization.postgresql;
 
 import org.pangrova.materialization.api.enums.GcState;
+import org.pangrova.materialization.api.enums.ReaderKind;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import javax.sql.DataSource;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.GcLedgerEntry;
 import org.pangrova.materialization.api.domain.GenerationId;
@@ -20,10 +23,17 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 /**
  * Lease and reader-pin statements of the materialization repository.
  *
- * <p>Pins are the read-side fence of generation GC. Query pins have a lease;
- * refresh-attempt pins protect the base until explicit release, not mere expiry.</p>
+ * <p>Refresh readers require explicit release. A SQL reader's lease controls read admission;
+ * expiry alone cannot establish that its execution has physically drained.</p>
  */
 final class JdbcMaterializationReaderPins {
+
+    // execution_id is the global primary key. Takeover changes the owner, incarnation and
+    // fencing token in place, even while the old workers are draining. This predicate
+    // blocks reclamation without authorizing reads or renewing expired pins.
+    static final String DURABLE_GC_HOLD = "(p.reader_kind='REFRESH_ATTEMPT' OR "
+            + "(p.reader_kind='QUERY' AND EXISTS (SELECT 1 FROM execution_anchor x "
+            + "WHERE x.execution_id=p.reader_id)))";
 
     private final DataSource dataSource;
     private final JdbcMaterializationSql sql;
@@ -40,7 +50,7 @@ final class JdbcMaterializationReaderPins {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(
                      "UPDATE materialization.source_pins SET state='RELEASED' "
-                             + "WHERE attempt_id=? AND state='ACQUIRED'")) {
+                             + "WHERE attempt_id=? AND state='ACQUIRED' AND evidence_contract=0")) {
             statement.setObject(1, attempt.value());
             statement.executeUpdate();
         } catch (SQLException failure) {
@@ -60,31 +70,39 @@ final class JdbcMaterializationReaderPins {
 
     private void pinReader(ReaderPin pin, String queryId) {
         sql.inTransaction("pinReader", connection -> {
-            String state = lockGenerationState(connection, pin.generation(), queryId);
-            if (!"PUBLISHED".equals(state) && !"RETIRED".equals(state)
-                    && !"COMMITTED".equals(state)) {
-                throw MaterializationException.requestRejected(
-                        "generation " + pin.generation().value() + " in state " + state
-                                + " is no longer readable");
-            }
-            try (PreparedStatement statement = connection.prepareStatement(
-                    "INSERT INTO materialization.reader_pins (generation_id, reader_kind, reader_id, owner, "
-                            + "expires_at, heartbeat_at) VALUES (?,?,?,?,?,?) "
-                            + "ON CONFLICT (generation_id, reader_kind, reader_id) DO UPDATE SET "
-                            + "heartbeat_at=GREATEST(materialization.reader_pins.heartbeat_at, "
-                            + "EXCLUDED.heartbeat_at), "
-                            + "expires_at=GREATEST(materialization.reader_pins.expires_at, "
-                            + "EXCLUDED.expires_at)")) {
-                statement.setObject(1, pin.generation().value());
-                statement.setString(2, pin.reader().kind().name());
-                statement.setString(3, pin.reader().id());
-                statement.setString(4, pin.owner());
-                setInstant(statement, 5, pin.expiresAt());
-                setInstant(statement, 6, pin.heartbeatAt());
-                statement.executeUpdate();
-            }
+            pinReader(connection, pin, queryId);
             return null;
         });
+    }
+
+    static void pinIntervalReader(Connection connection, ReaderPin pin) throws SQLException {
+        pinReader(connection, pin, null);
+    }
+
+    private static void pinReader(Connection connection, ReaderPin pin, String queryId) throws SQLException {
+        String state = lockGenerationState(connection, pin.generation(), queryId);
+        if (!"PUBLISHED".equals(state) && !"RETIRED".equals(state)
+                && !"COMMITTED".equals(state)) {
+            throw MaterializationException.requestRejected(
+                    "generation " + pin.generation().value() + " in state " + state
+                            + " is no longer readable");
+        }
+        try (PreparedStatement statement = connection.prepareStatement(
+                "INSERT INTO materialization.reader_pins (generation_id, reader_kind, reader_id, owner, "
+                        + "expires_at, heartbeat_at) VALUES (?,?,?,?,?,?) "
+                        + "ON CONFLICT (generation_id, reader_kind, reader_id) DO UPDATE SET "
+                        + "heartbeat_at=GREATEST(materialization.reader_pins.heartbeat_at, "
+                        + "EXCLUDED.heartbeat_at), "
+                        + "expires_at=GREATEST(materialization.reader_pins.expires_at, "
+                        + "EXCLUDED.expires_at)")) {
+            statement.setObject(1, pin.generation().value());
+            statement.setString(2, pin.reader().kind().name());
+            statement.setString(3, pin.reader().id());
+            statement.setString(4, pin.owner());
+            setInstant(statement, 5, pin.expiresAt());
+            setInstant(statement, 6, pin.heartbeatAt());
+            statement.executeUpdate();
+        }
     }
 
     private static String lockGenerationState(Connection connection, GenerationId generation, String queryId)
@@ -160,11 +178,53 @@ final class JdbcMaterializationReaderPins {
         }
     }
 
-    public int purgeExpiredReaderPins(Instant now) {
+    void renewQueryReaderPins(List<ReaderId> readers, Instant expiresAt, Instant heartbeatAt) {
+        if (readers.isEmpty() || readers.size() > MaterializationRepository.MAX_QUERY_RENEWAL_BATCH) {
+            throw new IllegalArgumentException("Query reader renewal requires a nonempty bounded batch");
+        }
+        var batch = List.copyOf(readers);
+        if (batch.stream().anyMatch(reader -> reader.kind() != ReaderKind.QUERY)) {
+            throw new IllegalArgumentException("Query reader renewal accepts only QUERY reader identities");
+        }
         try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(
-                     "DELETE FROM materialization.reader_pins WHERE reader_kind='QUERY' AND expires_at<=?")) {
+                PreparedStatement statement = connection.prepareStatement("""
+                        UPDATE materialization.reader_pins
+                        SET heartbeat_at=GREATEST(heartbeat_at, ?), expires_at=GREATEST(expires_at, ?)
+                        WHERE reader_kind='QUERY' AND reader_id=ANY(?)
+                        """)) {
+            var ids = connection.createArrayOf("varchar",
+                    batch.stream().map(ReaderId::id).toArray(String[]::new));
+            try {
+                setInstant(statement, 1, heartbeatAt);
+                setInstant(statement, 2, expiresAt);
+                statement.setArray(3, ids);
+                statement.executeUpdate();
+            } finally {
+                ids.free();
+            }
+        } catch (SQLException failure) {
+            throw MaterializationException.repositoryFailure("renewQueryReaderPins failed", failure);
+        }
+    }
+
+    public int purgeExpiredReaderPins(Instant now, int limit) {
+        if (limit <= 0) throw new IllegalArgumentException("limit must be positive");
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("""
+                     WITH expired AS MATERIALIZED (
+                         SELECT p.generation_id,p.reader_id FROM materialization.reader_pins p
+                         WHERE p.reader_kind='QUERY' AND p.expires_at<=? AND NOT
+                     """ + DURABLE_GC_HOLD + """
+                         ORDER BY p.expires_at,p.generation_id,p.reader_id
+                         LIMIT ? FOR UPDATE OF p SKIP LOCKED
+                     )
+                     DELETE FROM materialization.reader_pins p USING expired e
+                     WHERE p.generation_id=e.generation_id AND p.reader_id=e.reader_id
+                       AND p.reader_kind='QUERY' AND p.expires_at<=?
+                     """)) {
             setInstant(statement, 1, now);
+            statement.setInt(2, limit);
+            setInstant(statement, 3, now);
             return statement.executeUpdate();
         } catch (SQLException failure) {
             throw MaterializationException.repositoryFailure("purgeExpiredReaderPins failed", failure);

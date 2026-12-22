@@ -7,6 +7,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.ws.rs.container.ContainerRequestFilter;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.query.runtime.QueryManager;
@@ -26,8 +28,11 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Integration test for {@link QueryStatusResource} REST endpoints.
@@ -51,6 +56,12 @@ class QueryStatusResourceTest {
 
         ResourceConfig config = new ResourceConfig();
         config.register(new QueryStatusResource(queryManager));
+        config.register((ContainerRequestFilter) context -> {
+            if ("Bearer fixture-owner".equals(context.getHeaderString("Authorization"))) {
+                context.setProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY,
+                        new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH));
+            }
+        });
         config.register(JacksonFeature.class);
 
         ServletContextHandler handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
@@ -254,6 +265,99 @@ class QueryStatusResourceTest {
         // QueryFailure fields: errorCode and errorMessage come from the QueryDetail record
         assertThat(body.get("errorCode")).isEqualTo("INTERNAL_ERROR");
         assertThat(body.get("errorMessage")).isEqualTo("Something went wrong");
+    }
+
+    @Test
+    void listQueriesPagesEveryRegisteredQueryExactlyOnce() throws Exception {
+        for (int i = 0; i < 7; i++) {
+            QueryStateMachine sm = new QueryStateMachine();
+            sm.tryTransition(QueryState.PLANNING);
+            queryManager.registerStateMachine("status-walk-" + i, sm);
+        }
+
+        try {
+            List<String> walked = new ArrayList<>();
+            int totalCount = -1;
+            String pageToken = "0";
+            while (pageToken != null) {
+                HttpResponse<String> response = sendGet(
+                        "/v1/query-status?pageSize=2&pageToken=" + pageToken);
+                assertThat(response.statusCode()).isEqualTo(200);
+
+                Map<String, Object> body = MAPPER.readValue(response.body(), new TypeReference<>() {});
+                totalCount = (int) body.get("totalCount");
+                List<Map<String, Object>> queries = (List<Map<String, Object>>) body.get("queries");
+                assertThat(queries.size()).isLessThanOrEqualTo(2);
+                if (body.get("nextPageToken") != null) {
+                    assertThat(queries).isNotEmpty();
+                }
+                queries.forEach(query -> walked.add((String) query.get("queryId")));
+                pageToken = (String) body.get("nextPageToken");
+            }
+
+            assertThat(walked).doesNotHaveDuplicates();
+            assertThat(walked).hasSize(totalCount);
+            for (int i = 0; i < 7; i++) {
+                assertThat(walked).contains("status-walk-" + i);
+            }
+        } finally {
+            for (int i = 0; i < 7; i++) {
+                QueryStateMachine sm = queryManager.getStateMachine("status-walk-" + i);
+                if (sm != null) {
+                    sm.tryTransition(QueryState.FAILED);
+                }
+            }
+        }
+    }
+
+    @Test
+    void listQueriesRejectsPageTokensOutsideTheBoundedProjection() throws Exception {
+        assertThat(sendGet("/v1/query-status?pageToken=-1").statusCode()).isEqualTo(400);
+        assertThat(sendGet("/v1/query-status?pageToken=10001").statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void statusFiltersBySubmitterBeforeCountingPagingAndReadingPrivateDetails() throws Exception {
+        for (String id : List.of("alice-a", "bob-a", "alice-b", "bob-b")) {
+            var state = new QueryStateMachine(false, id.startsWith("alice") ? "alice" : "bob");
+            state.setTenantId("same-tenant");
+            state.tryTransition(QueryState.PLANNING);
+            state.updateStageState("private-stage-" + id, StageState.FAILED);
+            state.setError(new QueryFailure("INTERNAL_ERROR", "E001", "private-error-" + id));
+            state.tryTransition(QueryState.FAILED);
+            queryManager.registerStateMachine("status-owner-" + id, state);
+        }
+
+        String page = "/v1/query-status?state=failed&pageSize=1&pageToken=";
+        var first = MAPPER.readTree(sendAsOwner(page + "0").body());
+        var second = MAPPER.readTree(sendAsOwner(page + "1").body());
+        assertThat(first.path("totalCount").asInt()).isEqualTo(2);
+        assertThat(first.path("nextPageToken").asText()).isEqualTo("1");
+        assertThat(second.path("totalCount").asInt()).isEqualTo(2);
+        assertThat(second.hasNonNull("nextPageToken")).isFalse();
+        assertThat(List.of(first.at("/queries/0/queryId").asText(), second.at("/queries/0/queryId").asText()))
+                .containsExactlyInAnyOrder("status-owner-alice-a", "status-owner-alice-b");
+        assertThat(sendGet("/v1/query-status?state=FAILED").body()).doesNotContain("status-owner-");
+
+        String status = "/v1/query-status/status-owner-";
+        for (String suffix : List.of("", "/stages")) {
+            var own = sendAsOwner(status + "alice-a" + suffix);
+            assertThat(own.statusCode()).isEqualTo(200);
+            assertThat(own.body()).contains(suffix.isEmpty() ? "private-error-alice-a" : "private-stage-alice-a");
+            var other = sendAsOwner(status + "bob-a" + suffix);
+            var missing = sendAsOwner(status + "missing" + suffix);
+            assertThat(missing.statusCode()).isEqualTo(404);
+            assertThat(other.statusCode()).isEqualTo(404);
+            assertThat(other.body()).isEqualTo(missing.body()).doesNotContain("private-", "same-tenant", "FAILED");
+            assertThat(sendGet(status + "alice-a" + suffix).statusCode()).isEqualTo(404);
+        }
+    }
+
+    private static HttpResponse<String> sendAsOwner(String path) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+                .header("Authorization", "Bearer fixture-owner")
+                .GET().build();
+        return HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
     @Test

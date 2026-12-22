@@ -57,7 +57,7 @@ public final class WorkerConfiguration {
                 config.getString(WorkerOptions.TRANSPORT_TLS_PRIVATE_KEY_PATH),
                 config.getString(WorkerOptions.TRANSPORT_TLS_ROOT_CA_PATH),
                 config.getString(WorkerOptions.TRANSPORT_TLS_IDENTITY),
-                config.getInt(WorkerOptions.COPY_TASK_TLS_PORT));
+                config.getInt(WorkerOptions.COPY_TASK_TLS_PORT), config.getInt(WorkerOptions.FILE_CUSTODY_TLS_PORT));
     }
 
     private static org.pangrova.worker.function.NativeFunctionConfig loadNativeFunctionConfig(
@@ -165,6 +165,7 @@ public final class WorkerConfiguration {
                 config.getLong(WorkerOptions.CACHE_CHECKPOINT_INTERVAL_BYTES),
                 config.getString(WorkerOptions.CACHE_ARTIFACT_PATH),
                 config.getLong(WorkerOptions.CACHE_ARTIFACT_BYTES),
+                config.getLong(WorkerOptions.CACHE_ARTIFACT_TENANT_BYTES),
                 config.getLong(WorkerOptions.CACHE_ARTIFACT_INDEX_MEMORY_BYTES));
     }
 }

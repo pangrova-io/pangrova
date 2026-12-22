@@ -6,7 +6,6 @@ import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStor
 
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 
-import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.api.enums.CatalogState;
@@ -20,6 +19,7 @@ import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.index.statistics.DataFileStatistics;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -31,16 +31,8 @@ import java.util.Optional;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Verifies that {@link ConnectorAccessorResolver#resolveDataFileInfos} enriches
- * file paths with actual row count, file size, and inferred format from connector
- * file statistics.
- *
- * <p>Regression test for F-INDEX-08: all coordinator build paths previously
- * constructed {@code DataFileInfo} with hardcoded {@code rowCount=0} and
- * {@code sizeBytes=0}, losing connector-provided metadata.</p>
- */
-@DisplayName("ConnectorAccessorResolver DataFileInfo enrichment (F-INDEX-08)")
+/** Commit statistics are optional observations, never a replacement for a selected file inventory. */
+@DisplayName("ConnectorAccessorResolver file statistics scope")
 class ConnectorAccessorResolverDataFileInfoTest {
 
     private static final String CATALOG = "test-catalog";
@@ -71,7 +63,7 @@ class ConnectorAccessorResolverDataFileInfoTest {
 
     @Test
     void processResourceCannotReadMetadataWithoutCurrentAuthority() {
-        assertThatThrownBy(() -> processResolver.listDataFiles(CATALOG, SCHEMA, TABLE))
+        assertThatThrownBy(() -> processResolver.resolveFileStatistics(CATALOG, SCHEMA, TABLE, "1", List.of()))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
                 .hasMessageContaining("reauthorize");
         assertThatThrownBy(processResolver::resolveSnapshotPinProvider)
@@ -80,10 +72,10 @@ class ConnectorAccessorResolverDataFileInfoTest {
 
     @Test
     void queryScopeCannotReadAnotherCatalogOrSchema() {
-        assertThatThrownBy(() -> resolver.listDataFiles("other-catalog", SCHEMA, TABLE))
+        assertThatThrownBy(() -> resolver.resolveFileStatistics("other-catalog", SCHEMA, TABLE, "1", List.of()))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
                 .hasMessageContaining("catalog");
-        assertThatThrownBy(() -> resolver.resolveFileStatistics(CATALOG, "other-schema", TABLE, List.of()))
+        assertThatThrownBy(() -> resolver.resolveFileStatistics(CATALOG, "other-schema", TABLE, "1", List.of()))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
                 .hasMessageContaining("schema");
     }
@@ -106,84 +98,38 @@ class ConnectorAccessorResolverDataFileInfoTest {
     }
 
     @Test
-    @DisplayName("resolveDataFileInfos populates rowCount and sizeBytes from file statistics")
-    void enrichesWithActualMetadata() {
-        List<String> paths = List.of(
-                "/data/orders_001.parquet",
-                "/data/orders_002.parquet");
+    void preservesMeasuredCountsAndBytesForTheSelectedSnapshot() {
+        var paths = List.of("/data/orders_001.parquet", "/data/orders_002.parquet");
+        var result = resolver.resolveFileStatistics(CATALOG, SCHEMA, TABLE, "1", paths);
 
-        List<DataFileInfo> result = resolver.resolveDataFileInfos(
-                CATALOG, SCHEMA, TABLE, paths);
-
-        assertThat(result).hasSize(2);
-
-        DataFileInfo first = result.get(0);
-        assertThat(first.filePath()).isEqualTo("/data/orders_001.parquet");
-        assertThat(first.rowCount()).isEqualTo(50_000L);
-        assertThat(first.sizeBytes()).isEqualTo(4_096_000L);
-        assertThat(first.format()).isEqualTo("parquet");
-
-        DataFileInfo second = result.get(1);
-        assertThat(second.filePath()).isEqualTo("/data/orders_002.parquet");
-        assertThat(second.rowCount()).isEqualTo(75_000L);
-        assertThat(second.sizeBytes()).isEqualTo(6_144_000L);
-        assertThat(second.format()).isEqualTo("parquet");
+        assertThat(result).containsExactly(
+                new DataFileStatistics(paths.get(0), "1", 50_000L, 4_096_000L, List.of()),
+                new DataFileStatistics(paths.get(1), "1", 75_000L, 6_144_000L, List.of()));
     }
 
     @Test
-    @DisplayName("resolveDataFileInfos falls back to zero for files not in statistics")
-    void fallsBackToZeroForMissingStatistics() {
-        List<String> paths = List.of("/data/unknown_file.parquet");
-
-        List<DataFileInfo> result = resolver.resolveDataFileInfos(
-                CATALOG, SCHEMA, TABLE, paths);
-
-        assertThat(result).hasSize(1);
-        DataFileInfo info = result.get(0);
-        assertThat(info.filePath()).isEqualTo("/data/unknown_file.parquet");
-        assertThat(info.rowCount()).isZero();
-        assertThat(info.sizeBytes()).isZero();
-        assertThat(info.format()).isEqualTo("parquet");
+    void missingMeasurementsDoNotCreateZeroRowFiles() {
+        var paths = List.of("/data/unknown.parquet", "/data/orders_002.parquet");
+        assertThat(resolver.resolveFileStatistics(CATALOG, SCHEMA, TABLE, "1", paths))
+                .containsExactly(new DataFileStatistics(paths.get(1), "1", 75_000L, 6_144_000L, List.of()));
     }
 
     @Test
-    @DisplayName("resolveDataFileInfos infers format from file extension")
-    void infersFormatFromExtension() {
-        List<String> paths = List.of(
-                "/data/file.parquet",
-                "/data/file.orc",
-                "/data/file.avro",
-                "/data/file.csv");
-
-        List<DataFileInfo> result = resolver.resolveDataFileInfos(
-                CATALOG, SCHEMA, TABLE, paths);
-
-        assertThat(result).extracting(DataFileInfo::format)
-                .containsExactly("parquet", "orc", "avro", "unknown");
+    void anotherSnapshotCannotSupplyMeasurementsForTheSamePath() {
+        var paths = List.of("/data/orders_001.parquet");
+        assertThatThrownBy(() -> resolver.resolveFileStatistics(CATALOG, SCHEMA, TABLE, "2", paths))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("commit snapshot");
     }
 
     @Test
-    @DisplayName("listDataFilesDetailed returns enriched DataFileInfo list")
-    void listDataFilesDetailedReturnsEnrichedInfo() {
-        List<DataFileInfo> result = resolver.listDataFilesDetailed(
-                CATALOG, SCHEMA, TABLE);
-
-        assertThat(result).isNotEmpty();
-        // The stub connector lists the two parquet files with known stats
-        assertThat(result).allSatisfy(info -> {
-            assertThat(info.rowCount()).isGreaterThan(0);
-            assertThat(info.sizeBytes()).isGreaterThan(0);
-            assertThat(info.format()).isEqualTo("parquet");
-        });
+    void snapshotIsRequiredEvenForAnEmptyRequest() {
+        assertThatThrownBy(() -> resolver.resolveFileStatistics(CATALOG, SCHEMA, TABLE, " ", List.of()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("snapshot");
     }
 
     @Test
-    @DisplayName("resolveDataFileInfos returns empty for empty input")
     void emptyInputReturnsEmpty() {
-        List<DataFileInfo> result = resolver.resolveDataFileInfos(
-                CATALOG, SCHEMA, TABLE, List.of());
-
-        assertThat(result).isEmpty();
+        assertThat(resolver.resolveFileStatistics(CATALOG, SCHEMA, TABLE, "1", List.of())).isEmpty();
     }
 
     // ── Stubs ──
@@ -210,7 +156,7 @@ class ConnectorAccessorResolverDataFileInfoTest {
     }
 
     /**
-     * Stub ConnectorMetadata that returns known file statistics and data file list.
+     * Stub ConnectorMetadata that returns known file statistics.
      */
     static final class StubConnectorMetadata implements ConnectorMetadata {
 
@@ -227,12 +173,6 @@ class ConnectorAccessorResolverDataFileInfoTest {
             return KNOWN_STATS.stream()
                     .filter(s -> dataFilePaths.contains(s.dataFilePath()))
                     .toList();
-        }
-
-        @Override
-        public List<String> listDataFiles(
-                String catalogName, String schemaName, String tableName) {
-            return List.of("/data/orders_001.parquet", "/data/orders_002.parquet");
         }
 
         // ── Required abstract methods with no-op implementations ──
@@ -273,6 +213,18 @@ class ConnectorAccessorResolverDataFileInfoTest {
         public List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(
                 ConnectorSession session, Optional<String> schemaName) {
             return List.of();
+        }
+
+        @Override
+        public void createSchema(
+                ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession session, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

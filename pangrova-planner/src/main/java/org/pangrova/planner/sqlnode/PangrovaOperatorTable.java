@@ -22,6 +22,8 @@ public final class PangrovaOperatorTable {
     public static final SqlFunction ALTER_CATALOG = createOp("ALTER_CATALOG");
     public static final SqlFunction CALL = createOp("CALL");
     public static final SqlFunction CREATE_TABLE = createOp("CREATE_TABLE");
+    public static final SqlFunction REGISTER_TABLE = createOp("REGISTER_TABLE");
+    public static final SqlFunction UNREGISTER_TABLE = createOp("UNREGISTER_TABLE");
     public static final SqlFunction DROP_TABLE = createOp("DROP_TABLE");
     public static final SqlFunction INSERT_INTO = createOp("INSERT_INTO");
     public static final SqlFunction INSERT_OVERWRITE = createOp("INSERT_OVERWRITE");
@@ -33,6 +35,10 @@ public final class PangrovaOperatorTable {
     public static final SqlFunction SHOW_SCHEMAS = createOp("SHOW_SCHEMAS");
     public static final SqlFunction SHOW_TABLES = createOp("SHOW_TABLES");
     public static final SqlFunction DESCRIBE_TABLE = createOp("DESCRIBE_TABLE");
+    public static final SqlFunction DROP_DATA_QUALITY_RULE = createOp("DROP_DATA_QUALITY_RULE");
+    public static final SqlFunction CREATE_DATA_QUALITY_RULE = createOp("CREATE_DATA_QUALITY_RULE");
+    public static final SqlFunction SHOW_DATA_QUALITY_RULES = createOp("SHOW_DATA_QUALITY_RULES");
+    public static final SqlFunction RUN_DATA_QUALITY_CHECK = createOp("RUN_DATA_QUALITY_CHECK");
 
     private PangrovaOperatorTable() {}
 

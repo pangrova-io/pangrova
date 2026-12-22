@@ -113,13 +113,13 @@ public final class AppendOnlyRefreshStrategy implements RefreshStrategy {
         Generation base = context.baseGeneration().orElseThrow();
         SourceRef source = context.sourceVector().snapshots().keySet().iterator().next();
         ChangeSetPlan changeSet = context.changeSets().get(source);
-        String canonicalSql = "SELECT * FROM " + RefreshSql.qualified(base.physicalTable())
+        String canonicalSql = "SELECT * FROM " + RefreshSql.baseRead(context)
                 + " UNION ALL " + RefreshSql.definitionQuery(context.definition().sql());
         Map<SourceRef, ChangeSetPlan> changeSets = new LinkedHashMap<>();
         changeSets.put(source, changeSet);
         String fingerprint = RefreshSql.sha256("append-only:v1|"
                 + context.definition().fingerprint() + '|'
-                + base.physicalTable().qualifiedName() + '|'
+                + RefreshSql.baseProof(context) + '|'
                 + base.sourceVector().canonicalHash() + '|'
                 + context.sourceVector().canonicalHash() + '|'
                 + changeSet.planFingerprint() + '|'

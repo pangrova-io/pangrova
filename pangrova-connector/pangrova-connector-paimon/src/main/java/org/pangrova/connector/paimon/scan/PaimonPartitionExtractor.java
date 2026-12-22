@@ -10,6 +10,10 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.LocalZonedTimestampType;
+import org.apache.paimon.types.TimestampType;
+import org.apache.paimon.types.TimeType;
 import org.apache.paimon.types.RowType;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -78,9 +82,32 @@ public final class PaimonPartitionExtractor {
             case FLOAT -> String.valueOf(row.getFloat(index));
             case DOUBLE -> String.valueOf(row.getDouble(index));
             case BOOLEAN -> String.valueOf(row.getBoolean(index));
+            case DECIMAL -> {
+                var decimal = (DecimalType) field.type();
+                yield row.getDecimal(index, decimal.getPrecision(), decimal.getScale())
+                        .toBigDecimal().toPlainString();
+            }
             case DATE -> String.valueOf(row.getInt(index));
+            // SDK TIME is milliseconds since midnight; the ordinary connector
+            // TIME column maps to the canonical planner TIME(6) microseconds.
+            case TIME_WITHOUT_TIME_ZONE -> Long.toString(row.getInt(index) * 1_000L);
+            case TIMESTAMP_WITHOUT_TIME_ZONE -> timestampMicros(row, index,
+                    ((TimestampType) field.type()).getPrecision());
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> timestampMicros(row, index,
+                    ((LocalZonedTimestampType) field.type()).getPrecision());
             default -> row.getString(index).toString();
         };
+    }
+
+    /** The shared Native partition injector consumes signed epoch microseconds. */
+    private static String timestampMicros(BinaryRow row, int index, int precision) {
+        if (precision > 6) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Paimon Native partition values do not represent nanosecond timestamps");
+        }
+        var timestamp = row.getTimestamp(index, precision);
+        return Long.toString(Math.addExact(Math.multiplyExact(timestamp.getMillisecond(), 1_000L),
+                timestamp.getNanoOfMillisecond() / 1_000L));
     }
 
     private static DataField findField(RowType rowType, String fieldName) {
@@ -99,19 +126,27 @@ public final class PaimonPartitionExtractor {
         private final SchemaManager schemas;
         private final RowType targetType;
         private final Map<String, String> targetOptions;
-        private final Map<Long, SchemaEvolutionResult> bySourceId = new HashMap<>();
+        private final Map<SourceFileSchema, SchemaEvolutionResult> bySource = new HashMap<>();
 
+        private record SourceFileSchema(long schemaId, boolean lanceTimeMillis) { }
+
+        /** Binds the selected SDK schema declaration for this scan. */
         public SchemaEvolution(FileStoreTable target) {
             this.schemas = target.schemaManager();
             this.targetType = target.rowType();
             this.targetOptions = target.options();
         }
 
-        public SchemaEvolutionResult forSource(long schemaId) {
-            return bySourceId.computeIfAbsent(schemaId, this::load);
+        // The exact selected physical file format, not the table's latest
+        // write option, decides its transport representation. Historical
+        // Lance files are written by the SDK ArrowFormatWriter as TIME32(ms).
+        public SchemaEvolutionResult forSource(long schemaId, String fileFormat) {
+            return bySource.computeIfAbsent(new SourceFileSchema(schemaId,
+                    "lance".equalsIgnoreCase(fileFormat)), this::load);
         }
 
-        private SchemaEvolutionResult load(long schemaId) {
+        private SchemaEvolutionResult load(SourceFileSchema sourceFile) {
+            long schemaId = sourceFile.schemaId();
             if (!schemas.schemaExists(schemaId)) {
                 throw new ConnectorException(PangrovaErrorCode.CONNECTOR_READ_ERROR,
                         "Paimon physical file has no exact schema-id=" + schemaId);
@@ -126,7 +161,7 @@ public final class PaimonPartitionExtractor {
                 requireRepresentedMissingColumn(physical, field, targetOptions);
                 mappings.add(new ColumnMapping(physical == null ? -1 : physical.id(), field.id(),
                         physical == null ? field.name() : physical.name(), field.name()));
-                addTypePromotion(physical, field, promotions);
+                addTypePromotion(physical, field, promotions, sourceFile.lanceTimeMillis());
             }
             return new SchemaEvolutionResult(mappings, promotions);
         }
@@ -141,8 +176,29 @@ public final class PaimonPartitionExtractor {
         }
     }
 
-    private static void addTypePromotion(DataField physical, DataField target, List<TypePromotion> promotions) {
-        if (physical == null || physical.type().copy(true).equals(target.type().copy(true))) {
+    private static void addTypePromotion(DataField physical, DataField target, List<TypePromotion> promotions,
+            boolean lanceTimeMillis) {
+        if (physical == null) {
+            return;
+        }
+        if (physical.type().copy(true).equals(target.type().copy(true))) {
+            // SQL's existing TIME declaration uses the canonical microsecond
+            // representation. The official physical Lance writer retains
+            // TIME32(ms) even for a partition field. Keep its physical type
+            // for ordinary reads (including NULL partitions and MOR files);
+            // the existing non-null partition constant remains canonical.
+            if (lanceTimeMillis && physical.type() instanceof TimeType) {
+                promotions.add(new TypePromotion(target.id(), "TIME(3)", "TIME(6)", target.name()));
+            }
+            return;
+        }
+        // Paimon precision is declared by the schema, while the existing Native
+        // timestamp representation is already microsecond-capable. Widening
+        // within that same non-zoned type introduces no runtime cast.
+        if (physical.type() instanceof TimestampType sourceTimestamp
+                && target.type() instanceof TimestampType targetTimestamp
+                && sourceTimestamp.getPrecision() <= targetTimestamp.getPrecision()
+                && targetTimestamp.getPrecision() <= 6) {
             return;
         }
         String sourceType = promotionType(physical.type());

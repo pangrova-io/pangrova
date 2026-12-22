@@ -1,6 +1,10 @@
 package org.pangrova.file.directory;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.Objects;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.file.api.access.FileListingClient;
@@ -36,6 +40,9 @@ public final class StageDirectoryRefreshService {
         var grant = access.grant(user, "stages", stage.catalog(), stage.schema(), stage.name(), prefix, "list");
         var token = index.begin(stage, prefix);
         try {
+            // Store fixed-size fingerprints so long opaque tokens cannot dominate scan memory.
+            var seen = new HashSet<ByteBuffer>();
+            var digest = Sha256Digests.sha256();
             String checkpoint = null;
             long pages = 0;
             do {
@@ -45,8 +52,13 @@ public final class StageDirectoryRefreshService {
                 }
                 authorize(user, stage);
                 var page = listings.list(grant, checkpoint);
+                String next = page.nextPageToken();
+                if (next != null && !seen.add(ByteBuffer.wrap(digest.digest(next.getBytes(StandardCharsets.UTF_8))))) {
+                    throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
+                            "Directory refresh repeated a continuation token");
+                }
                 index.append(token, checkpoint, page);
-                checkpoint = page.nextPageToken();
+                checkpoint = next;
                 if (++pages >= MAX_REFRESH_PAGES && checkpoint != null) {
                     throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
                             "Directory refresh exceeded one million pages");

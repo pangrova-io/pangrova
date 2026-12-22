@@ -23,6 +23,38 @@ class ApiVersionHeadersTest {
     private static final String VERSION = Integer.toString(ApiVersion.CURRENT);
 
     @Test
+    void serverDiscoveryValidatesTheWireTypesAndSupportedRange() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var payload = new java.util.concurrent.atomic.AtomicReference<String>();
+        server.createContext("/v1/server/info", exchange -> {
+            try (exchange) {
+                var bytes = payload.get().getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.start();
+        try (var client = PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
+                .coordinatorPort(server.getAddress().getPort()).build()) {
+            String wire = "{\"server_name\":\"Pangrova\",\"api_version\":%s,\"min_api_version\":%s}";
+            payload.set(wire.formatted("3", "2"));
+            var info = client.serverInfo();
+            assertThat(info.apiVersion()).isEqualTo(3);
+            assertThat(info.minApiVersion()).isEqualTo(2);
+            assertThat(info.serverVersion()).isNull();
+            for (String invalid : List.of(wire.formatted("2.0", "1"), wire.formatted("\"2\"", "1"),
+                    wire.formatted("1", "1"), wire.formatted("3", "3"), wire.formatted("2", "0"),
+                    wire.formatted("4294967298", "2"), "{}", "null")) {
+                payload.set(invalid);
+                assertThatThrownBy(client::serverInfo).isInstanceOfSatisfying(PangrovaClientException.class,
+                        failure -> assertThat(failure.errorCode()).isEqualTo("INVALID_SERVER_INFO_RESPONSE"));
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void versionHeaderIsUniqueWhenAppliedTwice() {
         var request = HttpRequest.newBuilder(URI.create("http://localhost/"));
         ApiVersionHeaders.addVersionHeader(request);

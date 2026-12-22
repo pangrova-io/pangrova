@@ -38,7 +38,7 @@ class AiExecutionContextTest {
     @Test
     void missingIdentityFailsClosed() {
         var context = new AiExecutionContext(
-                "", "", "q", "t", "trace", 1, 1, 1, 1, 1, 1, 0,
+                "", "", "", "q", "t", "trace", 1, 1, 1, 1, 1, 1, 0,
                 org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId("q").setTaskId("t").build());
 
         assertThatThrownBy(context::requireGovernedIdentity)

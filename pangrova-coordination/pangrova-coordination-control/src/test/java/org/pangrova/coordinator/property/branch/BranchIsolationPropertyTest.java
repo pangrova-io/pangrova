@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.property.branch;
 
+// behaviour: versioning.branch-session-isolation
+
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;

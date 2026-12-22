@@ -37,6 +37,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
@@ -59,6 +60,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CallProcedureWarmupDispatchTest {
 
     private static final String CATALOG = "warmcat";
+
+    @Test
+    void blobReadRequiresExactVersionAndIntegerCoordinatesBeforeDispatch() {
+        var procedure = Identifier.of(CATALOG, "read_blob");
+        var table = Literal.ofString("default.orders");
+        var column = Literal.ofString("payload");
+        var zero = Literal.ofInteger(0);
+        var one = Literal.ofInteger(1);
+        var call = org.pangrova.query.statement.TableProcedureCall.bind(
+                new CallStatement(procedure, List.of(table, column, one, zero, zero, one)));
+        assertThat(call.readsTableData()).isTrue();
+        assertThat(call.isBlobRead()).isTrue();
+        for (var version : List.of(zero, Literal.ofString("1"), Literal.ofNull(), Literal.ofInteger(-1))) {
+            var bad = new CallStatement(procedure, List.of(table, column, version, zero, zero, one));
+            assertThatThrownBy(() -> org.pangrova.query.statement.TableProcedureCall.bind(bad))
+                    .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        }
+    }
 
     @Test
     void warmupTable_isHandledByEngineExecutor_notConnector() {
@@ -168,13 +187,23 @@ class CallProcedureWarmupDispatchTest {
         @Override public List<SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) {
             return List.of(new SchemaTableName("default", "orders"));
         }
+        @Override public void createSchema(
+                ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession s, String schemaName) {
+            if (!listSchemaNames(s).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
+        }
         @Override public ConnectorTableHandle getTableHandle(ConnectorSession s, SchemaTableName name) {
             return ("default".equals(name.schema()) && "orders".equals(name.table()))
                     ? new SpyTableHandle() : null;
         }
         @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession s, ConnectorTableHandle t) {
-            return new ConnectorTableMetadata(
-                    new SchemaTableName("default", "orders"), List.of("id"), Map.of());
+            return new ConnectorTableMetadata(new SchemaTableName("default", "orders"), List.of("id"), List.of(), Map.of());
         }
         @Override public Map<String, ColumnHandle> getColumnHandles(ConnectorSession s, ConnectorTableHandle t) {
             Map<String, ColumnHandle> out = new LinkedHashMap<>();

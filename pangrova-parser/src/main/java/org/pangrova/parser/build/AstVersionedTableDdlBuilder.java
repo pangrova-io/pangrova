@@ -21,7 +21,7 @@ import java.util.OptionalLong;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.parser.api.ast.Identifier;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.CreateBranchStatement;
 import org.pangrova.parser.api.ast.statement.CreateTagStatement;
@@ -42,7 +42,7 @@ final class AstVersionedTableDdlBuilder {
     AlterTableStatement visitAlterTableCreateBranch(
             PangrovaSqlParser.AlterTableCreateBranchContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        String branchName = AstDdlDmlBuilder.extractIdentifierText(ctx.branchName);
+        String branchName = parent.extractIdentifierText(ctx.branchName);
         OptionalLong retentionDays = ctx.retentionDays != null
                 ? OptionalLong.of(Long.parseLong(ctx.retentionDays.getText()))
                 : OptionalLong.empty();
@@ -52,21 +52,21 @@ final class AstVersionedTableDdlBuilder {
     AlterTableStatement visitAlterTableDropBranch(
             PangrovaSqlParser.AlterTableDropBranchContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        String branchName = AstDdlDmlBuilder.extractIdentifierText(ctx.branchName);
+        String branchName = parent.extractIdentifierText(ctx.branchName);
         return new AlterTableStatement.DropBranch(tableName, branchName, ctx.EXISTS() != null);
     }
 
     AlterTableStatement visitAlterTableCreateTag(
             PangrovaSqlParser.AlterTableCreateTagContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        String tagName = AstDdlDmlBuilder.extractIdentifierText(ctx.tagName);
+        String tagName = parent.extractIdentifierText(ctx.tagName);
         return new AlterTableStatement.CreateTag(tableName, tagName);
     }
 
     AlterTableStatement visitAlterTableDropTag(
             PangrovaSqlParser.AlterTableDropTagContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        String tagName = AstDdlDmlBuilder.extractIdentifierText(ctx.tagName);
+        String tagName = parent.extractIdentifierText(ctx.tagName);
         return new AlterTableStatement.DropTag(tableName, tagName, ctx.EXISTS() != null);
     }
 
@@ -87,8 +87,8 @@ final class AstVersionedTableDdlBuilder {
     AlterTableStatement visitAlterTableSetColumnTag(
             PangrovaSqlParser.AlterTableSetColumnTagContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        String columnName = AstDdlDmlBuilder.extractIdentifierText(ctx.columnName);
-        String tagKey = AstDdlDmlBuilder.extractIdentifierText(ctx.tagKey);
+        String columnName = parent.extractIdentifierText(ctx.columnName);
+        String tagKey = parent.extractIdentifierText(ctx.tagKey);
         String tagValue = AstDdlDmlBuilder.stripQuotes(ctx.tagValue.getText());
         return new AlterTableStatement.SetColumnTag(tableName, columnName, tagKey, tagValue);
     }
@@ -96,40 +96,40 @@ final class AstVersionedTableDdlBuilder {
     AlterTableStatement visitAlterTableUnsetColumnTag(
             PangrovaSqlParser.AlterTableUnsetColumnTagContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
-        String columnName = AstDdlDmlBuilder.extractIdentifierText(ctx.columnName);
-        String tagKey = AstDdlDmlBuilder.extractIdentifierText(ctx.tagKey);
+        String columnName = parent.extractIdentifierText(ctx.columnName);
+        String tagKey = parent.extractIdentifierText(ctx.tagKey);
         return new AlterTableStatement.UnsetColumnTag(tableName, columnName, tagKey);
     }
 
     CreateBranchStatement visitCreateBranch(PangrovaSqlParser.CreateBranchContext ctx) {
-        String branchName = AstDdlDmlBuilder.extractIdentifierText(ctx.branchName);
+        String branchName = parent.extractIdentifierText(ctx.branchName);
         Identifier tableName = parent.visitQualifiedName(ctx.tableName);
         Optional<String> fromTag = ctx.fromTag != null
-                ? Optional.of(AstDdlDmlBuilder.extractIdentifierText(ctx.fromTag))
+                ? Optional.of(parent.extractIdentifierText(ctx.fromTag))
                 : Optional.empty();
         return new CreateBranchStatement(branchName, tableName, fromTag,
                 parseSnapshotId(ctx.fromSnapshot));
     }
 
     DropBranchStatement visitDropBranch(PangrovaSqlParser.DropBranchContext ctx) {
-        String branchName = AstDdlDmlBuilder.extractIdentifierText(ctx.branchName);
+        String branchName = parent.extractIdentifierText(ctx.branchName);
         return new DropBranchStatement(branchName, parent.visitQualifiedName(ctx.tableName));
     }
 
     CreateTagStatement visitCreateTag(PangrovaSqlParser.CreateTagContext ctx) {
-        String tagName = AstDdlDmlBuilder.extractIdentifierText(ctx.tagName);
+        String tagName = parent.extractIdentifierText(ctx.tagName);
         return new CreateTagStatement(tagName, parent.visitQualifiedName(ctx.tableName));
     }
 
     DropTagStatement visitDropTag(PangrovaSqlParser.DropTagContext ctx) {
-        String tagName = AstDdlDmlBuilder.extractIdentifierText(ctx.tagName);
+        String tagName = parent.extractIdentifierText(ctx.tagName);
         return new DropTagStatement(tagName, parent.visitQualifiedName(ctx.tableName));
     }
 
     UseBranchStatement visitUseBranch(PangrovaSqlParser.UseBranchContext ctx) {
         String branchName = ctx.MAIN() != null
                 ? "main"
-                : AstDdlDmlBuilder.extractIdentifierText(ctx.branchName);
+                : parent.extractIdentifierText(ctx.branchName);
         return new UseBranchStatement(branchName, parent.visitQualifiedName(ctx.tableName));
     }
 

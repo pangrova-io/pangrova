@@ -44,7 +44,11 @@ public final class JdbcTableControlStatisticsStore
                     + "ON CONFLICT (table_id) DO UPDATE SET stats_version=EXCLUDED.stats_version, "
                     + "version_token=EXCLUDED.version_token, row_count=EXCLUDED.row_count, "
                     + "data_size=EXCLUDED.data_size, source_work_units=EXCLUDED.source_work_units, "
-                    + "column_stats=EXCLUDED.column_stats, source=EXCLUDED.source, "
+                    // Repeated ANALYZE collections still advance their version and timestamp. Retain
+                    // unchanged out-of-line JSON instead of rewriting a potentially wide column map.
+                    + "column_stats=CASE WHEN table_control_statistics.column_stats "
+                    + "IS NOT DISTINCT FROM EXCLUDED.column_stats THEN table_control_statistics.column_stats "
+                    + "ELSE EXCLUDED.column_stats END, source=EXCLUDED.source, "
                     + "computed_at=EXCLUDED.computed_at";
 
     private static final String FIND =

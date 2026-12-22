@@ -59,14 +59,18 @@ final class QueryOwnershipRegistry {
     }
 
     Optional<QueryAcquisition> acquire(String queryId, String coordinatorId, String incarnation, String tenantId) {
-        return acquire(queryId, coordinatorId, incarnation, tenantId, OptionalInt.empty());
+        return acquire(queryId, coordinatorId, incarnation, tenantId, OptionalInt.empty(), null);
     }
 
     Optional<QueryAcquisition> acquire(String queryId, String coordinatorId, String incarnation,
-            String tenantId, OptionalInt capacity) {
+            String tenantId, OptionalInt capacity, ExecutionAnchor qualityParent) {
+        if (qualityParent != null && (capacity.isPresent()
+                || !ownedBy(qualityParent, coordinatorId, incarnation))) {
+            throw new IllegalArgumentException("A quality read requires an exact local parent grant");
+        }
         Ownership cached = ownership.get(queryId);
         if (cached != null) {
-            if (capacity.isPresent()) return Optional.empty();
+            if (capacity.isPresent() || qualityParent != null) return Optional.empty();
             if (!cached.active() || !ownedBy(cached.anchor(), coordinatorId, incarnation)) {
                 return Optional.empty();
             }
@@ -93,8 +97,8 @@ final class QueryOwnershipRegistry {
         }
         try {
             Optional<QueryAcquisition> acquired = acquireFresh(queryId, coordinatorId, incarnation,
-                    tenantId, capacity);
-            if (acquired.isEmpty() && capacity.isEmpty()) {
+                    tenantId, capacity, qualityParent);
+            if (acquired.isEmpty() && capacity.isEmpty() && qualityParent == null) {
                 acquired = store.current(queryId).filter(anchor -> ownedBy(anchor, coordinatorId, incarnation))
                         .map(anchor -> new QueryAcquisition(anchor, OptionalLong.empty()));
             }
@@ -114,7 +118,10 @@ final class QueryOwnershipRegistry {
     }
 
     private Optional<QueryAcquisition> acquireFresh(String queryId, String coordinatorId, String incarnation,
-            String tenantId, OptionalInt capacity) {
+            String tenantId, OptionalInt capacity, ExecutionAnchor qualityParent) {
+        if (qualityParent != null) {
+            return store.tryAcquireQualityRead(queryId, qualityParent, leaseDuration, tenantId);
+        }
         if (capacity.isPresent()) {
             return store.tryAcquireLimitedQuery(queryId, coordinatorId, incarnation, leaseDuration,
                     tenantId, capacity.getAsInt());

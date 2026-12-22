@@ -38,7 +38,7 @@ class PartitionLocalPlanInspectorTest {
             "SELECT LOCALTIMESTAMP FROM orders", "SELECT CURRENT_USER FROM orders"
     })
     void rejectsStatementAndSessionStateAcrossExecutions(String sql) {
-        var plan = PlannedQuery.forTesting(planner().plan(sql).plan());
+        var plan = planner().plan(sql).toPlannedQuery();
         assertThat(plan.isSplitIndependent()).isFalse();
         assertThat(plan.isResultCacheSafe()).isFalse();
     }

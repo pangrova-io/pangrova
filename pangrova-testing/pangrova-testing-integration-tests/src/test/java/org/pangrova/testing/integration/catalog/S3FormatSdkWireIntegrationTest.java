@@ -108,7 +108,7 @@ class S3FormatSdkWireIntegrationTest {
         assertThat(verified).isPositive().isEqualTo(current.size());
     }
 
-    private record OfficialS3(S3SdkWireFixture.Session fixture) implements PaimonSdkStorageProbe {
+    record OfficialS3(S3SdkWireFixture.Session fixture) implements PaimonSdkStorageProbe {
         @Override public StorageType storageType() { return StorageType.S3; }
 
         @Override public ObjectStoreAccessorProvider provider() { return fixture.provider(); }

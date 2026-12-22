@@ -53,6 +53,11 @@ final class JdbcUrlParser {
     }
 
     private static void validateHostAndPort(URI uri, String url) {
+        if (uri.getRawUserInfo() != null) {
+            // Credentials reach this driver as the "user"/"password" properties, so a URL that embeds them
+            // would advertise authentication that the connection never performs.
+            throw new IllegalArgumentException("Pangrova JDBC URL must not embed userinfo: " + url);
+        }
         if (uri.getHost() == null || uri.getHost().isBlank()) {
             throw new IllegalArgumentException("Missing host in JDBC URL: " + url);
         }
@@ -67,7 +72,13 @@ final class JdbcUrlParser {
         }
         // Remove leading slash
         String catalog = path.startsWith("/") ? path.substring(1) : path;
-        return catalog.isEmpty() ? null : catalog;
+        if (catalog.isEmpty()) {
+            return null;
+        }
+        if (catalog.indexOf('/') >= 0) {
+            throw new IllegalArgumentException("Pangrova JDBC URL path must be one catalog name: " + path);
+        }
+        return catalog;
     }
 
     private static Map<String, String> parseQueryParams(String query) {
@@ -76,12 +87,22 @@ final class JdbcUrlParser {
         }
         Map<String, String> params = new LinkedHashMap<>();
         for (String pair : query.split("&")) {
+            if (pair.isEmpty()) {
+                continue;
+            }
             int eq = pair.indexOf('=');
-            if (eq > 0) {
-                String key = java.net.URLDecoder.decode(pair.substring(0, eq), java.nio.charset.StandardCharsets.UTF_8);
-                String value = java.net.URLDecoder.decode(pair.substring(eq + 1),
-                        java.nio.charset.StandardCharsets.UTF_8);
-                params.put(key, value);
+            if (eq < 1) {
+                // The documented grammar is key=value. A valueless pair is a typo for a real setting, and a
+                // dropped one silently changes TLS or credentials, so it is never treated as absent noise.
+                throw new IllegalArgumentException("Malformed Pangrova JDBC URL property: " + pair);
+            }
+            String key = java.net.URLDecoder.decode(pair.substring(0, eq), java.nio.charset.StandardCharsets.UTF_8);
+            String value = java.net.URLDecoder.decode(pair.substring(eq + 1), java.nio.charset.StandardCharsets.UTF_8);
+            if (key.isBlank()) {
+                throw new IllegalArgumentException("Pangrova JDBC URL has a property without a name");
+            }
+            if (params.put(key, value) != null) {
+                throw new IllegalArgumentException("Pangrova JDBC URL states the property " + key + " more than once");
             }
         }
         return Map.copyOf(params);

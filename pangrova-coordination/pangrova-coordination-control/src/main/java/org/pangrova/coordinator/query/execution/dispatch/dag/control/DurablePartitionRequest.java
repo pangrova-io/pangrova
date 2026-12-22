@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
+import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.shuffle.api.coordinator.ExternalShuffleDescriptorEncoder;
 import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.execution.api.stage.TaskStage;
@@ -41,11 +42,14 @@ public final class DurablePartitionRequest {
     public static final class StageRequestPlan {
         private final GenerationPartitionBinder.ValidatedStageInputs bindings;
         private final TaskRequestFactory.FrozenStagePlan plan;
+        private final RetainedExportReadLayout reads;
 
         /** Freezes the canonical request plan before taking any partition claim. */
         public StageRequestPlan(StagePlan stage, List<ModelSnapshot> models) {
             bindings = new GenerationPartitionBinder.ValidatedStageInputs(stage, models);
-            plan = new TaskRequestFactory.FrozenStagePlan(bindings.planBytes());
+            byte[] bytes = bindings.planBytes();
+            plan = new TaskRequestFactory.FrozenStagePlan(bytes);
+            reads = stage.pageKind().isRelational() ? RetainedExportReadLayout.freeze(stage, bytes) : null;
         }
     }
 
@@ -66,6 +70,9 @@ public final class DurablePartitionRequest {
         var spec = partition.authority().dispatchSpec();
         var stage = spec.stageGraph().requireStage(lease.stageId());
         var prepared = GenerationPartitionBinder.bind(partition, requestPlan.bindings, now);
+        if (stage.pageKind().isRelational() && partition.job().dependencySet().tabularInputs().isPresent()) {
+            requestPlan.reads.requireLocalSplits(prepared.splits());
+        }
         TaskPurpose taskType = switch (stage.pageKind()) {
             case RELATIONAL_COMPUTE -> TaskPurpose.COMPUTE;
             case RELATIONAL_PARTITION -> TaskPurpose.OUTPUT;
@@ -75,23 +82,25 @@ public final class DurablePartitionRequest {
         return TaskRequestFactory.buildLeafTaskRequest(new TaskRequestFactory.LeafTask(
                 new StageExecutionContext.Deferred(partition.authority(), lease, traceContext),
                 requestPlan.plan, plan, lease.partitionId(),
-                resourceGrant(partition, prepared.operatorBindings()), exchange.inputs(),
+                resourceGrant(partition, prepared.operatorBindings(), exchange.output() != null), exchange.inputs(),
                 exchange.output(), prepared.splits(),
                 TaskLeaseDeadlines.forPartition(lease, spec, now),
                 new TaskAttemptDescriptor(exchange.planEpoch(), lease.attemptId(), lease.fencingToken()),
                 prepared.operatorBindings(), exchange.allocation(), requestPlan.bindings.resultColumnTypes()));
     }
 
-    private static StageResourceGrant resourceGrant(PreparedPartition partition, List<OperatorBinding> bindings) {
+    private static StageResourceGrant resourceGrant(PreparedPartition partition, List<OperatorBinding> bindings,
+            boolean shuffleProducer) {
         var spec = partition.authority().dispatchSpec();
-        long reads = 0;
+        long reads = spec.stageGraph().requireStage(partition.lease().stageId()).exactSourceReadBytesPerTask();
         long writes = 0;
         for (var binding : bindings) {
             reads = Math.addExact(reads, binding.getResources().getObjectStoreReadBytes());
             writes = Math.addExact(writes, binding.getResources().getObjectStoreWriteBytes());
         }
-        return StageResourceGrant.newBuilder().setCpuSlots(spec.maxThreads())
-                .setNativeMemoryBytes(spec.maxMemoryBytes()).setSpillBytes(spec.maxSpillBytes())
+        var grant = shuffleProducer ? TaskMemoryGrant.serializedOutput(spec.maxMemoryBytes())
+                : StageResourceGrant.newBuilder().setNativeMemoryBytes(spec.maxMemoryBytes());
+        return grant.setCpuSlots(spec.maxThreads()).setSpillBytes(spec.maxSpillBytes())
                 .setObjectStoreReadBytes(reads).setObjectStoreWriteBytes(writes).build();
     }
 }

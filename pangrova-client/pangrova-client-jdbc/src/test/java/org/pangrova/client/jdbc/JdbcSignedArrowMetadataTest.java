@@ -3,7 +3,6 @@ package org.pangrova.client.jdbc;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.DecimalVector;
-import org.apache.arrow.vector.FixedSizeBinaryVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.TinyIntVector;
@@ -34,7 +33,7 @@ class JdbcSignedArrowMetadataTest {
              var root = VectorSchemaRoot.of(new TinyIntVector("tiny", allocator),
                      new SmallIntVector("small", allocator), new IntVector("integer", allocator),
                      new BigIntVector("big", allocator), new DecimalVector("amount", allocator, 23, 7),
-                     new FixedSizeBinaryVector("fixed", allocator, 5), new VarBinaryVector("variable", allocator));
+                     new VarBinaryVector("variable", allocator));
              var output = new ByteArrayOutputStream()) {
             root.allocateNew();
             if (!empty) {
@@ -43,8 +42,7 @@ class JdbcSignedArrowMetadataTest {
                 ((IntVector) root.getVector(2)).setSafe(0, Integer.MIN_VALUE);
                 ((BigIntVector) root.getVector(3)).setSafe(0, Long.MAX_VALUE);
                 ((DecimalVector) root.getVector(4)).setSafe(0, new BigDecimal("1234567890123456.7654321"));
-                ((FixedSizeBinaryVector) root.getVector(5)).setSafe(0, new byte[]{1, 2, 3, 4, 5});
-                ((VarBinaryVector) root.getVector(6)).setSafe(0, new byte[]{0, 7});
+                ((VarBinaryVector) root.getVector(5)).setSafe(0, new byte[]{0, 7});
             }
             root.setRowCount(empty ? 0 : 1);
             try (var writer = new ArrowStreamWriter(root, null, Channels.newChannel(output))) {
@@ -64,26 +62,31 @@ class JdbcSignedArrowMetadataTest {
                 assertThat(rows.getObject(3)).isInstanceOf(Integer.class).isEqualTo(Integer.MIN_VALUE);
                 assertThat(rows.getObject(4)).isInstanceOf(Long.class).isEqualTo(Long.MAX_VALUE);
                 assertThat(rows.getObject(5)).isEqualTo(new BigDecimal("1234567890123456.7654321"));
-                assertThat(rows.getBytes(6)).containsExactly(1, 2, 3, 4, 5);
-                assertThat(rows.getBytes(7)).containsExactly(0, 7);
+                assertThat(rows.getBytes(6)).containsExactly(0, 7);
             }
             assertThat(rows.next()).isFalse();
         }
     }
 
     private static void verify(ResultSetMetaData metadata) throws SQLException {
-        assertThat(metadata.getColumnCount()).isEqualTo(7);
+        assertThat(metadata.getColumnCount()).isEqualTo(6);
         var types = List.of(Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT, Types.DECIMAL,
-                Types.BINARY, Types.VARBINARY);
+                Types.VARBINARY);
+        var names = List.of("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "DECIMAL(23,7)", "VARBINARY");
         var classes = List.of(Byte.class, Short.class, Integer.class, Long.class, BigDecimal.class,
-                byte[].class, byte[].class);
-        var precisions = List.of(3, 5, 10, 19, 23, 5, 0);
+                byte[].class);
+        var precisions = List.of(3, 5, 10, 19, 23, 0);
+        // Text width of the value this driver returns; zero means an unbounded binary column.
+        var displaySizes = List.of(4, 6, 11, 20, 25, 0);
         for (int index = 1; index <= types.size(); index++) {
             assertThat(metadata.getColumnType(index)).isEqualTo(types.get(index - 1));
+            // A declared SQL name, never the Arrow storage the value happens to use.
+            assertThat(metadata.getColumnTypeName(index)).isEqualTo(names.get(index - 1));
             assertThat(metadata.getColumnClassName(index)).isEqualTo(classes.get(index - 1).getName());
             assertThat(metadata.getPrecision(index)).isEqualTo(precisions.get(index - 1));
             assertThat(metadata.getScale(index)).isEqualTo(index == 5 ? 7 : 0);
             assertThat(metadata.isSigned(index)).isEqualTo(index <= 5);
+            assertThat(metadata.getColumnDisplaySize(index)).isEqualTo(displaySizes.get(index - 1));
         }
     }
 }

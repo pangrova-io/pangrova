@@ -8,13 +8,28 @@ import org.apache.calcite.rel.logical.LogicalTableScan;
 import org.apache.calcite.rel.logical.LogicalValues;
 import org.apache.calcite.rex.RexBuilder;
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.coordinator.query.execution.split.SplitFetcher;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
+import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.types.enums.PangrovaType;
@@ -26,6 +41,7 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 
+import java.time.Duration;
 import java.time.Instant;
 import org.pangrova.connector.api.enums.FileGranularity;
 
@@ -40,6 +56,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
 /** Exercises the orchestration seam; actual connector authorization is covered by the integration suite. */
 class StageSplitFetcherTest {
@@ -86,6 +103,103 @@ class StageSplitFetcherTest {
         assertThatThrownBy(result.sources()::requireCurrent).hasMessageContaining("split source binding changed");
     }
 
+    @Test
+    void protectedExternalSelectionsNeverReachOrdinaryCatalogOrSurviveAnotherJournalOwner() {
+        var initial = session();
+        var tracker = new CoordinatorTaskTracker();
+        var state = new QueryStateMachine(false, initial.userIdentity().principal());
+        state.setTenantId(initial.tenantId());
+        var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(initial.queryId()));
+        var query = initial.withQueryAuthority(authority);
+        var anchors = new InMemoryExecutionAnchorStore();
+        var original = anchors.tryAcquire(query.queryId(), "coordinator", "original", Duration.ofMinutes(1))
+                .orElseThrow();
+        state.bindJournalGrant(original);
+        state.retainJournalOwnership();
+        var table = new QualifiedTableName("lake", "public", "items");
+        var frozen = externalSelection(17);
+        var registry = new CatalogRegistry(memoryTableStores(), null) {
+            @Override public CatalogHandle getCatalog(String name) {
+                throw new AssertionError("Ordinary catalog must never open for a frozen external source");
+            }
+        };
+        try {
+            assertThatThrownBy(() -> fetchExternal(registry, query, table, frozen))
+                    .hasMessageContaining("Missing original policy-protected external Iceberg selection");
+            var collisionA = new QualifiedTableName("lake", "one.two", "three");
+            var collisionB = new QualifiedTableName("lake", "one", "two.three");
+            state.bindProtectedExternalReads(Map.of(
+                    table, frozen, collisionA, frozen, collisionB, externalSelection(17, "d".repeat(64))));
+            String membership = "c".repeat(64);
+            String principal = initial.userIdentity().principal();
+            assertThat(state.requireIssuedExternalTable(original, initial.tenantId(), principal,
+                    "lake", table.toString(), 17, membership)).isEqualTo(table);
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(original, initial.tenantId(), principal,
+                    "lake", collisionA.toString(), 17, membership)).hasMessageContaining("absent or ambiguous");
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(original, initial.tenantId(), principal,
+                    "lake", table.toString(), 17, "d".repeat(64))).hasMessageContaining("changed its snapshot");
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(original, "wrong-tenant", principal,
+                    "lake", table.toString(), 17, membership)).hasMessageContaining("Missing original");
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(original, initial.tenantId(), "wrong-principal",
+                    "lake", table.toString(), 17, membership)).hasMessageContaining("Missing original");
+            assertThatThrownBy(() -> fetchExternal(registry, query, table, frozen))
+                    .hasMessageContaining("qualified Native dispatch");
+            assertThatThrownBy(() -> fetchExternal(registry, query, table, externalSelection(18)))
+                    .hasMessageContaining("Missing original policy-protected external Iceberg selection");
+            var other = new QualifiedTableName("lake", "public", "other");
+            assertThatThrownBy(() -> fetchExternal(registry, query, other, frozen))
+                    .hasMessageContaining("Missing original policy-protected external Iceberg selection");
+
+            var wrongTenant = new QuerySession(query.queryId(), query.sessionProperties(), query.userIdentity(),
+                    "different-tenant", query.queryAuthority(), query.traceContext(), query.sourceSelection(),
+                    query.sourceIncrementalRanges(), query.internalMaterializationExecution(),
+                    query.publicationRevision(), query.snapshotReadFence(), query.stageImportWrite(),
+                    query.sqlSessionAdmission());
+            var caller = SessionContextConverter.toConnectorSession(wrongTenant, table.catalog(), table.schema());
+            assertThatThrownBy(() -> authority.requireProtectedExternalRead(caller, table, frozen))
+                    .hasMessageContaining("Missing original policy-protected external Iceberg selection");
+
+            assertThat(anchors.release(original)).isTrue();
+            var next = anchors.tryAcquire(query.queryId(), "coordinator", "next", Duration.ofMinutes(1)).orElseThrow();
+            assertThat(next.fencingToken()).isGreaterThan(original.fencingToken());
+            state.bindJournalGrant(next);
+            assertThatThrownBy(() -> state.requireIssuedExternalTable(next, initial.tenantId(), principal,
+                    "lake", table.toString(), 17, membership)).hasMessageContaining("Missing original");
+            assertThatThrownBy(() -> fetchExternal(registry, query, table, frozen))
+                    .hasMessageContaining("Missing original policy-protected external Iceberg selection");
+        } finally {
+            state.tryTransition(QueryState.CANCELLED);
+            tracker.sealQueryIssuance(query.queryId());
+            authority.requireDrained();
+            tracker.retireQueryIssuance(query.queryId());
+        }
+    }
+
+    private static void fetchExternal(CatalogRegistry registry, QuerySession query, QualifiedTableName table,
+            ConnectorReadSelection selection) {
+        var descriptor = new SplitSourceDescriptor(PlanningRelationAuthority.physical(table), Constraint.EMPTY,
+                List.of(), Optional.of(selection));
+        SplitFetcher.fetchRawConnectorSplits(List.of(descriptor), registry, Map.of(), List.of(),
+                query, FileGranularity.WHOLE_OBJECT);
+    }
+
+    private static ConnectorReadSelection externalSelection(long snapshot) {
+        return externalSelection(snapshot, "c".repeat(64));
+    }
+
+    private static ConnectorReadSelection externalSelection(long snapshot, String membership) {
+        var declaration = new ConnectorTableMetadata(new SchemaTableName("public", "items"),
+                List.of(), List.of(), Map.of());
+        var identity = new ConnectorReadSchemaIdentity(
+                new TableIdentity("iceberg", "fixture-uuid", "oss://bucket/items", "schema"),
+                "iceberg.fixture", List.of(), FieldIdStability.SELECTED_SOURCE);
+        return new ConnectorReadSelection(new ConnectorTableHandle() {},
+                new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT),
+                TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshot),
+                "iceberg-external-v161:" + membership + ":fixture", Optional.of(identity),
+                Optional.empty(), Optional.empty());
+    }
+
     private static ConnectorReadSelection snapshotBinding(long snapshot) {
         var declaration = new ConnectorTableMetadata(new SchemaTableName("public", "items"),
                 List.of("id"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)), Map.of());
@@ -110,9 +224,7 @@ class StageSplitFetcherTest {
 
     @Test
     void missingCatalogRegistryCannotProduceASuccessfulEmptyTableScan() {
-        var source = new org.pangrova.planner.analysis.SplitSourceDescriptor(
-                "lake", "public", "items", org.pangrova.connector.api.metadata.Constraint.EMPTY,
-                List.of("id"), Optional.empty());
+        var source = new org.pangrova.planner.analysis.SplitSourceDescriptor(org.pangrova.planner.metadata.catalog.PlanningRelationAuthority.physical(new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "public", "items")), org.pangrova.connector.api.metadata.Constraint.EMPTY, List.of("id"), Optional.empty());
         assertThatThrownBy(() -> org.pangrova.coordinator.query.execution.split.SplitFetcher
                 .fetchRawConnectorSplits(List.of(source), null, Map.of(), List.of("id"), session(), FileGranularity.WHOLE_OBJECT))
                 .isInstanceOf(org.pangrova.common.exception.PangrovaException.class)
@@ -152,7 +264,10 @@ class StageSplitFetcherTest {
 
     private static QuerySession session() {
         return new QuerySession("query-source", Map.of(),
-                new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH), "tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static PlanFragment fragment() {

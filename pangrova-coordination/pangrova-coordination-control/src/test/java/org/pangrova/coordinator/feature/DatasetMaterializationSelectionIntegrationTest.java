@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -100,7 +101,10 @@ class DatasetMaterializationSelectionIntegrationTest {
                 var actor = SessionContextConverter.toConnectorSession(new QuerySession("dataset-materialization",
                         Map.of(), new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH),
                         "tenant-a", Optional.empty(),
-                        new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()),
+                        new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                        new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                        java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()),
                         "lake", "raw");
                 var selected = select(metadata, actor, old);
                 var relation = compile(selected);
@@ -114,8 +118,15 @@ class DatasetMaterializationSelectionIntegrationTest {
                 var definition = new DurableTabularExportPlanner.ExportDefinition(
                         "tenant-a", CatalogExportKind.TRAINING_DATASET, "lake", "raw", "dataset", 1,
                         "lake.raw.events", Sha256Digests.sha256Hex("fixture"), "dataset/fixture");
-                var prepared = planner.prepare(definition, Long.toString(old), actor, "owner",
-                        relation, deployment.fingerprint());
+                var physical = selected.schemaIdentity().map(identity -> identity.tableIdentity())
+                        .or(() -> selected.handle().tableIdentity()).orElseThrow();
+                var source = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(
+                        "lake.raw.events", Long.toString(old), physical.format(), physical.formatTableUuid(),
+                        physical.location(), physical.schemaFingerprint());
+                var hold = new org.pangrova.ai.control.feature.DatasetSourceHold(source, deployment.fingerprint(),
+                        selected.sourceIdentity(), "fixture-owner");
+                var members = List.of(new RetainedTrainingExportSources.Member(hold, actor, deployment));
+                var prepared = planner.prepareRetained(definition, "owner", relation, members);
                 assertThat(observed.selected).isSameAs(selected);
                 assertThat(observed.boundCalls).isEqualTo(1);
                 assertThat(observed.unboundCalls).isZero();
@@ -133,8 +144,8 @@ class DatasetMaterializationSelectionIntegrationTest {
                 // Another normal query selecting the new snapshot observes both real files.
                 assertThat(splitPlanner.enumerateSelected(new QualifiedTableName("lake", "raw", "events"),
                         Long.toString(latest), actor, select(metadata, actor, latest), deployment)).hasSize(2);
-                assertThatThrownBy(() -> planner.prepare(definition, Long.toString(latest), actor, "owner",
-                        relation, deployment.fingerprint())).hasMessageContaining("exact source snapshot");
+                assertThatThrownBy(() -> planner.prepareRetained(definition, "owner",
+                        compile(select(metadata, actor, latest)), members)).hasMessageContaining("retained source");
 
                 // Change the durable catalog revision as the real SDK enumeration closes. The complete
                 // local split result must still be refused, and the next call cannot reuse that old deployment.
@@ -143,11 +154,9 @@ class DatasetMaterializationSelectionIntegrationTest {
                         descriptor.properties(), descriptor.comment(), descriptor.allowedTenants(),
                         descriptor.incarnationId(), 2));
                 int before = observed.boundCalls;
-                assertThatThrownBy(() -> planner.prepare(definition, Long.toString(old), actor, "owner",
-                        relation, deployment.fingerprint())).hasMessageContaining("catalog deployment changed");
+                assertThatThrownBy(() -> planner.prepareRetained(definition, "owner", relation, members)).hasMessageContaining("catalog deployment changed");
                 assertThat(observed.boundCalls).isEqualTo(before + 1);
-                assertThatThrownBy(() -> planner.prepare(definition, Long.toString(old), actor, "owner",
-                        relation, deployment.fingerprint())).hasMessageContaining("catalog deployment changed");
+                assertThatThrownBy(() -> planner.prepareRetained(definition, "owner", relation, members)).hasMessageContaining("catalog deployment changed");
                 assertThat(observed.boundCalls).isEqualTo(before + 1);
             } finally {
                 registry.shutdown();
@@ -188,8 +197,7 @@ class DatasetMaterializationSelectionIntegrationTest {
         var planner = new PangrovaPlanner(root, List.of("lake", "raw"));
         var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
         var plan = planner.plan("SELECT id FROM lake.raw.events").toPlannedQuery();
-        var source = new SplitSourceDescriptor("lake", "raw", "events", Constraint.EMPTY,
-                List.of("id"), Optional.of(selected));
+        var source = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", "events")), Constraint.EMPTY, List.of("id"), Optional.of(selected));
         return new AuthorizedRelation(plan.serializeValidated(compiler), List.of(source), plan.columnNames(),
                 plan.queryOutputColumnTypeNames(), plan.effectivePlanDigest(), plan.isSplitIndependent(),
                 Map.of(source.qualifiedName(), NativeDatasetSchemaCompiler.compile(

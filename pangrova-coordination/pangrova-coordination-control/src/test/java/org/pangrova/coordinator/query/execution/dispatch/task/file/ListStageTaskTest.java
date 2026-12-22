@@ -47,6 +47,24 @@ class ListStageTaskTest {
     private final List<FileAccessGrant> grants = new ArrayList<>();
 
     @Test
+    void checksAnExactObjectBeforeAnImplicitDirectoryButNeverAfterFiltering() {
+        var statement = (ListStageStatement) new AntlrSqlParser().parse(
+                "LIST @media.raw.stage_landing/images PATTERN = '.*[.]jpg'");
+        var task = new ListStageTask(service(), (grant, token) -> {
+            grants.add(grant);
+            if ("head".equals(grant.operation())) return new FileListing(List.of(), null);
+            return new FileListing(List.of(stat("images/a.jpg", 1, "md5")), null);
+        });
+        assertThat(task.execute(statement, context()).rows()).hasSize(1);
+        assertThat(grants).extracting(FileAccessGrant::operation).containsExactly("head", "list");
+        var exact = new ListStageTask(service(), (grant, token) -> {
+            assertThat(grant.operation()).isEqualTo("head");
+            return new FileListing(List.of(stat("images", 1, "md5")), null);
+        });
+        assertThat(exact.execute(statement, context()).rows()).isEmpty();
+    }
+
+    @Test
     void listsEveryPageAndFiltersWithThePattern() {
         ListStageStatement statement = (ListStageStatement) new AntlrSqlParser().parse(
                 "LIST @media.raw.stage_landing/images/ PATTERN = '.*[.]jpg'");
@@ -123,7 +141,10 @@ class ListStageTaskTest {
 
     private static StatementExecutionContext context() {
         QuerySession session = new QuerySession("list-stage",
-                Map.of("catalog", "media", "schema", "raw"), USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                Map.of("catalog", "media", "schema", "raw"), USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         return new StatementExecutionContext(null, session.queryId(), session);
     }
 

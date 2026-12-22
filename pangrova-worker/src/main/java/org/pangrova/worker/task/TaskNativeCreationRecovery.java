@@ -2,7 +2,7 @@ package org.pangrova.worker.task;
 
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutorCreationRecoveryRequest;
 import org.pangrova.protocol.v2.ExecutorCreationRecoveryResult;
 import org.pangrova.protocol.v2.ExecutorCreationState;

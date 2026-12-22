@@ -48,14 +48,12 @@ public final class InMemoryQueryAuditStore implements QueryAuditStore {
 
     @Override
     public void save(QueryAuditRecord record) {
-        AUDIT_LOG.info("query={} user={} tenant={} sql={} stages={} tasks={} "
-                        + "cpu={}ms wall={}ms peak_memory={} spilled={} "
-                        + "input_rows={} output_rows={} success={}",
+        AUDIT_LOG.info("query={} user={} tenant={} sql={} stages={} native_attempts={} "
+                        + "native_cpu={}ms wall={}ms native_spilled={} output_rows={} success={}",
                 record.queryId(), record.userId(), record.tenantId(),
-                truncateSql(record.sql()), record.stageCount(), record.taskCount(),
-                record.cpuTimeMs(), record.wallTimeMs(),
-                record.peakMemoryBytes(), record.spilledBytes(),
-                record.inputRows(), record.outputRows(), record.success());
+                truncateSql(record.sql()), record.stageCount(), record.nativeAttemptCount(),
+                record.nativeCpuTimeMs(), record.wallTimeMs(),
+                record.nativeSpilledBytes(), record.outputRows(), record.success());
         cache.put(record.queryId(), record);
     }
 

@@ -169,7 +169,7 @@ class TaskResourceCanonicalControlTest {
     }
 
     private static byte[] seal(SubmitTaskRequest original) {
-        return org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(original.taskRequest())
+        return org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(original.taskRequest())
                 .toByteArray();
     }
 

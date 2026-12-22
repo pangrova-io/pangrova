@@ -1,8 +1,8 @@
 package org.pangrova.client.http;
 
-import org.pangrova.client.http.enums.CatalogFileStorage;
-import org.pangrova.client.http.enums.CatalogVolumeType;
-import org.pangrova.client.http.enums.CatalogStageType;
+import org.pangrova.client.http.catalog.enums.CatalogFileStorage;
+import org.pangrova.client.http.catalog.enums.CatalogVolumeType;
+import org.pangrova.client.http.catalog.enums.CatalogStageType;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.metadata.MetadataNamePattern;
@@ -35,7 +35,8 @@ public final class CatalogMetadataClient {
     private static final List<CatalogMetadataPlan.Field> COLUMN =
             List.of(textField("column_name"), textField("data_type"));
     private static final List<CatalogMetadataPlan.Field> EXTENDED_COLUMN =
-            List.of(textField("column_name"), textField("data_type"), textField("file_storage"));
+            List.of(textField("column_name"), textField("data_type"), textField("file_storage"),
+                    textField("write_default"));
     private static final List<CatalogMetadataPlan.Field> CATALOG_DESCRIPTION =
             List.of(textField("catalog_name"), textField("catalog_type"), textField("provider"),
                     textField("catalog_state"), new CatalogMetadataPlan.Field("revision", Types.BIGINT));
@@ -57,7 +58,8 @@ public final class CatalogMetadataClient {
             textField("stream_name"), textField("tenant_id"), textField("state"), textField("target_table"),
             textField("source_format"), textField("created_at"));
     private static final List<CatalogMetadataPlan.Field> STREAM_DESCRIPTION = java.util.stream.Stream.concat(
-            STREAM.stream(), java.util.stream.Stream.of(textField("source_provider"), textField("updated_at")))
+            STREAM.stream(), java.util.stream.Stream.of(textField("source_provider"), textField("updated_at"),
+                    textField("target_kind"), textField("event_worker_capacity")))
             .toList();
     private static final List<CatalogMetadataPlan.Field> INDEX = List.of(
             textField("index_name"), textField("index_type"), textField("columns"), textField("state"),
@@ -376,7 +378,9 @@ public final class CatalogMetadataClient {
 
     public record ColumnDescription(String columnName, String dataType) {}
 
-    public record ExtendedColumnDescription(String columnName, String dataType, CatalogFileStorage fileStorage) {}
+    /** Selected column metadata. writeDefault is display text or null when no value is declared. */
+    public record ExtendedColumnDescription(String columnName, String dataType, CatalogFileStorage fileStorage,
+            String writeDefault) {}
 
     public record CatalogDescription(String catalogName, String catalogType, String provider,
             String catalogState, long revision) {}
@@ -384,12 +388,13 @@ public final class CatalogMetadataClient {
     private static ExtendedColumnDescription extendedColumn(ResultCursor row) {
         String name = text(row, 0);
         String type = text(row, 1);
+        String writeDefault = row.value(3) == null ? null : string(row, 3);
         Object value = row.value(2);
-        if (value == null) return new ExtendedColumnDescription(name, type, null);
+        if (value == null) return new ExtendedColumnDescription(name, type, null, writeDefault);
         if (!(value instanceof String storage) || !"STRUCT".equals(type)) throw CatalogMetadataPlan.invalid();
         return switch (storage) {
-            case "MANAGED" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.MANAGED);
-            case "EXTERNAL" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.EXTERNAL);
+            case "MANAGED" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.MANAGED, writeDefault);
+            case "EXTERNAL" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.EXTERNAL, writeDefault);
             default -> throw CatalogMetadataPlan.invalid();
         };
     }
@@ -437,7 +442,7 @@ public final class CatalogMetadataClient {
         return parts.stream().map(CatalogMetadataClient::identifier).collect(Collectors.joining("."));
     }
 
-    private static String identifier(String value) {
+    static String identifier(String value) {
         if (value == null || value.isEmpty() || value.codePoints().anyMatch(point -> Character.isISOControl(point)
                 || point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE)) {
             throw new IllegalArgumentException("Metadata identifier requires exact nonempty logical text");
@@ -446,13 +451,18 @@ public final class CatalogMetadataClient {
     }
 
     private <T> CatalogMetadataCursor<T> open(CatalogMetadataPlan<T> plan, QueryObservation observation) {
+        return open(plan, observation, Map.of());
+    }
+
+    <T> CatalogMetadataCursor<T> open(CatalogMetadataPlan<T> plan, QueryObservation observation,
+            Map<String, String> session) {
         observation.checkActive();
-        QueryExecution query = client.beginQuery(plan.sql(), Map.of());
+        QueryExecution query = client.beginQuery(plan.sql(), session);
         ResultCursor result = null;
         boolean failedTerminal = false;
         try {
             var status = observation.await(query, QueryWaitTarget.RESULT_OR_TERMINAL);
-            failedTerminal = "FAILED".equals(status.state()) || "CANCELLED".equals(status.state());
+            failedTerminal = status.lifecycleState().unsuccessful();
             if (failedTerminal) throw CatalogMetadataCursor.queryFailure(status);
             if (status.resultDisposition() != ResultDisposition.STREAM || status.resultEndpoint() == null) {
                 throw CatalogMetadataPlan.invalid();

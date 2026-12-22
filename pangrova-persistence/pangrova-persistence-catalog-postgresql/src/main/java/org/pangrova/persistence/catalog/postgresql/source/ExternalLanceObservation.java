@@ -2,9 +2,6 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import java.io.IOException;
 import java.net.URI;
-import java.security.DigestInputStream;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -88,8 +85,21 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
                 URI.create(object.uri()).getRawPath().substring(1), object.version(), object.bytes());
     }
 
+    static void requireExactReads(ObjectStoreAccessor source) {
+        if (!source.supportsExactVersionReads()) {
+            throw new IllegalStateException("External observation requires exact provider version reads");
+        }
+    }
+
     /** Reads the exact provider versions and hashes their bodies, with a caller-supplied total byte budget. */
     void verify(ObjectLocation location, ObjectStoreAccessor source, long maxBytes) throws IOException {
+        verify(location, source, maxBytes, () -> {});
+    }
+
+    void verify(ObjectLocation location, ObjectStoreAccessor source, long maxBytes, Runnable requireCurrent)
+            throws IOException {
+        // Independent readback opens a new provider, even when the original observation was qualified.
+        requireExactReads(source);
         long remaining = maxBytes;
         StorageType provider = storageType();
         for (var object : objects) {
@@ -101,28 +111,11 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
             remaining -= revision.sizeBytes();
         }
         for (var object : objects) {
-            var revision = revision(provider, object);
-            source.statRevision(location, revision);
-            var digest = sha256();
-            if (revision.sizeBytes() > 0) {
-                try (var bytes = source.openRevisionRange(location, revision, 0, revision.sizeBytes());
-                     var hashing = new DigestInputStream(bytes, digest)) {
-                    if (hashing.transferTo(java.io.OutputStream.nullOutputStream()) != revision.sizeBytes()) {
-                        throw new IOException("External Lance object differs from its admitted length");
-                    }
-                }
-            }
-            if (!object.sha256().equals(HexFormat.of().formatHex(digest.digest()))) {
+            String digest = ExternalMetadataReads.hashExact(location, source, revision(provider, object),
+                    requireCurrent);
+            if (!Sha256Digests.equalSha256(object.sha256(), digest)) {
                 throw new IOException("External Lance object differs from its admitted digest");
             }
-        }
-    }
-
-    private static MessageDigest sha256() {
-        try {
-            return MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new AssertionError(impossible);
         }
     }
 }

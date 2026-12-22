@@ -3,7 +3,9 @@ package org.pangrova.worker.memory;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.junit.jupiter.api.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A-MEM-02: {@code unreserve} is invoked from the native JNI allocation callback. If it propagates
@@ -35,6 +37,9 @@ class NativeMemoryCoordinatorUnreserveTest {
         assertThatCode(() -> coordinator.unreserve(1_000))
                 .as("unreserve must absorb arbitrator failures, never propagate to the JNI caller")
                 .doesNotThrowAnyException();
+        assertThatThrownBy(coordinator::sealAndGetOutstandingBytes)
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("unconfirmed release");
+        assertThat(coordinator.reserve(1)).isZero();
     }
 
     @Test
@@ -42,6 +47,9 @@ class NativeMemoryCoordinatorUnreserveTest {
         long max = 1_000_000L;
         NativeMemoryCoordinator coordinator = new NativeMemoryCoordinator(max);
         coordinator.reserve(2_000);
+        assertThat(coordinator.sealAndGetOutstandingBytes()).isEqualTo(2_000);
+        assertThat(coordinator.reserve(1)).isZero();
         assertThatCode(() -> coordinator.unreserve(2_000)).doesNotThrowAnyException();
+        assertThat(coordinator.sealAndGetOutstandingBytes()).isZero();
     }
 }

@@ -22,7 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * ShuffleBatch with partition_id already assigned.
  *
  * <p>Unit-level hash validation is in the C++ test:
- * {@code pangrova-worker-native/test/shuffle/ShuffleHashGoldenTest.cpp}.
+ * {@code pangrova-velox/test/shuffle/ShuffleHashGoldenTest.cpp}.
  *
  * <p>Requirements: E2E-06, §5.7 (ShuffleHashCrossLanguageE2ETest)
  */

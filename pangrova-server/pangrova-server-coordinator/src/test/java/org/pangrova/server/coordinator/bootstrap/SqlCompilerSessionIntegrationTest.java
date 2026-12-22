@@ -62,7 +62,8 @@ class SqlCompilerSessionIntegrationTest {
         MetadataBootstrap metadata = MetadataBootstrap.initialize(memoryTableStores(), store, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource), new PostgresMetadataSyncRepository(dataSource), factory);
         try {
             SqlCompiler template = new SqlCompilerFactory(CoordinatorBootstrapConfig.withDefaults("scope-test", 0),
-                    metadata, null, null).buildSqlCompiler();
+                    metadata, null, null, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator(),
+                    null).buildSqlCompiler();
             assertThatThrownBy(() -> template.compileToResult("SELECT 1"))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("forSession");
             assertDispatcherStartup(metadata, template);
@@ -101,10 +102,10 @@ class SqlCompilerSessionIntegrationTest {
         var alphaCatalog = alphaRoot.getSubSchema("scoped_lance", false);
         var betaCatalog = betaRoot.getSubSchema("scoped_lance", false);
         assertThat(alphaCatalog.getSubSchemaMap()).isEmpty();
-        handle.getMetadata(alpha).createSchema(alpha, "alpha_only");
+        handle.getMetadata(alpha).createSchema(alpha, "alpha_only", java.util.Map.of());
         assertThat(alphaCatalog.getSubSchemaMap()).containsOnlyKeys("alpha_only");
         assertThat(betaCatalog.getSubSchemaMap()).isEmpty();
-        handle.getMetadata(beta).createSchema(beta, "beta_only");
+        handle.getMetadata(beta).createSchema(beta, "beta_only", java.util.Map.of());
         assertThat(betaCatalog.getSubSchemaMap()).containsOnlyKeys("beta_only");
         assertThat(alphaCatalog.getSubSchemaMap()).containsOnlyKeys("alpha_only");
         var alphaCompiler = template.forSession(alpha);
@@ -116,10 +117,12 @@ class SqlCompilerSessionIntegrationTest {
         assertThatThrownBy(() -> alphaCompiler.forSession(beta))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("another session");
         assertThat(alphaCompiler.compileToPlannedQuery("SELECT 1")).isNotNull();
-        assertThat(alphaCompiler.subPlanReoptimizer()).isNotNull();
         var missing = SessionContextConverter.toConnectorSession(new QuerySession(
                 "missing-tenant", Map.of("tenant_id", "forged", "pangrova.tenant_id", "forged"),
-                new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
         assertThatThrownBy(() -> template.forSession(missing))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("tenant_id");
     }
@@ -127,7 +130,10 @@ class SqlCompilerSessionIntegrationTest {
     private static ConnectorSession session(String tenant, String user) {
         return SessionContextConverter.toConnectorSession(new QuerySession(
                 "scope-" + tenant, Map.of("catalog", "scoped_lance"),
-                new UserIdentity(user, Set.of(), Map.of(), Instant.EPOCH), tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+                new UserIdentity(user, Set.of(), Map.of(), Instant.EPOCH), tenant, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
     }
 
     private static void assertRealBackendErrorsPropagate(

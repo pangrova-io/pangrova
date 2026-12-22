@@ -5,6 +5,12 @@ import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 
 import org.junit.jupiter.api.Test;
+import com.google.protobuf.ByteString;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.GenerationResolutionIntent;
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
@@ -67,6 +73,83 @@ class PublishedGenerationBindingResolverTest {
                 .containsExactly("DISKANN_GRAPH", "RAW_VECTORS", "ROW_LOCATORS");
         assertThat(store.requestedSources).containsExactly("object-a");
         PublishedGenerationBindingChecksum.verify(artifact);
+    }
+
+    @Test
+    void signedPublishedIndexReadPreservesOnlyOriginalVersionedStorage() {
+        var store = new StoreStub(versionedOutputs(SHA));
+        store.originalStorage = indexStorage();
+        var artifact = materializeIndex(store);
+        assertThat(artifact.getOriginalIndexStorage()).isEqualTo(store.originalStorage);
+        assertThat(artifact.getSplitObjectsList()).allMatch(object -> object.hasExactRevision()
+                && object.getExactRevision().getVersionId().equals("original-version"));
+        PublishedGenerationBindingChecksum.verify(artifact);
+        var changed = artifact.toBuilder().clearOriginalIndexStorage().build();
+        assertThatThrownBy(() -> PublishedGenerationBindingChecksum.verify(changed))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("checksum mismatch");
+    }
+
+    @Test
+    void refusesVersionedPublishedMemberWithMissingOrDifferentOwner() {
+        var missing = new StoreStub(versionedOutputs(SHA));
+        missing.originalStorage = null;
+        assertThatThrownBy(() -> materializeIndex(missing)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("lacks its original read authority");
+        var wrong = new StoreStub(versionedOutputs("22".repeat(32)));
+        wrong.originalStorage = indexStorage();
+        assertThatThrownBy(() -> materializeIndex(wrong)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("frozen storage authority");
+    }
+
+    @Test
+    void legacyIndexTemplateCannotReachObjectMaterialization() {
+        var store = new StoreStub(outputs("object-a"));
+        store.originalStorage = null;
+        var resolver = new PublishedGenerationBindingResolver(store);
+        assertThatThrownBy(() -> resolver.resolveTemplate(intent(), List.of(split("object-a", "snapshot-1"))))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("rebuild the index");
+        assertThat(store.requestedSources).isEmpty();
+    }
+
+    @Test
+    void exportCannotActAsANativeIndexPublication() {
+        var store = new StoreStub(versionedOutputs(SHA));
+        store.executionKind = org.pangrova.generation.api.enums.GenerationExecutionKind.EXPORT;
+        var resolver = new PublishedGenerationBindingResolver(store);
+        assertThatThrownBy(() -> resolver.resolveTemplate(intent(), List.of(split("object-a", "snapshot-1"))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("background BUILD");
+        assertThat(store.requestedSources).isEmpty();
+    }
+
+    private static org.pangrova.protocol.v2.ArtifactBinding materializeIndex(StoreStub store) {
+        var resolver = new PublishedGenerationBindingResolver(store);
+        var splits = List.of(split("object-a", "snapshot-1"));
+        var template = resolver.resolveTemplate(intent(), splits).orElseThrow().binding();
+        var operator = OperatorBinding.newBuilder().setPlanNodeId("retrieval-1")
+                .setCapability(BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef()).addArtifacts(template).build();
+        return resolver.materializeForTasks(TENANT, List.of(operator), List.of(splits)).get(0).get(0).getArtifacts(0);
+    }
+
+    private static ArtifactStorageAuthority indexStorage() {
+        var digest = ByteString.copyFrom(java.util.HexFormat.of().parseHex(SHA));
+        return ArtifactStorageAuthority.newBuilder().setRequireS3Version(true)
+                .setRootUri("s3://artifacts/index-1/7").setExactRevisionScopeSha256(digest)
+                .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("artifact-catalog")
+                        .setConnectorProvider("iceberg").setCatalogIncarnationId("artifact-catalog-original")
+                        .setCatalogRevision(7).setConfigurationFingerprint(Checksum.newBuilder()
+                                .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256).setDigest(digest))).build();
+    }
+
+    private static List<GenerationOutput> versionedOutputs(String scope) {
+        return outputs("object-a").stream().map(output -> versionedOutput(output, scope)).toList();
+    }
+
+    private static GenerationOutput versionedOutput(GenerationOutput output, String scope) {
+        String key = "index-1/7/attempt-original/" + output.objectId();
+        var revision = new ExactObjectRevision(StorageType.S3, scope, key, "original-version", output.sizeBytes());
+        return new GenerationOutput(output.objectId(), "s3://artifacts/" + key, output.objectRole(),
+                output.sourceObjectId(), output.ordinal(), output.scope(), output.sizeBytes(), output.rowCount(),
+                output.checksumSha256(), output.encryptionKeyRef(), revision.versionId(), Optional.of(revision));
     }
 
     @Test
@@ -175,7 +258,7 @@ class PublishedGenerationBindingResolverTest {
         var binding = OperatorBinding.newBuilder().setPlanNodeId("retrieval-1")
                 .setCapability(BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef()).addArtifacts(artifact).build();
         var manifest = store.findPublishedGeneration(TENANT, "index-1", "7", "snapshot-1").orElseThrow();
-        var evidence = new PublishedInput(manifest, outputs("object-a"), Set.of("object-a"));
+        var evidence = new PublishedInput(manifest, versionedOutputs(SHA), Set.of("object-a"));
         DataSplit otherSource = DataSplit.newBuilder()
                 .setSplitId("other-split").setConnectorId("test").setSourceId("catalog.schema.other")
                 .setSourceSnapshot("other-snapshot").setDataObjectId("other-object")
@@ -204,6 +287,9 @@ class PublishedGenerationBindingResolverTest {
         assertThatThrownBy(() -> PublishedGenerationBindingResolver.materializePrepared(List.of(binding), splits,
                 Map.of(key, new PublishedInput(manifest, outputs("object-a"), Set.of("object-b")))))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("coverage");
+        assertThatThrownBy(() -> PublishedGenerationBindingResolver.materializePrepared(List.of(binding), splits,
+                Map.of(key, new PublishedInput(manifest, outputs("object-a"), Set.of("object-a")))))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("lacks its exact version");
         assertThatThrownBy(() -> PublishedGenerationBindingResolver.materializePrepared(List.of(binding),
                 List.of(split("object-a", "snapshot-2")),
                 Map.of(key, new PublishedInput(manifest, outputs("object-a"), Set.of("object-a")))))
@@ -274,6 +360,9 @@ class PublishedGenerationBindingResolverTest {
         private final GenerationDependencySet dependencies;
         private int rangeReads;
         private int dispatchReads;
+        private ArtifactStorageAuthority originalStorage = indexStorage();
+        private org.pangrova.generation.api.enums.GenerationExecutionKind executionKind =
+                org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD;
         private Set<String> requestedSources = Set.of();
 
         private StoreStub(List<GenerationOutput> outputs) {
@@ -285,7 +374,8 @@ class PublishedGenerationBindingResolverTest {
         }
 
         private StoreStub(List<GenerationOutput> outputs, boolean bm25, GenerationDependencySet dependencies) {
-            this.outputs = List.copyOf(outputs);
+            this.outputs = outputs.stream().map(output -> output.exactRevision().isPresent()
+                    ? output : versionedOutput(output, SHA)).toList();
             this.bm25 = bm25;
             this.dependencies = dependencies;
         }
@@ -303,7 +393,7 @@ class PublishedGenerationBindingResolverTest {
                     TENANT, "job-1", "index-1",
                     bm25 ? "TEXT_INDEX" : "VECTOR_INDEX", "7",
                     "catalog.schema.table", "snapshot-1",
-                    org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD,
+                    executionKind,
                     dependencies,
                     org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.FORBID,
                     bm25 ? BuiltInCapabilityIdentifiers.BM25_ARTIFACT_FORMAT_ID
@@ -328,7 +418,7 @@ class PublishedGenerationBindingResolverTest {
                 return Optional.empty();
             }
             dispatchReads++;
-            ArtifactWriteBinding output = ArtifactWriteBinding.newBuilder()
+            var output = ArtifactWriteBinding.newBuilder()
                     .setArtifactId("index-1")
                     .setArtifactType(bm25 ? "TEXT_INDEX" : "VECTOR_INDEX")
                     .setGeneration("7")
@@ -351,8 +441,8 @@ class PublishedGenerationBindingResolverTest {
                                             dependencies.sha256()))))
                     .setEmptyPartitionPolicy(org.pangrova.protocol.v2
                             .ArtifactEmptyPartitionPolicy
-                            .ARTIFACT_EMPTY_PARTITION_POLICY_FORBID)
-                    .build();
+                            .ARTIFACT_EMPTY_PARTITION_POLICY_FORBID);
+            if (originalStorage != null) output.setStorageAuthority(originalStorage);
             OperatorBinding binding = OperatorBinding.newBuilder()
                     .setPlanNodeId("build-1")
                     .setCapability(bm25
@@ -408,8 +498,8 @@ class PublishedGenerationBindingResolverTest {
 
         @Override public void createJob(GenerationJob job, GenerationDispatchSpec spec,
                 List<GenerationPage> pages) { throw unsupported(); }
-        @Override public List<GenerationJobKey> listRunnableJobs(
-                int limit, Instant now) { throw unsupported(); }
+        @Override public List<RunnableJob> listRunnableJobs(
+                int limit, long availableMemoryBytes, Instant now) { throw unsupported(); }
         @Override public boolean deferUnqualifiedRunnableJob(
                 GenerationJob observed, Instant available, String reason, Instant now) { throw unsupported(); }
         @Override public List<GenerationJobKey> listReadyForPublication(
@@ -417,7 +507,7 @@ class PublishedGenerationBindingResolverTest {
         @Override public Optional<GenerationLease> claimNextPage(
                 String tenantId, String jobId, org.pangrova.execution.api.ownership.ExecutionAnchor owner,
                 long epoch, Duration duration, Instant now) { throw unsupported(); }
-        @Override public boolean renewPage(GenerationLease lease, Duration duration,
+        @Override public Optional<Instant> renewPage(GenerationLease lease, Duration duration,
                 Instant now) { throw unsupported(); }
         @Override public boolean completePage(
                 org.pangrova.generation.api.page.GenerationPageCompletion completion) {

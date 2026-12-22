@@ -22,31 +22,27 @@ circuit breaking and evaluation metrics belong to `core.evaluation`; file I/O an
 caching belong to `core.storage`; schema-change handling belongs to
 `core.evolution`. Business packages borrow only Persistence persistence ports.
 
-`IndexStrategyProvider.prepareForEvaluation` expresses optional read-only
-preprocessing and returns the original data by default. Core evaluation services
-call it on first read and use the same result for the first evaluation and for
-caching; Cache no longer recognizes Bloom. Preprocessing must preserve types,
-no-false-negative semantics, concurrency-safe reads, and complete memory
-estimation. Bloom estimation now includes the serialized array, the independent
-parsed array, and estimated object overhead. Corrupt data must not enter the
-cache; evaluation returns UNKNOWN, while cancellation and authorization errors
-still propagate. No exact JVM object layout or performance improvement is
+`IndexStrategyProvider` has no separate read-only preprocessing hook. Evaluation
+must preserve types, no-false-negative semantics, concurrency-safe reads, and
+complete memory estimation. Bloom estimation includes the serialized array, the
+independent parsed array, and estimated object overhead. Corrupt data must not
+enter the cache; evaluation returns UNKNOWN, while cancellation and authorization
+errors still propagate. No exact JVM object layout or performance improvement is
 promised.
 
 The public file magic, version, type stable ID, schema hash, writer build ID, and
-CRC algorithm are unchanged. The preprocessing representation is process-local
-and is not passed to payload serializers. Core owns the pure value state
+CRC algorithm are unchanged. Core owns the pure value state
 transitions of IndexDescriptor; persistence publication must still pass the
 current authority, generation, and transaction fencing.
 
-`IndexEvaluationService` currently has only construction and no business caller;
-it remains an explicitly unwired Java capability and is not connected to a
-duplicate execution path merely to improve coverage numbers. The actual Worker
-hint chain is: SplitFetcher writes the hint into Proto, the Worker submits the
-task through JNI, and the C++ VeloxTaskRunner invokes IndexHintFilter.
+The coordinator-side Java L2 evaluation service has been removed: the coordinator
+performs L0 (min/max metadata) and L1 (native connector) pruning only, and L2
+evaluation runs on workers. The actual Worker hint chain is: SplitFetcher writes
+the hint into Proto, the Worker submits the task through JNI, and the C++
+VeloxTaskRunner invokes IndexHintFilter.
 
 Follow-up work includes persistence capability port subdivision and tightening
-default semantics, deciding the fate of the Java evaluation capability, full-role
+default semantics, full-role
 assembly, and an unsupported-capability inventory. Actual validation and
 per-class disposition are governed by the current code and tests.
 

@@ -76,7 +76,10 @@ class ViewExpanderRevisionTest {
     private static QuerySession context(TestConnectorQuery query) {
         return new QuerySession(query.authority().queryId(), Map.of("catalog", "lake", "schema", "raw"),
                 null, "component-tenant", Optional.of(query.authority()),
-                new OtelExecutionTraceContextFactory().capture());
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static void cleanup(TestConnectorQuery query) {

@@ -4,15 +4,23 @@ import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.Domain;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +32,7 @@ import java.util.stream.Collectors;
 final class PaimonFilterBuilder {
 
     private static final Logger LOG = LoggerFactory.getLogger(PaimonFilterBuilder.class);
+    private static final int NANOS_PER_MILLISECOND = 1_000_000;
 
     private PaimonFilterBuilder() {}
 
@@ -151,6 +160,18 @@ final class PaimonFilterBuilder {
             }
             return BinaryString.fromString(value.toString());
         }
+        if (fieldType instanceof DecimalType decimal && value instanceof BigDecimal bound) {
+            BigDecimal exact = bound.setScale(decimal.getScale(), RoundingMode.UNNECESSARY);
+            Decimal converted = Decimal.fromBigDecimal(exact, decimal.getPrecision(), decimal.getScale());
+            if (converted == null) {
+                throw new IllegalArgumentException("Decimal predicate bound exceeds the declared precision");
+            }
+            return converted;
+        }
+        if (value instanceof LocalDate || value instanceof LocalDateTime
+                || value instanceof Instant || value instanceof LocalTime) {
+            return temporalLiteral(value, fieldType);
+        }
         if (value instanceof Long bound) {
             // Runtime build ranges use signed 64-bit coordinates on the execution wire.
             return switch (fieldType.getTypeRoot()) {
@@ -161,6 +182,21 @@ final class PaimonFilterBuilder {
             };
         }
         return value;
+    }
+
+    private static Object temporalLiteral(Object value, DataType type) {
+        boolean exact = switch (type.getTypeRoot()) {
+            case DATE -> value instanceof LocalDate;
+            case TIME_WITHOUT_TIME_ZONE -> value instanceof LocalTime time
+                    && time.getNano() % NANOS_PER_MILLISECOND == 0;
+            case TIMESTAMP_WITHOUT_TIME_ZONE -> value instanceof LocalDateTime;
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> value instanceof Instant;
+            default -> false;
+        };
+        if (!exact) {
+            throw new IllegalArgumentException("Predicate bound is not representable in the selected temporal type");
+        }
+        return PredicateBuilder.convertJavaObject(type, value);
     }
 
     private static long requireRange(long bound, long minimum, long maximum) {

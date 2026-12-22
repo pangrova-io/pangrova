@@ -114,18 +114,31 @@ public class IcebergSplitManager implements ConnectorSplitManager {
         if (table instanceof IcebergFileTableHandle files) {
             IcebergFileReadSelector.validate(files, resolveTable(files.baseTable()));
             return ConnectorSplitSource.fixed(files.manifests().stream()
-                    .map(manifest -> (ConnectorSplit) new IcebergFileTableSplit(files, manifest))
+                    .map(manifest -> (ConnectorSplit) new IcebergFileTableSplit(catalogName, files, manifest))
                     .toList());
         }
         if (table instanceof IcebergManifestTableHandle manifests) {
             IcebergManifestReadSelector.validate(manifests, resolveTable(manifests.baseTable()));
             return ConnectorSplitSource.fixed(manifests.empty() ? List.of()
-                    : List.of(new IcebergManifestTableSplit(manifests)));
+                    : List.of(new IcebergManifestTableSplit(catalogName, manifests)));
         }
         if (table instanceof IcebergSystemTableHandle system) {
-            return ConnectorSplitSource.fixed(List.of(new IcebergSystemTableSplit(
-                    system.tableName(), system.kind(), system.metadataLocation(),
-                    system.metadataLength())));
+            var planned = new IcebergSystemTableSplit(
+                    catalogName + "." + system.baseTable().schemaName() + "." + system.tableName(),
+                    system.kind(), system.metadataLocation(),
+                    system.metadataLength());
+            if (system.acceptedMembership().isPresent()) {
+                var owner = acceptedReads.requireMetadata(session, system);
+                var source = planned.toDataSplit().toBuilder()
+                        .setCatalog(IcebergRetainedFileScan.retainedBinding(owner.catalog())).build();
+                var exact = org.pangrova.protocol.source.ExactSourceReadContract.attachIceberg(
+                        source, owner.metadata().revision(), system.baseTable().tableLocation());
+                return ConnectorSplitSource.fixed(List.of(new IcebergRetainedFileScan.SelectedSplit(planned, exact)));
+            }
+            acceptedReads.requireOrdinarySystemTable(session,
+                    new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                            system.baseTable().schemaName(), system.baseTable().tableName()));
+            return ConnectorSplitSource.fixed(List.of(planned));
         }
         IcebergTableHandle icebergTable = (IcebergTableHandle) table;
         var accepted = acceptedReads.lookup(session, icebergTable);
@@ -146,6 +159,14 @@ public class IcebergSplitManager implements ConnectorSplitManager {
                         icebergTable.schemaName(), icebergTable.tableName(), selected.snapshot());
             }
             return acceptedSplits(selected, icebergTable, null, constraint, null);
+        }
+        var initial = acceptedReads.initialWriteSeed(session, icebergTable);
+        if (initial.isPresent()) {
+            final var selected = icebergTable;
+            return acceptedReads.withInitialTable(initial.orElseThrow(), sdk -> {
+                IcebergReadBinder.validateSelected(sdk, selected);
+                return ConnectorSplitSource.fixed(List.of());
+            });
         }
         Table icebergSdkTable = resolveTable(icebergTable);
         IcebergReadBinder.validateSelected(icebergSdkTable, icebergTable);

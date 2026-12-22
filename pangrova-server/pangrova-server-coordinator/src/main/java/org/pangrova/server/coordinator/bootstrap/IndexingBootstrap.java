@@ -29,11 +29,9 @@ import org.pangrova.indexing.build.IndexBuildCoordinator;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.config.IndexingConfig;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
-import org.pangrova.indexing.evaluation.IndexEvaluationService;
 import org.pangrova.indexing.build.IndexBuildMetrics;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
-import org.pangrova.indexing.storage.IndexCache;
 import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
@@ -60,8 +58,8 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Bootstraps all indexing subsystem components in dependency order.
  *
- * <p>Initialization: IndexEngineRegistry → IndexCache → IndexStorageManager →
- * IndexBuildCoordinator → IndexEvaluationService → IndexSplitFilter →
+ * <p>Initialization: IndexEngineRegistry → IndexStorageManager →
+ * IndexBuildCoordinator → IndexSplitFilter →
  * StuckBuildRecovery → GC → ConsistencyChecker → DDL executor registration.</p>
  *
  * <p>The coordinator performs L0 (min/max metadata) and L1 (native connector)
@@ -81,10 +79,8 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
 
     // Components (ordered by initialization, shutdown is reverse)
     private IndexEngineRegistry engineRegistry;
-    private IndexCache indexCache;
     private IndexStorageManager storageManager;
     private IndexBuildCoordinator buildCoordinator;
-    private IndexEvaluationService evaluationService;
     private IndexSplitFilter splitFilter;
     private IndexCommitHandler commitHandler;
     private IndexGarbageCollector garbageCollector;
@@ -94,14 +90,54 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     private ScheduledExecutorService schemaEvolutionScheduler;
     private IndexMetadataStore metadataStore;
     private ConnectorAccessorResolver accessorResolver;
-    private volatile java.util.Set<String> commitListenerCatalogs = java.util.Set.of();
+    private CatalogRegistry.CommitSubscription commitSubscription;
 
     // Stuck build recovery (periodic)
     private StuckBuildRecovery stuckBuildRecovery;
     private ScheduledExecutorService stuckBuildRecoveryScheduler;
     private SnapshotPinRecoveryScheduler snapshotPinRecoveryScheduler;
+    private volatile java.util.function.Consumer<java.util.function.BooleanSupplier> generatedSnapshotCleanup;
     private org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider scalarSnapshotPins;
     private org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService nativeIndexBuildService;
+
+    private final java.util.concurrent.ConcurrentMap<String, TrustedNativeIndexOutput> nativeIndexOutputs =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    synchronized void installNativeIndexOutput(
+            org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
+            org.pangrova.server.bootstrap.NativeIndexOutputConfiguration configuration) {
+        if (nativeIndexBuildService == null
+                || !configuration.root().equals(indexingConfig.baseIndexPath())) {
+            throw new IllegalStateException("Native index qualification requires the running original storage root");
+        }
+        var installed = new TrustedNativeIndexOutput(verified, configuration);
+        if (nativeIndexOutputs.putIfAbsent(configuration.tenant(), installed) != null) {
+            throw new IllegalStateException("A Native index output is already installed for this tenant");
+        }
+    }
+
+    synchronized void installNativeIndexRetirement(
+            org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
+            org.pangrova.server.bootstrap.NativeIndexOutputConfiguration geometry,
+            String credentialRef, java.util.function.Function<String, java.util.Map<String, String>> credentials) {
+        if (garbageCollector == null || artifactBuildStore == null
+                || !geometry.root().equals(indexingConfig.baseIndexPath())) {
+            throw new IllegalStateException("Native index retirement requires the original running storage owner");
+        }
+        garbageCollector.installNativeRetirement(
+                new TrustedNativeIndexRetirement(artifactBuildStore, verified, geometry, credentialRef, credentials));
+    }
+
+    private org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService.AdmittedIndexOutput
+            requireNativeIndexOutput(String tenant,
+                    org.pangrova.indexing.storage.NativeIndexArtifactLayout.AttemptIdentity originalAttempt) {
+        var installed = nativeIndexOutputs.get(tenant);
+        if (installed == null) {
+            throw new IllegalStateException("Versioned Native index output role is not installed");
+        }
+        return new org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService.AdmittedIndexOutput(
+                installed.freeze(tenant, originalAttempt), installed.readBytes(), installed.writeBytes());
+    }
 
     // Cache invalidation polling
     private ScheduledExecutorService cacheInvalidationScheduler;
@@ -235,7 +271,12 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                CatalogRegistry catalogRegistry,
                MetricsProvider metricsProvider,
                AccessControl accessControl) {
+        start(indexMetadata, buildClaims, catalogRegistry, metricsProvider, accessControl, null);
+    }
 
+    void start(IndexMetadataStore indexMetadata, IndexBuildClaimRepository buildClaims,
+            CatalogRegistry catalogRegistry, MetricsProvider metricsProvider, AccessControl accessControl,
+            org.pangrova.security.api.secret.SecretResolver secrets) {
         if (indexMetadata == null) {
             throw new IllegalStateException(
                     "IndexingBootstrap requires metadataStore but received null");
@@ -249,19 +290,19 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         this.metadataStore = indexMetadata;
         IndexingConfig config = indexingConfig;
         IndexSerializer serializer = initializeEngine(config, metricsProvider);
-        var buildServices = initializeBuildServices(config, catalogRegistry, serializer, buildClaims);
+        var buildServices = initializeBuildServices(config, catalogRegistry, serializer, buildClaims, secrets);
         startLifecycle(config, buildServices);
         initializeSchemaEvolutionRecovery(buildServices);
         startRecovery(buildServices);
-        garbageCollector.start();
+        // The maintenance leadership callback starts GC after role installation.
         consistencyChecker.start();
         startCacheInvalidation();
         IndexDdlContext ddlDeps = new IndexDdlContext(
                 metadataStore, buildServices, catalogRegistry, accessorResolver);
-        ddlExecutor = new IndexDdlExecutor(ddlDeps, indexCache, accessControl);
+        ddlExecutor = new IndexDdlExecutor(ddlDeps, accessControl);
         // Register external callbacks only after local resources are initialized.
         if (config.commitListenerEnabled()) {
-            registerCommitListeners(accessorResolver, catalogRegistry);
+            commitSubscription = catalogRegistry.subscribeToCommits(commitHandler);
         } else {
             LOG.info("event=commit_listener_skipped reason=disabled_by_config");
         }
@@ -274,7 +315,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
             throw new IllegalStateException("Indexing requires at least one JVM file-pruning strategy");
         }
         LOG.info("event=indexing_phase phase=engine_registry providers={}", engineRegistry.size());
-        indexCache = new IndexCache(config.cacheSizeBytes());
         storageManager = new IndexStorageManager();
         TypeSerializerRegistry serdeRegistry = TypeSerializerRegistry.fromStrategies(engineRegistry.providers());
         IndexSerializer serializer = new IndexSerializer(serdeRegistry, config.checksumEnabled());
@@ -289,15 +329,16 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                     LOG.warn("event=native_snapshot_pin_pressure_metrics_unavailable", failure);
                 }
             }
-            new org.pangrova.indexing.storage.IndexCacheMetrics(metricsProvider, indexCache);
         }
         return serializer;
     }
 
     private org.pangrova.coordinator.indexing.ddl.IndexBuildServices initializeBuildServices(
             IndexingConfig config, CatalogRegistry catalogRegistry, IndexSerializer serializer,
-            IndexBuildClaimRepository buildClaims) {
-        accessorResolver = new ConnectorAccessorResolver(catalogRegistry);
+            IndexBuildClaimRepository buildClaims, org.pangrova.security.api.secret.SecretResolver secrets) {
+        var objects = org.pangrova.coordinator.indexing.connector.ScalarObjectStorage
+                .forRoot(config.baseIndexPath(), metadataStore, secrets);
+        accessorResolver = new ConnectorAccessorResolver(catalogRegistry, objects);
         var generationChecker = new MetadataBackedGenerationChecker(metadataStore);
         scalarSnapshotPins = new org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider(
                 metadataStore, artifactBuildStore, accessorResolver);
@@ -305,20 +346,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 config, engineRegistry, storageManager, serializer,
                 buildClaims, generationChecker, scalarSnapshotPins, null);
         buildCoordinator = new IndexBuildCoordinator(buildDeps, buildMetrics, metadataStore);
-
-        // F-IDX-BREAKER: back the breaker with the shared metadata store so a
-        // tripped circuit is observed cluster-wide (multi-coordinator Active-Active),
-        // not just locally. Degrades to empty state when the metadata store is not
-        // JDBC-backed (default interface methods), matching prior noOp behaviour.
-        int circuitFailureThreshold = config.runtime().eval().circuitFailureThreshold();
-        java.time.Duration circuitOpenDuration =
-                java.time.Duration.ofSeconds(config.runtime().eval().circuitOpenDurationSeconds());
-        var breakerStateStore = new org.pangrova.coordinator.indexing.MetadataBreakerStateStore(
-                metadataStore, circuitFailureThreshold, circuitOpenDuration);
-        var circuitBreaker = new org.pangrova.indexing.evaluation.IndexEvalCircuitBreaker(
-                circuitFailureThreshold, circuitOpenDuration, breakerStateStore);
-        evaluationService = new IndexEvaluationService(
-                engineRegistry, indexCache, storageManager, serializer, circuitBreaker);
 
         var evalConfig = new IndexEvalConfig(
                 evalMetrics, config.evalTimeoutMs(), config.evalParallelism());
@@ -328,7 +355,8 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         var aiNativeBuildService = artifactBuildStore == null ? null
                 : new org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService(
                         artifactBuildStore, metadataStore, catalogRegistry, indexingConfig.baseIndexPath(),
-                        session -> accessorResolver.forSession(session).resolveSnapshotPinProvider());
+                        session -> accessorResolver.forSession(session).resolveSnapshotPinProvider(),
+                        this::requireNativeIndexOutput);
         nativeIndexBuildService = aiNativeBuildService;
         return new org.pangrova.coordinator.indexing.ddl.IndexBuildServices(
                 buildCoordinator, aiNativeBuildService);
@@ -367,7 +395,9 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                     pollBatchSize);
         }
 
-        garbageCollector = new IndexGarbageCollector(gcDeps, lifecycleMetrics, leaderElection);
+        synchronized (this) {
+            garbageCollector = new IndexGarbageCollector(gcDeps, lifecycleMetrics, leaderElection);
+        }
 
         IndexConsistencyContext consistencyDeps = new IndexConsistencyContext(
                 metadataStore, buildServices, accessorResolver, config, leaderElection);
@@ -448,6 +478,15 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 recoveryIntervalMinutes);
     }
 
+    /** The generated-value owner participates in the existing elected snapshot maintenance cycle. */
+    synchronized void registerGeneratedSnapshotCleanup(
+            java.util.function.Consumer<java.util.function.BooleanSupplier> cleanup) {
+        if (generatedSnapshotCleanup != null) {
+            throw new IllegalStateException("Generated snapshot cleanup owner is already installed");
+        }
+        generatedSnapshotCleanup = java.util.Objects.requireNonNull(cleanup);
+    }
+
     private void startSnapshotPinRecovery() {
         if ((nativeIndexBuildService == null && scalarSnapshotPins == null)
                 || snapshotPinRecoveryScheduler != null) {
@@ -478,6 +517,14 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                         }
                         if (stillLeader.getAsBoolean()) {
                             nativeIndexBuildService.cleanupSnapshotPins(stillLeader);
+                        }
+                    }
+                    var generated = generatedSnapshotCleanup;
+                    if (generated != null && stillLeader.getAsBoolean()) {
+                        try {
+                            generated.accept(stillLeader);
+                        } catch (RuntimeException failure) {
+                            LOG.error("event=generated_snapshot_pin_maintenance_failed", failure);
                         }
                     }
                     observeNativePinPressure(epoch, stillLeader);
@@ -541,7 +588,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 List<CacheEvent> events = metadataStore.pollCacheEvents(
                         lastProcessedEventId.get(), 100);
                 for (CacheEvent event : events) {
-                    indexCache.invalidateIndex(event.indexId());
                     lastProcessedEventId.set(event.eventId());
                 }
             } catch (Exception e) {
@@ -572,23 +618,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         artifactPublisher.start();
     }
 
-    private void registerCommitListeners(
-            ConnectorAccessorResolver resolver,
-            CatalogRegistry catalogRegistry) {
-        java.util.Set<String> registered = new java.util.HashSet<>();
-        for (String catalogName : catalogRegistry.listCatalogNames()) {
-            try {
-                resolver.registerCommitListener(catalogName, commitHandler);
-                registered.add(catalogName);
-                LOG.info("event=commit_listener_registered catalog={}", catalogName);
-            } catch (UnsupportedOperationException unsupported) {
-                LOG.debug("event=commit_listener_skip catalog={} reason={}",
-                        catalogName, unsupported.getMessage());
-            }
-        }
-        commitListenerCatalogs = java.util.Set.copyOf(registered);
-    }
-
     /** Returns the split filter for query-time integration. */
     public IndexSplitFilter getSplitFilter() { return splitFilter; }
 
@@ -616,7 +645,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     }
 
     /** Returns the index cache for DDL executor. */
-    IndexCache getIndexCache() { return indexCache; }
 
     /** Returns the metadata store for index hint generation. */
     public IndexMetadataStore getMetadataStore() { return metadataStore; }
@@ -634,15 +662,11 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
      * Registers an idempotent processor on the existing durable commit-log barrier.
      * Connector callbacks continue to perform one operation only: append the event.
      */
-    public java.util.Set<String> registerDurableCommitProcessor(
+    public java.util.function.Predicate<String> registerDurableCommitProcessor(
             org.pangrova.connector.api.index.CommitListener additional) {
-        if (commitHandler == null || accessorResolver == null || additional == null) {
-            return java.util.Set.of();
-        }
+        if (commitHandler == null || commitSubscription == null) return ignored -> false;
         commitHandler.registerDurableCommitProcessor(additional);
-        LOG.info("event=durable_commit_processor_registered catalogs={}",
-                commitListenerCatalogs);
-        return java.util.Set.copyOf(commitListenerCatalogs);
+        return commitSubscription::covers;
     }
 
     /** Returns the build coordinator for auto-rebuild triggers. */
@@ -682,6 +706,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
 
     @Override
     public synchronized void close() {
+        nativeIndexOutputs.clear();
         ResourceCloser.closeAll(null,
                 this::stopSchemaEvolutionRecovery, this::stopSnapshotPinRecovery,
                 ResourceCloser.present(nativePinPressureMetrics, NativeSnapshotPinPressureMetrics::close),
@@ -691,6 +716,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 ResourceCloser.present(stuckBuildRecoveryScheduler, ScheduledExecutorService::shutdownNow),
                 ResourceCloser.present(garbageCollector, resource -> closeResource("GarbageCollector", resource)),
                 ResourceCloser.present(cacheInvalidationScheduler, ScheduledExecutorService::shutdownNow),
+                ResourceCloser.present(commitSubscription, CatalogRegistry.CommitSubscription::close),
                 ResourceCloser.present(commitHandler, resource -> closeResource("CommitHandler", resource)),
                 ResourceCloser.present(splitFilter, resource -> closeResource("SplitFilter", resource)),
                 ResourceCloser.present(buildCoordinator, resource -> closeResource("BuildCoordinator", resource)),
@@ -701,7 +727,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                         leaderElection.release();
                     }
                 });
-        indexCache = null;
         LOG.info("event=indexing_shutdown_completed");
     }
 

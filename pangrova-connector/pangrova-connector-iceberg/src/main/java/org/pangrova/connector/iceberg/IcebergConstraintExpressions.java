@@ -5,11 +5,17 @@ import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.Domain;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Map;
 
 /**
@@ -52,7 +58,7 @@ final class IcebergConstraintExpressions {
                 continue;
             }
             try {
-                Expression expr = domainToIcebergExpression(columnName, entry.getValue());
+                Expression expr = domainToIcebergExpression(columnName, entry.getValue(), type);
                 if (expr != null) {
                     combined = Expressions.and(combined, expr);
                 }
@@ -63,19 +69,19 @@ final class IcebergConstraintExpressions {
         return combined;
     }
 
-    private static Expression domainToIcebergExpression(String column, Domain domain) {
+    private static Expression domainToIcebergExpression(String column, Domain domain, Type type) {
         if (domain instanceof Domain.Range range) {
-            return rangeToExpression(column, range);
+            return rangeToExpression(column, range, type);
         }
         if (domain instanceof Domain.RangeUnion union) {
             Expression expression = Expressions.alwaysFalse();
             for (Domain.Range range : union.ranges()) {
-                expression = Expressions.or(expression, rangeToExpression(column, range));
+                expression = Expressions.or(expression, rangeToExpression(column, range, type));
             }
             return expression;
         }
         if (domain instanceof Domain.InList inList) {
-            return Expressions.in(column, inList.values().toArray());
+            return Expressions.in(column, inList.values().stream().map(value -> sdkLiteral(type, value)).toArray());
         }
         if (domain instanceof Domain.IsNull) {
             return Expressions.isNull(column);
@@ -86,16 +92,59 @@ final class IcebergConstraintExpressions {
         return Expressions.alwaysTrue();
     }
 
-    private static Expression rangeToExpression(String column, Domain.Range range) {
+    private static Expression rangeToExpression(String column, Domain.Range range, Type type) {
         if (isSingleValueRange(range)) {
-            return Expressions.equal(column, range.low());
+            return Expressions.equal(column, sdkLiteral(type, range.low()));
         }
-        Expression expr = lowerBoundExpression(column, range);
-        Expression upper = upperBoundExpression(column, range);
+        Expression expr = lowerBoundExpression(column, range, type);
+        Expression upper = upperBoundExpression(column, range, type);
         if (upper != null) {
             expr = Expressions.and(expr, upper);
         }
         return expr;
+    }
+
+    private static Object sdkLiteral(Type type, Object value) {
+        if (value instanceof LocalDate date && type != null && type.typeId() == Type.TypeID.DATE) {
+            return DateTimeUtil.daysFromDate(date);
+        }
+        if (value instanceof LocalTime time && type != null && type.typeId() == Type.TypeID.TIME
+                && time.getNano() % 1_000 == 0) {
+            return DateTimeUtil.microsFromTime(time);
+        }
+        if (value instanceof LocalDateTime timestamp) {
+            return localTimestamp(type, timestamp);
+        }
+        if (value instanceof Instant timestamp) {
+            return instantTimestamp(type, timestamp);
+        }
+        if (value instanceof LocalDate || value instanceof LocalTime) {
+            throw new IllegalArgumentException("Predicate bound is not representable in the selected temporal type");
+        }
+        return value;
+    }
+
+    private static String localTimestamp(Type type, LocalDateTime value) {
+        if (type instanceof Types.TimestampType timestamp && !timestamp.shouldAdjustToUTC()
+                && value.getNano() % 1_000 == 0) {
+            return value.toString();
+        }
+        if (type instanceof Types.TimestampNanoType timestamp && !timestamp.shouldAdjustToUTC()) {
+            // The SDK binds ISO literals directly to TIMESTAMP_NANO; integer literals are microseconds.
+            return value.toString();
+        }
+        throw new IllegalArgumentException("Predicate bound is not representable in the selected timestamp type");
+    }
+
+    private static String instantTimestamp(Type type, Instant value) {
+        if (type instanceof Types.TimestampType timestamp && timestamp.shouldAdjustToUTC()
+                && value.getNano() % 1_000 == 0) {
+            return value.toString();
+        }
+        if (type instanceof Types.TimestampNanoType timestamp && timestamp.shouldAdjustToUTC()) {
+            return value.toString();
+        }
+        throw new IllegalArgumentException("Predicate bound is not representable in the selected timestamp type");
     }
 
     private static boolean isSingleValueRange(Domain.Range range) {
@@ -104,21 +153,21 @@ final class IcebergConstraintExpressions {
                 && range.lowInclusive() && range.highInclusive();
     }
 
-    private static Expression lowerBoundExpression(String column, Domain.Range range) {
+    private static Expression lowerBoundExpression(String column, Domain.Range range, Type type) {
         if (range.low() == null) {
             return Expressions.alwaysTrue();
         }
         return range.lowInclusive()
-                ? Expressions.greaterThanOrEqual(column, range.low())
-                : Expressions.greaterThan(column, range.low());
+                ? Expressions.greaterThanOrEqual(column, sdkLiteral(type, range.low()))
+                : Expressions.greaterThan(column, sdkLiteral(type, range.low()));
     }
 
-    private static Expression upperBoundExpression(String column, Domain.Range range) {
+    private static Expression upperBoundExpression(String column, Domain.Range range, Type type) {
         if (range.high() == null) {
             return null;
         }
         return range.highInclusive()
-                ? Expressions.lessThanOrEqual(column, range.high())
-                : Expressions.lessThan(column, range.high());
+                ? Expressions.lessThanOrEqual(column, sdkLiteral(type, range.high()))
+                : Expressions.lessThan(column, sdkLiteral(type, range.high()));
     }
 }

@@ -138,7 +138,10 @@ class QueryDispatcherOwnershipReleaseTest {
     @Test
     void execute_thenCleanup_releasesOwnership() {
         String queryId = "q-exec-cleanup";
-        QuerySession session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         // Acquire ownership before dispatch (simulating QueryManager behavior)
         haService.acquireQueryOwnership(queryId, COORDINATOR_ID);
@@ -163,7 +166,10 @@ class QueryDispatcherOwnershipReleaseTest {
     @Test
     void failedQuery_preservesMetadataAdmissionUntilTerminalCleanup() {
         String queryId = "q-fail-cleanup";
-        QuerySession session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        QuerySession session = new QuerySession(queryId, Map.of(), TEST_IDENTITY, "default", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
         // Acquire ownership
         haService.acquireQueryOwnership(queryId, COORDINATOR_ID);

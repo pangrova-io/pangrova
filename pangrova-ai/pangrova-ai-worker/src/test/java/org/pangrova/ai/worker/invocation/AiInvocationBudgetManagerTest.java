@@ -118,7 +118,8 @@ class AiInvocationBudgetManagerTest {
     }
 
     private static AiExecutionContext withAttempt(AiExecutionContext source, org.pangrova.protocol.v2.TaskAttemptId attempt) {
-        return new AiExecutionContext(source.tenantId(), source.principal(), source.queryId(), source.taskId(),
+        return new AiExecutionContext(source.tenantId(), source.principal(), source.securityContextSha256(),
+                source.queryId(), source.taskId(),
                 source.traceId(), source.deadlineEpochMs(), source.maxProviderConcurrency(), source.maxProviderItems(),
                 source.maxProviderAttempts(), source.maxProviderRequestBytes(), source.maxProviderResponseBytes(),
                 source.maxMediaBytes(), attempt);

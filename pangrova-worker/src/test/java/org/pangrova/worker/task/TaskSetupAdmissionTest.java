@@ -11,7 +11,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.protocol.http.TaskSubmitAck;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
@@ -67,6 +67,73 @@ class TaskSetupAdmissionTest {
         }
         try (var restored = manager.admitTaskBody()) {
             restored.reserve(SubmitTaskRequest.MAX_HTTP_BODY_BYTES);
+        }
+    }
+
+    @Test
+    void failedRollbackBeforeHandoffRetainsTheOriginalNativeControlPlaneUntilRetry() throws Exception {
+        try (var runtime = new ActualNativeTaskFixture()) {
+            var tasks = new ActualTaskManagerFixture(runtime, "rollback-before-retirement");
+            var manager = tasks.manager();
+            TaskInfo live;
+            var request = runtime.valuesRequest(false);
+            var seal = CanonicalTaskAdmissionSeals.create(request);
+            try (tasks) {
+                var output = runtime.valuesRequest(true);
+                live = tasks.submitReadable(output);
+                long handle = live.executorHandle();
+                assertThat(handle).isPositive();
+                await().atMost(Duration.ofSeconds(20))
+                        .until(() -> runtime.drainEvidence(handle, output).getProducerStopped());
+                assertThat(runtime.drainEvidence(handle, output).getDrained()).isFalse();
+                var rejected = new TaskInfo(manager.tasks.nextId(request.getAttempt().getQueryOrJobId()),
+                        SubmitTaskRequest.from(request), java.time.Instant.now());
+                manager.verifyControlEpochForAdmission(request.getAttempt().getControlEpoch());
+                manager.verifyExecutionOwnerForAdmission(rejected.request());
+                var reservation = manager.taskAdmissions.reserve(request, rejected.taskId());
+                manager.lifecycleManager.reserveAdmissionResources(rejected);
+                reservation.publish(() -> manager.tasks.register(rejected));
+                assertThat(manager.taskAdmissions.seal(seal, true).exitReceipt(seal)).isEmpty();
+                var original = org.junit.jupiter.api.Assertions.assertThrows(TaskAdmissionException.class,
+                        reservation::handOff);
+                var blocked = new java.util.concurrent.atomic.AtomicBoolean(true);
+                var failed = new IllegalStateException("Admission resource owner still draining");
+                rejected.retainCleanupRetry(() -> {
+                    if (blocked.getAndSet(false)) throw failed;
+                    manager.lifecycleManager.releaseMemoryIfNeeded(rejected);
+                    manager.tasks.remove(rejected);
+                    reservation.rejectedBeforeOwnership(original);
+                });
+                manager.tasks.retainForCleanup(rejected);
+
+                assertThatThrownBy(manager::close).isSameAs(failed);
+                assertThat(manager.taskAdmissions.acceptingAdmissions()).isFalse();
+                assertThat(manager.getInFlightTaskCount()).isEqualTo(2);
+                assertThat(reservation.completed()).isFalse();
+                assertThat(manager.taskAdmissions.seal(seal, true).exitReceipt(seal)).isEmpty();
+                assertThat(rejected.allocatedBufferMemory()).isPositive();
+                assertThat(rejected.executorReleaseReceipt()).isNull();
+                assertThat(live.executorHandle()).isEqualTo(handle);
+                assertThat(live.allocatedBufferMemory()).isPositive();
+                assertThat(TaskReport.parseFrom(runtime.executor().getTaskStatus(handle)).getAttempt())
+                        .isEqualTo(live.request().taskRequest().getAttempt());
+                assertThat(runtime.transports().resultTransport().boundPort()).isPositive();
+                assertThat(runtime.drainEvidence(handle, output).getDrained()).isFalse();
+                assertThat(tasks.reports().reports()).noneMatch(report -> "CANCELLED".equals(report.state())
+                        || "FINISHED".equals(report.state()) || "FAILED".equals(report.state()));
+            }
+            assertThat(manager.taskAdmissions.seal(seal, true).exitReceipt(seal))
+                    .contains(CanonicalTaskAdmissionSeals.closedWithoutOwner(seal));
+            assertThat(live.executorHandle()).isZero();
+            assertThat(live.executorReleaseReceipt().report().getExecutionDrainState())
+                    .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED);
+            assertThat(tasks.reports().reports())
+                    .allMatch(report -> report.taskId().equals(live.request().taskRequest().getAttempt().getTaskId()))
+                    .filteredOn(report -> "CANCELLED".equals(report.state())).hasSize(1);
+            assertThat(runtime.transports().resultTransport().boundPort()).isEqualTo(-1);
+            assertThat(manager.getInFlightTaskCount()).isZero();
+            assertThat(runtime.nodePool().getUsedBytes()).isZero();
+            assertThat(runtime.arbitrator().getUsedMemory()).isZero();
         }
     }
 

@@ -24,19 +24,6 @@ public record CreateIndexStatement(
         properties = Map.copyOf(properties);
     }
 
-    /**
-     * Backward-compatible constructor without force flag.
-     */
-    public CreateIndexStatement(
-            String indexName,
-            Identifier tableName,
-            List<String> columnNames,
-            String indexType,
-            boolean ifNotExists,
-            Map<String, String> properties) {
-        this(indexName, tableName, columnNames, indexType, ifNotExists, properties, false);
-    }
-
     @Override
     public StatementType type() {
         return StatementType.CREATE_INDEX;

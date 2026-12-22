@@ -18,6 +18,7 @@ import java.util.function.LongConsumer;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.transport.http.client.HttpClientFactory;
+import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -139,7 +140,7 @@ public class HeartbeatSender {
     }
 
     /** Starts periodic heartbeat sending. */
-    public void start() {
+    public synchronized void start() {
         if (!running.compareAndSet(false, true)) {
             LOG.warn("event=heartbeat_sender_already_started workerId={}", config.workerId());
             return;
@@ -152,16 +153,17 @@ public class HeartbeatSender {
                 config.workerId(), config.intervalMs(), config.coordinatorUrl());
     }
 
-    /** Stops heartbeat sending. */
-    public void stop() {
+    /** Fence future work before the lifecycle owner joins the active HTTP call. */
+    public synchronized void stopScheduling() {
         if (running.compareAndSet(true, false)) {
             ScheduledFuture<?> task = scheduledTask;
             if (task != null) task.cancel(false);
         }
-        // BUG-W10: Do NOT call scheduler.shutdownNow() — the executor is injected
-        // and may be shared with other components (health check, metrics).
-        // Cancellation is not callback-exit evidence. The executor owner must
-        // shutdown and await its actual threads during lifecycle teardown.
+    }
+
+    /** Close the owned HTTP client. The caller owns the injected scheduler. */
+    public void stop() {
+        stopScheduling();
         if (managedClient != null) {
             managedClient.close();
         }
@@ -221,6 +223,10 @@ public class HeartbeatSender {
     private void sendAndReschedule() {
         if (!running.get()) return;
         sendHeartbeat();
+        scheduleNext();
+    }
+
+    private synchronized void scheduleNext() {
         if (running.get()) {
             long nextMs = nextIntervalMs();
             // C-WK-07: Apply backoff multiplier on sustained failures
@@ -281,6 +287,7 @@ public class HeartbeatSender {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .header("Content-Type", "application/json")
+                .header(ApiVersion.HEADER_NAME, String.valueOf(ApiVersion.CURRENT))
                 .timeout(HTTP_TIMEOUT)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body));
         if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {

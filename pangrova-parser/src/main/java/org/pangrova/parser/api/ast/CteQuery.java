@@ -1,6 +1,6 @@
 package org.pangrova.parser.api.ast;
 
-import org.pangrova.parser.api.enums.CteSearchOrder;
+import org.pangrova.parser.api.ast.query.enums.CteSearchOrder;
 import org.pangrova.parser.api.enums.StatementType;
 
 import java.util.List;
@@ -14,11 +14,6 @@ public record CteQuery(boolean recursive, List<CteDefinition> ctes, Statement bo
 
     public CteQuery {
         ctes = List.copyOf(ctes);
-    }
-
-    /** Backward-compatible constructor without recursive flag. */
-    public CteQuery(List<CteDefinition> ctes, Statement body) {
-        this(false, ctes, body);
     }
 
     /**
@@ -35,11 +30,6 @@ public record CteQuery(boolean recursive, List<CteDefinition> ctes, Statement bo
             columnList = columnList != null ? List.copyOf(columnList) : List.of();
             searchClause = searchClause != null ? searchClause : Optional.empty();
             cycleClause = cycleClause != null ? cycleClause : Optional.empty();
-        }
-
-        /** Backward-compatible constructor without search/cycle/columns. */
-        public CteDefinition(String name, Statement query) {
-            this(name, List.of(), query, Optional.empty(), Optional.empty());
         }
     }
 

@@ -175,13 +175,6 @@ class RemoteTaskDispatcherBreakerSignalTest {
     }
 
     private static WorkerInfo workerAt(String host, int httpPort) {
-        return new WorkerInfo(
-                "w-sig", host, httpPort, 0, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.1, 0, 4L * 1024 * 1024 * 1024,
-                Instant.now(), 0.9, null, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-sig"));
+        return new WorkerInfo("w-sig", host, httpPort, 0, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 0.9, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-sig"));
     }
 }

@@ -13,6 +13,7 @@ import java.util.Set;
 
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.DuplicateKeyException;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 /** Immutable deployment configuration for one shuffle-service process. */
@@ -49,7 +50,14 @@ public record ShuffleServiceConfig(
         }
         Map<String, Object> root;
         try (InputStream input = Files.newInputStream(path)) {
-            root = new Yaml(new SafeConstructor(new LoaderOptions())).load(input);
+            var options = new LoaderOptions();
+            options.setAllowDuplicateKeys(false);
+            root = new Yaml(new SafeConstructor(options)).load(input);
+        } catch (DuplicateKeyException duplicate) {
+            // The original exception includes the source line, which may contain a credential.
+            var mark = duplicate.getProblemMark();
+            throw new IllegalArgumentException("Duplicate shuffle configuration key at line "
+                    + (mark.getLine() + 1) + ", column " + (mark.getColumn() + 1));
         }
         if (root == null) {
             throw new IllegalArgumentException("configuration must not be empty");

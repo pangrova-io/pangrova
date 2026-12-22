@@ -72,6 +72,7 @@ public final class KernelMaterializedViewService {
         MaterializationId object = object(statement.name(), context);
         Principal principal = MaterializationKernelFactory.principal(context);
         MaterializationService service = kernels.service(context);
+        var refresh = MaterializationRefreshSelection.from(statement.refreshMode(), statement.incrementalStrategy());
         CreateMaterialization command = new CreateMaterialization(
                 object,
                 MaterializationKind.MATERIALIZED_VIEW,
@@ -80,8 +81,8 @@ public final class KernelMaterializedViewService {
                 principal,
                 context.session().userIdentity().groups(),
                 SecurityMode.DEFINER,
-                KernelDynamicTableService.refreshMode(statement.refreshMode()),
-                KernelDynamicTableService.incrementalStrategy(statement.incrementalStrategy()),
+                refresh.mode(),
+                refresh.strategy(),
                 statement.targetLag().isZero()
                         ? java.util.Optional.empty()
                         : java.util.Optional.of(new TargetLag(statement.targetLag())),
@@ -135,9 +136,10 @@ public final class KernelMaterializedViewService {
                     + setLag.newLag(), object.name().toString());
         }
         if (action instanceof AlterMaterializedViewAction.SetRefreshMode setMode) {
-            service.setRefreshMode(new SetRefreshMode(object, principal,
-                    KernelDynamicTableService.refreshMode(java.util.Optional.of(setMode.mode())),
-                    java.util.Optional.empty(), command(context)));
+            var refresh = MaterializationRefreshSelection.from(
+                    java.util.Optional.of(setMode.mode()), java.util.Optional.empty());
+            service.setRefreshMode(new SetRefreshMode(object, principal, refresh.mode(),
+                    refresh.strategy(), command(context)));
             return result("Materialized View " + object.name() + " refresh mode set to "
                     + setMode.mode(), object.name().toString());
         }

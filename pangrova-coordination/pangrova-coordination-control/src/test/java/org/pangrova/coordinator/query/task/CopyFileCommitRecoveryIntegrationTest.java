@@ -99,7 +99,10 @@ class CopyFileCommitRecoveryIntegrationTest {
             registry.register(descriptor);
             var catalogHandle = (ConnectorCatalogHandle) registry.getCatalog("lake");
             var actor = new QuerySession(EXECUTION, Map.of(),
-                    new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var session = SessionContextConverter.toConnectorSession(actor, "lake", "db");
             var metadata = connector.getMetadata(session);
             var tableHandle = metadata.getTableHandle(session, new SchemaTableName("db", "items"));

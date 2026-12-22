@@ -26,15 +26,15 @@ final class IndexStatementPrinter {
         sql.append(statement.columnNames().stream()
                 .map(printer::quote).collect(Collectors.joining(", ")));
         sql.append(") USING ").append(statement.indexType());
-        if (!statement.properties().isEmpty()) {
-            sql.append(" WITH (");
-            sql.append(statement.properties().entrySet().stream()
-                    .map(entry -> "'" + entry.getKey().replace("'", "''") + "' = '"
-                            + entry.getValue().replace("'", "''") + "'")
-                    .collect(Collectors.joining(", ")));
-            sql.append(")");
-        }
-        return sql.toString();
+        return sql.append(indexOptions(statement.properties())).toString();
+    }
+
+    private static String indexOptions(java.util.Map<String, String> properties) {
+        if (properties.isEmpty()) return "";
+        return properties.entrySet().stream()
+                .map(entry -> "'" + entry.getKey().replace("'", "''") + "' = '"
+                        + entry.getValue().replace("'", "''") + "'")
+                .collect(Collectors.joining(", ", " WITH (", ")"));
     }
 
     String printDropIndex(DropIndexStatement statement) {
@@ -49,6 +49,6 @@ final class IndexStatementPrinter {
 
     String printAlterIndex(AlterIndexStatement statement) {
         return "ALTER INDEX " + printer.quote(statement.indexName())
-                + " ON " + printer.printId(statement.tableName()) + " REBUILD";
+                + " ON " + printer.printId(statement.tableName()) + " REBUILD" + indexOptions(statement.properties());
     }
 }

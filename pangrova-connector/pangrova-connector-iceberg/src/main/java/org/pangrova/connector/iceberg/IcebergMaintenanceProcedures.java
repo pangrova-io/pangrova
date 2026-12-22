@@ -5,7 +5,7 @@ import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.api.cache.CacheEvictionListener;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.types.value.TypedRow;
-import org.apache.iceberg.Snapshot;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -103,14 +103,23 @@ public final class IcebergMaintenanceProcedures {
     public List<TypedRow> execute(String procedureName, Map<String, String> arguments) {
         return switch (procedureName.toLowerCase(Locale.ROOT)) {
             case "compact" -> executeCompact(arguments);
-            case "expire_snapshots" -> executeExpireSnapshots(arguments);
-            case "remove_orphan_files" -> executeRemoveOrphanFiles(arguments);
+            case "expire_snapshots" -> executeExpireSnapshots(arguments, java.util.Optional.empty(), () -> {});
+            case "remove_orphan_files" -> executeRemoveOrphanFiles(arguments, java.util.Optional.empty(), () -> {});
             case "rewrite_manifests" -> executeRewriteManifests(arguments);
             case "rollback_to_snapshot" -> executeRollbackToSnapshot(arguments);
             case "set_current_snapshot" -> executeSetCurrentSnapshot(arguments);
             case "cherrypick_snapshot" -> executeCherrypickSnapshot(arguments);
             default -> throw new UnsupportedOperationException(
                     "Unknown Iceberg procedure: " + procedureName);
+        };
+    }
+
+    List<TypedRow> executeRetention(String procedure, Map<String, String> args, ConnectorMaintenanceRun run,
+            Runnable requireAuthority) {
+        return switch (procedure) {
+            case "expire_snapshots" -> executeExpireSnapshots(args, java.util.Optional.of(run), requireAuthority);
+            case "remove_orphan_files" -> executeRemoveOrphanFiles(args, java.util.Optional.of(run), requireAuthority);
+            default -> throw new IllegalArgumentException("Expected an admitted retention procedure");
         };
     }
 
@@ -155,7 +164,8 @@ public final class IcebergMaintenanceProcedures {
 
     // -- expire_snapshots ------------------------------------------------------
 
-    private List<TypedRow> executeExpireSnapshots(Map<String, String> args) {
+    private List<TypedRow> executeExpireSnapshots(Map<String, String> args,
+            java.util.Optional<ConnectorMaintenanceRun> run, Runnable requireAuthority) {
         String tableName = requireTableName(args);
         int retainLast = parseIntArg(args, "arg1", DEFAULT_RETAIN_LAST);
         if (retainLast < 1) {
@@ -172,7 +182,8 @@ public final class IcebergMaintenanceProcedures {
         int expiredCount;
         try {
             expiredCount = dryRun ? IcebergSnapshotExpiration.preview(table, retainLast, olderThanMs)
-                    : IcebergSnapshotExpiration.commit(catalog, table, retainLast, olderThanMs);
+                    : IcebergSnapshotExpiration.prepare(catalog, table, retainLast, olderThanMs,
+                            run, requireAuthority).commit();
         } catch (ConnectorException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -197,7 +208,8 @@ public final class IcebergMaintenanceProcedures {
 
     // -- remove_orphan_files ---------------------------------------------------
 
-    private List<TypedRow> executeRemoveOrphanFiles(Map<String, String> args) {
+    private List<TypedRow> executeRemoveOrphanFiles(Map<String, String> args,
+            java.util.Optional<ConnectorMaintenanceRun> run, Runnable requireAuthority) {
         String tableName = requireTableName(args);
         long now = System.currentTimeMillis();
         long olderThanMs = parseLongArg(args, "arg1", now - DEFAULT_ORPHAN_AGE_MS);
@@ -222,16 +234,13 @@ public final class IcebergMaintenanceProcedures {
 
         IcebergOrphanFileRemover.SweepResult sweep;
         try {
-            sweep = IcebergOrphanFileRemover.sweep(table, prefixIO, olderThanMs, tableName, dryRun);
+            var fence = run.map(admitted -> orphanFence(table, admitted, requireAuthority)).orElse(requireAuthority);
+            sweep = IcebergOrphanFileRemover.sweep(table, prefixIO, olderThanMs, tableName, dryRun,
+                    evictionListener, fence);
         } catch (Exception e) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "remove_orphan_files failed for table: " + tableName
                             + " — " + e.getMessage(), e);
-        }
-
-        // F-CHAIN-CACHE-03: publish eviction hints for deleted orphan files
-        if (!sweep.deletedOrphanPaths().isEmpty()) {
-            evictionListener.onFilesRemoved(sweep.deletedOrphanPaths(), "remove_orphan_files");
         }
 
         long durationMs = System.currentTimeMillis() - startMs;
@@ -253,6 +262,27 @@ public final class IcebergMaintenanceProcedures {
                 .build());
     }
 
+    private static Runnable orphanFence(Table table, ConnectorMaintenanceRun run, Runnable requireAuthority) {
+        if (!(table instanceof org.apache.iceberg.HasTableOperations sdk)) {
+            throw new IllegalStateException("Iceberg orphan cleanup requires exact metadata");
+        }
+        var operations = sdk.operations();
+        var base = operations.refresh();
+        if (base.metadataFileLocation() == null
+                || !run.versionBefore().equals(IcebergReadBinder.currentVersion(base).token())) {
+            throw new IllegalStateException("Iceberg orphan root differs from the admitted table version");
+        }
+        IcebergSnapshotPinProvider.requirePermanentOwners(table);
+        return () -> {
+            var current = operations.refresh();
+            if (current == null || !base.uuid().equals(current.uuid())
+                    || !base.metadataFileLocation().equals(current.metadataFileLocation())) {
+                throw new IllegalStateException("Iceberg orphan reachability changed during maintenance");
+            }
+            requireAuthority.run();
+        };
+    }
+
     // -- rewrite_manifests -----------------------------------------------------
 
     private List<TypedRow> executeRewriteManifests(Map<String, String> args) {
@@ -261,35 +291,25 @@ public final class IcebergMaintenanceProcedures {
         long startMs = System.currentTimeMillis();
         LOG.info("event=procedure_rewrite_manifests_start table={}", tableName);
 
-        Snapshot before = table.currentSnapshot();
-        int manifestsBefore = before == null
-                ? 0
-                : before.allManifests(table.io()).size();
-
+        IcebergManifestRewrite.Result result;
         try {
-            table.rewriteManifests().commit();
+            result = IcebergManifestRewrite.execute(table);
         } catch (Exception e) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "rewrite_manifests failed for table: " + tableName
                             + " — " + e.getMessage(), e);
         }
-
-        table.refresh();
-        Snapshot after = table.currentSnapshot();
-        int manifestsAfter = after == null
-                ? 0
-                : after.allManifests(table.io()).size();
         long durationMs = System.currentTimeMillis() - startMs;
-        LOG.info("event=procedure_rewrite_manifests_done table={} manifestsBefore={} "
-                        + "manifestsAfter={} durationMs={}",
-                tableName, manifestsBefore, manifestsAfter, durationMs);
-        return List.of(TypedRow.builder()
-                .putString("result", "rewrite_manifests succeeded")
-                .putString("table", tableName)
-                .putLong("manifests_before", manifestsBefore)
-                .putLong("manifests_after", manifestsAfter)
-                .putLong("duration_ms", durationMs)
-                .build());
+        LOG.info("event=procedure_rewrite_manifests_done table={} observation={} counts={} durationMs={}",
+                tableName, result.observation(), result.counts(), durationMs);
+        var row = TypedRow.builder().putString("result", "rewrite_manifests succeeded")
+                .putString("table", tableName).putString("rewrite_observation", result.observation())
+                .putLong("duration_ms", durationMs);
+        result.snapshotId().ifPresent(id -> row.putLong("committed_snapshot_id", id));
+        result.counts().ifPresent(counts -> row.putLong("manifests_before", counts.before())
+                .putLong("manifests_after", counts.after()).putLong("manifests_replaced", counts.replaced())
+                .putLong("manifests_created", counts.created()));
+        return List.of(row.build());
     }
 
     // -- rollback_to_snapshot --------------------------------------------------

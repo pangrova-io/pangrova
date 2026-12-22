@@ -5,7 +5,7 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import io.grpc.Grpc;
 import io.grpc.ManagedChannel;
 import io.grpc.TlsChannelCredentials;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.ShuffleExecutionBinding;
 import org.pangrova.protocol.v2.ShufflePersistenceMode;

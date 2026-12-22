@@ -13,6 +13,7 @@
  */
 package org.pangrova.ai.worker.context;
 
+import org.pangrova.function.api.runtime.FunctionCallbackCosts;
 import org.pangrova.function.api.runtime.FunctionCallbackScope;
 
 import java.util.function.Supplier;
@@ -20,9 +21,26 @@ import java.util.function.Supplier;
 /** Binds the canonical Native callback authority for AI SQL function evaluation. */
 public final class WorkerAiCallbackScope implements FunctionCallbackScope {
 
+    private static final ThreadLocal<FunctionCallbackCosts> CURRENT = new ThreadLocal<>();
+
+    /** Captures the owner before dispatch to provider threads. */
+    public static FunctionCallbackCosts currentCosts() {
+        return CURRENT.get();
+    }
+
     @Override
-    public <T> T call(byte[] canonicalExecutionContext, Supplier<T> callback) {
-        return AiExecutionContext.callWith(
-                AiExecutionContext.fromCanonicalCallback(canonicalExecutionContext), callback);
+    public <T> T call(byte[] canonicalExecutionContext, FunctionCallbackCosts costs, Supplier<T> callback) {
+        var previous = CURRENT.get();
+        CURRENT.set(java.util.Objects.requireNonNull(costs));
+        try {
+            return AiExecutionContext.callWith(
+                    AiExecutionContext.fromCanonicalCallback(canonicalExecutionContext), callback);
+        } finally {
+            if (previous == null) {
+                CURRENT.remove();
+            } else {
+                CURRENT.set(previous);
+            }
+        }
     }
 }

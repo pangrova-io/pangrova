@@ -97,6 +97,29 @@ class AiEgressGovernanceTest {
     }
 
     @Test
+    void generatedReuseRequiresConsentAndAnImmutableDeterministicProvider() {
+        var properties = externalModel();
+        properties.put("models.vision.provider-revision-sha256", "a".repeat(64));
+        properties.put("models.vision.generated-embedding-reuse", "true");
+        assertThatThrownBy(() -> parseExternal(properties, true)).hasMessageContaining("deterministic embedding");
+        properties.put("models.vision.provider", "openai-compatible");
+        properties.put("models.vision.endpoint", "https://provider.example/v1/embeddings");
+        properties.put("models.vision.modalities", "TEXT");
+        properties.remove("models.vision.provider-revision-sha256");
+        assertThatThrownBy(() -> parse(properties)).hasMessageContaining("provider-revision-sha256");
+        properties.put("models.vision.provider-revision-sha256", "b".repeat(64));
+        var enabled = parse(properties);
+        properties.put("models.vision.generated-embedding-reuse", "yes");
+        assertThatThrownBy(() -> parse(properties)).hasMessageContaining("true or false");
+        properties.put("models.vision.generated-embedding-reuse", "false");
+        var disabled = parse(properties);
+        properties.remove("models.vision.generated-embedding-reuse");
+        assertThat(disabled).isEqualTo(parse(properties));
+        assertThat(org.pangrova.ai.api.model.AiModelIdentity.signatureSha256(enabled))
+                .isNotEqualTo(org.pangrova.ai.api.model.AiModelIdentity.signatureSha256(disabled));
+    }
+
+    @Test
     void externalRevisionIsCanonicalAndBindsDeploymentIdentity() {
         var properties = externalModel();
         properties.put("models.vision.provider-revision-sha256", "not-a-revision");

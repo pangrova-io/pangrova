@@ -23,8 +23,17 @@ public record PaimonFilesTableHandle(PaimonTableHandle baseTable, List<Manifest>
         public Manifest {
             context = Objects.requireNonNull(context, "context").toBuilder().build();
             if (uri == null || uri.isBlank() || length <= 0 || snapshotId <= 0
-                    || !Sha256Digests.isSha256Hex(sha256) || context.getFilesCount() == 0) {
+                    || !Sha256Digests.isSha256Hex(sha256)
+                    || (context.getFilesCount() == 0) != context.hasPartitionIndex()) {
                 throw new IllegalArgumentException("Paimon file manifest requires exact identity and selected files");
+            }
+            if (context.hasPartitionIndex()) {
+                var index = context.getPartitionIndex().getManifest();
+                if (!uri.equals(index.getUri()) || length != index.getLength()
+                        || !Sha256Digests.equalSha256(sha256,
+                                java.util.HexFormat.of().formatHex(index.getSha256().toByteArray()))) {
+                    throw new IllegalArgumentException("Paimon partition index differs from its selected manifest");
+                }
             }
         }
 
@@ -47,6 +56,10 @@ public record PaimonFilesTableHandle(PaimonTableHandle baseTable, List<Manifest>
         snapshot = Objects.requireNonNull(snapshot, "snapshot").toBuilder().build();
         if (snapshotId < 0 || (!sourceIdentity.isBlank() && tableUuid.isBlank())) {
             throw new IllegalArgumentException("Bound files relation requires its table incarnation");
+        }
+        if (manifests.stream().filter(item -> item.context().hasPartitionIndex()).count()
+                > (partitionEntries ? 1 : 0)) {
+            throw new IllegalArgumentException("Unexpected Paimon partition index selection");
         }
         if (sourceIdentity.isBlank() && !manifests.isEmpty()) {
             throw new IllegalArgumentException("An unbound files relation cannot carry sources");
@@ -71,11 +84,18 @@ public record PaimonFilesTableHandle(PaimonTableHandle baseTable, List<Manifest>
 
     /** Output schema of the selected manifest projection. */
     public List<ConnectorTableMetadata.Column> typedColumns() {
+        return projection(partitionEntries);
+    }
+
+    /** Common physical manifest projection for filesystem and accepted catalog selections. */
+    public static List<ConnectorTableMetadata.Column> projection(boolean partitionEntries) {
         if (partitionEntries) {
             return List.of(column("partition_identity", PangrovaType.VARBINARY),
                     column("partition_label", PangrovaType.VARCHAR),
                     column("record_count", PangrovaType.BIGINT), column("file_size_in_bytes", PangrovaType.BIGINT),
-                    column("creation_time", PangrovaType.TIMESTAMP), column("total_buckets", PangrovaType.INTEGER));
+                    column("creation_time", PangrovaType.TIMESTAMP), column("total_buckets", PangrovaType.INTEGER),
+                    column("data_file_count", PangrovaType.BIGINT),
+                    column("dv_cardinality", PangrovaType.BIGINT));
         }
         return PaimonTypeMapper.toPangrovaColumns(org.apache.paimon.table.system.FilesTable.TABLE_TYPE);
     }
