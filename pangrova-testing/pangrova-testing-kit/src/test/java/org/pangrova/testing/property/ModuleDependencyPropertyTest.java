@@ -171,8 +171,21 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void coreDomainsDoNotChooseInMemoryMetastoreBackends() {
+        Set<String> providers = Set.of("pangrova-metastore-coordination-memory", "pangrova-metastore-query-memory",
+                "pangrova-metastore-security-memory", "pangrova-metastore-streaming-memory",
+                "pangrova-metastore-table-memory");
+        assertThat(MODEL.policies().keySet()).as("Forbidden backends must be real reactor artifacts")
+                .containsAll(providers);
+        for (String core : List.of("pangrova-query", "pangrova-table", "pangrova-indexing-api", "pangrova-file",
+                "pangrova-security-api", "pangrova-security-access")) {
+            assertProductionClosureExcludes(core, providers);
+        }
+    }
+
+    @Test
     void queryProductionClosureExcludesBackendsAndProcessAssembly() {
-        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql", "pangrova-metastore-memory",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
                 "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
                 "pangrova-metastore-file-postgresql",
                 "pangrova-coordination-control", "pangrova-server-coordinator", "pangrova-worker", "pangrova-planner");
@@ -183,7 +196,7 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void tableProductionClosureExcludesBackendsAndProcessAssembly() {
-        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql", "pangrova-metastore-memory",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
                 "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
                 "pangrova-metastore-file-postgresql",
                 "pangrova-metastore-security-postgresql", "pangrova-metastore-security-memory",
@@ -212,7 +225,7 @@ class ModuleDependencyPropertyTest {
                 .containsEntry("pangrova-batch", "compile");
         assertThat(MODEL.pomDependencies("pangrova-indexing-lifecycle"))
                 .containsEntry("pangrova-types", "compile");
-        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql", "pangrova-metastore-memory",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
                 "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
                 "pangrova-metastore-file-postgresql",
                 "pangrova-coordination-control", "pangrova-server-coordinator", "pangrova-worker", "pangrova-planner", "pangrova-indexing-lifecycle", "pangrova-indexing-codec",
@@ -262,7 +275,7 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void fileProductionClosureExcludesBackendsAndProcessAssembly() {
-        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql", "pangrova-metastore-memory",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
                 "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
                 "pangrova-metastore-file-postgresql",
                 "pangrova-metastore-security-postgresql", "pangrova-metastore-security-memory",
@@ -276,7 +289,7 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void securityProductionClosureExcludesBackendsAndTestFixtures() {
-        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql", "pangrova-metastore-memory",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
                 "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
                 "pangrova-metastore-file-postgresql",
                 "pangrova-metastore-security-postgresql", "pangrova-metastore-security-memory",

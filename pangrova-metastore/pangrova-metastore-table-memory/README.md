@@ -10,5 +10,4 @@ creation identity and return the row established by the current operation.
 Maintenance defaults remain in Table Core, not in the persistence provider.
 
 Table Core consumes the contract; Metadata/Server assembly selects implementations.
-This artifact replaces the last production contents of the retired generic
-`pangrova-metastore-memory` artifact. Query and Coordination have separate providers.
+The other in-memory providers are independently selected in their respective domains.
