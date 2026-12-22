@@ -1,22 +1,26 @@
 ---
 title: "Overview"
-description: "Start using Pangrova, the open-source distributed SQL engine for open lakehouses. Find deployment, connectivity, storage, analytics, reference, and operations guides."
+description: "Explore Pangrova's open multimodal data foundation vision and start using the distributed SQL engine for open lakehouses."
 slug: /
 ---
 
 # Overview {#introduction}
 
-Pangrova is an **open-source distributed SQL engine for open lakehouses**. It
-queries existing Apache Iceberg and Apache Paimon tables and supports managed
-Lance datasets, subject to each connector's capabilities. Apache Calcite plans
-SQL; C++20 Workers execute vectorized fragments with Velox and exchange
-columnar data over Arrow Flight.
+Pangrova is building **The Open Multimodal Data Foundation for Analytics and AI**.
 
-Use Pangrova as the data and query foundation for analytics and multimodal
-applications. Application-specific model orchestration and training remain
-outside that foundation. See the [project positioning guide](getting-started/project-positioning.md)
-for use cases and current maturity, and the [product boundary](architecture/product-boundary.md)
-for storage ownership and external integration responsibilities.
+**Available today.** The open-source distributed SQL engine queries Apache
+Iceberg and Apache Paimon tables and supports managed Lance datasets, subject
+to each connector's capabilities. Apache Calcite plans SQL; C++20 Workers
+execute vectorized fragments with Velox and exchange columnar data over Arrow
+Flight.
+
+**What we're building.** We want teams to turn the same governed data into
+analytical insights, reproducible training datasets, and replayable episodes
+for robotics and autonomous driving. These are development goals, not a claim
+of end-to-end support. See the [project positioning guide](getting-started/project-positioning.md)
+and [roadmap](getting-started/roadmap.md). The
+[product boundary](architecture/product-boundary.md) explains storage ownership
+and why model orchestration and training execution remain external.
 
 ## Explore the documentation
 

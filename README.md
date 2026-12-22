@@ -73,8 +73,8 @@ and replay instructions.
 ## Architecture
 
 <p align="center">
-  <a href="website/static/img/architecture-overview.png">
-    <img src="website/static/img/architecture-overview.png" alt="Pangrova architecture: clients, Java Coordinator, native Workers, control state, and lakehouse storage" width="100%" />
+  <a href="website/static/img/architecture-overview.svg">
+    <img src="website/static/img/architecture-overview.svg" alt="Pangrova architecture: JDBC, REST, CLI and Python clients; the Coordinator, Metastore, native Workers and Arrow Flight; lakehouse storage and external training data consumption. Rust client planned." width="100%" />
   </a>
 </p>
 
