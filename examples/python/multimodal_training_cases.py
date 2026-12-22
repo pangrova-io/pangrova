@@ -15,6 +15,9 @@ import struct
 import wave
 
 from multimodal_document_video import prepare_page, prepare_video, verify_page, verify_video
+from multimodal_robotics_cases import (
+    prepare_kitti, prepare_mcap, prepare_nuscenes, verify_kitti, verify_mcap, verify_nuscenes,
+)
 from multimodal_scientific_imaging import (
     prepare_defect, prepare_dicom, prepare_satellite, verify_defect, verify_dicom, verify_satellite,
 )
@@ -144,6 +147,9 @@ CASES = {
     "defect": (prepare_defect, verify_defect),
     "satellite": (prepare_satellite, verify_satellite),
     "dicom": (prepare_dicom, verify_dicom),
+    "ros2-mcap": (prepare_mcap, verify_mcap),
+    "kitti": (prepare_kitti, verify_kitti),
+    "nuscenes": (prepare_nuscenes, verify_nuscenes),
 }
 
 

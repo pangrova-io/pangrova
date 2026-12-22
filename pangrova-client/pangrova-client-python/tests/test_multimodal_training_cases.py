@@ -94,6 +94,20 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
         self.roundtrip("dicom", {"dicom_instances": 1, "pixels": 6,
                                  "transfer_syntax": "Explicit VR Little Endian"})
 
+    @unittest.skipUnless(importlib.util.find_spec("mcap_ros2"), "external ROS case needs mcap-ros2-support")
+    def test_ros2_cdr_rgbd_joint_telemetry_with_distinct_clocks(self):
+        self.roundtrip("ros2-mcap", {"topics": 3, "messages": 9, "clock": "ros-header"})
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL") and importlib.util.find_spec("numpy"),
+                         "external KITTI case needs Pillow and NumPy")
+    def test_kitti_raw_projection_uses_original_calibration(self):
+        self.roundtrip("kitti", {"frames": 3, "projected_points": 3, "behind_camera": 3})
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "external nuScenes case needs Pillow")
+    def test_nuscenes_camera_lidar_annotations_and_sensor_clock(self):
+        self.roundtrip("nuscenes", {"scenes": 1, "camera_lidar_pairs": 1,
+                                    "labelled_objects": 1, "sensor_offset_us": 2500})
+
     def test_domain_failure_is_not_a_successful_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

@@ -373,6 +373,9 @@ Pillow 10.1 or newer, Poppler and Tesseract with English language data.
 For video, install FFmpeg with its built-in MPEG-4 encoder. Install tifffile
 and NumPy for satellite, and pydicom 3 and NumPy for DICOM. The synthetic
 fixtures do not require or qualify MVTec AD, EuroSAT or clinical data.
+For `ros2-mcap`, use the external `mcap-ros2-support` package. The driving
+cases use Pillow and, for KITTI matrix projection, NumPy. They are generated
+locally and do not assert real-dataset licensing or data coverage.
 
 | Case | Fixture | Independent replay check |
 | --- | --- | --- |
@@ -384,6 +387,9 @@ fixtures do not require or qualify MVTec AD, EuroSAT or clinical data.
 | `defect` | Synthetic defect PNG and a binary mask | Matched image/mask geometry and all 15 marked pixels |
 | `satellite` | Four-band uint16 GeoTIFF fixture | Band order, pixel values, scale/tie point and WGS 84 CRS |
 | `dicom` | Synthetic DICOM secondary capture | Explicit VR Little Endian, untouched pixel digest, decoded 16-bit values and no patient identifiers |
+| `ros2-mcap` | ROS 2 MCAP with RGB/depth images and joint state CDR | Nine decoded records, all required topic/tick pairs, distinct native event/publish/log clocks |
+| `kitti` | Three synthetic KITTI-raw-shaped frames with original calibration and binary XYZI | Left-camera projection matches three known pixel locations; rejects all three behind-camera points |
+| `nuscenes` | One synthetic nuScenes-shaped camera/LiDAR keyframe | Linked sample-data, pose and label tokens, exact 2.5 ms offset and known global annotation |
 
 The audio case is a synthetic tone, not a speech-recognition accuracy test.
 The OCR citation test does not claim RAG retrieval accuracy. Reuse the same
@@ -392,7 +398,7 @@ known constant-frame-rate fixture, not arbitrary media timestamp layouts.
 No training, model inference or rendering is executed on the storage cluster.
 
 ```bash
-CASE=text  # or image-text, audio, ocr, video, defect, satellite, dicom
+CASE=text  # or image-text, audio, ocr, video, defect, satellite, dicom, ros2-mcap, kitti, nuscenes
 PREFIX="${CASE}-$(python -c 'import uuid; print(uuid.uuid4().hex)')"
 python examples/python/multimodal_training_cases.py prepare "$CASE" \
   --directory "$CASE-input" --manifest "$CASE-manifest.json"
