@@ -15,7 +15,22 @@ import org.pangrova.parser.api.ast.type.DataTypeSpec;
  * Represents ALTER TABLE operations: ADD COLUMN, DROP COLUMN, RENAME COLUMN, CHANGE TYPE,
  * SET PARTITION SPEC.
  */
-public sealed interface AlterTableStatement extends Statement {
+public sealed interface AlterTableStatement extends Statement
+        permits AlterTableStatement.AddColumn,
+                AlterTableStatement.DropColumn,
+                AlterTableStatement.RenameTable,
+                AlterTableStatement.RenameColumn,
+                AlterTableStatement.ChangeColumnType,
+                AlterTableStatement.SetPartitionSpec,
+                AlterTableStatement.SetSortOrder,
+                AlterTableStatement.CreateBranch,
+                AlterTableStatement.DropBranch,
+                AlterTableStatement.CreateTag,
+                AlterTableStatement.DropTag,
+                AlterTableStatement.Adopt,
+                AlterTableStatement.Unlink,
+                AlterTableStatement.SetColumnTag,
+                AlterTableStatement.UnsetColumnTag {
 
     Identifier tableName();
 
