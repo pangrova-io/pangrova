@@ -763,9 +763,9 @@ public final class TrainingDatasetStatementService {
 
     boolean externalMediaEnabled() { return externalMediaProofs.isPresent(); }
 
-    org.pangrova.file.api.access.StageObjectRetention.JoinedWindow readExternalMedia(Key key, QuerySession caller,
+    List<DatasetExternalMediaWindowBatch.Part> readExternalMediaWindows(Key key, QuerySession caller,
             String manifestSha256, String mediaRootSha256, String memberId,
-            org.pangrova.file.api.access.StageObjectRetention.Window window, Runnable requireOwner) {
+            List<DatasetExternalMediaWindowBatch.Request> requests, Runnable requireOwner) {
         var authority = externalMediaAuthority(key, caller, manifestSha256);
         var declarations = authority.declaration().members();
         int index = 0;
@@ -773,8 +773,8 @@ public final class TrainingDatasetStatementService {
         if (index == declarations.size()) throw invalid("Media member is not in this Dataset version");
         int width = DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
         var selected = externalMediaPage(key, authority, index / width, mediaRootSha256);
-        return requireExternalMediaRole().read(caller.userIdentity(), key.id().tenantId(), declarations.get(index),
-                selected.members().get(index % width), selected.retainThrough(), window, () -> {
+        return requireExternalMediaRole().readBatch(caller.userIdentity(), key.id().tenantId(), declarations.get(index),
+                selected.members().get(index % width), selected.retainThrough(), requests, () -> {
                     requireOwner.run();
                     if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
                         throw invalid("Original external media authority changed before delivery");

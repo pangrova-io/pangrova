@@ -54,6 +54,28 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void batchMediaRequiresOneBoundedSameMemberAndRejectsForeignCoordinates() {
+        var mapper = JsonMapperFactory.create();
+        var request = mapper.createObjectNode().put("manifestSha256", "a".repeat(64))
+                .put("mediaRootSha256", "b".repeat(64)).put("memberId", "cam");
+        var windows = request.putArray("windows");
+        var original = windows.addObject().put("requestId", "frame-2").put("offset", 10L).put("length", 11);
+        var parsed = TrainingDatasetsResource.parseExternalMediaWindows(request);
+        assertThat(parsed.memberId()).isEqualTo("cam");
+        assertThat(parsed.windows()).singleElement().satisfies(window -> {
+            assertThat(window.requestId()).isEqualTo("frame-2");
+            assertThat(window.window().length()).isEqualTo(11);
+        });
+        windows.add(original.deepCopy());
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaWindows(request))
+                .hasMessageContaining("Duplicate");
+        windows.remove(1);
+        original.put("objectKey", "not-a-client-coordinate");
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaWindows(request))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void backgroundMergeRequiresOneExplicitBoundedKeyAndPreference() {
         assertThat(TrainingDatasetsResource.asynchronousMerge(null, null)).isFalse();
         assertThat(TrainingDatasetsResource.asynchronousMerge("respond-async", "unique-key")).isTrue();

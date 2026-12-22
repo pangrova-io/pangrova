@@ -165,6 +165,28 @@ data = read_external_media_window(
 )
 ```
 
+For multiple intervals of the **same** retained member, issue one bounded
+request instead of multiple round trips. Results follow request order, and no
+partial response is returned if an interval, original receipt, or current
+authorization fails. Only overlapping or consecutive intervals are combined;
+a batch never reads an unrequested gap, crosses a member, or changes original
+storage identity.
+
+```python
+from pangrova.dataset_external_media import ExternalMediaWindowRequest, read_external_media_windows
+
+member = next(item for item in retained.members if item.length >= 2)
+left, right = read_external_media_windows(
+    client, retained, member.member_id,
+    (ExternalMediaWindowRequest("left", member.offset, 1),
+     ExternalMediaWindowRequest("right", member.offset + 1, 1)),
+)
+```
+
+The API permits at most 32 intervals, 64 KiB per interval or coalesced Worker
+read, and 256 KiB of returned bytes (overlapping requests count separately).
+It does not expose provider paths or prefetch across members.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page

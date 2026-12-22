@@ -23,6 +23,7 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.coordinator.feature.DatasetExternalMediaWindowBatch;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
 import org.pangrova.file.api.access.StageObjectRetention;
 import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
@@ -656,6 +657,53 @@ public final class TrainingDatasetsResource {
         reads.readExternalMedia(key(caller, catalog, schema, name, version), selected.manifestSha256(),
                 selected.mediaRootSha256(), selected.memberId(), selected.window(), caller)
                 .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    /** Coalesces only overlapping or adjacent original ranges of the same protected Dataset member. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/windows")
+    public void externalMediaWindows(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var selected = parseExternalMediaWindows(request);
+        var caller = session(context);
+        reads.readExternalMediaWindows(key(caller, catalog, schema, name, version), selected.manifestSha256(),
+                selected.mediaRootSha256(), selected.memberId(), selected.windows(), caller)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    record ExternalMediaWindowsRequest(String manifestSha256, String mediaRootSha256, String memberId,
+            java.util.List<DatasetExternalMediaWindowBatch.Request> windows) {}
+
+    static ExternalMediaWindowsRequest parseExternalMediaWindows(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 4
+                || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").textValue())
+                || !request.path("mediaRootSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("mediaRootSha256").textValue())
+                || !request.path("memberId").isTextual()) {
+            throw new IllegalArgumentException("Invalid external Dataset media window batch");
+        }
+        var windows = request.path("windows");
+        if (!windows.isArray() || windows.isEmpty() || windows.size() > DatasetExternalMediaWindowBatch.MAX_WINDOWS) {
+            throw new IllegalArgumentException("Invalid external Dataset media window count");
+        }
+        var parsed = new java.util.ArrayList<DatasetExternalMediaWindowBatch.Request>();
+        windows.forEach(window -> parsed.add(parseExternalMediaBatchWindow(window)));
+        return new ExternalMediaWindowsRequest(request.path("manifestSha256").textValue(),
+                request.path("mediaRootSha256").textValue(), request.path("memberId").textValue(),
+                DatasetExternalMediaWindowBatch.validated(parsed));
+    }
+
+    private static DatasetExternalMediaWindowBatch.Request parseExternalMediaBatchWindow(JsonNode window) {
+        if (!window.isObject() || window.size() != 3 || !window.path("requestId").isTextual()
+                || !window.path("offset").isIntegralNumber() || !window.path("offset").canConvertToLong()
+                || !window.path("length").isIntegralNumber() || !window.path("length").canConvertToInt()) {
+            throw new IllegalArgumentException("Invalid external Dataset media batch window");
+        }
+        return new DatasetExternalMediaWindowBatch.Request(window.path("requestId").textValue(),
+                new StageObjectRetention.Window(window.path("offset").longValue(), window.path("length").intValue()));
     }
 
     private void requireExternalMedia() {

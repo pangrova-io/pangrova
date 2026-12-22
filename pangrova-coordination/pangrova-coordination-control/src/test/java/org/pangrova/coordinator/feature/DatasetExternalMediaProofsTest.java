@@ -137,6 +137,22 @@ class DatasetExternalMediaProofsTest {
             assertThat(checks.get()).isEqualTo(2);
             assertThat(observed.get()).isEqualTo(2);
 
+            var tail = new DatasetExternalMediaWindowBatch.Request("tail", new StageObjectRetention.Window(13, 2));
+            var head = new DatasetExternalMediaWindowBatch.Request("head", new StageObjectRetention.Window(12, 1));
+            var outside = new DatasetExternalMediaWindowBatch.Request(
+                    "outside", new StageObjectRetention.Window(9, 1));
+            assertThatThrownBy(() -> access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+                    List.of(head, outside), () -> {})).hasMessageContaining("admitted member interval");
+            assertThat(observed.get()).isEqualTo(2);
+            var batch = access.readBatch(CALLER, TENANT, declared, admitted, HORIZON,
+                    List.of(tail, head), () -> {});
+            assertThat(batch).extracting(DatasetExternalMediaWindowBatch.Part::requestId)
+                    .containsExactly("tail", "head");
+            assertThat(batch.get(0).data()).containsExactly((byte) 2, (byte) 3);
+            assertThat(batch.get(1).data()).containsExactly((byte) 1);
+            assertThat(batch.get(0).windowSha256()).isEqualTo(Sha256Digests.sha256Hex(new byte[] {2, 3}));
+            assertThat(observed.get()).isEqualTo(3);
+
             var secondClip = new DatasetExternalMediaManifest.DeclaredMember("next", declared.stageId(),
                     declared.stageRevision(), declared.profileName(), declared.profileIncarnation(),
                     declared.profileRevision(), declared.path(), object, declared.objectSha256(), 9, 2);

@@ -144,3 +144,71 @@ def read_external_media_window(
         return data
     except (Base64Error, ValueError, TypeError) as exc:
         raise ProtocolError("Worker media response differs from the authorized immutable window") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalMediaWindowRequest:
+    """A caller-local ID and an absolute interval within one retained member."""
+
+    request_id: str
+    offset: int
+    length: int
+
+    def __post_init__(self) -> None:
+        if (type(self.request_id) is not str or fullmatch("[a-zA-Z0-9_.-]{1,80}", self.request_id) is None
+                or type(self.offset) is not int or type(self.length) is not int
+                or not 1 <= self.length <= _MAX_BYTES or not 0 <= self.offset <= _LONG_MAX - self.length):
+            raise ValueError("Invalid retained media batch interval")
+
+
+def read_external_media_windows(
+    client: Client, manifest: ExternalMediaManifest, member_id: str,
+    windows: tuple[ExternalMediaWindowRequest, ...], *, timeout: float | None = None,
+) -> tuple[bytes, ...]:
+    """Read bounded intervals of the same immutable member, in request order and without partial results."""
+    if not isinstance(manifest, ExternalMediaManifest):
+        raise ValueError("An authorized retained Dataset media manifest is required")
+    member = next((item for item in manifest.members if item.member_id == member_id), None)
+    if type(windows) is not tuple or member is None or not 1 <= len(windows) <= 32:
+        raise ValueError("Invalid retained media member or batch count")
+    if (any(not isinstance(item, ExternalMediaWindowRequest)
+            or not member.offset <= item.offset <= member.offset + member.length - item.length for item in windows)
+            or len({item.request_id for item in windows}) != len(windows)
+            or sum(item.length for item in windows) > 256 * 1024):
+        raise ValueError("Retained media batch exceeds its authorized extent or reply budget")
+
+    dataset = manifest.dataset
+    identity = {"manifestSha256": dataset.manifest_sha256, "mediaRootSha256": manifest.media_root_sha256,
+                "memberId": member_id}
+    body = {**identity, "windows": [{"requestId": item.request_id, "offset": item.offset,
+                                    "length": item.length} for item in windows]}
+    encoded_sizes = [4 * ((item.length + 2) // 3) for item in windows]
+    deadline = _dataset_deadline(timeout)
+    _check_expiry(dataset.retention_until)
+    _, response = client._request_json("POST", _path(dataset) + "/windows", body=body,
+                                      timeout=_remaining_timeout(deadline),
+                                      response_limit=sum(encoded_sizes) + 256 * len(windows) + 4096)
+    _remaining_timeout(deadline)
+    _check_expiry(dataset.retention_until)
+
+    result = []
+    try:
+        if (type(response) is not dict or set(response) != set(identity) | {"windows"}
+                or any(response[key] != value for key, value in identity.items())
+                or type(response["windows"]) is not list or len(response["windows"]) != len(windows)):
+            raise ValueError
+        for part, request, encoded_size in zip(response["windows"], windows, encoded_sizes):
+            if (type(part) is not dict or set(part) != {"requestId", "offset", "length", "data", "windowSha256", "status"}
+                    or part["requestId"] != request.request_id or type(part["offset"]) is not int
+                    or part["offset"] != request.offset or type(part["length"]) is not int
+                    or part["length"] != request.length or part["status"] != "complete"
+                    or type(part["data"]) is not str
+                    or len(part["data"]) != encoded_size or not _digest(part["windowSha256"])):
+                raise ValueError
+            data = b64decode(part["data"], validate=True)
+            if len(data) != request.length or sha256(data).hexdigest() != part["windowSha256"]:
+                raise ValueError
+            result.append(data)
+    except (Base64Error, ValueError, TypeError) as exc:
+        raise ProtocolError("Worker media batch differs from the authorized immutable windows") from exc
+    return tuple(result)

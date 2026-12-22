@@ -7,7 +7,9 @@ import unittest
 
 from pangrova import Client, PangrovaError, ProtocolError
 from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
-from pangrova.dataset_external_media import discover_external_media, read_external_media_window
+from pangrova.dataset_external_media import (
+    ExternalMediaWindowRequest, discover_external_media, read_external_media_window, read_external_media_windows,
+)
 from test_client import CoordinatorFixture, coordinator
 
 
@@ -89,3 +91,31 @@ class DatasetExternalMediaTest(unittest.TestCase):
             with self.assertRaises(PangrovaError):
                 read_external_media_window(client, retained, "cam-1", offset=57, length=1)
         self.assertEqual(len(fixture.requests), 3)
+
+    def test_batch_one_post_order_integrity_and_no_partial_results(self):
+        fixture = CoordinatorFixture()
+        requested = (ExternalMediaWindowRequest("tail", 58, 2), ExternalMediaWindowRequest("head", 57, 1))
+        identity = {"manifestSha256": self.manifest, "mediaRootSha256": self.root, "memberId": "cam-1"}
+        parts = [{"requestId": item.request_id, "offset": item.offset, "length": item.length,
+                  "status": "complete", "data": b64encode(data).decode(),
+                  "windowSha256": sha256(data).hexdigest()} for item, data in zip(requested, (b"gb", b"r"))]
+        answers = iter((parts, list(reversed(parts)), [parts[0], {**parts[1], "windowSha256": "0" * 64}],
+                        [parts[0], {**parts[1], "status": "partial"}]))
+        fixture.override = lambda method, path, body: (
+            200, self.metadata() if method == "GET" else {**identity, "windows": next(answers)})
+        with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
+            retained = discover_external_media(client, self.snapshot())
+            self.assertEqual(read_external_media_windows(client, retained, "cam-1", requested), (b"gb", b"r"))
+            with self.assertRaisesRegex(ValueError, "authorized extent"):
+                read_external_media_windows(client, retained, "cam-1",
+                                            (*requested, ExternalMediaWindowRequest("poison", 54, 1)))
+            with self.assertRaisesRegex(ValueError, "authorized extent"):
+                read_external_media_windows(client, retained, "cam-1", (requested[0], requested[0]))
+            for _ in range(3):
+                with self.assertRaisesRegex(ProtocolError, "immutable windows"):
+                    read_external_media_windows(client, retained, "cam-1", requested)
+        self.assertEqual(len(fixture.requests), 5)
+        self.assertTrue(fixture.requests[1][1].endswith("/external-media/windows"))
+        self.assertEqual(fixture.requests[1][2]["Authorization"], "Bearer fixture")
+        self.assertEqual(fixture.requests[1][3], {**identity, "windows": [
+            {"requestId": "tail", "offset": 58, "length": 2}, {"requestId": "head", "offset": 57, "length": 1}]})

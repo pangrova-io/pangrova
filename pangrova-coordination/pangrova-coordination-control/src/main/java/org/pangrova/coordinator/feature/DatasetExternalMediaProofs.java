@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.api.access.FileAccessGrant;
 import org.pangrova.file.api.access.StageObjectRetention;
@@ -9,7 +10,9 @@ import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Objects;
 import java.util.function.BiFunction;
 
@@ -46,6 +49,28 @@ public final class DatasetExternalMediaProofs {
         fileAccess.requireCurrentRetentionStage(subject, tenant, stage);
         requireCurrent.run();
         return proof;
+    }
+
+    List<DatasetExternalMediaWindowBatch.Part> readBatch(UserIdentity subject, String tenant,
+            DatasetExternalMediaManifest.DeclaredMember declared, DatasetExternalMediaManifest.Member retained,
+            Instant horizon, List<DatasetExternalMediaWindowBatch.Request> requests, Runnable requireCurrent) {
+        var groups = DatasetExternalMediaWindowBatch.forMember(requests, retained.offset(), retained.length());
+        var parts = new HashMap<String, DatasetExternalMediaWindowBatch.Part>();
+        for (var group : groups) {
+            var joined = read(subject, tenant, declared, retained, horizon, group.window(), requireCurrent);
+            var originalBytes = joined.bytes();
+            for (var request : group.original()) {
+                var selected = request.window();
+                int relative = Math.toIntExact(selected.offset() - group.window().offset());
+                Objects.checkFromIndexSize(relative, selected.length(), originalBytes.length);
+                byte[] bytes = Arrays.copyOfRange(originalBytes, relative, relative + selected.length());
+                parts.put(request.requestId(), new DatasetExternalMediaWindowBatch.Part(request.requestId(),
+                        selected.offset(), selected.length(), bytes, Sha256Digests.sha256Hex(bytes), "complete"));
+            }
+        }
+        fileAccess.requireCurrentRetentionStage(subject, tenant, scope(declared));
+        requireCurrent.run();
+        return requests.stream().map(request -> Objects.requireNonNull(parts.get(request.requestId()))).toList();
     }
 
     void requireCurrentStages(UserIdentity subject, String tenant,
