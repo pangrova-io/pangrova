@@ -254,6 +254,22 @@ lineage contains no raw bytes, client correlation IDs, raw member names or
 storage coordinates. It records what was actually read, not other declared
 members or an uncompleted candidate.
 
+An external-media version can attach an immutable
+`external_media_derivation` recipe to its definition. It names a different
+already published original input in the same authenticated tenant by
+catalog/schema/Dataset, version, Dataset manifest SHA-256 and media root
+SHA-256. The recipe also fixes the processing program version/digest,
+parameter digest, optional model digest, output schema digest and the
+complete map of original output member IDs to expected SHA-256.
+
+Before publication, Pangrova authorizes the original input independently,
+rejects an output retention horizon beyond the input's, checks the original
+root, and compares the observed output schema and Worker-proved digests with
+the recipe. Inputs are checked again before the original publication commits.
+This records which program/version and inputs the submitter declares; it does
+not execute an external program, certify an external review, or automatically
+recompute or withdraw downstream products.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page

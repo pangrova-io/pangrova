@@ -676,10 +676,17 @@ public final class TrainingDatasetStatementService {
                 sourceReadIdentity), sourceReadIdentity, clock.instant());
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
         if (externalMedia.isPresent()) {
+            var recipe = TrainingDatasetDefinitionValidator.externalMediaDerivation(definition);
+            recipe.ifPresent(input -> requireDerivedMediaInput(key, session, definition.retentionUntil(), input));
             var proof = requireExternalMediaRole().prove(session.userIdentity(), key.id().tenantId(),
                     externalMedia.orElseThrow(), candidate.definitionSha256(),
                     version.definition().retentionUntil(), checkOwner);
             var decision = DatasetExternalMediaQualityPolicy.requirePublication(definition, proof);
+            String observedSchema = version.definition().outputSchemaSha256();
+            recipe.ifPresent(derived -> {
+                derived.requireOutput(observedSchema, proof);
+                requireDerivedMediaInput(key, session, definition.retentionUntil(), derived);
+            });
             requireSourceDeployment(version);
             validateRetainedSource(version);
             checkOwner.run();
@@ -687,6 +694,22 @@ public final class TrainingDatasetStatementService {
                     proof, decision, clock.instant());
         }
         return lifecycle.markSnapshotPublished(key, publicationIdentity, intent, clock.instant());
+    }
+
+    private void requireDerivedMediaInput(Key target, QuerySession session, Instant outputHorizon,
+            DatasetExternalMediaDerivation recipe) {
+        var input = recipe.original();
+        var inputKey = recipe.requireOriginalInput(target);
+        var original = externalMediaAuthority(inputKey, session, input.manifestSha256());
+        if (original.retainThrough().isBefore(outputHorizon)) {
+            throw invalid("Derived media retention cannot outlive its exact required original input");
+        }
+        externalMediaPage(inputKey, original, 0, input.mediaRootSha256());
+        requireExternalMediaRole().requireCurrentStages(session.userIdentity(), target.id().tenantId(),
+                original.declaration().members());
+        if (!original.equals(externalMediaAuthority(inputKey, session, input.manifestSha256()))) {
+            throw invalid("Derived media input authority changed during publication");
+        }
     }
 
     /** Authenticates only the original Dataset source owner and independently scoped logical media declaration. */

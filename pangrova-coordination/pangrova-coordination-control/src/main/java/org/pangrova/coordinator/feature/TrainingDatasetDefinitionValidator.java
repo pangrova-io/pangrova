@@ -39,6 +39,7 @@ final class TrainingDatasetDefinitionValidator {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final String EXTERNAL_MEDIA = "external_media";
     private static final String MEDIA_QUALITY = "external_media_quality";
+    private static final String MEDIA_DERIVATION = "external_media_derivation";
     private static final Set<String> DATASET_FIELDS = Set.of("source_snapshots", "source_query", "schema",
             "lineage", "retention_until_epoch_ms", "read_strategy");
 
@@ -193,8 +194,9 @@ final class TrainingDatasetDefinitionValidator {
             }
             boolean externalMedia = fields.remove(EXTERNAL_MEDIA);
             boolean mediaQuality = fields.remove(MEDIA_QUALITY);
-            if (mediaQuality && !externalMedia) {
-                throw invalid("Frozen-media quality requires an original retained external-media declaration");
+            boolean mediaDerivation = fields.remove(MEDIA_DERIVATION);
+            if ((mediaQuality || mediaDerivation) && !externalMedia) {
+                throw invalid("Media quality and derivation require an original retained external-media declaration");
             }
             boolean tensors = fields.remove(TrainingDatasetTensorLayout.FIELD);
             if (!DATASET_FIELDS.equals(fields)) {
@@ -212,6 +214,10 @@ final class TrainingDatasetDefinitionValidator {
                 if (mediaQuality) {
                     var policy = DatasetExternalMediaQualityPolicy.read(root.get(MEDIA_QUALITY), declaration);
                     mutable.set(MEDIA_QUALITY, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(policy)));
+                }
+                if (mediaDerivation) {
+                    var recipe = DatasetExternalMediaDerivation.read(root.get(MEDIA_DERIVATION), declaration);
+                    mutable.set(MEDIA_DERIVATION, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(recipe)));
                 }
             }
             if (selected.size() > 1 && strategy != TrainingDatasetReadStrategy.SNAPSHOT
@@ -251,6 +257,17 @@ final class TrainingDatasetDefinitionValidator {
                     .map(TrainingDatasetDefinitionValidator::readExternalMedia);
         } catch (JsonProcessingException failure) {
             throw invalid("Invalid immutable external-media definition");
+        }
+    }
+
+    static java.util.Optional<DatasetExternalMediaDerivation> externalMediaDerivation(Definition definition) {
+        try {
+            var node = STRICT.readTree(definition.canonicalJson()).get(MEDIA_DERIVATION);
+            return node == null ? java.util.Optional.empty()
+                    : java.util.Optional.of(DatasetExternalMediaDerivation.read(node, externalMedia(definition)
+                            .orElseThrow(() -> invalid("Media derivation lacks its original declaration"))));
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable external-media derivation");
         }
     }
 

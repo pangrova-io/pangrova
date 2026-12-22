@@ -180,6 +180,17 @@ class TrainingDatasetDefinitionValidatorTest {
         var last = roster.remove(1);
         roster.insert(0, last);
         assertThat(validator.validate(root.toString()).sha256()).isEqualTo(original.sha256());
+        var derivative = root.putObject("external_media_derivation");
+        derivative.putObject("original").put("catalog", "lake").put("schema", "training").put("dataset", "reviewed")
+                .put("version", 1).put("manifestSha256", "a".repeat(64)).put("mediaRootSha256", "b".repeat(64));
+        derivative.put("programVersion", "redaction-v3").put("programSha256", "c".repeat(64))
+                .put("parametersSha256", "d".repeat(64)).putNull("modelSha256").put("outputSchemaSha256", "e".repeat(64));
+        derivative.putObject("outputMembers").put("sample-a", "f".repeat(64)).put("sample-b", "f".repeat(64));
+        var derived = validator.validate(root.toString());
+        assertThat(derived.sha256()).isNotEqualTo(original.sha256());
+        assertThat(TrainingDatasetDefinitionValidator.externalMediaDerivation(derived).orElseThrow()
+                .original().dataset()).isEqualTo("reviewed");
+        assertThat(validator.validate(derived.canonicalJson())).isEqualTo(derived);
         ((com.fasterxml.jackson.databind.node.ObjectNode) roster.get(0)).put("length", 21);
         assertThatThrownBy(() -> validator.validate(root.toString())).hasMessageContaining("external-media");
     }
