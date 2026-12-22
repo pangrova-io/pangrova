@@ -127,7 +127,7 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setNull(int parameterIndex, int sqlType) throws SQLException {
-        JdbcTargetType.requireRenderable(null, sqlType);
+        JdbcTargetType.normalize(null, sqlType);
         declare(parameterIndex, sqlType, 0);
         bind(parameterIndex, null);
     }
@@ -199,16 +199,16 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType) throws SQLException {
-        JdbcTargetType.requireRenderable(x, targetSqlType);
+        Object normalized = JdbcTargetType.normalize(x, targetSqlType);
         declare(parameterIndex, targetSqlType, 0);
-        bind(parameterIndex, x);
+        bind(parameterIndex, normalized);
     }
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
-        JdbcTargetType.requireRenderable(x, targetSqlType);
+        Object normalized = JdbcTargetType.normalize(x, targetSqlType);
         declare(parameterIndex, targetSqlType, scaleOrLength);
-        bind(parameterIndex, x);
+        bind(parameterIndex, normalized);
     }
 
     @Override

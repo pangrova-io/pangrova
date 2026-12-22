@@ -85,6 +85,9 @@ final class JdbcParameterProjections {
      * @param declaredWidth the {@code scaleOrLength} the caller passed, or 0 when it declared none
      */
     static Projection project(Object bound, int declaredSqlType, int declaredWidth) throws SQLException {
+        if (bound instanceof JdbcTargetType.IntegerBinding integer) {
+            return describe(bound, integer.target().name());
+        }
         if (bound != null) {
             return ofValue(bound);
         }

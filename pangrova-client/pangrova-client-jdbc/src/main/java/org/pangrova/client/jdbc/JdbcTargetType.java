@@ -3,6 +3,7 @@ package org.pangrova.client.jdbc;
 import org.pangrova.transport.client.schema.CanonicalTypeDeclarations;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.JDBCType;
 import java.sql.SQLException;
 import java.sql.Time;
@@ -30,6 +31,72 @@ final class JdbcTargetType {
 
     private JdbcTargetType() {}
 
+    static Object normalize(Object value, int targetSqlType) throws SQLException {
+        IntegerTarget target = IntegerTarget.forJdbcType(targetSqlType);
+        if (value == null || target == null) {
+            requireRenderable(value, targetSqlType);
+            return value;
+        }
+        Class<?> type = value.getClass();
+        try {
+            long exact;
+            if (type == Byte.class || type == Short.class || type == Integer.class || type == Long.class) {
+                exact = ((Number) value).longValue();
+            } else if (type == BigInteger.class) {
+                exact = ((BigInteger) value).longValueExact();
+            } else if (type == BigDecimal.class) {
+                exact = ((BigDecimal) value).longValueExact();
+            } else if (type == Double.class || type == Float.class) {
+                double number = ((Number) value).doubleValue();
+                if (!Double.isFinite(number)) {
+                    throw new ArithmeticException("Non-finite value");
+                }
+                // Use the exact binary value, not the shortest round-tripping decimal string.
+                exact = new BigDecimal(number).longValueExact();
+            } else {
+                throw new SQLException("Cannot bind " + target.name() + " from " + type.getName()
+                        + "; expected a supported numeric class", "07006");
+            }
+            if (exact < target.minimum || exact > target.maximum) {
+                throw new ArithmeticException("Value outside target integer range");
+            }
+            return new IntegerBinding(target, exact);
+        } catch (ArithmeticException invalid) {
+            throw new SQLException("Cannot represent value exactly as " + target.name(), "22003", invalid);
+        }
+    }
+
+    enum IntegerTarget {
+        TINYINT(Byte.MIN_VALUE, Byte.MAX_VALUE),
+        SMALLINT(Short.MIN_VALUE, Short.MAX_VALUE),
+        INTEGER(Integer.MIN_VALUE, Integer.MAX_VALUE),
+        BIGINT(Long.MIN_VALUE, Long.MAX_VALUE);
+
+        private final long minimum;
+        private final long maximum;
+
+        IntegerTarget(long minimum, long maximum) {
+            this.minimum = minimum;
+            this.maximum = maximum;
+        }
+
+        private static IntegerTarget forJdbcType(int type) {
+            return switch (type) {
+                case Types.TINYINT -> TINYINT;
+                case Types.SMALLINT -> SMALLINT;
+                case Types.INTEGER -> INTEGER;
+                case Types.BIGINT -> BIGINT;
+                default -> null;
+            };
+        }
+    }
+
+    record IntegerBinding(IntegerTarget target, long value) {
+        String render() {
+            return "CAST(" + value + " AS " + target.name() + ")";
+        }
+    }
+
     /**
      * Rejects a bound value that cannot render as the SQL type its caller declared.
      *
@@ -39,17 +106,13 @@ final class JdbcTargetType {
      * @throws SQLException when the value cannot render as the declared SQL type
      * @throws java.sql.SQLFeatureNotSupportedException for SQL types this driver cannot bind
      */
-    static void requireRenderable(Object value, int targetSqlType) throws SQLException {
+    private static void requireRenderable(Object value, int targetSqlType) throws SQLException {
         if (value == null || targetSqlType == 0 || targetSqlType == Types.OTHER
                 || targetSqlType == Types.JAVA_OBJECT) {
             return;
         }
         switch (targetSqlType) {
             case Types.BIT, Types.BOOLEAN -> require(value, value instanceof Boolean, targetSqlType, "Boolean");
-            case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT -> {
-                require(value, value instanceof Number, targetSqlType, "Number");
-                requireIntegeral((Number) value, targetSqlType);
-            }
             // Types.REAL is this engine's 32-bit FLOAT and Types.FLOAT is double precision, so the two
             // admit different widths; treating them alike would report one code as two domains.
             case Types.REAL -> require(value, value instanceof Float, targetSqlType, "Float");
@@ -83,14 +146,6 @@ final class JdbcTargetType {
         if (!matches) {
             throw new SQLException("Cannot bind " + name(targetSqlType) + " from "
                     + value.getClass().getName() + "; expected " + expected, "07006");
-        }
-    }
-
-    private static void requireIntegeral(Number value, int targetSqlType) throws SQLException {
-        var exact = new BigDecimal(value.toString()).stripTrailingZeros();
-        if (exact.scale() > 0) {
-            throw new SQLException("Cannot bind " + name(targetSqlType) + " from the fractional value "
-                    + exact, "22003");
         }
     }
 

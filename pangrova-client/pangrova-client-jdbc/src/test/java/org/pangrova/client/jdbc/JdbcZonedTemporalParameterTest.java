@@ -74,14 +74,14 @@ class JdbcZonedTemporalParameterTest {
     @ValueSource(ints = {Types.DATE, Types.TIME, Types.TIMESTAMP, Types.VARCHAR, Types.INTEGER, Types.BINARY})
     void declaredTargetTypeMustMatchTheBoundValue(int targetSqlType) {
         OffsetDateTime value = OffsetDateTime.parse("2024-01-15T10:30:00+08:00");
-        assertThatThrownBy(() -> JdbcTargetType.requireRenderable(value, targetSqlType))
+        assertThatThrownBy(() -> JdbcTargetType.normalize(value, targetSqlType))
                 .isInstanceOf(java.sql.SQLException.class)
                 .hasMessageContaining("Cannot bind");
     }
 
     @Test
     void zonedValueSatisfiesItsOwnDeclaredType() throws Exception {
-        JdbcTargetType.requireRenderable(OffsetDateTime.parse("2024-01-15T10:30:00+08:00"),
+        JdbcTargetType.normalize(OffsetDateTime.parse("2024-01-15T10:30:00+08:00"),
                 Types.TIMESTAMP_WITH_TIMEZONE);
     }
 
@@ -90,40 +90,40 @@ class JdbcZonedTemporalParameterTest {
             Types.VARCHAR, Types.INTEGER, Types.BIGINT, Types.DECIMAL, Types.BOOLEAN, Types.BINARY,
             Types.ARRAY, Types.OTHER, Types.JAVA_OBJECT, Types.SQLXML, Types.STRUCT})
     void nullIsAcceptedForEveryDeclaredType(int targetSqlType) throws Exception {
-        JdbcTargetType.requireRenderable(null, targetSqlType);
+        JdbcTargetType.normalize(null, targetSqlType);
     }
 
     @Test
     void declaredTypesAcceptTheirMatchingJavaValues() throws Exception {
-        JdbcTargetType.requireRenderable(LocalDate.of(2024, 1, 15), Types.DATE);
-        JdbcTargetType.requireRenderable(java.sql.Date.valueOf("2024-01-15"), Types.DATE);
-        JdbcTargetType.requireRenderable(LocalTime.of(10, 30), Types.TIME);
-        JdbcTargetType.requireRenderable(LocalDateTime.of(2024, 1, 15, 10, 30), Types.TIMESTAMP);
-        JdbcTargetType.requireRenderable(Instant.now(), Types.TIMESTAMP_WITH_TIMEZONE);
-        JdbcTargetType.requireRenderable("text", Types.VARCHAR);
-        JdbcTargetType.requireRenderable(7L, Types.BIGINT);
-        JdbcTargetType.requireRenderable(new BigDecimal("1.25"), Types.DECIMAL);
-        JdbcTargetType.requireRenderable(Boolean.TRUE, Types.BOOLEAN);
-        JdbcTargetType.requireRenderable(new byte[]{1}, Types.VARBINARY);
-        JdbcTargetType.requireRenderable(java.util.UUID.randomUUID(), Types.OTHER);
+        JdbcTargetType.normalize(LocalDate.of(2024, 1, 15), Types.DATE);
+        JdbcTargetType.normalize(java.sql.Date.valueOf("2024-01-15"), Types.DATE);
+        JdbcTargetType.normalize(LocalTime.of(10, 30), Types.TIME);
+        JdbcTargetType.normalize(LocalDateTime.of(2024, 1, 15, 10, 30), Types.TIMESTAMP);
+        JdbcTargetType.normalize(Instant.now(), Types.TIMESTAMP_WITH_TIMEZONE);
+        JdbcTargetType.normalize("text", Types.VARCHAR);
+        JdbcTargetType.normalize(7L, Types.BIGINT);
+        JdbcTargetType.normalize(new BigDecimal("1.25"), Types.DECIMAL);
+        JdbcTargetType.normalize(Boolean.TRUE, Types.BOOLEAN);
+        JdbcTargetType.normalize(new byte[]{1}, Types.VARBINARY);
+        JdbcTargetType.normalize(java.util.UUID.randomUUID(), Types.OTHER);
     }
 
     @Test
     void fractionalValueCannotBindAnIntegerColumn() {
-        assertThatThrownBy(() -> JdbcTargetType.requireRenderable(1.5, Types.INTEGER))
+        assertThatThrownBy(() -> JdbcTargetType.normalize(1.5, Types.INTEGER))
                 .isInstanceOf(java.sql.SQLException.class)
-                .hasMessageContaining("fractional value");
-        assertThatThrownBy(() -> JdbcTargetType.requireRenderable("2024-01-15", Types.DATE))
+                .hasMessageContaining("exactly as INTEGER");
+        assertThatThrownBy(() -> JdbcTargetType.normalize("2024-01-15", Types.DATE))
                 .isInstanceOf(java.sql.SQLException.class)
                 .hasMessageContaining("expected LocalDate or java.sql.Date");
     }
 
     @Test
     void unsupportedSqlTypesFailInsteadOfRenderingToString() {
-        assertThatThrownBy(() -> JdbcTargetType.requireRenderable(new Object(), Types.STRUCT))
+        assertThatThrownBy(() -> JdbcTargetType.normalize(new Object(), Types.STRUCT))
                 .isInstanceOf(java.sql.SQLFeatureNotSupportedException.class)
                 .hasMessageContaining("Unsupported target SQL type");
-        assertThatThrownBy(() -> JdbcTargetType.requireRenderable("<x/>", Types.SQLXML))
+        assertThatThrownBy(() -> JdbcTargetType.normalize("<x/>", Types.SQLXML))
                 .isInstanceOf(java.sql.SQLFeatureNotSupportedException.class)
                 .hasMessageContaining("SQLXML");
     }

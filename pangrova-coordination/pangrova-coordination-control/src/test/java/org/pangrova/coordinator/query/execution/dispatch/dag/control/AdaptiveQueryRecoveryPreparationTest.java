@@ -34,6 +34,32 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AdaptiveQueryRecoveryPreparationTest {
     @Test
+    void frozenRecoveryDiscardsAnOversizedWholeCohortButKeepsTheExactLimit() throws Exception {
+        int limit = org.pangrova.persistence.query.api.state.QueryStateJournal.MAX_TASK_ISSUANCE_BATCH;
+        assertThat(layoutWithOneAdjacentMerge(limit + 1).consumers()).hasSize(limit);
+        assertThat(layoutWithOneAdjacentMerge(limit + 2)).isEqualTo(ShuffleInputLayout.DEFAULT);
+    }
+
+    private static ShuffleInputLayout layoutWithOneAdjacentMerge(int width) throws Exception {
+        var graph = UnissuedAdaptiveQuerySuffixTest.groupedQuery(width);
+        var edge = graph.transfers().stream().filter(transfer -> transfer.partitionCount() == width)
+                .findFirst().orElseThrow();
+        var suffix = UnissuedAdaptiveQuerySuffix.select(graph, java.util.Set.of(edge.upstreamStageId()));
+        var policy = AdaptiveQueryConfig.ENABLED;
+        String digest = "a".repeat(64);
+        var partitions = new java.util.HashMap<Integer, ShuffleCommitReceipt.Partition>();
+        for (int id = 0; id < width; id++) {
+            long bytes = id < 2 ? 1 : policy.targetPartitionBytes();
+            partitions.put(id, new ShuffleCommitReceipt.Partition(0, bytes, 1, digest));
+        }
+        var publication = new org.pangrova.shuffle.api.ShufflePublication("test", edge.upstreamStageId(), 1,
+                "original");
+        var receipt = new ShuffleCommitReceipt(publication, 1, digest, partitions);
+        return org.pangrova.coordinator.query.execution.dispatch.shuffle.AdaptiveShuffleInputs.proposeFromFrozen(
+                suffix.compute(), Map.of(edge.exchangeId(), receipt), policy);
+    }
+
+    @Test
     void opensOnlyTheOriginalPublishedPredecessorAfterCheckingTheExactSuffixAndOwner() throws Exception {
         var graph = UnissuedAdaptiveQuerySuffixTest.groupedQuery();
         var retry = UnissuedQueryResultFrontierTest.admission();

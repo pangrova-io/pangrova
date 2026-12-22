@@ -77,6 +77,9 @@ final class SqlParameterSubstitutor {
     }
 
     private static String toTypedLiteral(Object value) throws SQLException {
+        if (value instanceof JdbcTargetType.IntegerBinding integer) {
+            return integer.render();
+        }
         if (value instanceof JdbcArrayParameter array) {
             return array.render(SqlParameterSubstitutor::toLiteral);
         }

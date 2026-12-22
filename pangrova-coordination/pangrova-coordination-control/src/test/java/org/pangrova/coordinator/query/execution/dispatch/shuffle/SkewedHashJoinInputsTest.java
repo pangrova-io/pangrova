@@ -44,6 +44,20 @@ class SkewedHashJoinInputsTest {
                 .singleElement().satisfies(consumer -> assertThat(consumer.ranges()).isEmpty());
     }
 
+    @Test
+    void durableBudgetCanSelectTheNextUsefulCertifiedSplitRatherThanDroppingAllSkewHandling() {
+        var left = receipt(List.of(small(), certified(32, 80), small(), certified(12, 64), small()));
+        var right = receipt(List.of(small(), small(), small(), small(), small()));
+        var layout = SkewedHashJoinInputs.select(INNER, left, right, CoalesceResult.NO_OP,
+                AdaptiveQueryConfig.ENABLED, 16);
+        assertThat(layout.consumers()).hasSize(16);
+        assertThat(layout.consumers().stream().filter(consumer -> !consumer.ranges().isEmpty()))
+                .hasSize(12).allSatisfy(consumer -> {
+                    assertThat(consumer.partitions().startInclusive()).isEqualTo(3);
+                    assertThat(consumer.ranges()).containsOnlyKeys("left");
+                });
+    }
+
     private static ShuffleCommitReceipt receipt(List<Partition> partitions) {
         var byId = new HashMap<Integer, Partition>();
         for (int id = 0; id < partitions.size(); id++) {

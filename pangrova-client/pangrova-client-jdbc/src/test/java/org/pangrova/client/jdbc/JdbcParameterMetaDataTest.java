@@ -303,4 +303,47 @@ class JdbcParameterMetaDataTest {
                 .build();
         return new PangrovaConnection(restClient, null);
     }
+    @Test
+    void typedIntegerNormalizesExactValuesAndRejectsOverflowBeforeReplacingPreviousBinding() throws SQLException {
+        try (var statement = prepare("SELECT ?")) {
+            for (boolean scaled : List.of(false, true)) {
+                bindInteger(statement, 2.0d, Types.INTEGER, scaled);
+                assertThat(statement.getParameterMetaData().getParameterType(1)).isEqualTo(Types.INTEGER);
+                assertThat(statement.substituteParameters()).isEqualTo("SELECT CAST(2 AS INTEGER)");
+
+                bindInteger(statement, 127, Types.TINYINT, scaled);
+                assertThat(statement.getParameterMetaData().getParameterType(1)).isEqualTo(Types.TINYINT);
+                assertThat(statement.substituteParameters()).isEqualTo("SELECT CAST(127 AS TINYINT)");
+                for (Number invalid : List.of(128, -129, 1.5, Double.NaN, Double.POSITIVE_INFINITY,
+                        Float.NEGATIVE_INFINITY)) {
+                    assertThatThrownBy(() -> bindInteger(statement, invalid, Types.TINYINT, scaled))
+                            .isInstanceOfSatisfying(SQLException.class,
+                                    e -> assertThat(e.getSQLState()).isEqualTo("22003"));
+                }
+                assertThat(statement.substituteParameters()).isEqualTo("SELECT CAST(127 AS TINYINT)");
+
+                bindInteger(statement, new BigDecimal("-32768.0"), Types.SMALLINT, scaled);
+                assertThat(statement.substituteParameters()).isEqualTo("SELECT CAST(-32768 AS SMALLINT)");
+                bindInteger(statement, Math.nextDown(0x1.0p63), Types.BIGINT, scaled);
+                assertThat(statement.substituteParameters()).isEqualTo("SELECT CAST(9223372036854774784 AS BIGINT)");
+                assertThatThrownBy(() -> bindInteger(statement, 0x1.0p63, Types.BIGINT, scaled))
+                        .isInstanceOfSatisfying(SQLException.class,
+                                e -> assertThat(e.getSQLState()).isEqualTo("22003"));
+                statement.setObject(1, 127);
+                assertThat(statement.substituteParameters()).isEqualTo("SELECT 127");
+                bindInteger(statement, null, Types.TINYINT, scaled);
+                assertThat(statement.getParameterMetaData().getParameterType(1)).isEqualTo(Types.TINYINT);
+                assertThat(statement.substituteParameters()).isEqualTo("SELECT NULL");
+            }
+        }
+    }
+
+    private static void bindInteger(PangrovaPreparedStatement statement, Number value, int type, boolean scaled)
+            throws SQLException {
+        if (scaled) {
+            statement.setObject(1, value, type, 0);
+        } else {
+            statement.setObject(1, value, type);
+        }
+    }
 }

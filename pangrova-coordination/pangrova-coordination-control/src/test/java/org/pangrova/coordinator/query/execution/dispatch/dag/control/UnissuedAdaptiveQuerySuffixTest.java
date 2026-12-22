@@ -45,6 +45,10 @@ class UnissuedAdaptiveQuerySuffixTest {
     }
 
     static AuthorizedStageGraph groupedQuery() throws Exception {
+        return groupedQuery(4);
+    }
+
+    static AuthorizedStageGraph groupedQuery(int width) throws Exception {
         var compiler = new SqlCompiler();
         var compiled = compiler.compileForPolicyApplication("SELECT id FROM (VALUES (1), (2)) AS v(id)");
         var values = compiled.plan();
@@ -52,7 +56,7 @@ class UnissuedAdaptiveQuerySuffixTest {
         var input = new PangrovaExchange(values.getCluster(), values.getTraitSet().replace(hash), values, hash);
         var group = LogicalAggregate.create(input, List.of(), ImmutableBitSet.of(0), null, List.of());
         var purpose = StageTerminalPurpose.QUERY_RESULT;
-        var graph = new PlanResult(group, List.of("id")).toPlannedQuery().fragment(4);
+        var graph = new PlanResult(group, List.of("id")).toPlannedQuery().fragment(width);
         return AuthorizedStageGraph.compile(graph, compiler, List.of("id"), purpose);
     }
 }

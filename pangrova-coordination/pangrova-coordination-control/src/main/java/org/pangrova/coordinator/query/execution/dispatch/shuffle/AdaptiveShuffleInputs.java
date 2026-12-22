@@ -5,6 +5,7 @@ import org.pangrova.coordinator.query.stage.Stage;
 import org.pangrova.coordinator.query.stage.StageDAG;
 import org.pangrova.coordinator.query.stage.StageEdge;
 import org.pangrova.coordinator.query.stage.ShuffleInputLayout;
+import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.planner.adaptivequery.AdaptiveQueryConfig;
 import org.pangrova.planner.adaptivequery.PartitionCoalescer;
 import org.pangrova.planner.analysis.AuthorizedStageGraph.SerializedStage;
@@ -92,7 +93,7 @@ public final class AdaptiveShuffleInputs {
                 ? frozenJoinProof(persisted.stage().coalescibleHashInputs(),
                         persisted.stage().splittableHashInputs(), receipts)
                 : stagePlan.requireLiveFragment().alignedHashJoin(exchanges, partitions).orElse(null);
-        return alignedLayout(proof, receipts, partitions, config);
+        return alignedLayout(proof, receipts, partitions, config, Integer.MAX_VALUE);
     }
 
     /** Proposes only a physical layout from previously verified immutable inputs; cannot issue or reserve tasks. */
@@ -105,11 +106,13 @@ public final class AdaptiveShuffleInputs {
             return ShuffleInputLayout.DEFAULT;
         }
         if (originalInputs.size() == 1) {
-            return ShuffleInputLayout.coalesced(
+            var coalesced = ShuffleInputLayout.coalesced(
                     coalesceSingle(originalInputs.values().iterator().next(), partitions, config));
+            return coalesced.consumers().size() <= QueryStateJournal.MAX_TASK_ISSUANCE_BATCH
+                    ? coalesced : ShuffleInputLayout.DEFAULT;
         }
         return alignedLayout(frozenJoinProof(true, compute.splittableHashInputs(), originalInputs),
-                originalInputs, partitions, config);
+                originalInputs, partitions, config, QueryStateJournal.MAX_TASK_ISSUANCE_BATCH);
     }
 
     private static AlignedHashJoin frozenJoinProof(boolean coalescible, List<String> split,
@@ -126,14 +129,14 @@ public final class AdaptiveShuffleInputs {
     }
 
     private static ShuffleInputLayout alignedLayout(AlignedHashJoin proof, Map<String, ShuffleCommitReceipt> inputs,
-            int partitions, AdaptiveQueryConfig config) {
+            int partitions, AdaptiveQueryConfig config, int maxConsumers) {
         if (proof == null) return ShuffleInputLayout.DEFAULT;
         var left = inputs.get(proof.leftExchangeId());
         var right = inputs.get(proof.rightExchangeId());
         if (left == null || right == null) return ShuffleInputLayout.DEFAULT;
         var coalesced = COALESCER.evaluateAligned(List.of(left, right), partitions, config,
                 CanonicalTaskRequests.MAX_EXTERNAL_PARTITIONS_PER_INPUT);
-        return SkewedHashJoinInputs.select(proof, left, right, coalesced, config);
+        return SkewedHashJoinInputs.select(proof, left, right, coalesced, config, maxConsumers);
     }
 
     private static boolean isSafeSingle(Stage stage, StageEdge edge) {

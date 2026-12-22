@@ -26,6 +26,13 @@ final class SkewedHashJoinInputs {
 
     static ShuffleInputLayout select(AlignedHashJoin join, ShuffleCommitReceipt left, ShuffleCommitReceipt right,
             CoalesceResult coalesced, AdaptiveQueryConfig config) {
+        return select(join, left, right, coalesced, config, Integer.MAX_VALUE);
+    }
+
+    static ShuffleInputLayout select(AlignedHashJoin join, ShuffleCommitReceipt left, ShuffleCommitReceipt right,
+            CoalesceResult coalesced, AdaptiveQueryConfig config, int maxConsumers) {
+        var groups = groups(left, right, coalesced);
+        if (groups.size() > maxConsumers) return ShuffleInputLayout.DEFAULT;
         long leftThreshold = threshold(left, join.splitLeft(), config);
         long rightThreshold = threshold(right, join.splitRight(), config);
         if (leftThreshold == Long.MAX_VALUE && rightThreshold == Long.MAX_VALUE) {
@@ -34,8 +41,8 @@ final class SkewedHashJoinInputs {
         int originalCount = left.partitions().size();
         // Allow one maximally split bucket even in a narrow stage. In a wide stage
         // limit additional tasks to the original cohort size.
-        int extraTasks = Math.max(originalCount, MAX_TASKS_PER_BUCKET - 1);
-        var groups = groups(left, right, coalesced);
+        int extraTasks = Math.min(maxConsumers - groups.size(),
+                Math.max(originalCount, MAX_TASKS_PER_BUCKET - 1));
         var hot = new ArrayList<Bucket>();
         for (var group : groups) {
             if (group.partitionCount() != 1) continue;
