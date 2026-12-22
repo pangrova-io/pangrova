@@ -446,6 +446,32 @@ do not overlap. Re-run after any sample, calibration, label or policy change.
 This is the external operator's small exact preflight. It is not server-side
 approval, an authenticated quality decision or approximate duplicate detection.
 
+## Plan exact incremental derivations
+
+The application can plan reuse before recomputing slices, labels or feature
+artifacts. Prepare three private JSON maps, each keyed by a stable source or
+derivation ID:
+
+- Sources record exact `snapshot`, `calibration`, `label`, `grant_policy` and
+  `bytes_sha256`. Resolve and check current use permissions outside this planner.
+- Jobs record `producer_version`, `recipe_sha256`, `output_schema_sha256`, and
+  `inputs` as a map of named roles to source or upstream job IDs.
+- Previous receipts record `transcript_sha256`, `output_sha256` and Boolean
+  `verified`. Start with an empty map for a new candidate.
+
+```bash
+python examples/python/multimodal_derivation_plan.py \
+  --sources sources.json --jobs jobs.json --verified-outputs original-receipts.json
+```
+
+The deterministic result puts recomputation after its upstream inputs. When
+a calibration, label, policy or recipe changes, matching downstream outputs
+are not reused until those dependency versions have been verified. An
+unrelated unchanged artifact keeps its previous verified identity. Jobs
+reported as removed are references to inspect, not delete orders. This
+planner does not authenticate reviews, grant access, run derivations or
+publish a release.
+
 ## Compare temporal alignment with an independent oracle
 
 For an opt-in qualification, export the immutable reference and observation
