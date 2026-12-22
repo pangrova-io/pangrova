@@ -60,7 +60,7 @@ final class JdbcTargetType {
             if (exact < target.minimum || exact > target.maximum) {
                 throw new ArithmeticException("Value outside target integer range");
             }
-            return new IntegerBinding(target, exact);
+            return new JdbcIntegerLiteral(target, exact);
         } catch (ArithmeticException invalid) {
             throw new SQLException("Cannot represent value exactly as " + target.name(), "22003", invalid);
         }
@@ -91,7 +91,7 @@ final class JdbcTargetType {
         }
     }
 
-    record IntegerBinding(IntegerTarget target, long value) {
+    record JdbcIntegerLiteral(IntegerTarget target, long value) {
         String render() {
             return "CAST(" + value + " AS " + target.name() + ")";
         }
