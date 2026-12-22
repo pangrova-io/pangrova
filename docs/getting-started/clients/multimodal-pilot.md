@@ -336,9 +336,29 @@ automatically retry or replace a prior upload; use the exact receipt and
 prefix pre-check is not atomic create-if-absent. These are individually
 observed current objects, not a transaction or globally immutable corpus.
 
+Reopen the same report from a new process into a new directory under a
+private single-writer parent, for example before decoding a corpus into a
+training format:
+
+```bash
+python examples/python/multimodal_corpus.py \
+  --catalog lake --schema media --stage landing \
+  --prefix corpus-new-unique-id --report /private/corpus-report.json \
+  --worker-origin https://worker.example.test:8081 \
+  --restore-to /private/corpus-replayed
+```
+
+The restore validates the full member list before any Worker request. Each
+object uses the saved version and ETag with fresh authorization. The target
+directory appears only after every member passes its byte count and checksum;
+an overwritten object fails without re-resolving the latest version. Treat
+the restored files as an input to independent format-specific tooling; this
+command does not create a Dataset or imply historical media retention.
+
 The repository test executes this exact example against a local TLS,
 file-backed FILE protocol fixture with real PNG, PDF, WAV and UTF-8 media,
-multipart receipts, conditional range reads and paginated listing. That test
+multipart receipts, conditional range reads, paginated listing and replay
+from fresh client processes after upload. That test
 does not qualify a deployed S3/OSS backend or a managed import. The following
 managed Stage import and SQL steps require the independently deployed cluster
 and Arrow extra, and the existing strict live acceptance gate remains separate.
