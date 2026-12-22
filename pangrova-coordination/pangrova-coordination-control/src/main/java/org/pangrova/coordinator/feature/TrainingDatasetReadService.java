@@ -1033,8 +1033,9 @@ public final class TrainingDatasetReadService {
                     var selected = statements.externalMediaDescription(key, session, manifestSha256, page,
                             expectedMediaRoot);
                     return new ExternalMediaMetadata(manifestSha256, selected.rootSha256(),
-                            selected.ordinal(), selected.nextPage(), selected.members().stream().map(member -> new ExternalMediaMember(
-                                    member.memberId(), member.offset(), member.length(), member.objectSha256()))
+                            selected.ordinal(), selected.nextPage(), selected.members().stream()
+                                    .map(member -> new ExternalMediaMember(member.memberId(), member.offset(),
+                                            member.length(), member.objectSha256()))
                                     .toList());
                 });
     }

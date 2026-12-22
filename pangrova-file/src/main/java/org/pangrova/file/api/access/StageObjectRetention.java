@@ -22,11 +22,13 @@ public final class StageObjectRetention {
     public record Challenge(ExactObjectRevision revision, String contentSha256, long retainThroughEpochMillis) {
         public static final long MAX_OBJECT_BYTES = 32L * 1024 * 1024;
 
+        private static final long MAX_RETAIN_THROUGH_EPOCH_MILLIS = 253_402_300_799_999L;
+
         public Challenge {
             Objects.requireNonNull(revision);
             Sha256Digests.requireSha256(contentSha256, "Stage object checksum");
             if (revision.sizeBytes() > MAX_OBJECT_BYTES || retainThroughEpochMillis <= 0
-                    || retainThroughEpochMillis > 253_402_300_799_999L) {
+                    || retainThroughEpochMillis > MAX_RETAIN_THROUGH_EPOCH_MILLIS) {
                 throw new IllegalArgumentException("Invalid bounded external Stage retention challenge");
             }
         }
@@ -70,6 +72,7 @@ public final class StageObjectRetention {
             return bytes.clone();
         }
 
+        /** Requires this exact immutable response to match the admitted challenge and window. */
         public JoinedWindow require(Challenge original, Window selected) {
             if (!challenge.equals(original) || !window.equals(selected)) {
                 throw new IllegalArgumentException("Worker response differs from the admitted Stage media window");
@@ -94,6 +97,7 @@ public final class StageObjectRetention {
             }
         }
 
+        /** Selects only the public routing options that form the storage fence. */
         public static StorageFence from(StorageProfile profile) {
             var routes = new java.util.TreeMap<String, String>();
             KEYS.forEach(key -> {
@@ -112,6 +116,7 @@ public final class StageObjectRetention {
             }
         }
 
+        /** Requires positive evidence for the exact independently admitted revision. */
         public Proof require(Challenge expected) {
             if (!challenge.equals(expected)) {
                 throw new IllegalArgumentException("Retention receipt differs from the admitted Stage object");

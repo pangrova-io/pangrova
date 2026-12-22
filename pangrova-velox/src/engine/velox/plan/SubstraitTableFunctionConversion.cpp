@@ -5,6 +5,7 @@
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "engine/velox/plan/CanonicalOrdinalIdentity.h"
 #include "engine/velox/plan/TableFunctionNode.h"
+#include "engine/velox/plan/TemporalMatchOperator.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 #include "engine/velox/runtime/TableFunctionRegistry.h"
 
@@ -17,10 +18,46 @@ std::shared_ptr<const facebook::velox::core::PlanNode>
 VeloxPlanConverter::convertExtensionMultiRel(
     const substrait::ExtensionMultiRel& relation,
     const std::vector<split::SplitConfig>& splits) {
-  (void)relation;
-  (void)splits;
-  throw std::runtime_error(
-      "GENERATE_SERIES accepts at most one relational input");
+  protocol::v2::RelationDetailEnvelope envelope;
+  if (!relation.detail().UnpackTo(&envelope) || envelope.schema_version() != 1 ||
+      !envelope.has_temporal_match() || relation.inputs_size() != 2 || relation.common().has_emit()) {
+    throw std::runtime_error("Unsupported multi-input Native extension relation");
+  }
+  // The canonical shape visitor has checked this typed relation and its input
+  // ordinals before conversion. Preserve both sides' exact physical values.
+  auto reference = convertRel(relation.inputs(0), splits);
+  auto observations = convertRel(relation.inputs(1), splits);
+  const size_t leftWidth = reference->outputType()->size();
+  const size_t width = leftWidth + observations->outputType()->size();
+  std::vector<std::string> names;
+  std::vector<TypePtr> types;
+  names.reserve(width + 1);
+  types.reserve(width);
+  for (size_t ordinal = 0; ordinal < width; ++ordinal) {
+    names.push_back(physicalFieldAlias(ordinal));
+    types.push_back(ordinal < leftWidth ? reference->outputType()->childAt(ordinal)
+                                        : observations->outputType()->childAt(ordinal - leftWidth));
+  }
+  auto output = ROW(names, types);
+  names.push_back(physicalFieldAlias(width));
+  auto tag = [&](const core::PlanNodePtr& input, bool observation) {
+    std::vector<core::TypedExprPtr> values;
+    values.reserve(width + 1);
+    for (size_t ordinal = 0; ordinal < width; ++ordinal) {
+      const auto& type = types[ordinal];
+      if ((ordinal >= leftWidth) != observation) {
+        values.push_back(std::make_shared<core::ConstantTypedExpr>(type, variant::null(type->kind())));
+        continue;
+      }
+      const auto sourceOrdinal = observation ? ordinal - leftWidth : ordinal;
+      values.push_back(std::make_shared<core::FieldAccessTypedExpr>(type, input->outputType()->nameOf(sourceOrdinal)));
+    }
+    values.push_back(std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), variant(observation)));
+    return std::make_shared<core::ProjectNode>(nextNodeId(), names, std::move(values), input);
+  };
+  auto gathered = core::LocalPartitionNode::gather(nextNodeId(), {tag(reference, false), tag(observations, true)});
+  return std::make_shared<TemporalMatchNode>(nextNodeId(), envelope.temporal_match(), leftWidth,
+      std::move(output), std::move(gathered));
 }
 
 std::shared_ptr<const facebook::velox::core::PlanNode>

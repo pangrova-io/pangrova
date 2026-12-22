@@ -167,9 +167,10 @@ public final class PangrovaPlanner {
         dynamicTablePlanningSupport.logCteMaterializationHints(rewrittenSql);
         SqlNode sqlNode = parse(rewrittenSql);
         SqlValidator validator = buildValidator();
+        var temporal = TemporalMatchPlanning.capture(sqlNode);
         SqlNode validated = validate(validator, sqlNode);
         RelOptCluster cluster = buildCluster();
-        RelNode relNode = convert(validator, cluster, validated);
+        RelNode relNode = convert(validator, cluster, validated, temporal);
 
         // Pin metadata versions for all catalogs referenced in the query
         Map<String, Long> pinnedVersions = pinMetadataVersions(relNode);
@@ -219,8 +220,9 @@ public final class PangrovaPlanner {
     private PlanResult bindForPolicyApplication(SqlNode sqlNode,
             Map<QualifiedTableName, QualifiedTableName> physicalToLogical) {
         SqlValidator validator = buildValidator();
+        var temporal = TemporalMatchPlanning.capture(sqlNode);
         SqlNode validated = validate(validator, sqlNode);
-        RelNode relation = convert(validator, buildCluster(), validated);
+        RelNode relation = convert(validator, buildCluster(), validated, temporal);
         Map<String, Long> pinnedVersions = pinMetadataVersions(relation);
         verifyMetadataVersions(pinnedVersions);
         return new PlanResult(relation, relation.getRowType().getFieldNames(), physicalToLogical);
@@ -264,8 +266,10 @@ public final class PangrovaPlanner {
             org.apache.calcite.plan.RelOptCluster cluster, String sql) {
         String rewrittenSql = dynamicTablePlanningSupport.rewriteIfWired(sql).sql();
         SqlValidator validator = buildValidator();
-        SqlNode validated = validate(validator, parse(rewrittenSql));
-        return optimizationRunner.optimize(convert(validator, cluster, validated));
+        SqlNode sqlNode = parse(rewrittenSql);
+        var temporal = TemporalMatchPlanning.capture(sqlNode);
+        SqlNode validated = validate(validator, sqlNode);
+        return optimizationRunner.optimize(convert(validator, cluster, validated, temporal));
     }
 
     /** Resolves a physical generation table through the query's catalog reader. */
@@ -320,9 +324,10 @@ public final class PangrovaPlanner {
         var rewrite = dynamicTablePlanningSupport.rewriteAstIfWired(stmt);
         SqlNode sqlNode = parserFactory.convertAstToSqlNode(rewrite.statement());
         SqlValidator validator = buildValidator();
+        var temporal = TemporalMatchPlanning.capture(sqlNode);
         SqlNode validated = validate(validator, sqlNode);
         RelOptCluster cluster = buildCluster();
-        RelNode relNode = convert(validator, cluster, validated);
+        RelNode relNode = convert(validator, cluster, validated, temporal);
         Map<String, Long> pinnedVersions = pinMetadataVersions(relNode);
         List<String> preOptColumnNames = List.copyOf(relNode.getRowType().getFieldNames());
         if (containsMutation(relNode)) {
@@ -447,13 +452,14 @@ public final class PangrovaPlanner {
         }
     }
 
-    private RelNode convert(SqlValidator validator, RelOptCluster cluster, SqlNode validated) {
+    private RelNode convert(SqlValidator validator, RelOptCluster cluster, SqlNode validated,
+            java.util.Optional<org.pangrova.planner.sqlnode.ExplicitTemporalJoin.Arguments> temporal) {
         try {
             SqlToRelConverter converter = new SqlToRelConverter(
                     new PlannerViewExpander(parserFactory, catalogReader, cluster, operatorTable),
                     validator, catalogReader, cluster,
                     StandardConvertletTable.INSTANCE,
-                    PlannerViewExpander.converterConfig()) {
+                    PlannerViewExpander.converterConfig(validated, temporal.isPresent())) {
                 @Override
                 protected RelNode convertColumnList(SqlInsert call, RelNode source) {
                     var mapped = super.convertColumnList(call, source);
@@ -473,6 +479,7 @@ public final class PangrovaPlanner {
             var root = converter.convertQuery(validated, false, true);
             // Calcite keeps ORDER BY expressions in the relational output until RelRoot projects visible fields.
             RelNode rel = SqlKind.QUERY.contains(root.kind) ? root.project() : root.rel;
+            rel = TemporalMatchPlanning.bind(rel, temporal);
             rel = PlannerDecorrelator.safeDecorrelate(rel);
             rel = SubqueryRelationalExpansion.expand(rel);
             rel = DerivedQueryExpansion.expand(rel, parserFactory, catalogReader, operatorTable);

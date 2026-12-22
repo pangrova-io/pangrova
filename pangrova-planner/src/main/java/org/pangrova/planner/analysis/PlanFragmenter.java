@@ -40,6 +40,7 @@ import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalCorrelate;
 import org.apache.calcite.rel.logical.LogicalFilter;
+import org.apache.calcite.rel.logical.LogicalAsofJoin;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.pangrova.planner.extension.GenerateSeriesRelDetail;
@@ -336,6 +337,13 @@ final class PlanFragmenter {
                 if (changed) {
                     node = node.copy(node.getTraitSet(), inputs);
                 }
+            }
+            if (node instanceof LogicalAsofJoin join) {
+                return join.copy(join.getTraitSet(), List.of(
+                        hasOnlyLocalSourceLeaves(join.getLeft()) ? join.getLeft()
+                                : enforceDistribution(join.getLeft(), PangrovaDistribution.SINGLETON),
+                        hasOnlyLocalSourceLeaves(join.getRight()) ? join.getRight()
+                                : enforceDistribution(join.getRight(), PangrovaDistribution.SINGLETON)));
             }
             if (!supportsBroadcastExchange && node instanceof PangrovaBroadcastJoin join) {
                 var build = exchangeBoundary(join.getRight());
@@ -688,7 +696,7 @@ final class PlanFragmenter {
             // A splitless local source is replicated verbatim by every task.
             // Keep VALUES and Native GENERATE_SERIES on exactly one producer;
             // an override must not multiply rows or provider calls.
-            if (containsDirectLocalSourceLeaf(root)) {
+            if (containsDirectLocalSourceLeaf(root) || stageContainsTemporalMatch(root)) {
                 return SINGLE_PARALLELISM;
             }
             // A join can run in parallel only when each input has a proven
@@ -714,6 +722,12 @@ final class PlanFragmenter {
                     .mapToInt(boundary -> computeDynamicParallelism(boundary.input()))
                     .max()
                     .orElseGet(() -> computeDynamicParallelism(root));
+        }
+
+        private static boolean stageContainsTemporalMatch(RelNode node) {
+            if (exchangeBoundary(node) != null) return false;
+            return node instanceof LogicalAsofJoin
+                    || node.getInputs().stream().anyMatch(FragmentContext::stageContainsTemporalMatch);
         }
 
         private static boolean hasOnlyLocalSourceLeaves(RelNode node) {

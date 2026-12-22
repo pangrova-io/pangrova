@@ -154,23 +154,24 @@ final class JdbcDatasetExternalMediaRoots {
                 var copy = declaration.managedPublications().get(member.memberId());
                 if (copy == null) continue;
                 var revision = member.object();
-                query.setString(1, key.id().tenantId());
-                query.setString(2, source[0]);
-                query.setString(3, source[1]);
-                query.setString(4, source[2]);
-                query.setString(5, accepted.uuid());
-                query.setLong(6, Long.parseLong(accepted.snapshot()));
-                query.setString(7, accepted.location());
-                query.setString(8, owner.indexId());
-                query.setInt(9, owner.generation());
-                query.setString(10, owner.attemptId());
-                query.setObject(11, copy);
-                query.setString(12, revision.provider().name());
-                query.setString(13, revision.scopeSha256());
-                query.setString(14, revision.objectKey());
-                query.setString(15, revision.versionId());
-                query.setLong(16, revision.sizeBytes());
-                query.setString(17, member.objectSha256());
+                int parameter = 1;
+                query.setString(parameter++, key.id().tenantId());
+                query.setString(parameter++, source[0]);
+                query.setString(parameter++, source[1]);
+                query.setString(parameter++, source[2]);
+                query.setString(parameter++, accepted.uuid());
+                query.setLong(parameter++, Long.parseLong(accepted.snapshot()));
+                query.setString(parameter++, accepted.location());
+                query.setString(parameter++, owner.indexId());
+                query.setInt(parameter++, owner.generation());
+                query.setString(parameter++, owner.attemptId());
+                query.setObject(parameter++, copy);
+                query.setString(parameter++, revision.provider().name());
+                query.setString(parameter++, revision.scopeSha256());
+                query.setString(parameter++, revision.objectKey());
+                query.setString(parameter++, revision.versionId());
+                query.setLong(parameter++, revision.sizeBytes());
+                query.setString(parameter, member.objectSha256());
                 try (var rows = query.executeQuery()) {
                     if (!rows.next()) {
                         throw new IllegalStateException(

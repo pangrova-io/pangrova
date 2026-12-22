@@ -3,6 +3,7 @@ package org.pangrova.planner.optimization;
 import org.apache.calcite.plan.hep.HepPlanner;
 import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.rel.RelNode;
+import org.pangrova.planner.analysis.TemporalMatchPlanning;
 import org.pangrova.planner.type.PlannerConstantExecutor;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.planner.api.exception.PlannerException;
@@ -20,6 +21,9 @@ public final class HepOptimizationPass implements OptimizationPass {
 
     @Override
     public RelNode optimize(RelNode relNode, OptimizationContext context) {
+        // Calcite generic join rewrites may rebuild ASOF without its separate
+        // match condition. Preserve the validated temporal relation unchanged.
+        if (TemporalMatchPlanning.containsMatch(relNode)) return relNode;
         final RelNode result;
         try {
             HepPlanner planner = new HepPlanner(hepProgram);

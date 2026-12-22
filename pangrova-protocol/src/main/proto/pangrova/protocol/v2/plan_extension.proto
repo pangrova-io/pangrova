@@ -196,6 +196,32 @@ message RetainedBlobReadDetail {
   substrait.NamedStruct output_schema = 8;
 }
 
+// Exact signed-BIGINT nanosecond alignment; all fields refer to direct input ordinals.
+enum TemporalMatchMode {
+  TEMPORAL_MATCH_MODE_UNSPECIFIED = 0;
+  TEMPORAL_MATCH_MODE_AT_OR_BEFORE = 1;
+  TEMPORAL_MATCH_MODE_NEAREST = 2;
+}
+
+message TemporalMatchKey {
+  optional uint32 reference_ordinal = 1;
+  optional uint32 observation_ordinal = 2;
+}
+
+message TemporalMatchDetail {
+  string plan_node_id = 1;
+  repeated TemporalMatchKey group_keys = 2;
+  optional uint32 reference_time_ordinal = 3;
+  optional uint32 observation_time_ordinal = 4;
+  optional uint32 observation_sequence_ordinal = 5;
+  optional uint32 observation_id_ordinal = 6;
+  TemporalMatchMode mode = 7;
+  optional uint64 tolerance_ns = 8;
+  bool left_outer = 9;
+  uint64 max_input_rows = 10;
+  uint64 max_input_bytes = 11;
+}
+
 message RelationDetailEnvelope {
   uint32 schema_version = 1;
   oneof detail {
@@ -210,5 +236,6 @@ message RelationDetailEnvelope {
     EnforceSingleRowDetail enforce_single_row = 18;
     TrainingReadDetail training_read = 19;
     RetainedBlobReadDetail retained_blob_read = 20;
+    TemporalMatchDetail temporal_match = 21;
   }
 }

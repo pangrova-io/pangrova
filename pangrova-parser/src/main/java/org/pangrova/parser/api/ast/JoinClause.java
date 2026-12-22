@@ -12,10 +12,27 @@ public record JoinClause(
         SqlJoinType joinType,
         TableRef right,
         Optional<Expression> condition,
-        List<String> usingColumns) {
+        List<String> usingColumns,
+        Optional<TemporalMatch> temporalMatch) {
 
     public JoinClause {
         usingColumns = List.copyOf(usingColumns);
+        if (temporalMatch.isPresent() && (condition.isEmpty() || !usingColumns.isEmpty()
+                || (joinType != SqlJoinType.INNER && joinType != SqlJoinType.LEFT))) {
+            throw new IllegalArgumentException("Temporal match requires explicit ASOF grouping keys");
+        }
+    }
+
+    public JoinClause(SqlJoinType joinType, TableRef right, Optional<Expression> condition, List<String> usingColumns) {
+        this(joinType, right, condition, usingColumns, Optional.empty());
+    }
+
+    /** Explicit temporal arguments; the ON expression still owns partition equality. */
+    public record TemporalMatch(Expression matchTime, Identifier observationSequence, Identifier observationId,
+            long toleranceNs, boolean nearest) {
+        public TemporalMatch {
+            if (toleranceNs < 0) throw new IllegalArgumentException("ASOF tolerance must be nonnegative");
+        }
     }
 
     /** Creates a JOIN with ON condition. */

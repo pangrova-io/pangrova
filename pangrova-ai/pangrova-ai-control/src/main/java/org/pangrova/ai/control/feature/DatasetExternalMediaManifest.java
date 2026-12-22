@@ -66,8 +66,10 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
     public record DeclaredMember(String memberId, UUID stageId, Instant stageRevision, String profileName,
             UUID profileIncarnation, long profileRevision, String path, ExactObjectRevision object,
             String objectSha256, long offset, long length) {
+        private static final int MAX_PROFILE_NAME_LENGTH = 255;
+
         public DeclaredMember {
-            Member.requireText(profileName, 255);
+            Member.requireText(profileName, MAX_PROFILE_NAME_LENGTH);
             Member.requireText(memberId, 128);
             Member.requireText(path, 1024);
             Objects.requireNonNull(stageId);
@@ -86,6 +88,7 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
                     object, objectSha256);
         }
 
+        /** Binds independently verified provider evidence to this exact declared object. */
         public Member prove(ExactObjectRevision observed, String digest, Instant retainedUntil) {
             if (!object.equals(observed) || !Sha256Digests.equalSha256(objectSha256, digest)) {
                 throw new IllegalArgumentException("Worker retention proof differs from the frozen media declaration");
@@ -135,12 +138,16 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
         public static Declaration readExact(String input) {
             var tree = CanonicalJsonMapper.readExactValueUnchecked(input, ObjectNode.class);
             var managed = tree.get("managedPublications");
-            if (managed == null) tree.putObject("managedPublications");
-            else if (!managed.isObject()) throw new IllegalArgumentException("Invalid managed media publication map");
+            if (managed == null) {
+                tree.putObject("managedPublications");
+            } else if (!managed.isObject()) {
+                throw new IllegalArgumentException("Invalid managed media publication map");
+            }
             return CanonicalJsonMapper.readExactValueUnchecked(
                     CanonicalJsonMapper.writeValueAsStringUnchecked(tree), Declaration.class);
         }
 
+        /** Verifies every retained proof against its original, unchanged Stage declaration. */
         public void require(DatasetExternalMediaManifest observed) {
             if (observed.members().size() != members.size()) {
                 throw new IllegalArgumentException("External media proof does not cover the declared members");

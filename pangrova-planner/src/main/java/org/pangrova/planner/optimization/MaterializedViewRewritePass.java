@@ -1,6 +1,7 @@
 package org.pangrova.planner.optimization;
 
 import org.apache.calcite.rel.RelNode;
+import org.pangrova.planner.analysis.TemporalMatchPlanning;
 import org.pangrova.planner.mv.CalciteMaterializedViewRewriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,6 +26,10 @@ public final class MaterializedViewRewritePass {
      * unproven substitution.
      */
     public RelNode tryMaterializedViewRewrite(RelNode relNode) {
+        if (TemporalMatchPlanning.containsMatch(relNode)) {
+            lastDecision = org.pangrova.planner.mv.MaterializedViewRewriteDecision.skipped("temporal-match");
+            return relNode;
+        }
         if (materializedViewRewriter == null) {
             lastDecision = org.pangrova.planner.mv.MaterializedViewRewriteDecision.disabled();
             return relNode;

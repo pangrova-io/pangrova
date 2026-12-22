@@ -64,6 +64,38 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PlanFragmenterTest {
 
     @Test
+    void temporalMatchGathersBothOriginalInputsIntoOneOwnerRegardlessOfParallelismOverride() {
+        var schema = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
+        schema.add("frames", new org.apache.calcite.schema.impl.AbstractTable() {
+            @Override
+            public RelDataType getRowType(RelDataTypeFactory types) {
+                return types.builder().add("episode", SqlTypeName.BIGINT).add("event_ns", SqlTypeName.BIGINT).build();
+            }
+        });
+        schema.add("observations", new org.apache.calcite.schema.impl.AbstractTable() {
+            @Override
+            public RelDataType getRowType(RelDataTypeFactory types) {
+                return types.builder().add("episode", SqlTypeName.BIGINT).add("event_ns", SqlTypeName.BIGINT)
+                        .add("seq", SqlTypeName.BIGINT).add("obs_id", SqlTypeName.BIGINT).build();
+            }
+        });
+        var plan = new PangrovaPlanner(schema).plan("""
+                SELECT r.event_ns, o.obs_id FROM frames r LEFT ASOF JOIN observations o
+                MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode = o.episode
+                TOLERANCE_NS 5 TIE_BREAK BY (o.seq, o.obs_id) MODE NEAREST
+                """).plan();
+        var fragmented = PlanFragmenter.fragment(plan, 8);
+        var transfers = fragmented.transfers();
+        assertThat(transfers).hasSize(2).allSatisfy(transfer ->
+                assertThat(transfer.shuffleType()).isEqualTo(ShuffleType.SINGLETON));
+        assertThat(transfers.stream().map(StageTransfer::upstreamStageId).distinct()).hasSize(2);
+        int owner = transfers.get(0).downstreamStageId();
+        assertThat(transfers).allSatisfy(transfer -> assertThat(transfer.downstreamStageId()).isEqualTo(owner));
+        assertThat(fragmented.stages()).filteredOn(stage -> stage.stageId() == owner)
+                .singleElement().satisfies(stage -> assertThat(stage.parallelism()).isOne());
+    }
+
+    @Test
     void splitlessSeriesRunsOnceDespiteParallelismOverride() {
         var plan = new PangrovaPlanner().plan(
                 "SELECT n FROM GENERATE_SERIES(1, 100) AS s(n)").plan();

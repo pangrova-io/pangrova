@@ -41,6 +41,7 @@ final class SubstraitExtensionShape {
                 // and private Dataset lease independently qualify the route.
                 yield TrainingReadContract.validateQualifiedCandidate(envelope.getTrainingRead());
             }
+            case TEMPORAL_MATCH -> TemporalMatchContract.describe(relation, inputs, envelope.getTemporalMatch());
             case ARTIFACT_BUILD -> SubstraitRelationShapes.concatenate(List.of());
             case ENFORCE_SINGLE_ROW -> enforceSingleRow(
                     relation, inputs, envelope.getEnforceSingleRow().getInputOrdinal());

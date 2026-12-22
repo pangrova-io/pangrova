@@ -26,6 +26,7 @@ import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
 import org.apache.calcite.rel.RelNode;
+import org.pangrova.planner.analysis.TemporalMatchPlanning;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.logical.LogicalJoin;
@@ -50,6 +51,7 @@ public final class CascadesCboPass implements OptimizationPass {
 
     @Override
     public RelNode optimize(RelNode relNode, OptimizationContext context) {
+        if (TemporalMatchPlanning.containsMatch(relNode)) return relNode;
         CboConfig cboConfig = context.cboConfig();
         int joinCount = countJoins(relNode);
         try {
@@ -71,7 +73,7 @@ public final class CascadesCboPass implements OptimizationPass {
 
     @Override
     public boolean isApplicable(RelNode relNode, OptimizationContext context) {
-        return context.cboConfig().enabled()
+        return context.cboConfig().enabled() && !TemporalMatchPlanning.containsMatch(relNode)
                 && countJoins(relNode) >= 2;
     }
 

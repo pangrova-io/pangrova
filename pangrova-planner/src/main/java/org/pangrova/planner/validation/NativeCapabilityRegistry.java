@@ -156,6 +156,7 @@ public final class NativeCapabilityRegistry {
                 "ExchangeRel",
                 "ExtensionLeafRel",
                 "ExtensionSingleRel",
+                "ExtensionMultiRel",
                 "SortRel",
                 "FetchRel",
                 "ConsistentPartitionWindowRel",

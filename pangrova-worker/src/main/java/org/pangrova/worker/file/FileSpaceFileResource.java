@@ -154,7 +154,8 @@ public final class FileSpaceFileResource implements AutoCloseable {
             }
             try (var reservation = reads.reserve()) {
                 var retained = store.requireImmutableRetentionThrough(target, revision,
-                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()), retentionBudget(deadline));
+                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()),
+                        retentionBudget(deadline));
                 require(checked, "retention_proof");
                 verifyRetentionContent(store, target, challenge, reservation, deadline);
                 require(checked, "retention_proof");
@@ -207,7 +208,8 @@ public final class FileSpaceFileResource implements AutoCloseable {
             }
             try (var reservation = reads.reserve()) {
                 var retention = store.requireImmutableRetentionThrough(target, revision,
-                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()), retentionBudget(deadline));
+                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()),
+                        retentionBudget(deadline));
                 if (retention.isBefore(java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()))) {
                     throw new IllegalStateException("Original Stage media retention is unavailable");
                 }

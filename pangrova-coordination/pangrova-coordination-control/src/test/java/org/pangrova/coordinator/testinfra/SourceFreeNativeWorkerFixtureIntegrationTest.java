@@ -126,6 +126,50 @@ class SourceFreeNativeWorkerFixtureIntegrationTest {
     }
 
     @Test
+    void nativeAsOfMatchesOnlyTheSelectedGroupAndUsesPastForEqualDistanceAtSignedBoundary() throws Exception {
+        String sql = """
+                SELECT r.ref_id, o.obs_id FROM (VALUES
+                    (CAST(1 AS BIGINT), CAST(7 AS BIGINT), CAST(100 AS BIGINT)),
+                    (CAST(2 AS BIGINT), CAST(9 AS BIGINT), CAST(9223372036854775805 AS BIGINT)),
+                    (CAST(3 AS BIGINT), CAST(8 AS BIGINT), CAST(100 AS BIGINT)),
+                    (CAST(4 AS BIGINT), CAST(10 AS BIGINT), CAST(100 AS BIGINT)),
+                    (CAST(5 AS BIGINT), CAST(NULL AS BIGINT), CAST(100 AS BIGINT))
+                ) AS r(ref_id, episode, frame_ns)
+                LEFT ASOF JOIN (VALUES
+                    (CAST(9 AS BIGINT), CAST(9223372036854775807 AS BIGINT), CAST(1 AS BIGINT), CAST(42 AS BIGINT)),
+                    (CAST(7 AS BIGINT), CAST(105 AS BIGINT), CAST(1 AS BIGINT), CAST(13 AS BIGINT)),
+                    (CAST(9 AS BIGINT), CAST(9223372036854775803 AS BIGINT), CAST(2 AS BIGINT), CAST(41 AS BIGINT)),
+                    (CAST(10 AS BIGINT), CAST(102 AS BIGINT), CAST(1 AS BIGINT), CAST(51 AS BIGINT)),
+                    (CAST(7 AS BIGINT), CAST(95 AS BIGINT), CAST(3 AS BIGINT), CAST(11 AS BIGINT)),
+                    (CAST(50 AS BIGINT), CAST(100 AS BIGINT), CAST(0 AS BIGINT), CAST(99 AS BIGINT)),
+                    (CAST(7 AS BIGINT), CAST(95 AS BIGINT), CAST(2 AS BIGINT), CAST(12 AS BIGINT))
+                ) AS o(episode, obs_ns, seq, obs_id)
+                MATCH_CONDITION (r.frame_ns >= o.obs_ns)
+                ON r.episode = o.episode TOLERANCE_NS 5 TIE_BREAK BY (o.seq, o.obs_id)
+                """;
+        runNative("real-asof-past", sql, rows -> {
+            assertThat(rows).hasSize(5);
+            assertThat(nativeTemporalRows(rows)).containsEntry(1L, 12L).containsEntry(2L, 41L)
+                    .containsEntry(3L, null).containsEntry(4L, null).containsEntry(5L, null);
+        });
+        runNative("real-asof-nearest", sql + " MODE NEAREST", rows -> {
+            assertThat(rows).hasSize(5);
+            assertThat(nativeTemporalRows(rows)).containsEntry(1L, 12L).containsEntry(2L, 41L)
+                    .containsEntry(3L, null).containsEntry(4L, 51L).containsEntry(5L, null);
+        });
+    }
+
+    private static Map<Long, Long> nativeTemporalRows(List<List<Object>> rows) {
+        var keyed = new java.util.HashMap<Long, Long>();
+        for (var row : rows) {
+            var reference = ((Number) row.get(0)).longValue();
+            assertThat(keyed).doesNotContainKey(reference);
+            keyed.put(reference, row.get(1) == null ? null : ((Number) row.get(1)).longValue());
+        }
+        return keyed;
+    }
+
+    @Test
     void existingNativeSqlReconcilesBoundedTemporalExampleWithoutCrossEpisodeMatch() throws Exception {
         runTemporalCase("temporal-past", false, 10, 90L);
         runTemporalCase("temporal-nearest", true, 10, 104L);

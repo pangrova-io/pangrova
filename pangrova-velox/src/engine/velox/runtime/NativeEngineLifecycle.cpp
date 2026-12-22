@@ -43,6 +43,7 @@
 #include "engine/velox/plan/MaintenanceSortInput.h"
 #include "engine/velox/plan/LateralTableFunctionOperator.h"
 #include "engine/velox/plan/RetrievalMergeOperator.h"
+#include "engine/velox/plan/TemporalMatchOperator.h"
 #include "engine/velox/plan/FilteredArtifactRetrievalOperator.h"
 #include "engine/velox/plan/ArtifactBuildOperator.h"
 #include "engine/velox/plan/GeneratedValuesOverlayOperator.h"
@@ -416,6 +417,7 @@ void NativeEngineLifecycle::registerVeloxFunctions() {
   registerProcessEntry([] { pangrova::velox::registerMaintenanceSortInputOperator(); });
   registerProcessEntry([] { pangrova::velox::registerLateralTableFunctionOperator(); });
   registerProcessEntry([] { pangrova::velox::registerRetrievalMergeOperator(); });
+  registerProcessEntry([] { pangrova::velox::registerTemporalMatchOperator(); });
   registerProcessEntry([] { pangrova::velox::registerFilteredArtifactRetrievalOperator(); });
   registerProcessEntry([] { pangrova::velox::registerArtifactBuildOperator(); });
   registerProcessEntry([] { pangrova::velox::registerGeneratedValuesOverlayOperator(); });

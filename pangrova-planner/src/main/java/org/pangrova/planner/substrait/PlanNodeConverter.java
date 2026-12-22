@@ -49,6 +49,7 @@ import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalCorrelate;
 import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalIntersect;
+import org.apache.calcite.rel.logical.LogicalAsofJoin;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalMinus;
 import org.apache.calcite.rel.logical.LogicalProject;
@@ -148,6 +149,9 @@ public final class PlanNodeConverter {
                         n -> visitTableFunction((LogicalTableFunctionScan) n)),
                 Map.entry(LogicalSort.class, n -> visitSort((LogicalSort) n)),
                 Map.entry(LogicalJoin.class, n -> visitJoin((LogicalJoin) n, singleMatchJoins.remove(n))),
+                Map.entry(LogicalAsofJoin.class,
+                        n -> TemporalMatchConverter.convert((LogicalAsofJoin) n, visit(n.getInput(0)),
+                                visit(n.getInput(1)), buildNamedStruct(n.getRowType()).struct())),
                 Map.entry(MergeMutationLowering.SingleMatch.class,
                         n -> visitJoin((LogicalJoin) n.getInput(0), true)),
                 Map.entry(PangrovaSortMergeJoin.class,

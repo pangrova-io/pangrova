@@ -19,6 +19,17 @@ class AstPrinterTest {
     // ── Literal round-trips ──
 
     @Test
+    void printTemporalJoinsPreservesMatchToleranceTieBreakAndMode() {
+        String temporal = "SELECT r.event_ns FROM refs r LEFT ASOF JOIN observed o"
+                + " MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode_id = o.episode_id"
+                + " TOLERANCE_NS 9223372036854775807 TIE_BREAK BY (o.sequence, o.observation_id) MODE NEAREST";
+        assertRoundTrip(temporal);
+        assertRoundTrip(temporal.replace("LEFT ASOF", "ASOF").replace(" MODE NEAREST", ""));
+        assertThat(printer.print(parser.parse(temporal))).contains(
+                "LEFT ASOF JOIN", "MATCH_CONDITION", "TOLERANCE_NS 9223372036854775807", "MODE NEAREST");
+    }
+
+    @Test
     void printWindowFramesPreservesRowsVersusRange() {
         assertRoundTrip("SELECT SUM(a) OVER (ORDER BY a ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t");
         assertRoundTrip("SELECT SUM(a) OVER (ORDER BY a ASC RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t");

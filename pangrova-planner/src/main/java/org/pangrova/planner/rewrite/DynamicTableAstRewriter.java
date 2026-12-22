@@ -206,7 +206,12 @@ public final class DynamicTableAstRewriter {
                 query.joins().stream().map(join -> new JoinClause(join.joinType(),
                         rewriteTableRef(join.right(), cteNames, mapping),
                         rewriteOptional(join.condition(), cteNames, mapping),
-                        join.usingColumns())).toList(),
+                        join.usingColumns(),
+                        join.temporalMatch().map(contract -> new JoinClause.TemporalMatch(
+                                rewriteExpression(contract.matchTime(), cteNames, mapping),
+                                (Identifier) rewriteExpression(contract.observationSequence(), cteNames, mapping),
+                                (Identifier) rewriteExpression(contract.observationId(), cteNames, mapping),
+                                contract.toleranceNs(), contract.nearest())))).toList(),
                 rewriteOptional(query.where(), cteNames, mapping),
                 query.groupBy().stream().map(item -> rewriteGroupBy(item, cteNames, mapping)).toList(),
                 rewriteOptional(query.having(), cteNames, mapping),

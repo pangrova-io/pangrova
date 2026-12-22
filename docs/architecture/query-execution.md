@@ -2847,3 +2847,39 @@ current delegation authority under the shared authorization mutation gate.
 and security-disabled configurations register explicit rejection, not an unsecured
 implementation. Query UUIDs identify durable privilege mutation receipts.
 See [security semantics and verification limits](security.md#sql-privilege-administration).
+
+## Bounded sensor-time ASOF matching
+
+Use an explicit ASOF join to align a reference event with at most one
+observation from the same episode and any additional declared partition keys.
+The input time columns are signed BIGINT nanoseconds, not timestamps converted
+by the engine. Correct sensor clocks upstream and keep the correction version
+and original clock values in the source data.
+
+```sql
+SELECT r.frame_id, r.event_ns, o.observation_id, o.event_ns AS observation_ns
+FROM lake.training.frames r
+LEFT ASOF JOIN lake.training.observations o
+MATCH_CONDITION (r.event_ns >= o.event_ns)
+ON r.episode_id = o.episode_id
+TOLERANCE_NS 20000000
+TIE_BREAK BY (o.sequence, o.observation_id);
+```
+
+- The default matches the nearest observation **at or before** the reference
+  time. Add `MODE NEAREST` after the tie-break clause to permit future
+  observations. The tolerance includes both endpoints; equal distances prefer
+  the earlier time. Equal observation times use the lowest sequence, then the
+  lowest observation ID. Repeated complete observation identities are rejected.
+- Each equality in `ON` must use a direct BIGINT column from each input.
+  The time, sequence and ID columns are distinct direct BIGINT fields.
+  A NULL partition or time does not match; `LEFT ASOF` retains the reference
+  row with a NULL observation, while `ASOF` drops it. Neither form creates a
+  global row ordering. Expression subqueries and correlated inputs are not
+  supported by this version.
+- The first implementation uses one complete compute owner and gathers both
+  original input streams. The Native operator rejects input above 65,536 rows
+  or 64 MiB of charged input/identity storage, and bounds retained output
+  batches. It does not advertise cross-owner window splitting, spill, or
+  unbounded groups. Dispatch requires a Worker that advertises the Native
+  relation; there is no ordinary-join fallback.

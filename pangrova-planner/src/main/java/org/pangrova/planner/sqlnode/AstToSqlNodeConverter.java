@@ -224,6 +224,17 @@ public final class AstToSqlNodeConverter {
         JoinType calciteJoinType = mapJoinType(join.joinType());
         SqlNode right = convertTableRef(join.right());
         SqlNode condition = join.condition().map(this::convertExpression).orElse(null);
+        if (join.temporalMatch().isPresent()) {
+            var temporal = join.temporalMatch().orElseThrow();
+            var alias = join.right().alias().orElseThrow(() ->
+                    new IllegalArgumentException("ASOF requires an explicit observation alias"));
+            var arguments = new ExplicitTemporalJoin.Arguments(
+                    ExplicitTemporalJoin.observationColumn(temporal.observationSequence(), alias),
+                    ExplicitTemporalJoin.observationColumn(temporal.observationId(), alias),
+                    temporal.toleranceNs(), temporal.nearest());
+            return new ExplicitTemporalJoin(POS, left, right, condition, convertExpression(temporal.matchTime()),
+                    join.joinType() == SqlJoinType.LEFT, arguments);
+        }
         JoinConditionType condType;
         if (condition != null) {
             condType = JoinConditionType.ON;

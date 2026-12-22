@@ -116,6 +116,10 @@ public final class AstPrinter {
         sb.append(joinItems(q.selectItems()));
         appendListClause(sb, " FROM ", q.from(), this::joinTableRefs);
         for (JoinClause join : q.joins()) {
+            if (join.temporalMatch().isPresent()) {
+                appendTemporalJoin(sb, join);
+                continue;
+            }
             sb.append(' ').append(joinTypeText(join.joinType())).append(" JOIN ");
             sb.append(printRef(join.right()));
             join.condition().ifPresent(c -> sb.append(" ON ").append(printExpr(c)));
@@ -132,6 +136,18 @@ public final class AstPrinter {
         q.rerankBy().ifPresent(r -> sb.append(" RERANK BY ").append(printRerankClause(r)));
         appendPagination(sb, q.limit(), q.offset());
         return sb.toString();
+    }
+
+    private void appendTemporalJoin(StringBuilder sb, JoinClause join) {
+        var match = join.temporalMatch().orElseThrow();
+        sb.append(join.joinType() == SqlJoinType.LEFT ? " LEFT ASOF JOIN " : " ASOF JOIN ");
+        sb.append(printRef(join.right()))
+                .append(" MATCH_CONDITION (").append(printExpr(match.matchTime())).append(')')
+                .append(" ON ").append(printExpr(join.condition().orElseThrow()))
+                .append(" TOLERANCE_NS ").append(match.toleranceNs())
+                .append(" TIE_BREAK BY (").append(printId(match.observationSequence()))
+                .append(", ").append(printId(match.observationId())).append(')');
+        if (match.nearest()) sb.append(" MODE NEAREST");
     }
 
     private static String joinTypeText(SqlJoinType type) {

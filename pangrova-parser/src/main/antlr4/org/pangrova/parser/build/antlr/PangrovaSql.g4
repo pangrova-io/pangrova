@@ -242,7 +242,15 @@ tableRefList
     ;
 
 joinedTable
-    : tableRef (joinType tableRef joinCondition?)*
+    : tableRef joinTail*
+    ;
+
+joinTail
+    : joinType tableRef joinCondition?                                                #ordinaryJoinTail
+    | LEFT? ASOF JOIN tableRef MATCH_CONDITION LPAREN matchTime=expression RPAREN
+      ON groupKeys=expression TOLERANCE_NS tolerance=INTEGER_LITERAL
+      TIE_BREAK BY LPAREN tieSequence=qualifiedName COMMA tieId=qualifiedName RPAREN
+      (MODE NEAREST)?                                                                 #temporalJoinTail
     ;
 
 joinCondition
@@ -1340,6 +1348,11 @@ DESC        : D E S C;
 
 // Join keywords
 JOIN        : J O I N;
+ASOF        : A S O F;
+MATCH_CONDITION : M A T C H '_' C O N D I T I O N;
+TOLERANCE_NS : T O L E R A N C E '_' N S;
+TIE_BREAK   : T I E '_' B R E A K;
+NEAREST     : N E A R E S T;
 INNER       : I N N E R;
 LEFT        : L E F T;
 RIGHT       : R I G H T;
