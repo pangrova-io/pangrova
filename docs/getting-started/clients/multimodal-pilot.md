@@ -446,6 +446,27 @@ do not overlap. Re-run after any sample, calibration, label or policy change.
 This is the external operator's small exact preflight. It is not server-side
 approval, an authenticated quality decision or approximate duplicate detection.
 
+## Compare temporal alignment with an independent oracle
+
+For an opt-in qualification, export the immutable reference and observation
+collections independently as JSON event lists. Every event must carry its
+sample, episode and group IDs, an explicitly aligned clock, calibration revision,
+nonnegative signed 64-bit nanosecond event time, and stable sequence number.
+Do not substitute a recorder log timestamp or mix calibration intervals.
+
+```bash
+python pangrova-client/pangrova-client-python/acceptance/multimodal_temporal_oracle.py \
+  --reference reference.json --candidate observations.json --mode past \
+  --tolerance-ns 10000000 --observed engine-output.json
+```
+
+Use `nearest` only when future observations are explicitly allowed. An inclusive
+tolerance applies; equal distance prefers the earlier event, then its smallest
+stable sequence and ID. A missing match remains missing rather than a numeric
+zero. The oracle emits expected rows if `--observed` is omitted. Compare actual
+engine output across input ordering, partitioning, spill and restart once the
+Native operator is available. The oracle is **not** a production SQL ASOF path.
+
 ## Qualify an Iceberg index and its materialized Dataset
 
 After one of the cases passes FILE replay, a separately provisioned cluster
