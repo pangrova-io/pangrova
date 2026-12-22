@@ -858,7 +858,10 @@ The qualified external-media proof root stores up to 128 declared members in
 immutable PostgreSQL metadata pages of eight members, with a fixed 64 MiB
 total proof-work ceiling. The original Dataset transaction seals every page
 before publication; reopening verifies ordinal, cardinality, the page byte
-checksum, and the unchanged canonical manifest root. Neither this bounded
+checksum, and the unchanged canonical manifest root. Discovery returns one
+page at a time; continuation requests bind the original media root and page
+ordinal, and the SDK refuses a root change, duplicate member or unexpected
+successor. Neither this bounded
 qualification nor metadata paging confers deletion rights. Larger manifest
 intake and live object-storage qualification remain separate.
 

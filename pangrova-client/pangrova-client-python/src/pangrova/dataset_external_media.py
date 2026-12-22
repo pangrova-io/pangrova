@@ -67,24 +67,46 @@ def discover_external_media(
     path = _path(dataset)
     deadline = _dataset_deadline(timeout)
     _check_expiry(dataset.retention_until)
-    query = urlencode({"manifestSha256": dataset.manifest_sha256})
-    _, response = client._request_json("GET", path + "?" + query, timeout=_remaining_timeout(deadline),
-                                      response_limit=144 * 1024)
-    _remaining_timeout(deadline)
-    _check_expiry(dataset.retention_until)
-    try:
-        if (type(response) is not dict or set(response) != {"manifestSha256", "mediaRootSha256", "members"}
-                or response["manifestSha256"] != dataset.manifest_sha256 or type(response["members"]) is not list):
-            raise ValueError
-        members = []
-        for member in response["members"]:
-            if type(member) is not dict or set(member) != {"memberId", "offset", "length", "objectSha256"}:
+    root = None
+    members: list[ExternalMediaMember] = []
+    previous = b""
+    for page in range(16):
+        _check_expiry(dataset.retention_until)
+        parameters = {"manifestSha256": dataset.manifest_sha256, "page": page}
+        if root is not None:
+            parameters["mediaRootSha256"] = root
+        _, response = client._request_json("GET", path + "?" + urlencode(parameters),
+                                          timeout=_remaining_timeout(deadline), response_limit=8192)
+        _remaining_timeout(deadline)
+        _check_expiry(dataset.retention_until)
+        try:
+            fields = {"manifestSha256", "mediaRootSha256", "page", "nextPage", "members"}
+            if (type(response) is not dict or set(response) != fields
+                    or response["manifestSha256"] != dataset.manifest_sha256
+                    or type(response["page"]) is not int or response["page"] != page
+                    or not _digest(response["mediaRootSha256"])
+                    or (root is not None and root != response["mediaRootSha256"])
+                    or type(response["members"]) is not list or not 1 <= len(response["members"]) <= 8):
                 raise ValueError
-            members.append(ExternalMediaMember(member["memberId"], member["offset"], member["length"],
-                                                member["objectSha256"]))
-        return ExternalMediaManifest(dataset, response["mediaRootSha256"], tuple(members))
-    except (ValueError, TypeError) as exc:
-        raise ProtocolError("Invalid authorized external Dataset media manifest") from exc
+            root = response["mediaRootSha256"]
+            for member in response["members"]:
+                if type(member) is not dict or set(member) != {"memberId", "offset", "length", "objectSha256"}:
+                    raise ValueError
+                item = ExternalMediaMember(member["memberId"], member["offset"], member["length"],
+                                           member["objectSha256"])
+                selected = item.member_id.encode("utf-8")
+                if previous >= selected:
+                    raise ValueError
+                previous = selected
+                members.append(item)
+            successor = response["nextPage"]
+            if successor is None:
+                return ExternalMediaManifest(dataset, root, tuple(members))
+            if type(successor) is not int or successor != page + 1 or len(response["members"]) != 8:
+                raise ValueError
+        except (ValueError, TypeError) as exc:
+            raise ProtocolError("Invalid authorized external Dataset media manifest page") from exc
+    raise ProtocolError("External Dataset media page chain exceeds its bound")
 
 
 def read_external_media_window(

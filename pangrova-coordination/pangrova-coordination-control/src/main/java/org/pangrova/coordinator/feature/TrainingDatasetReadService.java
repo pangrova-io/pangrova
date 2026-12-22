@@ -1025,14 +1025,15 @@ public final class TrainingDatasetReadService {
 
     /** Discover immutable media membership without exposing Stage coordinates, grants or provider versions. */
     public CompletionStage<ExternalMediaMetadata> describeExternalMedia(Key key, String manifestSha256,
-            QuerySession caller) {
+            int page, String expectedMediaRoot, QuerySession caller) {
         requireSnapshotIdentity(key, manifestSha256, caller);
         return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA METADATA",
                 (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
                 (session, state) -> {
-                    var selected = statements.externalMediaDescription(key, session, manifestSha256);
-                    return new ExternalMediaMetadata(manifestSha256, selected.proof().sha256(),
-                            selected.proof().members().stream().map(member -> new ExternalMediaMember(
+                    var selected = statements.externalMediaDescription(key, session, manifestSha256, page,
+                            expectedMediaRoot);
+                    return new ExternalMediaMetadata(manifestSha256, selected.mediaRootSha256(),
+                            selected.ordinal(), selected.nextPage(), selected.members().stream().map(member -> new ExternalMediaMember(
                                     member.memberId(), member.offset(), member.length(), member.objectSha256()))
                                     .toList());
                 });
@@ -1043,6 +1044,8 @@ public final class TrainingDatasetReadService {
     public record ExternalMediaMember(String memberId, long offset, long length, String objectSha256) {}
 
     public record ExternalMediaMetadata(String manifestSha256, String mediaRootSha256,
+            int page, @com.fasterxml.jackson.annotation.JsonInclude(
+                    com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS) Integer nextPage,
             List<ExternalMediaMember> members) {
         public ExternalMediaMetadata {
             members = List.copyOf(members);

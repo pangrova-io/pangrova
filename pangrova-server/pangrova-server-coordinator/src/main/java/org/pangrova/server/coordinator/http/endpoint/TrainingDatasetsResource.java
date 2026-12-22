@@ -619,14 +619,16 @@ public final class TrainingDatasetsResource {
     @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media")
     public void externalMedia(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
             @PathParam("name") String name, @PathParam("version") long version,
-            @QueryParam("manifestSha256") String manifestSha256, @Context ContainerRequestContext context,
+            @QueryParam("manifestSha256") String manifestSha256, @QueryParam("page") Integer page,
+            @QueryParam("mediaRootSha256") String mediaRootSha256, @Context ContainerRequestContext context,
             @Suspended AsyncResponse response) {
         requireExternalMedia();
         if (!Sha256Digests.isSha256Hex(manifestSha256)) {
             throw new IllegalArgumentException("Original Dataset manifest digest is required");
         }
         var caller = session(context);
-        reads.describeExternalMedia(key(caller, catalog, schema, name, version), manifestSha256, caller)
+        reads.describeExternalMedia(key(caller, catalog, schema, name, version), manifestSha256,
+                        page == null ? 0 : page, mediaRootSha256, caller)
                 .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
     }
 

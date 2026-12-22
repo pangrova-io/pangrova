@@ -42,8 +42,8 @@ public final class DatasetExternalMediaProofs {
     }
 
     void requireCurrentStages(UserIdentity subject, String tenant,
-            DatasetExternalMediaManifest.Declaration declaration) {
-        declaration.members().forEach(member ->
+            java.util.List<DatasetExternalMediaManifest.DeclaredMember> declarations) {
+        declarations.forEach(member ->
                 fileAccess.requireCurrentRetentionStage(subject, tenant, scope(member)));
     }
 

@@ -714,11 +714,42 @@ public final class TrainingDatasetStatementService {
             org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration declaration) {
     }
 
-    ExternalMediaSelection externalMediaDescription(Key key, QuerySession caller, String manifestSha256) {
+    record ExternalMediaPage(String mediaRootSha256, int ordinal, Integer nextPage,
+            List<org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Member> members) {
+        ExternalMediaPage {
+            members = List.copyOf(members);
+        }
+    }
+
+    ExternalMediaPage externalMediaDescription(Key key, QuerySession caller, String manifestSha256, int page,
+            String expectedRoot) {
         var authorized = externalMediaRead(key, caller, manifestSha256);
+        var selected = exactExternalMediaPage(authorized, page, expectedRoot);
+        int start = page * org.pangrova.ai.control.feature.DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(),
-                authorized.declaration());
-        return authorized;
+                authorized.declaration().members().subList(start, start + selected.members().size()));
+        if (!authorized.equals(externalMediaRead(key, caller, manifestSha256))) {
+            throw invalid("Original external media authority changed during page discovery");
+        }
+        return selected;
+    }
+
+    static ExternalMediaPage exactExternalMediaPage(ExternalMediaSelection authorized, int page, String expectedRoot) {
+        int width = org.pangrova.ai.control.feature.DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
+        if (page < 0 || page >= org.pangrova.ai.control.feature.DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS / width
+                || (page != 0 && expectedRoot == null)) {
+            throw invalid("External Dataset media page requires its original root and bounded ordinal");
+        }
+        String root = authorized.proof().sha256();
+        if (expectedRoot != null && !Sha256Digests.equalSha256(root, expectedRoot)) {
+            throw invalid("External media continuation differs from its original verified root");
+        }
+        var members = authorized.proof().members();
+        int start = page * width;
+        if (start >= members.size()) throw invalid("External Dataset media page is outside its original root");
+        int end = Math.min(start + width, members.size());
+        return new ExternalMediaPage(root, page, end == members.size() ? null : page + 1,
+                members.subList(start, end));
     }
 
     boolean externalMediaEnabled() { return externalMediaProofs.isPresent(); }

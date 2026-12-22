@@ -2,6 +2,7 @@
 from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from urllib.parse import parse_qs, urlparse
 import unittest
 
 from pangrova import Client, PangrovaError, ProtocolError
@@ -23,7 +24,7 @@ class DatasetExternalMediaTest(unittest.TestCase):
 
     def metadata(self):
         return {"manifestSha256": self.manifest, "mediaRootSha256": self.root,
-                "members": [{"memberId": "cam-1", "offset": 55, "length": 10, "objectSha256": "d" * 64}]}
+                "page": 0, "nextPage": None, "members": [{"memberId": "cam-1", "offset": 55, "length": 10, "objectSha256": "d" * 64}]}
 
     def test_exact_discovery_window_and_rejected_range_before_network(self):
         fixture = CoordinatorFixture()
@@ -43,20 +44,33 @@ class DatasetExternalMediaTest(unittest.TestCase):
             "manifestSha256": self.manifest, "mediaRootSha256": self.root, "memberId": "cam-1",
             "offset": 57, "length": 3})
 
-    def test_discovery_accepts_the_bounded_multi_page_root_and_rejects_over_limit(self):
+    def test_page_chain_pins_the_root_and_rejects_switches_and_over_limit(self):
         fixture = CoordinatorFixture()
-        response = self.metadata()
-        response["members"] = [
+        mode = "complete"
+        expected_members = [
             {"memberId": f"member-{index:03d}-" + "x" * 100, "offset": index,
              "length": 1, "objectSha256": "e" * 64}
             for index in range(128)
         ]
-        fixture.override = lambda method, path, body: (200, response)
+
+        def reply(method, path, body):
+            query = parse_qs(urlparse(path).query)
+            page = int(query["page"][0])
+            if page:
+                self.assertEqual(query["mediaRootSha256"], [self.root])
+            root = self.root if mode != "wrong-root" or not page else "f" * 64
+            return 200, {"manifestSha256": self.manifest, "mediaRootSha256": root, "page": page,
+                         "nextPage": page + 1 if page < 15 or mode == "over-limit" else None,
+                         "members": expected_members[page * 8:(page + 1) * 8]}
+
+        fixture.override = reply
         with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
             self.assertEqual(len(discover_external_media(client, self.snapshot()).members), 128)
-            response["members"].append({"memberId": "over-limit", "offset": 0, "length": 1,
-                                        "objectSha256": "e" * 64})
-            with self.assertRaisesRegex(ProtocolError, "authorized external Dataset media manifest"):
+            mode = "wrong-root"
+            with self.assertRaisesRegex(ProtocolError, "manifest page"):
+                discover_external_media(client, self.snapshot())
+            mode = "over-limit"
+            with self.assertRaisesRegex(ProtocolError, "page chain exceeds"):
                 discover_external_media(client, self.snapshot())
 
     def test_wrong_root_and_revocation_do_not_deliver_bytes_or_retry(self):

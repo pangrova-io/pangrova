@@ -71,6 +71,34 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
+    void externalMediaPagesRequireTheirOriginalRootAndExactSuccessor() {
+        var horizon = java.time.Instant.parse("2035-01-01T00:00:00Z");
+        var object = new org.pangrova.common.file.ExactObjectRevision(
+                org.pangrova.common.enums.StorageType.S3, "a".repeat(64), "stage/media.bin", "v1", 30);
+        var declarations = java.util.stream.IntStream.range(0, 9)
+                .mapToObj(i -> new org.pangrova.ai.control.feature.DatasetExternalMediaManifest.DeclaredMember(
+                        "frame-%02d".formatted(i), java.util.UUID.randomUUID(), java.time.Instant.EPOCH, "media",
+                        java.util.UUID.randomUUID(), 1, "media.bin", object, "b".repeat(64), i, 1)).toList();
+        var root = new org.pangrova.ai.control.feature.DatasetExternalMediaManifest("c".repeat(64), horizon,
+                declarations.stream().map(member -> member.prove(object, member.objectSha256(), horizon)).toList());
+        var selection = new TrainingDatasetStatementService.ExternalMediaSelection(root,
+                new org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration(declarations));
+        var first = TrainingDatasetStatementService.exactExternalMediaPage(selection, 0, null);
+        assertThat(first.mediaRootSha256()).isEqualTo(root.sha256());
+        assertThat(first.members()).hasSize(8);
+        assertThat(first.nextPage()).isEqualTo(1);
+        var last = TrainingDatasetStatementService.exactExternalMediaPage(selection, 1, first.mediaRootSha256());
+        assertThat(last.members()).extracting(member -> member.memberId()).containsExactly("frame-08");
+        assertThat(last.nextPage()).isNull();
+        assertThatThrownBy(() -> TrainingDatasetStatementService.exactExternalMediaPage(selection, 1, null))
+                .hasMessageContaining("bounded ordinal");
+        assertThatThrownBy(() -> TrainingDatasetStatementService.exactExternalMediaPage(selection, 1, "d".repeat(64)))
+                .hasMessageContaining("original verified root");
+        assertThatThrownBy(() -> TrainingDatasetStatementService.exactExternalMediaPage(selection, 2, root.sha256()))
+                .hasMessageContaining("outside its original root");
+    }
+
+    @Test
     void externalRawBytesRequireAnActualUntransformedSourcePolicy() {
         var table = new QualifiedTableName("lake", "raw", "source");
         TrainingDatasetStatementService.requireUntransformedExternalMedia(List.of(
