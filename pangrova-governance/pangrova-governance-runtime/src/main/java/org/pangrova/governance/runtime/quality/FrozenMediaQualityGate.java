@@ -13,7 +13,8 @@ import java.util.Set;
 
 /** Deterministic production rules over the exact proved payload roster, not current paths. */
 public final class FrozenMediaQualityGate {
-    private static final int MAX_MEMBERS = 128;
+    private static final int MAX_MEMBERS = 256;
+    private static final int MAX_COHORT_MEMBERS = 128;
 
     public enum Split { TRAIN, VALIDATION, TEST }
 
@@ -42,7 +43,7 @@ public final class FrozenMediaQualityGate {
             Objects.requireNonNull(kind);
             Sha256Digests.requireSha256(evidenceSha256, "frozen media cohort review evidence");
             members = List.copyOf(members).stream().sorted().toList();
-            if (members.size() < 2 || members.size() > MAX_MEMBERS
+            if (members.size() < 2 || members.size() > MAX_COHORT_MEMBERS
                     || members.stream().distinct().count() != members.size()) {
                 throw new IllegalArgumentException("A frozen media cohort requires distinct bounded members");
             }
@@ -67,7 +68,8 @@ public final class FrozenMediaQualityGate {
             assignments = List.copyOf(assignments).stream().sorted(Comparator.comparing(Assignment::memberId))
                     .toList();
             cohorts = List.copyOf(cohorts).stream().sorted(Comparator.comparing(Cohort::id)).toList();
-            if (cohorts.size() > MAX_MEMBERS || cohorts.stream().map(Cohort::id).distinct().count() != cohorts.size()) {
+            if (cohorts.size() > MAX_COHORT_MEMBERS
+                    || cohorts.stream().map(Cohort::id).distinct().count() != cohorts.size()) {
                 throw new IllegalArgumentException("Frozen media cohort identities must be distinct and bounded");
             }
             if (allowedUses.isEmpty() || assignments.isEmpty() || assignments.size() > MAX_MEMBERS

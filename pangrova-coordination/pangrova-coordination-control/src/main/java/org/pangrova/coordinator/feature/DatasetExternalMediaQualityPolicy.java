@@ -85,14 +85,15 @@ final class DatasetExternalMediaQualityPolicy {
         if (value.isMissingNode()) {
             return java.util.List.of();
         }
-        if (!value.isArray() || value.isEmpty() || value.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS) {
+        if (!value.isArray() || value.isEmpty() || value.size() > DatasetExternalMediaManifest.MAX_REVIEW_MEMBERS) {
             throw new IllegalArgumentException("Media cohorts must be explicit and bounded");
         }
         var cohorts = new ArrayList<Cohort>(value.size());
         for (var cohort : value) {
             var rawMembers = cohort.path("members");
             if (!cohort.isObject() || cohort.size() != 4 || !rawMembers.isArray()
-                    || rawMembers.size() < 2 || rawMembers.size() > requiredMembers) {
+                    || rawMembers.size() < 2 || rawMembers.size() > requiredMembers
+                    || rawMembers.size() > DatasetExternalMediaManifest.MAX_REVIEW_MEMBERS) {
                 throw new IllegalArgumentException("Invalid media cohort or member count");
             }
             var members = new ArrayList<String>(rawMembers.size());

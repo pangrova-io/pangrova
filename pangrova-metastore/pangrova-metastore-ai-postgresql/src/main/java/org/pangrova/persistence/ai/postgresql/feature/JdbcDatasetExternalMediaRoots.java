@@ -241,11 +241,11 @@ final class JdbcDatasetExternalMediaRoots {
     static void insert(Connection connection, Key key, DatasetExternalMediaManifest manifest,
             Optional<DatasetExternalMediaQualityDecision> quality, Optional<DerivationReceipt> derivation, Instant now)
             throws SQLException {
-        var pages = preparePages(connection, manifest.members());
+        var members = manifest.members();
+        var pages = preparePageCommitments(connection, members);
         var header = new MediaProofHeader(manifest.definitionSha256(), manifest.retainThrough(),
                 manifest.members().size());
-        var commitments = connection.createArrayOf("text", pages.stream()
-                .map(EncodedMediaPage::sha256).toArray(String[]::new));
+        var commitments = connection.createArrayOf("text", pages.toArray(String[]::new));
         try (var statement = connection.prepareStatement("INSERT INTO " + ROOTS
                 + "(tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,"
                 + "proof_metadata,recorded_at,page_sha256s,quality_decision,derivation_recipe_sha256,"
@@ -267,37 +267,34 @@ final class JdbcDatasetExternalMediaRoots {
                 + "(tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,members,page_sha256) "
                 + "VALUES(?,?,?,?,?,?,CAST(? AS jsonb),?)")) {
             for (int ordinal = 0; ordinal < pages.size(); ordinal++) {
-                var page = pages.get(ordinal);
+                int start = ordinal * MAX_PAGE_MEMBERS;
+                var page = members.subList(start, Math.min(start + MAX_PAGE_MEMBERS, members.size()));
                 int i = bindKey(statement, key, 1);
                 statement.setInt(i++, ordinal);
-                statement.setString(i++, page.payload());
-                statement.setString(i, page.sha256());
+                statement.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(page));
+                statement.setString(i, pages.get(ordinal));
                 one(statement, "record immutable external Dataset media page");
             }
         }
     }
 
-    private record EncodedMediaPage(String payload, String sha256) {}
-
-    private static List<EncodedMediaPage> preparePages(Connection connection,
+    private static List<String> preparePageCommitments(Connection connection,
             List<DatasetExternalMediaManifest.Member> members) throws SQLException {
-        var pages = new ArrayList<List<DatasetExternalMediaManifest.Member>>();
-        for (int start = 0; start < members.size(); start += MAX_PAGE_MEMBERS) {
-            pages.add(members.subList(start, Math.min(start + MAX_PAGE_MEMBERS, members.size())));
-        }
-        var encoded = new ArrayList<EncodedMediaPage>(pages.size());
-        try (var query = connection.prepareStatement("""
-                SELECT page::text,encode(sha256(convert_to(page::text,'UTF8')),'hex')
-                FROM jsonb_array_elements(CAST(? AS jsonb)) WITH ORDINALITY AS original(page,ordinal)
-                ORDER BY ordinal
-                """)) {
-            query.setString(1, CanonicalJsonMapper.writeValueAsStringUnchecked(pages));
-            try (var rows = query.executeQuery()) {
-                while (rows.next()) encoded.add(new EncodedMediaPage(rows.getString(1), rows.getString(2)));
+        var hashes = new ArrayList<String>();
+        // Only one payload is canonicalized by PostgreSQL at a time. The publication retains
+        // compact commitments until the original root and immutable pages commit together.
+        try (var query = connection.prepareStatement(
+                "SELECT encode(sha256(convert_to(CAST(? AS jsonb)::text,'UTF8')),'hex')")) {
+            for (int start = 0; start < members.size(); start += MAX_PAGE_MEMBERS) {
+                var page = members.subList(start, Math.min(start + MAX_PAGE_MEMBERS, members.size()));
+                query.setString(1, CanonicalJsonMapper.writeValueAsStringUnchecked(page));
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) throw invalidPages();
+                    hashes.add(rows.getString(1));
+                }
             }
         }
-        if (encoded.size() != pages.size()) throw invalidPages();
-        return encoded;
+        return List.copyOf(hashes);
     }
 
     private static IllegalStateException invalidPages() {

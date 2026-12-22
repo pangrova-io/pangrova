@@ -26,7 +26,10 @@ import java.util.UUID;
 public record DatasetExternalMediaManifest(String definitionSha256, Instant retainThrough, List<Member> members) {
     /** Each committed page is checked independently; the inline declaration has a separate bound. */
     public static final int MAX_PAGE_MEMBERS = 8;
-    public static final int MAX_DECLARED_MEMBERS = 128;
+    public static final int MAX_PUBLISHED_PAGES = 32;
+    public static final int MAX_DECLARED_MEMBERS = MAX_PUBLISHED_PAGES * MAX_PAGE_MEMBERS;
+    /** Independent budget on reviewed cohorts and derivation/approval inputs, not the media roster. */
+    public static final int MAX_REVIEW_MEMBERS = 128;
     public static final long MAX_TOTAL_PROOF_BYTES = 64L * 1024 * 1024;
 
     public DatasetExternalMediaManifest {

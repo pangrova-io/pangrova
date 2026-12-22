@@ -74,7 +74,7 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
         }
         annotationApprovals = List.copyOf(annotationApprovals).stream()
                 .sorted(Comparator.comparing(Approval::annotationId)).toList();
-        if (annotationApprovals.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS
+        if (annotationApprovals.size() > DatasetExternalMediaManifest.MAX_REVIEW_MEMBERS
                 || annotationApprovals.stream().map(Approval::annotationId).distinct().count()
                         != annotationApprovals.size()
                 || annotationApprovals.stream().map(Approval::eventId).distinct().count()

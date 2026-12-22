@@ -545,42 +545,57 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
 
     static void verifyPagedExternalMediaPublication(DataSource db) throws Exception {
         var store = store(db);
-        var staged = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/media.bin", "exact-v1", 100);
+        var staged = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/media.bin", "exact-v1", 512);
         var stageId = java.util.UUID.randomUUID();
         var profile = java.util.UUID.randomUUID();
-        var originals = java.util.stream.IntStream.range(0, 17)
-                .mapToObj(i -> new DatasetExternalMediaManifest.DeclaredMember("sample-%02d".formatted(16 - i),
+        var originals = java.util.stream.IntStream.range(0, 129)
+                .mapToObj(i -> new DatasetExternalMediaManifest.DeclaredMember("sample-%03d".formatted(128 - i),
                         stageId, NOW, "media", profile, 3, "media.bin", staged, "a".repeat(64), i, 1))
                 .toList();
         var declaration = new DatasetExternalMediaManifest.Declaration(originals);
-        var frozen = enroll(store, "tenant-a", "paged", Optional.of(declaration));
+        var duplicate = new java.util.ArrayList<>(originals);
+        duplicate.add(originals.get(0));
+        assertThatThrownBy(() -> new DatasetExternalMediaManifest.Declaration(duplicate))
+                .hasMessageContaining("Duplicate external Dataset member ID");
+        var policy = CanonicalJsonMapper.readValueUnchecked("""
+                {"revision":"quality-paged","allowedUses":["TRAINING"],"minimumCounts":{"TRAIN":129},"assignments":[]}
+                """, com.fasterxml.jackson.databind.node.ObjectNode.class);
+        var assignments = policy.withArray("assignments");
+        declaration.members().forEach(member -> assignments.addObject().put("memberId", member.memberId())
+                .put("groupId", "same-episode").put("split", "TRAIN"));
+        var frozen = enroll(store, "tenant-a", "paged", Optional.of(declaration), Optional.of(policy));
         var cohort = frozen.cohort();
         var key = cohort.definition().key();
         var root = new DatasetExternalMediaManifest(frozen.logical().definitionSha256(),
                 cohort.definition().retentionUntil(), originals.stream()
                         .map(m -> m.prove(staged, m.objectSha256(), cohort.definition().retentionUntil())).toList());
-        store.markSnapshotPublishedWithExternalMedia(key, frozen.publication(), cohort.intent(), root, Optional.empty(), NOW);
+        var quality = new DatasetExternalMediaQualityDecision(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V1,
+                frozen.logical().definitionSha256(), root.sha256(), DatasetDefinitionJson.fragmentSha256(policy),
+                List.of("TRAINING"), Map.of("TRAIN", 129));
+        store.markSnapshotPublishedWithExternalMedia(
+                key, frozen.publication(), cohort.intent(), root, Optional.of(quality), NOW);
+        assertThat(store(db).externalMediaQuality(key)).contains(quality);
         assertThat(store(db).externalMedia(key)).contains(root);
         var one = store(db).externalMediaPage(key, 1).orElseThrow();
         assertThat(one.rootSha256()).isEqualTo(root.sha256());
         assertThat(one.members()).isEqualTo(root.members().subList(8, 16));
         assertThat(one.nextPage()).isEqualTo(2);
-        var last = store(db).externalMediaPage(key, 2).orElseThrow();
-        assertThat(last.members()).containsExactly(root.members().get(16));
+        var last = store(db).externalMediaPage(key, 16).orElseThrow();
+        assertThat(last.members()).containsExactly(root.members().get(128));
         assertThat(last.nextPage()).isNull();
-        assertThat(store(db).externalMediaPage(key, 3)).isEmpty();
+        assertThat(store(db).externalMediaPage(key, 17)).isEmpty();
         verifyIndependentMediaPageRead(db, key, last);
-        assertThat(root.members().get(0).memberId()).isEqualTo("sample-00");
-        assertThat(root.members().get(16).memberId()).isEqualTo("sample-16");
+        assertThat(root.members().get(0).memberId()).isEqualTo("sample-000");
+        assertThat(root.members().get(128).memberId()).isEqualTo("sample-128");
         try (var c = db.getConnection(); var statement = c.createStatement()) {
             try (var result = statement.executeQuery("""
                     SELECT ordinal, jsonb_array_length(members)
                     FROM training_dataset_external_media_pages WHERE dataset_name='paged' ORDER BY ordinal
                     """)) {
-                for (int index = 0; index < 3; index++) {
+                for (int index = 0; index < 17; index++) {
                     assertThat(result.next()).isTrue();
                     assertThat(result.getInt(1)).isEqualTo(index);
-                    assertThat(result.getInt(2)).isEqualTo(index == 2 ? 1 : 8);
+                    assertThat(result.getInt(2)).isEqualTo(index == 16 ? 1 : 8);
                 }
                 assertThat(result.next()).isFalse();
             }
@@ -589,7 +604,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                     .hasMessageContaining("page is immutable");
         }
         assertThat(store(db).markSnapshotPublishedWithExternalMedia(
-                key, frozen.publication(), cohort.intent(), root, Optional.empty(), NOW).readManifestSha256())
+                key, frozen.publication(), cohort.intent(), root, Optional.of(quality), NOW).readManifestSha256())
                 .contains(frozen.publication().manifestSha256());
     }
 
@@ -611,7 +626,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                             corrupted.payload::text,'UTF8')),'hex')
                         FROM corrupted WHERE p.dataset_name='paged' AND p.ordinal=corrupted.ordinal
                         """);
-                assertThat(JdbcDatasetExternalMediaRoots.findPage(connection, key, 2)).contains(last);
+                assertThat(JdbcDatasetExternalMediaRoots.findPage(connection, key, 16)).contains(last);
                 assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.findPage(connection, key, 0))
                         .hasMessageContaining("cannot be reopened exactly");
                 assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.find(connection, key))

@@ -449,6 +449,20 @@ root, and rejects a substituted root. That transport uses a loopback TLS
 fixture: it does not qualify deployed Coordinator/Worker, native readers,
 production storage, or full-dataset throughput.
 
+## Consume retained media manifests a page at a time
+
+The original Snapshot media root supports up to 256 members in 32 immutable
+pages of eight. Use `iter_external_media_pages(client, snapshot)` to consume
+one checked page at a time without retaining the whole member roster. Each
+call uses the original authenticated root and requires contiguous page numbers
+and strictly ordered unique member IDs. Treat the output as provisional until
+the iterator exhausts normally: later revocation, an invalid page or a changed
+root stops delivery. Use `discover_external_media` when an operation needs an
+all-or-nothing complete roster.
+
+This does not increase the original provider proof byte budget, per-window
+byte limit, or independently reviewed quality/lineage roster limits.
+
 ## Read variable-shaped tensors from a frozen snapshot
 
 Project the raw binary field and its per-row integer-list shape together into

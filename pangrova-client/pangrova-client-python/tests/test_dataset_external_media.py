@@ -9,7 +9,8 @@ import unittest
 from pangrova import Client, PangrovaError, ProtocolError
 from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
 from pangrova.dataset_external_media import (
-    ExternalMediaWindowRequest, discover_external_media, get_external_media_quality, read_external_media_members,
+    ExternalMediaWindowRequest, discover_external_media, get_external_media_quality, iter_external_media_pages,
+    read_external_media_members,
     read_external_media_window,
     read_external_media_windows,
 )
@@ -55,7 +56,7 @@ class DatasetExternalMediaTest(unittest.TestCase):
         expected_members = [
             {"memberId": f"member-{index:03d}-" + "x" * 100, "offset": index,
              "length": 1, "objectSha256": "e" * 64}
-            for index in range(128)
+            for index in range(256)
         ]
 
         def reply(method, path, body):
@@ -64,15 +65,32 @@ class DatasetExternalMediaTest(unittest.TestCase):
             if page:
                 self.assertEqual(query["mediaRootSha256"], [self.root])
             root = self.root if mode != "wrong-root" or not page else "f" * 64
-            return 200, {"manifestSha256": self.manifest, "mediaRootSha256": root, "page": page,
-                         "nextPage": page + 1 if page < 15 or mode == "over-limit" else None,
-                         "members": expected_members[page * 8:(page + 1) * 8]}
+            if mode == "revoked" and page == 16:
+                return 403, {"error": "revoked"}
+            members = expected_members[page * 8:(page + 1) * 8]
+            if mode == "duplicate" and page == 16:
+                members = [expected_members[127], *members[1:]]
+            return 200, {"manifestSha256": self.manifest, "mediaRootSha256": root,
+                         "page": page + 1 if mode == "wrong-ordinal" and page == 16 else page,
+                         "nextPage": page + 1 if page < 31 or mode == "over-limit" else None,
+                         "members": members}
 
         fixture.override = reply
         with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
-            self.assertEqual(len(discover_external_media(client, self.snapshot()).members), 128)
+            self.assertEqual(len(discover_external_media(client, self.snapshot()).members), 256)
+            pages = iter_external_media_pages(client, self.snapshot())
+            root, first = next(pages)
+            self.assertEqual(root, self.root)
+            self.assertEqual(len(first), 8)
+            self.assertEqual(sum(len(members) for _, members in pages), 248)
             mode = "wrong-root"
             with self.assertRaisesRegex(ProtocolError, "manifest page"):
+                discover_external_media(client, self.snapshot())
+            for mode in ("duplicate", "wrong-ordinal"):
+                with self.assertRaisesRegex(ProtocolError, "manifest page"):
+                    discover_external_media(client, self.snapshot())
+            mode = "revoked"
+            with self.assertRaises(PangrovaError):
                 discover_external_media(client, self.snapshot())
             mode = "over-limit"
             with self.assertRaisesRegex(ProtocolError, "page chain exceeds"):

@@ -83,6 +83,21 @@ class FrozenMediaQualityGateTest {
                 java.util.Set.of("one", "two", "three"))).hasMessageContaining("original frozen roster");
     }
 
+    @Test
+    void exactQualityCoversMoreThan128PublishedMembersWithoutChangingTheCohortBound() {
+        var assignments = java.util.stream.IntStream.range(0, 129)
+                .mapToObj(index -> new Assignment("clip-" + index, "trajectory", Split.TRAIN)).toList();
+        var rows = java.util.stream.IntStream.range(0, 129)
+                .mapToObj(index -> new Member("clip-" + index, "a".repeat(64), index, 1)).toList();
+        var policy = new Policy("v1", List.of(AllowedUse.TRAINING), Map.of(Split.TRAIN, 129), assignments);
+        var result = FrozenMediaQualityGate.evaluate("b".repeat(64), "c".repeat(64), "d".repeat(64), policy, rows);
+        assertThat(result.allowsPublication()).isTrue();
+        assertThat(result.splitCounts()).containsEntry(Split.TRAIN, 129);
+        assertThatThrownBy(() -> new FrozenMediaQualityGate.Cohort(
+                "too-large", FrozenMediaQualityGate.CohortKind.DOCUMENT, "e".repeat(64),
+                assignments.stream().map(Assignment::memberId).toList())).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static Policy policy(String groupOne, String groupTwo) {
         return new Policy("v1", List.of(AllowedUse.TRAINING), Map.of(Split.TRAIN, 1, Split.TEST, 1),
                 List.of(new Assignment("one", groupOne, Split.TRAIN), new Assignment("two", groupTwo, Split.TEST)));
