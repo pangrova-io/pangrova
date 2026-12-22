@@ -38,7 +38,7 @@ async fn exact_fixture_object(
         while let Some(chunk) = chunks.try_next().await.unwrap() {
             digest.update(chunk);
         }
-        assert_eq!(format!("{:x}", digest.finalize()), expected);
+        assert_eq!(crate::write::write_identity::hex_digest(&digest.finalize()), expected);
     }
     object
 }

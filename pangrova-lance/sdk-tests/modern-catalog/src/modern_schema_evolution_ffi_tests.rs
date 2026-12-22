@@ -450,7 +450,7 @@ fn field_ipc(field: Field) -> Vec<u8> {
 
 fn intent(timestamp: u64) -> LanceMutationIntent {
     LanceMutationIntent {
-        publication_intent_id: format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes())),
+        publication_intent_id: crate::write::write_identity::hex_digest(&Sha256::digest(Uuid::new_v4().as_bytes())),
         transaction_uuid: Uuid::new_v4().hyphenated().to_string(), timestamp_epoch_nanos: timestamp,
     }
 }
@@ -579,7 +579,7 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
     assert_eq!(origin.path(), "/");
     let prefix = format!("warehouse/{}", Uuid::new_v4());
     let uri = format!("s3://{BUCKET}/{prefix}");
-    let tag = format!("{:x}", Sha256::digest(prefix.as_bytes()));
+    let tag = crate::write::write_identity::hex_digest(&Sha256::digest(prefix.as_bytes()));
     let scope = scope_for(&prefix, &endpoint);
     let catalog = CatalogExecutionBinding {
         catalog_name: "lake".into(), connector_provider: "lance".into(),
@@ -638,7 +638,7 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
     let added = fixture.mutate(&dropped, Change::AddNullableField(LanceAddNullableField {
         arrow_field_schema: field_ipc(Field::new("category", DataType::Int32, true)),
         allocated_field_id: allocated,
-        field_allocation_id: format!("{:x}", Sha256::digest(b"nullable-field-fixture-original-allocation")),
+        field_allocation_id: crate::write::write_identity::hex_digest(&Sha256::digest(b"nullable-field-fixture-original-allocation")),
     }), INITIAL_TIME + 3, schema(Some("category")));
     let expected = vec![vec![Some(10), Some(100)], vec![Some(20), None], vec![Some(30), Some(300)]];
     assert_eq!(fixture.runtime.block_on(original.read(&fixture.storage, &fixture.security, &["id", "value"])), expected);

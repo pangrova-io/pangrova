@@ -164,7 +164,7 @@ fn official_row_delete_preserves_parent_and_reopens_inline_visibility() {
         let mut objects = session.objects.clone();
         let raw = sdk.read_one_all(&path).await.unwrap();
         let digest: [u8; 32] = Sha256::digest(&raw).into();
-        objects.authority = SnapshotAuthority::verified(path.clone(), accepted.version, format!("{:x}", Sha256::digest(&raw)));
+        objects.authority = SnapshotAuthority::verified(path.clone(), accepted.version, crate::write::write_identity::hex_digest(&Sha256::digest(&raw)));
         let post = StableRowScope::from_manifest("delete-candidate".into(), &accepted, &objects, 1_048_576, METADATA_BUDGET).await.unwrap();
         assert_eq!(post.visible_rows(), 7);
         // A normal selected partition may read physical row positions using
@@ -755,7 +755,7 @@ fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFile
         closure.authority = crate::table::accepted_objects::SnapshotAuthority::verified(
             manifest_path,
             accepted.version,
-            format!("{:x}", digest.finalize()),
+            crate::write::write_identity::hex_digest(&digest.finalize()),
         );
         closure.receipts.insert((None, output_path), output);
         let scope = StableRowScope::from_manifest(
@@ -1310,10 +1310,7 @@ fn native_private_semantic_membership_reads_actual_blob_snapshot() {
         for fixture in [fixture, &blob_first] {
             let (mut actual, _, _) = load_fixture_scope(&root, fixture, &store).await;
             let identity = SemanticSchemaIdentityV3::from_arrow(&Schema::from(&actual.schema));
-            let id = format!(
-                "{:x}",
-                Sha256::digest(fixture["label"].as_str().unwrap().as_bytes())
-            );
+            let id = crate::write::write_identity::hex_digest(&Sha256::digest(fixture["label"].as_str().unwrap().as_bytes()));
             let mut accepted = input(&root, fixture, &store).await;
             let path = accepted
                 .dataset_root

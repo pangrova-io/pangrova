@@ -631,7 +631,7 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
         assert_eq!(accepted.timestamp_nanos, timestamp);
         assert_eq!(accepted.data_storage_format, original.data_storage_format);
         objects.authority =
-            SnapshotAuthority::verified(path, accepted.version, format!("{:x}", digest.finalize()));
+            SnapshotAuthority::verified(path, accepted.version, crate::write::write_identity::hex_digest(&digest.finalize()));
         let scope = StableRowScope::from_manifest(
             "reordered-table-project".to_owned(),
             &accepted,
