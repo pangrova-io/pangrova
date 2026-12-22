@@ -450,7 +450,7 @@ falling back to a different row set.
 
 ## 13. Project Structure
 
-Authoritative code locations are `pangrova-worker-native/src` for Native
+Authoritative code locations are `pangrova-velox/src` for Native
 execution, shuffle and JNI; `pangrova-worker/src/main/java` for Worker
 admission/lifecycle and connector write callbacks; and
 `pangrova-protocol/src/main/proto/pangrova/protocol/v2` for the shared

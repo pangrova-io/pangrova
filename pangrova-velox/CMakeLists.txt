@@ -1,5 +1,5 @@
 # ==============================================================================
-# pangrova-worker-native: C++ Native Execution Engine (Velox-based)
+# pangrova-velox: C++ Native Execution Engine (Velox-based)
 #
 # Architecture (industry-standard, modeled after Apache Gluten + Netty tcnative):
 #   - Single SHARED library output (libpangrova_native.dylib/so) — no static lib
@@ -10,7 +10,7 @@
 #   - Production builds: all deps statically linked, self-contained
 # ==============================================================================
 cmake_minimum_required(VERSION 3.20)
-project(pangrova-worker-native VERSION 0.1.0 LANGUAGES CXX)
+project(pangrova-velox VERSION 0.1.0 LANGUAGES CXX)
 # The canonical artifact is a shared JNI library. Build every embedded
 # static dependency (OpenTelemetry, simdjson, …) as position-independent code
 # so AArch64 TLS and relocation models stay valid inside the shared object.
@@ -114,7 +114,7 @@ endif()
 if(NOT PANGROVA_DEPS_PREFIX OR NOT EXISTS "${PANGROVA_DEPS_PREFIX}")
   message(FATAL_ERROR
     "PANGROVA_DEPS_PREFIX not set or directory does not exist.\n"
-    "Run: ./pangrova-worker-native/bin/setup-native-build-env.sh\n"
+    "Run: ./pangrova-velox/bin/setup-native-build-env.sh\n"
     "Or set -DPANGROVA_DEPS_PREFIX=/path/to/native-deps")
 endif()
 

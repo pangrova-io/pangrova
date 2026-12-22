@@ -13,10 +13,10 @@
 #   5. Velox       → execution engine (bundles folly/glog/gflags/fmt/boost)
 #
 # Usage:
-#   ./pangrova-worker-native/bin/setup-native-build-env.sh
-#   ./pangrova-worker-native/bin/setup-native-build-env.sh --check-tools
-#   SKIP_VELOX=1 ./pangrova-worker-native/bin/setup-native-build-env.sh
-#   SKIP_DEPS=1 ./pangrova-worker-native/bin/setup-native-build-env.sh
+#   ./pangrova-velox/bin/setup-native-build-env.sh
+#   ./pangrova-velox/bin/setup-native-build-env.sh --check-tools
+#   SKIP_VELOX=1 ./pangrova-velox/bin/setup-native-build-env.sh
+#   SKIP_DEPS=1 ./pangrova-velox/bin/setup-native-build-env.sh
 #   PANGROVA_NATIVE_BUILD_PHASE=dependencies|velox|arrow-flight to split build phases
 #   SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox for verified macOS CI stages
 #

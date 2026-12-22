@@ -63,19 +63,19 @@ def needs_website(paths):
 def needs_lance_sdk(paths):
     """Keep the official SDK and ABI probes on their production and gate inputs."""
     for name in paths:
-        if name.startswith(("pangrova-worker-native/lance-ffi/",
-                            "pangrova-worker-native/filesystem-transport/",
+        if name.startswith(("pangrova-velox/lance-ffi/",
+                            "pangrova-velox/filesystem-transport/",
                             "pangrova-protocol/src/main/proto/",
                             "pangrova-protocol/src/main/proto-imports/",
                             ".pangrova/scripts/proto-descriptors/",
                             ".github/actions/prepare-proto-toolchain/")):
             return True
-        if name in {"pangrova-worker-native/src/lance/LanceBlobInputLimits.h",
-                    "pangrova-worker-native/src/lance/LanceOrdinaryFileStage.h",
-                    "pangrova-worker-native/src/engine/columnar/FixedVectorArrayProjection.h",
-                    "pangrova-worker-native/src/engine/memory/ArrowBufferOwnership.h",
-                    "pangrova-worker-native/bin/build-lance-ffi.sh",
-                    "pangrova-worker-native/bin/lance-ffi-provenance.py",
+        if name in {"pangrova-velox/src/lance/LanceBlobInputLimits.h",
+                    "pangrova-velox/src/lance/LanceOrdinaryFileStage.h",
+                    "pangrova-velox/src/engine/columnar/FixedVectorArrayProjection.h",
+                    "pangrova-velox/src/engine/memory/ArrowBufferOwnership.h",
+                    "pangrova-velox/bin/build-lance-ffi.sh",
+                    "pangrova-velox/bin/lance-ffi-provenance.py",
                     ".pangrova/scripts/proto-descriptor-diff.sh",
                     ".pangrova/scripts/ProtoDescriptorManifest.java",
                     ".github/actions/setup-native-build/install-pinned-rust-toolchain.py",
@@ -86,10 +86,10 @@ def needs_lance_sdk(paths):
             return True
         # Match the original basename.* inputs without traversing subdirectories.
         directory, _, filename = name.rpartition("/")
-        if directory == "pangrova-worker-native/src/lance" and filename.startswith((
+        if directory == "pangrova-velox/src/lance" and filename.startswith((
                 "LanceBlobInputReader.", "LanceBlobInputProjection.", "LanceBlobInputSpool.")):
             return True
-        if directory == "pangrova-worker-native/src/engine/resource" and filename.startswith((
+        if directory == "pangrova-velox/src/engine/resource" and filename.startswith((
                 "VerifiedTabularRangeReader.", "OrderedTabularChunkWriter.",
                 "BoundedTabularOutputStream.", "FileContentIdentity.")):
             return True
@@ -143,7 +143,7 @@ def needs_native_checks(paths):
             continue
         if name.endswith(('/ActualNativeCatalogue.java', '/ActualNativeCatalogueTest.java')):
             return True
-        if name.startswith(('pangrova-worker/', 'pangrova-worker-native/',
+        if name.startswith(('pangrova-worker/', 'pangrova-velox/',
                             'pangrova-native-bundle/', 'pangrova-protocol/')):
             return True
         # Other Java leaves do not own JNI. Production-image E2E still verifies
@@ -177,7 +177,7 @@ def needs_performance(paths):
         if name in {".github/workflows/deploy-website.yml",
                     ".github/workflows/nightly-operator-fuzzer.yml"}:
             continue
-        if name.startswith(("pangrova-worker-native/", ".github/",
+        if name.startswith(("pangrova-velox/", ".github/",
                             "deploy/", "config/", "etc/", "bin/")):
             return True
         if "src/test" in name or name.startswith(".pangrova/scripts/tests/"):

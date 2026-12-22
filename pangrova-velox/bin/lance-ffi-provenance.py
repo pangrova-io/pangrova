@@ -21,7 +21,7 @@ def digest(path):
 
 
 def inputs(root):
-    native = root / "pangrova-worker-native"
+    native = root / "pangrova-velox"
     crate = native / "lance-ffi"
     files = [crate / name for name in ("Cargo.toml", "Cargo.lock", "build.rs",
                                       "rust-toolchain.toml", ".cargo/config.toml")]
@@ -115,13 +115,13 @@ def seal(root, archive, header, target, captured, link_log=None):
     before = json.loads(captured.read_text())
     if before != inputs(root):
         raise ValueError("Lance inputs changed during compilation; rebuild before linking")
-    expected_header = root / "pangrova-worker-native/lance-ffi/include/lance_c_ffi.h"
+    expected_header = root / "pangrova-velox/lance-ffi/include/lance_c_ffi.h"
     filesystem_header = header.with_name("pangrova_fs_ffi.h")
     if digest(filesystem_header) != digest(expected_header.with_name(filesystem_header.name)):
         raise ValueError("Native filesystem installed header differs from its source")
     if digest(header) != digest(expected_header):
         raise ValueError("Lance installed header differs from its source")
-    official_abi_surface(header, archive, root / "pangrova-worker-native/lance-ffi", require_compiler=True)
+    official_abi_surface(header, archive, root / "pangrova-velox/lance-ffi", require_compiler=True)
     receipt = {"version": 1, "target": target, "inputs": before,
                "archive_sha256": digest(archive), "header_sha256": digest(header),
                "filesystem_header_sha256": digest(header.with_name("pangrova_fs_ffi.h"))}
@@ -143,7 +143,7 @@ def verify(root, archive, header, target, *, show_link_flags=False):
         expected["native_link_flags"] = validated_link_flags(receipt["native_link_flags"], target)
     if receipt != expected:
         raise ValueError("Lance archive/header/source provenance differs; rebuild with build-lance-ffi.sh")
-    official_abi_surface(header, archive, root / "pangrova-worker-native/lance-ffi", require_compiler=False)
+    official_abi_surface(header, archive, root / "pangrova-velox/lance-ffi", require_compiler=False)
     if show_link_flags:
         if "native_link_flags" not in expected:
             raise ValueError("Sealed release archive has no native-link receipt")
@@ -153,7 +153,7 @@ def verify(root, archive, header, target, *, show_link_flags=False):
 
 def verify_official_resolution(root, metadata):
     """Validate the actual selected official SDK graph, not all optional lock entries."""
-    manifest = (root / "pangrova-worker-native/lance-ffi/Cargo.toml").resolve()
+    manifest = (root / "pangrova-velox/lance-ffi/Cargo.toml").resolve()
     declared = manifest.read_text()
 
     def declared_version(name):
@@ -193,7 +193,7 @@ def verify_official_resolution(root, metadata):
         raise ValueError("Expected the pinned official Object Store at the SDK adapter")
 
     transport = [entry for entry in root_dependencies if entry["name"] == "pangrova-native-filesystem"]
-    transport_manifest = (root / "pangrova-worker-native/filesystem-transport/Cargo.toml").resolve()
+    transport_manifest = (root / "pangrova-velox/filesystem-transport/Cargo.toml").resolve()
     if len(transport) != 1 or transport[0]["source"] is not None or \
             Path(transport[0]["manifest_path"]).resolve() != transport_manifest:
         raise ValueError("Expected the local format-neutral Native filesystem transport")

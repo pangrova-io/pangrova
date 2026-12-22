@@ -32,7 +32,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
+          fixture=pangrova-velox/lance-ffi/sdk-tests/modern-catalog
           work="$RUNNER_TEMP/lance-ordinary-dataset"
           mkdir -p -- "$work"
           python3 -m venv "$work/pinned-python"
@@ -44,7 +44,7 @@ jobs:
           "$pinned" "$fixture/scalar_index_fixtures.py" "$work/official-scalar-index" | tee "$work/official-scalar-index.log"
           "$pinned" "$fixture/official_search_fixtures.py" "$work/official-search" | tee "$work/official-search.log"
           "$pinned" "$fixture/official_row_mutation_fixtures.py" "$work/official-row-mutation" | tee "$work/official-row-mutation.log"
-          src=pangrova-worker-native/src
+          src=pangrova-velox/src
           arrow_include="$("$pinned" -c 'import pyarrow; print(pyarrow.get_include())')"
           arrow_lib="$("$pinned" -c 'import pyarrow; print(pyarrow.get_library_dirs()[0])')"
           test -f "$arrow_lib/libarrow.so.2000"
@@ -60,7 +60,7 @@ jobs:
           "$pinned" "$fixture/native_managed_blob_stream.py" "$work/native-managed-media" \
             "$work/native-managed-blob-stream.so" | tee "$work/native-managed-media.log"
       - name: Verify repository-pinned Rust toolchain
-        working-directory: pangrova-worker-native/lance-ffi
+        working-directory: pangrova-velox/lance-ffi
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
@@ -70,18 +70,18 @@ jobs:
           set -euo pipefail
           host="$(rustc -vV | sed -n 's/^host: //p')"
           test -n "$host"
-          bash pangrova-worker-native/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
-          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
+          bash pangrova-velox/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
+          archive="pangrova-velox/lance-ffi/target/$host/release/liblance_c_ffi.a"
           test -f "$archive"
           test -f "$archive.provenance.json"
           # Prove the normal warm path against the same sealed archive, without running Cargo again.
-          bash pangrova-worker-native/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
+          bash pangrova-velox/bin/build-lance-ffi.sh --target "$host" --record-native-link-flags
       - name: Read real historical Datasets through the canonical ABI
         shell: bash
         run: |
           set -euo pipefail
-          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
-          crate=pangrova-worker-native/lance-ffi/Cargo.toml
+          fixture=pangrova-velox/lance-ffi/sdk-tests/modern-catalog
+          crate=pangrova-velox/lance-ffi/Cargo.toml
           work="$RUNNER_TEMP/lance-ordinary-dataset"
           mkdir -p -- "$work"
           python3 -m venv "$work/legacy-python"
@@ -91,22 +91,22 @@ jobs:
           export PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$work/physical"
           "$legacy" "$fixture/physical_fixtures.py" legacy "$PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT"
           host="$(rustc -vV | sed -n 's/^host: //p')"
-          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
-          link_flags="$(python3 pangrova-worker-native/bin/lance-ffi-provenance.py read-link-flags \
+          archive="pangrova-velox/lance-ffi/target/$host/release/liblance_c_ffi.a"
+          link_flags="$(python3 pangrova-velox/bin/lance-ffi-provenance.py read-link-flags \
             --root "$GITHUB_WORKSPACE" --archive "$archive" \
-            --header pangrova-worker-native/lance-ffi/include/lance_c_ffi.h --target "$host")"
+            --header pangrova-velox/lance-ffi/include/lance_c_ffi.h --target "$host")"
           printf '%s\n' "$link_flags" > "$work/native-static-libs.log"
           test -n "$link_flags"
           read -r -a native_libs <<< "$link_flags"
           arrow_include="$("$legacy" -c 'import pyarrow; print(pyarrow.get_include())')"
           "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
-            -I pangrova-worker-native/lance-ffi/include -I "$arrow_include" \
+            -I pangrova-velox/lance-ffi/include -I "$arrow_include" \
             "$fixture/modern_managed_abi_probe.cc" "$archive" "${native_libs[@]}" \
             -o "$work/modern-managed-abi-probe"
           "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
-            -I pangrova-worker-native/lance-ffi/include -I "$arrow_include" \
-            -I pangrova-worker-native/src "$fixture/modern_write_abi_probe.cc" \
-            pangrova-worker-native/src/engine/resource/FileContentIdentity.cpp \
+            -I pangrova-velox/lance-ffi/include -I "$arrow_include" \
+            -I pangrova-velox/src "$fixture/modern_write_abi_probe.cc" \
+            pangrova-velox/src/engine/resource/FileContentIdentity.cpp \
             "$archive" -lcrypto "${native_libs[@]}" \
             -o "$work/modern-write-abi-probe"
           export PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT="$work/managed-abi"
@@ -243,18 +243,18 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/lance-ordinary-dataset"
-          crate=pangrova-worker-native/lance-ffi/Cargo.toml
+          crate=pangrova-velox/lance-ffi/Cargo.toml
           host="$(rustc -vV | sed -n 's/^host: //p')"
           test -n "$host"
-          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
-          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
+          fixture=pangrova-velox/lance-ffi/sdk-tests/modern-catalog
+          archive="pangrova-velox/lance-ffi/target/$host/release/liblance_c_ffi.a"
           test -f "$archive"
-          link_flags="$(python3 pangrova-worker-native/bin/lance-ffi-provenance.py read-link-flags \
+          link_flags="$(python3 pangrova-velox/bin/lance-ffi-provenance.py read-link-flags \
             --root "$GITHUB_WORKSPACE" --archive "$archive" \
-            --header pangrova-worker-native/lance-ffi/include/lance_c_ffi.h --target "$host")"
+            --header pangrova-velox/lance-ffi/include/lance_c_ffi.h --target "$host")"
           test -n "$link_flags"
           read -r -a native_libs <<< "$link_flags"
-          "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I pangrova-worker-native/lance-ffi/include \
+          "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I pangrova-velox/lance-ffi/include \
             "$fixture/modern_schema_evolution_abi_probe.cc" "$archive" "${native_libs[@]}" \
             -o "$work/modern-schema-evolution-abi-probe"
           # Same versioned MinIO image and normalized entrypoint as the Java testkit.
@@ -302,7 +302,7 @@ jobs:
         with:
           name: lance-production-archive-receipt
           path: |
-            pangrova-worker-native/lance-ffi/target/*/release/liblance_c_ffi.a.provenance.json
+            pangrova-velox/lance-ffi/target/*/release/liblance_c_ffi.a.provenance.json
             ${{ runner.temp }}/lance-ordinary-dataset/official-sequence.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-media.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index.log

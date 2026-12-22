@@ -246,7 +246,7 @@ are usable. See [Query Optimization](query-optimization.md) and [AI Architecture
 
 ### 5.5 Native Execution
 
-`pangrova-worker-native` owns Velox integration, Native operators, storage readers
+`pangrova-velox` owns Velox integration, Native operators, storage readers
 and writers, artifact processing, exchange, memory, and result production.
 Native registries are C++ integration points, not Java service-loader interfaces.
 
@@ -261,7 +261,7 @@ This is a selected ownership map, not a fixed count of Maven reactor modules.
 | Parsing and planning | `pangrova-parser`, `pangrova-planner` |
 | Coordination and metadata | `pangrova-coordination/pangrova-coordination-control`, `pangrova-metadata/pangrova-metadata-catalog` |
 | Query and durable generation contracts/runtime | `pangrova-query`; `pangrova-generation` contains API, codec and core leaves; immutable generation values belong to Generation API, wire layouts/encoding to Codec, and storage contracts and PostgreSQL implementations live in `pangrova-persistence/pangrova-persistence-generation-api` / `pangrova-persistence-generation-postgresql`, with borrowed-connection ports in `pangrova-persistence/pangrova-persistence-jdbc-api` (cross-domain transaction providers live in Workflow PostgreSQL, publication stores in Generation PostgreSQL, and Server composes them) |
-| Execution | `pangrova-worker`, `pangrova-worker-native`, `pangrova-shuffle`, `pangrova-transport` |
+| Execution | `pangrova-worker`, `pangrova-velox`, `pangrova-shuffle`, `pangrova-transport` |
 | Connectors | `pangrova-connector/pangrova-connector-api` (API/SPI), `pangrova-connector/pangrova-connector-runtime`, `pangrova-connector-{iceberg,paimon,lance}` providers |
 | Platform services | Security API/Core, PostgreSQL/Tenant-memory persistence, and authentication/policy/secret/KMS Providers, `pangrova-operations`, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |
 | Server, clients and packaging | `pangrova-server/pangrova-server-coordinator`, `pangrova-client`, `pangrova-standalone`, `pangrova-native-bundle` |

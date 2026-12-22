@@ -321,7 +321,7 @@ function QuickStart() {
             <Tabs>
               <TabItem value="standalone" label="Standalone" default>
                 <CodeBlock language="bash">
-{`./pangrova-worker-native/bin/build-native.sh
+{`./pangrova-velox/bin/build-native.sh
 mvn clean package -DskipTests
 ./bin/pangrova-standalone.sh`}
                 </CodeBlock>

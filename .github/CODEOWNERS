@@ -6,7 +6,7 @@
 /pangrova-protocol/ @pangrova/core
 
 # Native
-/pangrova-worker-native/ @pangrova/native
+/pangrova-velox/ @pangrova/native
 
 # Connectors
 /pangrova-connector/ @pangrova/connectors

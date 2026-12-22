@@ -49,8 +49,8 @@ package the exact JNI library once for the combined candidate. Run the applicabl
 Native tests and stage the matching Java runtime.
 
 ```bash
-./pangrova-worker-native/bin/build-native.sh
-python3 pangrova-worker-native/bin/run-native-tests.py
+./pangrova-velox/bin/build-native.sh
+python3 pangrova-velox/bin/run-native-tests.py
 ```
 
 Native memory, ownership, JNI and concurrency changes require matching ASan
@@ -96,7 +96,7 @@ x86_64. Locally, build the same layout from this workstation with:
 
 ```bash
 mkdir -p /tmp/pangrova-runtime
-.pangrova/scripts/stage-local-runtime.sh pangrova-worker-native/build /tmp/pangrova-runtime
+.pangrova/scripts/stage-local-runtime.sh pangrova-velox/build /tmp/pangrova-runtime
 ```
 
 The staging command packages the selected JNI library for both the Worker and
@@ -126,7 +126,7 @@ Create a new stage to exercise a newer build.
 
 ```bash
 mkdir -p /tmp/pangrova-isolated-runtime
-.pangrova/scripts/stage-local-runtime.sh pangrova-worker-native/build \
+.pangrova/scripts/stage-local-runtime.sh pangrova-velox/build \
   /tmp/pangrova-isolated-runtime --isolated-connector-candidate
 ```
 

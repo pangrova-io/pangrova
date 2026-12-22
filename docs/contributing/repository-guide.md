@@ -37,7 +37,7 @@ The root README is an introduction; development inventories belong here.
 | `pangrova-coordination` | Coordination API/Core plus the optional ZooKeeper provider; PostgreSQL and Memory persistence providers live under `pangrova-persistence/pangrova-persistence-coordination-*` |
 | `pangrova-server` | Coordinator, Worker and standalone role assemblies, bootstrap and HTTP entry points |
 | `pangrova-worker` | Worker process, task lifecycle, transport and JNI native bridge |
-| `pangrova-worker-native` | C++20 execution, JNI, Velox adapters and Lance FFI |
+| `pangrova-velox` | C++20 execution, JNI, Velox adapters and Lance FFI |
 | `pangrova-native-bundle` | Platform-specific JNI library packaging |
 | `pangrova-connector` | Iceberg, Paimon and Lance connector modules |
 | `pangrova-metadata` | Metadata API/Core, catalog resolution, projection and synchronization |
@@ -83,9 +83,9 @@ or `.gitkeep` files.
 |---|---|
 | Manage local processes | `bin/pangrova.sh` delegates to role-specific commands |
 | Verify the official Iceberg release | `.pangrova/scripts/verify-iceberg-release.sh` |
-| Build native dependencies, Lance, engine and JNI package | `pangrova-worker-native/bin/build-native.sh` |
-| Check native tools without installing packages | `pangrova-worker-native/bin/setup-native-build-env.sh --check-tools` |
-| Test native runtime | `python3 pangrova-worker-native/bin/run-native-tests.py` |
+| Build native dependencies, Lance, engine and JNI package | `pangrova-velox/bin/build-native.sh` |
+| Check native tools without installing packages | `pangrova-velox/bin/setup-native-build-env.sh --check-tools` |
+| Test native runtime | `python3 pangrova-velox/bin/run-native-tests.py` |
 | Validate instruction layout | `.pangrova/setup.sh --check` |
 | Validate website | `pnpm run typecheck` and `pnpm run build` in `website/` |
 | Generate TPC data | `python3 pangrova-testing/pangrova-testing-benchmark/scripts/generate_tpc_data.py --help` |

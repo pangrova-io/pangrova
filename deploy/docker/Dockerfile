@@ -2,7 +2,7 @@
 # The canonical Bake graph binds this context to the matching Native target.
 FROM native_build AS native-release
 WORKDIR /workspace
-COPY pangrova-worker-native/ /expected/pangrova-worker-native/
+COPY pangrova-velox/ /expected/pangrova-velox/
 COPY pangrova-protocol/src/main/proto/ /expected/pangrova-protocol/src/main/proto/
 COPY pangrova-protocol/src/main/proto-imports/ /expected/pangrova-protocol/src/main/proto-imports/
 COPY .pangrova/scripts/proto-descriptors/ /expected/.pangrova/scripts/proto-descriptors/
@@ -10,8 +10,8 @@ COPY pangrova-protocol/src/main/resources/function-contracts/ /expected/pangrova
 COPY pangrova-protocol/tools/function-contracts/ /expected/pangrova-protocol/tools/function-contracts/
 COPY deploy/docker/verify-native-source.sh /verify-native-source.sh
 RUN bash /verify-native-source.sh /expected /workspace \
-    && pangrova-worker-native/bin/package-native-lib.sh --production \
-        /workspace/pangrova-worker-native/build/libpangrova_native.so
+    && pangrova-velox/bin/package-native-lib.sh --production \
+        /workspace/pangrova-velox/build/libpangrova_native.so
 
 FROM maven:3.9-eclipse-temurin-17@sha256:1a352420f7aba21f5ad08df31bab55f74c013fb491f1ae8ab1dd7ff9ed698584 AS java-build-base
 WORKDIR /build
@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 \
     && rm -rf /var/lib/apt/lists/*
 # The complete reactor defines dependencies; there is no stale manual POM cache inventory.
 COPY . .
-COPY --from=native-release /workspace/pangrova-worker-native/build/libpangrova_native.so /native/libpangrova_native.so
+COPY --from=native-release /workspace/pangrova-velox/build/libpangrova_native.so /native/libpangrova_native.so
 ARG MAVEN_ARGS
 # Hadoop's Jersey 1 server contains shaded ASM classes also present in Jersey 4.
 # Keep its client/core dependencies, but omit the unused legacy server stack.

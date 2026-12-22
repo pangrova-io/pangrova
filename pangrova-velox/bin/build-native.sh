@@ -5,10 +5,10 @@
 # Idempotent: safe to run repeatedly. Skips already-built deps.
 #
 # Usage:
-#   ./pangrova-worker-native/bin/build-native.sh              # full pipeline
-#   ./pangrova-worker-native/bin/build-native.sh --skip-deps  # skip deps rebuild
-#   ./pangrova-worker-native/bin/build-native.sh --skip-velox # skip Velox rebuild
-#   ./pangrova-worker-native/bin/build-native.sh --clean      # clean build dir
+#   ./pangrova-velox/bin/build-native.sh              # full pipeline
+#   ./pangrova-velox/bin/build-native.sh --skip-deps  # skip deps rebuild
+#   ./pangrova-velox/bin/build-native.sh --skip-velox # skip Velox rebuild
+#   ./pangrova-velox/bin/build-native.sh --clean      # clean build dir
 #
 # What it does:
 #   1. Run setup-native-build-env.sh (builds hermetic deps + Velox)

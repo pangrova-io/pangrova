@@ -45,5 +45,5 @@ runs:
       shell: bash
       run: |
         die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-        source pangrova-worker-native/bin/resolve-darwin-libevent.sh
+        source pangrova-velox/bin/resolve-darwin-libevent.sh
         resolve_darwin_libevent "$(command -v brew)" install
