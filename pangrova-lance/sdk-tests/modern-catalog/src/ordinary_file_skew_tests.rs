@@ -17,13 +17,13 @@ use crate::{
         AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum, ExactObjectRevisionRef,
         ExecutionOwnerIdentity, LanceReadObjectReceipt, LanceWriteBinding, LanceWriteOperation,
         OrdinaryDatasetFileIssuance, TaskAttemptId},
-    exact_object::ExactObject,
-    modern_ordinary_file_ffi::*,
-    modern_read_ffi::{lance_ffi_last_error, runtime},
-    modern_snapshot_change::{OriginalInitialWinner, prepare_initial_from_original_winners,
+    storage::exact_object::ExactObject,
+    ffi::ordinary_file::*,
+    ffi::reader::{lance_ffi_last_error, runtime},
+    write::snapshot_change::{OriginalInitialWinner, prepare_initial_from_original_winners,
         prepare_existing_from_original_winners, read_original_ordinary_base},
-    modern_storage_ffi::{LanceCBuffer, lance_ffi_buffer_free},
-    write_identity::hex_digest,
+    ffi::storage::{LanceCBuffer, lance_ffi_buffer_free},
+    write::write_identity::hex_digest,
 };
 
 const FILE_BYTES: u64 = 1024 * 1024; // Smaller admitted bound, not an increased production cap.
@@ -86,7 +86,7 @@ fn member_path(root: &Path, relative: &str) -> Path {
 fn put_observed(rt: &Runtime, store: &Arc<dyn ObjectStore>, path: &Path, bytes: Vec<u8>) -> ExactObject {
     rt.block_on(async {
         store.put(path, bytes.into()).await.unwrap();
-        let observed = crate::control_metadata::observe(store.as_ref(), path, None).await.unwrap();
+        let observed = crate::table::control_metadata::observe(store.as_ref(), path, None).await.unwrap();
         ExactObject::new(store.clone(), observed, 64 * 1024).unwrap()
     })
 }
@@ -131,7 +131,7 @@ fn write_original(rt: &Runtime, store: &Arc<dyn ObjectStore>, spill: &FsPath, ro
     }).collect();
     let uris: Vec<_> = names.iter().map(|file| format!("{ROOT_URI}/data/{file}")).collect();
     let base_bytes = base.as_ref().map_or(&[][..], |base| base.bytes);
-    let fence = crate::physical_schema_identity::try_fingerprint(schema.as_ref()).unwrap();
+    let fence = crate::schema::physical_schema_identity::try_fingerprint(schema.as_ref()).unwrap();
     let prefix = format!("_pangrova/write-staging/{name}");
     let version = base.as_ref().map_or(0, |base| base.reference.version);
     let binding = LanceWriteBinding {
@@ -227,9 +227,9 @@ fn manifest_rows(rt: &Runtime, manifest: &lance_table::format::Manifest, root: &
             let (receipt, _) = winners.iter().flat_map(|winner| &winner.data)
                 .find(|(receipt, _)| receipt.location() == &path).unwrap();
             let count = fragment.physical_rows.unwrap() as u64;
-            let reader = crate::physical_file::open_exact_file(receipt.clone(),
+            let reader = crate::read::physical_file::open_exact_file(receipt.clone(),
                 lance_file::version::ConcreteFileVersion::V2_0, count, Some(fence), METADATA_BYTES).await.unwrap();
-            let mut batches = crate::physical_file::read_projected(&reader, &["id", "label"], 0..count, 32).await.unwrap();
+            let mut batches = crate::read::physical_file::read_projected(&reader, &["id", "label"], 0..count, 32).await.unwrap();
             while let Some(batch) = batches.try_next().await.unwrap() {
                 let ids = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
                 let labels = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
@@ -265,7 +265,7 @@ fn official_skewed_variable_native_ordinals_preserve_values_and_history() {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false),
         Field::new("label", DataType::Utf8, true)]));
     let catalog = CatalogExecutionBinding { catalog_name: "fixture-lake".into(), ..Default::default() };
-    let fence = crate::physical_schema_identity::try_fingerprint(schema.as_ref()).unwrap();
+    let fence = crate::schema::physical_schema_identity::try_fingerprint(schema.as_ref()).unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let root = Path::from("variable-ordinary");
     let first_values = rows(1);

@@ -78,6 +78,17 @@ retain their existing entry points.
 Do not point `LANCE_FFI_PREFIX` at an old archive: the seal includes the source
 layout, both headers and the canonical protocol inputs.
 
+Within `pangrova-lance`, use the C header `include/lance_c_ffi.h` as the external
+entry point and `src/ffi/` for its implementation. Start in `src/table/snapshot.rs`
+for an immutable read session. Its index, maintenance and mutation submodules
+stay attached to the same session so its ownership checks remain private.
+Use `src/read/` for scans and Arrow output, `src/write/` for staging and candidate
+preparation, and `src/blob/` for media contracts and ownership. Format-neutral
+provider transport stays in the independent Native filesystem module; the
+Lance-specific adapters are in `src/storage/`. Production behavior belongs
+under these domains; SDK-only fixtures live in `sdk-tests/` and are admitted by
+the separate qualification module.
+
 Both Maven and Native function-contract generators require Python 3.10+. Ensure
 `python3` on `PATH` selects that interpreter, including test subprocesses. Set
 `-Dpangrova.function-contract.python=/absolute/path/to/python3` for Maven,

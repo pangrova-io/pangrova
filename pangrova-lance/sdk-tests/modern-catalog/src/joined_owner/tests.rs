@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
-    control_metadata::{observe, read_exact_range_observed, tests::{
+    table::control_metadata::{observe, read_exact_range_observed, tests::{
         historical_s3_fixture, HistoricalS3Get,
     }},
-    exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
-    storage_sdk::scoped_lance_store,
+    storage::exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
+    storage::sdk::scoped_lance_store,
 };
 use object_store::aws::AmazonS3;
 use std::sync::atomic::AtomicUsize;

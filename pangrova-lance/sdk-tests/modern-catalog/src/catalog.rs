@@ -305,7 +305,7 @@ impl ObjectStore for FrozenManifestStore {
         if path != &self.path || options.version.is_some() {
             return Err(frozen_error());
         }
-        crate::control_metadata::sdk_get(&self.bytes, path, options, MAX_MANIFEST_BYTES).await
+        crate::table::control_metadata::sdk_get(&self.bytes, path, options, MAX_MANIFEST_BYTES).await
     }
     fn delete_stream(
         &self,
@@ -360,7 +360,7 @@ async fn freeze(
 ) -> Result<FrozenManifestStore> {
     reference.validate()?;
     let path = reference.manifest_path();
-    let bytes = crate::control_metadata::read(
+    let bytes = crate::table::control_metadata::read(
         physical,
         &path,
         Some(reference.size),
@@ -430,7 +430,7 @@ async fn read_accepted_manifest(
     }
     // The official reader wraps only the already-frozen accepted manifest.
     // No provider client is constructed in this format layer.
-    let sdk = crate::storage_sdk::scoped_lance_store(Arc::new(frozen));
+    let sdk = crate::storage::sdk::scoped_lance_store(Arc::new(frozen));
     let location = resolver
         .resolve_latest_location(&resolver.accepted.base, &sdk)
         .await?;
@@ -466,13 +466,13 @@ async fn read_accepted_manifest(
     }
     require_legacy_fragments(&manifest)?;
     let schema: arrow_schema::Schema = (&manifest.schema).into();
-    crate::blob_contract::require_managed_dataset_schema(&schema).map_err(Error::invalid_input)?;
+    crate::blob::contract::require_managed_dataset_schema(&schema).map_err(Error::invalid_input)?;
     let c_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(&schema)?;
     let legacy = unsafe {
-        crate::physical_schema_identity::import_c_schema(std::ptr::from_ref(&c_schema).cast())
+        crate::schema::physical_schema_identity::import_c_schema(std::ptr::from_ref(&c_schema).cast())
     }
     .map_err(|error| Error::invalid_input(error.to_string()))?;
-    if crate::physical_schema_identity::try_fingerprint(&legacy)
+    if crate::schema::physical_schema_identity::try_fingerprint(&legacy)
         .map_err(|error| Error::invalid_input(error.to_string()))?
         != resolver.accepted.schema_digest
     {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    control_metadata::observe,
-    fixture_scope::{load_fixture_scope, number, snapshot_input as input},
+    table::control_metadata::observe,
+    qualification::fixture_scope::{load_fixture_scope, number, snapshot_input as input},
 };
 use arrow_array::{ffi, Array, Int32Array, StringArray};
 use object_store::{local::LocalFileSystem, ObjectStore};
@@ -578,11 +578,11 @@ fn assembles_ordinary_append_from_multiple_verified_files_on_exact_parent() {
             };
             assert_eq!(read_row_ids(ids).unwrap().iter().collect::<Vec<_>>(),
                 vec![session.manifest.next_row_id + index as u64]);
-            let physical = crate::physical_file::open_exact_file(
+            let physical = crate::read::physical_file::open_exact_file(
                 output.clone(), lance_file::version::ConcreteFileVersion::V2_2, 1, None, METADATA_BUDGET,
             ).await.unwrap();
             let names = expected_schema.fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>();
-            let mut decoded = crate::physical_file::read_projected(&physical, &names, 0..1, 1).await.unwrap();
+            let mut decoded = crate::read::physical_file::read_projected(&physical, &names, 0..1, 1).await.unwrap();
             assert_eq!(decoded.try_next().await.unwrap().unwrap(), original.slice(index, 1));
             assert!(decoded.try_next().await.unwrap().is_none());
         }
@@ -657,7 +657,7 @@ fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFile
         // Read the actual private file while its owner still holds the spill.
         let observed = observe(store.as_ref(), writer.closed_stage().unwrap().object(), None).await.unwrap();
         let exact = ExactObject::new(store, observed, 1_048_576).unwrap();
-        let physical = crate::physical_file::open_exact_file(
+        let physical = crate::read::physical_file::open_exact_file(
             exact,
             format,
             original.num_rows() as u64,
@@ -674,7 +674,7 @@ fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFile
             .iter()
             .map(|field| field.name().as_str())
             .collect::<Vec<_>>();
-        let mut decoded = crate::physical_file::read_projected(
+        let mut decoded = crate::read::physical_file::read_projected(
             &physical,
             &names,
             0..original.num_rows() as u64,
@@ -744,7 +744,7 @@ fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFile
         while let Some(chunk) = chunks.try_next().await.unwrap() {
             digest.update(chunk);
         }
-        let frozen = crate::storage_sdk::scoped_lance_store(Arc::new(
+        let frozen = crate::storage::sdk::scoped_lance_store(Arc::new(
             ExactReadOnlyStore::new(manifest_object, METADATA_BUDGET),
         ));
         let accepted = read_manifest(&frozen, &manifest_path, Some(size)).await.unwrap();
@@ -752,7 +752,7 @@ fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFile
         assert_eq!(accepted.next_row_id, candidate.manifest.next_row_id);
         assert_eq!(accepted.tag, candidate.manifest.tag);
         let mut closure = session.objects.clone();
-        closure.authority = crate::accepted_objects::SnapshotAuthority::verified(
+        closure.authority = crate::table::accepted_objects::SnapshotAuthority::verified(
             manifest_path,
             accepted.version,
             format!("{:x}", digest.finalize()),
@@ -772,7 +772,7 @@ fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFile
         let row = scope.resolve(session.manifest.next_row_id).unwrap();
         assert_eq!(u64::from(row.address().fragment_id()), added_id);
         assert_eq!(row.address().row_offset(), 0);
-        let selected = crate::schema_projection::read_visible_projection(
+        let selected = crate::read::schema_projection::read_visible_projection(
             &accepted,
             &closure,
             std::slice::from_ref(&row),
@@ -856,7 +856,7 @@ fn owned_blob_retains_exact_snapshot_until_range_handle_closes() {
 
 #[test]
 fn selected_blob_field_and_physical_row_keep_the_official_descriptor_range_lazy() {
-    use crate::blob_descriptor::BlobPlacement;
+    use crate::blob::descriptor::BlobPlacement;
     runtime().block_on(async {
         let root = root("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT");
         let doc: Value = serde_json::from_slice(
@@ -984,7 +984,7 @@ fn native_partition_contract_reads_all_real_history_with_exact_physical_holes_an
                     .is_err());
                 reader.set_projection(&columns).unwrap();
                 assert!(reader
-                    .next(crate::reader_output::MAX_BATCH_ROWS + 1)
+                    .next(crate::read::reader_output::MAX_BATCH_ROWS + 1)
                     .await
                     .is_err());
                 let mut pairs = Vec::new();
@@ -1341,7 +1341,7 @@ fn native_private_semantic_membership_reads_actual_blob_snapshot() {
             // This is the positive Worker bootstrap seam: ordinary official SDK
             // Blob manifest bytes, **no** prior V3 or accepted data-object list.
             // In particular the memory store here contains only that manifest.
-            let physical = crate::physical_file::physical_shape_digest(&Schema::from(&actual.schema)).unwrap();
+            let physical = crate::read::physical_file::physical_shape_digest(&Schema::from(&actual.schema)).unwrap();
             assert_ne!(physical, identity.digest());
             let manifest_only = |shape| SnapshotReadInput {
                 membership: ReadMembership::CatalogV1 { id: id.clone(), schema_sha256: shape },
@@ -1632,10 +1632,10 @@ fn selected_position_only_cursor_uses_original_deletion_receipt_without_data_car
 struct LocalJoinedFixtureOwner(ExactObject);
 
 #[async_trait::async_trait]
-impl crate::joined_owner::JoinedExactOwner for LocalJoinedFixtureOwner {
-    async fn stat(&self) -> object_store::Result<crate::joined_owner::JoinedObjectStat> {
+impl crate::storage::joined_owner::JoinedExactOwner for LocalJoinedFixtureOwner {
+    async fn stat(&self) -> object_store::Result<crate::storage::joined_owner::JoinedObjectStat> {
         let actual = self.0.verify().await?;
-        Ok(crate::joined_owner::JoinedObjectStat {
+        Ok(crate::storage::joined_owner::JoinedObjectStat {
             version: "official-local-fixture".to_owned(),
             size: actual.size,
             last_modified_epoch_seconds: actual.last_modified.timestamp(),
@@ -1657,16 +1657,16 @@ impl crate::joined_owner::JoinedExactOwner for LocalJoinedFixtureOwner {
 }
 
 async fn joined_fixture_object(task: &Arc<JoinedReadTask>, original: ExactObject) -> ExactObject {
-    let source = crate::joined_owner::JoinedReadSource::new(
+    let source = crate::storage::joined_owner::JoinedReadSource::new(
         task.clone(), Arc::new(LocalJoinedFixtureOwner(original.clone())),
         original.location().clone(), "official-local-fixture".to_owned(), original.size(),
     ).unwrap();
-    ExactObject::from_joined(source, crate::joined_owner::JOINED_RANGE_BYTES).await.unwrap()
+    ExactObject::from_joined(source, crate::storage::joined_owner::JOINED_RANGE_BYTES).await.unwrap()
 }
 
 #[test]
 fn exact_joined_blob_hydrates_only_actual_descriptor_and_selected_payload() {
-    use crate::blob_descriptor::BlobPlacement;
+    use crate::blob::descriptor::BlobPlacement;
     runtime().block_on(async {
         let root = root("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT");
         let document: Value = serde_json::from_slice(
@@ -2055,7 +2055,7 @@ fn exact_selected_sdk_scalar_count_consumes_real_index_receipts() {
 #[cfg(feature = "official-candidate")]
 #[test]
 fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
-    use crate::modern_read::scalar_index_build::ScalarBuildGrant;
+    use crate::table::snapshot::scalar_index_build::ScalarBuildGrant;
     use object_store::ObjectStoreExt;
     runtime().block_on(async {
         let fixtures_root = root("PANGROVA_LANCE_PARTITION_FIXTURE_ROOT").join("stable-btree");
@@ -2080,7 +2080,7 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
         let source_root = sdk_original.objects.root(None).unwrap().clone();
         let original_path = source_root.clone().join("_pangrova").join("prepared")
             .join(format!("{source_intent}.manifest"));
-        let local_sdk = crate::storage_sdk::scoped_lance_store(store.clone());
+        let local_sdk = crate::storage::sdk::scoped_lance_store(store.clone());
         lance_table::io::commit::write_manifest_file_to_path(&local_sdk, &mut original, None,
             &original_path, None).await.unwrap();
         let source_bytes = store.get(&original_path).await.unwrap().bytes().await.unwrap();
@@ -2142,7 +2142,7 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
                 observe(store.as_ref(), &candidate_path, None).await.unwrap(), 65_536).unwrap(),
             dataset_root: source_root, bases: HashMap::new(), objects: candidates,
         }).await.unwrap();
-        let observed_rows = crate::modern_read::scalar_index_build::observe_scalar_candidate(
+        let observed_rows = crate::table::snapshot::scalar_index_build::observe_scalar_candidate(
             &source, &candidate, &transaction, transaction_sha, &grant, None).await.unwrap();
         assert_eq!(observed_rows, grant.rows);
         let result = candidate.indexed_i64_addresses(candidate_sha, field, 42).await.unwrap();
@@ -2164,7 +2164,7 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
 #[cfg(feature = "official-candidate")]
 #[test]
 fn official_search_stages_reopen_original_vector_and_text_candidates() {
-    use crate::modern_read::{
+    use crate::table::snapshot::{
         index_query::{official_index_details_sha256, OfficialSearchKind, OfficialSearchQuery},
         scalar_index_build::{observe_official_search_candidate, split_official_create_roster, IndexBuildGrant},
     };
@@ -2254,7 +2254,7 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
         let source_root = sdk_original.objects.root(None).unwrap().clone();
         let original_path = source_root.clone().join("_pangrova").join("prepared")
             .join(format!("{source_intent}.manifest"));
-        let local_sdk = crate::storage_sdk::scoped_lance_store(store.clone());
+        let local_sdk = crate::storage::sdk::scoped_lance_store(store.clone());
         lance_table::io::commit::write_manifest_file_to_path(&local_sdk, &mut original, None,
             &original_path, None).await.unwrap();
         let source_bytes = store.get(&original_path).await.unwrap().bytes().await.unwrap();
@@ -2473,7 +2473,7 @@ fn actual_large_snapshot_uses_only_selected_partition_visibility_and_reuses_carr
             let total = number(&fixture["total_physical_rows"]);
             assert!(total > physical_rows);
             if fixture["stable"] == true {
-                assert!(total > crate::row_lineage::MAX_STABLE_SCOPE_ROWS);
+                assert!(total > crate::read::row_lineage::MAX_STABLE_SCOPE_ROWS);
             }
             // Positive inventory contains only this actual partition's file
             // and deletion receipts, not any unselected partition/lineage.
@@ -2840,7 +2840,7 @@ fn sparse_deletions_in_large_fragment_match_official_position_stream() {
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
         let frag = &fixture["fragments"][0];
         let rows = number(&frag["rows"]);
-        assert!(rows > crate::row_lineage::MAX_STABLE_SCOPE_ROWS);
+        assert!(rows > crate::read::row_lineage::MAX_STABLE_SCOPE_ROWS);
         let session = SnapshotReadSession::open(input(&root, &fixture, &store).await,
             rows, METADATA_BUDGET, METADATA_BUDGET as usize).await.unwrap();
         let mut reader = session.partition(number(&frag["id"]), rows,

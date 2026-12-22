@@ -7,8 +7,8 @@ use crate::{
         checksum::Algorithm, exact_object_revision_ref::Provider, AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum,
         ExactObjectRevisionRef, LancePartitionReadReceipts, LanceReadObjectReceipt,
     },
-    physical_file::legacy_digest,
-    reader_output::ROW_POSITION,
+    read::physical_file::legacy_digest,
+    read::reader_output::ROW_POSITION,
 };
 use arrow_array::{ffi as arrow_ffi, Int64Array, RecordBatch, StructArray};
 use arrow_schema::Schema;
@@ -22,7 +22,7 @@ use std::{
 };
 
 #[cfg(not(feature = "native-owner-fixtures"))]
-use crate::joined_owner::native_owner::LanceCObjectStat;
+use crate::storage::joined_owner::native_owner::LanceCObjectStat;
 #[cfg(not(feature = "native-owner-fixtures"))]
 use std::{ffi::c_void, sync::atomic::{AtomicUsize, Ordering}};
 
@@ -420,7 +420,7 @@ fn check_single_scalar_index_read(uri: &str, provider: Provider) {
     assert!(metadata_owner[0].owner.is_null());
     assert_eq!(closed.load(Ordering::Relaxed), 1);
     let planned = LanceScalarIndexReadPlanResult::decode(unsafe { std::slice::from_raw_parts(result.data, result.len) }).unwrap();
-    unsafe { crate::modern_storage_ffi::lance_ffi_buffer_free(result) };
+    unsafe { crate::ffi::storage::lance_ffi_buffer_free(result) };
     assert!(planned.sdk_joined);
     assert_eq!(planned.segment_uuid, segment_uuid);
     assert_eq!(planned.physical_rows, 514);
@@ -504,7 +504,7 @@ pub(crate) fn exercise_exact_multi_scalar_abi(
         request.as_ptr(), request.len(), metadata_owner.as_mut_ptr(), &mut response) }, 0);
     let plan = LanceScalarIndexReadPlanResult::decode(
         unsafe { std::slice::from_raw_parts(response.data, response.len) }).unwrap();
-    unsafe { crate::modern_storage_ffi::lance_ffi_buffer_free(response) };
+    unsafe { crate::ffi::storage::lance_ffi_buffer_free(response) };
     assert!(plan.sdk_joined);
     assert!(plan.segment_uuid.is_empty());
     assert!(metadata_owner[0].owner.is_null());
@@ -560,7 +560,7 @@ fn actual_host_official_index_c_abi_returns_original_ranked_values() {
         LanceOfficialIndexQuery, LanceOfficialVectorL2Query, LanceOfficialBm25MatchQuery,
         lance_official_index_query::Operation,
     };
-    use crate::modern_read::index_query::official_index_details_sha256;
+    use crate::table::snapshot::index_query::official_index_details_sha256;
     let root = PathBuf::from(std::env::var("PANGROVA_LANCE_OFFICIAL_SEARCH_FIXTURE_ROOT").unwrap());
     let inventory: serde_json::Value = serde_json::from_slice(
         &fs::read(root.join("official-search-evidence.json")).unwrap()).unwrap();
@@ -662,7 +662,7 @@ fn actual_host_official_index_c_abi_returns_original_ranked_values() {
         assert!(metadata_owner[0].owner.is_null());
         assert_eq!(closed.load(Ordering::Relaxed), 1);
         let planned = LanceOfficialIndexReadPlanResult::decode(unsafe { std::slice::from_raw_parts(result.data, result.len) }).unwrap();
-        unsafe { crate::modern_storage_ffi::lance_ffi_buffer_free(result) };
+        unsafe { crate::ffi::storage::lance_ffi_buffer_free(result) };
         assert!(planned.sdk_joined);
         assert_eq!(planned.segment_uuid, segment_uuid);
         assert_eq!(planned.physical_rows, 512);
@@ -771,7 +771,7 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
     }
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 47);
+    assert_eq!(crate::ffi::reader::lance_ffi_abi_version(), 47);
     let task = lance_ffi_selected_read_task_open(now + 60_000, 1_048_576, METADATA_BUDGET,
         MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());

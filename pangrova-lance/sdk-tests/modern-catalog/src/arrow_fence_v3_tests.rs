@@ -4,10 +4,10 @@ use std::{collections::HashMap, sync::Arc};
 use arrow_array::{ffi, Array, Int64Array, RecordBatch, StructArray};
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use arrow_schema::{ffi::FFI_ArrowSchema, DataType, Field, Schema};
-use crate::physical_schema_identity::{fingerprint, import_c_schema};
+use crate::schema::physical_schema_identity::{fingerprint, import_c_schema};
 use sha2::{Digest, Sha256};
 
-use crate::semantic_schema_v3::SemanticSchemaIdentityV3;
+use crate::schema::semantic_schema_v3::SemanticSchemaIdentityV3;
 
 #[test]
 fn actual_modern_ipc_sequential_dictionary_assignment_is_not_legacy_identity() {
@@ -74,7 +74,7 @@ fn modern_native_v1_schema_abi_preserves_existing_real_c_data_identity() {
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let exported = FFI_ArrowSchema::try_from(&schema).unwrap();
     let mut digest = [0u8; 32];
-    assert_eq!(unsafe { crate::modern_read_ffi::lance_ffi_schema_fingerprint(
+    assert_eq!(unsafe { crate::ffi::reader::lance_ffi_schema_fingerprint(
         &exported, digest.as_mut_ptr(), digest.len()) }, 0);
     assert_eq!(hex_digest(digest),
         "f5ec7d1b9450836a07119c2c1e6735acc873588ad38278d38a8a9a8d02efa3a1");
@@ -212,10 +212,10 @@ fn semantic_schema_identity_freezes_nested_metadata_and_modern_types() {
 
 #[test]
 fn current_official_arrow_has_the_original_persisted_v1_schema_identities() {
-    use crate::schema_identity_corpus::{corpus, EXPECTED_SHA256};
+    use crate::qualification::schema_identity_corpus::{corpus, EXPECTED_SHA256};
     for ((name, schema), (expected_name, expected)) in corpus().into_iter().zip(EXPECTED_SHA256) {
         assert_eq!(name, expected_name);
-        let actual = crate::physical_schema_identity::try_fingerprint(&schema).unwrap();
+        let actual = crate::schema::physical_schema_identity::try_fingerprint(&schema).unwrap();
         assert_eq!(hex_digest(actual), expected, "{name}");
     }
 }
