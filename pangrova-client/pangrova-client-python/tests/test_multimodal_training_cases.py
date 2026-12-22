@@ -1,5 +1,6 @@
 """Run the documented case CLI through public authenticated FILE upload and replay."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -9,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from unittest.mock import patch
 
 from test_client import coordinator
 from test_multimodal_corpus_example import CorpusHttpFixture
@@ -59,6 +62,18 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
                             self.assertEqual((restored / relative).read_bytes(),
                                              (source / relative).read_bytes())
             self.assertFalse(fixture.auth_forwarded)
+
+    def test_ocr_hash_is_streamed_on_python_without_file_digest(self):
+        spec = importlib.util.spec_from_file_location(
+            "multimodal_document_video", self.examples / "multimodal_document_video.py")
+        media = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(media)
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+                hashlib, "file_digest", side_effect=AttributeError("Python 3.10"), create=True):
+            source = Path(temporary) / "rendered-page.png"
+            for payload in (b"", bytes(range(256)) * 8193):
+                source.write_bytes(payload)
+                self.assertEqual(media._digest(source), hashlib.sha256(payload).hexdigest())
 
     def test_text_source_and_dialogue(self):
         self.roundtrip("text", {"pretraining_documents": 2, "supervised_dialogues": 1})
