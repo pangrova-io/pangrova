@@ -13,6 +13,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
@@ -802,6 +803,24 @@ public final class TrainingDatasetStatementService {
         requireCurrent.run();
         return requests.stream().map(request -> Objects.requireNonNull(parts.get(request.request().requestId())))
                 .toList();
+    }
+
+    Optional<DatasetExternalMediaQualityDecision> externalMediaQualityDescription(Key key, QuerySession caller,
+            String manifestSha256, String mediaRootSha256, Runnable requireOwner) {
+        var authority = externalMediaAuthority(key, caller, manifestSha256);
+        var selected = externalMediaPage(key, authority, 0, mediaRootSha256);
+        var original = authority.declaration().members();
+        requireOwner.run();
+        requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(), original);
+        var quality = lifecycle.externalMediaQuality(key);
+        quality.ifPresent(decision -> decision.require(authority.definitionSha256(), selected.rootSha256(),
+                decision.policySha256(), original.size()));
+        requireOwner.run();
+        if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
+            throw invalid("Original Dataset quality receipt is no longer available");
+        }
+        requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(), original);
+        return quality;
     }
 
     private DatasetExternalMediaProofs requireExternalMediaRole() {

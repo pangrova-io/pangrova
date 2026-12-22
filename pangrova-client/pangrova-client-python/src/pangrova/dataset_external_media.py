@@ -251,3 +251,54 @@ def _read_window_envelope(raw: bytes, identity: dict,
     except (ValueError, TypeError, ProtocolError) as exc:
         raise ProtocolError("Worker media batch differs from the authorized immutable windows") from exc
     return tuple(result)
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalMediaQualityDecision:
+    """The stored passing quality evidence, not an independent access grant."""
+
+    algorithm: str
+    definition_sha256: str
+    media_root_sha256: str
+    policy_sha256: str
+    allowed_uses: tuple[str, ...]
+    split_counts: tuple[tuple[str, int], ...]
+
+
+def get_external_media_quality(
+    client: Client, manifest: ExternalMediaManifest, *, timeout: float | None = None,
+) -> ExternalMediaQualityDecision:
+    """Read exact metadata-only passing quality evidence under the current Dataset authorization."""
+    if not isinstance(manifest, ExternalMediaManifest):
+        raise ValueError("An authorized retained Dataset media manifest is required")
+    dataset = manifest.dataset
+    deadline = _dataset_deadline(timeout)
+    _check_expiry(dataset.retention_until)
+    query = urlencode({"manifestSha256": dataset.manifest_sha256, "mediaRootSha256": manifest.media_root_sha256})
+    _, response = client._request_json("GET", _path(dataset) + "/quality?" + query,
+                                       timeout=_remaining_timeout(deadline), response_limit=4096)
+    _remaining_timeout(deadline)
+    _check_expiry(dataset.retention_until)
+    try:
+        if (set(response) != {"manifestSha256", "decision"}
+                or response["manifestSha256"] != dataset.manifest_sha256):
+            raise ValueError
+        decision = response["decision"]
+        fields = {"algorithm", "definitionSha256", "proofRootSha256", "policySha256", "allowedUses", "splitCounts"}
+        if (type(decision) is not dict or set(decision) != fields
+                or decision["algorithm"] != "dataset-media-exact-v1"
+                or not _digest(decision["definitionSha256"]) or not _digest(decision["policySha256"])
+                or decision["proofRootSha256"] != manifest.media_root_sha256):
+            raise ValueError
+        uses, counts = decision["allowedUses"], decision["splitCounts"]
+        if (type(uses) is not list or not uses or len(uses) > 2
+                or any(type(item) is not str or item not in {"TRAINING", "EVALUATION"} for item in uses)
+                or uses != sorted(set(uses)) or type(counts) is not dict or not counts
+                or not set(counts) <= {"TRAIN", "VALIDATION", "TEST"}
+                or any(type(count) is not int or not 1 <= count <= 128 for count in counts.values())
+                or sum(counts.values()) != len(manifest.members)):
+            raise ValueError
+        return ExternalMediaQualityDecision(decision["algorithm"], decision["definitionSha256"],
+                decision["proofRootSha256"], decision["policySha256"], tuple(uses), tuple(sorted(counts.items())))
+    except (ValueError, TypeError) as exc:
+        raise ProtocolError("Dataset media quality response differs from its original immutable proof") from exc

@@ -239,6 +239,14 @@ is synthesized for them. Allowed-use entries are policy metadata,
 not a substitute for authorization. Decoder quality, near-duplicate review
 and independent release sign-off are separate from these exact structural checks.
 
+The existing authorized retained Dataset reader can retrieve the exact
+metadata-only passing decision with
+`get_external_media_quality(client, retained_media_manifest)`. It returns
+the bound definition/root/policy digests, allowed usage and split counts.
+This is not a byte grant or a general quality report for failed candidates.
+A version without an original passing decision returns a missing response;
+an inaccessible, expired, or changed original Dataset does not return metadata.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page

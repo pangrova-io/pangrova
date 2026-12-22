@@ -723,6 +723,34 @@ public final class TrainingDatasetsResource {
         return new DatasetExternalMediaWindowBatch.SelectedRequest(window.path("memberId").textValue(), range);
     }
 
+    /** Describes only the immutable passing evidence for this exact retained Dataset. */
+    @GET
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/quality")
+    public void externalMediaQuality(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version,
+            @QueryParam("manifestSha256") String manifestSha256, @QueryParam("mediaRootSha256") String mediaRootSha256,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var caller = session(context);
+        reads.externalMediaQuality(key(caller, catalog, schema, name, version), manifestSha256, mediaRootSha256, caller)
+                .whenComplete((result, failure) -> {
+                    if (failure != null) {
+                        resumeFailure(response, failure);
+                    } else {
+                        response.resume(externalMediaQualityResponse(manifestSha256, result));
+                    }
+                });
+    }
+
+    static Response externalMediaQualityResponse(String manifestSha256,
+            Optional<org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision> decision) {
+        if (decision.isEmpty()) {
+            return noStore(Response.status(Response.Status.NOT_FOUND)).build();
+        }
+        return noStore(Response.ok(java.util.Map.of(
+                "manifestSha256", manifestSha256, "decision", decision.orElseThrow()))).build();
+    }
+
     private void requireExternalMedia() {
         if (!reads.externalMediaEnabled()) {
             throw new jakarta.ws.rs.NotFoundException("External retained Dataset media is unavailable");

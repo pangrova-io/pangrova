@@ -102,6 +102,26 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void qualityResponseCarriesOnlyPassingMetadataAndNeverCachesIt() throws Exception {
+        var decision = new org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision(
+                "dataset-media-exact-v1", "b".repeat(64), "c".repeat(64), "d".repeat(64),
+                List.of("TRAINING"), java.util.Map.of("TRAIN", 2));
+        var response = TrainingDatasetsResource.externalMediaQualityResponse("a".repeat(64), Optional.of(decision));
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getHeaderString("Cache-Control")).contains("no-store");
+        var payload = JsonMapperFactory.create().valueToTree(response.getEntity());
+        assertThat(payload.path("manifestSha256").textValue()).isEqualTo("a".repeat(64));
+        assertThat(payload.path("decision").path("proofRootSha256").textValue()).isEqualTo("c".repeat(64));
+        assertThat(payload.path("decision").path("splitCounts").path("TRAIN").intValue()).isEqualTo(2);
+        assertThat(payload.path("decision").has("objectKey")).isFalse();
+
+        var absent = TrainingDatasetsResource.externalMediaQualityResponse("a".repeat(64), Optional.empty());
+        assertThat(absent.getStatus()).isEqualTo(404);
+        assertThat(absent.getHeaderString("Cache-Control")).contains("no-store");
+        assertThat(absent.hasEntity()).isFalse();
+    }
+
+    @Test
     void backgroundMergeRequiresOneExplicitBoundedKeyAndPreference() {
         assertThat(TrainingDatasetsResource.asynchronousMerge(null, null)).isFalse();
         assertThat(TrainingDatasetsResource.asynchronousMerge("respond-async", "unique-key")).isTrue();

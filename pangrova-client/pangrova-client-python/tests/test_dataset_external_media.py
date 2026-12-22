@@ -9,7 +9,8 @@ import unittest
 from pangrova import Client, PangrovaError, ProtocolError
 from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
 from pangrova.dataset_external_media import (
-    ExternalMediaWindowRequest, discover_external_media, read_external_media_members, read_external_media_window,
+    ExternalMediaWindowRequest, discover_external_media, get_external_media_quality, read_external_media_members,
+    read_external_media_window,
     read_external_media_windows,
 )
 from test_client import CoordinatorFixture, coordinator
@@ -162,3 +163,35 @@ class DatasetExternalMediaTest(unittest.TestCase):
                 read_external_media_members(client, retained, requested)
         self.assertEqual(len(fixture.requests), 3)
         self.assertEqual([part["memberId"] for part in fixture.requests[1][3]["windows"]], ["cam-2", "cam-1"])
+
+    def test_quality_read_never_accepts_a_different_root_policy_shape_or_member_count(self):
+        fixture = CoordinatorFixture()
+        accepted = {"algorithm": "dataset-media-exact-v1", "definitionSha256": "d" * 64,
+                    "proofRootSha256": self.root, "policySha256": "e" * 64,
+                    "allowedUses": ["TRAINING"], "splitCounts": {"TRAIN": 1}}
+        replies = iter(((200, accepted), (200, {**accepted, "proofRootSha256": "a" * 64}),
+                        (200, {**accepted, "splitCounts": {"TRAIN": 2}}),
+                        (200, {**accepted, "objectKey": "private-coordinate"}),
+                        (404, {"error": "unqualified"})))
+
+        def reply(method, path, body):
+            if not urlparse(path).path.endswith("/quality"):
+                return 200, self.metadata()
+            self.assertEqual(parse_qs(urlparse(path).query),
+                             {"manifestSha256": [self.manifest], "mediaRootSha256": [self.root]})
+            status, decision = next(replies)
+            return status, {"manifestSha256": self.manifest, "decision": decision} if status == 200 else decision
+
+        fixture.override = reply
+        with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
+            retained = discover_external_media(client, self.snapshot())
+            quality = get_external_media_quality(client, retained)
+            self.assertEqual(quality.policy_sha256, "e" * 64)
+            self.assertEqual(quality.allowed_uses, ("TRAINING",))
+            self.assertEqual(quality.split_counts, (("TRAIN", 1),))
+            for _ in range(3):
+                with self.assertRaisesRegex(ProtocolError, "original immutable proof"):
+                    get_external_media_quality(client, retained)
+            with self.assertRaises(PangrovaError):
+                get_external_media_quality(client, retained)
+        self.assertEqual(len(fixture.requests), 6)

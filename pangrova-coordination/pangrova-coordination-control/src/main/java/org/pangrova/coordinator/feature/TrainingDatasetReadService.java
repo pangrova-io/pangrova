@@ -5,6 +5,7 @@ import org.pangrova.coordinator.feature.enums.DatasetBlobStorage;
 import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
+import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -1070,6 +1071,22 @@ public final class TrainingDatasetReadService {
         }
 
         @Override public List<DatasetExternalMediaWindowBatch.SelectedPart> windows() { return List.copyOf(windows); }
+    }
+
+    /** Returns a metadata-only original passing receipt under the current retained Dataset read admission. */
+    public CompletionStage<Optional<DatasetExternalMediaQualityDecision>> externalMediaQuality(
+            Key key, String manifestSha256, String mediaRootSha256, QuerySession caller) {
+        requireSnapshotIdentity(key, manifestSha256, caller);
+        org.pangrova.common.crypto.Sha256Digests.requireSha256(mediaRootSha256, "external media root");
+        return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA QUALITY",
+                (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
+                (session, state) -> statements.externalMediaQualityDescription(key, session, manifestSha256,
+                        mediaRootSha256, () -> {
+                            if (session.queryAuthority().orElseThrow().isClosed() || !state.hasJournalOwnership()
+                                    || !state.journalGrant().expiresAt().isAfter(clock.instant())) {
+                                throw new IllegalStateException("External media Dataset execution has retired");
+                            }
+                        }));
     }
 
     /** Reads the exact version only; reuses the same bounded protected transfer pipeline as a batch. */
