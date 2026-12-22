@@ -503,6 +503,32 @@ silently creating a new Dataset to hide the unresolved action.
 The local driver tests verify SDK calls and negative cases, not a deployed
 Iceberg/Native/Flight installation.
 
+## Measure verified FILE range delivery
+
+Use a privately prepared JSON list of approved intervals. Each item contains
+`id`, `file` (a saved SDK `FileVersion.to_dict()`), `start`, `stop` and
+`sha256` (computed independently from the original exact slice). The runner
+maintains bounded checkpoint windows and does not count failed digests or
+changed-version reads as useful data.
+
+```bash
+python pangrova-client/pangrova-client-python/acceptance/multimodal_file_read_benchmark.py \
+  --manifest approved-ranges.json --worker-origin "$WORKER" --build-reference "$BUILD_SHA" \
+  --parallelism 8 --window-bytes 67108864 --cache-observation initial \
+  --report private-initial.json
+```
+
+Repeat with the same approved intervals, topology and build reference and
+`--cache-observation repeated`. These labels record what you did; they do not
+force the cluster into a cold or warm state. Match the request-set digest,
+client platform, concurrency and window size before comparing valid samples/s,
+MiB/s, first-byte and completion percentiles. The benchmark reports logical
+Worker window requests, not backend provider I/O or server cache activity.
+A deployment qualification must measure those independently, along with bounded
+memory, restart, revocation and production-scale storage behavior. The local
+TLS fixture verifies an actual range crossing 4 GiB and rejects bad integrity;
+it is not a 100 GiB transfer or a production performance report.
+
 ## Submit a managed Stage import
 
 An operator provisions an external, versioned S3 Stage and isolated managed
