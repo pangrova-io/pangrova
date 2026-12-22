@@ -561,6 +561,9 @@ public interface TrainingDatasetLifecycleStore {
     /** Reopens the immutable metadata root; it does not grant access to bytes. */
     Optional<DatasetExternalMediaManifest> externalMedia(Key key);
 
+    /** Bounded ordinal lookup against one already committed proof root; it is not a read grant. */
+    Optional<DatasetExternalMediaManifest.Page> externalMediaPage(Key key, int ordinal);
+
 
     /**
      * Publishes the exact generic manifest and verifies its scoped output receipts while

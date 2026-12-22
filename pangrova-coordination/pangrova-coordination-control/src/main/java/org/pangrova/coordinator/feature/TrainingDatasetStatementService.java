@@ -12,6 +12,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
@@ -59,6 +60,7 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.authorization.AccessControl;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -680,25 +682,21 @@ public final class TrainingDatasetStatementService {
         return lifecycle.markSnapshotPublished(key, publicationIdentity, intent, clock.instant());
     }
 
-    /** Authenticates both SQL membership authority and its independently retained external media before any I/O. */
-    ExternalMediaSelection externalMediaRead(Key key, QuerySession caller, String manifestSha256) {
+    /** Authenticates only the original Dataset source owner and independently scoped logical media declaration. */
+    private ExternalMediaAuthority externalMediaAuthority(Key key, QuerySession caller, String manifestSha256) {
         requireExternalMediaRole();
         var read = snapshotRead(key, caller, manifestSha256);
         requireUntransformedExternalMedia(read.relation().requireReadPermissions());
         var declaration = TrainingDatasetDefinitionValidator.externalMedia(
                 validator.validatePublic(read.logical().definitionJson(), false)).orElseThrow(
                         () -> invalid("Dataset has no declared external media"));
-        var proof = lifecycle.externalMedia(key).orElseThrow(
-                () -> invalid("Dataset external media proof is unavailable"));
-        if (!proof.definitionSha256().equals(read.logical().definitionSha256())
-                || !proof.retainThrough().equals(read.version().definition().retentionUntil())
-                || !proof.retainThrough().isAfter(clock.instant())) {
+        var through = read.version().definition().retentionUntil();
+        if (!through.isAfter(clock.instant())) {
             throw invalid("Dataset external media proof no longer matches its original version");
         }
-        declaration.require(proof);
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         read.validateOwner().accept(hold);
-        return new ExternalMediaSelection(proof, declaration);
+        return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration);
     }
 
     static void requireUntransformedExternalMedia(
@@ -710,46 +708,57 @@ public final class TrainingDatasetStatementService {
         }
     }
 
-    record ExternalMediaSelection(org.pangrova.ai.control.feature.DatasetExternalMediaManifest proof,
-            org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration declaration) {
-    }
+    record ExternalMediaAuthority(String definitionSha256, Instant retainThrough,
+            DatasetExternalMediaManifest.Declaration declaration) {}
 
-    record ExternalMediaPage(String mediaRootSha256, int ordinal, Integer nextPage,
-            List<org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Member> members) {
-        ExternalMediaPage {
-            members = List.copyOf(members);
-        }
-    }
-
-    ExternalMediaPage externalMediaDescription(Key key, QuerySession caller, String manifestSha256, int page,
-            String expectedRoot) {
-        var authorized = externalMediaRead(key, caller, manifestSha256);
-        var selected = exactExternalMediaPage(authorized, page, expectedRoot);
-        int start = page * org.pangrova.ai.control.feature.DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
+    DatasetExternalMediaManifest.Page externalMediaDescription(Key key, QuerySession caller, String manifestSha256,
+            int page, String expectedRoot) {
+        var authorized = externalMediaAuthority(key, caller, manifestSha256);
+        var selected = externalMediaPage(key, authorized, page, expectedRoot);
+        int start = page * DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(),
                 authorized.declaration().members().subList(start, start + selected.members().size()));
-        if (!authorized.equals(externalMediaRead(key, caller, manifestSha256))) {
+        if (!authorized.equals(externalMediaAuthority(key, caller, manifestSha256))) {
             throw invalid("Original external media authority changed during page discovery");
         }
         return selected;
     }
 
-    static ExternalMediaPage exactExternalMediaPage(ExternalMediaSelection authorized, int page, String expectedRoot) {
-        int width = org.pangrova.ai.control.feature.DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
-        if (page < 0 || page >= org.pangrova.ai.control.feature.DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS / width
-                || (page != 0 && expectedRoot == null)) {
+    private DatasetExternalMediaManifest.Page externalMediaPage(Key key, ExternalMediaAuthority authority,
+            int ordinal, String expectedRoot) {
+        int width = DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
+        if (ordinal < 0 || ordinal >= DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS / width
+                || (ordinal != 0 && expectedRoot == null)) {
             throw invalid("External Dataset media page requires its original root and bounded ordinal");
         }
-        String root = authorized.proof().sha256();
-        if (expectedRoot != null && !Sha256Digests.equalSha256(root, expectedRoot)) {
+        var page = lifecycle.externalMediaPage(key, ordinal).orElseThrow(
+                () -> invalid("External Dataset media page is outside its original root"));
+        return requireOriginalExternalMediaPage(authority, page, ordinal, expectedRoot);
+    }
+
+    static DatasetExternalMediaManifest.Page requireOriginalExternalMediaPage(ExternalMediaAuthority authorized,
+            DatasetExternalMediaManifest.Page page, int ordinal, String expectedRoot) {
+        if ((ordinal != 0 && expectedRoot == null)
+                || (expectedRoot != null && !Sha256Digests.equalSha256(page.rootSha256(), expectedRoot))) {
             throw invalid("External media continuation differs from its original verified root");
         }
-        var members = authorized.proof().members();
-        int start = page * width;
-        if (start >= members.size()) throw invalid("External Dataset media page is outside its original root");
-        int end = Math.min(start + width, members.size());
-        return new ExternalMediaPage(root, page, end == members.size() ? null : page + 1,
-                members.subList(start, end));
+        var declared = authorized.declaration().members();
+        if (!authorized.definitionSha256().equals(page.definitionSha256())
+                || !authorized.retainThrough().equals(page.retainThrough())
+                || ordinal != page.ordinal() || declared.size() != page.memberCount()) {
+            throw invalid("Dataset external media page no longer matches its original version");
+        }
+        int start = ordinal * DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
+        for (int i = 0; i < page.members().size(); i++) {
+            var retained = page.members().get(i);
+            var original = declared.get(start + i);
+            if (retained.retainedUntil().isBefore(authorized.retainThrough())
+                    || !original.prove(retained.object(), retained.objectSha256(), retained.retainedUntil())
+                        .equals(retained)) {
+                throw invalid("Dataset external media page changed an originally proved member");
+            }
+        }
+        return page;
     }
 
     boolean externalMediaEnabled() { return externalMediaProofs.isPresent(); }
@@ -757,19 +766,17 @@ public final class TrainingDatasetStatementService {
     org.pangrova.file.api.access.StageObjectRetention.JoinedWindow readExternalMedia(Key key, QuerySession caller,
             String manifestSha256, String mediaRootSha256, String memberId,
             org.pangrova.file.api.access.StageObjectRetention.Window window, Runnable requireOwner) {
-        var selected = externalMediaRead(key, caller, manifestSha256);
-        if (!Sha256Digests.equalSha256(selected.proof().sha256(), mediaRootSha256)) {
-            throw invalid("External media response requires its original verified root digest");
-        }
-        var member = selected.proof().members().stream().filter(candidate -> candidate.memberId().equals(memberId))
-                .findFirst().orElseThrow(() -> invalid("Media member is not in this Dataset version"));
-        var declared = selected.declaration().members().stream()
-                .filter(candidate -> candidate.memberId().equals(memberId)).findFirst().orElseThrow();
-        return requireExternalMediaRole().read(caller.userIdentity(), key.id().tenantId(), declared, member,
-                selected.proof().retainThrough(), window, () -> {
+        var authority = externalMediaAuthority(key, caller, manifestSha256);
+        var declarations = authority.declaration().members();
+        int index = 0;
+        while (index < declarations.size() && !declarations.get(index).memberId().equals(memberId)) index++;
+        if (index == declarations.size()) throw invalid("Media member is not in this Dataset version");
+        int width = DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
+        var selected = externalMediaPage(key, authority, index / width, mediaRootSha256);
+        return requireExternalMediaRole().read(caller.userIdentity(), key.id().tenantId(), declarations.get(index),
+                selected.members().get(index % width), selected.retainThrough(), window, () -> {
                     requireOwner.run();
-                    var reopened = externalMediaRead(key, caller, manifestSha256);
-                    if (!selected.equals(reopened)) {
+                    if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
                         throw invalid("Original external media authority changed before delivery");
                     }
                 });

@@ -869,7 +869,9 @@ before publication; reopening verifies ordinal, cardinality, the page byte
 checksum, and the unchanged canonical manifest root. Discovery returns one
 page at a time; continuation requests bind the original media root and page
 ordinal, and the SDK refuses a root change, duplicate member or unexpected
-successor. Neither this bounded
+successor. The original root durably commits each ordinal checksum; metadata
+and byte-window admission look up only the selected indexed page, rather
+than reading the whole roster on each request. Neither this bounded
 qualification nor metadata paging confers deletion rights. Larger manifest
 intake and live object-storage qualification remain separate.
 

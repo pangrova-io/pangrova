@@ -168,6 +168,15 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                         .map(m -> m.prove(staged, m.objectSha256(), cohort.definition().retentionUntil())).toList());
         store.markSnapshotPublishedWithExternalMedia(key, frozen.publication(), cohort.intent(), root, NOW);
         assertThat(store(db).externalMedia(key)).contains(root);
+        var one = store(db).externalMediaPage(key, 1).orElseThrow();
+        assertThat(one.rootSha256()).isEqualTo(root.sha256());
+        assertThat(one.members()).isEqualTo(root.members().subList(8, 16));
+        assertThat(one.nextPage()).isEqualTo(2);
+        var last = store(db).externalMediaPage(key, 2).orElseThrow();
+        assertThat(last.members()).containsExactly(root.members().get(16));
+        assertThat(last.nextPage()).isNull();
+        assertThat(store(db).externalMediaPage(key, 3)).isEmpty();
+        verifyIndependentMediaPageRead(db, key, last);
         assertThat(root.members().get(0).memberId()).isEqualTo("sample-00");
         assertThat(root.members().get(16).memberId()).isEqualTo("sample-16");
         try (var c = db.getConnection(); var statement = c.createStatement()) {
@@ -189,6 +198,35 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         assertThat(store(db).markSnapshotPublishedWithExternalMedia(
                 key, frozen.publication(), cohort.intent(), root, NOW).readManifestSha256())
                 .contains(frozen.publication().manifestSha256());
+    }
+
+    private static void verifyIndependentMediaPageRead(DataSource db, Key key,
+            DatasetExternalMediaManifest.Page last) throws Exception {
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            try (var statement = connection.createStatement()) {
+                // Simulate corruption in a different page, not an ordinary application mutation.
+                statement.execute("ALTER TABLE training_dataset_external_media_pages "
+                        + "DISABLE TRIGGER guard_dataset_external_media_page");
+                statement.executeUpdate("""
+                        WITH corrupted AS (
+                            SELECT ordinal,jsonb_set(members,'{0,offset}','99') AS payload
+                            FROM training_dataset_external_media_pages WHERE dataset_name='paged' AND ordinal=0
+                        )
+                        UPDATE training_dataset_external_media_pages p
+                        SET members=corrupted.payload,page_sha256=encode(sha256(convert_to(
+                            corrupted.payload::text,'UTF8')),'hex')
+                        FROM corrupted WHERE p.dataset_name='paged' AND p.ordinal=corrupted.ordinal
+                        """);
+                assertThat(JdbcDatasetExternalMediaRoots.findPage(connection, key, 2)).contains(last);
+                assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.findPage(connection, key, 0))
+                        .hasMessageContaining("cannot be reopened exactly");
+                assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.find(connection, key))
+                        .hasMessageContaining("cannot be reopened exactly");
+            } finally {
+                connection.rollback();
+            }
+        }
     }
 
     @Test

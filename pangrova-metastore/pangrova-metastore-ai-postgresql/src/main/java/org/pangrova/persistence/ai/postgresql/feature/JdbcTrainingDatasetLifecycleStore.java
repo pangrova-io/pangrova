@@ -898,6 +898,11 @@ public final class JdbcTrainingDatasetLifecycleStore
         return transaction(connection -> JdbcDatasetExternalMediaRoots.find(connection, key));
     }
 
+    @Override
+    public Optional<DatasetExternalMediaManifest.Page> externalMediaPage(Key key, int ordinal) {
+        return transaction(connection -> JdbcDatasetExternalMediaRoots.findPage(connection, key, ordinal));
+    }
+
     private Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
             Optional<DatasetExternalMediaManifest> media, Instant now) {
         return transaction(connection -> {

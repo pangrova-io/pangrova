@@ -81,21 +81,26 @@ class TrainingDatasetDefinitionValidatorTest {
                         java.util.UUID.randomUUID(), 1, "media.bin", object, "b".repeat(64), i, 1)).toList();
         var root = new org.pangrova.ai.control.feature.DatasetExternalMediaManifest("c".repeat(64), horizon,
                 declarations.stream().map(member -> member.prove(object, member.objectSha256(), horizon)).toList());
-        var selection = new TrainingDatasetStatementService.ExternalMediaSelection(root,
+        var selected = new TrainingDatasetStatementService.ExternalMediaAuthority(root.definitionSha256(), horizon,
                 new org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration(declarations));
-        var first = TrainingDatasetStatementService.exactExternalMediaPage(selection, 0, null);
-        assertThat(first.mediaRootSha256()).isEqualTo(root.sha256());
+        var firstPage = new org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Page(
+                root.sha256(), root.definitionSha256(), horizon, 9, 0, root.members().subList(0, 8));
+        var lastPage = new org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Page(
+                root.sha256(), root.definitionSha256(), horizon, 9, 1, root.members().subList(8, 9));
+        var first = TrainingDatasetStatementService.requireOriginalExternalMediaPage(selected, firstPage, 0, null);
+        assertThat(first.rootSha256()).isEqualTo(root.sha256());
         assertThat(first.members()).hasSize(8);
         assertThat(first.nextPage()).isEqualTo(1);
-        var last = TrainingDatasetStatementService.exactExternalMediaPage(selection, 1, first.mediaRootSha256());
+        var last = TrainingDatasetStatementService.requireOriginalExternalMediaPage(
+                selected, lastPage, 1, root.sha256());
         assertThat(last.members()).extracting(member -> member.memberId()).containsExactly("frame-08");
         assertThat(last.nextPage()).isNull();
-        assertThatThrownBy(() -> TrainingDatasetStatementService.exactExternalMediaPage(selection, 1, null))
-                .hasMessageContaining("bounded ordinal");
-        assertThatThrownBy(() -> TrainingDatasetStatementService.exactExternalMediaPage(selection, 1, "d".repeat(64)))
-                .hasMessageContaining("original verified root");
-        assertThatThrownBy(() -> TrainingDatasetStatementService.exactExternalMediaPage(selection, 2, root.sha256()))
-                .hasMessageContaining("outside its original root");
+        assertThatThrownBy(() -> TrainingDatasetStatementService.requireOriginalExternalMediaPage(
+                selected, lastPage, 1, null)).hasMessageContaining("original verified root");
+        assertThatThrownBy(() -> TrainingDatasetStatementService.requireOriginalExternalMediaPage(
+                selected, lastPage, 1, "d".repeat(64))).hasMessageContaining("original verified root");
+        assertThatThrownBy(() -> TrainingDatasetStatementService.requireOriginalExternalMediaPage(
+                selected, lastPage, 2, root.sha256())).hasMessageContaining("original version");
     }
 
     @Test

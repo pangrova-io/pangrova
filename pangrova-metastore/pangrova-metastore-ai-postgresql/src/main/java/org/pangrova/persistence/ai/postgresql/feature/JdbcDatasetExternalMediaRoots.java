@@ -35,44 +35,31 @@ final class JdbcDatasetExternalMediaRoots {
         }
     }
 
-    static Optional<DatasetExternalMediaManifest> find(Connection connection, Key key) throws SQLException {
-        MediaProofHeader header;
-        String root;
-        try (var query = connection.prepareStatement(
-                "SELECT definition_sha256,root_sha256,proof_metadata FROM " + ROOTS + WHERE_KEY)) {
-            bindKey(query, key, 1);
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) return Optional.empty();
-                header = CanonicalJsonMapper.readExactValueUnchecked(rows.getString(3), MediaProofHeader.class);
-                if (!Sha256Digests.equalSha256(header.definitionSha256(), rows.getString(1))) throw invalidPages();
-                root = rows.getString(2);
+    private record StoredMediaRoot(MediaProofHeader header, String root, List<String> pageDigests) {
+        private StoredMediaRoot {
+            pageDigests = List.copyOf(pageDigests);
+            if (pageDigests.size() != (header.memberCount() + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS
+                    || pageDigests.stream().anyMatch(digest -> !Sha256Digests.isSha256Hex(digest))) {
+                throw invalidPages();
             }
         }
-        var manifest = new DatasetExternalMediaManifest(header.definitionSha256(), header.retainThrough(),
-                readMembers(connection, key, header.memberCount()));
-        if (!Sha256Digests.equalSha256(manifest.sha256(), root)) throw invalidPages();
-        return Optional.of(manifest);
     }
 
-    private static List<DatasetExternalMediaManifest.Member> readMembers(Connection connection, Key key,
-            int total) throws SQLException {
-        var members = new ArrayList<DatasetExternalMediaManifest.Member>(total);
+    static Optional<DatasetExternalMediaManifest> find(Connection connection, Key key) throws SQLException {
+        var stored = readRoot(connection, key);
+        if (stored.isEmpty()) return Optional.empty();
+        var original = stored.orElseThrow();
+        var header = original.header();
+        var members = new ArrayList<DatasetExternalMediaManifest.Member>(header.memberCount());
+        String previous = "";
         try (var query = connection.prepareStatement(
                 "SELECT ordinal,members,page_sha256 FROM " + PAGES + WHERE_KEY + " ORDER BY ordinal")) {
             bindKey(query, key, 1);
             int ordinal = 0;
-            String previous = "";
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
-                    String canonicalPage = rows.getString(2);
-                    if (rows.getInt(1) != ordinal++ || members.size() >= total
-                            || !Sha256Digests.equalSha256(Sha256Digests.sha256Hex(canonicalPage), rows.getString(3))) {
-                        throw invalidPages();
-                    }
-                    var page = CanonicalJsonMapper.readExactValueUnchecked(canonicalPage,
-                            DatasetExternalMediaManifest.Member[].class);
-                    if (page.length != Math.min(MAX_PAGE_MEMBERS, total - members.size())) throw invalidPages();
-                    for (var member : page) {
+                    var page = checkedPage(original, ordinal++, rows.getInt(1), rows.getString(2), rows.getString(3));
+                    for (var member : page.members()) {
                         if (Utf8Order.compareUnsigned(previous, member.memberId()) >= 0) throw invalidPages();
                         previous = member.memberId();
                         members.add(member);
@@ -80,8 +67,61 @@ final class JdbcDatasetExternalMediaRoots {
                 }
             }
         }
-        if (members.size() != total) throw invalidPages();
-        return members;
+        if (members.size() != header.memberCount()) throw invalidPages();
+        var manifest = new DatasetExternalMediaManifest(header.definitionSha256(), header.retainThrough(), members);
+        if (!Sha256Digests.equalSha256(manifest.sha256(), original.root())) throw invalidPages();
+        return Optional.of(manifest);
+    }
+
+    static Optional<DatasetExternalMediaManifest.Page> findPage(Connection connection, Key key, int ordinal)
+            throws SQLException {
+        var stored = readRoot(connection, key);
+        if (stored.isEmpty()) return Optional.empty();
+        var original = stored.orElseThrow();
+        if (ordinal < 0 || ordinal >= original.pageDigests().size()) return Optional.empty();
+        try (var query = connection.prepareStatement(
+                "SELECT ordinal,members,page_sha256 FROM " + PAGES + WHERE_KEY + " AND ordinal=?")) {
+            query.setInt(bindKey(query, key, 1), ordinal);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw invalidPages();
+                return Optional.of(checkedPage(
+                        original, ordinal, rows.getInt(1), rows.getString(2), rows.getString(3)));
+            }
+        }
+    }
+
+    private static Optional<StoredMediaRoot> readRoot(Connection connection, Key key) throws SQLException {
+        try (var query = connection.prepareStatement(
+                "SELECT definition_sha256,root_sha256,proof_metadata,page_sha256s FROM " + ROOTS + WHERE_KEY)) {
+            bindKey(query, key, 1);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                var header = CanonicalJsonMapper.readExactValueUnchecked(rows.getString(3), MediaProofHeader.class);
+                if (!Sha256Digests.equalSha256(header.definitionSha256(), rows.getString(1))) throw invalidPages();
+                var encoded = rows.getArray(4);
+                if (encoded == null) throw invalidPages();
+                try {
+                    return Optional.of(new StoredMediaRoot(header, rows.getString(2),
+                            List.of((String[]) encoded.getArray())));
+                } finally {
+                    encoded.free();
+                }
+            }
+        }
+    }
+
+    private static DatasetExternalMediaManifest.Page checkedPage(StoredMediaRoot stored, int expectedOrdinal,
+            int ordinal, String canonicalPage, String pageDigest) {
+        var header = stored.header();
+        if (ordinal != expectedOrdinal || ordinal < 0 || ordinal >= stored.pageDigests().size()
+                || !Sha256Digests.equalSha256(pageDigest, stored.pageDigests().get(ordinal))
+                || !Sha256Digests.equalSha256(Sha256Digests.sha256Hex(canonicalPage), pageDigest)) {
+            throw invalidPages();
+        }
+        var page = CanonicalJsonMapper.readExactValueUnchecked(canonicalPage,
+                DatasetExternalMediaManifest.Member[].class);
+        return new DatasetExternalMediaManifest.Page(stored.root(), header.definitionSha256(), header.retainThrough(),
+                header.memberCount(), ordinal, List.of(page));
     }
 
     /**
@@ -143,35 +183,59 @@ final class JdbcDatasetExternalMediaRoots {
 
     static void insert(Connection connection, Key key, DatasetExternalMediaManifest manifest, Instant now)
             throws SQLException {
+        var pages = preparePages(connection, manifest.members());
         var header = new MediaProofHeader(manifest.definitionSha256(), manifest.retainThrough(),
                 manifest.members().size());
+        var commitments = connection.createArrayOf("text", pages.stream()
+                .map(EncodedMediaPage::sha256).toArray(String[]::new));
         try (var statement = connection.prepareStatement("INSERT INTO " + ROOTS
                 + "(tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,"
-                + "proof_metadata,recorded_at) VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?)")) {
+                + "proof_metadata,recorded_at,page_sha256s) VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?)")) {
             int i = bindKey(statement, key, 1);
             statement.setString(i++, manifest.definitionSha256());
             statement.setString(i++, manifest.sha256());
             statement.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(header));
-            setInstant(statement, i, now);
+            setInstant(statement, i++, now);
+            statement.setArray(i, commitments);
             one(statement, "record original external Dataset media proof");
+        } finally {
+            commitments.free();
         }
-        insertPages(connection, key, manifest.members());
-    }
-
-    private static void insertPages(Connection connection, Key key, List<DatasetExternalMediaManifest.Member> members)
-            throws SQLException {
-        try (var statement = connection.prepareStatement("WITH payload(members) AS (VALUES(CAST(? AS jsonb))) "
-                + "INSERT INTO " + PAGES + "(tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,"
-                + "members,page_sha256) SELECT ?,?,?,?,?,?,members,encode(sha256(convert_to(members::text,"
-                + "'UTF8')),'hex') FROM payload")) {
-            for (int start = 0, ordinal = 0; start < members.size(); start += MAX_PAGE_MEMBERS, ordinal++) {
-                statement.setString(1, CanonicalJsonMapper.writeValueAsStringUnchecked(
-                        members.subList(start, Math.min(start + MAX_PAGE_MEMBERS, members.size()))));
-                int i = bindKey(statement, key, 2);
-                statement.setInt(i, ordinal);
+        try (var statement = connection.prepareStatement("INSERT INTO " + PAGES
+                + "(tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,members,page_sha256) "
+                + "VALUES(?,?,?,?,?,?,CAST(? AS jsonb),?)")) {
+            for (int ordinal = 0; ordinal < pages.size(); ordinal++) {
+                var page = pages.get(ordinal);
+                int i = bindKey(statement, key, 1);
+                statement.setInt(i++, ordinal);
+                statement.setString(i++, page.payload());
+                statement.setString(i, page.sha256());
                 one(statement, "record immutable external Dataset media page");
             }
         }
+    }
+
+    private record EncodedMediaPage(String payload, String sha256) {}
+
+    private static List<EncodedMediaPage> preparePages(Connection connection,
+            List<DatasetExternalMediaManifest.Member> members) throws SQLException {
+        var pages = new ArrayList<List<DatasetExternalMediaManifest.Member>>();
+        for (int start = 0; start < members.size(); start += MAX_PAGE_MEMBERS) {
+            pages.add(members.subList(start, Math.min(start + MAX_PAGE_MEMBERS, members.size())));
+        }
+        var encoded = new ArrayList<EncodedMediaPage>(pages.size());
+        try (var query = connection.prepareStatement("""
+                SELECT page::text,encode(sha256(convert_to(page::text,'UTF8')),'hex')
+                FROM jsonb_array_elements(CAST(? AS jsonb)) WITH ORDINALITY AS original(page,ordinal)
+                ORDER BY ordinal
+                """)) {
+            query.setString(1, CanonicalJsonMapper.writeValueAsStringUnchecked(pages));
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) encoded.add(new EncodedMediaPage(rows.getString(1), rows.getString(2)));
+            }
+        }
+        if (encoded.size() != pages.size()) throw invalidPages();
+        return encoded;
     }
 
     private static IllegalStateException invalidPages() {
