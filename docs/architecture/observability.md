@@ -590,7 +590,7 @@ the durable audit row scoped to the authenticated submitting principal.
 ### Resource audit admission and shutdown
 
 Query audit values and the admission sink live in `pangrova-query` under
-`org.pangrova.query.api.audit`; the storage port lives in `pangrova-persistence-query-api`
+`org.pangrova.query.api.audit`; the storage port lives in `pangrova-metastore-query-api`
 under `org.pangrova.persistence.query.api.audit`. The runtime service remains
 `org.pangrova.query.audit.QueryAuditService`. Each Coordinator composes its own
 `QueryAuditServices`: admission and profile lookup

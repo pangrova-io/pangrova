@@ -19,10 +19,10 @@
     </properties>
 
     <dependencies>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-file-api</artifactId><scope>test</scope></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-file-api</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-generation-codec</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-indexing-api</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-query-api</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-query-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-connector-api</artifactId></dependency>
         <dependency>
             <groupId>org.apache.arrow</groupId>
@@ -215,12 +215,12 @@
 
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-persistence-catalog-postgresql</artifactId>
+            <artifactId>pangrova-metastore-catalog-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-persistence-catalog-postgresql</artifactId>
+            <artifactId>pangrova-metastore-catalog-postgresql</artifactId>
             <version>${project.version}</version>
             <type>test-jar</type>
             <classifier>external-iceberg-fixture</classifier>

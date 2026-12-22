@@ -38,7 +38,7 @@ environment/file secrets and AWS KMS are separate implementation artifacts.
 OAuth2 owns its JJWT/Jackson/cache dependencies; KMS owns AWS configuration and SDK.
 `EncryptedData` and the `KeyManager` extension live in the SDK-free API.
 
-Security store ports belong to `pangrova-persistence-security-api`. Connection-bound
+Security store ports belong to `pangrova-metastore-security-api`. Connection-bound
 current-role/grant/policy and model authority ports belong to `persistence-jdbc-api`.
 Their Connection is borrowed from the caller. `AuthorizationPublicationLock` specifies
 transaction-scoped acquisition without committing, rolling back or closing that connection.
@@ -48,8 +48,8 @@ Lock → current roles → grants → policy checks, and row validation before m
 remain in the original order. The Metadata adapter still selects the PostgreSQL readers;
 whole-workflow ownership and Server-only composition remain unfinished P5 work.
 
-`pangrova-persistence-security-postgresql` owns the extracted SQL readers, policy stores,
-audit writer, codecs and authorization gate. `pangrova-persistence-security-memory`
+`pangrova-metastore-security-postgresql` owns the extracted SQL readers, policy stores,
+audit writer, codecs and authorization gate. `pangrova-metastore-security-memory`
 contains the existing production Tenant implementation only. In-memory Role, static Grant
 and in-memory Mask are shared Testing Kit fixtures: they have no production startup path.
 Tenant now has one PostgreSQL implementation under `persistence.security.postgresql.tenant`.
@@ -1094,7 +1094,7 @@ all table/column grants. Role membership is checked when issuing a grant; changi
 the issuing user's membership does not itself revoke grants already issued as
 that role. Dropping the role or its supporting grant removes their dependent grants.
 
-Initialization lives only in V105 of `pangrova-schema-migrations`. The parent
+Initialization lives only in V105 of `pangrova-metastore-migrations`. The parent
 foreign key and mutation guard also prevent trusted low-level Store mutations
 from leaving orphan delegated privileges. Existing migrations are unchanged;
 there is no historical data migration, dual write or compatibility layer.

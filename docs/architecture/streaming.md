@@ -25,7 +25,7 @@ sidebar_label: "Streaming & CDC"
 > (including `store/memory` and `coordinator`). CDC format and writer providers
 > live under `org.pangrova.streaming.{format,writer}`. JDBC offset and
 > watermark persistence lives in
-> `pangrova-persistence/pangrova-persistence-streaming-postgresql`
+> `pangrova-metastore/pangrova-metastore-streaming-postgresql`
 > (`org.pangrova.persistence.streaming.postgresql`). The Coordinator constructs
 > the streaming bootstrap; it does not own a second registration, scheduler or
 > offset/watermark store.
