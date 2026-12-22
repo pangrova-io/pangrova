@@ -1,0 +1,138 @@
+package org.pangrova.worker.file;
+
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.FileAccessSignature;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.file.api.access.StageObjectRetention;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.ProxySelector;
+import java.net.http.HttpClient;
+import org.eclipse.jetty.servlet.ServletContextHandler;
+import org.eclipse.jetty.servlet.ServletHolder;
+import org.glassfish.jersey.jackson.JacksonFeature;
+import org.glassfish.jersey.server.ResourceConfig;
+import org.glassfish.jersey.servlet.ServletContainer;
+import org.pangrova.file.api.access.FileAccessGrant;
+import org.pangrova.file.worker.WorkerFileClient;
+import org.pangrova.transport.http.EmbeddedHttpServerFactory;
+import org.pangrova.worker.http.endpoint.InternalAuthFilter;
+import org.pangrova.worker.http.endpoint.WorkerExceptionMapper;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class StageObjectRetentionProofTest {
+    private static final String SECRET = "stage-retention-fixture";
+    private static final String VERSION = "frozen-version-7";
+    private static final String KEY = "media.bin";
+    private static final byte[] PAYLOAD = "frozen media".getBytes(StandardCharsets.UTF_8);
+    private static final Instant HORIZON = Instant.parse("2034-01-01T00:00:00Z");
+    private static final Instant RETAINED = Instant.parse("2035-01-01T00:00:00Z");
+
+    @Test
+    void proofReadsOnlyTheSignedVersionAndNeitherMutableRetentionNorWrongDigestCanSucceed() throws Exception {
+        var requests = java.util.Collections.synchronizedList(new ArrayList<String>());
+        var mode = new java.util.concurrent.atomic.AtomicReference<>("COMPLIANCE");
+        var store = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        store.createContext("/", exchange -> {
+            try (exchange) {
+                String method = exchange.getRequestMethod();
+                requests.add(method + " " + exchange.getRequestURI().toASCIIString());
+                if (!"123456789012".equals(exchange.getRequestHeaders().getFirst("x-amz-expected-bucket-owner"))) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                var headers = exchange.getResponseHeaders();
+                headers.set("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT");
+                headers.set("ETag", "\"original\"");
+                headers.set("x-amz-version-id", VERSION);
+                headers.set("Content-Length", Integer.toString(PAYLOAD.length));
+                if (method.equals("HEAD")) {
+                    headers.set("x-amz-object-lock-mode", mode.get());
+                    headers.set("x-amz-object-lock-retain-until-date", RETAINED.toString());
+                    exchange.sendResponseHeaders(200, -1);
+                } else {
+                    headers.set("Content-Range", "bytes 0-" + (PAYLOAD.length - 1) + "/" + PAYLOAD.length);
+                    exchange.sendResponseHeaders(206, PAYLOAD.length);
+                    exchange.getResponseBody().write(PAYLOAD);
+                }
+            }
+        });
+        store.start();
+        String endpoint = "http://127.0.0.1:" + store.getAddress().getPort();
+        try (var worker = new FileSpaceFileResource(new ObjectStoreAccessorFactory(List.of(
+                new S3ObjectStoreAccessorProvider(AnonymousCredentialsProvider.create()))), SECRET, event -> {})) {
+            var descriptor = grant(endpoint, Sha256Digests.sha256Hex(PAYLOAD));
+            String encoded = encode(descriptor);
+            assertThatThrownBy(() -> worker.retentionProof(encoded, "invalid")).isInstanceOf(PangrovaException.class);
+            assertThat(requests).isEmpty();
+            assertThatThrownBy(() -> worker.retentionProof(grant(endpoint, "0".repeat(64))))
+                    .isInstanceOf(IOException.class).hasMessageContaining("checksum");
+            mode.set("GOVERNANCE");
+            assertThatThrownBy(() -> worker.retentionProof(descriptor)).isInstanceOf(PangrovaException.class);
+            assertThat(requests).hasSize(3);
+            requests.clear();
+            mode.set("COMPLIANCE");
+            var http = HttpClient.newBuilder().proxy(ProxySelector.of(null)).build();
+            var config = new ResourceConfig().register(worker).register(new InternalAuthFilter(SECRET))
+                    .register(WorkerExceptionMapper.class).register(JacksonFeature.class);
+            var context = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
+            context.setContextPath("/");
+            context.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
+            var endpointServer = EmbeddedHttpServerFactory.create(0, context);
+            endpointServer.start();
+            try {
+                var workerBase = "http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(endpointServer);
+                var request = new FileAccessGrant(workerBase, encoded, FileAccessSignature.sign(SECRET, encoded),
+                        descriptor.operation(), KEY, descriptor.expiresAtEpochMillis());
+                var client = new WorkerFileClient(http, SECRET);
+                var proof = client.requireRetention(request, descriptor.retentionChallenge());
+                assertThat(proof).isEqualTo(new StageObjectRetention.Proof(
+                        descriptor.retentionChallenge(), RETAINED.toEpochMilli()));
+                assertThat(requests).containsExactly("HEAD /fixture-bucket/stage/media.bin?versionId=" + VERSION,
+                        "GET /fixture-bucket/stage/media.bin?versionId=" + VERSION);
+            } finally {
+                endpointServer.stop();
+            }
+        } finally {
+            store.stop(0);
+        }
+    }
+
+    private static FileAccessDescriptor grant(String endpoint, String sha256) {
+        var ordinary = new FileAccessDescriptor("stage-s3", StorageType.S3, "fixture-bucket", "", endpoint,
+                "us-east-1", true, "stage", KEY, "head", Long.MAX_VALUE, UUID.randomUUID().toString(),
+                "publisher", "sample-tenant", UUID.randomUUID().toString(), 1);
+        var options = java.util.Map.of("path-style-access", "true", "expected-bucket-owner", "123456789012");
+        var profile = new org.pangrova.filesystem.api.profile.StorageProfile(ordinary.profileName(), ordinary.type(),
+                ordinary.bucket(), ordinary.prefix(), ordinary.endpoint(), ordinary.region(), java.util.Map.of(), options);
+        var location = new ObjectLocation(profile, ordinary.baseKey());
+        var challenge = new StageObjectRetention.Challenge(location.exactRevision(KEY, VERSION, PAYLOAD.length),
+                sha256, HORIZON.toEpochMilli());
+        return new FileAccessDescriptor(ordinary.profileName(), ordinary.type(), ordinary.bucket(), ordinary.prefix(),
+                ordinary.endpoint(), ordinary.region(), ordinary.pathStyleAccess(), ordinary.baseKey(), ordinary.path(),
+                "retention_proof", ordinary.expiresAtEpochMillis(), ordinary.spaceId(), ordinary.subject(),
+                ordinary.tenantId(), ordinary.profileIncarnationId(), ordinary.profileRevision(), null, challenge,
+                StageObjectRetention.StorageFence.from(profile));
+    }
+
+    private static String encode(FileAccessDescriptor request) throws IOException {
+        return Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(JsonMapperFactory.create().writeValueAsBytes(request));
+    }
+}

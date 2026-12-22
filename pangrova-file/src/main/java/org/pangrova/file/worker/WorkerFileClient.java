@@ -5,6 +5,7 @@ import org.pangrova.file.api.access.FileUrlClient;
 import org.pangrova.file.api.access.FileDeletionClient;
 import org.pangrova.file.api.access.FileListingClient;
 import org.pangrova.file.api.access.FileAccessGrant;
+import org.pangrova.file.api.access.StageObjectRetention;
 
 import java.io.IOException;
 import java.net.URI;
@@ -82,6 +83,38 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             Thread.currentThread().interrupt();
             throw headFailed();
         }
+    }
+
+    /** Calls the original authorized Worker; the returned exact proof must agree with the signed request. */
+    public StageObjectRetention.Proof requireRetention(FileAccessGrant grant, StageObjectRetention.Challenge expected) {
+        Objects.requireNonNull(grant);
+        Objects.requireNonNull(expected);
+        if (!"retention_proof".equals(grant.operation())) {
+            throw new IllegalArgumentException("An original Stage retention grant is required");
+        }
+        URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/retention-proof?descriptor="
+                + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
+                + "&signature=" + URLEncoder.encode(grant.signature(), StandardCharsets.UTF_8));
+        HttpRequest.Builder builder = HttpRequest.newBuilder(uri).header("Accept", "application/json")
+                .timeout(TIMEOUT).POST(HttpRequest.BodyPublishers.noBody());
+        if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
+            builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
+        }
+        try {
+            var response = exchange(builder.build(), MAX_METADATA_BYTES);
+            if (response.statusCode() != HTTP_OK) throw retentionFailed();
+            return mapper.readValue(response.body(), StageObjectRetention.Proof.class).require(expected);
+        } catch (IOException | IllegalArgumentException failure) {
+            throw retentionFailed();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw retentionFailed();
+        }
+    }
+
+    private static PangrovaException retentionFailed() {
+        return new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                "Worker could not prove immutable Stage object retention");
     }
 
     private static PangrovaException headFailed() {

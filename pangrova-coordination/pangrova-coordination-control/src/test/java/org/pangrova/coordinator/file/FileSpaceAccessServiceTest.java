@@ -1,6 +1,10 @@
 package org.pangrova.coordinator.file;
 
 import org.pangrova.file.api.access.FileAccessGrant;
+import org.pangrova.file.api.access.StageObjectRetention;
+import org.pangrova.file.api.authority.FileSpaceAuthority;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.security.api.authorization.StorageProfileAccessControl;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -133,6 +137,40 @@ class FileSpaceAccessServiceTest {
         assertThatThrownBy(() -> service(List.of("http://w1:8080"))
                 .grant(tenantless, "stages", "media", "raw", "landing", "x", "write"))
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("tenant");
+    }
+
+    @Test
+    void externalStageProofIsBoundToTheOriginalProfilePathAndCannotBeMintedThroughPublicAccess() throws Exception {
+        verifyOriginalExternalStageProof(FileAuthorityTestFixture.authority());
+    }
+
+    void verifyOriginalExternalStageProof(FileSpaceAuthority authority) throws Exception {
+        var profile = profile("media", "");
+        profiles.register(profile);
+        var original = space(FileSpaceType.STAGE, true, "media", "s3://acme/stage/landing");
+        spaces.put(original);
+        var context = new FileSpaceAccessService.FileSpaceAccessContext("media", Duration.ofMinutes(5),
+                () -> NOW, () -> List.of("http://w1:8080"), new FileGrantAudit(event -> {}), SECRET, authority);
+        var service = new FileSpaceAccessService(spaces, profiles, access, context);
+        var revision = profiles.getCurrentRevision("media").orElseThrow();
+        var scope = new FileSpaceAccessService.StageHeadScope(original.id(), original.updatedAt(), "media",
+                revision.incarnationId(), revision.revision());
+        var location = new ObjectLocation(profile, "stage/landing");
+        var request = new StageObjectRetention.Challenge(
+                location.exactRevision("file.bin", "media-v1", 12), "a".repeat(64), NOW + 60_000);
+        assertThatThrownBy(() -> service.grant(USER, "stages", "media", "raw", "landing", "file.bin",
+                "retention_proof")).isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> service.stageRetentionProof(USER, scope, "other.bin", request))
+                .isInstanceOf(AccessDeniedException.class);
+        var issued = service.stageRetentionProof(USER, scope, "file.bin", request);
+        assertThat(issued.operation()).isEqualTo("retention_proof");
+        assertThat(descriptor(issued)).containsEntry("path", "file.bin").containsKey("retentionChallenge");
+        assertThat(issued.signature()).isEqualTo(FileAccessSignature.sign(SECRET, issued.descriptor()));
+
+        profiles.unregister("media");
+        profiles.createIfAbsent(profile);
+        assertThatThrownBy(() -> service.stageRetentionProof(USER, scope, "file.bin", request))
+                .isInstanceOf(AccessDeniedException.class);
     }
 
     @Test
@@ -278,7 +316,9 @@ class FileSpaceAccessServiceTest {
                 Map.of("path-style-access", "true"));
     }
 
-    private static final class RecordingAccessControl implements FileSpaceAccessControl {
+    private static final class RecordingAccessControl implements FileSpaceAccessControl, StorageProfileAccessControl {
+        @Override public void checkCanReadStorageProfile(UserIdentity user, String profileName) { }
+
         boolean readVolumes;
         boolean wroteVolumes;
         boolean usedStages;

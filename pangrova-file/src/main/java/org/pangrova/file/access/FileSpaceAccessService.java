@@ -2,6 +2,7 @@ package org.pangrova.file.access;
 
 import org.pangrova.file.api.access.FileAccessGrant;
 import org.pangrova.file.api.access.FileStorageRoute;
+import org.pangrova.file.api.access.StageObjectRetention;
 
 import java.time.Duration;
 import java.util.Base64;
@@ -70,6 +71,9 @@ public final class FileSpaceAccessService {
             String name, String path, String operation) {
         return context.authority().read(() -> {
             FileOperation requested = FileOperation.parse(operation);
+            if (requested == FileOperation.RETENTION_PROOF) {
+                throw new AccessDeniedException("Retention evidence requires its original Dataset publication");
+            }
             Resolved resolved = resolve(user, kind, catalog, schema, name, path, requested);
             return issue(resolved, requested);
         });
@@ -175,6 +179,17 @@ public final class FileSpaceAccessService {
 
     /** Issues a metadata-only grant for the exact external Stage, never a same-name replacement. */
     public FileAccessGrant stageImportHead(UserIdentity user, StageHeadScope expected, String path) {
+        return stageHead(user, expected, path, null);
+    }
+
+    /** Internal publication proof. The exact version, extent, checksum and horizon are signed into the grant. */
+    public FileAccessGrant stageRetentionProof(UserIdentity user, StageHeadScope expected, String path,
+            StageObjectRetention.Challenge challenge) {
+        return stageHead(user, expected, path, Objects.requireNonNull(challenge));
+    }
+
+    private FileAccessGrant stageHead(UserIdentity user, StageHeadScope expected, String path,
+            StageObjectRetention.Challenge challenge) {
         return context.authority().read(() -> {
             FileSpace space = spaces.find(expected.stageId()).filter(value ->
                     value.type() == FileSpaceType.STAGE && value.external()
@@ -194,11 +209,9 @@ public final class FileSpaceAccessService {
                 throw new AccessDeniedException("Storage profile authorization is unavailable");
             }
             profileAccess.checkCanReadStorageProfile(principal, revision.profile().name());
-            Resolved resolved = descriptor(principal, space, requireObjectPath(path), FileOperation.HEAD, revision);
-            var grant = resolved.grant();
-            context.audit().granted(principal.principal(), tenantId(principal), space, grant.path(),
-                    FileOperation.HEAD, grant.expiresAtEpochMillis(), grant.workerUrl());
-            return grant;
+            var operation = challenge == null ? FileOperation.HEAD : FileOperation.RETENTION_PROOF;
+            return issue(descriptor(principal, space, requireObjectPath(path), operation, revision,
+                    challenge), operation);
         });
     }
 
@@ -246,13 +259,23 @@ public final class FileSpaceAccessService {
 
     private Resolved descriptor(UserIdentity principal, FileSpace space, String path,
             FileOperation normalizedOperation, org.pangrova.file.api.profile.StorageProfileRevision revision) {
+        return descriptor(principal, space, path, normalizedOperation, revision, null);
+    }
+
+    private Resolved descriptor(UserIdentity principal, FileSpace space, String path, FileOperation normalizedOperation,
+            org.pangrova.file.api.profile.StorageProfileRevision revision, StageObjectRetention.Challenge challenge) {
         StorageProfile profile = revision.profile();
         String baseKey = space.external()
                 ? FileSpaceLayout.externalBaseKey(space, profile)
                 : FileSpaceLayout.managedKey(space, profile);
         String normalizedPath = normalizeRelativePath(path);
         // Validating against the resolved root rejects escapes before a descriptor exists.
-        new ObjectLocation(profile, baseKey).key(normalizedPath);
+        var storage = new ObjectLocation(profile, baseKey);
+        storage.key(normalizedPath);
+        if (challenge != null && (!normalizedPath.equals(storage.requireRevisionPath(profile.type(),
+                challenge.revision())) || challenge.retainThroughEpochMillis() <= context.clock().getAsLong())) {
+            throw new AccessDeniedException("Retention proof differs from the authorized Stage scope or horizon");
+        }
         String workerUrl = selectWorker();
         long expiresAt = context.clock().getAsLong() + context.ttl().toMillis();
         var route = FileStorageRoute.fromProfile(profile);
@@ -262,7 +285,8 @@ public final class FileSpaceAccessService {
                 profile.bucket(), profile.prefix(), legacyEndpoint, profile.region(),
                 profile.isPathStyleAccess(), baseKey, normalizedPath, normalizedOperation.wireName(),
                 expiresAt, space.id().toString(), principal.principal(), tenantId(principal),
-                revision.incarnationId(), revision.revision(), route));
+                revision.incarnationId(), revision.revision(), route, challenge,
+                challenge == null ? null : StageObjectRetention.StorageFence.from(profile)));
         String signature = FileAccessSignature.sign(context.signingSecret(), encoded);
         return new Resolved(space, principal, new FileAccessGrant(workerUrl, encoded, signature,
                 normalizedOperation.wireName(), normalizedPath, expiresAt), new StageHeadScope(space.id(),
@@ -288,7 +312,7 @@ public final class FileSpaceAccessService {
     private static boolean writes(FileOperation operation) {
         return switch (operation) {
             case WRITE, DELETE -> true;
-            case HEAD, READ, LIST -> false;
+            case HEAD, RETENTION_PROOF, READ, LIST -> false;
         };
     }
 
@@ -431,7 +455,9 @@ public final class FileSpaceAccessService {
             String endpoint, String region, boolean pathStyleAccess, String baseKey,
             String path, String operation, long expiresAtEpochMillis, String spaceId,
             String subject, String tenantId, String profileIncarnationId, long profileRevision,
-            @JsonInclude(JsonInclude.Include.NON_NULL) FileStorageRoute route) {
+            @JsonInclude(JsonInclude.Include.NON_NULL) FileStorageRoute route,
+            @JsonInclude(JsonInclude.Include.NON_NULL) StageObjectRetention.Challenge retentionChallenge,
+            @JsonInclude(JsonInclude.Include.NON_NULL) StageObjectRetention.StorageFence retentionStorageFence) {
     }
 
     private record Resolved(FileSpace space, UserIdentity principal, FileAccessGrant grant, StageHeadScope scope) {

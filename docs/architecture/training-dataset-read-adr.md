@@ -125,6 +125,16 @@ A policy denial is not a physical drain receipt, and a process restart can
 replay the recorded close. This is periodic revocation observation, not
 retroactive revocation of bytes delivered before cancellation.
 
+For external Stage media, the internal FILE retention proof binds the
+authenticated original Stage and profile revisions, exact S3 object version,
+extent, content SHA-256, and fixed retain-until horizon in one signed
+operation. The Worker verifies provider-enforced compliance retention and
+streams the bounded exact revision to verify its bytes. The response contains
+metadata only. Ordinary FILE grant endpoints cannot issue this operation.
+A proof does not itself enroll a Dataset dependency, authorize a consumer
+read, or permit Pangrova to delete an external object. Durable Dataset media
+manifest enrollment and shared managed object retirement are separate gates.
+
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page

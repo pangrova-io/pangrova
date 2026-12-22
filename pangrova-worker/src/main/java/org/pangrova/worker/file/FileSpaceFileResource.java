@@ -31,6 +31,8 @@ import jakarta.ws.rs.core.Response;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.FileAccessSignature;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.file.api.access.StageObjectRetention;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.filesystem.api.object.FileDeleteCondition;
 import org.pangrova.filesystem.api.object.FileListing;
@@ -128,6 +130,59 @@ public final class FileSpaceFileResource implements AutoCloseable {
     public FileStat head(@QueryParam("descriptor") String descriptor,
             @QueryParam("signature") String signature) {
         return head(verified(descriptor, signature));
+    }
+
+    /** Proof requests are internal signed one-object operations; no raw provider bytes are returned. */
+    @POST
+    @Path("/retention-proof")
+    @Produces(MediaType.APPLICATION_JSON)
+    public StageObjectRetention.Proof retentionProof(@QueryParam("descriptor") String descriptor,
+            @QueryParam("signature") String signature) throws IOException {
+        return retentionProof(verified(descriptor, signature));
+    }
+
+    StageObjectRetention.Proof retentionProof(FileAccessDescriptor descriptor) throws IOException {
+        return operations.call(() -> {
+            var checked = require(descriptor, "retention_proof");
+            var challenge = checked.retentionChallenge();
+            var revision = challenge.revision();
+            var store = accessor(checked);
+            var target = location(checked);
+            if (!checked.path().equals(target.requireRevisionPath(store.storageType(), revision))) {
+                throw new IllegalArgumentException("Retention request differs from its original Stage path");
+            }
+            try (var reservation = reads.reserve()) {
+                var retained = store.requireImmutableRetentionThrough(target, revision,
+                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()));
+                require(checked, "retention_proof");
+                verifyRetentionContent(checked, store, target, challenge, reservation);
+                require(checked, "retention_proof");
+                completed(checked, AuditEventType.FILE_METADATA_READ, 0);
+                return new StageObjectRetention.Proof(challenge, retained.toEpochMilli());
+            }
+        });
+    }
+
+    private void verifyRetentionContent(FileAccessDescriptor checked, ObjectStoreAccessor store, ObjectLocation target,
+            StageObjectRetention.Challenge challenge, FileReadWatchdog.Reservation reservation) throws IOException {
+        var digest = Sha256Digests.sha256();
+        var revision = challenge.revision();
+        var provider = store.openRevisionRange(target, revision, 0, revision.sizeBytes());
+        try (var input = reads.open(provider, checked.expiresAtEpochMillis(), clock, reservation)) {
+            byte[] buffer = new byte[64 * 1024];
+            long remaining = revision.sizeBytes();
+            while (remaining > 0) {
+                int count = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                if (count <= 0) throw new IOException("Stage retention read ended before its original extent");
+                digest.update(buffer, 0, count);
+                remaining -= count;
+            }
+            if (input.read() != -1) throw new IOException("Stage retention read exceeded its original extent");
+        }
+        var observed = java.util.HexFormat.of().formatHex(digest.digest());
+        if (!Sha256Digests.equalSha256(challenge.contentSha256(), observed)) {
+            throw new IOException("Immutable Stage object differs from its expected checksum");
+        }
     }
 
     /** Read one exact Stage key. Only a provider-confirmed absence yields an empty selection. */
