@@ -2,6 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.file.access.FileSpaceAccessService;
+import org.pangrova.file.api.access.FileAccessGrant;
 import org.pangrova.file.api.access.StageObjectRetention;
 import org.pangrova.file.worker.WorkerFileClient;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -10,15 +11,20 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Objects;
+import java.util.function.BiFunction;
 
 /** Verifies every external member through the original Stage authorization and Worker I/O owner. */
 public final class DatasetExternalMediaProofs {
     private final FileSpaceAccessService fileAccess;
-    private final WorkerFileClient workers;
+    private final BiFunction<FileAccessGrant, StageObjectRetention.Challenge, StageObjectRetention.Proof> retain;
+    private final StageRetentionWindowReader readWindow;
 
+    /** Binds authorization and both narrow operations to the original Worker file client. */
     public DatasetExternalMediaProofs(FileSpaceAccessService fileAccess, WorkerFileClient workers) {
         this.fileAccess = Objects.requireNonNull(fileAccess);
-        this.workers = Objects.requireNonNull(workers);
+        var worker = Objects.requireNonNull(workers);
+        this.retain = worker::requireRetention;
+        this.readWindow = worker::readRetentionWindow;
     }
 
     StageObjectRetention.JoinedWindow read(UserIdentity subject, String tenant,
@@ -36,7 +42,7 @@ public final class DatasetExternalMediaProofs {
                 horizon.toEpochMilli());
         requireCurrent.run();
         var grant = fileAccess.stageRetentionWindow(subject, tenant, stage, retained.path(), challenge, window);
-        var proof = workers.readRetentionWindow(grant, challenge, window);
+        var proof = readWindow.read(grant, challenge, window);
         fileAccess.requireCurrentRetentionStage(subject, tenant, stage);
         requireCurrent.run();
         return proof;
@@ -68,7 +74,7 @@ public final class DatasetExternalMediaProofs {
                 var challenge = new StageObjectRetention.Challenge(member.object(), member.objectSha256(),
                         retainThrough.toEpochMilli());
                 var grant = fileAccess.stageRetentionProof(subject, tenant, scope, member.path(), challenge);
-                proof = workers.requireRetention(grant, challenge);
+                proof = retain.apply(grant, challenge);
                 originals.put(target, proof);
             }
             // Revalidate after provider I/O and before admitting every independently selected clip.
@@ -78,5 +84,11 @@ public final class DatasetExternalMediaProofs {
                     Instant.ofEpochMilli(proof.retainedUntilEpochMillis())));
         }
         return new DatasetExternalMediaManifest(definitionSha256, retainThrough, confirmed);
+    }
+
+    @FunctionalInterface
+    private interface StageRetentionWindowReader {
+        StageObjectRetention.JoinedWindow read(FileAccessGrant grant, StageObjectRetention.Challenge challenge,
+                StageObjectRetention.Window window);
     }
 }
