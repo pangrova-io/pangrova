@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Install the repository-pinned Rust toolchain
         shell: bash
         run: |
