@@ -1186,12 +1186,14 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('(cd jmh-base && mvn "${benchmark_args[@]}")', job)
         self.assertNotIn('-Dmaven.test.skip', job)
         self.assertIn('-am -DskipTests)', job)
-        self.assertIn('measure "jmh-base/$jar" base', job)
-        self.assertIn('measure "$jar" candidate', job)
+        self.assertIn('python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"', job)
+        self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', job)
+        self.assertIn('measure "$executables/base.jar" base', job)
+        self.assertIn('measure "$executables/candidate.jar" candidate', job)
         self.assertIn('-foe true', job)
         self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
         self.assertIn('sha256sum "jmh-base/$jar" "$jar"', job)
-        self.assertIn('--harnesses pangrova-testing/', job)
+        self.assertIn('--harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar"', job)
         self.assertIn('path: target/jmh/', job)
 
     def test_jmh_base_is_verified_against_the_real_merge_graph(self):
