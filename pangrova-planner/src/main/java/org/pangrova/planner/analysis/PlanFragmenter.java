@@ -339,11 +339,7 @@ final class PlanFragmenter {
                 }
             }
             if (node instanceof LogicalAsofJoin join) {
-                return join.copy(join.getTraitSet(), List.of(
-                        hasOnlyLocalSourceLeaves(join.getLeft()) ? join.getLeft()
-                                : enforceDistribution(join.getLeft(), PangrovaDistribution.SINGLETON),
-                        hasOnlyLocalSourceLeaves(join.getRight()) ? join.getRight()
-                                : enforceDistribution(join.getRight(), PangrovaDistribution.SINGLETON)));
+                return materializeTemporalInputs(join);
             }
             if (!supportsBroadcastExchange && node instanceof PangrovaBroadcastJoin join) {
                 var build = exchangeBoundary(join.getRight());
@@ -696,7 +692,7 @@ final class PlanFragmenter {
             // A splitless local source is replicated verbatim by every task.
             // Keep VALUES and Native GENERATE_SERIES on exactly one producer;
             // an override must not multiply rows or provider calls.
-            if (containsDirectLocalSourceLeaf(root) || stageContainsTemporalMatch(root)) {
+            if (containsDirectLocalSourceLeaf(root)) {
                 return SINGLE_PARALLELISM;
             }
             // A join can run in parallel only when each input has a proven
@@ -722,12 +718,6 @@ final class PlanFragmenter {
                     .mapToInt(boundary -> computeDynamicParallelism(boundary.input()))
                     .max()
                     .orElseGet(() -> computeDynamicParallelism(root));
-        }
-
-        private static boolean stageContainsTemporalMatch(RelNode node) {
-            if (exchangeBoundary(node) != null) return false;
-            return node instanceof LogicalAsofJoin
-                    || node.getInputs().stream().anyMatch(FragmentContext::stageContainsTemporalMatch);
         }
 
         private static boolean hasOnlyLocalSourceLeaves(RelNode node) {
@@ -903,6 +893,29 @@ final class PlanFragmenter {
             }
 
             return materializeHashJoin(join, join.getRight());
+        }
+
+        private RelNode materializeTemporalInputs(LogicalAsofJoin join) {
+            var left = join.getLeft();
+            var right = join.getRight();
+            var keys = join.analyzeCondition();
+            if (liveRead && maxParallelism > SINGLE_PARALLELISM
+                    && sessionParallelismOverride != SINGLE_PARALLELISM && hasParallelJoinInput(join)
+                    && !hasOnlyLocalSourceLeaves(left) && !hasOnlyLocalSourceLeaves(right)
+                    && PartitionLocalPlanInspector.isIndependent(left)
+                    && PartitionLocalPlanInspector.isIndependent(right)
+                    && PartitionLocalPlanInspector.supportsTemporalHashPartitioning(join, keys)) {
+                // Both exact group-key lists are hashed into the same downstream owner count.
+                // Never broadcast an observation or split a single temporal group by time here.
+                return join.copy(join.getTraitSet(), List.of(
+                        enforceDistribution(left, PangrovaDistribution.hash(keys.leftKeys)),
+                        enforceDistribution(right, PangrovaDistribution.hash(keys.rightKeys))));
+            }
+            return join.copy(join.getTraitSet(), List.of(
+                    hasOnlyLocalSourceLeaves(left) ? left
+                            : enforceDistribution(left, PangrovaDistribution.SINGLETON),
+                    hasOnlyLocalSourceLeaves(right) ? right
+                            : enforceDistribution(right, PangrovaDistribution.SINGLETON)));
         }
 
         private static RelNode materializeHashJoin(Join join, RelNode buildInput) {

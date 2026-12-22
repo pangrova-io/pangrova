@@ -64,27 +64,29 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PlanFragmenterTest {
 
     @Test
-    void temporalMatchGathersBothOriginalInputsIntoOneOwnerRegardlessOfParallelismOverride() {
+    void temporalMatchPartitionsCompleteGroupsAndGathersWhenParallelismIsDisabled() {
         var schema = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
         schema.add("frames", new org.apache.calcite.schema.impl.AbstractTable() {
             @Override
             public RelDataType getRowType(RelDataTypeFactory types) {
-                return types.builder().add("episode", SqlTypeName.BIGINT).add("event_ns", SqlTypeName.BIGINT).build();
+                return types.builder().add("episode", SqlTypeName.BIGINT).add("event_ns", SqlTypeName.BIGINT)
+                        .add("capture", SqlTypeName.BIGINT).build();
             }
         });
         schema.add("observations", new org.apache.calcite.schema.impl.AbstractTable() {
             @Override
             public RelDataType getRowType(RelDataTypeFactory types) {
-                return types.builder().add("episode", SqlTypeName.BIGINT).add("event_ns", SqlTypeName.BIGINT)
-                        .add("seq", SqlTypeName.BIGINT).add("obs_id", SqlTypeName.BIGINT).build();
+                return types.builder().add("event_ns", SqlTypeName.BIGINT).add("capture", SqlTypeName.BIGINT)
+                        .add("episode", SqlTypeName.BIGINT).add("seq", SqlTypeName.BIGINT)
+                        .add("obs_id", SqlTypeName.BIGINT).build();
             }
         });
         var plan = new PangrovaPlanner(schema).plan("""
                 SELECT r.event_ns, o.obs_id FROM frames r LEFT ASOF JOIN observations o
-                MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode = o.episode
+                MATCH_CONDITION (r.event_ns >= o.event_ns) ON o.capture = r.capture AND r.episode = o.episode
                 TOLERANCE_NS 5 TIE_BREAK BY (o.seq, o.obs_id) MODE NEAREST
                 """).plan();
-        var fragmented = PlanFragmenter.fragment(plan, 8);
+        var fragmented = PlanFragmenter.fragment(plan, 1);
         var transfers = fragmented.transfers();
         assertThat(transfers).hasSize(2).allSatisfy(transfer ->
                 assertThat(transfer.shuffleType()).isEqualTo(ShuffleType.SINGLETON));
@@ -93,6 +95,30 @@ class PlanFragmenterTest {
         assertThat(transfers).allSatisfy(transfer -> assertThat(transfer.downstreamStageId()).isEqualTo(owner));
         assertThat(fragmented.stages()).filteredOn(stage -> stage.stageId() == owner)
                 .singleElement().satisfies(stage -> assertThat(stage.parallelism()).isOne());
+        var partitioned = PlanFragmenter.fragment(plan, 8);
+        var hashInputs = partitioned.transfers().stream()
+                .filter(transfer -> transfer.shuffleType() == ShuffleType.HASH).toList();
+        assertThat(hashInputs).hasSize(2).allSatisfy(transfer -> {
+            assertThat(transfer.partitionCount()).isEqualTo(8);
+            assertThat(transfer.requireComplete()).isTrue();
+        });
+        assertThat(hashInputs).extracting(StageTransfer::distributionKeys)
+                .containsExactlyInAnyOrder(List.of(2, 0), List.of(1, 2));
+        int partitionOwner = hashInputs.get(0).downstreamStageId();
+        assertThat(hashInputs).extracting(StageTransfer::downstreamStageId).containsOnly(partitionOwner);
+        var owningStage = stage(partitioned, partitionOwner);
+        assertThat(owningStage.parallelism()).isEqualTo(8);
+        var adaptiveKeys = hashInputs.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                StageTransfer::exchangeId, StageTransfer::distributionKeys));
+        assertThat(owningStage.fragment().alignedHashJoin(adaptiveKeys, 8)).isEmpty();
+        assertThat(hashInputs).noneMatch(transfer -> owningStage.fragment()
+                .supportsCoalescedHashInput(transfer.exchangeId(), transfer.distributionKeys()));
+        assertThat(partitioned.transfers()).filteredOn(transfer -> transfer.shuffleType() != ShuffleType.HASH)
+                .singleElement().satisfies(terminal -> {
+                    assertThat(terminal.shuffleType()).isEqualTo(ShuffleType.SINGLETON);
+                    assertThat(terminal.upstreamStageId()).isEqualTo(partitionOwner);
+                    assertThat(terminal.partitionCount()).isOne();
+                });
     }
 
     @Test

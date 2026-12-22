@@ -2877,9 +2877,14 @@ TIE_BREAK BY (o.sequence, o.observation_id);
   row with a NULL observation, while `ASOF` drops it. Neither form creates a
   global row ordering. Expression subqueries and correlated inputs are not
   supported by this version.
-- The first implementation uses one complete compute owner and gathers both
-  original input streams. The Native operator rejects input above 65,536 rows
-  or 64 MiB of charged input/identity storage, and bounds retained output
-  batches. It does not advertise cross-owner window splitting, spill, or
-  unbounded groups. Dispatch requires a Worker that advertises the Native
-  relation; there is no ordinary-join fallback.
+- For independently partitionable read inputs, Pangrova moves both streams
+  through complete hash exchanges on the ordered `ON` keys. All rows of one
+  matching group go to exactly one compute owner; observations are not
+  broadcast and ordinary adaptive hash-join splitting is not used. When
+  parallel placement is disabled or cannot be proved, a single compute owner
+  receives both original inputs.
+- Each compute owner rejects input above 65,536 rows or 64 MiB of charged
+  input and identity storage, and bounds retained output batch sizes. A hot
+  group is kept whole; cross-owner time-window splitting, spill and unbounded
+  groups are not supported by this operator. Dispatch requires a Worker that
+  advertises the Native relation; there is no ordinary-join fallback.
