@@ -20,6 +20,35 @@ def step_script(workflow, title):
 
 
 class NativeWorkflowContractsTest(unittest.TestCase):
+    def test_linked_oss_qualification_has_its_own_x86_runner_and_artifact(self):
+        workflow = (ROOT / "workflows/native-platform.yml").read_text()
+        canonical, independent = workflow.split("\n  native-oss-linked:\n", 1)
+        independent, aggregate = independent.split("\n  native-validation:\n", 1)
+        self.assertIn("!inputs.sdk-only && fromJSON(inputs.platform).name == 'linux-x86_64'", independent)
+        self.assertNotIn("needs:", independent)
+        self.assertNotIn("actions/cache/save", independent)
+        self.assertNotIn("actions/download-artifact", independent)
+        self.assertIn("Run native tests (GTest via CTest)", canonical)
+        self.assertNotIn("native-oss-linked-qualification-linux-x86_64", canonical)
+        for evidence in ("-DPANGROVA_LINK_OSS_READER=ON", 'sha256sum -c SHA256SUMS',
+                         '"$GITHUB_SHA" > "$stage/source.commit"', "sdk-build-",
+                         "native-oss-linked-qualification-linux-x86_64"):
+            self.assertIn(evidence, independent)
+        self.assertIn("needs: [native-build, native-oss-linked]", aggregate)
+
+    def test_native_gate_does_not_accept_incomplete_oss_or_canonical_results(self):
+        workflow = (ROOT / "workflows/native-platform.yml").read_text()
+        script = step_script(workflow, "Require the platform test job to succeed")
+        states = ("success", "failure", "cancelled", "skipped", "queued", "")
+        for platform in ("linux-x86_64", "linux-aarch_64", "osx-x86_64", "osx-aarch_64"):
+            for native in states:
+                for oss in states:
+                    with self.subTest(platform=platform, native=native, oss=oss):
+                        env = dict(os.environ, PLATFORM=platform, NATIVE_RESULT=native, OSS_RESULT=oss)
+                        result = subprocess.run(["bash", "-eu", "-c", script], env=env, capture_output=True)
+                        expected = native == "success" and oss == ("success" if platform == "linux-x86_64" else "skipped")
+                        self.assertEqual(result.returncode == 0, expected)
+
     def test_linux_release_uses_only_matching_native_builders(self):
         self.assertNotIn("setup-qemu-action", RELEASE)
         script = step_script(RELEASE, "Build the self-contained Linux production JNI")
