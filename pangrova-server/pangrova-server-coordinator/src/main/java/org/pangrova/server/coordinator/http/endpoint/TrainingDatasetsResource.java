@@ -24,6 +24,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.file.api.access.StageObjectRetention;
 import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
@@ -611,6 +612,62 @@ public final class TrainingDatasetsResource {
                                         caller.userIdentity().principal()));
                     }
                 });
+    }
+
+    /** Discover authorized external Dataset members without storage coordinates or a bearer capability. */
+    @GET
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media")
+    public void externalMedia(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version,
+            @QueryParam("manifestSha256") String manifestSha256, @Context ContainerRequestContext context,
+            @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        if (!Sha256Digests.isSha256Hex(manifestSha256)) {
+            throw new IllegalArgumentException("Original Dataset manifest digest is required");
+        }
+        var caller = session(context);
+        reads.describeExternalMedia(key(caller, catalog, schema, name, version), manifestSha256, caller)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    /** Read one bounded response from the original immutable Stage member under live authorization. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/window")
+    public void externalMediaWindow(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var selected = parseExternalMediaWindow(request);
+        var caller = session(context);
+        reads.readExternalMedia(key(caller, catalog, schema, name, version), selected.manifestSha256(),
+                selected.mediaRootSha256(), selected.memberId(), selected.window(), caller)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    private void requireExternalMedia() {
+        if (!reads.externalMediaEnabled()) {
+            throw new jakarta.ws.rs.NotFoundException("External retained Dataset media is unavailable");
+        }
+    }
+
+    record ExternalMediaRequest(String manifestSha256, String mediaRootSha256, String memberId,
+            StageObjectRetention.Window window) {}
+
+    static ExternalMediaRequest parseExternalMediaWindow(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 5
+                || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").textValue())
+                || !request.path("mediaRootSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("mediaRootSha256").textValue())
+                || !request.path("memberId").isTextual()
+                || !request.path("offset").isIntegralNumber() || !request.path("offset").canConvertToLong()
+                || !request.path("length").isIntegralNumber() || !request.path("length").canConvertToInt()) {
+            throw new IllegalArgumentException("Invalid external Dataset media window");
+        }
+        return new ExternalMediaRequest(request.path("manifestSha256").textValue(),
+                request.path("mediaRootSha256").textValue(), request.path("memberId").textValue(),
+                new StageObjectRetention.Window(request.path("offset").longValue(),
+                        request.path("length").intValue()));
     }
 
     /** REST keeps its existing wire shape; the retained source returns joined binary, not JSON. */

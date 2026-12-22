@@ -20,14 +20,45 @@ public final class DatasetExternalMediaProofs {
         this.workers = Objects.requireNonNull(workers);
     }
 
+    StageObjectRetention.JoinedWindow read(UserIdentity subject, String tenant,
+            DatasetExternalMediaManifest.DeclaredMember declared, DatasetExternalMediaManifest.Member retained,
+            Instant horizon, StageObjectRetention.Window window, Runnable requireCurrent) {
+        if (!declared.prove(retained.object(), retained.objectSha256(), retained.retainedUntil()).equals(retained)) {
+            throw new IllegalArgumentException("Retained media differs from the original Stage proof");
+        }
+        if (window.offset() < retained.offset() || window.offset() - retained.offset() > retained.length()
+                || window.length() > retained.length() - (window.offset() - retained.offset())) {
+            throw new IllegalArgumentException("Retained media request exceeds its admitted member interval");
+        }
+        var stage = scope(declared);
+        var challenge = new StageObjectRetention.Challenge(retained.object(), retained.objectSha256(),
+                horizon.toEpochMilli());
+        requireCurrent.run();
+        var grant = fileAccess.stageRetentionWindow(subject, tenant, stage, retained.path(), challenge, window);
+        var proof = workers.readRetentionWindow(grant, challenge, window);
+        fileAccess.requireCurrentRetentionStage(subject, tenant, stage);
+        requireCurrent.run();
+        return proof;
+    }
+
+    void requireCurrentStages(UserIdentity subject, String tenant,
+            DatasetExternalMediaManifest.Declaration declaration) {
+        declaration.members().forEach(member ->
+                fileAccess.requireCurrentRetentionStage(subject, tenant, scope(member)));
+    }
+
+    private static FileSpaceAccessService.StageHeadScope scope(DatasetExternalMediaManifest.DeclaredMember member) {
+        return new FileSpaceAccessService.StageHeadScope(member.stageId(), member.stageRevision(),
+                member.profileName(), member.profileIncarnation().toString(), member.profileRevision());
+    }
+
     DatasetExternalMediaManifest prove(UserIdentity subject, String tenant,
             DatasetExternalMediaManifest.Declaration declaration,
             String definitionSha256, Instant retainThrough, Runnable requireOwner) {
         var confirmed = new ArrayList<DatasetExternalMediaManifest.Member>();
         for (var member : declaration.members()) {
             requireOwner.run();
-            var scope = new FileSpaceAccessService.StageHeadScope(member.stageId(), member.stageRevision(),
-                    member.profileName(), member.profileIncarnation().toString(), member.profileRevision());
+            var scope = scope(member);
             var challenge = new StageObjectRetention.Challenge(member.object(), member.objectSha256(),
                     retainThrough.toEpochMilli());
             var grant = fileAccess.stageRetentionProof(subject, tenant, scope, member.path(), challenge);

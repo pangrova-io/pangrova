@@ -37,6 +37,23 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TrainingDatasetsResourceTest {
 
     @Test
+    void externalMediaRequestRequiresExactRootsAndABoundedWindow() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var request = mapper.createObjectNode().put("manifestSha256", "a".repeat(64))
+                .put("mediaRootSha256", "b".repeat(64)).put("memberId", "sample").put("offset", 10L).put("length", 11);
+        var parsed = TrainingDatasetsResource.parseExternalMediaWindow(request);
+        assertThat(parsed.memberId()).isEqualTo("sample");
+        assertThat(parsed.window().offset()).isEqualTo(10);
+        assertThat(parsed.window().length()).isEqualTo(11);
+        var oversize = request.deepCopy().put("length", 65537);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaWindow(oversize))
+                .isInstanceOf(IllegalArgumentException.class);
+        var foreignObject = request.deepCopy().put("objectKey", "x");
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaWindow(foreignObject))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void backgroundMergeRequiresOneExplicitBoundedKeyAndPreference() {
         assertThat(TrainingDatasetsResource.asynchronousMerge(null, null)).isFalse();
         assertThat(TrainingDatasetsResource.asynchronousMerge("respond-async", "unique-key")).isTrue();

@@ -680,6 +680,70 @@ public final class TrainingDatasetStatementService {
         return lifecycle.markSnapshotPublished(key, publicationIdentity, intent, clock.instant());
     }
 
+    /** Authenticates both SQL membership authority and its independently retained external media before any I/O. */
+    ExternalMediaSelection externalMediaRead(Key key, QuerySession caller, String manifestSha256) {
+        requireExternalMediaRole();
+        var read = snapshotRead(key, caller, manifestSha256);
+        requireUntransformedExternalMedia(read.relation().requireReadPermissions());
+        var declaration = TrainingDatasetDefinitionValidator.externalMedia(
+                validator.validatePublic(read.logical().definitionJson(), false)).orElseThrow(
+                        () -> invalid("Dataset has no declared external media"));
+        var proof = lifecycle.externalMedia(key).orElseThrow(
+                () -> invalid("Dataset external media proof is unavailable"));
+        if (!proof.definitionSha256().equals(read.logical().definitionSha256())
+                || !proof.retainThrough().equals(read.version().definition().retentionUntil())
+                || !proof.retainThrough().isAfter(clock.instant())) {
+            throw invalid("Dataset external media proof no longer matches its original version");
+        }
+        declaration.require(proof);
+        var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
+        read.validateOwner().accept(hold);
+        return new ExternalMediaSelection(proof, declaration);
+    }
+
+    static void requireUntransformedExternalMedia(
+            List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission> permissions) {
+        if (permissions.isEmpty() || permissions.stream().anyMatch(permission ->
+                permission.observedPolicy().rowFilter().isPresent()
+                || permission.observedPolicy().columnMasks().values().stream().anyMatch(Optional::isPresent))) {
+            throw invalid("Raw external media cannot bypass current Dataset row or column policy");
+        }
+    }
+
+    record ExternalMediaSelection(org.pangrova.ai.control.feature.DatasetExternalMediaManifest proof,
+            org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration declaration) {
+    }
+
+    ExternalMediaSelection externalMediaDescription(Key key, QuerySession caller, String manifestSha256) {
+        var authorized = externalMediaRead(key, caller, manifestSha256);
+        requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(),
+                authorized.declaration());
+        return authorized;
+    }
+
+    boolean externalMediaEnabled() { return externalMediaProofs.isPresent(); }
+
+    org.pangrova.file.api.access.StageObjectRetention.JoinedWindow readExternalMedia(Key key, QuerySession caller,
+            String manifestSha256, String mediaRootSha256, String memberId,
+            org.pangrova.file.api.access.StageObjectRetention.Window window, Runnable requireOwner) {
+        var selected = externalMediaRead(key, caller, manifestSha256);
+        if (!Sha256Digests.equalSha256(selected.proof().sha256(), mediaRootSha256)) {
+            throw invalid("External media response requires its original verified root digest");
+        }
+        var member = selected.proof().members().stream().filter(candidate -> candidate.memberId().equals(memberId))
+                .findFirst().orElseThrow(() -> invalid("Media member is not in this Dataset version"));
+        var declared = selected.declaration().members().stream()
+                .filter(candidate -> candidate.memberId().equals(memberId)).findFirst().orElseThrow();
+        return requireExternalMediaRole().read(caller.userIdentity(), key.id().tenantId(), declared, member,
+                selected.proof().retainThrough(), window, () -> {
+                    requireOwner.run();
+                    var reopened = externalMediaRead(key, caller, manifestSha256);
+                    if (!selected.equals(reopened)) {
+                        throw invalid("Original external media authority changed before delivery");
+                    }
+                });
+    }
+
     private DatasetExternalMediaProofs requireExternalMediaRole() {
         return externalMediaProofs.orElseThrow(() ->
                 invalid("External Dataset media is unavailable without its authorized proof role"));

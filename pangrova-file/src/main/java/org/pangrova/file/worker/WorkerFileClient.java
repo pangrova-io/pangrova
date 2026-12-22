@@ -92,16 +92,8 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
         if (!"retention_proof".equals(grant.operation())) {
             throw new IllegalArgumentException("An original Stage retention grant is required");
         }
-        URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/retention-proof?descriptor="
-                + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
-                + "&signature=" + URLEncoder.encode(grant.signature(), StandardCharsets.UTF_8));
-        HttpRequest.Builder builder = HttpRequest.newBuilder(uri).header("Accept", "application/json")
-                .timeout(TIMEOUT).POST(HttpRequest.BodyPublishers.noBody());
-        if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
-            builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
-        }
         try {
-            var response = exchange(builder.build(), MAX_METADATA_BYTES);
+            var response = exchange(retentionRequest(grant, "retention-proof"), MAX_METADATA_BYTES);
             if (response.statusCode() != HTTP_OK) throw retentionFailed();
             return mapper.readValue(response.body(), StageObjectRetention.Proof.class).require(expected);
         } catch (IOException | IllegalArgumentException failure) {
@@ -110,6 +102,38 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
             Thread.currentThread().interrupt();
             throw retentionFailed();
         }
+    }
+
+    /** Reopens only the retained Stage window named in the original signed grant. */
+    public StageObjectRetention.JoinedWindow readRetentionWindow(FileAccessGrant grant,
+            StageObjectRetention.Challenge expected, StageObjectRetention.Window window) {
+        Objects.requireNonNull(expected);
+        Objects.requireNonNull(window);
+        if (!"retention_window".equals(Objects.requireNonNull(grant).operation())) {
+            throw new IllegalArgumentException("An original Stage retention window grant is required");
+        }
+        try {
+            var response = exchange(retentionRequest(grant, "retention-window"), 128 * 1024);
+            if (response.statusCode() != HTTP_OK) throw retentionFailed();
+            return mapper.readValue(response.body(), StageObjectRetention.JoinedWindow.class).require(expected, window);
+        } catch (IOException | IllegalArgumentException failure) {
+            throw retentionFailed();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw retentionFailed();
+        }
+    }
+
+    private HttpRequest retentionRequest(FileAccessGrant grant, String operation) {
+        URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/" + operation + "?descriptor="
+                + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
+                + "&signature=" + URLEncoder.encode(grant.signature(), StandardCharsets.UTF_8));
+        HttpRequest.Builder builder = HttpRequest.newBuilder(uri).header("Accept", "application/json")
+                .timeout(TIMEOUT).POST(HttpRequest.BodyPublishers.noBody());
+        if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
+            builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
+        }
+        return builder.build();
     }
 
     private static PangrovaException retentionFailed() {

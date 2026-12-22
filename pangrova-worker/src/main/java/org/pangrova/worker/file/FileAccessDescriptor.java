@@ -35,6 +35,7 @@ import org.pangrova.common.enums.StorageType;
  * @param route          optional explicit addressing unavailable on the historical flag
  * @param retentionChallenge original signed requirements for an internal Stage retention proof
  * @param retentionStorageFence non-secret S3 route fences, present only in an internal retention grant
+ * @param retentionWindow exact signed bounded interval, present only for internal retained media consumption
  */
 public record FileAccessDescriptor(
         String profileName,
@@ -55,7 +56,8 @@ public record FileAccessDescriptor(
         long profileRevision,
         @JsonInclude(JsonInclude.Include.NON_NULL) FileStorageRoute route,
         @JsonInclude(JsonInclude.Include.NON_NULL) StageObjectRetention.Challenge retentionChallenge,
-        @JsonInclude(JsonInclude.Include.NON_NULL) StageObjectRetention.StorageFence retentionStorageFence
+        @JsonInclude(JsonInclude.Include.NON_NULL) StageObjectRetention.StorageFence retentionStorageFence,
+        @JsonInclude(JsonInclude.Include.NON_NULL) StageObjectRetention.Window retentionWindow
 ) {
 
     /** Legacy path/virtual descriptor, with unchanged field names and interpretation. */
@@ -66,7 +68,7 @@ public record FileAccessDescriptor(
             String profileIncarnationId, long profileRevision) {
         this(profileName, type, bucket, prefix, endpoint, region, pathStyleAccess, baseKey, path,
                 operation, expiresAtEpochMillis, spaceId, subject, tenantId, profileIncarnationId,
-                profileRevision, null, null, null);
+                profileRevision, null, null, null, null);
     }
 
     /** Explicit storage route without an internal retention proof. */
@@ -77,7 +79,7 @@ public record FileAccessDescriptor(
             String profileIncarnationId, long profileRevision, FileStorageRoute route) {
         this(profileName, type, bucket, prefix, endpoint, region, pathStyleAccess, baseKey, path,
                 operation, expiresAtEpochMillis, spaceId, subject, tenantId, profileIncarnationId, profileRevision,
-                route, null, null);
+                route, null, null, null);
     }
 
     public FileAccessDescriptor {
@@ -91,11 +93,13 @@ public record FileAccessDescriptor(
         region = region == null ? "" : region;
         path = path == null ? "" : path;
         if (route != null) route.requireCompatible(type, endpoint, pathStyleAccess);
-        boolean retention = "retention_proof".equals(operation);
+        boolean window = "retention_window".equals(operation);
+        boolean retention = window || "retention_proof".equals(operation);
         if (retention != (retentionChallenge != null) || retention != (retentionStorageFence != null)
-                || (retention && type != StorageType.S3)) {
+                || window != (retentionWindow != null) || (retention && type != StorageType.S3)) {
             throw new IllegalArgumentException("Retention grant, S3 route and exact challenge must be issued together");
         }
+        if (window) retentionWindow.requireExtent(retentionChallenge.revision());
         java.util.UUID.fromString(Objects.requireNonNull(spaceId, "spaceId"));
         java.util.UUID.fromString(Objects.requireNonNull(profileIncarnationId, "profileIncarnationId"));
         if (subject == null || subject.isBlank() || tenantId == null || tenantId.isBlank()

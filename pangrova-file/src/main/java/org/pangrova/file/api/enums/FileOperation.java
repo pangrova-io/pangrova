@@ -7,7 +7,7 @@ import org.pangrova.common.exception.PangrovaException;
 /** Operation bound by a file grant; wire names use lower-case ASCII. */
 @org.pangrova.common.api.annotation.Experimental
 public enum FileOperation {
-    HEAD, RETENTION_PROOF, LIST, READ, WRITE, DELETE;
+    HEAD, RETENTION_PROOF, RETENTION_WINDOW, LIST, READ, WRITE, DELETE;
 
     public String wireName() {
         return name().toLowerCase(Locale.ROOT);
@@ -18,6 +18,7 @@ public enum FileOperation {
         return switch (wireName == null ? "" : wireName.trim().toLowerCase(Locale.ROOT)) {
             case "head" -> HEAD;
             case "retention_proof" -> RETENTION_PROOF;
+            case "retention_window" -> RETENTION_WINDOW;
             case "list" -> LIST;
             case "read" -> READ;
             case "write" -> WRITE;

@@ -33,6 +33,51 @@ public final class StageObjectRetention {
         }
     }
 
+    /** A single bounded window; its absolute offset is signed, never substituted by an HTTP range. */
+    public record Window(long offset, int length) {
+        public static final int MAX_BYTES = 64 * 1024;
+
+        public Window {
+            if (offset < 0 || length <= 0 || length > MAX_BYTES) {
+                throw new IllegalArgumentException("Invalid bounded retained media window");
+            }
+        }
+
+        public void requireExtent(ExactObjectRevision object) {
+            if (offset > object.sizeBytes() || length > object.sizeBytes() - offset) {
+                throw new IllegalArgumentException("Retained media window exceeds its original object");
+            }
+        }
+    }
+
+    /** Worker evidence binds the exact bounded response and its original immutable object. */
+    public record JoinedWindow(Challenge challenge, Window window, byte[] bytes, String windowSha256) {
+        public JoinedWindow {
+            Objects.requireNonNull(challenge);
+            Objects.requireNonNull(window).requireExtent(challenge.revision());
+            bytes = bytes.clone();
+            if (bytes.length != window.length()
+                    || !Sha256Digests.equalSha256(windowSha256, Sha256Digests.sha256Hex(bytes))) {
+                throw new IllegalArgumentException("Retained media window bytes differ from the exact response");
+            }
+        }
+
+        @Override public byte[] bytes() {
+            return bytes.clone();
+        }
+
+        public JoinedWindow require(Challenge original, Window selected) {
+            if (!challenge.equals(original) || !window.equals(selected)) {
+                throw new IllegalArgumentException("Worker response differs from the admitted Stage media window");
+            }
+            return this;
+        }
+
+        @Override public String toString() {
+            return "StageObjectRetention.JoinedWindow[identity=REDACTED]";
+        }
+    }
+
     /** Exactly the non-secret S3 options that participate in versioned object routing identity. */
     public record StorageFence(Map<String, String> options) {
         private static final Set<String> KEYS = Set.of(StorageProfile.EXPECTED_BUCKET_OWNER,

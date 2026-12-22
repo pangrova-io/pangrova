@@ -67,9 +67,13 @@ class StageObjectRetentionProofTest {
                     headers.set("x-amz-object-lock-retain-until-date", RETAINED.toString());
                     exchange.sendResponseHeaders(200, -1);
                 } else {
-                    headers.set("Content-Range", "bytes 0-" + (PAYLOAD.length - 1) + "/" + PAYLOAD.length);
-                    exchange.sendResponseHeaders(206, PAYLOAD.length);
-                    exchange.getResponseBody().write(PAYLOAD);
+                    boolean isWindow = "bytes=2-5".equals(exchange.getRequestHeaders().getFirst("Range"));
+                    byte[] body = isWindow ? java.util.Arrays.copyOfRange(PAYLOAD, 2, 6) : PAYLOAD;
+                    String range = isWindow ? "2-5" : "0-" + (PAYLOAD.length - 1);
+                    headers.set("Content-Range", "bytes " + range + "/" + PAYLOAD.length);
+                    headers.set("Content-Length", Integer.toString(body.length));
+                    exchange.sendResponseHeaders(206, body.length);
+                    exchange.getResponseBody().write(body);
                 }
             }
         });
@@ -104,7 +108,18 @@ class StageObjectRetentionProofTest {
                 var proof = client.requireRetention(request, descriptor.retentionChallenge());
                 assertThat(proof).isEqualTo(new StageObjectRetention.Proof(
                         descriptor.retentionChallenge(), RETAINED.toEpochMilli()));
+                var range = new StageObjectRetention.Window(2, 4);
+                var routed = retainedWindow(descriptor, range);
+                String retainedEncoded = encode(routed);
+                var read = new FileAccessGrant(workerBase, retainedEncoded, FileAccessSignature.sign(SECRET,
+                        retainedEncoded), routed.operation(), KEY, routed.expiresAtEpochMillis());
+                assertThat(client.readRetentionWindow(read, descriptor.retentionChallenge(), range).bytes())
+                        .containsExactly(java.util.Arrays.copyOfRange(PAYLOAD, 2, 6));
+                assertThatThrownBy(() -> client.readRetentionWindow(request, descriptor.retentionChallenge(), range))
+                        .isInstanceOf(IllegalArgumentException.class);
                 assertThat(requests).containsExactly("HEAD /fixture-bucket/stage/media.bin?versionId=" + VERSION,
+                        "GET /fixture-bucket/stage/media.bin?versionId=" + VERSION,
+                        "HEAD /fixture-bucket/stage/media.bin?versionId=" + VERSION,
                         "GET /fixture-bucket/stage/media.bin?versionId=" + VERSION);
             } finally {
                 endpointServer.stop();
@@ -128,7 +143,16 @@ class StageObjectRetentionProofTest {
                 ordinary.endpoint(), ordinary.region(), ordinary.pathStyleAccess(), ordinary.baseKey(), ordinary.path(),
                 "retention_proof", ordinary.expiresAtEpochMillis(), ordinary.spaceId(), ordinary.subject(),
                 ordinary.tenantId(), ordinary.profileIncarnationId(), ordinary.profileRevision(), null, challenge,
-                StageObjectRetention.StorageFence.from(profile));
+                StageObjectRetention.StorageFence.from(profile), null);
+    }
+
+    private static FileAccessDescriptor retainedWindow(FileAccessDescriptor original,
+            StageObjectRetention.Window range) {
+        return new FileAccessDescriptor(original.profileName(), original.type(), original.bucket(), original.prefix(),
+                original.endpoint(), original.region(), original.pathStyleAccess(), original.baseKey(), original.path(),
+                "retention_window", original.expiresAtEpochMillis(), original.spaceId(), original.subject(),
+                original.tenantId(), original.profileIncarnationId(), original.profileRevision(), original.route(),
+                original.retentionChallenge(), original.retentionStorageFence(), range);
     }
 
     private static String encode(FileAccessDescriptor request) throws IOException {

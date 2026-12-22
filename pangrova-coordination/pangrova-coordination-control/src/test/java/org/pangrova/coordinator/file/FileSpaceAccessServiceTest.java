@@ -166,10 +166,19 @@ class FileSpaceAccessServiceTest {
         assertThat(issued.operation()).isEqualTo("retention_proof");
         assertThat(descriptor(issued)).containsEntry("path", "file.bin").containsKey("retentionChallenge");
         assertThat(issued.signature()).isEqualTo(FileAccessSignature.sign(SECRET, issued.descriptor()));
+        assertThatThrownBy(() -> service.grant(USER, "stages", "media", "raw", "landing", "file.bin",
+                "retention_window")).isInstanceOf(AccessDeniedException.class);
+        var bounded = service.stageRetentionWindow(USER, "tenant-a", scope, "file.bin", request,
+                new StageObjectRetention.Window(2, 4));
+        assertThat(descriptor(bounded)).containsKey("retentionWindow");
+        assertThat(bounded.signature()).isNotEqualTo(issued.signature());
+        service.requireCurrentRetentionStage(USER, "tenant-a", scope);
 
         profiles.unregister("media");
         profiles.createIfAbsent(profile);
         assertThatThrownBy(() -> service.stageRetentionProof(USER, "tenant-a", scope, "file.bin", request))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> service.requireCurrentRetentionStage(USER, "tenant-a", scope))
                 .isInstanceOf(AccessDeniedException.class);
     }
 

@@ -71,6 +71,30 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
+    void externalRawBytesRequireAnActualUntransformedSourcePolicy() {
+        var table = new QualifiedTableName("lake", "raw", "source");
+        TrainingDatasetStatementService.requireUntransformedExternalMedia(List.of(
+                mediaPermission(table, Optional.empty(), Optional.empty())));
+        assertThatThrownBy(() -> TrainingDatasetStatementService.requireUntransformedExternalMedia(List.of()))
+                .hasMessageContaining("row or column policy");
+        assertThatThrownBy(() -> TrainingDatasetStatementService.requireUntransformedExternalMedia(List.of(
+                mediaPermission(table, Optional.of("id > 0"), Optional.empty()))))
+                .hasMessageContaining("row or column policy");
+        assertThatThrownBy(() -> TrainingDatasetStatementService.requireUntransformedExternalMedia(List.of(
+                mediaPermission(table, Optional.empty(), Optional.of("NULL")))))
+                .hasMessageContaining("row or column policy");
+    }
+
+    private static org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission mediaPermission(
+            QualifiedTableName table, Optional<String> filter, Optional<String> mask) {
+        var policy = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot(
+                filter, Map.of("id", mask));
+        return new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(table,
+                java.util.Set.of("id"), org.pangrova.security.api.enums.Privilege.SELECT,
+                org.pangrova.security.api.enums.AuthorizedReadMode.SECURITY_TRANSFORMED, policy);
+    }
+
+    @Test
     void mediaManifestCanonicalizesMemberOrderAndRejectsUnsupportedDatasets() throws Exception {
         var declaration = org.pangrova.common.json.CanonicalJsonMapper.readTree(DEFINITION);
         var root = (com.fasterxml.jackson.databind.node.ObjectNode) declaration;

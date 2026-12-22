@@ -1023,6 +1023,67 @@ public final class TrainingDatasetReadService {
                 source.name(), target, selected.publication(), window, identity, Optional.of(selectedWorker));
     }
 
+    /** Discover immutable media membership without exposing Stage coordinates, grants or provider versions. */
+    public CompletionStage<ExternalMediaMetadata> describeExternalMedia(Key key, String manifestSha256,
+            QuerySession caller) {
+        requireSnapshotIdentity(key, manifestSha256, caller);
+        return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA METADATA",
+                (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
+                (session, state) -> {
+                    var selected = statements.externalMediaDescription(key, session, manifestSha256);
+                    return new ExternalMediaMetadata(manifestSha256, selected.proof().sha256(),
+                            selected.proof().members().stream().map(member -> new ExternalMediaMember(
+                                    member.memberId(), member.offset(), member.length(), member.objectSha256()))
+                                    .toList());
+                });
+    }
+
+    public boolean externalMediaEnabled() { return statements.externalMediaEnabled(); }
+
+    public record ExternalMediaMember(String memberId, long offset, long length, String objectSha256) {}
+
+    public record ExternalMediaMetadata(String manifestSha256, String mediaRootSha256,
+            List<ExternalMediaMember> members) {
+        public ExternalMediaMetadata {
+            members = List.copyOf(members);
+        }
+    }
+
+    public record ExternalMediaWindow(String manifestSha256, String mediaRootSha256, String memberId,
+            long offset, byte[] data, String windowSha256) {
+        public ExternalMediaWindow {
+            data = data.clone();
+        }
+
+        @Override public byte[] data() { return data.clone(); }
+    }
+
+    /** Reads the exact version only; each bounded transfer has current independent admission. */
+    public CompletionStage<ExternalMediaWindow> readExternalMedia(Key key, String manifestSha256,
+            String mediaRootSha256, String memberId, org.pangrova.file.api.access.StageObjectRetention.Window window,
+            QuerySession caller) {
+        requireSnapshotIdentity(key, manifestSha256, caller);
+        org.pangrova.common.crypto.Sha256Digests.requireSha256(mediaRootSha256, "external media root");
+        if (memberId == null || memberId.isBlank()
+                || memberId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 128) {
+            throw new IllegalArgumentException("Invalid external Dataset member identity");
+        }
+        return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA WINDOW",
+                (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
+                (session, state) -> {
+                    var owner = session.queryAuthority().orElseThrow();
+                    var joined = statements.readExternalMedia(key, session, manifestSha256, mediaRootSha256,
+                            memberId, window, () -> {
+                                if (owner.isClosed() || !state.hasJournalOwnership()
+                                        || !state.journalGrant().expiresAt().isAfter(clock.instant())) {
+                                    throw new IllegalStateException("External media Dataset execution has retired");
+                                }
+                            });
+                    return new ExternalMediaWindow(manifestSha256, mediaRootSha256, memberId, window.offset(),
+                            joined.bytes(), joined.windowSha256());
+                });
+    }
+
     /** Exact source and binary window; serialization belongs to the consuming transport. */
     public record RetainedBlobWindow(String manifestSha256, NativeDatasetReadReceiptPort.JoinedBlobWindow window) {}
 

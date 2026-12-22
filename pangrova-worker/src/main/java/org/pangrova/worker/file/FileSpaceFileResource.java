@@ -185,6 +185,44 @@ public final class FileSpaceFileResource implements AutoCloseable {
         }
     }
 
+    /** Returns only the exact bounded Stage range under its distinct internal Dataset read grant. */
+    @POST
+    @Path("/retention-window")
+    @Produces(MediaType.APPLICATION_JSON)
+    public StageObjectRetention.JoinedWindow retentionWindow(@QueryParam("descriptor") String descriptor,
+            @QueryParam("signature") String signature) throws IOException {
+        return operations.call(() -> {
+            var checked = require(verified(descriptor, signature), "retention_window");
+            var challenge = checked.retentionChallenge();
+            var window = checked.retentionWindow();
+            var revision = challenge.revision();
+            var store = accessor(checked);
+            var target = location(checked);
+            if (!checked.path().equals(target.requireRevisionPath(store.storageType(), revision))) {
+                throw new IllegalArgumentException("Retained media window differs from its original Stage path");
+            }
+            try (var reservation = reads.reserve()) {
+                var retention = store.requireImmutableRetentionThrough(target, revision,
+                        java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()));
+                if (retention.isBefore(java.time.Instant.ofEpochMilli(challenge.retainThroughEpochMillis()))) {
+                    throw new IllegalStateException("Original Stage media retention is unavailable");
+                }
+                require(checked, "retention_window");
+                var provider = store.openRevisionRange(target, revision, window.offset(), window.length());
+                byte[] bytes;
+                try (var input = reads.open(provider, checked.expiresAtEpochMillis(), clock, reservation)) {
+                    bytes = input.readNBytes(window.length());
+                    if (bytes.length != window.length() || input.read() != -1) {
+                        throw new IOException("Retained media provider returned a different byte extent");
+                    }
+                }
+                require(checked, "retention_window");
+                completed(checked, AuditEventType.FILE_DOWNLOADED, bytes.length);
+                return new StageObjectRetention.JoinedWindow(challenge, window, bytes, Sha256Digests.sha256Hex(bytes));
+            }
+        });
+    }
+
     /** Read one exact Stage key. Only a provider-confirmed absence yields an empty selection. */
     @POST
     @Path("/lookup")

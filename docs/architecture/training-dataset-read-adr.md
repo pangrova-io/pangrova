@@ -138,10 +138,32 @@ the bounded inline proof work budget. Every member records its original Stage
 and profile revisions, exact object version, whole-object SHA-256, and half-open
 interval. The original Dataset publication stores a checksummed proof root
 in the same transaction as its `PUBLISHED` decision. Exact replay reopens the
-original root and does not refresh its object version. Provider proof gates
-this publication but does not authorize consumer reads or give the engine
-authority to delete an external object. Large paged manifests and managed-copy
-retirement remain separate capabilities.
+original root and does not refresh its object version. Provider proof by
+itself does not grant consumer access or allow the engine to delete an
+external object. The separately admitted REST window (at most 64 KiB) checks
+the original Dataset manifest, media root and member interval. It evaluates
+current Dataset and Stage permissions again after exact-version Worker I/O
+and before delivery. Nonempty row filters or column masks prevent raw media
+delivery. The Python `pangrova.dataset_external_media` entry points verify
+the server's exact window digest and do not fall back to a current version.
+These checks cannot revoke previously delivered bytes. Large paged manifests,
+native external-media Flight delivery and managed-copy retirement remain
+separate capabilities.
+
+For an existing qualified publisher session and a nonempty member, the
+SDK reads the first bounded interval without receiving a storage locator:
+
+```python
+from pangrova.dataset_client import get_snapshot_dataset_manifest
+from pangrova.dataset_external_media import discover_external_media, read_external_media_window
+
+dataset = get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+retained = discover_external_media(client, dataset)
+member = next(item for item in retained.members if item.length)
+data = read_external_media_window(
+    client, retained, member.member_id, offset=member.offset, length=min(member.length, 64 * 1024)
+)
+```
 
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version

@@ -1,0 +1,128 @@
+package org.pangrova.coordinator.feature;
+
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.file.FileAuthorityTestFixture;
+import org.pangrova.file.access.FileGrantAudit;
+import org.pangrova.file.access.FileSpaceAccessService;
+import org.pangrova.file.api.access.StageObjectRetention;
+import org.pangrova.file.api.authority.FileSpaceAuthority;
+import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.file.api.space.FileSpace;
+import org.pangrova.file.api.space.FileSpaceLookup;
+import org.pangrova.file.worker.WorkerFileClient;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.security.api.authorization.FileSpaceAccessControl;
+import org.pangrova.security.api.authorization.StorageProfileAccessControl;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.testing.testkit.file.InMemoryStorageProfileRegistry;
+
+import java.net.InetSocketAddress;
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class DatasetExternalMediaProofsTest {
+    private static final Instant HORIZON = Instant.parse("2035-01-01T00:00:00Z");
+    private static final String TENANT = "tenant-a";
+    private static final String SECRET = "external-media-qualification-test";
+    private static final UserIdentity CALLER = new UserIdentity("alice", Set.of(),
+            Map.of("tenant_id", TENANT), Instant.EPOCH);
+
+    @Test
+    void currentAuthorityAndAdmittedIntervalAreEnforcedAtTheActualWorkerTransport() throws Exception {
+        verifyExactWindow(FileAuthorityTestFixture.authority());
+    }
+
+    void verifyExactWindow(FileSpaceAuthority authority) throws Exception {
+        var stage = new FileSpace(UUID.randomUUID(), FileSpaceType.STAGE, "media", "raw", "landing",
+                true, "media", "s3://acme/stage/landing", "", false, "", "alice", Instant.EPOCH, Instant.EPOCH);
+        var profile = new StorageProfile("media", StorageType.S3, "acme", "",
+                "http://localhost:9000", "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+        var profiles = new InMemoryStorageProfileRegistry();
+        profiles.register(profile);
+        var revision = profiles.getCurrentRevision("media").orElseThrow();
+        var object = new ObjectLocation(profile, "stage/landing").exactRevision("media.bin", "fixed-v1", 30);
+        var declared = new DatasetExternalMediaManifest.DeclaredMember("frame", stage.id(), stage.updatedAt(),
+                "media", UUID.fromString(revision.incarnationId()), revision.revision(), "media.bin", object,
+                "e".repeat(64), 10, 20);
+        var admitted = declared.prove(object, declared.objectSha256(), HORIZON);
+        var window = new StageObjectRetention.Window(12, 3);
+        var challenge = new StageObjectRetention.Challenge(object, declared.objectSha256(), HORIZON.toEpochMilli());
+        var content = new byte[] {1, 2, 3};
+        var observed = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        byte[] body = JsonMapperFactory.create().writeValueAsBytes(
+                new StageObjectRetention.JoinedWindow(challenge, window, content, Sha256Digests.sha256Hex(content)));
+        server.createContext("/v1/file-space/retention-window", exchange -> {
+            try (exchange) {
+                if (!SECRET.equals(exchange.getRequestHeaders().getFirst("X-Internal-Auth"))) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                observed.incrementAndGet();
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        try {
+            var issuer = new FileSpaceAccessService(new MediaStageLookup(stage), profiles,
+                    new MediaStagePrivileges(), new FileSpaceAccessService.FileSpaceAccessContext("media",
+                            Duration.ofMinutes(5), () -> 1_000_000L,
+                            () -> List.of("http://127.0.0.1:" + server.getAddress().getPort()),
+                            new FileGrantAudit(event -> {}), SECRET, authority));
+            var access = new DatasetExternalMediaProofs(issuer, new WorkerFileClient(HttpClient.newHttpClient(), SECRET));
+            assertThatThrownBy(() -> access.read(CALLER, TENANT, declared, admitted, HORIZON,
+                    new StageObjectRetention.Window(9, 3), () -> {})).hasMessageContaining("admitted member interval");
+            assertThat(observed.get()).isZero();
+            assertThat(access.read(CALLER, TENANT, declared, admitted, HORIZON, window, () -> {}).bytes())
+                    .containsExactly(content);
+            var checks = new AtomicInteger();
+            Runnable revokedAfterRead = () -> {
+                if (checks.incrementAndGet() == 2) {
+                    throw new AccessDeniedException("Current Dataset authorization revoked");
+                }
+            };
+            assertThatThrownBy(() -> access.read(CALLER, TENANT, declared, admitted, HORIZON, window, revokedAfterRead))
+                    .isInstanceOf(AccessDeniedException.class).hasMessageContaining("authorization revoked");
+            assertThat(checks.get()).isEqualTo(2);
+            assertThat(observed.get()).isEqualTo(2);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private record MediaStageLookup(FileSpace source) implements FileSpaceLookup {
+        @Override
+        public Optional<FileSpace> find(UUID id) {
+            return Optional.of(source).filter(space -> space.id().equals(id));
+        }
+
+        @Override
+        public Optional<FileSpace> find(FileSpaceType type, String catalog, String schema, String name) {
+            return Optional.empty();
+        }
+    }
+
+    private static final class MediaStagePrivileges implements FileSpaceAccessControl, StorageProfileAccessControl {
+        @Override public void checkCanReadStorageProfile(UserIdentity user, String profileName) {}
+        @Override public void checkCanUseStage(UserIdentity user, String catalog, String schema, String name) {}
+        @Override public void checkCanReadStage(UserIdentity user, String catalog, String schema, String name) {}
+    }
+}
