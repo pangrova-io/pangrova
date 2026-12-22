@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[3] / "pangrova-worker-native/bin/build-lance-ffi.sh"
+SCRIPT = Path(__file__).resolve().parents[3] / "pangrova-velox/bin/build-lance-ffi.sh"
 TARGET = "x86_64-unknown-linux-gnu"
 TRANSFER_WARNING = "warning: spurious network error (3 tries remaining): transfer too slow"
 
@@ -59,7 +59,7 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.native = self.root / "pangrova-worker-native"
+        self.native = self.root / "pangrova-velox"
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
         self.script = self.native / "bin/build-lance-ffi.sh"

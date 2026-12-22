@@ -10,7 +10,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[3]
-MODULE = ROOT / "pangrova-worker-native/cmake/PangrovaRe2.cmake"
+MODULE = ROOT / "pangrova-velox/cmake/PangrovaRe2.cmake"
 
 
 class NativeSanitizerProbeTest(unittest.TestCase):
@@ -76,7 +76,7 @@ include("{MODULE}")
 
 class VeloxThriftLinkContractTest(unittest.TestCase):
     def test_archive_globs_leave_thrift_to_the_explicit_resolver(self):
-        source = (ROOT / "pangrova-worker-native/cmake/FindVelox.cmake").read_text()
+        source = (ROOT / "pangrova-velox/cmake/FindVelox.cmake").read_text()
         pattern = re.search(r'^set\(_THRIFT_ARCHIVE_PATTERN [^\n]+\)$', source, re.M)
         self.assertIsNotNone(pattern)
         with tempfile.TemporaryDirectory(prefix="velox thrift link ") as directory:
@@ -134,7 +134,7 @@ class AsanFollyContractTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="asan folly contract ")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        source = (ROOT / "pangrova-worker-native/cmake/FindVelox.cmake").read_text()
+        source = (ROOT / "pangrova-velox/cmake/FindVelox.cmake").read_text()
         start = source.index('set(PANGROVA_ASAN_FOLLY_PREFIX "" CACHE PATH')
         end = source.index("# 3a) deps-install")
         self.assertLess(start, end, "Folly qualification must not depend on deps-install")
@@ -264,7 +264,7 @@ file(GENERATE OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/folly-gflags-path.txt"
         self.assertEqual((build / "folly-gflags-path.txt").read_text(), str(shared))
 
     def test_linux_production_links_only_the_canonical_gflags_archive(self):
-        source = (ROOT / "pangrova-worker-native/cmake/FindVelox.cmake").read_text()
+        source = (ROOT / "pangrova-velox/cmake/FindVelox.cmake").read_text()
         start = source.index("# 6) glog + gflags")
         end = source.index("# 7) AWS SDK", start)
         prefix = self.root / "production dependencies"
@@ -297,7 +297,7 @@ file(WRITE "${{CMAKE_CURRENT_BINARY_DIR}}/gflags-path.txt" "${{libraries}}")
         self.assertEqual((build / "gflags-path.txt").read_text(), str(archive))
 
     def test_dependency_globs_cannot_reintroduce_release_folly(self):
-        source = (ROOT / "pangrova-worker-native/cmake/FindVelox.cmake").read_text()
+        source = (ROOT / "pangrova-velox/cmake/FindVelox.cmake").read_text()
         for variable in ("_DEPS_INSTALL_LIBS", "_VENDORED_LIBS", "_INSTALL_PREFIX_LIBS"):
             selection = re.search(r'if\(PANGROVA_ASAN_FOLLY_PREFIX\)\s+'
                                   r'list\(FILTER ' + variable + r' EXCLUDE REGEX [^\n]+\)\s+'
@@ -319,7 +319,7 @@ file(WRITE "${{CMAKE_CURRENT_BINARY_DIR}}/gflags-path.txt" "${{libraries}}")
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_bootstrap_and_ci_forward_the_same_folly_prefix(self):
-        setup = (ROOT / "pangrova-worker-native/bin/setup-native-asan-env.sh").read_text()
+        setup = (ROOT / "pangrova-velox/bin/setup-native-asan-env.sh").read_text()
         self.assertLess(setup.index("\nbuild_asan_folly\n"),
                         setup.index("\nconfigure_asan_velox\n"))
         self.assertIn("-DFOLLY_LIBRARY_SANITIZE_ADDRESS=ON", setup)
@@ -398,12 +398,12 @@ target_link_libraries(arrow_consumer PRIVATE arrow_probe)
             failed = subprocess.run(compile_command, capture_output=True, text=True)
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn('Arrow child lost ASan flags', failed.stdout + failed.stderr)
-            setup = (ROOT / 'pangrova-worker-native/bin/setup-native-asan-env.sh').read_text()
+            setup = (ROOT / 'pangrova-velox/bin/setup-native-asan-env.sh').read_text()
             start = setup.index('arrow_build_patch=')
             end = setup.index('\nmkdir -p "$ASAN_PREFIX"', start)
             shell = ('set -euo pipefail\n'
                      f'VELOX_HOME={shlex.quote(str(root))}\n'
-                     f'ASAN_SCRIPT_DIR={shlex.quote(str(ROOT / "pangrova-worker-native/bin"))}\n' +
+                     f'ASAN_SCRIPT_DIR={shlex.quote(str(ROOT / "pangrova-velox/bin"))}\n' +
                      setup[start:end])
             for _ in range(2):
                 subprocess.run(['/bin/bash', '-c', shell], check=True, capture_output=True, text=True)
@@ -423,11 +423,11 @@ target_link_libraries(arrow_consumer PRIVATE arrow_probe)
                            capture_output=True, text=True)
 
     def test_bootstrap_generates_patch_target_despite_ambient_system_arrow(self):
-        setup = (ROOT / "pangrova-worker-native/bin/setup-native-asan-env.sh").read_text()
+        setup = (ROOT / "pangrova-velox/bin/setup-native-asan-env.sh").read_text()
         option = re.search(r'-DCMAKE_PROJECT_Arrow_INCLUDE:FILEPATH=\$ASAN_SCRIPT_DIR/\.\./(\S+?)"',
                            setup)
         self.assertIsNotNone(option, "ASan bootstrap must wire the Velox Arrow project include")
-        hook = ROOT / "pangrova-worker-native" / option[1]
+        hook = ROOT / "pangrova-velox" / option[1]
         configure = re.search(r'^  ((?:Arrow_SOURCE=[A-Z]+ )?cmake) -S "\$VELOX_HOME"', setup, re.M)
         self.assertIsNotNone(configure, "ASan bootstrap must configure Velox")
         self.assertLess(setup.index("--target arrow_ep-patch"), setup.index("--target velox"))
@@ -474,7 +474,7 @@ ExternalProject_Add(arrow_ep
 
 class FollySocketPatchTest(unittest.TestCase):
     def test_patch_preserves_function_availability_checks_with_sanitizers(self):
-        patch = ROOT / "pangrova-worker-native/patches/folly-2026.01.05-socket-function-types.patch"
+        patch = ROOT / "pangrova-velox/patches/folly-2026.01.05-socket-function-types.patch"
         with tempfile.TemporaryDirectory(prefix="folly socket patch ") as directory:
             root = Path(directory)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -504,7 +504,7 @@ static int (*sendmmsg)(...) = nullptr;
             command = ["patch", "--batch", "-d", str(root / "deps-download/folly"),
                        "-p1", "-i", str(patch)]
             subprocess.run([*command, "--dry-run", "--forward"], check=True, capture_output=True)
-            setup = (ROOT / "pangrova-worker-native/bin/setup-native-asan-env.sh").read_text()
+            setup = (ROOT / "pangrova-velox/bin/setup-native-asan-env.sh").read_text()
             start = setup.index("    local folly_patch", setup.index("build_asan_folly()"))
             patch_loop = setup[start:setup.index("    local architecture_flags", start)]
             self.assertIn(f'"$ASAN_SCRIPT_DIR/../patches/{patch.name}"', patch_loop)
@@ -535,7 +535,7 @@ static int (*sendmmsg)(...) = nullptr;
 
 class FollyOpenSslPatchTest(unittest.TestCase):
     def test_patch_removes_direct_access_to_opaque_asn1_strings(self):
-        patch = ROOT / "pangrova-worker-native/patches/folly-2026.01.05-openssl-asn1.patch"
+        patch = ROOT / "pangrova-velox/patches/folly-2026.01.05-openssl-asn1.patch"
         with tempfile.TemporaryDirectory(prefix="folly openssl patch ") as directory:
             root = Path(directory)
             source = root / "folly/io/async/ssl/OpenSSLUtils.cpp"

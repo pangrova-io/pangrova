@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROTO = ROOT / "pangrova-protocol/src/main/proto/pangrova/protocol/v2/runtime.proto"
-DISPATCHER = ROOT / "pangrova-worker-native/src/command/NativeCommandDispatcher.cpp"
+DISPATCHER = ROOT / "pangrova-velox/src/command/NativeCommandDispatcher.cpp"
 WORKER = ROOT / "pangrova-worker/src/main/java/org/pangrova/worker/dataset"
 HOST_DISPATCHER = WORKER / "NativeLanceStageControl.java"
 HOST_INGRESS = WORKER / "NativeDatasetControlService.java"

@@ -47,18 +47,18 @@ cache_identity() (
     git ls-files -z -- .pangrova/scripts/macos-native-stage.sh \
         .github/actions/setup-native-build .github/actions/setup-macos-native-cache \
         .github/actions/prepare-macos-native-sdk \
-        pangrova-worker-native/dependency-versions.txt pangrova-worker-native/arrow_unexported_symbols_macos.list \
-        pangrova-worker-native/patch_flight_types.py pangrova-worker-native/patches \
-        pangrova-worker-native/bin/setup-native-build-env.sh \
-        pangrova-worker-native/bin/apply-velox-patches.sh \
-        pangrova-worker-native/bin/materialize-velox-patch.py \
-        pangrova-worker-native/bin/isolate-arrow-macos-exports.py \
-        pangrova-worker-native/bin/record-function-provenance.sh \
-        pangrova-worker-native/bin/resolve-darwin-libevent.sh \
-        pangrova-worker-native/bin/resolve-darwin-openssl.sh \
-        pangrova-worker-native/bin/prepare-aws-sdk-source.sh \
-        pangrova-worker-native/bin/prepare-boost-source.sh \
-        pangrova-worker-native/cmake/dependency-checks pangrova-worker-native/tools/function-contracts \
+        pangrova-velox/dependency-versions.txt pangrova-velox/arrow_unexported_symbols_macos.list \
+        pangrova-velox/patch_flight_types.py pangrova-velox/patches \
+        pangrova-velox/bin/setup-native-build-env.sh \
+        pangrova-velox/bin/apply-velox-patches.sh \
+        pangrova-velox/bin/materialize-velox-patch.py \
+        pangrova-velox/bin/isolate-arrow-macos-exports.py \
+        pangrova-velox/bin/record-function-provenance.sh \
+        pangrova-velox/bin/resolve-darwin-libevent.sh \
+        pangrova-velox/bin/resolve-darwin-openssl.sh \
+        pangrova-velox/bin/prepare-aws-sdk-source.sh \
+        pangrova-velox/bin/prepare-boost-source.sh \
+        pangrova-velox/cmake/dependency-checks pangrova-velox/tools/function-contracts \
         pangrova-protocol/tools/function-contracts \
         pangrova-protocol/src/main/resources/function-contracts/execution-selection.json \
         | xargs -0 shasum -a 256

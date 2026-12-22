@@ -37,7 +37,7 @@ __pycache__/
 /org/
 
 # C++ / CMake build artifacts
-/pangrova-worker-native/build/
+/pangrova-velox/build/
 **/build-*/
 cmake-build-*/
 CMakeUserPresets.json

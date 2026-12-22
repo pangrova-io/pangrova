@@ -589,8 +589,8 @@ translated, and this routing does not expand the declared capability matrix.
 | Extension Point | Location | Responsibility | Extension Method |
 |--------|------|------|----------|
 | Storage Adapter (Java) | pangrova-connector-{format}/ | Maps storage-specific metadata to PangrovaReadExtension | Implement the StorageAdapter interface |
-| File Format Reader (C++) | pangrova-worker-native/src/engine/ | Reads Parquet and Lance data files and Iceberg Avro manifests | Implement the format-specific Native reader |
-| Delete Handler (C++) | pangrova-worker-native/src/engine/delete/ | Handles different types of delete files | Implement the DeleteHandler interface |
+| File Format Reader (C++) | pangrova-velox/src/engine/ | Reads Parquet and Lance data files and Iceberg Avro manifests | Implement the format-specific Native reader |
+| Delete Handler (C++) | pangrova-velox/src/engine/delete/ | Handles different types of delete files | Implement the DeleteHandler interface |
 | TableMaintenance (Java, internal) | pangrova-table / Coordinator | Async compaction, orphan cleanup, snapshot expiration | Coordinator adapts the existing connector maintenance procedures; see [streaming.md §2.9](./streaming.md) |
 | Properties Handler | properties map in protocol | Passes format-specific metadata | Convention-based key prefix |
 

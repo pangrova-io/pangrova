@@ -3,9 +3,9 @@
 # package-native-lib.sh — Copy built native library into classpath resource dir
 #
 # Usage:
-#   ./pangrova-worker-native/bin/package-native-lib.sh [--production] [path-to-dylib-or-so]
+#   ./pangrova-velox/bin/package-native-lib.sh [--production] [path-to-dylib-or-so]
 #
-# If no argument is given, auto-detects from pangrova-worker-native/build/.
+# If no argument is given, auto-detects from pangrova-velox/build/.
 #
 # Resource layout (sqlite-jdbc / Netty tcnative pattern):
 #   pangrova-worker/src/main/resources/META-INF/native/{os}/{arch}/lib...
@@ -63,7 +63,7 @@ find_native_lib() {
         NATIVE_LIB="$build_dir/libpangrova_native.so"
     else
         echo "ERROR: No native library found in $build_dir" >&2
-        echo "  Build first: ./pangrova-worker-native/bin/build-native.sh" >&2
+        echo "  Build first: ./pangrova-velox/bin/build-native.sh" >&2
         exit 1
     fi
 }

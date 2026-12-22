@@ -21,21 +21,21 @@ spec.loader.exec_module(scope)
 class LanceCiScopeTest(unittest.TestCase):
     def test_all_original_inputs_and_main_ci_select_the_complete_chain(self):
         for path in (
-                "pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/README.md",
-                "pangrova-worker-native/src/lance/LanceOrdinaryFileStage.h",
-                "pangrova-worker-native/src/engine/columnar/FixedVectorArrayProjection.h",
-                "pangrova-worker-native/filesystem-transport/README.md",
-                "pangrova-worker-native/src/lance/LanceBlobInputReader.cpp",
-                "pangrova-worker-native/src/lance/LanceBlobInputProjection.h",
-                "pangrova-worker-native/src/lance/LanceBlobInputSpool.test.cpp",
-                "pangrova-worker-native/src/lance/LanceBlobInputLimits.h",
-                "pangrova-worker-native/src/engine/memory/ArrowBufferOwnership.h",
-                "pangrova-worker-native/src/engine/resource/VerifiedTabularRangeReader.h",
-                "pangrova-worker-native/src/engine/resource/OrderedTabularChunkWriter.cpp",
-                "pangrova-worker-native/src/engine/resource/BoundedTabularOutputStream.cpp",
-                "pangrova-worker-native/src/engine/resource/FileContentIdentity.h",
-                "pangrova-worker-native/bin/build-lance-ffi.sh",
-                "pangrova-worker-native/bin/lance-ffi-provenance.py",
+                "pangrova-velox/lance-ffi/sdk-tests/modern-catalog/README.md",
+                "pangrova-velox/src/lance/LanceOrdinaryFileStage.h",
+                "pangrova-velox/src/engine/columnar/FixedVectorArrayProjection.h",
+                "pangrova-velox/filesystem-transport/README.md",
+                "pangrova-velox/src/lance/LanceBlobInputReader.cpp",
+                "pangrova-velox/src/lance/LanceBlobInputProjection.h",
+                "pangrova-velox/src/lance/LanceBlobInputSpool.test.cpp",
+                "pangrova-velox/src/lance/LanceBlobInputLimits.h",
+                "pangrova-velox/src/engine/memory/ArrowBufferOwnership.h",
+                "pangrova-velox/src/engine/resource/VerifiedTabularRangeReader.h",
+                "pangrova-velox/src/engine/resource/OrderedTabularChunkWriter.cpp",
+                "pangrova-velox/src/engine/resource/BoundedTabularOutputStream.cpp",
+                "pangrova-velox/src/engine/resource/FileContentIdentity.h",
+                "pangrova-velox/bin/build-lance-ffi.sh",
+                "pangrova-velox/bin/lance-ffi-provenance.py",
                 "pangrova-protocol/src/main/proto/substrait/plan.proto",
                 "pangrova-protocol/src/main/proto-imports/google/protobuf/any.proto",
                 ".pangrova/scripts/proto-descriptors/README.md",
@@ -57,12 +57,12 @@ class LanceCiScopeTest(unittest.TestCase):
         self.assertFalse(scope.needs_lance_sdk([]))
         self.assertFalse(scope.needs_lance_sdk([
             "docs/getting-started/connectors/lance.md",
-            "pangrova-worker-native/README.md",
-            "pangrova-worker-native/lance-ffi-other/src/lib.rs",
-            "pangrova-worker-native/src/lance/LanceBlobInputReaderTest.cpp",
-            "pangrova-worker-native/src/lance/LanceBlobInputReader.cpp/child.h",
-            "pangrova-worker-native/src/lance/LanceBlobInputLimits.cpp",
-            "pangrova-worker-native/src/engine/resource/FileContentIdentityTest.cpp",
+            "pangrova-velox/README.md",
+            "pangrova-velox/lance-ffi-other/src/lib.rs",
+            "pangrova-velox/src/lance/LanceBlobInputReaderTest.cpp",
+            "pangrova-velox/src/lance/LanceBlobInputReader.cpp/child.h",
+            "pangrova-velox/src/lance/LanceBlobInputLimits.cpp",
+            "pangrova-velox/src/engine/resource/FileContentIdentityTest.cpp",
             "pangrova-protocol/src/main/proto-other/message.proto",
             "pangrova-protocol/pom.xml",
             ".github/workflows/native-platform.yml",
@@ -80,7 +80,7 @@ class LanceCiScopeTest(unittest.TestCase):
             git("init", "-q")
             git("config", "user.name", "Gate Test")
             git("config", "user.email", "gate-test@example.invalid")
-            path = "pangrova-worker-native/lance-ffi/README.md"
+            path = "pangrova-velox/lance-ffi/README.md"
             fixture = Path(work) / path
             fixture.parent.mkdir(parents=True)
             fixture.write_text("fixture\n")

@@ -13,7 +13,7 @@ C++20 Velox runtime through JNI and exchange Arrow data over Flight.
 | Path | Contents |
 |---|---|
 | `pangrova-*/` | Maven domain modules; contracts are published under `.api` packages |
-| `pangrova-worker-native/` | C++20 native runtime (CMake), JNI bridge and GoogleTest suites |
+| `pangrova-velox/` | C++20 native runtime (CMake), JNI bridge and GoogleTest suites |
 | `pangrova-protocol/` | Protobuf execution boundary shared by Java and C++ |
 | `pangrova-testing/` | Test kit, integration/E2E/smoke suites and JMH benchmarks |
 | `docs/`, `website/` | Formal published documentation and the Docusaurus site |

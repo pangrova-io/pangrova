@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
-PATCH = ROOT / "pangrova-worker-native/patches/velox-darwin-atomic-link.patch"
+PATCH = ROOT / "pangrova-velox/patches/velox-darwin-atomic-link.patch"
 ORIGINAL = '''if(
   "${CMAKE_CXX_COMPILER_ID}" STREQUAL "Clang"
   AND "${CMAKE_CXX_COMPILER_VERSION}" VERSION_GREATER_EQUAL 15

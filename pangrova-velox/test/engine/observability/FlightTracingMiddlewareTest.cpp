@@ -62,7 +62,7 @@ TEST_F(FlightTracingMiddlewareTest, ParseRejectsMalformed) {
 // --- startSpanFromFlightHeaders (cross-process linking) ---
 
 TEST_F(FlightTracingMiddlewareTest, SpanJoinsUpstreamTraceFromHeader) {
-  NativeTracer::initialize("http://localhost:4317", "pangrova-worker-native-test");
+  NativeTracer::initialize("http://localhost:4317", "pangrova-velox-test");
 
   arrow::flight::CallHeaders headers;
   headers.emplace("traceparent", kTraceparent);
@@ -78,7 +78,7 @@ TEST_F(FlightTracingMiddlewareTest, SpanJoinsUpstreamTraceFromHeader) {
 }
 
 TEST_F(FlightTracingMiddlewareTest, NoTraceparentStartsFreshRoot) {
-  NativeTracer::initialize("http://localhost:4317", "pangrova-worker-native-test");
+  NativeTracer::initialize("http://localhost:4317", "pangrova-velox-test");
 
   arrow::flight::CallHeaders headers;  // no traceparent
   auto scope = startSpanFromFlightHeaders(headers, "flight.DoGet");

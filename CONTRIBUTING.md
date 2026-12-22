@@ -15,8 +15,8 @@ container tests; a matching native bundle is required for Worker query execution
 ```bash
 git clone https://github.com/pangrova-io/pangrova.git
 cd pangrova
-./pangrova-worker-native/bin/setup-native-build-env.sh --check-tools
-./pangrova-worker-native/bin/build-native.sh
+./pangrova-velox/bin/setup-native-build-env.sh --check-tools
+./pangrova-velox/bin/build-native.sh
 mvn clean install -DskipTests
 ```
 
@@ -71,7 +71,7 @@ mvn -q -pl pangrova-coordination/pangrova-coordination-control -am test-compile
 mvn -q -pl pangrova-coordination/pangrova-coordination-control -am test
 
 # Native tests after building and packaging the matching library
-python3 pangrova-worker-native/bin/run-native-tests.py
+python3 pangrova-velox/bin/run-native-tests.py
 
 # Website/docs changes
 cd website

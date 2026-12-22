@@ -28,7 +28,7 @@
 #include "velox/core/Expressions.h"
 #include "velox/core/PlanNode.h"
 
-// Generated Substrait proto headers (from pangrova-worker-native/proto/).
+// Generated Substrait proto headers (from pangrova-velox/proto/).
 #include "substrait/plan.pb.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "substrait/algebra.pb.h"

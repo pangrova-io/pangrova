@@ -17,7 +17,7 @@ JAVA_ROOTS = (
     ROOT / "pangrova-worker/src/main/java",
     ROOT / "pangrova-ai/pangrova-ai-worker/src/main/java",
 )
-NATIVE_ROOT = ROOT / "pangrova-worker-native/src"
+NATIVE_ROOT = ROOT / "pangrova-velox/src"
 NATIVE_SUFFIXES = {".cpp", ".cc", ".cxx", ".c", ".h", ".hpp"}
 
 JAVA_EVENTS = re.compile(

@@ -143,7 +143,7 @@ or directly import the engine Batch and Types artifacts.
 
 ### Native Targets
 
-`pangrova-worker-native/src/` is grouped by CMake OBJECT target into one shared
+`pangrova-velox/src/` is grouped by CMake OBJECT target into one shared
 library. Includes are rooted at `src/`; tests mirror the layout under `test/`.
 Protocol sources are generated from `pangrova-protocol`.
 
@@ -220,7 +220,7 @@ Red lines:
   through an intermediate header.
 - No local include cycles and no new edges inside a cyclic component group; remove a
   resolved component edge from `check-native-includes.py` in the same change. Inspect edges
-  with `python3 .pangrova/scripts/check-native-includes.py pangrova-worker-native/src --components`.
+  with `python3 .pangrova/scripts/check-native-includes.py pangrova-velox/src --components`.
 - `engine/` reaches `capabilities/artifact/` or `indexing/` only through
   `ENGINE_CAPABILITY_SEAMS` in the same boundary check. These cover plan conversion
   and operators, runtime registration, index hint and file filters, and task-local

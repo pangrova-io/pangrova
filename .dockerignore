@@ -19,9 +19,9 @@
 .secrets
 secrets
 **/target
-pangrova-worker-native/build
+pangrova-velox/build
 website/build
-pangrova-worker-native/build-*
+pangrova-velox/build-*
 deps-install
 native-output
 native-lib

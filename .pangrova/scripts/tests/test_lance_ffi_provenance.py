@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[3] / "pangrova-worker-native/bin/lance-ffi-provenance.py"
+SCRIPT = Path(__file__).resolve().parents[3] / "pangrova-velox/bin/lance-ffi-provenance.py"
 SPEC = importlib.util.spec_from_file_location("lance_provenance", SCRIPT)
 PROVENANCE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROVENANCE)
@@ -36,7 +36,7 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name) / "source"
-        self.native = self.root / "pangrova-worker-native"
+        self.native = self.root / "pangrova-velox"
         self.crate = self.native / "lance-ffi"
         for name in ("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
                      ".cargo/config.toml", "src/lib.rs"):
@@ -126,7 +126,7 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
 
     def test_shared_native_filesystem_is_part_of_the_compiled_inputs(self):
         captured = PROVENANCE.inputs(self.root)
-        transport = "pangrova-worker-native/filesystem-transport"
+        transport = "pangrova-velox/filesystem-transport"
         self.assertEqual(captured[f"{transport}/Cargo.toml"],
                          PROVENANCE.digest(self.transport / "Cargo.toml"))
         self.assertEqual(captured[f"{transport}/build.rs"],

@@ -19,7 +19,7 @@ concurrency:
 
 env:
   MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
-  NATIVE_LIB_DIR: ${{ github.workspace }}/pangrova-worker-native/build
+  NATIVE_LIB_DIR: ${{ github.workspace }}/pangrova-velox/build
 
 jobs:
   change-scope:
@@ -746,7 +746,7 @@ jobs:
       # on the native job; running them here keeps them covered on every PR even
       # when the native build is skipped.
       - name: Test patch_flight_types.py
-        run: python3 pangrova-worker-native/test/PatchFlightTypesTest.py
+        run: python3 pangrova-velox/test/PatchFlightTypesTest.py
 
       - name: Test gate selection and stub detection
         uses: ./.github/actions/run-native-step

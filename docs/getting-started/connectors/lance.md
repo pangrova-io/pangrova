@@ -51,7 +51,7 @@ including inherited files, remain readable under their original membership.
 ## Prerequisites
 
 - A Native runtime with Lance FFI support. Build it with
-  `./pangrova-worker-native/bin/build-native.sh`; a Java-only deployment cannot read or
+  `./pangrova-velox/bin/build-native.sh`; a Java-only deployment cannot read or
   write Lance datasets.
 - The shared metadata authority required by the deployment. The connector validates catalog
   and tenant identity against it and rejects connector-level `jdbc.*` properties.

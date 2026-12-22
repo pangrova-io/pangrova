@@ -20,7 +20,7 @@ sub-agent completing an assignment does not start a new E2E cycle.
 | Native process owner | `pangrova-testing-integration-tests` | `@Tag("native-runtime-owner")` | Own JVM per selection |
 | Performance E2E | `integration.e2e.performance` | `@Tag("performance")` | JUnit 5 |
 | Benchmark | `pangrova-testing-benchmark` | — | JMH |
-| C++ | `pangrova-worker-native/test`, `<Component>Test.cpp` | — | GoogleTest, CTest |
+| C++ | `pangrova-velox/test`, `<Component>Test.cpp` | — | GoogleTest, CTest |
 
 Daily runs exclude `native-required`, `routing-integration`, `performance` and
 `e2e`; the E2E classes require the immutable AI model fixture and the

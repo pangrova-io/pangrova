@@ -49,11 +49,11 @@ Iceberg source build is required.
 For a Native or execution-boundary change:
 
 ```bash
-./pangrova-worker-native/bin/setup-native-build-env.sh --check-tools
+./pangrova-velox/bin/setup-native-build-env.sh --check-tools
 .pangrova/scripts/verify-iceberg-release.sh
-./pangrova-worker-native/bin/build-native.sh
+./pangrova-velox/bin/build-native.sh
 mvn -q -DskipTests install
-python3 pangrova-worker-native/bin/run-native-tests.py
+python3 pangrova-velox/bin/run-native-tests.py
 mvn -q test
 ```
 
@@ -75,14 +75,14 @@ build verifies and links the libc++ installed with the selected compiler.
 
 For process startup follow the [configured standalone quickstart](../getting-started/quickstart.md).
 
-The Velox source changes live in `pangrova-worker-native/patches/velox-runtime.json`
+The Velox source changes live in `pangrova-velox/patches/velox-runtime.json`
 and its ordered patch files. The manifest pins the upstream commit and records
 ownership, prerequisites, tests and removal conditions. QueryConfig declarations
 serve both exchange and function binding. Edit each source in its owning patch.
 Update the part digest and the manifest and combined SHA-256 values in
 `dependency-versions.txt` together. The regular, ASan and Docker builds assemble
 the same bytes in the build directory. To check the series before building, run
-`python3 pangrova-worker-native/bin/materialize-velox-patch.py /tmp/velox-review.patch`.
+`python3 pangrova-velox/bin/materialize-velox-patch.py /tmp/velox-review.patch`.
 When patch bytes or generator inputs change, rebuild the archive and verify
 its linked identity with `CanonicalFunctionProvenanceTest.py`.
 
@@ -104,9 +104,9 @@ sanitizer dependencies and explicitly select them. Run from the repository root:
 
 ```bash
 source "$HOME/.pangrova/env.sh"
-./pangrova-worker-native/bin/setup-native-asan-env.sh
+./pangrova-velox/bin/setup-native-asan-env.sh
 source "$HOME/.pangrova/asan-env.sh"
-cmake --preset dev-asan -S pangrova-worker-native \
+cmake --preset dev-asan -S pangrova-velox \
   -DPANGROVA_DEPS_PREFIX="$PANGROVA_DEPS_PREFIX" \
   -DCMAKE_PREFIX_PATH="$PANGROVA_DEPS_PREFIX" \
   -DVELOX_BUILD_DIR="$VELOX_BUILD_DIR" \
@@ -115,8 +115,8 @@ cmake --preset dev-asan -S pangrova-worker-native \
   -Dre2_DIR="$re2_DIR" -DgRPC_DIR="$gRPC_DIR" \
   -DProtobuf_DIR="$Protobuf_DIR" -Dabsl_DIR="$absl_DIR" \
   -DPANGROVA_ASAN_PROTOBUF_LIB="$PANGROVA_ASAN_PROTOBUF_LIB"
-cmake --build pangrova-worker-native/build-asan --parallel 2
-ctest --test-dir pangrova-worker-native/build-asan --output-on-failure
+cmake --build pangrova-velox/build-asan --parallel 2
+ctest --test-dir pangrova-velox/build-asan --output-on-failure
 ```
 
 The bootstrap reconfigures and incrementally builds the actual pinned sources;

@@ -148,7 +148,7 @@
               checks="CyclomaticComplexity|NestedIfDepth|MagicNumber"/>
 
     <!--
-        pangrova-worker-native JNI bridge classes: native method declarations follow
+        pangrova-velox JNI bridge classes: native method declarations follow
         JNI naming convention (Java_org_pangrova_...) which violates MethodName.
         These are in the jni package only.
     -->

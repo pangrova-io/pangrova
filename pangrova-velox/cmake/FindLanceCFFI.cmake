@@ -42,7 +42,7 @@ endif()
 if(NOT EXISTS "${_LANCE_C_FFI_LIB_PATH}")
   message(FATAL_ERROR
     "Required pinned Lance C FFI Release archive is missing: ${_LANCE_C_FFI_LIB_PATH}. "
-    "Run pangrova-worker-native/bin/build-lance-ffi.sh before configuring CMake.")
+    "Run pangrova-velox/bin/build-lance-ffi.sh before configuring CMake.")
 endif()
 if(NOT EXISTS "${_LANCE_C_FFI_INCLUDE_PATH}/lance_c_ffi.h")
   message(FATAL_ERROR

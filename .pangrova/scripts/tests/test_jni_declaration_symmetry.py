@@ -39,7 +39,7 @@ class JniDeclarationSymmetryTest(unittest.TestCase):
         self.assertEqual([], symmetry.evaluate(declarations, symmetry.repository_symbols()))
 
     def test_repository_header_alone_does_not_satisfy_declarations(self):
-        header = ROOT / "pangrova-worker-native/src/jni/JniEntryPoints.h"
+        header = ROOT / "pangrova-velox/src/jni/JniEntryPoints.h"
         symbols = symmetry.native_symbols([header.read_text(encoding="utf-8")])
         self.assertEqual(set(), symbols)
         declarations = symmetry.repository_declarations()

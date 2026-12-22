@@ -529,7 +529,7 @@
                             <outputDirectory>${project.build.testOutputDirectory}/META-INF/native/${os.detected.name}/${os.detected.arch}</outputDirectory>
                             <resources>
                                 <resource>
-                                    <directory>${maven.multiModuleProjectDirectory}/pangrova-worker-native/build</directory>
+                                    <directory>${maven.multiModuleProjectDirectory}/pangrova-velox/build</directory>
                                     <includes>
                                         <include>libpangrova_native.dylib</include>
                                     </includes>
