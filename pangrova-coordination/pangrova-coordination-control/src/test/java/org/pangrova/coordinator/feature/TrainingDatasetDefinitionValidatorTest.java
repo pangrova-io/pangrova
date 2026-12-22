@@ -101,6 +101,35 @@ class TrainingDatasetDefinitionValidatorTest {
                 selected, lastPage, 1, "d".repeat(64))).hasMessageContaining("original verified root");
         assertThatThrownBy(() -> TrainingDatasetStatementService.requireOriginalExternalMediaPage(
                 selected, lastPage, 2, root.sha256())).hasMessageContaining("original version");
+        var checks = new java.util.ArrayList<Integer>();
+        java.util.function.IntFunction<org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Page> loader =
+                ordinal -> {
+                    checks.add(ordinal);
+                    return TrainingDatasetStatementService.requireOriginalExternalMediaPage(
+                            selected, ordinal == 0 ? firstPage : lastPage, ordinal, root.sha256());
+                };
+        var late = mediaWindow("frame-08", "late", 8);
+        var early = mediaWindow("frame-00", "early", 0);
+        var lateAgain = mediaWindow("frame-08", "late-again", 8);
+        var plan = DatasetExternalMediaBatchSelection.resolve(selected.declaration(),
+                java.util.List.of(late, early, lateAgain), loader);
+        assertThat(checks).containsExactly(1, 0);
+        assertThat(plan).extracting(member -> member.retained().memberId()).containsExactly("frame-08", "frame-00");
+        assertThat(plan.get(0).windows()).extracting(DatasetExternalMediaWindowBatch.Request::requestId)
+                .containsExactly("late", "late-again");
+        assertThatThrownBy(() -> DatasetExternalMediaBatchSelection.resolve(selected.declaration(),
+                java.util.List.of(early, mediaWindow("frame-08", "forbidden-byte", 9)), loader))
+                .hasMessageContaining("admitted member interval");
+        assertThatThrownBy(() -> DatasetExternalMediaBatchSelection.resolve(selected.declaration(),
+                java.util.List.of(early, mediaWindow("not-admitted", "unknown", 0)), loader))
+                .hasMessageContaining("not in this Dataset version");
+
+    }
+
+    private static DatasetExternalMediaWindowBatch.SelectedRequest mediaWindow(String member, String id, long offset) {
+        return new DatasetExternalMediaWindowBatch.SelectedRequest(member,
+                new DatasetExternalMediaWindowBatch.Request(id,
+                        new org.pangrova.file.api.access.StageObjectRetention.Window(offset, 1)));
     }
 
     @Test

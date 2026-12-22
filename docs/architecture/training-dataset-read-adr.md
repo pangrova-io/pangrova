@@ -185,11 +185,17 @@ left, right = read_external_media_windows(
 
 The API permits at most 32 intervals, 64 KiB per interval or coalesced Worker
 read, and 256 KiB of returned bytes (overlapping requests count separately).
-It does not expose provider paths or prefetch across members. The batch
+For up to 32 intervals across independently authorized members of this same
+frozen Dataset root, pass ordered `(member_id, ExternalMediaWindowRequest)`
+pairs to `read_external_media_members`. Request IDs are unique across the
+whole batch. The Coordinator verifies every requested member, range and Stage
+before opening any Worker stream, rechecks current authorization before
+delivery, and never merges requests across members. Neither API exposes
+provider paths or speculatively prefetches across members. The batch
 response is `application/vnd.pangrova.dataset-media-windows`: the eight
 ASCII version bytes `PGMW0001`, a four-byte unsigned big-endian metadata
-length, UTF-8 JSON receipts (at most 16 KiB), and raw slices in receipt order.
-Each receipt has its request ID, absolute byte offset, length, SHA-256 and
+length, UTF-8 JSON receipts (at most 40 KiB), and raw slices in receipt order.
+Each receipt has its member ID, request ID, absolute byte offset, length, SHA-256 and
 completion status. The SDK exposes no partial results if a header, byte
 extent, checksum or terminal receipt differs.
 

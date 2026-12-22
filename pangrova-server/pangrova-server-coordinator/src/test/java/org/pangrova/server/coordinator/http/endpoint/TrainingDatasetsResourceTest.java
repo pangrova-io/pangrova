@@ -54,19 +54,20 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
-    void batchMediaRequiresOneBoundedSameMemberAndRejectsForeignCoordinates() {
+    void batchMediaKeepsOriginalMemberAndRejectsForeignCoordinatesAndDuplicateGlobalIds() {
         var mapper = JsonMapperFactory.create();
         var request = mapper.createObjectNode().put("manifestSha256", "a".repeat(64))
-                .put("mediaRootSha256", "b".repeat(64)).put("memberId", "cam");
+                .put("mediaRootSha256", "b".repeat(64));
         var windows = request.putArray("windows");
-        var original = windows.addObject().put("requestId", "frame-2").put("offset", 10L).put("length", 11);
+        var original = windows.addObject().put("memberId", "cam").put("requestId", "frame-2")
+                .put("offset", 10L).put("length", 11);
         var parsed = TrainingDatasetsResource.parseExternalMediaWindows(request);
-        assertThat(parsed.memberId()).isEqualTo("cam");
         assertThat(parsed.windows()).singleElement().satisfies(window -> {
-            assertThat(window.requestId()).isEqualTo("frame-2");
-            assertThat(window.window().length()).isEqualTo(11);
+            assertThat(window.memberId()).isEqualTo("cam");
+            assertThat(window.request().requestId()).isEqualTo("frame-2");
+            assertThat(window.request().window().length()).isEqualTo(11);
         });
-        windows.add(original.deepCopy());
+        windows.add(original.deepCopy().put("memberId", "other-cam"));
         assertThatThrownBy(() -> TrainingDatasetsResource.parseExternalMediaWindows(request))
                 .hasMessageContaining("Duplicate");
         windows.remove(1);
@@ -78,10 +79,11 @@ class TrainingDatasetsResourceTest {
     @Test
     void binaryMediaEnvelopeHasBoundedReceiptsAndOriginalUnsignedBytes() throws Exception {
         byte[] sample = {(byte) 0xff, 0, 13, 10};
-        var part = new org.pangrova.coordinator.feature.DatasetExternalMediaWindowBatch.Part(
-                "frame", 4_294_967_298L, sample.length, sample, Sha256Digests.sha256Hex(sample), "complete");
+        var selected = new org.pangrova.coordinator.feature.DatasetExternalMediaWindowBatch.SelectedPart("cam",
+                new org.pangrova.coordinator.feature.DatasetExternalMediaWindowBatch.Part(
+                        "frame", 4_294_967_298L, sample.length, sample, Sha256Digests.sha256Hex(sample), "complete"));
         var result = new TrainingDatasetReadService.ExternalMediaWindows("a".repeat(64),
-                "b".repeat(64), "cam", List.of(part));
+                "b".repeat(64), List.of(selected));
         var envelope = DatasetMediaWindowEnvelope.create(result);
         var output = new java.io.ByteArrayOutputStream();
         envelope.output().write(output);
@@ -93,6 +95,7 @@ class TrainingDatasetsResourceTest {
         var receipt = JsonMapperFactory.create().readTree(source.readNBytes(size));
         assertThat(receipt.path("manifestSha256").textValue()).isEqualTo("a".repeat(64));
         assertThat(receipt.path("windows").get(0).path("offset").longValue()).isEqualTo(4_294_967_298L);
+        assertThat(receipt.path("windows").get(0).path("memberId").textValue()).isEqualTo("cam");
         assertThat(receipt.path("windows").get(0).has("data")).isFalse();
         assertThat(source.readNBytes(sample.length)).isEqualTo(sample);
         assertThat(source.read()).isEqualTo(-1);

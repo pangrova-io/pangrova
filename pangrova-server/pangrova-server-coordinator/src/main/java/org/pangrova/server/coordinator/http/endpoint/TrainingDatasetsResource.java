@@ -670,7 +670,7 @@ public final class TrainingDatasetsResource {
         var selected = parseExternalMediaWindows(request);
         var caller = session(context);
         reads.readExternalMediaWindows(key(caller, catalog, schema, name, version), selected.manifestSha256(),
-                selected.mediaRootSha256(), selected.memberId(), selected.windows(), caller)
+                selected.mediaRootSha256(), selected.windows(), caller)
                 .whenComplete((result, failure) -> resumeExternalMediaWindows(response, result, failure));
     }
 
@@ -689,37 +689,38 @@ public final class TrainingDatasetsResource {
         }
     }
 
-    record ExternalMediaWindowsRequest(String manifestSha256, String mediaRootSha256, String memberId,
-            java.util.List<DatasetExternalMediaWindowBatch.Request> windows) {}
+    record ExternalMediaWindowsRequest(String manifestSha256, String mediaRootSha256,
+            java.util.List<DatasetExternalMediaWindowBatch.SelectedRequest> windows) {}
 
     static ExternalMediaWindowsRequest parseExternalMediaWindows(JsonNode request) {
-        if (request == null || !request.isObject() || request.size() != 4
+        if (request == null || !request.isObject() || request.size() != 3
                 || !request.path("manifestSha256").isTextual()
                 || !Sha256Digests.isSha256Hex(request.path("manifestSha256").textValue())
                 || !request.path("mediaRootSha256").isTextual()
-                || !Sha256Digests.isSha256Hex(request.path("mediaRootSha256").textValue())
-                || !request.path("memberId").isTextual()) {
+                || !Sha256Digests.isSha256Hex(request.path("mediaRootSha256").textValue())) {
             throw new IllegalArgumentException("Invalid external Dataset media window batch");
         }
         var windows = request.path("windows");
         if (!windows.isArray() || windows.isEmpty() || windows.size() > DatasetExternalMediaWindowBatch.MAX_WINDOWS) {
             throw new IllegalArgumentException("Invalid external Dataset media window count");
         }
-        var parsed = new java.util.ArrayList<DatasetExternalMediaWindowBatch.Request>();
+        var parsed = new java.util.ArrayList<DatasetExternalMediaWindowBatch.SelectedRequest>();
         windows.forEach(window -> parsed.add(parseExternalMediaBatchWindow(window)));
         return new ExternalMediaWindowsRequest(request.path("manifestSha256").textValue(),
-                request.path("mediaRootSha256").textValue(), request.path("memberId").textValue(),
-                DatasetExternalMediaWindowBatch.validated(parsed));
+                request.path("mediaRootSha256").textValue(),
+                DatasetExternalMediaWindowBatch.validatedSelection(parsed));
     }
 
-    private static DatasetExternalMediaWindowBatch.Request parseExternalMediaBatchWindow(JsonNode window) {
-        if (!window.isObject() || window.size() != 3 || !window.path("requestId").isTextual()
+    private static DatasetExternalMediaWindowBatch.SelectedRequest parseExternalMediaBatchWindow(JsonNode window) {
+        if (!window.isObject() || window.size() != 4 || !window.path("memberId").isTextual()
+                || !window.path("requestId").isTextual()
                 || !window.path("offset").isIntegralNumber() || !window.path("offset").canConvertToLong()
                 || !window.path("length").isIntegralNumber() || !window.path("length").canConvertToInt()) {
             throw new IllegalArgumentException("Invalid external Dataset media batch window");
         }
-        return new DatasetExternalMediaWindowBatch.Request(window.path("requestId").textValue(),
+        var range = new DatasetExternalMediaWindowBatch.Request(window.path("requestId").textValue(),
                 new StageObjectRetention.Window(window.path("offset").longValue(), window.path("length").intValue()));
+        return new DatasetExternalMediaWindowBatch.SelectedRequest(window.path("memberId").textValue(), range);
     }
 
     private void requireExternalMedia() {

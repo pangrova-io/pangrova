@@ -42,6 +42,27 @@ public final class DatasetExternalMediaWindowBatch {
         @Override public byte[] data() { return data.clone(); }
     }
 
+    /** Routes one exact interval through its original sealed Dataset member. */
+    public record SelectedRequest(String memberId, Request request) {
+        public SelectedRequest {
+            if (memberId == null || memberId.isBlank()
+                    || memberId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 128) {
+                throw new IllegalArgumentException("Invalid external Dataset member identity");
+            }
+            Objects.requireNonNull(request);
+        }
+    }
+
+    /** Correlates a reply with its verified original Dataset member. */
+    public record SelectedPart(String memberId, Part part) {}
+
+    /** Shares one batch budget across all selected members before any Worker admission. */
+    public static List<SelectedRequest> validatedSelection(List<SelectedRequest> requests) {
+        List<SelectedRequest> copy = List.copyOf(requests);
+        validated(copy.stream().map(SelectedRequest::request).toList());
+        return copy;
+    }
+
     record ReadGroup(Window window, List<Request> original) {
         ReadGroup {
             original = List.copyOf(original);

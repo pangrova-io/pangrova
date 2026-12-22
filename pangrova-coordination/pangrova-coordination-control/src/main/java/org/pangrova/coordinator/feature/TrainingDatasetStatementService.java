@@ -763,24 +763,39 @@ public final class TrainingDatasetStatementService {
 
     boolean externalMediaEnabled() { return externalMediaProofs.isPresent(); }
 
-    List<DatasetExternalMediaWindowBatch.Part> readExternalMediaWindows(Key key, QuerySession caller,
-            String manifestSha256, String mediaRootSha256, String memberId,
-            List<DatasetExternalMediaWindowBatch.Request> requests, Runnable requireOwner) {
+    List<DatasetExternalMediaWindowBatch.SelectedPart> readExternalMediaWindows(Key key, QuerySession caller,
+            String manifestSha256, String mediaRootSha256,
+            List<DatasetExternalMediaWindowBatch.SelectedRequest> requests, Runnable requireOwner) {
         var authority = externalMediaAuthority(key, caller, manifestSha256);
-        var declarations = authority.declaration().members();
-        int index = 0;
-        while (index < declarations.size() && !declarations.get(index).memberId().equals(memberId)) index++;
-        if (index == declarations.size()) throw invalid("Media member is not in this Dataset version");
-        int width = DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
-        var selected = externalMediaPage(key, authority, index / width, mediaRootSha256);
-        return requireExternalMediaRole().readBatch(caller.userIdentity(), key.id().tenantId(), declarations.get(index),
-                selected.members().get(index % width), selected.retainThrough(), requests, () -> {
-                    requireOwner.run();
-                    if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
-                        throw invalid("Original external media authority changed before delivery");
-                    }
-                }, new DatasetMediaRangeCache.Identity(key.id().tenantId(), caller.userIdentity().principal(),
-                        manifestSha256, mediaRootSha256));
+        var selections = DatasetExternalMediaBatchSelection.resolve(authority.declaration(), requests,
+                page -> externalMediaPage(key, authority, page, mediaRootSha256));
+        Runnable requireCurrent = () -> {
+            requireOwner.run();
+            if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
+                throw invalid("Original external media authority changed before delivery");
+            }
+        };
+        var owner = requireExternalMediaRole();
+        var originals = selections.stream().map(DatasetExternalMediaBatchSelection.Member::original).toList();
+        var subject = caller.userIdentity();
+        String tenant = key.id().tenantId();
+        requireCurrent.run();
+        owner.requireCurrentStages(subject, tenant, originals);
+        var identity = new DatasetMediaRangeCache.Identity(
+                tenant, subject.principal(), manifestSha256, mediaRootSha256);
+        var parts = new java.util.HashMap<String, DatasetExternalMediaWindowBatch.SelectedPart>();
+        for (var selection : selections) {
+            var result = owner.readBatch(subject, tenant, selection.original(), selection.retained(),
+                    selection.horizon(), selection.windows(), requireCurrent, identity);
+            for (var part : result) {
+                parts.put(part.requestId(), new DatasetExternalMediaWindowBatch.SelectedPart(
+                        selection.original().memberId(), part));
+            }
+        }
+        owner.requireCurrentStages(subject, tenant, originals);
+        requireCurrent.run();
+        return requests.stream().map(request -> Objects.requireNonNull(parts.get(request.request().requestId())))
+                .toList();
     }
 
     private DatasetExternalMediaProofs requireExternalMediaRole() {

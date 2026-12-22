@@ -14,24 +14,26 @@ import java.nio.charset.StandardCharsets;
 record DatasetMediaWindowEnvelope(int length, StreamingOutput output) {
     static final String MEDIA_TYPE = "application/vnd.pangrova.dataset-media-windows";
     private static final byte[] VERSION = "PGMW0001".getBytes(StandardCharsets.US_ASCII);
-    private static final int MAX_RECEIPT_BYTES = 16 * 1024;
+    private static final int MAX_RECEIPT_BYTES = 40 * 1024;
 
     static DatasetMediaWindowEnvelope create(ExternalMediaWindows result) throws IOException {
         var mapper = JsonMapperFactory.create();
         var receipt = mapper.createObjectNode().put("manifestSha256", result.manifestSha256())
-                .put("mediaRootSha256", result.mediaRootSha256()).put("memberId", result.memberId());
+                .put("mediaRootSha256", result.mediaRootSha256());
         var entries = receipt.putArray("windows");
         int payloadBytes = 0;
         var parts = result.windows();
         if (parts.isEmpty() || parts.size() > DatasetExternalMediaWindowBatch.MAX_WINDOWS) {
             throw new IllegalArgumentException("Dataset media output window count exceeds its bound");
         }
-        for (var part : parts) {
+        for (var selected : parts) {
+            var part = selected.part();
             if (part.length() <= 0 || part.length() > Window.MAX_BYTES
                     || part.length() > DatasetExternalMediaWindowBatch.MAX_RESPONSE_BYTES - payloadBytes) {
                 throw new IllegalArgumentException("Dataset media output exceeds its byte budget");
             }
-            entries.addObject().put("requestId", part.requestId()).put("offset", part.offset())
+            entries.addObject().put("memberId", selected.memberId()).put("requestId", part.requestId())
+                    .put("offset", part.offset())
                     .put("length", part.length()).put("windowSha256", part.windowSha256())
                     .put("status", part.status());
             payloadBytes += part.length();
@@ -46,8 +48,8 @@ record DatasetMediaWindowEnvelope(int length, StreamingOutput output) {
                     target.write(VERSION);
                     target.writeInt(metadata.length);
                     target.write(metadata);
-                    for (var part : parts) {
-                        target.write(part.data());
+                    for (var selected : parts) {
+                        target.write(selected.part().data());
                     }
                 });
     }

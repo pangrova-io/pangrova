@@ -9,7 +9,8 @@ import unittest
 from pangrova import Client, PangrovaError, ProtocolError
 from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
 from pangrova.dataset_external_media import (
-    ExternalMediaWindowRequest, discover_external_media, read_external_media_window, read_external_media_windows,
+    ExternalMediaWindowRequest, discover_external_media, read_external_media_members, read_external_media_window,
+    read_external_media_windows,
 )
 from test_client import CoordinatorFixture, coordinator
 
@@ -96,9 +97,9 @@ class DatasetExternalMediaTest(unittest.TestCase):
     def test_batch_one_post_order_integrity_and_no_partial_results(self):
         fixture = CoordinatorFixture()
         requested = (ExternalMediaWindowRequest("tail", 58, 2), ExternalMediaWindowRequest("head", 57, 1))
-        identity = {"manifestSha256": self.manifest, "mediaRootSha256": self.root, "memberId": "cam-1"}
+        identity = {"manifestSha256": self.manifest, "mediaRootSha256": self.root}
         data = (b"\x00\xff", b"\r")
-        parts = [{"requestId": item.request_id, "offset": item.offset, "length": item.length,
+        parts = [{"memberId": "cam-1", "requestId": item.request_id, "offset": item.offset, "length": item.length,
                   "status": "complete", "windowSha256": sha256(chunk).hexdigest()}
                  for item, chunk in zip(requested, data)]
 
@@ -129,4 +130,35 @@ class DatasetExternalMediaTest(unittest.TestCase):
         self.assertEqual(fixture.requests[1][2]["Accept"], fixture.binary_content_type)
         self.assertEqual(fixture.requests[1][2]["Authorization"], "Bearer fixture")
         self.assertEqual(fixture.requests[1][3], {**identity, "windows": [
-            {"requestId": "tail", "offset": 58, "length": 2}, {"requestId": "head", "offset": 57, "length": 1}]})
+            {"memberId": "cam-1", "requestId": "tail", "offset": 58, "length": 2},
+            {"memberId": "cam-1", "requestId": "head", "offset": 57, "length": 1}]})
+
+    def test_multiple_members_are_explicit_and_server_cannot_substitute_member_at_same_offset(self):
+        fixture = CoordinatorFixture()
+        metadata = self.metadata()
+        metadata["members"].append({**metadata["members"][0], "memberId": "cam-2"})
+        requested = (("cam-2", ExternalMediaWindowRequest("second-first", 55, 1)),
+                     ("cam-1", ExternalMediaWindowRequest("first-second", 55, 1)))
+        data = (b"x", b"y")
+        parts = [{"memberId": member, "requestId": item.request_id, "offset": item.offset, "length": item.length,
+                  "status": "complete", "windowSha256": sha256(chunk).hexdigest()}
+                 for (member, item), chunk in zip(requested, data)]
+        identity = {"manifestSha256": self.manifest, "mediaRootSha256": self.root}
+
+        def envelope(ordered):
+            receipt = json.dumps({**identity, "windows": ordered}).encode("utf-8")
+            return b"PGMW0001" + len(receipt).to_bytes(4, "big") + receipt + b"".join(data)
+
+        fixture.binary_content_type = "application/vnd.pangrova.dataset-media-windows"
+        answers = iter((envelope(parts), envelope([{**parts[0], "memberId": "cam-1"}, parts[1]])))
+        fixture.override = lambda method, path, body: (200, metadata if method == "GET" else next(answers))
+        with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
+            retained = discover_external_media(client, self.snapshot())
+            self.assertEqual(read_external_media_members(client, retained, requested), data)
+            with self.assertRaisesRegex(ValueError, "authorized extent"):
+                read_external_media_members(client, retained,
+                                            (requested[0], ("cam-1", ExternalMediaWindowRequest("poison", 1, 1))))
+            with self.assertRaisesRegex(ProtocolError, "immutable windows"):
+                read_external_media_members(client, retained, requested)
+        self.assertEqual(len(fixture.requests), 3)
+        self.assertEqual([part["memberId"] for part in fixture.requests[1][3]["windows"]], ["cam-2", "cam-1"])

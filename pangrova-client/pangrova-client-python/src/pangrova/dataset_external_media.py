@@ -21,7 +21,7 @@ _MAX_BYTES = 64 * 1024
 _LONG_MAX = (1 << 63) - 1
 _BATCH_CONTENT_TYPE = "application/vnd.pangrova.dataset-media-windows"
 _BATCH_HEADER = b"PGMW0001"
-_BATCH_RECEIPT_LIMIT = 16 * 1024
+_BATCH_RECEIPT_LIMIT = 40 * 1024
 _BATCH_PREFIX_LENGTH = len(_BATCH_HEADER) + 4
 
 
@@ -171,28 +171,48 @@ def read_external_media_windows(
     windows: tuple[ExternalMediaWindowRequest, ...], *, timeout: float | None = None,
 ) -> tuple[bytes, ...]:
     """Read bounded intervals of the same immutable member, in request order and without partial results."""
+    if type(windows) is not tuple or not 1 <= len(windows) <= 32:
+        raise ValueError("Invalid retained media batch count")
+    return read_external_media_members(client, manifest, tuple((member_id, item) for item in windows),
+                                       timeout=timeout)
+
+
+def read_external_media_members(
+    client: Client, manifest: ExternalMediaManifest,
+    windows: tuple[tuple[str, ExternalMediaWindowRequest], ...], *, timeout: float | None = None,
+) -> tuple[bytes, ...]:
+    """Read ordered intervals from frozen members, with one global bounded batch and no partial result."""
     if not isinstance(manifest, ExternalMediaManifest):
         raise ValueError("An authorized retained Dataset media manifest is required")
-    member = next((item for item in manifest.members if item.member_id == member_id), None)
-    if type(windows) is not tuple or member is None or not 1 <= len(windows) <= 32:
-        raise ValueError("Invalid retained media member or batch count")
-    if (any(not isinstance(item, ExternalMediaWindowRequest)
-            or not member.offset <= item.offset <= member.offset + member.length - item.length for item in windows)
-            or len({item.request_id for item in windows}) != len(windows)
-            or sum(item.length for item in windows) > 256 * 1024):
+    if type(windows) is not tuple or not 1 <= len(windows) <= 32:
+        raise ValueError("Invalid retained media batch count")
+    members = {item.member_id: item for item in manifest.members}
+    ids = set()
+    requested = []
+    for selected in windows:
+        if type(selected) is not tuple or len(selected) != 2:
+            raise ValueError("Invalid retained media member and interval")
+        member_id, item = selected
+        member = members.get(member_id) if type(member_id) is str else None
+        if (member is None or not isinstance(item, ExternalMediaWindowRequest)
+                or not member.offset <= item.offset <= member.offset + member.length - item.length
+                or item.request_id in ids):
+            raise ValueError("Retained media batch exceeds its authorized extent or reply budget")
+        ids.add(item.request_id)
+        requested.append({"memberId": member_id, "requestId": item.request_id, "offset": item.offset,
+                          "length": item.length})
+    total = sum(item.length for _, item in windows)
+    if total > 256 * 1024:
         raise ValueError("Retained media batch exceeds its authorized extent or reply budget")
 
     dataset = manifest.dataset
-    identity = {"manifestSha256": dataset.manifest_sha256, "mediaRootSha256": manifest.media_root_sha256,
-                "memberId": member_id}
-    body = {**identity, "windows": [{"requestId": item.request_id, "offset": item.offset,
-                                    "length": item.length} for item in windows]}
+    identity = {"manifestSha256": dataset.manifest_sha256, "mediaRootSha256": manifest.media_root_sha256}
+    body = {**identity, "windows": requested}
     deadline = _dataset_deadline(timeout)
     _check_expiry(dataset.retention_until)
     raw = client._post_binary(_path(dataset) + "/windows", body=body, timeout=_remaining_timeout(deadline),
                               content_type=_BATCH_CONTENT_TYPE,
-                              response_limit=_BATCH_PREFIX_LENGTH + _BATCH_RECEIPT_LIMIT
-                              + sum(item.length for item in windows))
+                              response_limit=_BATCH_PREFIX_LENGTH + _BATCH_RECEIPT_LIMIT + total)
     _remaining_timeout(deadline)
     _check_expiry(dataset.retention_until)
     result = _read_window_envelope(raw, identity, windows)
@@ -201,23 +221,24 @@ def read_external_media_windows(
     return result
 
 
-def _read_window_envelope(raw: bytes, identity: dict, windows: tuple[ExternalMediaWindowRequest, ...]) -> tuple[bytes, ...]:
+def _read_window_envelope(raw: bytes, identity: dict,
+                          windows: tuple[tuple[str, ExternalMediaWindowRequest], ...]) -> tuple[bytes, ...]:
     result = []
     try:
         if len(raw) < _BATCH_PREFIX_LENGTH or not raw.startswith(_BATCH_HEADER):
             raise ValueError
         metadata_size = int.from_bytes(raw[len(_BATCH_HEADER):_BATCH_PREFIX_LENGTH], byteorder="big")
         cursor = _BATCH_PREFIX_LENGTH + metadata_size
-        if not 1 <= metadata_size <= _BATCH_RECEIPT_LIMIT or len(raw) != cursor + sum(item.length for item in windows):
+        if not 1 <= metadata_size <= _BATCH_RECEIPT_LIMIT or len(raw) != cursor + sum(item.length for _, item in windows):
             raise ValueError
         response = RestTransport._decode(raw[_BATCH_PREFIX_LENGTH:cursor])
         if (set(response) != set(identity) | {"windows"}
                 or any(response[key] != value for key, value in identity.items())
                 or type(response["windows"]) is not list or len(response["windows"]) != len(windows)):
             raise ValueError
-        for part, request in zip(response["windows"], windows):
-            if (type(part) is not dict or set(part) != {"requestId", "offset", "length", "windowSha256", "status"}
-                    or part["requestId"] != request.request_id or type(part["offset"]) is not int
+        for part, (member_id, request) in zip(response["windows"], windows):
+            if (type(part) is not dict or set(part) != {"requestId", "memberId", "offset", "length", "windowSha256", "status"}
+                    or part["memberId"] != member_id or part["requestId"] != request.request_id or type(part["offset"]) is not int
                     or part["offset"] != request.offset or type(part["length"]) is not int
                     or part["length"] != request.length or part["status"] != "complete"
                     or not _digest(part["windowSha256"])):

@@ -1063,51 +1063,48 @@ public final class TrainingDatasetReadService {
     }
 
     /** One exact immutable member and bounded correlated transfers, without storage identity. */
-    public record ExternalMediaWindows(String manifestSha256, String mediaRootSha256, String memberId,
-            List<DatasetExternalMediaWindowBatch.Part> windows) {
+    public record ExternalMediaWindows(String manifestSha256, String mediaRootSha256,
+            List<DatasetExternalMediaWindowBatch.SelectedPart> windows) {
         public ExternalMediaWindows {
             windows = List.copyOf(windows);
         }
 
-        @Override public List<DatasetExternalMediaWindowBatch.Part> windows() { return List.copyOf(windows); }
+        @Override public List<DatasetExternalMediaWindowBatch.SelectedPart> windows() { return List.copyOf(windows); }
     }
 
     /** Reads the exact version only; reuses the same bounded protected transfer pipeline as a batch. */
     public CompletionStage<ExternalMediaWindow> readExternalMedia(Key key, String manifestSha256,
             String mediaRootSha256, String memberId, org.pangrova.file.api.access.StageObjectRetention.Window window,
             QuerySession caller) {
-        return readExternalMediaWindows(key, manifestSha256, mediaRootSha256, memberId,
-                List.of(new DatasetExternalMediaWindowBatch.Request("single-window", window)), caller)
+        var selected = new DatasetExternalMediaWindowBatch.SelectedRequest(memberId,
+                new DatasetExternalMediaWindowBatch.Request("single-window", window));
+        return readExternalMediaWindows(key, manifestSha256, mediaRootSha256, List.of(selected), caller)
                 .thenApply(batch -> {
-                    var result = batch.windows().get(0);
+                    var result = batch.windows().get(0).part();
                     return new ExternalMediaWindow(manifestSha256, mediaRootSha256, memberId, result.offset(),
                             result.data(), result.windowSha256());
                 });
     }
 
-    /** Reads only explicitly admitted intervals of one original immutable member in bounded groups. */
+    /** Reads explicitly admitted intervals of immutable members without merging their ownership. */
     public CompletionStage<ExternalMediaWindows> readExternalMediaWindows(Key key, String manifestSha256,
-            String mediaRootSha256, String memberId, List<DatasetExternalMediaWindowBatch.Request> requests,
+            String mediaRootSha256, List<DatasetExternalMediaWindowBatch.SelectedRequest> requests,
             QuerySession caller) {
         requireSnapshotIdentity(key, manifestSha256, caller);
         org.pangrova.common.crypto.Sha256Digests.requireSha256(mediaRootSha256, "external media root");
-        if (memberId == null || memberId.isBlank()
-                || memberId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 128) {
-            throw new IllegalArgumentException("Invalid external Dataset member identity");
-        }
-        var selected = DatasetExternalMediaWindowBatch.validated(requests);
+        var selected = DatasetExternalMediaWindowBatch.validatedSelection(requests);
         return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA WINDOW",
                 (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
                 (session, state) -> {
                     var owner = session.queryAuthority().orElseThrow();
                     var parts = statements.readExternalMediaWindows(key, session, manifestSha256, mediaRootSha256,
-                            memberId, selected, () -> {
+                            selected, () -> {
                                 if (owner.isClosed() || !state.hasJournalOwnership()
                                         || !state.journalGrant().expiresAt().isAfter(clock.instant())) {
                                     throw new IllegalStateException("External media Dataset execution has retired");
                                 }
                             });
-                    return new ExternalMediaWindows(manifestSha256, mediaRootSha256, memberId, parts);
+                    return new ExternalMediaWindows(manifestSha256, mediaRootSha256, parts);
                 });
     }
 
