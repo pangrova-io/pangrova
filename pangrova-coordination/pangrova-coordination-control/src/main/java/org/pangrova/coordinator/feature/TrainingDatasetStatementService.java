@@ -817,8 +817,9 @@ public final class TrainingDatasetStatementService {
         var authorized = externalMediaAuthority(key, caller, manifestSha256);
         var selected = externalMediaPage(key, authorized, page, expectedRoot);
         int start = page * DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
-        requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(),
-                authorized.declaration().members().subList(start, start + selected.members().size()));
+        var originals = authorized.declaration().members().subList(start, start + selected.members().size());
+        requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(), originals);
+        requireManagedCustody(key, manifestSha256, selected.rootSha256(), authorized, originals);
         if (!authorized.equals(externalMediaAuthority(key, caller, manifestSha256))) {
             throw invalid("Original external media authority changed during page discovery");
         }
@@ -870,14 +871,15 @@ public final class TrainingDatasetStatementService {
         var authority = externalMediaAuthority(key, caller, manifestSha256);
         var selections = DatasetExternalMediaBatchSelection.resolve(authority.declaration(), requests,
                 page -> externalMediaPage(key, authority, page, mediaRootSha256));
+        var originals = selections.stream().map(DatasetExternalMediaBatchSelection.Member::original).toList();
         Runnable requireCurrent = () -> {
             requireOwner.run();
             if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
                 throw invalid("Original external media authority changed before delivery");
             }
+            requireManagedCustody(key, manifestSha256, mediaRootSha256, authority, originals);
         };
         var owner = requireExternalMediaRole();
-        var originals = selections.stream().map(DatasetExternalMediaBatchSelection.Member::original).toList();
         var subject = caller.userIdentity();
         String tenant = key.id().tenantId();
         requireCurrent.run();
@@ -897,6 +899,18 @@ public final class TrainingDatasetStatementService {
         requireCurrent.run();
         return requests.stream().map(request -> Objects.requireNonNull(parts.get(request.request().requestId())))
                 .toList();
+    }
+
+    private void requireManagedCustody(Key key, String manifest, String root, ExternalMediaAuthority authority,
+            List<DatasetExternalMediaManifest.DeclaredMember> selected) {
+        var managed = authority.declaration().managedPublications().keySet();
+        if (!managed.isEmpty()) {
+            var members = selected.stream().map(DatasetExternalMediaManifest.DeclaredMember::memberId)
+                    .filter(managed::contains).collect(java.util.stream.Collectors.toUnmodifiableSet());
+            if (!members.isEmpty()) {
+                lifecycle.requireExternalMediaCustody(key, manifest, root, members, clock.instant());
+            }
+        }
     }
 
     DatasetExternalMediaAnnotation.Event recordExternalMediaAnnotation(Key key, QuerySession caller,

@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -564,6 +565,10 @@ public interface TrainingDatasetLifecycleStore {
 
     /** Verifies that an exact retained release still has every required review across its data ancestry. */
     boolean externalMediaApprovalChainAvailable(Key key, String manifestSha256, Instant now);
+
+    /** Revalidates the selected managed copy against the original retained snapshot owner's current hold. */
+    void requireExternalMediaCustody(Key key, String manifestSha256, String mediaRootSha256,
+            Set<String> selectedMembers, Instant now);
 
     /** Retrieves metadata-only passing evidence from the original immutable proof root. */
     Optional<DatasetExternalMediaQualityDecision> externalMediaQuality(Key key);

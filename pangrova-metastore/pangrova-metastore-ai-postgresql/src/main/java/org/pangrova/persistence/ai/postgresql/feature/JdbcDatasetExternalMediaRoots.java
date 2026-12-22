@@ -179,7 +179,14 @@ final class JdbcDatasetExternalMediaRoots {
      */
     static void requireOriginalManagedCopies(Connection connection, Key key, Source accepted, String ownerId,
             DatasetExternalMediaManifest.Declaration declaration) throws SQLException {
-        if (declaration.managedPublications().isEmpty()) return;
+        requireOriginalManagedCopies(connection, key, accepted, ownerId, declaration,
+                declaration.managedPublications().keySet());
+    }
+
+    static void requireOriginalManagedCopies(Connection connection, Key key, Source accepted, String ownerId,
+            DatasetExternalMediaManifest.Declaration declaration, java.util.Set<String> selected) throws SQLException {
+        var publications = declaration.managedPublications();
+        if (selected.stream().noneMatch(publications::containsKey)) return;
         if (!"LANCE".equals(accepted.format())) {
             throw new IllegalStateException("Managed Dataset copy lacks an original accepted FILE snapshot");
         }
@@ -200,8 +207,8 @@ final class JdbcDatasetExternalMediaRoots {
                 LIMIT 1 FOR SHARE OF h,p
                 """)) {
             for (var member : declaration.members()) {
-                var copy = declaration.managedPublications().get(member.memberId());
-                if (copy == null) continue;
+                var copy = publications.get(member.memberId());
+                if (copy == null || !selected.contains(member.memberId())) continue;
                 var revision = member.object();
                 int parameter = 1;
                 query.setString(parameter++, key.id().tenantId());

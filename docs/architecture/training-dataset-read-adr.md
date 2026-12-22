@@ -208,6 +208,12 @@ owner before delivery. The Coordinator limits charged payload and entry costs
 to 512 KiB per tenant and 4 MiB total; this is an accounting budget, not an
 assertion about total JVM allocations. A different root, subject, version,
 or interval misses. The cache does not discover or prefetch additional data.
+For a managed Stage copy, discovery and delivery also rejoin the original exact
+Stage winner to this Dataset version's still-held accepted source pin. A pin
+held only by another Dataset version cannot keep the first version readable.
+Releasing one version has no effect on a separate current pin. The read guard
+does not authorize object deletion or treat a released Dataset pin as evidence
+that older ordinary table snapshots no longer refer to the winner.
 
 A retained external-media Dataset can add an immutable
 `external_media_quality` policy to its definition. The policy must name every

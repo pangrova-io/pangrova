@@ -675,8 +675,10 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
             insert.setString(3, otherOwner.attemptId());
             insert.executeUpdate();
         }
+        var selected = java.util.Set.of(member.memberId());
         JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, lance, ownerId, declaration);
-        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, lance, otherOwner.id(), declaration);
+        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                connection, key, lance, otherOwner.id(), declaration, selected);
         try (var statement = connection.createStatement()) {
             statement.executeUpdate("UPDATE stage_published_exact_file_references SET version_id='different'");
             assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
@@ -689,8 +691,16 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
             release.executeUpdate();
         }
         assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
-                connection, key, lance, ownerId, declaration)).hasMessageContaining("not retained");
-        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, lance, otherOwner.id(), declaration);
+                connection, key, lance, ownerId, declaration, selected)).hasMessageContaining("not retained");
+        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                connection, key, lance, otherOwner.id(), declaration, selected);
+        try (var release = connection.prepareStatement(
+                "UPDATE managed_source_retained_snapshot_pins SET released_at=clock_timestamp() WHERE owner_namespace=?")) {
+            release.setString(1, otherOwner.indexId());
+            release.executeUpdate();
+        }
+        assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                connection, key, lance, otherOwner.id(), declaration, selected)).hasMessageContaining("not retained");
     }
 
     static void verify(DataSource db) {

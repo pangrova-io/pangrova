@@ -42,6 +42,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
@@ -916,6 +917,41 @@ public final class JdbcTrainingDatasetLifecycleStore
                     return rows.next() && rows.getBoolean(1);
                 }
             }
+        });
+    }
+
+    @Override
+    public void requireExternalMediaCustody(Key key, String manifestSha256, String mediaRootSha256,
+            Set<String> selectedMembers, Instant now) {
+        if (selectedMembers.isEmpty() || selectedMembers.size() > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS) {
+            throw new IllegalArgumentException("The managed media read must identify bounded original members");
+        }
+        transaction(connection -> {
+            var version = require(connection, key, false);
+            requireUnexpired(version, now);
+            if (version.state() != TrainingDatasetState.PUBLISHED
+                    || version.pinState() != TrainingDatasetPinState.PINNED
+                    || version.readManifestSha256().filter(manifestSha256::equals).isEmpty()) {
+                throw new IllegalStateException("Managed media read lost its exact retained Dataset version");
+            }
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            var definition = CanonicalJsonMapper.readValueUnchecked(
+                    logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            var declaration = DatasetExternalMediaManifest.Declaration.readExact(
+                    definition.required("external_media").toString());
+            var indexes = declaration.managedPublications().keySet();
+            if (!indexes.containsAll(selectedMembers)) {
+                throw new IllegalStateException(
+                        "Managed media selection differs from the original Dataset declaration");
+            }
+            var root = JdbcDatasetExternalMediaRoots.findPage(connection, key, 0).orElseThrow();
+            if (!root.rootSha256().equals(mediaRootSha256)
+                    || !root.definitionSha256().equals(logical.definitionSha256())) {
+                throw new IllegalStateException("Managed media proof differs from the original committed root");
+            }
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), declaration, selectedMembers);
+            return null;
         });
     }
 
