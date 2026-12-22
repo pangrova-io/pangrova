@@ -6,7 +6,7 @@ import org.pangrova.persistence.query.postgresql.transaction.JdbcObservedWriteSt
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
@@ -106,7 +106,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
         java.util.List<byte[]> fragments = java.util.List.of(
                 new byte[]{0, (byte) 0xff, 44}, new byte[0], new byte[]{1, (byte) 0x80});
         String fingerprint = WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(
                         "q-replay",
                         "tenant-a",
                         "iceberg",
@@ -582,7 +582,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
         String mode = "INSERT";
         String tenant = "tenant-a";
         String fingerprint = WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(
                         queryId,
                         tenant,
                         catalog,

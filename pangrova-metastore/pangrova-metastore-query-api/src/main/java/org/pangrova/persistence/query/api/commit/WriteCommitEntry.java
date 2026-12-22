@@ -1,6 +1,7 @@
 package org.pangrova.persistence.query.api.commit;
 
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;

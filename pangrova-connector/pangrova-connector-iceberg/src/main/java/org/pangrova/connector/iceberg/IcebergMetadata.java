@@ -34,7 +34,7 @@ import org.pangrova.connector.api.enums.ConditionalBranchDropResult;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.common.file.CopyFilePublication;
 import org.pangrova.connector.api.index.statistics.DataFileStatistics;
 import org.apache.iceberg.PartitionSpec;
@@ -365,7 +365,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                         "Distributed write handle does not match durable base snapshot");
             }
             String expectedFingerprint = WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
+                new WriteCommitFingerprint.Intent(
                         context.executionId(),
                         tenantId,
                         catalogName,

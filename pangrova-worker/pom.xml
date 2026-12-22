@@ -349,7 +349,7 @@
             <dependencies>
                 <dependency>
                     <groupId>org.pangrova</groupId>
-                    <artifactId>pangrova-native-bundle</artifactId>
+                    <artifactId>pangrova-bundle</artifactId>
                     <classifier>${os.detected.classifier}</classifier>
                     <scope>runtime</scope>
                 </dependency>

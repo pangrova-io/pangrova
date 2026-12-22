@@ -41,7 +41,7 @@ cli_jars=("$native_stage/cli"/pangrova-client-cli-*-exec.jar)
 [[ ${#cli_jars[@]} -eq 1 ]] || { echo "Production image must contain one CLI executable" >&2; exit 1; }
 shuffle_jars=("$native_stage/shuffle"/pangrova-shuffle-service-*-exec.jar)
 [[ ${#shuffle_jars[@]} -eq 1 ]] || { echo "Production image must contain one Shuffle executable" >&2; exit 1; }
-native_bundles=("$native_stage/lib"/pangrova-native-bundle-*-linux-x86_64.jar)
+native_bundles=("$native_stage/lib"/pangrova-bundle-*-linux-x86_64.jar)
 [[ ${#native_bundles[@]} -eq 1 ]] || {
     echo "Production image must contain exactly one Linux x86_64 classifier" >&2; exit 1;
 }

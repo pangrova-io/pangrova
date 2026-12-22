@@ -56,20 +56,20 @@ maven_python="${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3.12}"
 if [[ "$skip_maven" != --skip-maven ]]; then
     bash pangrova-velox/bin/package-native-lib.sh "$native_library"
     echo "Building the ${classifier} Native classifier bundle"
-    mvn -B -q -pl pangrova-native-bundle -am package -DskipTests \
+    mvn -B -q -pl pangrova-bundle -am package -DskipTests \
         -Dpangrova.function-contract.python="$maven_python" \
         -Dnative.platform.classifier="$classifier" \
         -Dnative.resource.os="$resource_os" -Dnative.resource.arch="$resource_arch" \
         -Dnative.resource.dir="$build_dir" -Dnative.library.path="$native_library"
-    bundle_target=($(ls pangrova-native-bundle/target/pangrova-native-bundle-*-"$classifier".jar))
+    bundle_target=($(ls pangrova-bundle/target/pangrova-bundle-*-"$classifier".jar))
     [[ ${#bundle_target[@]} -eq 1 ]] || die "Expected exactly one ${classifier} classifier bundle"
     bundle="${bundle_target[0]}"
-    mvn -B -q install:install-file -Dfile="$bundle" -DpomFile=pangrova-native-bundle/pom.xml \
+    mvn -B -q install:install-file -Dfile="$bundle" -DpomFile=pangrova-bundle/pom.xml \
         -Dclassifier="$classifier" -Dpackaging=jar
     echo "Installing the Native-runtime role reactor"
     mvn -B -q -Pnative-runtime -DskipTests \
         -Dpangrova.function-contract.python="$maven_python" \
-        -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,'!pangrova-native-bundle' \
+        -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,'!pangrova-bundle' \
         -am install
 fi
 
@@ -86,7 +86,7 @@ shuffle_exec=("$root"/pangrova-shuffle/pangrova-shuffle-service/target/pangrova-
 cp "${cli_exec[0]}" "$stage/cli/"
 cp "${shuffle_exec[0]}" "$stage/shuffle/"
 
-bundle_name="$(basename "$root"/pangrova-native-bundle/target/pangrova-native-bundle-*-"$classifier".jar)"
+bundle_name="$(basename "$root"/pangrova-bundle/target/pangrova-bundle-*-"$classifier".jar)"
 [[ -f "$stage/lib/$bundle_name" && -f "$stage/lib/worker/$bundle_name" ]] \
     || die "The ${classifier} classifier is absent from the staged role classpaths"
 expected_sha="$(python3 deploy/docker/freeze-runtime.py "$stage" "$isolated_candidate" \

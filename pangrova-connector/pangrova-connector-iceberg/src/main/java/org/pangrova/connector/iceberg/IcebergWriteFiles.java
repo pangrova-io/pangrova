@@ -14,7 +14,7 @@ import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;

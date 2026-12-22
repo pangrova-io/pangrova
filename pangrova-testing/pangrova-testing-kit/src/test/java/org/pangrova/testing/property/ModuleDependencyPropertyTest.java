@@ -57,7 +57,7 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void coordinatorProductionClosureExcludesWorkerRuntime() {
-        Set<String> forbidden = Set.of("pangrova-worker", "pangrova-server-worker", "pangrova-native-bundle");
+        Set<String> forbidden = Set.of("pangrova-worker", "pangrova-server-worker", "pangrova-bundle");
         for (String root : List.of("pangrova-coordination-control", "pangrova-server-coordinator")) {
             assertProductionClosureExcludes(root, forbidden);
         }
@@ -170,6 +170,21 @@ class ModuleDependencyPropertyTest {
     void executionContextProductionClosureExcludesGenerationAndQueryPersistencePorts() {
         assertProductionClosureExcludes("pangrova-execution-context",
                 Set.of("pangrova-metastore-generation-api", "pangrova-metastore-query-api"));
+    }
+
+    @Test
+    void connectorProductionClosuresNeverIncludeMetastore() {
+        var metastoreArtifacts = new TreeSet<String>();
+        for (Policy artifact : MODEL.policies().values()) {
+            if (artifact.path().startsWith("pangrova-metastore/")) {
+                metastoreArtifacts.add(artifact.artifactId());
+            }
+        }
+        assertThat(metastoreArtifacts).contains("pangrova-metastore-query-api", "pangrova-metastore-migrations");
+        for (String connector : List.of("pangrova-connector-api", "pangrova-connector-runtime",
+                "pangrova-connector-iceberg", "pangrova-connector-paimon", "pangrova-connector-lance")) {
+            assertProductionClosureExcludes(connector, metastoreArtifacts);
+        }
     }
 
     @Test
@@ -305,7 +320,7 @@ class ModuleDependencyPropertyTest {
     @Test
     void streamingRolesKeepActualProductionBoundaries() {
         Set<String> ordinaryForbidden = Set.of("pangrova-coordination-control", "pangrova-server-coordinator",
-                "pangrova-worker", "pangrova-server-worker", "pangrova-native-bundle");
+                "pangrova-worker", "pangrova-server-worker", "pangrova-bundle");
         for (String artifact : List.of("pangrova-streaming-api", "pangrova-streaming-pipeline",
                 "pangrova-streaming-source-kafka", "pangrova-streaming-formats-builtin")) {
             assertStreamingBoundary(artifact, ordinaryForbidden);
@@ -639,7 +654,7 @@ class ModuleDependencyPropertyTest {
             } else {
                 // This source-less POM produces the platform classifier consumed by native-runtime.
                 assertThat(artifactId).as("Remove empty POM modules without a concrete build role")
-                        .isEqualTo("pangrova-native-bundle");
+                        .isEqualTo("pangrova-bundle");
                 assertThat(project.getElementsByTagName("resource").getLength()).isPositive();
                 var executions = project.getElementsByTagName("execution");
                 boolean packagesNativeClassifier = false;

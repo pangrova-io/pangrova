@@ -1,25 +1,18 @@
-package org.pangrova.persistence.query.api.commit;
-
-import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
-
-import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
-import org.pangrova.common.crypto.Sha256Digests;
-
-import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
-import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+package org.pangrova.connector.api.commit;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.CopyFileCommitClaim;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
-import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
-import org.pangrova.common.file.CopyFileCommitClaim;
 
 /** Computes the canonical, fragment-order-independent identity of a distributed write commit. */
 @Experimental

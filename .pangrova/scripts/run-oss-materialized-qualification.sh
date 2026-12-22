@@ -23,12 +23,12 @@ stage=$(mktemp -d "${RUNNER_TEMP:-/tmp}/pangrova-oss-linked-runtime.XXXXXXXX")
 echo "Independent linked role runtime: $stage"
 # Hardlink immutable unchanged JARs for a bounded extra staging footprint.
 cp -al "$canonical/lib" "$canonical/cli" "$canonical/shuffle" "$stage/"
-mvn -B clean package -pl pangrova-native-bundle -DskipTests \
+mvn -B clean package -pl pangrova-bundle -DskipTests \
   -Dnative.platform.classifier=linux-x86_64 -Dnative.resource.os=linux \
   -Dnative.resource.arch=x86_64 -Dnative.resource.dir="$linked" \
   -Dnative.library.path="$linked/libpangrova_native.so"
 shopt -s nullglob
-bundles=(pangrova-native-bundle/target/pangrova-native-bundle-*-linux-x86_64.jar)
+bundles=(pangrova-bundle/target/pangrova-bundle-*-linux-x86_64.jar)
 [[ ${#bundles[@]} -eq 1 ]]
 bundle="${bundles[0]}"
 name="$(basename "$bundle")"

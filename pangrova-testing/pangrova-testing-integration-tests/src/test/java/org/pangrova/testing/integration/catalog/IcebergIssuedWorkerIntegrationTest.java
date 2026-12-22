@@ -631,8 +631,8 @@ public class IcebergIssuedWorkerIntegrationTest {
                 java.util.OptionalLong.empty()).parent().identity().snapshot()).isEqualTo(handle.baseSnapshotId());
         var auth = originalCdcAuthorization(planned, scenario);
         var fragments = List.of(elected);
-        String fingerprint = org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(owner.executionId(),
+        String fingerprint = org.pangrova.connector.api.commit.WriteCommitFingerprint.compute(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(owner.executionId(),
                         "tenant", "lake", "db.docs", scenario.writeMode(), handle.baseSnapshotId(), binding.toByteArray(),
                         "alice", auth, null, source), fragments);
         var intent = new org.pangrova.persistence.query.api.commit.WriteCommitEntry(owner.executionId(),
@@ -1122,8 +1122,8 @@ public class IcebergIssuedWorkerIntegrationTest {
         assertThatThrownBy(() -> fixture.authority().writeIssuedIceberg(fixture.owner(), fixture.plan(), base,
                 (authority, slot) -> IcebergReservedFileIO.recoverAcknowledged(authority, slot,
                         fixture.location(), stores.get()),
-                (intent, declaration, authority, originalBase, admitted) -> IcebergWriteCandidate.prepare(intent,
-                        declaration, new InterruptedMetadata(authority, interrupted), originalBase, admitted,
+                (intent, declaration, authority, originalBase, admitted) -> IcebergWriteCandidate.prepare(
+                        IcebergWriteIntentFixtures.originalIntent(intent), declaration, new InterruptedMetadata(authority, interrupted), originalBase, admitted,
                         stores.get(), spool, limits())))
                 .isInstanceOf(org.apache.iceberg.exceptions.RuntimeIOException.class)
                 .hasRootCauseMessage("Ordinary issued metadata confirmation interrupted");
@@ -1194,7 +1194,8 @@ public class IcebergIssuedWorkerIntegrationTest {
                 (authority, slot) -> IcebergReservedFileIO.recoverAcknowledged(authority, slot,
                         fixture.location(), stores.get()),
                 (intent, declaration, authority, originalBase, admitted) ->
-                        IcebergWriteCandidate.prepare(intent, declaration, authority, originalBase, admitted,
+                        IcebergWriteCandidate.prepare(IcebergWriteIntentFixtures.originalIntent(intent),
+                                declaration, authority, originalBase, admitted,
                                 stores.get(), spool, limits()));
     }
 

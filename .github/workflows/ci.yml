@@ -13,9 +13,10 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Let a started branch or release validation finish even when a newer run queues.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Only ordinary main pushes share this latest-wins lane. The prior main group
+  # can finish its existing validation during the transition.
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-{1}-latest', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 env:
   MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
@@ -179,8 +180,8 @@ jobs:
       - name: Download classifier JAR
         uses: actions/download-artifact@v8
         with:
-          name: native-bundle-linux-x86_64
-          path: native-bundle-jar
+          name: pangrova-bundle-linux-x86_64
+          path: pangrova-bundle-jar
           digest-mismatch: error
 
       - uses: ./.github/actions/restore-java-native-test-runtime
@@ -196,21 +197,21 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          bundles=(native-bundle-jar/pangrova-native-bundle-*-linux-x86_64.jar)
+          bundles=(pangrova-bundle-jar/pangrova-bundle-*-linux-x86_64.jar)
           if [[ ${#bundles[@]} != 1 ]]; then
             echo "::error::Expected one Linux classifier, got ${#bundles[@]}"
             exit 1
           fi
           unzip -p "${bundles[0]}" META-INF/native/linux/x86_64/libpangrova_native.so |
             cmp - "$NATIVE_LIB_DIR/libpangrova_native.so"
-          mvn -B install:install-file -Dfile="${bundles[0]}" -DpomFile=pangrova-native-bundle/pom.xml \
+          mvn -B install:install-file -Dfile="${bundles[0]}" -DpomFile=pangrova-bundle/pom.xml \
             -Dclassifier=linux-x86_64 -Dpackaging=jar
 
       - name: Compile and run daily filtered tests
         id: daily-tests
         run: |
           export LD_LIBRARY_PATH="$NATIVE_LIB_DIR:$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/lib"
-          mvn -B verify -Pnative-runtime -pl '!pangrova-native-bundle' \
+          mvn -B verify -Pnative-runtime -pl '!pangrova-bundle' \
             -Djava.library.path="$NATIVE_LIB_DIR" \
             -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool"
 
@@ -368,12 +369,12 @@ jobs:
           echo "PANGROVA_LOCAL_STAGE=$stage" >> "$GITHUB_ENV"
           bundle=$(bash .pangrova/scripts/stage-production-regression-native.sh \
             "$PANGROVA_E2E_IMAGE_ID" "$stage" "$GITHUB_SHA")
-          mvn -B install:install-file -Dfile="$bundle" -DpomFile=pangrova-native-bundle/pom.xml \
+          mvn -B install:install-file -Dfile="$bundle" -DpomFile=pangrova-bundle/pom.xml \
             -Dclassifier=linux-x86_64 -Dpackaging=jar
 
       # Standalone-process tests need the complete reactor installed before tests start.
       - name: Install the complete Java reactor for process tests
-        run: mvn -B -Pnative-runtime -DskipTests install -pl '!pangrova-native-bundle'
+        run: mvn -B -Pnative-runtime -DskipTests install -pl '!pangrova-bundle'
 
       - name: Prepare immutable real AI models before regression
         run: |
@@ -434,7 +435,7 @@ jobs:
 
       - name: Run full regression
         run: |
-          mvn -B -Pnative-runtime,full-regression verify -pl '!pangrova-native-bundle' \
+          mvn -B -Pnative-runtime,full-regression verify -pl '!pangrova-bundle' \
             -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
             -Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image-reactor" \
             -Dpangrova.e2e.ai.image-id="$PANGROVA_E2E_AI_IMAGE_ID" \
@@ -855,7 +856,7 @@ jobs:
         run: python3 .pangrova/scripts/tests/checkstyle-boundaries-test.py
 
       - name: Checkstyle (source gate)
-        run: mvn -B -pl '!pangrova-native-bundle' checkstyle:check
+        run: mvn -B -pl '!pangrova-bundle' checkstyle:check
 
       - name: Set up JDK 17 for product verification and SpotBugs
         uses: actions/setup-java@v6
@@ -864,7 +865,7 @@ jobs:
           distribution: 'temurin'
 
       - name: Static Analysis (JDK 17 verification and SpotBugs gate)
-        run: mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-native-bundle' -Dpangrova.function-contract.python=${{ env.pythonLocation }}/bin/python3
+        run: mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-bundle' -Dpangrova.function-contract.python=${{ env.pythonLocation }}/bin/python3
 
       - name: Check positive and negative matches against the pinned SpotBugs API
         run: python3 .pangrova/scripts/tests/spotbugs-immutable-filter-test.py

@@ -328,8 +328,8 @@ class JdbcRealtimeEventStageAuthorityTest {
                 java.util.Optional.of(new CdcSourceIncarnation("fixture", "actual-source-incarnation")));
         byte[] binding = request.getCdcIngest().getWrite().toByteArray();
         var mode = org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE;
-        var fingerprint = org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(anchor.executionId(),
+        var fingerprint = org.pangrova.connector.api.commit.WriteCommitFingerprint.compute(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(anchor.executionId(),
                         "tenant", "scope", "db.records", mode, base.version(), binding, "writer", receipt, null, source),
                 fragments);
         var intent = new org.pangrova.persistence.query.api.commit.WriteCommitEntry(anchor.executionId(),

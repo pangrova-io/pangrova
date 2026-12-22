@@ -271,7 +271,7 @@ pub(crate) async fn fixture_ffi(root: &Path, location: &lance_table::io::commit:
     let mut writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), expected.schema().as_ref()).unwrap();
     writer.write(&expected).unwrap();
     let ipc = writer.into_inner().unwrap();
-    let name = format!("_pangrova/realtime-staging/original/fragment-{:x}.arrow", Sha256::digest(&ipc));
+    let name = format!("_pangrova/realtime-staging/original/fragment-{}.arrow", crate::write::write_identity::hex_digest(&Sha256::digest(&ipc)));
     let committed = [3; 32];
     let stage = LanceRealtimeHistoryStageSelection {
         accepted_base: Some(accepted.clone()), commit_fingerprint: committed.to_vec(),

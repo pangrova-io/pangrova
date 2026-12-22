@@ -112,7 +112,7 @@ jobs:
         if: runner.os == 'macOS'
         uses: actions/download-artifact@v8
         with:
-          name: native-bundle-${{ matrix.platform.classifier }}
+          name: pangrova-bundle-${{ matrix.platform.classifier }}
           path: validated-bundle
           digest-mismatch: error
 
@@ -144,12 +144,12 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          mvn -B package -pl pangrova-native-bundle -DskipTests \
+          mvn -B package -pl pangrova-bundle -DskipTests \
             -Dnative.platform.classifier="$CLASSIFIER" \
             -Dnative.resource.dir="$GITHUB_WORKSPACE/validated-native" \
             -Dnative.resource.os=linux -Dnative.resource.arch="$RESOURCE_ARCH" \
             -Dnative.library.path="$GITHUB_WORKSPACE/validated-native/libpangrova_native.so"
-          bundles=(pangrova-native-bundle/target/pangrova-native-bundle-*-"$CLASSIFIER".jar)
+          bundles=(pangrova-bundle/target/pangrova-bundle-*-"$CLASSIFIER".jar)
           test "${#bundles[@]}" -eq 1
           mkdir validated-bundle
           cp "${bundles[0]}" validated-bundle/
@@ -164,10 +164,10 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          bundles=(validated-bundle/pangrova-native-bundle-*-"$CLASSIFIER".jar)
+          bundles=(validated-bundle/pangrova-bundle-*-"$CLASSIFIER".jar)
           test "${#bundles[@]}" -eq 1
           mvn -B install:install-file -Dfile="${bundles[0]}" \
-            -DpomFile=pangrova-native-bundle/pom.xml \
+            -DpomFile=pangrova-bundle/pom.xml \
             -Dclassifier="$CLASSIFIER" -Dpackaging=jar
 
       - name: Build same-source packaged Java roles
@@ -175,7 +175,7 @@ jobs:
         # packaging build using its exact validated Native classifier.
         run: |
           mvn -B -Pnative-runtime -DskipTests \
-            -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,'!pangrova-native-bundle' \
+            -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,'!pangrova-bundle' \
             -am install
 
       - name: Assemble and verify extracted host distribution
