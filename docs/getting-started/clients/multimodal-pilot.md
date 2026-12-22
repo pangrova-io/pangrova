@@ -370,7 +370,9 @@ independently of the stored checksum. Run each case under a fresh Stage prefix
 and a separate local directory. Use Python's standard library for text and
 audio, and install Pillow in the external application for image/text. For OCR use
 Pillow 10.1 or newer, Poppler and Tesseract with English language data.
-For video, install FFmpeg with its built-in MPEG-4 encoder.
+For video, install FFmpeg with its built-in MPEG-4 encoder. Install tifffile
+and NumPy for satellite, and pydicom 3 and NumPy for DICOM. The synthetic
+fixtures do not require or qualify MVTec AD, EuroSAT or clinical data.
 
 | Case | Fixture | Independent replay check |
 | --- | --- | --- |
@@ -379,6 +381,9 @@ For video, install FFmpeg with its built-in MPEG-4 encoder.
 | `audio` | One-second 16 kHz mono PCM signal and an interval manifest | PCM format, exact sample count, known signal sample, half-open duration |
 | `ocr` | Raster PDF, OCR text and page mapping | Exact first-page citation, decoded raster digest and known text |
 | `video` | Four-second 10 fps synthetic MP4 and a 1–3 s window | 40 source frames; the 20 selected frames equal an independently indexed frame-hash slice |
+| `defect` | Synthetic defect PNG and a binary mask | Matched image/mask geometry and all 15 marked pixels |
+| `satellite` | Four-band uint16 GeoTIFF fixture | Band order, pixel values, scale/tie point and WGS 84 CRS |
+| `dicom` | Synthetic DICOM secondary capture | Explicit VR Little Endian, untouched pixel digest, decoded 16-bit values and no patient identifiers |
 
 The audio case is a synthetic tone, not a speech-recognition accuracy test.
 The OCR citation test does not claim RAG retrieval accuracy. Reuse the same
@@ -387,7 +392,7 @@ known constant-frame-rate fixture, not arbitrary media timestamp layouts.
 No training, model inference or rendering is executed on the storage cluster.
 
 ```bash
-CASE=text  # or image-text, audio, ocr, video
+CASE=text  # or image-text, audio, ocr, video, defect, satellite, dicom
 PREFIX="${CASE}-$(python -c 'import uuid; print(uuid.uuid4().hex)')"
 python examples/python/multimodal_training_cases.py prepare "$CASE" \
   --directory "$CASE-input" --manifest "$CASE-manifest.json"

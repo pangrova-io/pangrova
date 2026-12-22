@@ -79,6 +79,21 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
     def test_video_reopens_exact_half_open_frame_window(self):
         self.roundtrip("video", {"source_frames": 40, "clip_frames": 20, "clip_id": "motion-01"})
 
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "external defect example needs Pillow")
+    def test_defect_and_mask_pixel_pairing(self):
+        self.roundtrip("defect", {"class": "scratch", "images": 1, "mask_pixels": 15})
+
+    @unittest.skipUnless(importlib.util.find_spec("tifffile") and importlib.util.find_spec("numpy"),
+                         "external satellite example needs tifffile and NumPy")
+    def test_geotiff_decode_band_order_and_spatial_reference(self):
+        self.roundtrip("satellite", {"tiles": 1, "spectral_bands": 4, "crs": "EPSG:4326"})
+
+    @unittest.skipUnless(importlib.util.find_spec("pydicom") and importlib.util.find_spec("numpy"),
+                         "external DICOM example needs pydicom and NumPy")
+    def test_dicom_independent_decode_and_unmodified_pixels(self):
+        self.roundtrip("dicom", {"dicom_instances": 1, "pixels": 6,
+                                 "transfer_syntax": "Explicit VR Little Endian"})
+
     def test_domain_failure_is_not_a_successful_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

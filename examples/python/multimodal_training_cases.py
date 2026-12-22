@@ -15,6 +15,9 @@ import struct
 import wave
 
 from multimodal_document_video import prepare_page, prepare_video, verify_page, verify_video
+from multimodal_scientific_imaging import (
+    prepare_defect, prepare_dicom, prepare_satellite, verify_defect, verify_dicom, verify_satellite,
+)
 
 
 def _write_jsonl(path, rows):
@@ -138,6 +141,9 @@ CASES = {
     "audio": (_prepare_audio, _verify_audio),
     "ocr": (prepare_page, verify_page),
     "video": (prepare_video, verify_video),
+    "defect": (prepare_defect, verify_defect),
+    "satellite": (prepare_satellite, verify_satellite),
+    "dicom": (prepare_dicom, verify_dicom),
 }
 
 
