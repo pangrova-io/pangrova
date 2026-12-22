@@ -15,7 +15,7 @@ _examples = Path(__file__).resolve().parents[3] / "examples/python"
 sys.path.insert(0, str(_examples))
 try:
     from multimodal_derivation_plan import (
-        RetainedMediaBinding, RetainedMediaInputs, execute, plan, publish_verified_outputs, verify_against_full,
+        RetainedMediaDerivationSource, RetainedMediaInputs, execute, plan, publish_verified_outputs, verify_against_full,
     )
 finally:
     sys.path.remove(str(_examples))
@@ -215,7 +215,7 @@ class DerivationExecutionTest(unittest.TestCase):
         with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
             authorized = discover_external_media(client, snapshot)
             policy_checks = []
-            inputs = RetainedMediaInputs(client, {"camera": RetainedMediaBinding(authorized, "sample", 55, 1)},
+            inputs = RetainedMediaInputs(client, {"camera": RetainedMediaDerivationSource(authorized, "sample", 55, 1)},
                                          lambda _name, version: policy_checks.append(version["grant_policy"]))
             src = {"camera": self.source_versions(camera={"snapshot": snapshot_hash})["camera"]}
             jobs = {"embedding": self.jobs["embedding"]}

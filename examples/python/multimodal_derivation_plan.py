@@ -239,7 +239,7 @@ def verify_against_full(candidate, independent_full):
 
 
 @dataclass(frozen=True)
-class RetainedMediaBinding:
+class RetainedMediaDerivationSource:
     """A named interval within an already authorized exact Dataset declaration."""
 
     manifest: object
