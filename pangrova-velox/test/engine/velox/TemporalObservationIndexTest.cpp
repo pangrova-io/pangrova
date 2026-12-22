@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -39,6 +40,42 @@ TEST(TemporalObservationIndexTest, UsesExactDistanceAndEarlierTieNearBothSignedE
                 std::numeric_limits<uint64_t>::max()), 3);
   EXPECT_FALSE(index.find({{2}, max}, TemporalLookupMode::kAtOrBefore,
                    std::numeric_limits<uint64_t>::max() - 1));
+}
+
+TEST(TemporalObservationIndexTest, MatchesExhaustiveIndependentOracleAcrossSortedNeighborBoundaries) {
+  std::mt19937 generator(54321);
+  std::uniform_int_distribution<int> instant(-25, 25);
+  std::vector<TemporalObservation> rows;
+  for (uint64_t index = 0; index < 300; ++index) {
+    rows.push_back({{{static_cast<int64_t>(index % 3)}, instant(generator)},
+                    static_cast<int64_t>(index % 11), static_cast<int64_t>(index), index});
+  }
+  TemporalObservationIndex index(rows, 1, 300);
+  for (int64_t group = 0; group < 4; ++group) {
+    for (int64_t tick = -30; tick <= 30; ++tick) {
+      for (auto mode : {TemporalLookupMode::kAtOrBefore, TemporalLookupMode::kNearest}) {
+        for (int64_t tolerance : {0, 1, 4, 61}) {
+          const TemporalObservation* winner = nullptr;
+          std::tuple<int64_t, int64_t, int64_t, int64_t> best;
+          for (const auto& row : rows) {
+            if (row.event.group != std::vector<int64_t>{group} ||
+                (mode == TemporalLookupMode::kAtOrBefore && row.event.time_ns > tick)) {
+              continue;
+            }
+            const auto signed_distance = tick - row.event.time_ns;
+            const auto distance = signed_distance < 0 ? -signed_distance : signed_distance;
+            const auto rank = std::make_tuple(distance, row.event.time_ns, row.sequence, row.id);
+            if (distance <= tolerance && (!winner || rank < best)) {
+              best = rank;
+              winner = &row;
+            }
+          }
+          const auto expected = winner ? std::optional<uint64_t>{winner->source_row} : std::nullopt;
+          EXPECT_EQ(index.find({{group}, tick}, mode, tolerance), expected);
+        }
+      }
+    }
+  }
 }
 
 TEST(TemporalObservationIndexTest, RejectsDuplicateStableObservationAndWrongBounds) {

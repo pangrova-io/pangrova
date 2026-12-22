@@ -29,6 +29,38 @@ struct TemporalObservation {
   uint64_t source_row;
 };
 
+/** Selects between canonical observations bracketing one already-partitioned reference. */
+inline const TemporalObservation* selectTemporalNeighbor(
+    int64_t reference_time,
+    const TemporalObservation* before,
+    const TemporalObservation* after,
+    TemporalLookupMode mode,
+    uint64_t tolerance_ns) {
+  if (mode != TemporalLookupMode::kAtOrBefore && mode != TemporalLookupMode::kNearest) {
+    throw std::invalid_argument("Invalid temporal lookup mode");
+  }
+  if ((before && before->event.time_ns > reference_time) ||
+      (after && after->event.time_ns <= reference_time)) {
+    throw std::invalid_argument("Temporal neighbors are not ordered around the reference");
+  }
+  // Ordered signed endpoints can differ by UINT64_MAX. Unsigned subtraction
+  // preserves that exact distance; converting the operands before subtracting is essential.
+  const auto distance = [](int64_t high, int64_t low) {
+    return static_cast<uint64_t>(high) - static_cast<uint64_t>(low);
+  };
+  const auto before_distance = before ? distance(reference_time, before->event.time_ns) : 0;
+  if (before && before_distance > tolerance_ns) {
+    before = nullptr;
+  }
+  if (mode == TemporalLookupMode::kNearest && after) {
+    const auto after_distance = distance(after->event.time_ns, reference_time);
+    if (after_distance <= tolerance_ns && (!before || after_distance < before_distance)) {
+      return after;
+    }
+  }
+  return before;
+}
+
 /** Bounded, deterministic observation lookup for the executable Native temporal relation. */
 class TemporalObservationIndex {
  public:
@@ -57,36 +89,33 @@ class TemporalObservationIndex {
       TemporalLookupMode mode,
       uint64_t tolerance_ns) const {
     requireGroupArity(reference);
-    if (mode != TemporalLookupMode::kAtOrBefore && mode != TemporalLookupMode::kNearest) {
-      throw std::invalid_argument("Invalid temporal lookup mode");
-    }
-
     auto later = lowerBound(reference, observations_.end());
+    const TemporalObservation* before = nullptr;
+    const TemporalObservation* after = nullptr;
     if (later != observations_.end() && later->event.group == reference.group &&
         later->event.time_ns == reference.time_ns) {
-      return later->source_row;
-    }
-    std::optional<uint64_t> best;
-    uint64_t best_distance = tolerance_ns;
-    if (later != observations_.begin()) {
-      const auto previous = std::prev(later);
-      if (previous->event.group == reference.group) {
-        const auto distance = distanceAfter(reference.time_ns, previous->event.time_ns);
-        if (distance <= tolerance_ns) {
-          // At the matched timestamp the minimum explicit (sequence, ID) wins.
-          best = lowerBound(previous->event, later)->source_row;
-          best_distance = distance;
+      before = &*later;
+    } else {
+      if (later != observations_.begin()) {
+        const auto previous = std::prev(later);
+        if (previous->event.group == reference.group) {
+          before = &*previous;
         }
       }
-    }
-    if (mode == TemporalLookupMode::kNearest && later != observations_.end() &&
-        later->event.group == reference.group) {
-      const auto distance = distanceAfter(later->event.time_ns, reference.time_ns);
-      if (distance <= tolerance_ns && (!best || distance < best_distance)) {
-        return later->source_row;
+      if (later != observations_.end() && later->event.group == reference.group) {
+        after = &*later;
       }
     }
-    return best;
+    const auto* winner = selectTemporalNeighbor(reference.time_ns, before, after, mode, tolerance_ns);
+    if (!winner) {
+      return std::nullopt;
+    }
+    if (winner->event.time_ns < reference.time_ns) {
+      // The immediately preceding row gives the time; only search for its
+      // minimum explicit (sequence, ID) after it has won the distance comparison.
+      return lowerBound(winner->event, later)->source_row;
+    }
+    return winner->source_row;
   }
 
  private:
@@ -100,12 +129,6 @@ class TemporalObservationIndex {
     return std::lower_bound(observations_.begin(), end, position, [](const auto& row, const auto& key) {
       return std::tie(row.event.group, row.event.time_ns) < std::tie(key.group, key.time_ns);
     });
-  }
-
-  static uint64_t distanceAfter(int64_t later, int64_t earlier) {
-    // With signed ordering already established, modulo subtraction yields the
-    // exact nonnegative mathematical distance even across both signed extremes.
-    return static_cast<uint64_t>(later) - static_cast<uint64_t>(earlier);
   }
 
   void requireGroupArity(const TemporalEventKey& key) const {
