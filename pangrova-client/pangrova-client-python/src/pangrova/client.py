@@ -242,6 +242,14 @@ class Client:
             return transport.request(method, path, body, effective, headers, accepted)
         return transport.request(method, path, body, effective, headers, accepted, response_limit=response_limit)
 
+    def _post_binary(self, path: str, *, body: dict, timeout: float | None,
+                     content_type: str, response_limit: int) -> bytes:
+        self._require_open()
+        if self._rest not in self._transports or not path.startswith("/v1/"):
+            raise ValueError("REST request must target an approved Coordinator API")
+        effective = self.timeout if timeout is None else min(self.timeout, _positive(timeout, "timeout"))
+        return self._rest.post_bytes(path, body, effective, content_type, response_limit)
+
     def server_info(self) -> dict:
         """Check the service's advertised REST API compatibility."""
         _, payload = self._request_json("GET", "/v1/server/info")

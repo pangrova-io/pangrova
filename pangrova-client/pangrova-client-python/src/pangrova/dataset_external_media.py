@@ -9,6 +9,7 @@ from re import fullmatch
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
+from ._http import RestTransport
 from .dataset import SnapshotDatasetManifest, _check_expiry
 from .dataset_client import _dataset_deadline, _remaining_timeout, _version_path
 from .errors import ProtocolError
@@ -18,6 +19,10 @@ if TYPE_CHECKING:
 
 _MAX_BYTES = 64 * 1024
 _LONG_MAX = (1 << 63) - 1
+_BATCH_CONTENT_TYPE = "application/vnd.pangrova.dataset-media-windows"
+_BATCH_HEADER = b"PGMW0001"
+_BATCH_RECEIPT_LIMIT = 16 * 1024
+_BATCH_PREFIX_LENGTH = len(_BATCH_HEADER) + 4
 
 
 def _digest(value: object) -> bool:
@@ -182,33 +187,46 @@ def read_external_media_windows(
                 "memberId": member_id}
     body = {**identity, "windows": [{"requestId": item.request_id, "offset": item.offset,
                                     "length": item.length} for item in windows]}
-    encoded_sizes = [4 * ((item.length + 2) // 3) for item in windows]
     deadline = _dataset_deadline(timeout)
     _check_expiry(dataset.retention_until)
-    _, response = client._request_json("POST", _path(dataset) + "/windows", body=body,
-                                      timeout=_remaining_timeout(deadline),
-                                      response_limit=sum(encoded_sizes) + 256 * len(windows) + 4096)
+    raw = client._post_binary(_path(dataset) + "/windows", body=body, timeout=_remaining_timeout(deadline),
+                              content_type=_BATCH_CONTENT_TYPE,
+                              response_limit=_BATCH_PREFIX_LENGTH + _BATCH_RECEIPT_LIMIT
+                              + sum(item.length for item in windows))
     _remaining_timeout(deadline)
     _check_expiry(dataset.retention_until)
+    result = _read_window_envelope(raw, identity, windows)
+    _remaining_timeout(deadline)
+    _check_expiry(dataset.retention_until)
+    return result
 
+
+def _read_window_envelope(raw: bytes, identity: dict, windows: tuple[ExternalMediaWindowRequest, ...]) -> tuple[bytes, ...]:
     result = []
     try:
-        if (type(response) is not dict or set(response) != set(identity) | {"windows"}
+        if len(raw) < _BATCH_PREFIX_LENGTH or not raw.startswith(_BATCH_HEADER):
+            raise ValueError
+        metadata_size = int.from_bytes(raw[len(_BATCH_HEADER):_BATCH_PREFIX_LENGTH], byteorder="big")
+        cursor = _BATCH_PREFIX_LENGTH + metadata_size
+        if not 1 <= metadata_size <= _BATCH_RECEIPT_LIMIT or len(raw) != cursor + sum(item.length for item in windows):
+            raise ValueError
+        response = RestTransport._decode(raw[_BATCH_PREFIX_LENGTH:cursor])
+        if (set(response) != set(identity) | {"windows"}
                 or any(response[key] != value for key, value in identity.items())
                 or type(response["windows"]) is not list or len(response["windows"]) != len(windows)):
             raise ValueError
-        for part, request, encoded_size in zip(response["windows"], windows, encoded_sizes):
-            if (type(part) is not dict or set(part) != {"requestId", "offset", "length", "data", "windowSha256", "status"}
+        for part, request in zip(response["windows"], windows):
+            if (type(part) is not dict or set(part) != {"requestId", "offset", "length", "windowSha256", "status"}
                     or part["requestId"] != request.request_id or type(part["offset"]) is not int
                     or part["offset"] != request.offset or type(part["length"]) is not int
                     or part["length"] != request.length or part["status"] != "complete"
-                    or type(part["data"]) is not str
-                    or len(part["data"]) != encoded_size or not _digest(part["windowSha256"])):
+                    or not _digest(part["windowSha256"])):
                 raise ValueError
-            data = b64decode(part["data"], validate=True)
-            if len(data) != request.length or sha256(data).hexdigest() != part["windowSha256"]:
+            data = raw[cursor:cursor + request.length]
+            if sha256(data).hexdigest() != part["windowSha256"]:
                 raise ValueError
             result.append(data)
-    except (Base64Error, ValueError, TypeError) as exc:
+            cursor += request.length
+    except (ValueError, TypeError, ProtocolError) as exc:
         raise ProtocolError("Worker media batch differs from the authorized immutable windows") from exc
     return tuple(result)

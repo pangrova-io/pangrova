@@ -3,6 +3,7 @@ from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from urllib.parse import parse_qs, urlparse
+import json
 import unittest
 
 from pangrova import Client, PangrovaError, ProtocolError
@@ -96,26 +97,36 @@ class DatasetExternalMediaTest(unittest.TestCase):
         fixture = CoordinatorFixture()
         requested = (ExternalMediaWindowRequest("tail", 58, 2), ExternalMediaWindowRequest("head", 57, 1))
         identity = {"manifestSha256": self.manifest, "mediaRootSha256": self.root, "memberId": "cam-1"}
+        data = (b"\x00\xff", b"\r")
         parts = [{"requestId": item.request_id, "offset": item.offset, "length": item.length,
-                  "status": "complete", "data": b64encode(data).decode(),
-                  "windowSha256": sha256(data).hexdigest()} for item, data in zip(requested, (b"gb", b"r"))]
-        answers = iter((parts, list(reversed(parts)), [parts[0], {**parts[1], "windowSha256": "0" * 64}],
-                        [parts[0], {**parts[1], "status": "partial"}]))
+                  "status": "complete", "windowSha256": sha256(chunk).hexdigest()}
+                 for item, chunk in zip(requested, data)]
+
+        def envelope(ordered, payload=b"".join(data)):
+            receipt = json.dumps({**identity, "windows": ordered}).encode("utf-8")
+            return b"PGMW0001" + len(receipt).to_bytes(4, "big") + receipt + payload
+
+        fixture.binary_content_type = "application/vnd.pangrova.dataset-media-windows"
+        answers = iter((envelope(parts), envelope(list(reversed(parts))),
+                        envelope([parts[0], {**parts[1], "windowSha256": "0" * 64}]),
+                        envelope([parts[0], {**parts[1], "status": "partial"}]),
+                        envelope(parts)[:-1], envelope(parts) + b"unexpected"))
         fixture.override = lambda method, path, body: (
-            200, self.metadata() if method == "GET" else {**identity, "windows": next(answers)})
+            200, self.metadata() if method == "GET" else next(answers))
         with coordinator(fixture) as url, Client(url, token="fixture", allow_insecure=True) as client:
             retained = discover_external_media(client, self.snapshot())
-            self.assertEqual(read_external_media_windows(client, retained, "cam-1", requested), (b"gb", b"r"))
+            self.assertEqual(read_external_media_windows(client, retained, "cam-1", requested), data)
             with self.assertRaisesRegex(ValueError, "authorized extent"):
                 read_external_media_windows(client, retained, "cam-1",
                                             (*requested, ExternalMediaWindowRequest("poison", 54, 1)))
             with self.assertRaisesRegex(ValueError, "authorized extent"):
                 read_external_media_windows(client, retained, "cam-1", (requested[0], requested[0]))
-            for _ in range(3):
+            for _ in range(5):
                 with self.assertRaisesRegex(ProtocolError, "immutable windows"):
                     read_external_media_windows(client, retained, "cam-1", requested)
-        self.assertEqual(len(fixture.requests), 5)
+        self.assertEqual(len(fixture.requests), 7)
         self.assertTrue(fixture.requests[1][1].endswith("/external-media/windows"))
+        self.assertEqual(fixture.requests[1][2]["Accept"], fixture.binary_content_type)
         self.assertEqual(fixture.requests[1][2]["Authorization"], "Bearer fixture")
         self.assertEqual(fixture.requests[1][3], {**identity, "windows": [
             {"requestId": "tail", "offset": 58, "length": 2}, {"requestId": "head", "offset": 57, "length": 1}]})

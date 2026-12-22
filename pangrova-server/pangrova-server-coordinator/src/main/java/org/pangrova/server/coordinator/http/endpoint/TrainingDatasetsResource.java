@@ -661,6 +661,7 @@ public final class TrainingDatasetsResource {
 
     /** Coalesces only overlapping or adjacent original ranges of the same protected Dataset member. */
     @POST
+    @Produces(DatasetMediaWindowEnvelope.MEDIA_TYPE)
     @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/windows")
     public void externalMediaWindows(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
             @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
@@ -670,7 +671,22 @@ public final class TrainingDatasetsResource {
         var caller = session(context);
         reads.readExternalMediaWindows(key(caller, catalog, schema, name, version), selected.manifestSha256(),
                 selected.mediaRootSha256(), selected.memberId(), selected.windows(), caller)
-                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+                .whenComplete((result, failure) -> resumeExternalMediaWindows(response, result, failure));
+    }
+
+    private static void resumeExternalMediaWindows(AsyncResponse response,
+            TrainingDatasetReadService.ExternalMediaWindows result, Throwable failure) {
+        if (failure != null) {
+            resumeFailure(response, failure);
+            return;
+        }
+        try {
+            var envelope = DatasetMediaWindowEnvelope.create(result);
+            response.resume(noStore(Response.ok(envelope.output(), DatasetMediaWindowEnvelope.MEDIA_TYPE))
+                    .header("Content-Length", envelope.length()).build());
+        } catch (java.io.IOException | IllegalArgumentException failureToEncode) {
+            resumeFailure(response, failureToEncode);
+        }
     }
 
     record ExternalMediaWindowsRequest(String manifestSha256, String mediaRootSha256, String memberId,

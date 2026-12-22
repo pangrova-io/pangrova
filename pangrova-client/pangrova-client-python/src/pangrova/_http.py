@@ -130,6 +130,13 @@ class RestTransport:
             raise ProtocolError("Coordinator response content type differs from requested representation")
         return raw
 
+    def post_bytes(self, path: str, body: dict, timeout: float,
+                   content_type: str, response_limit: int) -> bytes:
+        _, raw, actual = self._request("POST", path, body, timeout, None, (200,), content_type, response_limit)
+        if actual != content_type:
+            raise ProtocolError("Coordinator response content type differs from requested representation")
+        return raw
+
     def _request(self, method: str, path: str, body: dict | None, timeout: float,
                  headers: dict[str, str] | None, accepted: tuple[int, ...],
                  accept: str, response_limit: int | None = None) -> tuple[int, bytes, str | None]:

@@ -76,6 +76,29 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void binaryMediaEnvelopeHasBoundedReceiptsAndOriginalUnsignedBytes() throws Exception {
+        byte[] sample = {(byte) 0xff, 0, 13, 10};
+        var part = new org.pangrova.coordinator.feature.DatasetExternalMediaWindowBatch.Part(
+                "frame", 4_294_967_298L, sample.length, sample, Sha256Digests.sha256Hex(sample), "complete");
+        var result = new TrainingDatasetReadService.ExternalMediaWindows("a".repeat(64),
+                "b".repeat(64), "cam", List.of(part));
+        var envelope = DatasetMediaWindowEnvelope.create(result);
+        var output = new java.io.ByteArrayOutputStream();
+        envelope.output().write(output);
+        byte[] encoded = output.toByteArray();
+        assertThat(envelope.length()).isEqualTo(encoded.length);
+        var source = new java.io.DataInputStream(new java.io.ByteArrayInputStream(encoded));
+        assertThat(source.readNBytes(8)).isEqualTo("PGMW0001".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        int size = source.readInt();
+        var receipt = JsonMapperFactory.create().readTree(source.readNBytes(size));
+        assertThat(receipt.path("manifestSha256").textValue()).isEqualTo("a".repeat(64));
+        assertThat(receipt.path("windows").get(0).path("offset").longValue()).isEqualTo(4_294_967_298L);
+        assertThat(receipt.path("windows").get(0).has("data")).isFalse();
+        assertThat(source.readNBytes(sample.length)).isEqualTo(sample);
+        assertThat(source.read()).isEqualTo(-1);
+    }
+
+    @Test
     void backgroundMergeRequiresOneExplicitBoundedKeyAndPreference() {
         assertThat(TrainingDatasetsResource.asynchronousMerge(null, null)).isFalse();
         assertThat(TrainingDatasetsResource.asynchronousMerge("respond-async", "unique-key")).isTrue();
