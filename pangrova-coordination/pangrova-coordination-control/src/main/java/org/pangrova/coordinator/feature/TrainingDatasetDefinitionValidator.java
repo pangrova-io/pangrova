@@ -237,8 +237,7 @@ final class TrainingDatasetDefinitionValidator {
     private static org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration readExternalMedia(
             JsonNode root) {
         try {
-            return CanonicalJsonMapper.readExactValueUnchecked(root.toString(),
-                    org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration.class);
+            return org.pangrova.ai.control.feature.DatasetExternalMediaManifest.Declaration.readExact(root.toString());
         } catch (IllegalArgumentException | java.io.UncheckedIOException failure) {
             throw invalid("Invalid bounded external-media declaration");
         }

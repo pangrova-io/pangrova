@@ -865,6 +865,16 @@ successor. Neither this bounded
 qualification nor metadata paging confers deletion rights. Larger manifest
 intake and live object-storage qualification remain separate.
 
+An optional `external_media.managedPublications` map associates a declared
+member ID with the publication UUID returned by an already accepted Stage
+FILE import. It does not import data or grant access by itself. The original
+Dataset publication transaction requires the exact Stage winner, provider
+scope and object version/digest, that same accepted Lance snapshot, and its
+active original Dataset connector pin. Unqualified sources or invented UUIDs
+fail. The same external Stage permissions and immutable media proof still
+apply. This records managed-copy provenance; it does not make a selected
+Stage winner eligible for deletion.
+
 The existing bounded member index and application-confirmed checkpoint select exactly one original
 occurrence; the real Native whole-object or selected partition path forms its result task under the
 original retained read lease.

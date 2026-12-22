@@ -2,6 +2,8 @@ package org.pangrova.persistence.ai.postgresql.feature;
 
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
+import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.common.text.Utf8Order;
@@ -80,6 +82,63 @@ final class JdbcDatasetExternalMediaRoots {
         }
         if (members.size() != total) throw invalidPages();
         return members;
+    }
+
+    /**
+     * Optional managed custody is positive original-owner evidence. Matching a caller's physical
+     * coordinates, or an earlier Stage upload that never joined the accepted snapshot, is insufficient.
+     */
+    static void requireOriginalManagedCopies(Connection connection, Key key, Source accepted, String ownerId,
+            DatasetExternalMediaManifest.Declaration declaration) throws SQLException {
+        if (declaration.managedPublications().isEmpty()) return;
+        if (!"LANCE".equals(accepted.format())) {
+            throw new IllegalStateException("Managed Dataset copy lacks an original accepted FILE snapshot");
+        }
+        var source = accepted.id().split("\\.", -1);
+        var owner = SnapshotPinTags.requireTrainingDatasetOwnerId(ownerId);
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM stage_published_exact_file_references r
+                JOIN managed_source_publications p USING(fingerprint)
+                JOIN managed_source_retained_snapshot_pins h
+                    ON (h.catalog_name,h.catalog_incarnation,h.tenant_id,h.table_id,h.published_version,h.fingerprint)
+                     = (p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.published_version,p.fingerprint)
+                WHERE p.tenant_id=r.tenant_id AND p.tenant_id=?
+                    AND p.catalog_name=? AND p.schema_name=? AND p.table_name=? AND p.table_id=?
+                    AND p.published_version=? AND p.dataset_uri=? AND p.state='ACCEPTED'
+                    AND h.owner_namespace=? AND h.owner_generation=? AND h.owner_attempt=? AND h.released_at IS NULL
+                    AND r.publication_id=? AND r.provider=? AND r.scope_sha256=?
+                    AND r.object_key=? AND r.version_id=? AND r.content_bytes=? AND r.content_sha256=?
+                LIMIT 1 FOR SHARE OF h,p
+                """)) {
+            for (var member : declaration.members()) {
+                var copy = declaration.managedPublications().get(member.memberId());
+                if (copy == null) continue;
+                var revision = member.object();
+                query.setString(1, key.id().tenantId());
+                query.setString(2, source[0]);
+                query.setString(3, source[1]);
+                query.setString(4, source[2]);
+                query.setString(5, accepted.uuid());
+                query.setLong(6, Long.parseLong(accepted.snapshot()));
+                query.setString(7, accepted.location());
+                query.setString(8, owner.indexId());
+                query.setInt(9, owner.generation());
+                query.setString(10, owner.attemptId());
+                query.setObject(11, copy);
+                query.setString(12, revision.provider().name());
+                query.setString(13, revision.scopeSha256());
+                query.setString(14, revision.objectKey());
+                query.setString(15, revision.versionId());
+                query.setLong(16, revision.sizeBytes());
+                query.setString(17, member.objectSha256());
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) {
+                        throw new IllegalStateException(
+                                "Managed Dataset copy is not retained by the original accepted FILE snapshot");
+                    }
+                }
+            }
+        }
     }
 
     static void insert(Connection connection, Key key, DatasetExternalMediaManifest manifest, Instant now)

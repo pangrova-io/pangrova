@@ -191,6 +191,127 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 .contains(frozen.publication().manifestSha256());
     }
 
+    @Test
+    void managedCopyClaimsCannotUseUnqualifiedOrMissingSourceEvidence() throws Exception {
+        verifyManagedMediaAuthority(MigratedPostgres.create());
+    }
+
+    static void verifyManagedMediaAuthority(DataSource db) throws Exception {
+        var staged = new ExactObjectRevision(StorageType.S3, "d".repeat(64), "stage/media.bin", "exact-v1", 100);
+        var member = new DatasetExternalMediaManifest.DeclaredMember("sample-1", java.util.UUID.randomUUID(), NOW,
+                "media", java.util.UUID.randomUUID(), 3, "media.bin", staged, "a".repeat(64), 0, 100);
+        var claimedPublication = java.util.UUID.randomUUID();
+        assertThatThrownBy(() -> new DatasetExternalMediaManifest.Declaration(
+                List.of(member), Map.of("other", claimedPublication))).hasMessageContaining("declared media member");
+        var declaration = new DatasetExternalMediaManifest.Declaration(
+                List.of(member), Map.of(member.memberId(), claimedPublication));
+        var store = store(db);
+        var cohort = enroll(store, "tenant-a", "managed-proof", Optional.of(declaration));
+        var key = cohort.cohort().definition().key();
+        var captured = cohort.cohort().definition().source();
+        var root = new DatasetExternalMediaManifest(cohort.logical().definitionSha256(),
+                cohort.cohort().definition().retentionUntil(),
+                List.of(member.prove(staged, member.objectSha256(), cohort.cohort().definition().retentionUntil())));
+        assertThatThrownBy(() -> store.markSnapshotPublishedWithExternalMedia(
+                key, cohort.publication(), cohort.cohort().intent(), root, NOW))
+                .hasMessageContaining("lacks an original accepted FILE snapshot");
+        assertThat(store.externalMedia(key)).isEmpty();
+
+        // Use the real V352 relation and active pin join: a syntactically plausible private publication
+        // plus the same coordinates cannot stand in for an original accepted Stage FILE winner.
+        var lance = new TrainingDatasetLifecycleStore.Source(captured.id(), captured.snapshot(), "LANCE",
+                captured.uuid(), "s3://warehouse/accepted", captured.schemaFingerprint());
+        var owner = SnapshotPinOwner.forTrainingDataset("f".repeat(64)).id();
+        try (var connection = db.getConnection()) {
+            assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                    connection, key, lance, owner, declaration))
+                    .hasMessageContaining("not retained by the original accepted FILE snapshot");
+            verifyManagedCopyPinJoin(connection, key, lance, owner, claimedPublication, declaration);
+        }
+    }
+
+    /** Isolated metadata fixture for the positive SQL predicate, not a synthetic production custody grant. */
+    private static void verifyManagedCopyPinJoin(java.sql.Connection connection, Key key,
+            TrainingDatasetLifecycleStore.Source lance, String ownerId, java.util.UUID publication,
+            DatasetExternalMediaManifest.Declaration declaration) throws Exception {
+        try (var statement = connection.createStatement()) {
+            statement.execute("CREATE TEMP TABLE stage_published_exact_file_references AS "
+                    + "SELECT * FROM stage_published_exact_file_references WITH NO DATA");
+            statement.execute("CREATE TEMP TABLE managed_source_publications AS "
+                    + "SELECT * FROM managed_source_publications WITH NO DATA");
+            statement.execute("CREATE TEMP TABLE managed_source_retained_snapshot_pins AS "
+                    + "SELECT * FROM managed_source_retained_snapshot_pins WITH NO DATA");
+        }
+        var member = declaration.members().get(0);
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO stage_published_exact_file_references(tenant_id,fingerprint,publication_id,provider,
+                    scope_sha256,object_key,version_id,content_bytes,content_sha256)
+                VALUES(?,'fixture',?,'S3',?,?,?,?,?)
+                """)) {
+            insert.setString(1, key.id().tenantId());
+            insert.setObject(2, publication);
+            insert.setString(3, member.object().scopeSha256());
+            insert.setString(4, member.object().objectKey());
+            insert.setString(5, member.object().versionId());
+            insert.setLong(6, member.object().sizeBytes());
+            insert.setString(7, member.objectSha256());
+            insert.executeUpdate();
+        }
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_publications(fingerprint,tenant_id,catalog_name,catalog_incarnation,
+                    schema_name,table_name,table_id,published_version,dataset_uri,state)
+                VALUES('fixture',?,'lake','current','raw','source',?,?,?,'ACCEPTED')
+                """)) {
+            insert.setString(1, key.id().tenantId());
+            insert.setString(2, lance.uuid());
+            insert.setLong(3, Long.parseLong(lance.snapshot()));
+            insert.setString(4, lance.location());
+            insert.executeUpdate();
+        }
+        var owner = SnapshotPinOwner.fromId(ownerId);
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_retained_snapshot_pins(catalog_name,catalog_incarnation,tenant_id,
+                    table_id,published_version,fingerprint,owner_namespace,owner_generation,owner_attempt)
+                VALUES('lake','current',?,?,?,'fixture',?,?,?)
+                """)) {
+            insert.setString(1, key.id().tenantId());
+            insert.setString(2, lance.uuid());
+            insert.setLong(3, Long.parseLong(lance.snapshot()));
+            insert.setString(4, owner.indexId());
+            insert.setInt(5, owner.generation());
+            insert.setString(6, owner.attemptId());
+            insert.executeUpdate();
+        }
+        var otherOwner = SnapshotPinOwner.forTrainingDataset("e".repeat(64));
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_retained_snapshot_pins(catalog_name,catalog_incarnation,tenant_id,
+                    table_id,published_version,fingerprint,owner_namespace,owner_generation,owner_attempt)
+                SELECT catalog_name,catalog_incarnation,tenant_id,table_id,published_version,fingerprint,?,?,?
+                FROM managed_source_retained_snapshot_pins
+                """)) {
+            insert.setString(1, otherOwner.indexId());
+            insert.setInt(2, otherOwner.generation());
+            insert.setString(3, otherOwner.attemptId());
+            insert.executeUpdate();
+        }
+        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, lance, ownerId, declaration);
+        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, lance, otherOwner.id(), declaration);
+        try (var statement = connection.createStatement()) {
+            statement.executeUpdate("UPDATE stage_published_exact_file_references SET version_id='different'");
+            assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                    connection, key, lance, ownerId, declaration)).hasMessageContaining("not retained");
+            statement.executeUpdate("UPDATE stage_published_exact_file_references SET version_id='exact-v1'");
+        }
+        try (var release = connection.prepareStatement(
+                "UPDATE managed_source_retained_snapshot_pins SET released_at=clock_timestamp() WHERE owner_namespace=?")) {
+            release.setString(1, owner.indexId());
+            release.executeUpdate();
+        }
+        assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                connection, key, lance, ownerId, declaration)).hasMessageContaining("not retained");
+        JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, lance, otherOwner.id(), declaration);
+    }
+
     static void verify(DataSource db) {
         var store = store(db);
         var anchors = new JdbcExecutionAnchorStore(db);

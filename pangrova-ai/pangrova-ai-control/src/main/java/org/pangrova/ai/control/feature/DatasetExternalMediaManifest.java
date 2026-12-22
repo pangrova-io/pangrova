@@ -1,9 +1,12 @@
 package org.pangrova.ai.control.feature;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.common.text.Utf8Order;
 
 import java.nio.ByteBuffer;
@@ -14,6 +17,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -84,8 +88,14 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
         }
     }
 
-    public record Declaration(List<DeclaredMember> members) {
+    public record Declaration(List<DeclaredMember> members,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, UUID> managedPublications) {
+        public Declaration(List<DeclaredMember> members) {
+            this(members, Map.of());
+        }
+
         public Declaration {
+            managedPublications = managedPublications == null ? Map.of() : Map.copyOf(managedPublications);
             members = List.copyOf(members).stream()
                     .sorted((a, b) -> Utf8Order.compareUnsigned(a.memberId(), b.memberId())).toList();
             if (members.isEmpty() || members.size() > MAX_DECLARED_MEMBERS) {
@@ -99,9 +109,22 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
                 }
                 bytes = Math.addExact(bytes, member.object().sizeBytes());
             }
+            if (!uniqueMembers.containsAll(managedPublications.keySet())) {
+                throw new IllegalArgumentException("Managed copy claims must identify a declared media member");
+            }
             if (bytes > MAX_TOTAL_PROOF_BYTES) {
                 throw new IllegalArgumentException("External Dataset media declarations exceed the proof work budget");
             }
+        }
+
+        /** Preserve the original empty-map wire form while strictly decoding any managed provenance. */
+        public static Declaration readExact(String input) {
+            var tree = CanonicalJsonMapper.readExactValueUnchecked(input, ObjectNode.class);
+            var managed = tree.get("managedPublications");
+            if (managed == null) tree.putObject("managedPublications");
+            else if (!managed.isObject()) throw new IllegalArgumentException("Invalid managed media publication map");
+            return CanonicalJsonMapper.readExactValueUnchecked(
+                    CanonicalJsonMapper.writeValueAsStringUnchecked(tree), Declaration.class);
         }
 
         public void require(DatasetExternalMediaManifest observed) {

@@ -1,13 +1,13 @@
 package org.pangrova.connector.api.index;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.connector.SnapshotPinTags;
 
 import java.util.Objects;
 
 /** Stable owner of one connector snapshot pin across submission and cleanup retries. */
 @Experimental
 public record SnapshotPinOwner(String indexId, int generation, String attemptId) {
-    private static final String DATASET_PREFIX = "training-dataset:";
     private static final String MATERIALIZATION_PREFIX = "materialization-generation:";
 
     public SnapshotPinOwner {
@@ -28,18 +28,18 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
      * Preserve the existing on-disk pin encoding so connector-wide expiry still recognizes the hold.
      */
     public static SnapshotPinOwner forTrainingDataset(String versionDigest) {
-        if (versionDigest == null || !versionDigest.matches("[0-9a-f]{64}")) {
-            throw new IllegalArgumentException("Training Dataset pin identity must be a SHA-256 digest");
-        }
-        return new SnapshotPinOwner(DATASET_PREFIX + versionDigest, 0, "dataset-v1");
+        var owner = SnapshotPinTags.trainingDatasetOwner(versionDigest);
+        return new SnapshotPinOwner(owner.indexId(), owner.generation(), owner.attemptId());
     }
 
     /** Recognizes only the exact original Dataset member encoding. */
     public boolean isTrainingDataset() {
-        if (!indexId.startsWith(DATASET_PREFIX)) return false;
-        String digest = indexId.substring(DATASET_PREFIX.length());
-        return org.pangrova.common.crypto.Sha256Digests.isSha256Hex(digest)
-                && equals(forTrainingDataset(digest));
+        try {
+            SnapshotPinTags.requireTrainingDatasetOwnerId(id());
+            return true;
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
     }
 
     /** Requires the original Dataset member encoding before borrowing or releasing a retained snapshot. */

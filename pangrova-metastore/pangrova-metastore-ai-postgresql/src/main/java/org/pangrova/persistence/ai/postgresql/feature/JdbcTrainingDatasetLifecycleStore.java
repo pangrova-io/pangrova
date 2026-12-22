@@ -924,8 +924,10 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             if (media.isPresent()) {
                 var root = media.orElseThrow();
-                CanonicalJsonMapper.readExactValueUnchecked(declared.toString(),
-                        DatasetExternalMediaManifest.Declaration.class).require(root);
+                var declaration = DatasetExternalMediaManifest.Declaration.readExact(declared.toString());
+                declaration.require(root);
+                JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                        connection, key, version.definition().source(), version.definition().pinOwner(), declaration);
                 if (!root.definitionSha256().equals(logical.definitionSha256())
                         || !root.retainThrough().equals(version.definition().retentionUntil())) {
                     throw new IllegalStateException(
