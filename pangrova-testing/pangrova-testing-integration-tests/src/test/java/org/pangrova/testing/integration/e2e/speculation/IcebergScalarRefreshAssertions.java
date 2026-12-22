@@ -125,6 +125,41 @@ record IcebergScalarRefreshAssertions(DataSource database, URI endpoint, Map<Str
         return new IcebergScalarRefreshAssertions(db, endpoint, Map.copyOf(current));
     }
 
+    static void awaitColumnStatistics(DataSource db, String queryId, long snapshot, String file, long value) {
+        await("SQL " + queryId + " column statistics for accepted snapshot " + snapshot)
+                .atMost(150, TimeUnit.SECONDS)
+                .untilAsserted(() -> verifyColumnStatistics(db, queryId, snapshot, file, value));
+    }
+
+    private static void verifyColumnStatistics(DataSource db, String queryId, long snapshot, String file,
+            long value) throws SQLException {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                SELECT s.snapshot_id, s.min_value, s.max_value, s.row_count, s.null_count
+                FROM write_commit_receipts w
+                JOIN iceberg_catalog_publications p ON p.fingerprint = w.commit_fingerprint
+                JOIN iceberg_catalog_publication_members m ON m.fingerprint = p.fingerprint
+                JOIN write_commit_reserved_objects o ON o.reservation = m.reservation
+                JOIN file_column_statistics s ON s.tenant_id = w.tenant_id AND s.catalog_name = w.catalog_name
+                   AND s.schema_name = 'db' AND s.table_name = 'docs' AND s.data_file_path = o.uri
+                WHERE w.query_id = ? AND w.state = 'COMMITTED' AND w.catalog_name = 'lake'
+                   AND p.snapshot_id = ? AND o.uri = ? AND o.fingerprint = w.commit_fingerprint
+                   AND s.column_name = 'id'
+                """)) {
+            statement.setString(1, queryId);
+            statement.setLong(2, snapshot);
+            statement.setString(3, file);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).as("statistics for original committed file %s", file).isTrue();
+                assertThat(rows.getString("snapshot_id")).isEqualTo(Long.toString(snapshot));
+                assertThat(rows.getString("min_value")).isEqualTo(Long.toString(value));
+                assertThat(rows.getString("max_value")).isEqualTo(Long.toString(value));
+                assertThat(rows.getLong("row_count")).isOne();
+                assertThat(rows.getLong("null_count")).isZero();
+                assertThat(rows.next()).as("no other snapshot may adopt this file's statistics").isFalse();
+            }
+        }
+    }
+
     private static Generation published(DataSource db, URI endpoint, long snapshot, Map<String, Long> files,
             String type) throws SQLException {
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
