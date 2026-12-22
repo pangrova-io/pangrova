@@ -104,8 +104,10 @@ class ModuleDependencyPropertyTest {
     @Test
     void domainProductionClosuresExcludePersistenceBackends() {
         var backends = new TreeSet<String>();
-        for (String artifact : MODEL.policies().keySet()) {
-            if (artifact.startsWith("pangrova-metastore-") && !artifact.endsWith("-api")
+        for (Policy policy : MODEL.policies().values()) {
+            String artifact = policy.artifactId();
+            // Migration resources are not a selectable backend, even under the same reactor.
+            if (artifact.startsWith("pangrova-metastore-") && !policy.resourceOnly() && !artifact.endsWith("-api")
                     && !artifact.equals("pangrova-metastore-jdbc-support")) {
                 backends.add(artifact);
             }
