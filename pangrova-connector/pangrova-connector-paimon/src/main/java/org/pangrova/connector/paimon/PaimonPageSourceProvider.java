@@ -40,8 +40,18 @@ public class PaimonPageSourceProvider implements ConnectorPageSourceProvider {
         var lease = splitRegistry.claim(PaimonSplitRegistry.authority(session), paimonSplit.splitRegistryId());
         try {
             requireSelectedTable(lease, handle);
-            var reader = lease.openReader();
-            return new PaimonPageSource(reader, projected, lease.table().rowType(),
+            // Resolve physical field IDs in the exact selected historical schema, not the current
+            // catalog schema, and let the SDK perform any PK merge-key reads required internally.
+            var selected = lease.table().rowType();
+            int[] projection = projected.stream().mapToInt(column -> {
+                int ordinal = selected.getFieldIndexByFieldId(column.fieldId());
+                if (ordinal < 0) {
+                    throw new IllegalArgumentException("Field ID not found: " + column.fieldId());
+                }
+                return ordinal;
+            }).distinct().toArray();
+            var opened = lease.openReader(projection);
+            return new PaimonPageSource(opened.reader(), projected, opened.rowType(),
                     PaimonPageSource.DEFAULT_BATCH_SIZE, lease);
         } catch (IOException | RuntimeException | Error failure) {
             try {

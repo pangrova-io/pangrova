@@ -49,6 +49,9 @@ public final class NGramBloomStrategyProvider implements IndexStrategyProvider {
     @Override
     public IndexData build(Iterator<List<Comparable<?>>> values, Map<String, String> properties) {
         int ngramSize = intProp(properties, PROP_NGRAM_SIZE, DEFAULT_NGRAM_SIZE);
+        if (ngramSize <= 0) {
+            throw new IllegalArgumentException("ngram.size must be positive");
+        }
         int expectedEntries = intProp(properties, PROP_EXPECTED_ENTRIES, DEFAULT_EXPECTED_ENTRIES);
         double fpp = doubleProp(properties, PROP_FPP, DEFAULT_FPP);
 
@@ -56,10 +59,7 @@ public final class NGramBloomStrategyProvider implements IndexStrategyProvider {
         while (values.hasNext()) {
             List<Comparable<?>> row = values.next();
             if (!row.isEmpty() && row.get(0) != null) {
-                List<String> ngrams = NGramTokenizer.tokenize(row.get(0).toString(), ngramSize);
-                for (String ngram : ngrams) {
-                    builder.put(ngram);
-                }
+                NGramTokenizer.tokenize(row.get(0).toString(), ngramSize).forEachOrdered(builder::put);
             }
         }
         SplitBlockBloomFilter filter = builder.build();
@@ -84,17 +84,8 @@ public final class NGramBloomStrategyProvider implements IndexStrategyProvider {
             return IndexEvalResult.UNKNOWN;
         }
         SplitBlockBloomFilter filter = SplitBlockBloomFilter.readBuffer(ngramData.filterDataView());
-        List<String> ngrams = NGramTokenizer.tokenize(substring, ngramData.ngramSize());
-        return allNgramsPresent(filter, ngrams) ? IndexEvalResult.KEEP : IndexEvalResult.SKIP;
-    }
-
-    private static boolean allNgramsPresent(SplitBlockBloomFilter filter, List<String> ngrams) {
-        for (String ngram : ngrams) {
-            if (!filter.mightContain(ngram)) {
-                return false;
-            }
-        }
-        return true;
+        return NGramTokenizer.tokenize(substring, ngramData.ngramSize()).allMatch(filter::mightContain)
+                ? IndexEvalResult.KEEP : IndexEvalResult.SKIP;
     }
 
     /**
@@ -106,7 +97,10 @@ public final class NGramBloomStrategyProvider implements IndexStrategyProvider {
         if (stripped.startsWith("%")) stripped = stripped.substring(1);
         if (stripped.endsWith("%")) stripped = stripped.substring(0, stripped.length() - 1);
         // If still contains wildcards, cannot use n-gram index
-        if (stripped.contains("%") || stripped.contains("_")) {
+        // Locale.ROOT lowercasing is context-sensitive for some Unicode characters.
+        // A separately lowercased substring cannot prove their absence.
+        if (stripped.contains("%") || stripped.contains("_") || stripped.contains("\\")
+                || !stripped.chars().allMatch(c -> c < 128)) {
             return null;
         }
         return stripped.isEmpty() ? null : stripped;

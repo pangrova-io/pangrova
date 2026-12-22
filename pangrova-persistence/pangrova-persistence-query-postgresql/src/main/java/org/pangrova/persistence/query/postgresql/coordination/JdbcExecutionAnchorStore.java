@@ -5,6 +5,7 @@ import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJour
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
+import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,10 +35,6 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
     private static final String SELECT_FOR_UPDATE =
             "SELECT owner_id, owner_incarnation, fencing_token, acquired_at, expires_at, version "
                     + "FROM execution_anchor WHERE execution_id = ? FOR UPDATE";
-    private static final String QUERY_RETIRED = """
-            SELECT NOT EXISTS (SELECT 1 FROM execution_anchor WHERE execution_id=?)
-                AND NOT EXISTS (SELECT 1 FROM tenant_concurrency_queries WHERE query_id=? AND execution_bound)
-            """;
     private static final String SELECT_CURRENT =
             "SELECT owner_id, owner_incarnation, fencing_token, acquired_at, expires_at, version "
                     + "FROM execution_anchor WHERE execution_id = ? AND expires_at > clock_timestamp()";
@@ -62,6 +59,22 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
                 RETURNING fencing_token
             )
             SELECT permit.reserved, (SELECT fencing_token FROM issued) FROM permit
+            """;
+    private static final String INSERT_QUALITY_READ = """
+            WITH parent AS MATERIALIZED (
+                SELECT a.execution_id, a.owner_id, a.owner_incarnation, a.fencing_token, a.expires_at
+                FROM execution_anchor a JOIN tenant_concurrency_queries q ON q.query_id=a.execution_id
+                WHERE a.execution_id=? AND a.owner_id=? AND a.owner_incarnation=? AND a.fencing_token=?
+                    AND a.quality_parent_id IS NULL AND q.tenant_id=? AND q.execution_bound
+                FOR UPDATE OF a
+            )
+            INSERT INTO execution_anchor (execution_id, owner_id, owner_incarnation, fencing_token,
+                    acquired_at, expires_at, version, quality_parent_id, quality_parent_token)
+            SELECT ?, owner_id, owner_incarnation, nextval('execution_anchor_token_seq'),
+                    clock_timestamp(), clock_timestamp() + CAST(? AS interval), 1, execution_id, fencing_token
+            FROM parent WHERE expires_at>clock_timestamp()
+            ON CONFLICT DO NOTHING
+            RETURNING fencing_token
             """;
     private static final String REPLACE_EXPIRED =
             "UPDATE execution_anchor SET owner_id=?, owner_incarnation=?, fencing_token=?, "
@@ -90,6 +103,11 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
             pins AS (
                 DELETE FROM materialization.reader_pins p USING target t
                 WHERE p.reader_kind = 'QUERY' AND p.reader_id = t.query_id
+            ), index_read_pins AS (
+                UPDATE managed_source_retained_snapshot_pins p SET released_at=CURRENT_TIMESTAMP FROM target t
+                -- A fenced predecessor may still hold the original scalar-only namespace.
+                WHERE p.owner_namespace IN ('index-read:' || t.query_id, 'scalar-read:' || t.query_id)
+                  AND p.owner_generation=0 AND p.owner_attempt=p.fingerprint AND p.released_at IS NULL
             ), tasks AS (
                 DELETE FROM task_state_journal j USING target t WHERE j.query_id = t.query_id
             ), writes AS (
@@ -186,6 +204,44 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
             return acquisition;
         } catch (SQLException failure) {
             throw storeFailure("acquire limited query", executionId, failure);
+        }
+    }
+
+    @Override
+    public Optional<QueryAcquisition> tryAcquireQualityRead(String executionId, ExecutionAnchor parent,
+            Duration leaseDuration, String tenantId) {
+        requireRequest(executionId, parent.ownerId(), parent.ownerIncarnation(), leaseDuration);
+        requireText(tenantId, "tenantId");
+        if (parent.executionId().equals(executionId)) {
+            throw new IllegalArgumentException("A quality read requires a distinct execution");
+        }
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            JdbcExecutionRetirement.lockAcquisition(connection, executionId);
+            String interval = leaseDuration.toMillis() + " milliseconds";
+            long token;
+            try (var statement = connection.prepareStatement(INSERT_QUALITY_READ)) {
+                statement.setString(1, parent.executionId());
+                statement.setString(2, parent.ownerId());
+                statement.setString(3, parent.ownerIncarnation());
+                statement.setLong(4, parent.fencingToken());
+                statement.setString(5, tenantId);
+                statement.setString(6, executionId);
+                statement.setString(7, interval);
+                try (var rows = statement.executeQuery()) {
+                    if (!rows.next()) {
+                        connection.rollback();
+                        return Optional.empty();
+                    }
+                    token = rows.getLong(1);
+                }
+            }
+            var acquired = refreshInserted(connection, executionId, token, interval, tenantId);
+            if (acquired.isPresent()) connection.commit();
+            else connection.rollback();
+            return acquired;
+        } catch (SQLException failure) {
+            throw storeFailure("admit quality read", executionId, failure);
         }
     }
 
@@ -431,14 +487,8 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
     @Override
     public boolean isQueryRetired(String executionId) {
         requireText(executionId, "executionId");
-        try (var connection = dataSource.getConnection();
-             var statement = connection.prepareStatement(QUERY_RETIRED)) {
-            statement.setString(1, executionId);
-            statement.setString(2, executionId);
-            try (var result = statement.executeQuery()) {
-                if (!result.next()) throw new SQLException("Missing query retirement result");
-                return result.getBoolean(1);
-            }
+        try (var connection = dataSource.getConnection()) {
+            return JdbcExecutionIdentityLock.isRetired(connection, executionId);
         } catch (SQLException failure) {
             throw storeFailure("check query retirement", executionId, failure);
         }

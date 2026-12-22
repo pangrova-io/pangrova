@@ -107,8 +107,7 @@ class SpeculativeExecutionAlgorithmTest {
                 return "spec-new";
             }
         };
-        var handler = new SpeculativeStageHandler(new SpeculationConfig(true,
-                SpeculationConfig.DEFAULT_DETECTION_INTERVAL_MS),
+        var handler = new SpeculativeStageHandler(new SpeculationConfig(true, SpeculationConfig.DEFAULT_DETECTION_INTERVAL_MS, true, true, SpeculationConfig.DEFAULT_DATA_SKEW_MULTIPLIER, java.util.Map.of(), SpeculationConfig.DEFAULT_MEDIAN_MULTIPLIER, 0L),
                 detector, launcher, new CoordinatorSpeculativeTaskRegistry(tracker));
 
         handler.evaluateStragglers("duration-query", "1");

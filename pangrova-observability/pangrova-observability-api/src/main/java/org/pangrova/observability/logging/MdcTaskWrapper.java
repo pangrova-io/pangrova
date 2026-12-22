@@ -2,8 +2,6 @@ package org.pangrova.observability.logging;
 
 import java.util.Map;
 import java.util.concurrent.Callable;
-import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
 
 import org.pangrova.observability.api.context.TaskWrapper;
 
@@ -52,21 +50,5 @@ public final class MdcTaskWrapper implements TaskWrapper {
                 LogContext.restore(previous);
             }
         };
-    }
-
-    @Override
-    public Executor wrapExecutor(Executor delegate) {
-        if (delegate == null) {
-            throw new NullPointerException("delegate must not be null");
-        }
-        return command -> delegate.execute(wrap(command));
-    }
-
-    @Override
-    public ExecutorService wrapExecutorService(ExecutorService delegate) {
-        if (delegate == null) {
-            throw new NullPointerException("delegate must not be null");
-        }
-        return new MdcPropagatingExecutorService(delegate, this);
     }
 }

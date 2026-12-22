@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * F-WORKER-MEM-02: Verifies the heartbeat cache-locality wiring.
@@ -99,6 +100,41 @@ class HeartbeatCacheLocalityTest {
         HeartbeatRequest payload = WorkerHeartbeatBootstrap.collectHeartbeatRequest(config, refs);
 
         assertThat(payload.cachedFilePaths()).isEmpty();
+    }
+
+    @Test
+    void heartbeatPayloadCarriesObservedCpuUtilization() {
+        WorkerComponentRefs refs = newRefs();
+        WorkerBootstrapConfig config = WorkerBootstrapConfig.withDefaults("heartbeat-cpu");
+
+        HeartbeatRequest payload = WorkerHeartbeatBootstrap.collectHeartbeatRequest(
+                config, refs, () -> 0.375);
+
+        assertThat(payload.cpuUtilization()).isEqualTo(0.375);
+    }
+
+    @Test
+    void heartbeatRegistrationAdvertisesBoundTransportPort() {
+        WorkerComponentRefs refs = newRefs();
+        refs.setResultServerPort(41337);
+        refs.setNativeCapabilityInventory(org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
+                org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory()));
+        WorkerBootstrapConfig config = WorkerBootstrapConfig.withDefaults("heartbeat-registration");
+
+        var request = WorkerHeartbeatBootstrap.registrationRequest(config, refs);
+
+        assertThat(request.resultServerPort()).isEqualTo(41337);
+        assertThat(request.transportPort()).isEqualTo(41337);
+    }
+
+    @Test
+    void heartbeatPayloadRejectsInvalidCpuSample() {
+        WorkerComponentRefs refs = newRefs();
+        WorkerBootstrapConfig config = WorkerBootstrapConfig.withDefaults("heartbeat-cpu-invalid");
+
+        assertThatThrownBy(() -> WorkerHeartbeatBootstrap.collectHeartbeatRequest(
+                config, refs, () -> Double.NaN))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
 }

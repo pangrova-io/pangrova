@@ -14,7 +14,7 @@ export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-NATIVE_DIR="${ROOT_DIR}/pangrova-worker-native"
+NATIVE_DIR="${ROOT_DIR}/pangrova-velox"
 SRC_DIR="${NATIVE_DIR}/src"
 
 TARGET_DIRS=(command jni capabilities engine indexing lance spatial udf vector)
@@ -100,4 +100,6 @@ if [[ "${fail}" -ne 0 ]]; then
 fi
 
 python3 "${SCRIPT_DIR}/check-native-includes.py" "${SRC_DIR}" --verify-component-baseline
+python3 "${SCRIPT_DIR}/check-runtime-command-symmetry.py"
+python3 "${SCRIPT_DIR}/check-jni-declaration-symmetry.py"
 echo "PASS: native layout and JNI boundary are conforming"

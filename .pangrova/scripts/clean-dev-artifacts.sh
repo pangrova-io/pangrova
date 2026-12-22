@@ -77,9 +77,9 @@ remove_build_outputs() {
   while IFS= read -r -d '' pom; do
     remove_path "${pom%/pom.xml}/target"
   done < <(find . -type d \( -name .git -o -name src -o -name target -o -name node_modules \) -prune \
-    -o -path './pangrova-worker-native' -prune -o -name pom.xml -type f -print0)
+    -o -path './pangrova-velox' -prune -o -name pom.xml -type f -print0)
   local build_directory
-  for build_directory in pangrova-worker-native/build pangrova-worker-native/build-*; do
+  for build_directory in pangrova-velox/build pangrova-velox/build-*; do
     [ -d "$build_directory" ] && remove_path "$build_directory"
   done
   return 0
@@ -104,8 +104,8 @@ done < <(find . -mindepth 2 -maxdepth 3 -path './pangrova-*' -type d -name targe
 
 if [ "$ALL" -eq 1 ]; then
   remove_build_outputs
-  remove_path pangrova-worker-native/deps-download
-  remove_path pangrova-worker-native/deps-install
+  remove_path pangrova-velox/deps-download
+  remove_path pangrova-velox/deps-install
   remove_path logs
   remove_path native-output
   remove_path native-lib

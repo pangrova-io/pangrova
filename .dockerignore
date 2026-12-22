@@ -19,9 +19,16 @@
 .secrets
 secrets
 **/target
+# Local output only; the old module is not a supported build entry point.
+pangrova-velox/build
+pangrova-velox/build-*
+pangrova-velox/deps-download
+pangrova-velox/deps-install
 pangrova-worker-native/build
-website/build
 pangrova-worker-native/build-*
+pangrova-worker-native/deps-download
+pangrova-worker-native/deps-install
+website/build
 deps-install
 native-output
 native-lib

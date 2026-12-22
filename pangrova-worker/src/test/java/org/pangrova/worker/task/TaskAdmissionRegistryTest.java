@@ -1,10 +1,11 @@
 package org.pangrova.worker.task;
 
+import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.worker.exception.TaskAdmissionException;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.SourcePreparationResult;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
@@ -31,6 +32,31 @@ class TaskAdmissionRegistryTest {
     private static final Clock NOW = Clock.fixed(Instant.ofEpochMilli(1000), ZoneOffset.UTC);
 
     @Test
+    void retainedFileTransferRequiresTheExactLiveNativeReservationBeforeHandoff() {
+        var clock = new AdmissionClock(1000);
+        var registry = new TaskAdmissionRegistry(3, clock);
+        var task = request("file-task", 2000);
+        var seal = sealRequest(task);
+        assertThatThrownBy(() -> registry.requireActiveRetainedFileCopy(seal))
+                .isInstanceOf(IllegalStateException.class);
+        var reservation = registry.reserve(task, "file-worker");
+        registry.requireActiveRetainedFileCopy(seal);
+        assertThatThrownBy(() -> registry.requireActiveRetainedFileCopy(
+                seal.toBuilder().setDeadlineEpochMs(2100).build())).isInstanceOf(TaskAdmissionException.class);
+        assertThat(registry.seal(seal, true).noOwnerExited()).isFalse();
+        assertThatThrownBy(() -> registry.requireActiveRetainedFileCopy(seal))
+                .isInstanceOf(IllegalStateException.class);
+        reservation.rejectedBeforeOwnership(new IllegalStateException("Provider joined after cancellation"));
+        assertThat(registry.seal(seal, true).noOwnerExited()).isTrue();
+
+        var second = request("second-file", 2000);
+        registry.reserve(second, "other-worker");
+        clock.time.set(2000);
+        assertThatThrownBy(() -> registry.requireActiveRetainedFileCopy(sealRequest(second)))
+                .isInstanceOf(TaskAdmissionException.class);
+    }
+
+    @Test
     void inFlightCountIncludesSetupAndTerminalCleanupAndExcludesReplays() {
         var registry = new TaskAdmissionRegistry(3, NOW);
         var task = request("task", 2000).toBuilder().setAttempt(TaskAttemptId.newBuilder().setTaskId("task")
@@ -55,6 +81,139 @@ class TaskAdmissionRegistryTest {
         registry.retainDrainReceipt("worker-task", receipt, 2000);
         assertThat(registry.inFlightTaskCount()).isZero();
         assertThat(registry.size()).isEqualTo(1);
+    }
+
+    @Test
+    void retainedStageFileExpiryAndSealCannotClaimExitWhileItsProviderIsOpen() {
+        var clock = new AdmissionClock(1000);
+        var registry = new TaskAdmissionRegistry(3, clock);
+        var attempt = TaskAttemptId.newBuilder().setTaskId("retained-stage-file").setQueryOrJobId("query")
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("process").setFencingToken(7));
+        var request = request("retained-stage-file", 2000).toBuilder().setAttempt(attempt).build();
+        var seal = sealRequest(request).toBuilder().setProtocol(CanonicalProtocolIdentity.current()).build();
+        var accepted = registry.reserveRetainedStageFileRead(seal);
+        assertThat(accepted.first()).isTrue();
+        assertThat(registry.reserveRetainedStageFileRead(seal).first()).isFalse();
+        assertThatThrownBy(() -> registry.reserveSourcePreparation(seal))
+                .isInstanceOf(TaskAdmissionException.class).hasMessageContaining("different execution owner kind");
+        accepted.admitted();
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThatThrownBy(accepted::checkCanPublish).isInstanceOf(TaskAdmissionException.class);
+        clock.time.set(3000);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThat(registry.inFlightTaskCount()).isOne();
+
+        var receipt = TaskReport.newBuilder().setAttempt(seal.getAttempt()).setState(TaskState.TASK_STATE_FINISHED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
+        registry.retainedStageFileReadJoined(seal, receipt);
+        registry.retainedStageFileReadJoined(seal, receipt);
+        assertThat(registry.inFlightTaskCount()).isZero();
+        assertThat(registry.seal(seal, true).exitReceipt(seal).orElseThrow().getExecutionDrainState())
+                .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+    }
+
+    @Test
+    void failedRetainedFileReadDrainsOnlyUnderItsOriginalSealAfterLocalJoin() {
+        var registry = new TaskAdmissionRegistry(3, NOW);
+        var attempt = TaskAttemptId.newBuilder().setTaskId("failed-retained-file").setQueryOrJobId("query")
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("process").setFencingToken(7));
+        var request = request("failed-retained-file", 2000).toBuilder().setAttempt(attempt).build();
+        var seal = sealRequest(request).toBuilder().setProtocol(CanonicalProtocolIdentity.current()).build();
+        registry.reserveRetainedStageFileRead(seal).admitted();
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThat(registry.inFlightTaskCount()).isOne();
+        var receipt = CanonicalTaskAdmissionSeals.closedWithoutOwner(seal);
+        registry.retainedStageFileReadJoined(seal, receipt);
+        registry.retainedStageFileReadJoined(seal, receipt);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).contains(receipt);
+        assertThat(registry.inFlightTaskCount()).isZero();
+    }
+
+    @Test
+    void recordedPlanningSealingWaitsForTheActualNativeOwner() {
+        var registry = new TaskAdmissionRegistry(3, NOW);
+        var run = java.util.UUID.randomUUID();
+        var locator = new org.pangrova.protocol.catalog.LanceRecordedPlanningCommand(1, run, "a".repeat(64));
+        var worker = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                java.util.UUID.randomUUID().toString(), java.util.UUID.randomUUID().toString());
+        var attempt = TaskAttemptId.newBuilder().setTaskId(locator.taskId()).setQueryOrJobId(run.toString())
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1).setWorkerExecutionIdentity(worker.toProto())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("instance").setFencingToken(1)).build();
+        var seal = locator.seal(attempt, 2000);
+        var admitted = registry.reserveRecordedLancePlanning(seal);
+        assertThat(registry.reserveRecordedLancePlanning(seal).first()).isFalse();
+        assertThatThrownBy(() -> registry.reserveSourcePreparation(seal))
+                .hasMessageContaining("different execution owner kind");
+        admitted.admitted();
+        var cancelled = new java.util.concurrent.atomic.AtomicInteger();
+        registry.bindRecordedPlanningCancellation(seal, cancelled::incrementAndGet);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThat(registry.cancelRecordedPlanning(seal)).isTrue();
+        assertThat(cancelled.get()).isEqualTo(1);
+        assertThat(registry.inFlightTaskCount()).isEqualTo(1);
+        assertThatThrownBy(() -> registry.recordedLancePlanningJoined(
+                seal, CanonicalTaskAdmissionSeals.closedWithoutOwner(seal)))
+                .hasMessageContaining("actual Native release evidence");
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        var released = TaskReport.newBuilder().setAttempt(seal.getAttempt()).setState(TaskState.TASK_STATE_FINISHED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        registry.recordedLancePlanningJoined(seal, released);
+        registry.recordedLancePlanningJoined(seal, released);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).contains(released);
+        assertThat(registry.cancelRecordedPlanning(seal)).isTrue();
+        assertThat(cancelled.get()).isEqualTo(1);
+        assertThat(registry.inFlightTaskCount()).isZero();
+    }
+
+    @Test
+    void originalFinalizationRemainsOwnedUntilItsOwnNativeRelease() {
+        var registry = new TaskAdmissionRegistry(3, NOW);
+        var run = java.util.UUID.randomUUID();
+        var role = org.pangrova.protocol.catalog.enums.LanceFinalizationRole.PRODUCER;
+        var command = new org.pangrova.protocol.catalog.LanceCompactionFinalCommand(1, role,
+                run, "a".repeat(64), "b".repeat(32), "c".repeat(64));
+        var execution = new org.pangrova.execution.api.ownership.ExecutionAnchor(run.toString(), "owner", "instance",
+                1, Instant.ofEpochMilli(1000), Instant.ofEpochMilli(3000));
+        var producer = finalizationTarget("producer");
+        var lease = new org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease(execution, 1, 2000, producer,
+                finalizationTarget("observer"), role, 4096, 4096);
+        var attempt = TaskAttemptId.newBuilder().setTaskId(command.taskId()).setQueryOrJobId(run.toString())
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setWorkerExecutionIdentity(producer.identity().toProto())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("instance").setFencingToken(1)).build();
+        var seal = command.seal(attempt, lease);
+        var kind = org.pangrova.worker.enums.TaskAdmissionOwnerKind.RECORDED_LANCE_FINALIZATION;
+        var owner = registry.reserveLanceMaintenance(seal, kind);
+        owner.admitted();
+        var cancelled = new java.util.concurrent.atomic.AtomicInteger();
+        registry.bindLanceMaintenanceCancellation(seal, kind, cancelled::incrementAndGet);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThat(registry.cancelLanceMaintenance(seal)).isTrue();
+        assertThat(cancelled.get()).isEqualTo(1);
+        assertThat(registry.inFlightTaskCount()).isEqualTo(1);
+        var released = TaskReport.newBuilder().setAttempt(seal.getAttempt()).setState(TaskState.TASK_STATE_FINISHED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        assertThatThrownBy(() -> registry.recordedLancePlanningJoined(seal, released))
+                .hasMessageContaining("no original joined owner");
+        registry.lanceMaintenanceJoined(seal, kind, released);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).contains(released);
+        assertThat(registry.inFlightTaskCount()).isZero();
+    }
+
+    private static org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target finalizationTarget(
+            String worker) {
+        return new org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target(worker,
+                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                        java.util.UUID.randomUUID().toString(), java.util.UUID.randomUUID().toString()));
     }
 
     @Test
@@ -468,7 +627,7 @@ class TaskAdmissionRegistryTest {
                 .setCanonicalRequestChecksum(org.pangrova.protocol.v2.Checksum.newBuilder()
                         .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(com.google.protobuf.ByteString.copyFrom(
-                                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.digest(request))))
+                                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.digest(request))))
                 .build();
     }
 

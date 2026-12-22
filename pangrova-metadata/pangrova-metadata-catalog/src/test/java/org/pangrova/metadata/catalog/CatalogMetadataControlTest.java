@@ -35,6 +35,7 @@ import org.pangrova.metadata.api.object.QualifiedTableRef;
 import org.pangrova.metadata.api.object.TableMetadata;
 import org.pangrova.metadata.schema.SchemaEvolutionValidator;
 import org.pangrova.connector.api.plugin.Connector;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -262,10 +263,10 @@ class CatalogMetadataControlTest {
         assertThat(service.resolveTable(session(), ref("orders")).versionToken())
                 .contains("uuid-orders:snapshot-1");
 
-        registry.tableControl().registrations().registerCreated("cat", "db", "orders", "alice",
-                Optional.of(new TableIdentity(
-                        "ICEBERG", "uuid-orders", "s3://bucket/db.orders", "schema")),
-                Optional.of(TableVersionToken.of("ICEBERG", "uuid-orders", "snapshot-2")));
+        connectorMetadata.setVersion("db.orders", "snapshot-2");
+        var observer = new org.pangrova.metadata.outbox.TableVersionObserver(
+                registry, dispatcher, java.time.Clock.systemUTC());
+        assertThat(observer.observeCatalog("cat").versionChanges()).isEqualTo(1);
 
         assertThat(service.resolveTable(session(), ref("orders")).versionToken())
                 .contains("uuid-orders:snapshot-2");
@@ -381,8 +382,7 @@ class CatalogMetadataControlTest {
     @Test
     void tagApiRejectsUntypedPiiAndUnavailableSchemaEvidence() {
         service.createTable(session(), ref("orders"), tableMetadata("orders"));
-        connectorMetadata.tables.put("db.orders", new ConnectorTableMetadata(
-                new SchemaTableName("db", "orders"), List.of("id"), Map.of()));
+        connectorMetadata.tables.put("db.orders", new ConnectorTableMetadata(new SchemaTableName("db", "orders"), List.of("id"), List.of(), Map.of()));
         assertThatThrownBy(() -> service.setTag(session(), ref("orders"), "id", "pii_type", "PII_EMAIL"))
                 .hasMessageContaining("declared type");
         connectorMetadata.schemaFingerprint = "";
@@ -464,7 +464,7 @@ class CatalogMetadataControlTest {
         private ConnectorSession lastSession;
 
         void create(SchemaTableName name, String uuid) {
-            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), Map.of()));
+            tables.put(key(name), new ConnectorTableMetadata(name, List.of("id"), List.of(), Map.of()));
             uuids.put(key(name), uuid);
         }
 
@@ -504,6 +504,20 @@ class CatalogMetadataControlTest {
         @Override
         public List<String> listSchemaNames(ConnectorSession session) {
             return List.of("db");
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            // This double models tables only: it has no schema registry that a creation could be observed in.
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
 
         @Override

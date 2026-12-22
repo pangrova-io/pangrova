@@ -133,7 +133,10 @@ final class MaterializationFreshnessFixture {
             String id = "freshness-" + UUID.randomUUID();
             lifetime = new TestConnectorQuery(id, user, original.tenantId(), properties);
             session = new QuerySession(id, properties, new UserIdentity(user, Set.of(), Map.of(), Instant.EPOCH),
-                    original.tenantId(), Optional.empty(), original.traceContext()).withQueryAuthority(lifetime.authority());
+                    original.tenantId(), Optional.empty(), original.traceContext(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withQueryAuthority(lifetime.authority());
             fixture.metadata().beginQuery(lifetime.metadataSession());
         }
 

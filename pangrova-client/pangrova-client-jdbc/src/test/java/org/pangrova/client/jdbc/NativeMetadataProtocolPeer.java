@@ -48,6 +48,7 @@ final class NativeMetadataProtocolPeer implements AutoCloseable {
     static final String TABLES = "SHOW TABLES IN \"lakehouse\".\"public\"";
     static final String EMPTY_TABLES = "SHOW TABLES IN \"lakehouse\".\"empty\"";
     static final String ORDERS = "DESCRIBE TABLE \"lakehouse\".\"public\".\"orders\"";
+    private final AtomicInteger pendingDrainPolls = new AtomicInteger();
     private final RootAllocator allocator = new RootAllocator(64L * 1024 * 1024);
     private final Map<String, SchemaRows> relations = new ConcurrentHashMap<>();
     private final Map<String, HttpFailure> failures = new ConcurrentHashMap<>();
@@ -88,6 +89,9 @@ final class NativeMetadataProtocolPeer implements AutoCloseable {
                         identity)));
                 http = https;
             }
+            http.createContext("/v1/server/info", exchange -> reply(exchange, 200, Map.of(
+                    "server_name", "Pangrova", "server_version", "7.23.4-SNAPSHOT",
+                    "api_version", 3, "min_api_version", 2)));
             http.createContext("/v1/health", exchange -> reply(exchange, 200, Map.of("status", "healthy")));
             http.createContext("/v1/query/submit", this::submit);
             http.createContext("/v1/query/", this::request);
@@ -122,6 +126,10 @@ final class NativeMetadataProtocolPeer implements AutoCloseable {
 
     void describe(String command, List<List<String>> rows) {
         relations.put(command, new SchemaRows(List.of("column_name", "data_type"), rows, false));
+    }
+
+    void delayPhysicalDrain(int polls) {
+        pendingDrainPolls.set(polls);
     }
 
     void failAfterRows(String command) {
@@ -190,7 +198,8 @@ final class NativeMetadataProtocolPeer implements AutoCloseable {
             return;
         }
         String parameters = exchange.getRequestURI().getRawQuery();
-        if (query.sent && parameters != null && parameters.contains("until=DRAINED")) {
+        if (query.sent && parameters != null && parameters.contains("until=DRAINED")
+                && pendingDrainPolls.getAndUpdate(remaining -> Math.max(0, remaining - 1)) == 0) {
             query.drained = true;
             active.compareAndSet(query, null);
         }

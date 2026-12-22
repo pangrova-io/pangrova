@@ -1,5 +1,11 @@
 package org.pangrova.common.enums;
 
+import java.util.Arrays;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
 /**
  * Categorized error codes for the Pangrova exception hierarchy.
  * Format: CATEGORY-NNNN.
@@ -139,6 +145,8 @@ public enum PangrovaErrorCode {
     CONNECTOR_PERMISSION_DENIED("CONNECTOR-0010", "Connector permission denied"),
     CONNECTOR_TRANSIENT_ERROR("CONNECTOR-0011", "Connector transient error, retry may succeed"),
     CONNECTOR_CONFIGURATION_ERROR("CONNECTOR-0012", "Connector configuration invalid"),
+    CONNECTOR_SCHEMA_ALREADY_EXISTS("CONNECTOR-0013", "Connector schema/database already exists"),
+    CONNECTOR_SCHEMA_NOT_EMPTY("CONNECTOR-0014", "Connector schema/database still owns tables"),
     CONNECTOR_SNAPSHOT_NOT_FOUND("CONNECTOR-0025", "Snapshot not found"),
     CONNECTOR_TAG_NOT_FOUND("CONNECTOR-0026", "Tag not found"),
     CONNECTOR_UNSUPPORTED_OPERATION("CONNECTOR-0027", "Connector unsupported operation"),
@@ -180,7 +188,6 @@ public enum PangrovaErrorCode {
     DML_SOURCE_TOO_LARGE("DML-0004", "MERGE source table exceeds row limit"),
 
     INDEX_BUILD_FAILED("INDEX-0001", "Index build failed"),
-    INDEX_EVAL_CIRCUIT_OPEN("INDEX-0002", "Index evaluation circuit breaker open"),
     INDEX_GC_CONFLICT("INDEX-0003", "Index GC conditional removal conflict"),
     INDEX_SERDE_VERSION_MISMATCH("INDEX-0004", "Index serde version mismatch"),
 
@@ -236,6 +243,8 @@ public enum PangrovaErrorCode {
     AI_EMBEDDING_MODEL_DROP_UNAVAILABLE(
             "AI-0007", "Embedding model drop requires durable dependency coordination"),
     AI_CONTROL_STORE_ERROR("AI-0008", "AI control-plane store persistence failure"),
+    AI_EMBEDDING_CATALOG_UNAVAILABLE(
+            "AI-0009", "Embedding model catalog is not configured on the Coordinator"),
     AI_EMBEDDING_PROVIDER_UNAVAILABLE("AI-3003", "Embedding provider unavailable"),
     AI_BRANCH_NOT_FOUND("AI-3008", "Branch does not exist"),
     AI_BRANCH_ALREADY_EXISTS("AI-3011", "Branch already exists"),
@@ -247,6 +256,28 @@ public enum PangrovaErrorCode {
     AI_MODEL_SERVICE_UNAVAILABLE("AI-3016", "Model service unavailable on data plane"),
     AI_INVOCATION_AUTHORIZATION_DENIED(
             "AI-3017", "AI invocation authorization denied"),
+
+    REST_BAD_REQUEST("REST-0001", "HTTP request is malformed or missing required fields"),
+    REST_AUTHENTICATION_REQUIRED("REST-0002", "Authentication is required to access this resource"),
+    REST_ACCESS_DENIED("REST-0003", "Access to the requested resource is denied"),
+    REST_NOT_FOUND("REST-0004", "Requested resource does not exist"),
+    REST_METHOD_NOT_ALLOWED("REST-0005", "HTTP method is not supported for this endpoint"),
+    REST_NOT_ACCEPTABLE("REST-0006", "Request media type is not acceptable"),
+    REST_PAYLOAD_TOO_LARGE("REST-0007", "Request payload exceeds the server limit"),
+    REST_UNSUPPORTED_MEDIA_TYPE("REST-0008", "Request media type is not supported"),
+    REST_RATE_LIMITED("REST-0009", "Request rate limit exceeded"),
+    REST_CONFLICT("REST-0010", "Request conflicts with the current server state"),
+    REST_INTERNAL_ERROR("REST-0011", "Internal server error"),
+    REST_API_VERSION_UNSUPPORTED("REST-0012", "API version is not supported"),
+    REST_SERVICE_UNAVAILABLE("REST-0013", "Service is temporarily unavailable"),
+
+    SESSION_REVISION_CONFLICT("SESSION-0001", "SQL session revision conflict"),
+    SESSION_MUTATION_CONFLICT("SESSION-0002", "SQL session mutation conflict"),
+    SESSION_REVISION_LIMIT("SESSION-0003", "SQL session revision limit exceeded"),
+    SESSION_OPEN_CONFLICT("SESSION-0004", "SQL session open conflict"),
+    SESSION_ACTIVE_QUOTA("SESSION-0005", "SQL session active quota exceeded"),
+    SESSION_RECEIPT_EXPIRED("SESSION-0006", "SQL session receipt has expired"),
+    SESSION_UNAVAILABLE("SESSION-0007", "SQL session does not exist or has expired"),
 
     TEST_REFERENCE_ENGINE_INIT_FAILED("TEST-0001", "Reference engine initialization failed"),
     TEST_RESULT_MISMATCH("TEST-0002", "Result mismatch detected"),
@@ -267,4 +298,107 @@ public enum PangrovaErrorCode {
     public String getDescription() {
         return description;
     }
+
+    /**
+     * The SQLSTATE family of this domain code.
+     *
+     * <p>The coordinator is the only component that knows what a code means, so the family is declared
+     * here rather than guessed by each client. A JDBC caller must not report a generic {@code HY000} for a
+     * syntax or privilege condition, because callers branch on the class to decide whether a retry could help.</p>
+     */
+    public String sqlState() {
+        return SQL_STATE_OVERRIDES.getOrDefault(name(), SQL_STATE_FAMILIES.getOrDefault(category(), SQL_STATE_GENERAL));
+    }
+
+    /** The {@code CATEGORY} part of the {@code CATEGORY-NNNN} wire value. */
+    public String category() {
+        int separator = code.indexOf('-');
+        return separator < 0 ? code : code.substring(0, separator);
+    }
+
+    /**
+     * Resolves a code reported by a server response, so a client can classify it without string matching.
+     *
+     * <p>The REST {@code error_code} field carries either the {@code CATEGORY-NNNN} value or the constant
+     * name depending on which layer reported the failure, so both spellings resolve to one entry.</p>
+     */
+    public static Optional<PangrovaErrorCode> find(String reported) {
+        if (reported == null) return Optional.empty();
+        PangrovaErrorCode byCode = BY_CODE.get(reported);
+        return Optional.ofNullable(byCode != null ? byCode : BY_NAME.get(reported));
+    }
+
+    private static final String SQL_STATE_GENERAL = "HY000";
+
+    /** Codes whose condition differs from the rest of their category, so the family is stated per code. */
+    private static final Map<String, String> SQL_STATE_OVERRIDES = Map.ofEntries(
+            Map.entry("AUTHENTICATION_FAILED", "28000"),
+            Map.entry("TOKEN_EXPIRED", "28000"),
+            Map.entry("SUBSTRAIT_UNSUPPORTED_PLAN_NODE", "0A000"),
+            Map.entry("PARSER_UNSUPPORTED_FEATURE", "0A000"),
+            Map.entry("REST_AUTHENTICATION_REQUIRED", "28000"),
+            Map.entry("REST_ACCESS_DENIED", "42501"),
+            Map.entry("REST_NOT_FOUND", "42P01"),
+            Map.entry("REST_METHOD_NOT_ALLOWED", "0A000"),
+            Map.entry("REST_NOT_ACCEPTABLE", "0A000"),
+            Map.entry("REST_PAYLOAD_TOO_LARGE", "54000"),
+            Map.entry("REST_UNSUPPORTED_MEDIA_TYPE", "0A000"),
+            Map.entry("REST_RATE_LIMITED", "53000"),
+            Map.entry("REST_CONFLICT", "40001"),
+            Map.entry("REST_INTERNAL_ERROR", "58030"),
+            Map.entry("REST_API_VERSION_UNSUPPORTED", "0A000"),
+            Map.entry("REST_SERVICE_UNAVAILABLE", "57P03"),
+            Map.entry("SESSION_UNAVAILABLE", "58030"),
+            Map.entry("SESSION_REVISION_LIMIT", "54000"),
+            Map.entry("SESSION_ACTIVE_QUOTA", "53000"),
+            Map.entry("SESSION_RECEIPT_EXPIRED", "25000"));
+
+    private static final Map<String, String> SQL_STATE_FAMILIES = Map.ofEntries(
+            Map.entry("PARSER", "42601"),
+            Map.entry("PLANNER", "42601"),
+            Map.entry("SUBSTRAIT", "42601"),
+            Map.entry("VALIDATION", "22023"),
+            Map.entry("DML", "42601"),
+            Map.entry("FUNCTION", "42883"),
+            Map.entry("STATS", "42704"),
+            Map.entry("METADATA", "42P01"),
+            Map.entry("TABLE", "42P01"),
+            Map.entry("SEMANTIC", "42P01"),
+            Map.entry("INDEX", "42703"),
+            Map.entry("SECURITY", "42501"),
+            Map.entry("TENANT", "42501"),
+            Map.entry("GOVERNANCE", "42501"),
+            Map.entry("THROTTLE", "53000"),
+            Map.entry("RESOURCE", "53000"),
+            Map.entry("CACHE", "53000"),
+            Map.entry("CONFIG", "58P01"),
+            Map.entry("CONNECTOR", "58P01"),
+            Map.entry("FILE", "58030"),
+            Map.entry("MATERIALIZATION", "58P01"),
+            Map.entry("MATVIEW", "58P01"),
+            Map.entry("DYNATBL", "58P01"),
+            Map.entry("STREAMING", "58P01"),
+            Map.entry("STREAM", "58P01"),
+            Map.entry("AI", "58P01"),
+            Map.entry("NATIVE", "58030"),
+            Map.entry("COORDINATOR", "58030"),
+            Map.entry("WORKER", "58030"),
+            Map.entry("CLUSTER", "58030"),
+            Map.entry("EXCHANGE", "58030"),
+            Map.entry("TRANSPORT", "08006"),
+            Map.entry("PROTOCOL", "08P01"),
+            Map.entry("REST", "22023"),
+            Map.entry("SESSION", "40001"),
+            Map.entry("SPI", "58P01"),
+            Map.entry("RUNTIME", SQL_STATE_GENERAL),
+            Map.entry("OPS", SQL_STATE_GENERAL),
+            Map.entry("OBS", SQL_STATE_GENERAL),
+            Map.entry("RESILIENCE", SQL_STATE_GENERAL),
+            Map.entry("TEST", SQL_STATE_GENERAL));
+
+    private static final Map<String, PangrovaErrorCode> BY_CODE = Arrays.stream(values())
+            .collect(Collectors.toUnmodifiableMap(PangrovaErrorCode::getCode, Function.identity()));
+
+    private static final Map<String, PangrovaErrorCode> BY_NAME = Arrays.stream(values())
+            .collect(Collectors.toUnmodifiableMap(Enum::name, Function.identity()));
 }

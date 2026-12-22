@@ -83,7 +83,7 @@ class PaimonOssSdkWireTest {
                 verified, wire.requests().size());
     }
 
-    private record OfficialOss(OssSdkWireFixture.Session fixture) implements PaimonSdkStorageProbe {
+    record OfficialOss(OssSdkWireFixture.Session fixture) implements PaimonSdkStorageProbe {
         @Override public StorageType storageType() { return StorageType.OSS; }
 
         @Override public ObjectStoreAccessorProvider provider() {

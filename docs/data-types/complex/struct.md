@@ -18,12 +18,18 @@ constructor form.
 
 ## Declaration
 
+A field name can contain punctuation, spaces, or a SQL keyword when quoted. A double quote inside a double-quoted name is written twice. Canonical STRUCT declarations quote each field name so nested declarations retain its exact spelling.
+
 ```sql
 CREATE TABLE contacts (
   id BIGINT,
   address STRUCT(street VARCHAR, city VARCHAR, zip VARCHAR)
 );
 ```
+
+Query output schemas preserve the field order and names of a projected struct,
+including inside arrays and maps. CTAS uses the same declaration when deriving
+the destination column type.
 
 ## Construction
 

@@ -19,6 +19,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PangrovaCoordinatorMainTest {
 
     @Test
+    void qualifiedLanceEmbeddingCannotReplaceANamedDeployment() {
+        var configuration = PangrovaConfiguration.fromYaml(Map.of(
+                "coordinator.compaction.deployment-provider", "iceberg-static"));
+        var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
+
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.qualifiedLanceBootstrap(
+                configuration, config, null, null))
+                .hasMessageContaining("cannot also configure a provider");
+    }
+
+    @Test
     void buildBootstrapConfig_defaultsDisableTenancyWithoutSecurity() {
         PangrovaConfiguration config = PangrovaConfiguration.fromYaml(Map.of());
         CoordinatorBootstrapConfig result = PangrovaCoordinatorMain.buildBootstrapConfig(config);
@@ -32,6 +43,19 @@ class PangrovaCoordinatorMainTest {
         assertThat(result.operationsEnabled()).isTrue();
         assertThat(result.observabilityEnabled()).isTrue();
         assertThat(result.securityEnabled()).isFalse();
+    }
+
+    @Test
+    void embeddingCatalogRequiresAnExplicitOptInAndDurableMetadata() {
+        assertThat(PangrovaCoordinatorMain.buildBootstrapConfig(
+                PangrovaConfiguration.fromYaml(Map.of())).embeddingEnabled()).isFalse();
+        var enabled = PangrovaCoordinatorMain.buildBootstrapConfig(
+                PangrovaConfiguration.fromYaml(Map.of("embedding.enabled", "true")));
+        assertThat(enabled.embeddingEnabled()).isTrue();
+        assertThat(enabled.indexingEnabled()).isFalse();
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.buildBootstrapConfig(
+                PangrovaConfiguration.fromYaml(Map.of("embedding.enabled", "true", "metadata.enabled", "false"))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("metadata.enabled");
     }
 
     @Test

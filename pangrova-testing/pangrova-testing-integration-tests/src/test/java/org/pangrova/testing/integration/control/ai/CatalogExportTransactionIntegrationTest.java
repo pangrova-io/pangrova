@@ -9,7 +9,7 @@ import org.pangrova.ai.control.feature.CatalogExportRequest;
 import org.pangrova.ai.control.exception.CatalogExportStorageException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.ai.control.feature.CatalogExportBuildStore;
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
@@ -59,7 +59,7 @@ class CatalogExportTransactionIntegrationTest extends org.pangrova.testing.testk
         dataSource = MigratedPostgres.create();
         GenerationAuthorityFixtures.provision(dataSource, TENANT, PRINCIPAL, SCOPE);
         builds = ModelAuthorityFixtures.artifacts().builds(dataSource);
-        store = AiInfrastructureStores.jdbc(dataSource, builds).catalogExports();
+        store = DataCatalogStores.jdbc(dataSource, builds).catalogExports();
     }
 
     @Test
@@ -158,7 +158,7 @@ class CatalogExportTransactionIntegrationTest extends org.pangrova.testing.testk
         };
         var guardedBuilds = new PostgresGenerationJobStore(dataSource, authority, PostgresGenerationStores.executionFence(),
                 PostgresGenerationStores.publicationCandidates());
-        var guarded = AiInfrastructureStores.jdbc(dataSource, guardedBuilds).catalogExports();
+        var guarded = DataCatalogStores.jdbc(dataSource, guardedBuilds).catalogExports();
         var job = job("authority-transaction");
         var request = request(job, CatalogExportKind.FEATURE_VIEW, PRINCIPAL);
         var spec = spec(job, TENANT, PRINCIPAL);

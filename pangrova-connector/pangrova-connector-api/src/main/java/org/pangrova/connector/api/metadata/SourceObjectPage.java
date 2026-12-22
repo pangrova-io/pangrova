@@ -49,11 +49,11 @@ public record SourceObjectPage(int index, String afterPath, List<ObjectReference
 
         private static void requireWinnerChecksum(String relativePath, long sizeBytes, String s3VersionId,
                 String winnerChecksumSha256) {
-            if (winnerChecksumSha256 == null || (!winnerChecksumSha256.isEmpty()
-                    && (s3VersionId.isEmpty() || !Sha256Digests.isSha256Hex(winnerChecksumSha256)
-                        || sizeBytes <= 0 || sizeBytes > 64L * 1024 * 1024
-                        || !relativePath.endsWith("/transaction-" + winnerChecksumSha256 + ".pb")))) {
+            if (winnerChecksumSha256 == null || (!winnerChecksumSha256.isEmpty() && s3VersionId.isEmpty())) {
                 throw new IllegalArgumentException("Invalid versioned winner byte checksum");
+            }
+            if (!winnerChecksumSha256.isEmpty()) {
+                SourceWinnerReceipt.requireContent(relativePath, sizeBytes, winnerChecksumSha256);
             }
         }
     }

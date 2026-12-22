@@ -237,8 +237,20 @@ class PaimonReadSelectionIntegrationTest {
                         narrowedHandle.snapshotId(), ((org.pangrova.connector.paimon.handle.PaimonTableHandle)
                                 currentSelector).rowTypeJson(), narrowedHandle.primaryKeys(),
                         narrowedHandle.partitionKeys(), narrowedHandle.properties(), narrowedHandle.pushedLimit(),
-                        narrowedHandle.incrementalRange());
+                        narrowedHandle.incrementalRange(), narrowedHandle.retainedTag());
                 assertThatThrownBy(() -> metadata.bindRead(actor, forged)).hasMessageContaining("first-access binding");
+                var altered = new java.util.HashMap<>(narrowedHandle.properties());
+                altered.put(org.pangrova.connector.paimon.handle.PaimonTableHandle.SOURCE_IDENTITY_PROPERTY,
+                        "a".repeat(64));
+                var foreign = new org.pangrova.connector.paimon.handle.PaimonTableHandle(
+                        narrowedHandle.schemaName(), narrowedHandle.tableName(), narrowedHandle.tableLocation(),
+                        narrowedHandle.tableUuid(), narrowedHandle.schemaFingerprint(),
+                        narrowedHandle.snapshotId(), narrowedHandle.rowTypeJson(), narrowedHandle.primaryKeys(),
+                        narrowedHandle.partitionKeys(), altered, narrowedHandle.pushedLimit(),
+                        narrowedHandle.incrementalRange(), narrowedHandle.retainedTag());
+                assertThatThrownBy(() -> metadata.bindRead(actor, foreign)).hasMessageContaining("first-access binding");
+                assertThat(metadata.bindRead(actor, currentSelector.withTimeTravelSnapshot(versionToken)))
+                        .isSameAs(original);
             } finally {
                 query.seal();
                 query.authority().cleanupMetadata().requireSuccess();
@@ -329,7 +341,7 @@ class PaimonReadSelectionIntegrationTest {
         var query = new TestConnectorQuery("read", "reader", "tenant", Map.of());
         var session = query.session("bound", "db");
         registry.beginQuery(query.authority());
-        var manager = new PaimonSplitManager(catalog, registry);
+        var manager = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
         List<org.pangrova.protocol.v2.DataSplit> result = new ArrayList<>();
         try {
             var source = manager.getBoundSplits(ConnectorTransactionHandle.empty(), session, metadata, binding,

@@ -17,6 +17,8 @@ import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTra
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationStageExecutionStore;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
+import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal;
+import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationMultipartJournal;
 import org.pangrova.persistence.generation.api.exchange.GenerationStageExchangeStore;
 import org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore;
 import org.pangrova.persistence.generation.postgresql.publication.JdbcIndexGenerationPublicationStore;
@@ -61,6 +63,10 @@ public final class PostgresGenerationStores {
 
     public GenerationStageExecutionStore stages(DataSource dataSource) {
         return new PostgresGenerationStageExecutionStore(dataSource, authority, EXECUTION_FENCE);
+    }
+
+    public GenerationMultipartJournal multipart(DataSource dataSource) {
+        return new PostgresGenerationMultipartJournal(dataSource, authority, EXECUTION_FENCE);
     }
 
     public GenerationStageExchangeStore exchanges(DataSource dataSource) {

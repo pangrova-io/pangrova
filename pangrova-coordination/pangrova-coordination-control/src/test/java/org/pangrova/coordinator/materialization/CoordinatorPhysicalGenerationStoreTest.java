@@ -12,7 +12,15 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.pangrova.materialization.api.domain.AttemptId;
+import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.GenerationId;
+import org.pangrova.materialization.api.domain.IncarnationId;
 import org.pangrova.materialization.api.domain.InternalNamespace;
+import org.pangrova.materialization.api.domain.SourceVector;
+import org.pangrova.materialization.api.enums.RefreshKind;
+import org.pangrova.materialization.api.exception.MaterializationException;
+import org.pangrova.connector.api.materialization.CommitEvidence;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.QualifiedName;
@@ -30,6 +38,7 @@ import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -68,6 +77,36 @@ class CoordinatorPhysicalGenerationStoreTest {
 
         assertThat(metadata.dropped).isEqualTo(List.of(
                 TABLE.schema() + "." + TABLE.table()));
+    }
+
+    @Test
+    void generationCannotFallBackToNameOnlyWhenEvidenceAuthorityIsUnavailable() {
+        var metadata = new FakeMetadata();
+        metadata.present = true;
+        var store = store(metadata);
+        var now = java.time.Instant.now();
+        var candidate = Generation.candidate(GenerationId.random(), OBJECT, IncarnationId.random(), 1,
+                AttemptId.random(), Optional.empty(), TABLE, RefreshKind.FULL, new SourceVector(Map.of(), 1), now);
+        var committed = candidate.commit(new CommitEvidence("iceberg", "a".repeat(64), "b".repeat(64),
+                "native-commit-v1", now), now);
+        for (var generation : List.of(candidate, committed, committed.publish(now).retire())) {
+            assertThatThrownBy(() -> store.drop(generation)).isInstanceOf(MaterializationException.class)
+                    .hasMessageContaining("commit authority");
+        }
+        assertThat(metadata.lookups).isEmpty();
+        assertThat(metadata.dropped).isEmpty();
+    }
+
+    @Test
+    void automaticDropWithoutCaptureStillRequiresMetadataOptIn() {
+        var metadata = new FakeMetadata();
+        metadata.present = true;
+        metadata.automaticRetirement = false;
+        assertThatThrownBy(() -> store(metadata).drop(OBJECT, TABLE))
+                .isInstanceOf(org.pangrova.materialization.api.exception.MaterializationException.class)
+                .hasMessageContaining("does not support automatic materialization physical retirement");
+        assertThat(metadata.lookups).isEmpty();
+        assertThat(metadata.dropped).isEmpty();
     }
 
     @Test
@@ -119,6 +158,12 @@ class CoordinatorPhysicalGenerationStoreTest {
     }
 
     private static final class FakeMetadata implements ConnectorMetadata {
+        private boolean automaticRetirement = true;
+
+        @Override public boolean supportsAutomaticMaterializationRetirement() {
+            return automaticRetirement;
+        }
+
         private boolean present;
         private final List<String> lookups = new java.util.ArrayList<>();
         private final List<String> dropped = new java.util.ArrayList<>();
@@ -159,6 +204,18 @@ class CoordinatorPhysicalGenerationStoreTest {
         public List<SchemaTableName> listTables(ConnectorSession session,
                 Optional<String> schemaName) {
             return List.of();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName,
+                Map<String, String> properties) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session,
+                String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
 
         @Override

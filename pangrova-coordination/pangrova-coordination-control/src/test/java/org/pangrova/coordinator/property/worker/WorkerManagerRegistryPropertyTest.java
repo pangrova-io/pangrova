@@ -73,17 +73,8 @@ class WorkerManagerRegistryPropertyTest {
                         .map(s -> "/data/" + s).list().ofMinSize(0).ofMaxSize(2)
         ).as(MetricsPart::new);
 
-        return Combinators.combine(identity, metrics).as((id, m) -> new WorkerInfo(
-                id.workerId(), id.host(), id.httpPort(), id.transportPort(),
-                0,
-                id.healthState(), id.memoryPressure(),
-                id.cpuUtilization(), id.inFlightTaskCount(),
-                m.availableMemoryBytes(), m.lastHeartbeat(),
-                m.performanceScore(), m.resourcePoolId(),
-                2, m.rackId(), m.dataLocality(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder
-                        .canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id.workerId())));
+        return Combinators.combine(identity, metrics).as((id, m) -> new WorkerInfo(id.workerId(), id.host(), id.httpPort(), id.transportPort(), 0, id.healthState(), id.memoryPressure(), id.cpuUtilization(), id.inFlightTaskCount(), m.availableMemoryBytes(), m.lastHeartbeat(), m.performanceScore(), m.resourcePoolId(), 2, m.rackId(), m.dataLocality(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder
+                        .canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(id.workerId())));
     }
 
     @Provide
@@ -181,17 +172,7 @@ class WorkerManagerRegistryPropertyTest {
         int workerCount = 5;
         for (int i = 0; i < workerCount; i++) {
             String uniqueId = template.workerId() + "-" + i;
-            WorkerInfo worker = new WorkerInfo(
-                    uniqueId, template.host(), template.httpPort(), template.transportPort(),
-                    0,
-                    HealthState.ACTIVE, template.memoryPressure(),
-                    template.cpuUtilization(), template.inFlightTaskCount(),
-                    template.availableMemoryBytes(), Instant.now(),
-                    template.performanceScore(), null,
-                    template.protocolVersion(), template.rackId(),
-                    template.dataLocality(), null,
-                    template.capabilityInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(uniqueId));
+            WorkerInfo worker = new WorkerInfo(uniqueId, template.host(), template.httpPort(), template.transportPort(), 0, HealthState.ACTIVE, template.memoryPressure(), template.cpuUtilization(), template.inFlightTaskCount(), template.availableMemoryBytes(), Instant.now(), template.performanceScore(), null, template.protocolVersion(), template.rackId(), template.dataLocality(), null, template.capabilityInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity(uniqueId));
             manager.registerWorker(worker);
             registeredIds.add(uniqueId);
         }

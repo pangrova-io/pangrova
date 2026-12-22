@@ -83,8 +83,8 @@ class PaimonWritePathIntegrationTest {
         org.pangrova.connector.paimon.PaimonSplitRegistry registry = new org.pangrova.connector.paimon.PaimonSplitRegistry();
         metadata = new PaimonMetadata(catalog, CATALOG_NAME, registry);
         metadata.beginQuery(QUERY.authority());
-        splitManager = new PaimonSplitManager(catalog, registry);
-        pageSinkProvider = new PaimonPageSinkProvider(catalog);
+        splitManager = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
+        pageSinkProvider = new PaimonPageSinkProvider(catalog, warehouse.resolve("io").toString());
         pageSourceProvider = new PaimonPageSourceProvider(registry);
     }
 

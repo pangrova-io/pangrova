@@ -20,6 +20,7 @@ import org.pangrova.query.api.session.QuerySession;
 import java.util.Optional;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
@@ -40,6 +41,9 @@ final class QueryJournalLifecycle
         this.audit = audit;
     }
     QueryStateJournal journal() { return journal; }
+    @Override public boolean reserveCoordinatorStatement(ExecutionAnchor anchor) {
+        return journal.reserveCoordinatorStatement(anchor);
+    }
     @Override public void setOwner(String owner) { coordinatorId = owner; }
     @Override public Optional<Predicate<ExecutionAnchor>> durableRetirement() {
         return journal.durableRetirement();
@@ -69,34 +73,66 @@ final class QueryJournalLifecycle
     @Override
     public void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,
             ExecutionAnchor anchor) {
+        queued(queryId, sql, session, state, anchor, null);
+    }
+
+    @Override
+    public void queuedScheduledQuality(String queryId, String sql, QuerySession session, QueryStateMachine state,
+            ExecutionAnchor anchor, ScheduledQualityTerm term) {
+        java.util.Objects.requireNonNull(term, "term");
+        java.util.Objects.requireNonNull(anchor, "anchor");
+        queued(queryId, sql, session, state, anchor, term);
+    }
+
+    private void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,
+            ExecutionAnchor anchor, ScheduledQualityTerm term) {
         QueryStateEvent fact = state.journalEvent(QueryState.QUEUED,
                 () -> new QueryStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(
                         System.currentTimeMillis(), coordinatorId), queryId, sql,
                         org.pangrova.query.api.session.JournalSessionPayload.encode(session),
                         QueryState.QUEUED.name(), state.lineageStart()));
         record(state, () -> {
-            if (anchor == null) journal.appendQueryEventSync(fact);
-            else journal.appendFencedAdmissionSync(fact, anchor);
+            if (term != null) {
+                journal.appendMaintenanceFencedAdmissionSync(fact, anchor,
+                        new QueryStateJournal.MaintenanceAdmissionTerm(term.holder(), term.epoch()));
+            } else if (anchor == null) {
+                journal.appendQueryEventSync(fact);
+            } else {
+                journal.appendFencedAdmissionSync(fact, anchor);
+            }
         });
     }
 
     @Override
     public QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
             QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+        return accept(queryId, sql, session, state, request, retentionMs, anchor, false);
+    }
+
+    @Override
+    public QueryAcceptanceAdmission acceptRecoverableRead(String queryId, String sql, QuerySession session,
+            QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor) {
+        return accept(queryId, sql, session, state, request, retentionMs, anchor, true);
+    }
+
+    private QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,
+            QueryStateMachine state, QueryAcceptanceRequest request, long retentionMs, ExecutionAnchor anchor,
+            boolean qualified) {
         var acceptance = QueryAcceptance.pending(request, queryId, retentionMs);
         QueryStateEvent fact = state.journalEvent(QueryState.QUEUED,
                 () -> new QueryStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(
                         System.currentTimeMillis(), coordinatorId), queryId, sql,
                         org.pangrova.query.api.session.JournalSessionPayload.encode(session),
                         QueryState.QUEUED.name(), state.lineageStart(), acceptance));
+        boolean resumable = qualified && request.explicitKey() && session.sqlSessionAdmission().isEmpty();
         try {
             var admission = anchor == null
                     ? journal.acceptQuerySync(fact) : journal.acceptFencedQuerySync(fact, anchor);
-            if (admission.newExecution()) state.retainJournalOwnership();
+            retainAccepted(fact, state, anchor, admission, resumable);
             return admission;
         } catch (JournalWriteException failure) {
             if (failure.admissionOutcome() == JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED) {
-                if (anchor != null) return reconcileFencedAdmission(fact, anchor, state, failure);
+                if (anchor != null) return reconcileFencedAdmission(fact, anchor, state, failure, resumable);
                 Optional<QueryAcceptance> existing;
                 try {
                     existing = journal.findAcceptance(request.principal(), request.idempotencyKeyDigest());
@@ -121,10 +157,10 @@ final class QueryJournalLifecycle
     }
 
     private QueryAcceptanceAdmission reconcileFencedAdmission(QueryStateEvent fact, ExecutionAnchor anchor,
-            QueryStateMachine state, JournalWriteException original) {
+            QueryStateMachine state, JournalWriteException original, boolean resumable) {
         try {
             var admission = journal.acceptFencedQuerySync(fact, anchor);
-            if (admission.newExecution()) state.retainJournalOwnership();
+            retainAccepted(fact, state, anchor, admission, resumable);
             return admission;
         } catch (JournalWriteException reconciled) {
             if (reconciled != original) reconciled.addSuppressed(original);
@@ -133,6 +169,19 @@ final class QueryJournalLifecycle
                 state.retainJournalOwnership();
             }
             throw reconciled;
+        }
+    }
+
+    private void retainAccepted(QueryStateEvent fact, QueryStateMachine state, ExecutionAnchor anchor,
+            QueryAcceptanceAdmission admission, boolean resumable) {
+        if (!admission.newExecution()) return;
+        state.retainJournalOwnership();
+        if (resumable && anchor != null && journal instanceof LiveReadCheckpointJournal checkpoints) {
+            var eventId = fact.context().eventId();
+            state.bindLiveReadCheckpointPermit(new QueryStateMachine.LiveReadCheckpointPermit(eventId,
+                    bytes -> checkpoints.freezeLiveReadCheckpoint(anchor, eventId, bytes),
+                    (stage, epoch, registration, publication) -> checkpoints.recordOriginalShuffle(
+                            anchor, eventId, stage, epoch, registration, publication)));
         }
     }
 

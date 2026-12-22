@@ -18,30 +18,29 @@ class MetadataSchemaInitializerTest extends ContainerTestBase {
 
     @Test
     void bothInitializationEntriesApplyProductionMigrationsIdempotently() throws Exception {
-        String schema = "e2e_migration_" + UUID.randomUUID().toString().replace("-", "");
+        String database = "e2e_migration_" + UUID.randomUUID().toString().replace("-", "");
         var postgres = SharedTestContainers.POSTGRES;
         assertThat(postgres).isNotNull();
         DataSource admin = MetadataSchemaInitializer.createDataSource(
                 postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
         try (Connection connection = admin.getConnection();
              Statement statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
+            statement.execute("CREATE DATABASE " + database);
         }
         try {
             String jdbcUrl = postgres.getJdbcUrl()
-                    + (postgres.getJdbcUrl().contains("?") ? "&" : "?")
-                    + "currentSchema=" + schema;
+                    .replaceFirst("/[^/?]+(?=\\?|$)", "/" + database);
             DataSource migrated = MetadataSchemaInitializer.createDataSource(
                     jdbcUrl, postgres.getUsername(), postgres.getPassword());
 
             MetadataSchemaInitializer.createStateStoreTables(migrated);
             long applied = successfulMigrationCount(migrated);
             assertThat(applied).isGreaterThan(0);
-            assertThat(hasColumn(migrated, schema, "catalog_definitions", "incarnation_id")).isTrue();
-            assertThat(hasColumn(migrated, schema, "catalog_definitions", "revision")).isTrue();
-            assertThat(hasTable(migrated, schema, "catalog_descriptor_revisions")).isTrue();
-            assertThat(hasTable(migrated, schema, "query_state_journal")).isTrue();
-            assertThat(hasTable(migrated, schema, "worker_registry")).isTrue();
+            assertThat(hasColumn(migrated, "public", "catalog_definitions", "incarnation_id")).isTrue();
+            assertThat(hasColumn(migrated, "public", "catalog_definitions", "revision")).isTrue();
+            assertThat(hasTable(migrated, "public", "catalog_descriptor_revisions")).isTrue();
+            assertThat(hasTable(migrated, "public", "query_state_journal")).isTrue();
+            assertThat(hasTable(migrated, "public", "worker_registry")).isTrue();
 
             MetadataSchemaInitializer.createSchema(migrated);
             MetadataSchemaInitializer.createStateStoreTables(migrated);
@@ -49,7 +48,7 @@ class MetadataSchemaInitializerTest extends ContainerTestBase {
         } finally {
             try (Connection connection = admin.getConnection();
                  Statement statement = connection.createStatement()) {
-                statement.execute("DROP SCHEMA " + schema + " CASCADE");
+                statement.execute("DROP DATABASE " + database + " WITH (FORCE)");
             }
         }
     }

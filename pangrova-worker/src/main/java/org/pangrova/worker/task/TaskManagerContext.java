@@ -1,6 +1,5 @@
 package org.pangrova.worker.task;
 
-import org.pangrova.worker.task.report.TaskStatusReporter;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 

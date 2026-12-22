@@ -22,6 +22,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.coordinator.file.importing.StageDisplacedObjectRetirement;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
@@ -30,7 +31,7 @@ import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.oss.blob.OssBlobStorageFactory;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceResponse;
@@ -144,7 +145,7 @@ class StageExactJoinedTaskIntegrationTest {
             var incoming = http.location("incoming");
             var destination = exactDestination(http.location("incoming").profile().endpoint());
             var accessor = uploader.accessor(incoming.profile());
-            String name = "media/source file.bin";
+            String name = "media/source-file.bin";
             var revision = accessor.putReservedRevision(incoming, name, new ByteArrayInputStream(bytes),
                     bytes.length, null);
             accessor.putReservedRevision(incoming, name, new ByteArrayInputStream(new byte[bytes.length]),
@@ -154,11 +155,19 @@ class StageExactJoinedTaskIntegrationTest {
             var content = new BlobObjectId(Sha256Digests.sha256Hex("tenant"), Sha256Digests.sha256Hex(bytes),
                     bytes.length);
             UUID priorWinner = null;
+            StageOriginalLateReceiptIntegrationTest.Attempt latest = null;
             for (int index = 0; index < jobs; index++) {
-                var issued = qualifyReader && bytes.length > 0
-                        ? prepareOtherSource(db, http, incoming, destination, source, content, accessor)
-                        : StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
-                                incoming.profile().name(), source, content, 120_000, false);
+                StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued;
+                if (qualifyReader && bytes.length > 0) {
+                    issued = prepareOtherSource(db, http, incoming, destination, source, content, accessor);
+                } else if (upgradePending && index == 0) {
+                    var opened = StageOriginalLateReceiptIntegrationTest.openManifest(db, destination,
+                            incoming.profile().name(), List.of(source));
+                    issued = StageOriginalLateReceiptIntegrationTest.issuePredecessorSource(db, opened, source, content);
+                } else {
+                    issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
+                            incoming.profile().name(), source, content, 120_000, false);
+                }
                 if (cancelFirst) {
                     assertCancelled(db, http, incoming, issued);
                     // Reopen the same immutable source after the real unsuccessful Worker has joined.
@@ -166,6 +175,7 @@ class StageExactJoinedTaskIntegrationTest {
                     issued = StageOriginalLateReceiptIntegrationTest.issueExistingSource(db, old.store(), old.jobs(),
                             old.manifest(), old.owner(), source, content, 120_000, false);
                 }
+                latest = issued.attempt();
                 UUID winner = runIssued(directory, db, http, incoming, issued, content, priorWinner,
                         upgradePending && index == 0, qualifyReader, observed);
                 if (priorWinner != null) assertThat(winner).isEqualTo(priorWinner);
@@ -173,6 +183,17 @@ class StageExactJoinedTaskIntegrationTest {
             }
             assertThat(http.writes()).isEqualTo(expectedWrites(bytes.length, jobs, qualifyReader));
             assertThat(http.multipartCompletions()).isEqualTo(bytes.length > PART_BYTES ? jobs : 0);
+            if (jobs == 2 && bytes.length < PART_BYTES && !qualifyReader) {
+                try (var connection = db.getConnection()) {
+                    var bound = java.util.Objects.requireNonNull(latest);
+                    var managed = uploader.accessor(destination.profile());
+                    var retirement = new StageDisplacedObjectRetirement(bound.store(),
+                            installed -> assertThat(installed).isEqualTo(destination));
+                    StageDisplacedEvidenceAssertions.verifyProviderRetirement(connection, managed, destination,
+                            priorWinner, candidate -> retirement.reclaim(bound.manifest(), candidate, USER,
+                                    bound.owner(), destination, managed).orElseThrow());
+                }
+            }
         }
     }
 
@@ -199,17 +220,21 @@ class StageExactJoinedTaskIntegrationTest {
             StageImportManifest.Source selected, BlobObjectId selectedContent,
             org.pangrova.filesystem.api.object.ObjectStoreAccessor accessor) throws Exception {
         byte[] bytes = {87, 12, 34};
-        String path = "media/auxiliary file.bin";
+        int requests = http.requestCount();
+        assertThatThrownBy(() -> accessor.putReservedRevision(incoming, "media/auxiliary file.bin",
+                new ByteArrayInputStream(bytes), bytes.length, null))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("canonical object key");
+        assertThat(http.requestCount()).isEqualTo(requests);
+        String path = "media/auxiliary-file.bin";
         var original = accessor.putReservedRevision(incoming, path, new ByteArrayInputStream(bytes), bytes.length, null);
         var auxiliary = new StageImportManifest.Source(path, original.versionId(),
                 accessor.statRevision(incoming, original).etag(), bytes.length);
         var content = new BlobObjectId(selectedContent.tenantScope(), Sha256Digests.sha256Hex(bytes), bytes.length);
-        var issued = StageOriginalLateReceiptIntegrationTest.openIssuedSources(db, destination,
-                incoming.profile().name(), List.of(selected, auxiliary), auxiliary, content, 120_000);
+        var opened = StageOriginalLateReceiptIntegrationTest.openManifest(db, destination,
+                incoming.profile().name(), List.of(selected, auxiliary));
+        var issued = StageOriginalLateReceiptIntegrationTest.issuePredecessorSource(db, opened, auxiliary, content);
         runIssued(directory, db, http, incoming, issued, content, null, false, false, null);
-        var prior = issued.attempt();
-        return StageOriginalLateReceiptIntegrationTest.issueExistingSource(db, prior.store(), prior.jobs(),
-                prior.manifest(), prior.owner(), selected, selectedContent, 120_000, false);
+        return StageOriginalLateReceiptIntegrationTest.issuePredecessorSource(db, opened, selected, selectedContent);
     }
 
     private void assertCancelled(DataSource db, StageExactOssFixture http, ObjectLocation incoming,
@@ -483,6 +508,23 @@ class StageExactJoinedTaskIntegrationTest {
                 else {
                     assertThat(candidate).isNotEqualTo(winner);
                     assertThat(winner).isEqualTo(priorWinner);
+                    if (content.size() < PART_BYTES) {
+                        var found = attempt.store().inspectDisplacedVersion(attempt.manifest().importId(),
+                                attempt.manifest().sha256(), candidate, USER, attempt.owner()).orElseThrow();
+                        assertThat(found.candidate()).isEqualTo(candidate);
+                        assertThat(found.retainedWinner()).isEqualTo(winner);
+                        assertThat(found.revision().objectKey()).isNotEqualTo(selected.revision().objectKey());
+                        assertThat(found.contentSha256()).isEqualTo(content.checksum());
+                        assertThat(attempt.store().inspectDisplacedVersion(attempt.manifest().importId(),
+                                attempt.manifest().sha256(), winner, USER, attempt.owner())).isEmpty();
+                        var owner = attempt.owner();
+                        var predecessor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                                owner.executionId(), owner.ownerId(), owner.ownerIncarnation() + "-old",
+                                owner.fencingToken(), owner.acquiredAt(), owner.expiresAt());
+                        assertThatThrownBy(() -> attempt.store().inspectDisplacedVersion(
+                                attempt.manifest().importId(), attempt.manifest().sha256(), candidate,
+                                USER, predecessor)).isInstanceOf(ExecutionOwnerLostException.class);
+                    }
                 }
                 assertThat(rows.next()).isFalse();
                 return winner;

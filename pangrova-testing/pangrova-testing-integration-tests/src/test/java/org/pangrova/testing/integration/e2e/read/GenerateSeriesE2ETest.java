@@ -47,6 +47,15 @@ class GenerateSeriesE2ETest extends SqlE2ETestBase {
     class OutputCorrectness {
 
         @Test
+        void lateralSeriesPreservesInputAndResumesAfterEmptyRows() {
+            var rows = sqlRunner.execute("SELECT r.lo, s.n FROM (VALUES (1,3,1), (4,2,1), (8,9,1), (12,9,-2)) "
+                    + "AS r(lo,hi,inc) CROSS JOIN LATERAL TABLE(GENERATE_SERIES(r.lo,r.hi,r.inc)) AS s(n) "
+                    + "ORDER BY r.lo, s.n");
+            assertThat(rows.stream().map(row -> row.getRaw("lo") + "/" + row.getRaw("n")))
+                    .containsExactly("1/1", "1/2", "1/3", "8/8", "8/9", "12/10", "12/12");
+        }
+
+        @Test
         @DisplayName("Direct descending series uses an explicit negative step")
         void directSeriesWithStep() {
             List<TypedRow> rows = sqlRunner.execute(

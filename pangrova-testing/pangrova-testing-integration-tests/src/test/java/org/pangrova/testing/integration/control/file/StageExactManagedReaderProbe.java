@@ -61,6 +61,8 @@ final class StageExactManagedReaderProbe {
                         if (cancelled.get()) throw new IllegalStateException("Private consumer cancelled");
                     });
             verifyCancelledTransfer(cancelledReader, cancelled, charged, http);
+            verifyAuthorityLostDuringBudgetAdmission(reference, keys, current, destination, accessor,
+                    checkpoint, http);
         }
         return new Observation(reader, reopen, readBytes, reauthorizations.get(), http, http.requestCount());
     }
@@ -84,8 +86,29 @@ final class StageExactManagedReaderProbe {
         if (remaining > 0) ranges += Math.toIntExact(1 + (remaining - 1) / window);
         assertThat(java.util.HexFormat.of().formatHex(digest.digest())).isEqualTo(content.checksum());
         assertThat(readBytes).hasValue(content.size());
-        assertThat(reauthorizations).hasValue(2 + 2 * ranges + 1); // final sink authority
+        assertThat(reauthorizations).hasValue(2 + 3 * ranges + 1); // final sink authority
         assertThat(http.managedReads()).isEqualTo(before + 1 + ranges);
+    }
+
+    private static void verifyAuthorityLostDuringBudgetAdmission(ExactManagedFileReference reference,
+            ManagedFileCapabilityKeyring keys, Supplier<ManagedFileRevision> current, ObjectLocation destination,
+            ObjectStoreAccessor accessor, Runnable checkpoint, StageExactOssFixture http) {
+        var active = new AtomicBoolean(true);
+        var reserved = new AtomicLong();
+        var reader = ExactManagedFileReader.open(reference, keys, () -> {
+            if (!active.get()) throw new IllegalStateException("Original read owner retired");
+            return current.get();
+        }, destination, accessor, bytes -> {
+            reserved.addAndGet(bytes);
+            active.set(false);
+        }, checkpoint);
+        int before = http.managedReads();
+        var output = ByteBuffer.allocate(1);
+        assertThatThrownBy(() -> reader.readAt(0, 1, output))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Original read owner retired");
+        assertThat(reserved).hasValue(1);
+        assertThat(output.position()).isZero();
+        assertThat(http.managedReads()).isEqualTo(before);
     }
 
     private static void verifyCancelledTransfer(ExactManagedFileReader reader, AtomicBoolean cancelled,

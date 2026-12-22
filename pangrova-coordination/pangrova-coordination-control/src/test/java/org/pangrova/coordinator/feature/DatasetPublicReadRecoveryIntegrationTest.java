@@ -20,7 +20,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.iceberg.IcebergMetadata;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
@@ -89,7 +89,10 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
             var metadata = new IcebergMetadata(sdk, "lake");
             var context = new QuerySession("recovery-metadata", Map.of(),
                     new UserIdentity("owner", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", Optional.empty(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var session = SessionContextConverter.toConnectorSession(context, "lake", "raw");
             var selected = createSource(sdk, metadata, session, "a");
             var provider = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();

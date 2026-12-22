@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.server.coordinator.bootstrap.enums.ReadContinuationOutcome;
+
 import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import java.time.Duration;
 import java.time.Instant;
@@ -12,7 +14,7 @@ import java.util.concurrent.Executors;
 import java.util.stream.LongStream;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.protocol.v2.ExecutionDrainState;
@@ -22,6 +24,7 @@ import org.pangrova.query.api.journal.TaskStateEvent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import org.pangrova.server.coordinator.bootstrap.enums.CompactionVisit;
 
 class RecoveredTaskDrainPollTest {
     @Test
@@ -66,14 +69,56 @@ class RecoveredTaskDrainPollTest {
             if (event.taskId().equals("1")) throw new IllegalStateException("control request unavailable");
             if (event.taskId().equals("2")) return CompletableFuture.failedFuture(
                     new IllegalStateException("control response unavailable"));
+            if (event.taskId().equals("3")) throw new NoClassDefFoundError("Worker transport unavailable");
             return CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt));
         }, anchor -> true, executor, 25)) {
             poll.start(scheduler);
             poll.track(List.of(claim));
             await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
-                    assertThat(journal.retained).hasSize(RecoveredTaskDrainJournal.PAGE_SIZE - 1));
-            assertThat(journal.retained).doesNotContain(1L, 2L)
+                    assertThat(journal.retained).hasSize(RecoveredTaskDrainJournal.PAGE_SIZE - 2));
+            assertThat(journal.retained).doesNotContain(1L, 2L, 3L)
                     .contains((long) RecoveredTaskDrainJournal.PAGE_SIZE + 1);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void observerFailureCannotDiscardIndependentlyVerifiedPeersInTheSameOrLaterPage() {
+        var journal = new RecordingJournal();
+        var claim = claim("execution", 2);
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var allowOriginal = new java.util.concurrent.atomic.AtomicBoolean();
+        var observed = new ConcurrentLinkedQueue<String>();
+        var retire = new CompletableFuture<ExecutionAnchor>();
+        try (var poll = new RecoveredTaskDrainPoll(journal, event -> {
+            observed.add(event.taskId());
+            return CompletableFuture.completedFuture(SchedulerCancelResult.drained(TaskReport.newBuilder()
+                    .setAttempt(org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setTaskId(event.taskId()))
+                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
+                    .build()));
+        }, anchor -> {
+            retire.complete(anchor);
+            return true;
+        }, executor, 25, proof -> {
+            if (proof.getAttempt().getTaskId().equals("1") && !allowOriginal.get()) {
+                throw new IllegalStateException("Original attempt observer unavailable");
+            }
+        })) {
+            poll.start(scheduler);
+            poll.track(List.of(claim));
+            await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                    assertThat(journal.retained).hasSize(RecoveredTaskDrainJournal.PAGE_SIZE));
+            assertThat(journal.retained).doesNotContain(1L)
+                    .contains(2L, (long) RecoveredTaskDrainJournal.PAGE_SIZE + 1);
+            assertThat(retire).isNotDone();
+            allowOriginal.set(true);
+            await().atMost(Duration.ofSeconds(3)).until(retire::isDone);
+            assertThat(retire.join()).isEqualTo(claim);
+            assertThat(journal.retained).hasSize(RecoveredTaskDrainJournal.PAGE_SIZE + 1).contains(1L);
+            assertThat(observed.stream().filter("2"::equals).count()).isOne();
         } finally {
             executor.shutdownNow();
             scheduler.shutdownNow();
@@ -191,6 +236,164 @@ class RecoveredTaskDrainPollTest {
         }
     }
 
+    @Test
+    void formatTerminalDecisionUsesTheExistingBoundedOwnerWithoutASecondWorkerRequest() {
+        var original = claim("prepared-compaction", 4);
+        var ordinary = claim("ordinary-query", 5);
+        var journal = new SingleAttemptJournal();
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var visited = new CompletableFuture<ExecutionAnchor>();
+        var retired = new CompletableFuture<ExecutionAnchor>();
+        var receipt = TaskReport.newBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
+        try (var poll = new RecoveredTaskDrainPoll(journal, event -> {
+            assertThat(event.queryId()).isEqualTo(ordinary.executionId());
+            return CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt));
+        }, anchor -> {
+            assertThat(anchor).isEqualTo(ordinary);
+            retired.complete(anchor);
+            return true;
+        }, executor, 25)) {
+            poll.installCompactionRecovery(new RecoveredTaskDrainPoll.CompactionRecovery() {
+                @Override public CompactionVisit visit(ExecutionAnchor claim) {
+                    if (!original.equals(claim)) return CompactionVisit.OTHER;
+                    // Routing-only test; the format/PG terminal proof is independently verified.
+                    visited.complete(claim);
+                    return CompactionVisit.RETIRED;
+                }
+                @Override public void defer(ExecutionAnchor claim) {
+                    throw new AssertionError("Terminal route was already completed");
+                }
+            });
+            poll.start(scheduler);
+            poll.track(List.of(original, ordinary));
+            await().atMost(Duration.ofSeconds(5)).until(visited::isDone);
+            await().atMost(Duration.ofSeconds(5)).until(retired::isDone);
+            assertThat(visited.join()).isEqualTo(original);
+            assertThat(retired.join()).isEqualTo(ordinary);
+            assertThat(journal.read).containsExactly(ordinary);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void pendingFormatWithoutSqlEvidenceRetainsDrainThenYieldsWithoutRetiring() {
+        var original = claim("partial-compaction", 5);
+        var journal = new SingleAttemptJournal(RecoveredTaskDrainOutcome.NO_SQL_EVIDENCE);
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var deferred = new CompletableFuture<ExecutionAnchor>();
+        var receipt = TaskReport.newBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
+        try (var poll = new RecoveredTaskDrainPoll(journal,
+                event -> CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt)), anchor -> {
+                    throw new AssertionError("Incomplete original must not retire");
+                }, executor, 25)) {
+            poll.installCompactionRecovery(new RecoveredTaskDrainPoll.CompactionRecovery() {
+                @Override public CompactionVisit visit(ExecutionAnchor claim) {
+                    if (!original.equals(claim)) return CompactionVisit.OTHER;
+                    return CompactionVisit.COLLECT_DRAINS;
+                }
+                @Override public void defer(ExecutionAnchor claim) { deferred.complete(claim); }
+            });
+            poll.start(scheduler);
+            poll.track(List.of(original));
+            await().atMost(Duration.ofSeconds(5)).until(deferred::isDone);
+            assertThat(deferred.join()).isEqualTo(original);
+            assertThat(journal.retained).containsExactly(original);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void freshlyAuthenticatedOfferIsDeliveredOnlyToItsTrackedClaimAfterReceipts() {
+        var journal = new SingleAttemptJournal();
+        var now = Instant.now();
+        var claim = new ExecutionAnchor("resumed-sql", "successor", "incarnation", 2, now, now.plusSeconds(60));
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var continued = new CompletableFuture<ExecutionAnchor>();
+        var receipt = TaskReport.newBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        var request = new org.pangrova.query.api.journal.QueryAcceptanceRequest(
+                "reader", "a".repeat(64), "b".repeat(64));
+        var retry = new org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry(
+                org.pangrova.query.api.journal.QueryAcceptance.pending(request, claim.executionId(), 1000),
+                request, "SELECT 1", null);
+        try (var poll = new RecoveredTaskDrainPoll(journal,
+                event -> CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt)), anchor -> {
+                    throw new AssertionError("An accepted SQL continuation must not run terminal retirement");
+                }, executor, 25)) {
+            poll.installOrdinaryContinuation((current, fresh) -> {
+                assertThat(fresh).isSameAs(retry);
+                assertThat(journal.retained).containsExactly(claim);
+                continued.complete(current);
+                return ReadContinuationOutcome.STARTED;
+            });
+            assertThat(poll.offerOrdinaryRetry(retry)).isFalse();
+            poll.track(List.of(claim));
+            assertThat(poll.offerOrdinaryRetry(retry)).isTrue();
+            poll.start(scheduler);
+            await().atMost(Duration.ofSeconds(5)).until(continued::isDone);
+            assertThat(continued.join()).isEqualTo(claim);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void eligibleOrdinaryReadWaitsForAnAuthenticatedRetryAfterItsFirstDrainSweep() {
+        var journal = new SingleAttemptJournal();
+        var now = Instant.now();
+        var claim = new ExecutionAnchor("late-http-retry", "successor", "incarnation", 2, now, now.plusSeconds(60));
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var eligible = new CompletableFuture<Void>();
+        var continued = new CompletableFuture<Void>();
+        var receipt = TaskReport.newBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        var request = new org.pangrova.query.api.journal.QueryAcceptanceRequest(
+                "reader", "a".repeat(64), "b".repeat(64));
+        var retry = new org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry(
+                org.pangrova.query.api.journal.QueryAcceptance.pending(request, claim.executionId(), 1000),
+                request, "SELECT 1", null);
+        try (var poll = new RecoveredTaskDrainPoll(journal,
+                event -> CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt)), anchor -> {
+                    throw new AssertionError("The prompt authenticated retry owns the terminal decision");
+                }, executor, 25)) {
+            poll.installOrdinaryContinuation(new RecoveredTaskDrainPoll.OrdinaryReadContinuation() {
+                @Override public boolean mayAwaitRetry(ExecutionAnchor current) {
+                    assertThat(current).isEqualTo(claim);
+                    assertThat(journal.retained).containsExactly(claim);
+                    eligible.complete(null);
+                    return true;
+                }
+
+                @Override public ReadContinuationOutcome visit(ExecutionAnchor current,
+                        org.pangrova.query.runtime.QueryManager.OrdinaryQueryRetry fresh) {
+                    assertThat(current).isEqualTo(claim);
+                    assertThat(fresh).isSameAs(retry);
+                    continued.complete(null);
+                    return ReadContinuationOutcome.STARTED;
+                }
+            });
+            poll.track(List.of(claim));
+            poll.start(scheduler);
+            await().atMost(Duration.ofSeconds(5)).until(eligible::isDone);
+            assertThat(poll.offerOrdinaryRetry(retry)).isTrue();
+            await().atMost(Duration.ofSeconds(5)).until(continued::isDone);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
     private static ExecutionAnchor claim(String executionId, long token) {
         return new ExecutionAnchor(executionId, "successor", "incarnation", token, Instant.EPOCH,
                 Instant.EPOCH.plusSeconds(60));
@@ -199,6 +402,11 @@ class RecoveredTaskDrainPollTest {
     private static final class SingleAttemptJournal implements RecoveredTaskDrainJournal {
         private final ConcurrentLinkedQueue<ExecutionAnchor> read = new ConcurrentLinkedQueue<>();
         private final ConcurrentLinkedQueue<ExecutionAnchor> retained = new ConcurrentLinkedQueue<>();
+        private final RecoveredTaskDrainOutcome outcome;
+
+        private SingleAttemptJournal() { this(RecoveredTaskDrainOutcome.CONFIRMED); }
+
+        private SingleAttemptJournal(RecoveredTaskDrainOutcome outcome) { this.outcome = outcome; }
 
         @Override
         public Set<String> observedRecoveryExecutions(Set<String> executions) { return executions; }
@@ -211,7 +419,7 @@ class RecoveredTaskDrainPollTest {
         }
 
         @Override
-        public RecoveredTaskDrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) { return RecoveredTaskDrainOutcome.CONFIRMED; }
+        public RecoveredTaskDrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) { return outcome; }
 
         @Override
         public boolean retainTaskDrains(ExecutionAnchor claim, List<DrainReceipt> receipts) {

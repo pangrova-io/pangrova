@@ -29,6 +29,7 @@ final class CatalogMaintenance implements AutoCloseable {
     private CatalogRegistry catalogRegistry;
     private ScheduledExecutorService metadataSyncScheduler;
     private volatile ScheduledFuture<?> metadataSyncTask;
+    private volatile Runnable qualityDiscovery;
 
     // Invalidation log cleanup (leader-gated)
     private PostgresInvalidationPoller invalidationPoller;
@@ -55,6 +56,10 @@ final class CatalogMaintenance implements AutoCloseable {
         this.versionObserver = observer;
     }
 
+    void setQualityDiscovery(Runnable discovery) {
+        qualityDiscovery = discovery;
+    }
+
     void setInvalidationPoller(PostgresInvalidationPoller poller) {
         this.invalidationPoller = poller;
     }
@@ -75,7 +80,7 @@ final class CatalogMaintenance implements AutoCloseable {
 
     private void startMetadataSyncSchedule() {
         if (catalogRegistry == null
-                || (metadataSyncService == null && versionObserver == null)) {
+                || (metadataSyncService == null && versionObserver == null && qualityDiscovery == null)) {
             return;
         }
         if (metadataSyncScheduler == null) {
@@ -105,6 +110,15 @@ final class CatalogMaintenance implements AutoCloseable {
             }
         } catch (Exception e) {
             LOG.warn("event=periodic_catalog_reconcile_failed error={}", e.getMessage(), e);
+        }
+
+        var discovery = qualityDiscovery;
+        if (discovery != null) {
+            try {
+                discovery.run();
+            } catch (RuntimeException failure) {
+                LOG.warn("event=quality_schedule_discovery_failed", failure);
+            }
         }
 
         if (metadataSyncService != null) {

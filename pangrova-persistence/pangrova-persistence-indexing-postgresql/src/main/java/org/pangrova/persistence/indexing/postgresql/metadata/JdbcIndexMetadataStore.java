@@ -2,11 +2,11 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 
 import org.pangrova.persistence.jdbc.api.security.policy.CurrentTableAuthorization;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
+import org.pangrova.common.file.ExactObjectRevision;
 
 import org.pangrova.persistence.indexing.api.metadata.PublishedIndexCandidate;
 import org.pangrova.persistence.indexing.api.metadata.CommitEventRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
-import org.pangrova.persistence.indexing.api.metadata.BreakerState;
 import org.pangrova.persistence.indexing.api.metadata.CacheEvent;
 import org.pangrova.persistence.indexing.api.metadata.CommitLogEntry;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildAbandonment;
@@ -58,6 +58,7 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     private final JdbcIndexBuildRecoveryScanStore buildRecoveryScanStore;
     private final JdbcIndexFileMappingStore fileMappingStore;
     private final JdbcScalarArtifactIntentStore scalarArtifactStore;
+    private final JdbcScalarObjectRevisions scalarObjects;
     private final JdbcMappedArtifactRetirementStore mappedArtifactStore;
     private final JdbcIndexStatisticsStore statisticsStore;
     private final JdbcIndexGcStore gcStore;
@@ -76,6 +77,7 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
         this.buildRecoveryScanStore = new JdbcIndexBuildRecoveryScanStore(dataSource);
         this.fileMappingStore = new JdbcIndexFileMappingStore(dataSource);
         this.scalarArtifactStore = new JdbcScalarArtifactIntentStore(dataSource);
+        this.scalarObjects = new JdbcScalarObjectRevisions(dataSource);
         this.mappedArtifactStore = new JdbcMappedArtifactRetirementStore(dataSource);
         this.statisticsStore = new JdbcIndexStatisticsStore(dataSource);
         this.gcStore = new JdbcIndexGcStore(dataSource);
@@ -117,6 +119,21 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     public void markScalarSnapshotPinReleased(SnapshotPinOwner owner, String snapshot,
             PhysicalSourceOwner physicalOwner, Instant now) {
         scalarSnapshotPinStore.markReleased(owner, snapshot, physicalOwner, now);
+    }
+
+    @Override
+    public void claimScalarObject(ObjectScope scope, String path, ExactObjectRevision.Target target, String sha256) {
+        scalarObjects.claim(scope, path, target, sha256);
+    }
+
+    @Override
+    public void recordScalarObject(ObjectScope scope, String path, ObjectReceipt receipt) {
+        scalarObjects.record(scope, path, receipt);
+    }
+
+    @Override
+    public ObjectReceipt requireScalarObject(ObjectScope scope, String path, boolean reclaim) {
+        return scalarObjects.require(scope, path, reclaim);
     }
 
     @Override
@@ -407,13 +424,6 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
         return descriptorStore.findIndexesByTableForGlobalMaintenance(catalog, schema, table);
     }
 
-    @Override
-    public List<IndexDescriptor> findReadyIndexesForColumns(
-            String tenantId, String catalog, String schema, String table,
-            List<String> columns, boolean includeStale) {
-        return descriptorStore.findReadyIndexesForColumns(
-                tenantId, catalog, schema, table, columns, includeStale);
-    }
 
     @Override
     public List<PublishedIndexCandidate> findPublishedIndexCandidates(
@@ -429,8 +439,9 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
-    public boolean retireDroppedIndexMappings(String indexId, Instant expectedUpdatedAt, int expectedGeneration) {
-        return descriptorStore.retireDroppedIndexMappings(indexId, expectedUpdatedAt, expectedGeneration);
+    public DroppedMappingRetirement retireDroppedIndexMappingPage(String indexId, Instant expectedUpdatedAt,
+            int expectedGeneration, int limit) {
+        return descriptorStore.retireDroppedIndexMappingPage(indexId, expectedUpdatedAt, expectedGeneration, limit);
     }
 
     @Override
@@ -579,6 +590,48 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
+    public List<NativeRetiredPublication> pollNativeRetiredPublications(String tenantId, Instant cutoff, int limit) {
+        return gcStore.pollNativeRetiredPublications(tenantId, cutoff, limit);
+    }
+
+    @Override
+    public boolean reserveNativeRetirementAttempt(NativeRetiredPublication publication, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.reserveNativeRetirementAttempt(publication, requireCurrent);
+    }
+
+    @Override
+    public Optional<List<NativeRetiredOutput>> readPendingNativeOutputs(NativeRetiredPublication publication,
+            int limit, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.readPendingNativeOutputs(publication, limit, requireCurrent);
+    }
+
+    @Override
+    public boolean recordNativeOutputAbsence(NativeRetiredPublication publication, int limit,
+            List<NativeOutputAbsence> observations, Instant now, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.recordNativeOutputAbsence(publication, limit, observations, now, requireCurrent);
+    }
+
+    @Override
+    public boolean sealNativeRetirement(NativeRetiredPublication publication, Instant now, Runnable requireCurrent) {
+        requireNativeRetirementLock(publication);
+        return gcStore.sealNativeRetirement(publication, now, requireCurrent);
+    }
+
+    private void requireNativeRetirementLock(NativeRetiredPublication publication) {
+        if (!heldLifecycleLocks.get().contains(publication.indexId())) {
+            throw new IllegalStateException("Native index retirement requires its original index lifecycle lock");
+        }
+    }
+
+    @Override
+    public boolean hasPendingNativeGenerationRetirement(String indexId) {
+        return descriptorStore.hasPendingNativeGenerationRetirement(indexId);
+    }
+
+    @Override
     public boolean hasPendingMappedArtifactRetirements(String indexId) {
         return mappedArtifactStore.hasPending(indexId);
     }
@@ -589,13 +642,13 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
-    public List<IndexFileMapping> listStaleFileMappings(long olderThanMillis) {
-        return gcStore.listStaleFileMappings(olderThanMillis);
+    public StaleMappingPage loadStaleMappingPage(long olderThanMillis, Instant createdBefore, int limit) {
+        return gcStore.loadStaleMappingPage(olderThanMillis, createdBefore, limit);
     }
 
     @Override
-    public List<IndexFileMapping> listStaleFileMappings(long olderThanMillis, Instant createdBefore) {
-        return gcStore.listStaleFileMappings(olderThanMillis, createdBefore);
+    public boolean completeStaleMappingPage(StaleMappingPage page) {
+        return gcStore.completeStaleMappingPage(page);
     }
 
     // --- Commit log (delegate to commitQueue) ---
@@ -626,19 +679,6 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     @Override
     public List<CacheEvent> pollCacheEvents(long afterEventId, int limit) {
         return gcStore.pollCacheEvents(afterEventId, limit);
-    }
-
-    // --- Circuit breaker state (delegate to gcStore) ---
-
-    @Override
-    public Optional<BreakerState> getBreakerState(String indexId) {
-        return gcStore.getBreakerState(indexId);
-    }
-
-    @Override
-    public void updateBreakerState(String indexId, int failureCount,
-                                   Instant lastFailureAt, Instant lastSuccessAt, String state) {
-        gcStore.updateBreakerState(indexId, failureCount, lastFailureAt, lastSuccessAt, state);
     }
 
     @Override

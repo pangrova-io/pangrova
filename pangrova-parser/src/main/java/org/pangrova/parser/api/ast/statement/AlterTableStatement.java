@@ -15,24 +15,28 @@ import org.pangrova.parser.api.ast.type.DataTypeSpec;
  * Represents ALTER TABLE operations: ADD COLUMN, DROP COLUMN, RENAME COLUMN, CHANGE TYPE,
  * SET PARTITION SPEC.
  */
-public sealed interface AlterTableStatement extends Statement {
+public sealed interface AlterTableStatement extends Statement
+        permits AlterTableStatement.AddColumn,
+                AlterTableStatement.DropColumn,
+                AlterTableStatement.RenameTable,
+                AlterTableStatement.RenameColumn,
+                AlterTableStatement.ChangeColumnType,
+                AlterTableStatement.SetPartitionSpec,
+                AlterTableStatement.SetSortOrder,
+                AlterTableStatement.CreateBranch,
+                AlterTableStatement.DropBranch,
+                AlterTableStatement.CreateTag,
+                AlterTableStatement.DropTag,
+                AlterTableStatement.Adopt,
+                AlterTableStatement.Unlink,
+                AlterTableStatement.SetColumnTag,
+                AlterTableStatement.UnsetColumnTag {
 
     Identifier tableName();
 
     record AddColumn(Identifier tableName, String columnName, DataTypeSpec columnType,
                      Optional<Literal> defaultValue,
                      Optional<AutoEmbeddingColumnSpec> embeddingSpec) implements AlterTableStatement {
-
-        /** Backward-compatible constructor without embedding spec. */
-        public AddColumn(Identifier tableName, String columnName, DataTypeSpec columnType,
-                         Optional<Literal> defaultValue) {
-            this(tableName, columnName, columnType, defaultValue, Optional.empty());
-        }
-
-        /** Backward-compatible constructor without default value or embedding spec. */
-        public AddColumn(Identifier tableName, String columnName, DataTypeSpec columnType) {
-            this(tableName, columnName, columnType, Optional.empty(), Optional.empty());
-        }
 
         /** Returns the canonical string representation of the column type. */
         public String columnTypeAsString() {
@@ -76,31 +80,16 @@ public sealed interface AlterTableStatement extends Statement {
         public SetSortOrder {
             sortColumns = List.copyOf(sortColumns);
         }
-
-        /** Backward-compatible constructor without zOrder flag. */
-        public SetSortOrder(Identifier tableName, List<SortColumn> sortColumns) {
-            this(tableName, sortColumns, false);
-        }
     }
 
     /** Represents ALTER TABLE ... CREATE BRANCH branchName [RETAIN n DAYS]. */
     record CreateBranch(Identifier tableName, String branchName,
                         OptionalLong retentionDays) implements AlterTableStatement {
-
-        /** Backward-compatible constructor without retention. */
-        public CreateBranch(Identifier tableName, String branchName) {
-            this(tableName, branchName, OptionalLong.empty());
-        }
     }
 
     /** Represents ALTER TABLE ... DROP BRANCH [IF EXISTS] branchName. */
     record DropBranch(Identifier tableName, String branchName,
                       boolean ifExists) implements AlterTableStatement {
-
-        /** Backward-compatible constructor without ifExists. */
-        public DropBranch(Identifier tableName, String branchName) {
-            this(tableName, branchName, false);
-        }
     }
 
     /** Represents ALTER TABLE ... CREATE TAG tagName. */
@@ -109,11 +98,6 @@ public sealed interface AlterTableStatement extends Statement {
     /** Represents ALTER TABLE ... DROP TAG [IF EXISTS] tagName. */
     record DropTag(Identifier tableName, String tagName,
                    boolean ifExists) implements AlterTableStatement {
-
-        /** Backward-compatible constructor without ifExists. */
-        public DropTag(Identifier tableName, String tagName) {
-            this(tableName, tagName, false);
-        }
     }
 
     /** Represents ALTER TABLE ... ADOPT, adopting an externally written table as LINKED. */

@@ -1,6 +1,6 @@
 package org.pangrova.parser.api.ast;
 
-import org.pangrova.parser.api.enums.TableSamplingMethod;
+import org.pangrova.parser.api.ast.table.enums.TableSamplingMethod;
 
 import java.util.Optional;
 

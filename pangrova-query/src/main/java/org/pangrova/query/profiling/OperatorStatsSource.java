@@ -65,12 +65,13 @@ public interface OperatorStatsSource {
             String workerId,
             String reportState,
             long reportSequence,
-            long elapsedTimeMs,
-            long cpuTimeMs,
-            long backpressureWaitMs,
+            Long elapsedTimeMs,
+            Long cpuTimeMs,
+            Long backpressureWaitMs,
             List<Metric> operators,
             ObjectReads nativeObjectReads,
-            ResultDelivery nativeResultDelivery) {
+            ResultDelivery nativeResultDelivery,
+            ArtifactCache nativeArtifactCache) {
         public Attempt {
             operators = List.copyOf(operators);
         }
@@ -79,11 +80,20 @@ public interface OperatorStatsSource {
     /** Native adapter work and S3 SDK transfer observations for one attempt. */
     record ObjectReads(long requestedBytes, long returnedBytes, long payloadCalls,
             long metadataCalls, long failedCalls, long s3SdkAttempts, long s3SdkRetries,
-            long s3ResponseBodyBytes) {}
+            long s3ResponseBodyBytes, long parquetRangeHitBytes, long parquetRangeFillBytes) {}
+
+    /** Verified immutable artifact lookups charged to this attempt. */
+    record ArtifactCache(long hitCount, long missCount, long hitBytes, long missBytes,
+            long evictions, long admissionRejections) {}
 
     /** Monotonic offsets from opening the exact Native Flight reader. */
     record ResultDelivery(long payloadBatches, Long firstPayloadNanos,
             long producerEofNanos, long transportCompleteNanos) {}
+
+    /** Aggregate cost per callback kind. Provider intervals may overlap within invocation. */
+    record JvmFunction(String kind, long batches, long rows, long decodeNanos, long boxNanos,
+            long prepareNanos, long wrapNanos, long invokeNanos, long normalizeNanos,
+            long transportNanos, long writeNanos, long copiedBytes, Long allocatedBytes) {}
 
     /** One operator in the named attempt. Wait counters accumulate across its Velox drivers. */
     record Metric(
@@ -101,6 +111,10 @@ public interface OperatorStatsSource {
             long waitForProducerNanos,
             long waitForConsumerNanos,
             long waitForSplitNanos,
-            long waitForConnectorNanos) {
+            long waitForConnectorNanos,
+            List<JvmFunction> jvmFunctions) {
+        public Metric {
+            jvmFunctions = List.copyOf(jvmFunctions);
+        }
     }
 }

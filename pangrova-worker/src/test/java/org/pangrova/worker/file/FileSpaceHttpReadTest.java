@@ -24,6 +24,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.file.FileAccessSignature;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
+import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.enums.StorageType;
@@ -45,6 +47,7 @@ class FileSpaceHttpReadTest {
     private Server server;
     private ObjectStoreAccessorFactory accessors;
     private String base;
+    private FileStat observed;
 
     @BeforeEach
     void start() throws Exception {
@@ -61,7 +64,7 @@ class FileSpaceHttpReadTest {
         server.start();
         base = "http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(server)
                 + "/v1/file-space/object";
-        put("0123456789");
+        observed = put("0123456789");
     }
 
     @AfterEach
@@ -197,9 +200,15 @@ class FileSpaceHttpReadTest {
     }
 
     @Test
-    void bodylessDeleteUsesTheAuthorizedObjectPath() throws Exception {
+    void deleteUsesTheObservedIdentityOnTheAuthorizedObjectPath() throws Exception {
         assertThat(send(HttpRequest.newBuilder(uri("delete", "")).DELETE()).statusCode())
-                .isEqualTo(204);
+                .isEqualTo(412);
+        var condition = FileDeleteCondition.fromListing(observed);
+        var request = HttpRequest.newBuilder(uri("delete", ""))
+                .header("Content-Type", "application/json")
+                .method("DELETE", HttpRequest.BodyPublishers.ofByteArray(
+                        JsonMapperFactory.create().writeValueAsBytes(condition)));
+        assertThat(send(request).statusCode()).isEqualTo(204);
         assertThat(get("", null, null).statusCode()).isEqualTo(404);
     }
 
@@ -216,18 +225,26 @@ class FileSpaceHttpReadTest {
         };
         String encoded = descriptor(operation, "link/secret.txt");
         String signature = FileAccessSignature.sign(SECRET, encoded);
+        var body = switch (method) {
+            case "PUT" -> HttpRequest.BodyPublishers.ofString("changed");
+            case "DELETE" -> HttpRequest.BodyPublishers.ofByteArray(
+                    JsonMapperFactory.create().writeValueAsBytes(new FileDeleteCondition("observed", null)));
+            default -> HttpRequest.BodyPublishers.noBody();
+        };
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(base
                 + "?descriptor=" + encoded + "&signature=" + signature))
                 .header("X-Pangrova-File-Descriptor", encoded)
-                .header("X-Pangrova-File-Signature", signature)
-                .method(method, method.equals("PUT") ? HttpRequest.BodyPublishers.ofString("changed")
-                        : HttpRequest.BodyPublishers.noBody());
+                .header("X-Pangrova-File-Signature", signature);
+        if (method.equals("DELETE")) {
+            request.header("Content-Type", "application/json");
+        }
+        request.method(method, body);
 
         assertThat(send(request).statusCode()).isEqualTo(400);
         assertThat(Files.readString(secret)).isEqualTo("secret");
     }
 
-    private void put(String content) throws Exception {
+    private FileStat put(String content) throws Exception {
         String descriptor = descriptor("write");
         HttpResponse<String> response = send(HttpRequest.newBuilder(URI.create(base))
                 .header("X-Pangrova-File-Descriptor", descriptor)
@@ -235,6 +252,7 @@ class FileSpaceHttpReadTest {
                 .header("Content-Type", "application/octet-stream")
                 .PUT(HttpRequest.BodyPublishers.ofString(content)));
         assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        return JsonMapperFactory.create().readValue(response.body(), FileStat.class);
     }
 
     private HttpResponse<String> get(String query, String range, String ifMatch) throws Exception {

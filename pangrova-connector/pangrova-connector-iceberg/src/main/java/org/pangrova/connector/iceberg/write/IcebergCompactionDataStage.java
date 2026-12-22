@@ -1,13 +1,15 @@
 package org.pangrova.connector.iceberg.write;
 
 import org.apache.iceberg.DataFile;
-import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.util.StructLikeWrapper;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortResources;
 
 import java.io.IOException;
 import java.util.HashSet;
@@ -20,8 +22,6 @@ import java.util.concurrent.CancellationException;
 /** Streams one host-verified original compaction group, without publishing a snapshot. */
 @Internal
 public final class IcebergCompactionDataStage implements AutoCloseable {
-    private static final int CHECK_ROWS = 4_096;
-
     private final Table table;
     private final long sourceSnapshot;
     private final List<FileScanTask> input;
@@ -33,6 +33,7 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
     private boolean closing;
     private boolean failed;
     private IcebergRollingDataFiles output;
+    private IcebergCompactionArrowRows sortedRows;
 
     /** Independent bounds for one privately admitted data group, without a catalog commit. */
     public record Limits(int maxInputFiles, long maxInputBytes, int maxOutputFiles, long maxOutputBytes,
@@ -42,6 +43,23 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
                     || maxOutputBytes <= 0 || targetFileBytes <= 0 || targetFileBytes > maxOutputBytes) {
                 throw new IllegalArgumentException("Invalid Iceberg compaction data stage limits");
             }
+        }
+
+        /** Intersects the configured SDK stage policy and the original Worker admission. */
+        Limits forAdmission(CompactionPlan.Budget budget) {
+            long outputBytes = Math.min(maxOutputBytes, budget.maxOutputBytesPerGroup());
+            // The target remains a soft rolling threshold, never larger than
+            // the actual admitted hard output byte budget.
+            long target = Math.min(targetFileBytes, outputBytes);
+            long estimatedFiles = budget.maxWorkingSetBytesPerGroup() / target;
+            int inputFiles = (int) Math.min(Math.min(maxInputFiles, budget.maxInputFilesPerGroup()), estimatedFiles);
+            if (inputFiles == 0) {
+                throw new IllegalArgumentException("Iceberg compaction working budget cannot hold its target file");
+            }
+            long inputBytes = Math.min(Math.min(maxInputBytes, budget.maxInputBytesPerGroup()),
+                    budget.maxWorkingSetBytesPerGroup());
+            return new Limits(inputFiles, inputBytes, Math.min(maxOutputFiles, budget.maxOutputFilesPerGroup()),
+                    outputBytes, target);
         }
     }
 
@@ -91,27 +109,97 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
      * @throws IOException SDK write failure; this same owner must still be closed
      */
     public synchronized Result execute(Runnable requireActive) throws IOException {
+        var result = executeOrdinary(false, requireActive);
+        return new Result(result.inputRows(), result.files());
+    }
+
+    /** Actual measured input and survivors, without conflating physical row count and logical removals. */
+    record DeleteAwareResult(long inputRows, long survivingRows, List<DataFile> files) {
+        DeleteAwareResult {
+            files = files.stream().map(DataFile::copy).toList();
+        }
+
+        @Override public List<DataFile> files() { return files.stream().map(DataFile::copy).toList(); }
+    }
+
+    /** Private delete-aware writer, only used after the original attached objects have been admitted. */
+    synchronized DeleteAwareResult executeDeleteAware(Runnable requireActive) throws IOException {
+        return executeOrdinary(true, requireActive);
+    }
+
+    private DeleteAwareResult executeOrdinary(boolean deleteAware, Runnable requireActive) throws IOException {
         Objects.requireNonNull(requireActive, "active stage check");
         if (started || closing) throw new IllegalStateException("Iceberg stage has already started or closed");
         started = true;
         Runnable active = () -> checkpoint(requireActive);
         active.run();
-        long expectedRows = verifyInput(table, sourceSnapshot, input, limits);
+        IcebergCompactionOrder.UNSORTED.requireTable(table);
+        long expectedRows = deleteAware ? IcebergCompactionDeleteInputs.verify(table, sourceSnapshot, input, limits)
+                .physicalRows() : verifyInput(table, sourceSnapshot, input, limits);
         active.run();
         var sample = input.get(0);
         output = new IcebergRollingDataFiles(table, table.schema(), table.spec(), sample.file().partition(),
                 limits.targetFileBytes(), SortOrder.unsorted(), table.location() + "/data/compact-" + attempt + "-",
-                limits.maxOutputFiles(), limits.maxOutputBytes(), active);
+                IcebergCompactionOutputPolicy.configuredFormat(table),
+                IcebergRollingDataFiles.OutputBudget.limited(limits.maxOutputFiles(), limits.maxOutputBytes(), active));
         try {
+            long physical = 0;
+            long surviving = 0;
             for (var task : input) {
-                scan(table, task, output, active);
+                var transfer = deleteAware ? IcebergCompactionRows.readExactDeleteEffect(table, task, output::write,
+                        active) : IcebergCompactionRows.transfer(table, task, ignored -> false, output, active);
+                physical = Math.addExact(physical, transfer.physicalRows());
+                surviving = Math.addExact(surviving, transfer.survivingRows());
             }
             var files = output.finish();
-            long writtenRows = 0;
-            for (var file : files) writtenRows = Math.addExact(writtenRows, file.recordCount());
-            if (writtenRows != expectedRows) {
+            IcebergCompactionRows.requireFinalizedRows(files, surviving);
+            if (physical != expectedRows || surviving > physical || (!deleteAware && surviving != physical)) {
                 throw new IllegalStateException("Iceberg stage does not cover the admitted input rows");
             }
+            active.run();
+            return new DeleteAwareResult(physical, surviving, files);
+        } catch (IOException | RuntimeException | Error failure) {
+            failed = true;
+            discardOnFailure(discardUnsubmitted, failure);
+            throw failure;
+        }
+    }
+
+    /**
+     * Private physical cohort for the original sorted plan. The outer host
+     * must retain this stage on failure until its actual Native child is
+     * joined; this is not a standalone qualification or publication path.
+     */
+    synchronized Result executeSorted(IcebergCompactionOrder order, NativeSortResources resources,
+            Runnable requireActive) throws IOException {
+        Objects.requireNonNull(resources, "Original Native sorting owner");
+        Objects.requireNonNull(requireActive, "active stage check");
+        if (started || closing) throw new IllegalStateException("Iceberg stage has already started or closed");
+        if (!order.sorted()) throw new IllegalArgumentException("Iceberg sorted stage requires its original order");
+        started = true;
+        Runnable active = () -> checkpoint(requireActive);
+        active.run();
+        order.requireTable(table);
+        long expectedRows = verifyPlainInput(table, sourceSnapshot, input, limits);
+        var sort = table.sortOrder();
+        var rows = new IcebergCompactionArrowRows(table, input, sort, expectedRows, resources.budget(), active);
+        sortedRows = rows;
+        var sample = input.get(0);
+        var writer = new IcebergRollingDataFiles(table, table.schema(), table.spec(), sample.file().partition(),
+                limits.targetFileBytes(), sort, table.location() + "/data/compact-" + attempt + "-",
+                IcebergCompactionOutputPolicy.configuredFormat(table),
+                IcebergRollingDataFiles.OutputBudget.limited(limits.maxOutputFiles(), limits.maxOutputBytes(), active));
+        output = writer;
+        try {
+            // A joined Native call may invoke callbacks on a different thread. Borrow the stable local
+            // resources; the enclosing synchronized stage alone owns its retained lifecycle references.
+            resources.sort(rows.layout(), rows::next, batch -> rows.consume(batch, writer::writeSorted), active);
+            rows.requireComplete();
+            // Only a successfully joined Native call may release the SDK input.
+            rows.close();
+            sortedRows = null;
+            var files = writer.finish();
+            IcebergCompactionRows.requireFinalizedRows(files, expectedRows);
             active.run();
             return new Result(expectedRows, files);
         } catch (IOException | RuntimeException | Error failure) {
@@ -123,8 +211,13 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
 
     /** Metadata-only admission check shared by the immutable task codec and actual SDK owner. */
     static long verifyInput(Table table, long sourceSnapshot, List<FileScanTask> tasks, Limits limits) {
+        IcebergCompactionOrder.UNSORTED.requireTable(table);
+        return verifyPlainInput(table, sourceSnapshot, tasks, limits);
+    }
+
+    /** Metadata-only; physical stages independently retain the original execution qualification. */
+    static long verifyPlainInput(Table table, long sourceSnapshot, List<FileScanTask> tasks, Limits limits) {
         if (table.currentSnapshot() == null || table.currentSnapshot().snapshotId() != sourceSnapshot
-                || (table.sortOrder() != null && !table.sortOrder().isUnsorted())
                 || tasks.isEmpty() || tasks.size() > limits.maxInputFiles()) {
             throw new IllegalArgumentException("Iceberg data stage requires its admitted plain source group");
         }
@@ -148,6 +241,11 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
     @Override
     public synchronized void close() throws IOException {
         closing = true;
+        // For sorted stages the outer Worker must already have joined Native.
+        if (sortedRows != null) {
+            sortedRows.close();
+            sortedRows = null;
+        }
         if (output != null) {
             if (failed) discardUnsubmitted.run();
             output.close();
@@ -179,27 +277,20 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
 
     private static void requirePlainFile(FileScanTask task, int specId) {
         if (!isPlainFile(task, specId)) {
-            throw new IllegalArgumentException("Iceberg data stage requires whole disjoint plain Parquet files");
+            throw new IllegalArgumentException("Iceberg data stage requires whole disjoint supported plain data files");
         }
     }
 
     static boolean isPlainFile(FileScanTask task, int specId) {
-        var file = task.file();
-        return task.spec().specId() == specId && file.specId() == specId && file.format() == FileFormat.PARQUET
-                && task.deletes().isEmpty() && task.residual().op() == Expression.Operation.TRUE && task.start() == 0
-                && task.length() == file.fileSizeInBytes() && file.fileSizeInBytes() > 0 && file.recordCount() >= 0;
+        return task.deletes().isEmpty() && isWholeFile(task, specId);
     }
 
-    private static void scan(Table table, FileScanTask task, IcebergRollingDataFiles output, Runnable requireActive) {
-        requireActive.run();
-        long rows = IcebergCompactionExecutor.scanSurvivingRows(table, table.schema(), task, ignored -> false,
-                (row, position) -> {
-                    if ((position & (CHECK_ROWS - 1)) == 0) requireActive.run();
-                    output.write(row);
-                }, true);
-        if (rows != task.file().recordCount()) {
-            throw new IllegalStateException("Iceberg compaction scan differs from original row count");
-        }
+    static boolean isWholeFile(FileScanTask task, int specId) {
+        var file = task.file();
+        return task.spec().specId() == specId && file.specId() == specId
+                && IcebergDataFileReader.supports(file.format())
+                && task.residual().op() == Expression.Operation.TRUE && task.start() == 0
+                && task.length() == file.fileSizeInBytes() && file.fileSizeInBytes() > 0 && file.recordCount() >= 0;
     }
 
     private static void discardOnFailure(Runnable discardUnsubmitted, Throwable failure) {

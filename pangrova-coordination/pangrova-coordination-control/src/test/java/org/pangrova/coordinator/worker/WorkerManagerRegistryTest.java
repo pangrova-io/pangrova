@@ -89,6 +89,21 @@ class WorkerManagerRegistryTest {
         assertThat(matching.getActiveWorkers()).isEmpty();
     }
 
+    @Test
+    void restoredWorkerRequiresCurrentHeartbeatBeforePrivateControl() {
+        var original = workerSnapshot("restored", System.currentTimeMillis() - 1000);
+        registry.register(original);
+        manager.loadFromRegistry();
+        var restored = manager.getWorker("restored");
+        assertThat(manager.readyForPrivateControl(restored)).isFalse();
+        manager.onHeartbeat(original.registrationIdentity(),
+                new WorkerManager.HeartbeatData(MemoryPressure.NONE, 0, 0, 100));
+        var current = manager.getWorker("restored");
+        assertThat(manager.readyForPrivateControl(current)).isTrue();
+        manager.removeWorker("restored");
+        assertThat(manager.readyForPrivateControl(current)).isFalse();
+    }
+
     // --- test cases ---
 
     /**

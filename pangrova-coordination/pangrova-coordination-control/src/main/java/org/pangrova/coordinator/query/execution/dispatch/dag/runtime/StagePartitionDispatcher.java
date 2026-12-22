@@ -2,6 +2,8 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.runtime;
 
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCanceller;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalResultIssuanceGate;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalAdaptiveComputeIssuanceGate;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
@@ -61,31 +63,87 @@ public final class StagePartitionDispatcher {
      */
     public Issued dispatchSdkWrite(SubmitTaskRequest request, WorkerInfo worker,
             Function<SubmitTaskRequest, OriginalSdkWriteAdmission> allocate) {
+        return dispatchSdkWriteCohort(List.of(new Candidate(request, worker)), allocate).get(0);
+    }
+
+    /** Journal every allocation for one ordinary write window together, before its first network send. */
+    public List<Issued> dispatchSdkWriteCohort(List<Candidate> candidates,
+            Function<SubmitTaskRequest, OriginalSdkWriteAdmission> allocate) {
         java.util.Objects.requireNonNull(allocate, "allocate");
         if (recordIssuances == null) {
             throw new IllegalStateException("SDK write dispatch requires the durable task journal");
         }
-        return dispatchCohort(List.of(new Candidate(request, worker)), ignored -> { }, candidate ->
-                canceller.issuanceFact(candidate.request(), candidate.worker(), allocate.apply(candidate.request())))
-                .get(0);
+        return dispatchCohort(candidates, ignored -> { }, candidate -> canceller.issuanceFact(
+                candidate.request(), candidate.worker(), java.util.Objects.requireNonNull(
+                        allocate.apply(candidate.request()), "Original SDK allocation is missing")));
     }
 
-    private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend) {
+    /** Attaches existing task-local control after durable issuance and before the first network call for each task. */
+    public List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend) {
         return dispatchCohort(candidates, beforeSend,
                 candidate -> canceller.issuanceFact(candidate.request(), candidate.worker()));
     }
 
+    /** Uses the original source-free result's exact recovery journal before the same Worker transport send. */
+    public List<Issued> dispatchRecoveredResult(List<Candidate> candidates, OriginalResultIssuanceGate gate,
+            Runnable onCommitted) {
+        java.util.Objects.requireNonNull(gate, "gate");
+        if (candidates.size() > QueryStateJournal.MAX_TASK_ISSUANCE_BATCH) {
+            throw new IllegalArgumentException("Recovered issuance exceeds its cohort bound");
+        }
+        var stamped = candidates.stream().map(this::bindDestination).toList();
+        gate.reserveReadIntent(stamped.stream().map(Candidate::request).toList());
+        return dispatchCohort(stamped, ignored -> { }, candidate -> {
+            gate.requireBoundResult(candidate.request());
+            return canceller.issuanceFact(candidate.request(), candidate.worker());
+        }, events -> {
+            gate.record(events);
+            onCommitted.run();
+        }, this::prepareStamped);
+    }
+
+    /** Commits only the selected original COMPUTE cohort before entering the same Worker transport. */
+    public List<Issued> dispatchRecoveredAdaptiveCompute(List<Candidate> candidates,
+            OriginalAdaptiveComputeIssuanceGate gate, Runnable onCommitted) {
+        java.util.Objects.requireNonNull(gate, "adaptive compute gate");
+        java.util.Objects.requireNonNull(onCommitted, "committed callback");
+        gate.requireCount(candidates.size());
+        var stamped = candidates.stream().map(this::bindDestination).toList();
+        gate.reserveGrantScope(stamped.stream().map(Candidate::request).toList());
+        return dispatchCohort(stamped, ignored -> { }, candidate ->
+                canceller.issuanceFact(candidate.request(), candidate.worker()), events -> {
+                    gate.record(events);
+                    onCommitted.run();
+                }, candidate -> {
+                    var bound = bindStamped(candidate);
+                    gate.requireBoundRequest(candidate.request(), bound.request());
+                    canceller.prepareTaskDispatch(bound.request(), bound.worker());
+                    return bound;
+                });
+    }
+
     private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend,
             Function<Candidate, TaskStateEvent> issuance) {
+        return dispatchCohort(candidates, beforeSend, issuance, recordIssuances);
+    }
+
+    private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend,
+            Function<Candidate, TaskStateEvent> issuance, Consumer<List<TaskStateEvent>> journal) {
+        return dispatchCohort(candidates, beforeSend, issuance, journal, this::prepare);
+    }
+
+    private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend,
+            Function<Candidate, TaskStateEvent> issuance, Consumer<List<TaskStateEvent>> journal,
+            Function<Candidate, Candidate> preparer) {
         java.util.Objects.requireNonNull(beforeSend, "beforeSend");
         if (candidates.size() > QueryStateJournal.MAX_TASK_ISSUANCE_BATCH) {
             throw new IllegalArgumentException("Task issuance cohort exceeds its bound");
         }
         List<Candidate> bound = new ArrayList<>(candidates.size());
         try {
-            for (var candidate : candidates) bound.add(prepare(candidate));
-            if (recordIssuances != null && !bound.isEmpty()) {
-                recordIssuances.accept(bound.stream()
+            for (var candidate : candidates) bound.add(preparer.apply(candidate));
+            if (journal != null && !bound.isEmpty()) {
+                journal.accept(bound.stream()
                         .map(issuance).toList());
             }
         } catch (RuntimeException | Error failure) {
@@ -104,14 +162,28 @@ public final class StagePartitionDispatcher {
     public record Candidate(SubmitTaskRequest request, WorkerInfo worker) { }
 
     private Candidate prepare(Candidate candidate) {
+        return prepareStamped(bindDestination(candidate));
+    }
+
+    private Candidate bindDestination(Candidate candidate) {
+        var stamped = dispatcher.bindControlIdentity(dispatcher.bindWorkerIdentity(
+                candidate.request(), candidate.worker()));
+        requirePreservedAttempt(candidate.request(), stamped);
+        return new Candidate(stamped, candidate.worker());
+    }
+
+    private Candidate prepareStamped(Candidate candidate) {
+        var bound = bindStamped(candidate);
+        canceller.prepareTaskDispatch(bound.request(), bound.worker());
+        return bound;
+    }
+
+    private Candidate bindStamped(Candidate candidate) {
         var request = candidate.request();
-        var worker = candidate.worker();
-        var targetBound = dispatcher.bindWorkerIdentity(request, worker);
-        var bound = dispatcher.bindSourceInput(accessBinder.apply(dispatcher.bindControlIdentity(targetBound)));
+        var bound = dispatcher.bindSourceInput(accessBinder.apply(request));
         requirePreservedAttempt(request, bound);
         remainingMillis(bound);
-        canceller.prepareTaskDispatch(bound, worker);
-        return new Candidate(bound, worker);
+        return new Candidate(bound, candidate.worker());
     }
 
     private Issued send(Candidate candidate, Consumer<SubmitTaskRequest> beforeSend) {

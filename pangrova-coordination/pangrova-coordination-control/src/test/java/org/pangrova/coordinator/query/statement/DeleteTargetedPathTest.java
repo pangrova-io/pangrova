@@ -28,7 +28,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DeleteTargetedPathTest {
 
     private static final QuerySession TEST_SESSION =
-            new QuerySession("q-delete", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+            new QuerySession("q-delete", Map.of(), null, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
 
     @Test
     void deleteIsRoutableThroughDispatcher() {

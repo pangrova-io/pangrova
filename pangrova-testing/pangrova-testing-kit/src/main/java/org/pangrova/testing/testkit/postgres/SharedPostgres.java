@@ -14,11 +14,23 @@ public final class SharedPostgres {
 
     /** Returns a datasource isolated even from fixed-schema objects in another test. */
     public static DataSource isolatedDataSource() throws SQLException {
+        return PostgresTestDatabases.create(administrator());
+    }
+
+    /**
+     * Returns a datasource in its own database that still resolves unqualified objects
+     * through {@code public}, matching how the canonical and shuffle chains are deployed.
+     */
+    public static DataSource productionTopologyDataSource(String label) throws SQLException {
+        return PostgresTestDatabases.createProductionTopology(administrator(), label);
+    }
+
+    static PGSimpleDataSource administrator() {
         PGSimpleDataSource administrator = new PGSimpleDataSource();
         administrator.setURL(POSTGRES.getJdbcUrl());
         administrator.setUser(POSTGRES.getUsername());
         administrator.setPassword(POSTGRES.getPassword());
-        return PostgresTestDatabases.create(administrator);
+        return administrator;
     }
 
     private static PostgreSQLContainer<?> startPostgres() {

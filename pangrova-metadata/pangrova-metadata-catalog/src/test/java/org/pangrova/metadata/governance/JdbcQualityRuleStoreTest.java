@@ -99,14 +99,15 @@ class JdbcQualityRuleStoreTest {
         store.saveRule(createRule(30L, "to_delete", "c", "s", "t", "x", Severity.ERROR, true));
         assertThat(store.getRule(30L)).isPresent();
 
-        boolean deleted = store.deleteRule(30L);
+        boolean deleted = store.deleteRule(store.getRule(30L).orElseThrow());
         assertThat(deleted).isTrue();
         assertThat(store.getRule(30L)).isEmpty();
     }
 
     @Test
     void deleteRuleReturnsFalseForMissing() {
-        assertThat(store.deleteRule(999L)).isFalse();
+        var missing = createRule(999L, "missing", "c", "s", "t", "x", Severity.ERROR, true);
+        assertThat(store.deleteRule(missing)).isFalse();
     }
 
     @Test

@@ -21,6 +21,7 @@ public record RerankSpec(
         String modelId,
         String modelVersion,
         byte[] modelSignature,
+        byte[] modelBindingContract,
         LogicalType modelOutputType,
         CapabilityLimits modelLimits,
         String query,
@@ -35,7 +36,14 @@ public record RerankSpec(
         requireText(modelId, "modelId");
         requireText(modelVersion, "modelVersion");
         modelSignature = modelSignature.clone();
-        validateModelSignature(modelSignature);
+        requireDigest(modelSignature);
+        modelBindingContract = modelBindingContract.clone();
+        requireDigest(modelBindingContract);
+        if (java.util.Arrays.equals(modelSignature, modelBindingContract)) {
+            throw new IllegalArgumentException(
+                    "rerank deployment binding must be an independent digest of the serving "
+                            + "deployment, not the model signature");
+        }
         validateModelOutputType(modelOutputType);
         ModelResourceEnvelopes.validate(modelLimits);
         ModelResourceEnvelopes.resources(modelLimits, inputLimit, false);
@@ -67,10 +75,10 @@ public record RerankSpec(
         }
     }
 
-    private static void validateModelSignature(byte[] modelSignature) {
-        if (modelSignature.length != 32) {
+    private static void requireDigest(byte[] value) {
+        if (value.length != 32) {
             throw new IllegalArgumentException(
-                    "model signature must contain exactly 32 bytes");
+                    "model digest must contain exactly 32 bytes");
         }
     }
 
@@ -96,6 +104,11 @@ public record RerankSpec(
     @Override
     public byte[] modelSignature() {
         return modelSignature.clone();
+    }
+
+    @Override
+    public byte[] modelBindingContract() {
+        return modelBindingContract.clone();
     }
 
     @Override

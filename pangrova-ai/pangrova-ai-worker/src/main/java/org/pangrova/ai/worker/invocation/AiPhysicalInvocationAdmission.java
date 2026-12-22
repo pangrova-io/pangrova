@@ -1,6 +1,8 @@
 package org.pangrova.ai.worker.invocation;
 
 import org.pangrova.ai.api.invocation.PhysicalAttempt;
+import org.pangrova.ai.worker.context.WorkerAiCallbackScope;
+import org.pangrova.function.api.runtime.FunctionCallbackCosts;
 import org.pangrova.ai.api.invocation.ClientExchange;
 import org.pangrova.ai.api.invocation.ExchangeRegistration;
 
@@ -12,6 +14,7 @@ import static org.pangrova.ai.worker.invocation.AiInvocationBudgetManager.budget
 
 /** Logical invocation lifetime; each send has independent physical resource ownership. */
 final class AiPhysicalInvocationAdmission implements AutoCloseable {
+    private final FunctionCallbackCosts costs = WorkerAiCallbackScope.currentCosts();
     private final AiTaskBudget task;
     private final AiTaskBudget.BudgetReservation budgets;
     private final AiModelBudgetRegistry.Lease model;
@@ -23,6 +26,19 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
     private int liveAttempts;
     private boolean closed;
     private boolean finalized;
+    private boolean reused;
+
+    java.util.Optional<GeneratedEmbeddingCache.Scope> generatedScope() {
+        return task.generatedScope;
+    }
+
+    /** The logical input grant is consumed even though no HTTP attempt or transport bytes are charged. */
+    synchronized void consumeReusedBatch() {
+        requireOpen();
+        if (attempts != 0) throw new IllegalStateException("Embedding admission already consumed");
+        task.chargeLogicalItems(reservation);
+        reused = true;
+    }
 
     AiPhysicalInvocationAdmission(
             AiTaskBudget task,
@@ -39,6 +55,7 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
         this.constraints = constraints;
         this.deadline = deadline;
         this.onFinalized = onFinalized;
+        if (costs != null) costs.markGoverned();
     }
 
     PhysicalAttempt openAttempt(long requestBytes) {
@@ -75,8 +92,12 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
         return attempts;
     }
 
+    synchronized void requireActiveResult() {
+        requireOpen();
+    }
+
     private void requireOpen() {
-        if (closed) {
+        if (closed || reused) {
             throw budgetExceeded("AI provider invocation is closed");
         }
         task.requireActive();
@@ -92,7 +113,7 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
         if (closed && liveAttempts == 0 && !finalized) {
             finalized = true;
             try {
-                task.finishLogical(budgets, reservation, attempts != 0);
+                task.finishLogical(budgets, reservation, attempts != 0 || reused);
             } finally {
                 try {
                     model.close();
@@ -105,6 +126,7 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
 
     private final class Attempt implements PhysicalAttempt {
         private final AiInvocationPermits permits;
+        private final long openedNanos = System.nanoTime();
         private long responseBytes;
         private boolean finished;
 
@@ -138,11 +160,13 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
         public synchronized void close() {
             if (!finished) {
                 finished = true;
+                long elapsed = System.nanoTime() - openedNanos;
                 permits.close();
                 synchronized (AiPhysicalInvocationAdmission.this) {
                     liveAttempts--;
                     finalizeIfIdle();
                 }
+                if (costs != null) costs.recordTransport(elapsed);
             }
         }
     }

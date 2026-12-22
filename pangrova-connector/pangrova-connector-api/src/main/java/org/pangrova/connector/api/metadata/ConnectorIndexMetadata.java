@@ -1,7 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.NativeIndexCapability;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;

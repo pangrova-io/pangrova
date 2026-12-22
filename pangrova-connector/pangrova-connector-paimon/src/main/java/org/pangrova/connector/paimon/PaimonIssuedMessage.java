@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -63,10 +64,21 @@ final class PaimonIssuedMessage {
         return original;
     }
 
-    private static void requireFile(DataFileMeta file, long schema) throws IOException {
+    static void requireFile(DataFileMeta file, long schema) throws IOException {
+        requireFile(file, schema, PaimonFixedWriteMode.APPEND);
+    }
+
+    static void requireFile(DataFileMeta file, long schema,
+            PaimonFixedWriteMode mode) throws IOException {
+        long deletes = file.deleteRowCount().orElse(0L);
+        boolean validDeletes = switch (mode) {
+            case APPEND, PRIMARY_KEY_INSERT -> deletes == 0;
+            case PRIMARY_KEY_DELETE -> deletes == file.rowCount();
+            case PRIMARY_KEY_MERGE -> deletes >= 0 && deletes <= file.rowCount();
+        };
         if (!"parquet".equals(file.fileFormat()) || file.fileSize() <= 0 || file.rowCount() <= 0
                 || file.schemaId() != schema || !file.extraFiles().isEmpty() || file.externalPath().isPresent()
-                || file.deleteRowCount().orElse(0L) != 0 || file.embeddedIndex() != null) {
+                || !validDeletes || file.embeddedIndex() != null) {
             throw new IOException("Paimon issued file is outside the ordinary Parquet cohort");
         }
     }

@@ -29,7 +29,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 /** Stable requested operation, independent of a compiled plan or observed source snapshots. */
 @Experimental
 public sealed interface AttemptCommandIntent permits AttemptCommandIntent.Definition,
-        AttemptCommandIntent.Refresh, AttemptCommandIntent.ModeChange {
+        AttemptCommandIntent.Refresh, AttemptCommandIntent.ModeChange, AttemptCommandIntent.NoWorkRefresh {
 
     /** One canonical parsed definition and all immutable options that determine its requested behavior. */
     record Definition(
@@ -90,6 +90,13 @@ public sealed interface AttemptCommandIntent permits AttemptCommandIntent.Defini
         }
     }
 
+    /** A manual refresh observed the exact existing source vector without executing a new attempt. */
+    record NoWorkRefresh(String sourceVectorSha256) implements AttemptCommandIntent {
+        public NoWorkRefresh {
+            Sha256Digests.requireSha256(sourceVectorSha256, "original manual refresh source vector");
+        }
+    }
+
     /** Original requested mode and selected strategy, not re-resolved from a later head. */
     record ModeChange(RefreshMode mode, Optional<StrategyId> requestedStrategy,
             Optional<StrategyId> selectedStrategy) implements AttemptCommandIntent {
@@ -126,6 +133,9 @@ public sealed interface AttemptCommandIntent permits AttemptCommandIntent.Defini
             part(digest, "REFRESH");
             part(digest, refresh.trigger().name());
             optional(digest, refresh.due().map(Instant::toString));
+        } else if (this instanceof NoWorkRefresh unchanged) {
+            part(digest, "REFRESH_NO_WORK");
+            part(digest, unchanged.sourceVectorSha256());
         } else if (this instanceof ModeChange change) {
             part(digest, "SET_REFRESH_MODE");
             part(digest, change.mode().name());

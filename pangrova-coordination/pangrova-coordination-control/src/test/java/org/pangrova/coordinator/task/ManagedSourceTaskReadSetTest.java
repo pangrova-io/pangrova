@@ -5,6 +5,10 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.RetainedBlobReadContract;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -23,6 +27,87 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ManagedSourceTaskReadSetTest {
+    @Test
+    void directRetainedBlobWithoutSplitsKeepsTheOriginalVersionInTheIssuanceJournal() {
+        var request = retainedBlob();
+        var retained = CoordinatorTaskTracker.managedSourceReads(request);
+        var source = RetainedBlobReadContract.requireSelection(
+                RetainedBlobReadContract.directLeaf(request).orElseThrow());
+        assertThat(request.getSplitsCount()).isZero();
+        assertThat(retained.attemptSha256()).isEqualTo(Sha256Digests.sha256Hex(request.getAttempt().toByteArray()));
+        assertThat(retained.memberships()).containsExactly(
+                org.pangrova.query.api.journal.ManagedSourceReadSet.Membership.from(source));
+        assertThatThrownBy(() -> CoordinatorTaskTracker.managedSourceReads(request.toBuilder()
+                .setSecurity(request.getSecurity().toBuilder().setTenantId("other")).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CoordinatorTaskTracker.managedSourceReads(request.toBuilder()
+                .setResourceGrant(request.getResourceGrant().toBuilder().setObjectStoreReadBytes(32)).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static TaskRequest retainedBlob() {
+        String scope = "b".repeat(64);
+        String membership = "a".repeat(64);
+        String root = "s3://bucket/warehouse";
+        String manifestPath = "_pangrova/prepared/" + membership + ".manifest";
+        String descriptorPath = "data/descriptor.lance";
+        var content = ProtocolChecksums.sha256(new byte[]{12});
+        var binding = CatalogExecutionBinding.newBuilder().setCatalogName("catalog").setConnectorProvider("lance")
+                .setCatalogIncarnationId("incarnation").setCatalogRevision(1).setConfigurationFingerprint(content)
+                .build();
+        var source = new AcceptedSourceSnapshot(new SourceCatalogDeployment("catalog", "incarnation", 1),
+                "tenant", "table", 1, root, 1, manifestPath, content.getDigest().toByteArray(),
+                content.getDigest().toByteArray(), 128, "V2", membership, 1, scope);
+        var originalScope = new CatalogObjectMembership.Scope(scope, root);
+        var data = new CatalogObjectMembership.Receipt(scope, root + "/" + descriptorPath, "descriptor-v1", 8,
+                java.util.HexFormat.of().formatHex(content.getDigest().toByteArray()));
+        String selectedDigest = CatalogObjectMembership.retained(originalScope,
+                java.util.List.of(data).iterator()).digest(originalScope);
+        var digest = Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(java.util.HexFormat.of().parseHex(selectedDigest))).build();
+        var selection = org.pangrova.protocol.v2.LanceBlobSelection.newBuilder()
+                .setAcceptedSnapshot(SourceSnapshotCodec.encode(source, binding))
+                .setManifest(receipt(scope, manifestPath, "manifest-v1", 128, content))
+                .addDescriptorObjects(receipt(scope, descriptorPath, "descriptor-v1", 8, content))
+                .setCompleteDataObjects(1).setSemanticSchemaSha256(content)
+                .setSelectedMembershipSha256(digest).setCompleteMembershipSha256(digest)
+                .setFieldName("payload").setMetadataBudgetBytes(4096).setDecodedByteBudget(8192)
+                .setObjectReadBudgetBytes(65536).build();
+        var read = org.pangrova.protocol.v2.RetainedBlobReadDetail.newBuilder().setPlanNodeId("blob")
+                .setSelection(selection).setDatasetManifestSha256(content.getDigest())
+                .setOutputSchema(RetainedBlobReadContract.outputSchema())
+                .setOriginalPlan(org.pangrova.protocol.v2.LanceBlobPlanResult.newBuilder()
+                        .setIsNull(true).setSdkJoined(true).setFieldName("payload")
+                        .setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()))).build();
+        var plan = RetainedBlobReadContract.plan(read).toByteString();
+        return TaskRequest.newBuilder()
+                .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId("query").setTaskId("task")
+                        .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                        .setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                                .setOwnerId("coordinator").setOwnerIncarnation("process").setFencingToken(1))
+                        .setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
+                                .setAdmissionDomainId("90bbde45-e0d8-4f69-a88b-5658f136cecc")
+                                .setIncarnationId("a11dd062-4054-42a7-9779-ed12508bf42d")))
+                .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
+                        .setGrantId("grant").setCpuSlots(1).setNativeMemoryBytes(16 * 1024 * 1024)
+                        .setShuffleBufferBytes(128 * 1024).setObjectStoreReadBytes(65536))
+                .setProtocol(CanonicalProtocolIdentity.current())
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader"))
+                .setTaskKind(org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ)
+                .setExecutionOptions(TaskExecutionOptions.newBuilder().setDirectResultOutput(true))
+                .setDeadlineEpochMs(1000).setSubstraitPlan(plan)
+                .setSubstraitPlanChecksum(ProtocolChecksums.sha256(plan.toByteArray())).build();
+    }
+
+    private static org.pangrova.protocol.v2.LanceReadObjectReceipt receipt(
+            String scope, String path, String version, long bytes, Checksum content) {
+        return org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder().setRelativePath(path)
+                .setContentSha256(content).setRevision(org.pangrova.protocol.v2.ExactObjectRevisionRef.newBuilder()
+                        .setProvider(org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_S3)
+                        .setScopeSha256(ByteString.copyFrom(java.util.HexFormat.of().parseHex(scope)))
+                        .setObjectKey("warehouse/" + path).setVersionId(version).setSizeBytes(bytes)).build();
+    }
+
     @Test
     void exactNetworkSplitEvidenceDeduplicatesMembershipAndRejectsDifferentTenantOrManifest() {
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("catalog").setConnectorProvider("lance")

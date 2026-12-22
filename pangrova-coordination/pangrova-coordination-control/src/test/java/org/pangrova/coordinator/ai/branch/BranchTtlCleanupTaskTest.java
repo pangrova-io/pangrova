@@ -33,9 +33,11 @@ import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSystemTable;
 import org.pangrova.connector.api.metadata.SnapshotReference;
 import org.pangrova.connector.api.enums.ConditionalBranchDropResult;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -60,11 +62,85 @@ class BranchTtlCleanupTaskTest {
         metadata = new InMemoryMetadata();
         Connector connector = new MetadataOnlyConnector(metadata);
         ConnectorHandleFactory chf = desc -> new ConnectorCatalogHandle(desc, connector);
-        catalogRegistry = new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments(), chf, null, null);
+        catalogRegistry = new CatalogRegistry(memoryTableStores(), new CatalogDeployments(), chf, null, null);
         catalogRegistry.register(new CatalogDescriptor(
                 "test_catalog", CatalogType.CONNECTOR, "test",
                 CatalogState.ACTIVE, Map.of(), null, null));
+        for (String name : List.of("ttl_table", "no_ttl_table")) {
+            catalogRegistry.tableControl().registrations().registerCreated("test_catalog", "default", name,
+                    "owner", Optional.of(metadata.identity), Optional.empty()).orElseThrow();
+        }
         cleanupTask = new BranchTtlCleanupTask(catalogRegistry, 60);
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void tearDown() {
+        cleanupTask.close();
+    }
+
+    @Test
+    void doesNotOpenObservedLinkedOrAnotherTenantsTable() {
+        for (String name : List.of("observed", "linked", "foreign_table")) {
+            metadata.addTable("default", name, Map.of("branch.ttl", "1d"));
+            metadata.addBranch("default", name, "expired", 100L);
+        }
+        metadata.addSnapshotTimestamp(100L, Instant.EPOCH);
+        var registrations = catalogRegistry.tableControl().registrations();
+        registrations.adopt("test_catalog", "default", "linked", "owner",
+                Optional.of(metadata.identity), Optional.empty());
+        var session = org.pangrova.metadata.connector.DefaultConnectorSession.fromSessionContext(
+                new org.pangrova.metadata.api.session.MetadataSessionContext("owner", "test_catalog", "default",
+                        "UTC", "en", Map.of(), "other", "", "create-foreign"));
+        var foreign = registrations.registerCreatedFromConnector(metadata, session, "test_catalog", "default",
+                "foreign_table", "owner", catalogRegistry.requireCurrentCatalogIdentity("test_catalog")).orElseThrow();
+        assertThat(foreign.observationTenant()).isEqualTo("other");
+        metadata.lookups.clear();
+
+        assertThat(cleanupTask.runCleanup().tablesScanned()).isZero();
+        assertThat(metadata.lookups).containsExactlyInAnyOrder("ttl_table", "no_ttl_table");
+        assertThat(metadata.dropAttempts).isZero();
+    }
+
+    @Test
+    void replacementAfterTimestampResolutionPreventsAnyMutation() {
+        addTwoExpiredBranches();
+        metadata.afterTimestamp = () -> metadata.identity =
+                new TableIdentity("ICEBERG", "replacement", "file:/managed", "schema");
+        assertThat(cleanupTask.runCleanup().branchesDropped()).isZero();
+        assertThat(metadata.dropAttempts).isZero();
+    }
+
+    @Test
+    void disabledTtlAfterTheFirstCommitStopsTheRemainingRemovals() {
+        addTwoExpiredBranches();
+        metadata.afterDrop = () -> {
+            metadata.tables.clear();
+            metadata.addTable("default", "ttl_table", Map.of());
+        };
+        assertThat(cleanupTask.runCleanup().branchesDropped()).isEqualTo(1);
+        assertThat(metadata.dropAttempts).isEqualTo(1);
+        assertThat(metadata.refs).hasSize(1);
+    }
+
+    @Test
+    void leadershipLossAndImmediateReacquisitionInvalidateTheOldPass() {
+        addTwoExpiredBranches();
+        cleanupTask.start();
+        metadata.afterTimestamp = () -> {
+            cleanupTask.stop();
+            cleanupTask.start();
+        };
+        assertThat(cleanupTask.runCleanup().branchesDropped()).isZero();
+        assertThat(metadata.dropAttempts).isZero();
+        metadata.afterTimestamp = () -> {};
+        assertThat(cleanupTask.runCleanup().branchesDropped()).isEqualTo(2);
+    }
+
+    @Test
+    void overflowingRetentionNeverShrinksToAnExpiredAge() {
+        assertThat(BranchTtlCleanupTask.parseDuration("9223372036854775809d")).isNull();
+        assertThat(BranchTtlCleanupTask.parseDuration("1152921504606846977h")).isNull();
+        assertThat(BranchTtlCleanupTask.parseDuration("9223372036854775807m")).isNull();
     }
 
     @Test
@@ -173,6 +249,15 @@ class BranchTtlCleanupTaskTest {
     }
 
     @Test
+    void explicitReferenceLifetimeDoesNotBlockOtherExpiredBranches() {
+        addTwoExpiredBranches();
+        metadata.retainedBranch = "expired_a";
+        assertThat(cleanupTask.runCleanup().branchesDropped()).isEqualTo(1);
+        assertThat(metadata.dropAttempts).isEqualTo(2);
+        assertThat(metadata.droppedBranches).containsExactly("expired_b");
+    }
+
+    @Test
     void cleanup_unknownCommitStopsCurrentTableUntilFreshCycle() {
         addTwoExpiredBranches();
         metadata.forcedDropResult = ConditionalBranchDropResult.COMMIT_STATE_UNKNOWN;
@@ -259,7 +344,11 @@ class BranchTtlCleanupTaskTest {
         private final java.util.Map<Long, Instant> snapshotTimestamps = new java.util.HashMap<>();
         final CopyOnWriteArrayList<String> droppedBranches = new CopyOnWriteArrayList<>();
         private ConditionalBranchDropResult forcedDropResult;
+        private String retainedBranch;
         private int dropAttempts;
+        private Runnable afterTimestamp = () -> {};
+        private Runnable afterDrop = () -> {};
+        private final List<String> lookups = new ArrayList<>();
 
         void addTable(String schema, String table, Map<String, String> properties) {
             tables.add(new TableEntry(schema, table, properties));
@@ -278,7 +367,15 @@ class BranchTtlCleanupTaskTest {
         }
 
         @Override
+        public Optional<TableIdentity> getTableIdentity(ConnectorSession session, ConnectorTableHandle handle) {
+            return Optional.of(identity);
+        }
+
+        private TableIdentity identity = new TableIdentity("ICEBERG", "registered", "file:/managed", "schema");
+
+        @Override
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
+            lookups.add(tableName.table());
             return tables.stream()
                     .filter(t -> t.schema.equals(tableName.schema()) && t.table.equals(tableName.table()))
                     .findFirst()
@@ -292,8 +389,7 @@ class BranchTtlCleanupTaskTest {
             return tables.stream()
                     .filter(t -> t.schema.equals(h.schema()) && t.table.equals(h.table()))
                     .findFirst()
-                    .map(t -> new ConnectorTableMetadata(
-                            new SchemaTableName(t.schema, t.table), List.of(), t.properties))
+                    .map(t -> new ConnectorTableMetadata(new SchemaTableName(t.schema, t.table), List.of(), List.of(), t.properties))
                     .orElseThrow();
         }
 
@@ -323,6 +419,19 @@ class BranchTtlCleanupTaskTest {
         }
 
         @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
+        }
+
+        @Override
         public List<SnapshotReference> listSnapshotReferences(
                 ConnectorSession session, ConnectorTableHandle table) {
             TestTableHandle h = (TestTableHandle) table;
@@ -342,6 +451,7 @@ class BranchTtlCleanupTaskTest {
         @Override
         public Optional<Instant> resolveSnapshotTimestamp(
                 ConnectorSession session, String schemaName, String tableName, long snapshotId) {
+            afterTimestamp.run();
             return Optional.ofNullable(snapshotTimestamps.get(snapshotId));
         }
 
@@ -349,7 +459,9 @@ class BranchTtlCleanupTaskTest {
         public ConditionalBranchDropResult dropBranchIfSnapshotMatches(
                 ConnectorSession session, ConnectorTableHandle table,
                 String branchName, long expectedSnapshotId) {
+            assertThat(session.getProperties()).containsEntry("tenant_id", "system");
             dropAttempts++;
+            if (branchName.equals(retainedBranch)) return ConditionalBranchDropResult.RETAINED;
             if (forcedDropResult != null) {
                 return forcedDropResult;
             }
@@ -357,6 +469,7 @@ class BranchTtlCleanupTaskTest {
                     && "BRANCH".equals(r.type) && r.snapshotId == expectedSnapshotId);
             if (removed) {
                 droppedBranches.add(branchName);
+                afterDrop.run();
                 return ConditionalBranchDropResult.DROPPED;
             }
             return ConditionalBranchDropResult.REF_CHANGED;
@@ -373,15 +486,19 @@ class BranchTtlCleanupTaskTest {
 
     private record TestTableHandle(String schema, String table) implements ConnectorTableHandle {}
 
-    private static final class EmptyCatalogDeployments implements CatalogDeploymentRepository {
+    private static final class CatalogDeployments implements CatalogDeploymentRepository {
         @Override
         public java.util.Optional<org.pangrova.metadata.api.catalog.CatalogDescriptor>
                 findCatalogDescriptorRevision(String name, String incarnationId, long revision) {
             throw new UnsupportedOperationException("This fixture does not store deployment history");
         }
 
-        @Override public void saveCatalogDescriptor(CatalogDescriptor d) {}
-        @Override public Optional<CatalogDescriptor> getCatalogDescriptor(String n) { return Optional.empty(); }
+        private CatalogDescriptor saved;
+
+        @Override public void saveCatalogDescriptor(CatalogDescriptor d) { saved = d; }
+        @Override public Optional<CatalogDescriptor> getCatalogDescriptor(String n) {
+            return Optional.ofNullable(saved).filter(value -> value.name().equals(n));
+        }
         @Override public boolean deleteCatalogDescriptor(CatalogDeploymentIdentity expected) { throw new UnsupportedOperationException("Read-only catalog fixture"); }
         @Override public List<CatalogDescriptor> listAllCatalogDescriptors() { return List.of(); }
 

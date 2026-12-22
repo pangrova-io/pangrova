@@ -115,7 +115,7 @@ class ScalarSourceDrainIntegrationTest {
         var resolver = new ConnectorAccessorResolver(registry);
         var observedRow = new AtomicReference<List<Comparable<?>>>();
         var strategies = new IndexEngineRegistry(List.of(failingStrategy(observedRow)));
-        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies.providers()));
+        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(strategies.providers()), true);
         Path indexDirectory = directory.resolve("indexes");
         var config = new IndexingConfig(indexDirectory.toUri().toString(), false, null, null);
         try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, strategies,
@@ -123,12 +123,15 @@ class ScalarSourceDrainIntegrationTest {
                 new MetadataBackedGenerationChecker(indexes), new DeferredSnapshotPinProvider(indexes, null, resolver),
                 null), null)) {
             var services = new IndexBuildServices(builds, null);
-            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeCreateIndex(new CreateIndexStatement("failed_strategy", Identifier.of("cat", "db", "items"),
                         List.of("id"), "BTREE", false, Map.of(), true),
                         new QuerySession("scalar-drain", Map.of(),
                                 new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT,
-                                Optional.empty(), new OtelExecutionTraceContextFactory().capture()));
+                                Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
             }
             assertThat(observedRow.get()).containsExactly(3L);
             var descriptor = indexes.findIndexesByTable(TENANT, "cat", "db", "items").get(0);

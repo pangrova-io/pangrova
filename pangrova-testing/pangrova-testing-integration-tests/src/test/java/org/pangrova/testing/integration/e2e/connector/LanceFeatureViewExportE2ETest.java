@@ -103,6 +103,9 @@ class LanceFeatureViewExportE2ETest extends PangrovaE2ETestBase {
         executeDml("INSERT INTO " + source + " VALUES (4, TIMESTAMP '2025-01-04 00:00:00', 'newer')");
         configurePolicies(2, "'hidden'");
         String definition = definition(source);
+        String forged = definition.replace("\"lineage\":[\"" + source + "\"]", "\"lineage\":[\"other.raw.rows\"]");
+        assertThat(executeExpectingError("CREATE FEATURE VIEW " + view + " VERSION 1 AS '" + forged + "'"))
+                .contains("lineage");
         executeDdl("CREATE FEATURE VIEW " + view + " VERSION 1 AS '" + definition + "'");
         TypedRow first = executeQuery("MATERIALIZE FEATURE VIEW " + view + " VERSION 1 SNAPSHOT '" + snapshot + "'")
                 .get(0);
@@ -124,7 +127,7 @@ class LanceFeatureViewExportE2ETest extends PangrovaE2ETestBase {
                 .contains("source_plan_base64");
         executeDdl("CREATE FEATURE VIEW " + view + "_limit VERSION 1 AS '"
                 + definition.replace("FROM " + source, "FROM " + source + " LIMIT 1") + "'");
-        var limited = org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores.jdbc(
+        var limited = org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores.jdbc(
                 stateStoreDataSource(), ModelAuthorityFixtures.artifacts().builds(stateStoreDataSource())).features()
                 .findFeatureView(new org.pangrova.ai.control.feature.FeatureCatalogStore.FeatureViewId(
                         tenant, CATALOG, "default", view.substring(view.lastIndexOf('.') + 1) + "_limit"), 1)

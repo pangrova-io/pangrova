@@ -37,6 +37,8 @@ coordinator:
     placement-provider: load-balanced
     timeout: "5m"
     max-concurrent: 100
+    adaptive:
+      enabled: true
 
   # Per-task byte grant. Zero disables task spilling; positive values also
   # require worker.spill.directory on each executing Worker.
@@ -104,9 +106,6 @@ indexing:
   eval:
     parallelism: 8
     timeout-ms: 5000
-    circuit-failure-threshold: 5
-    circuit-open-seconds: 60
-    include-stale: true
   gc:
     interval-minutes: 60
     grace-period-minutes: 1440

@@ -20,12 +20,55 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Base64;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IcebergSnapshotPinProviderTest {
     @TempDir Path warehouse;
+
+    @Test
+    void ordinaryRefChangesCannotImpersonateOrRemoveRetentionOwners() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), new Schema(
+                    Types.NestedField.required(1, "id", Types.LongType.get())));
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec())
+                    .withPath(table.location() + "/data/items.parquet").withFormat(FileFormat.PARQUET)
+                    .withRecordCount(1).withFileSizeInBytes(32).build()).commit();
+            long snapshot = table.currentSnapshot().snapshotId();
+            var handle = org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory.fromTable(
+                    "db", "items", table);
+            var options = org.pangrova.connector.api.metadata.BranchCreationOptions.current();
+            for (String tag : Set.of(SnapshotPinTags.forSnapshot("index", 1, "build", Long.toString(snapshot)),
+                    IcebergMaterializationPins.tagName("refresh", snapshot), "pangrova_index_unknown")) {
+                assertThatThrownBy(() -> IcebergRefOperations.createTag(table, handle, tag))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+                assertThatThrownBy(() -> IcebergRefOperations.createBranch(table, handle, tag, options))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+                table.manageSnapshots().createTag(tag, snapshot).setMaxRefAgeMs(tag, Long.MAX_VALUE).commit();
+                assertThatThrownBy(() -> IcebergRefOperations.dropTag(table, handle, tag))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reserved");
+                table.refresh();
+                assertThat(table.refs().get(tag).snapshotId()).isEqualTo(snapshot);
+            }
+            String held = IcebergMaterializationPins.tagName("refresh", snapshot);
+            long deadline = System.currentTimeMillis() + 1000;
+            assertThat(IcebergSnapshotExpiration.preview(table, 1, deadline)).isZero();
+            table.manageSnapshots().setMaxRefAgeMs(held, 1L).commit();
+            assertThatThrownBy(() -> IcebergSnapshotExpiration.preview(table, 1, deadline))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            assertThatThrownBy(() -> IcebergSnapshotExpiration.commit(catalog, table, 1, deadline))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            table.refresh();
+            assertThat(table.refs()).containsKey(held);
+            IcebergRefOperations.createTag(table, handle, "release");
+            IcebergRefOperations.dropTag(table, handle, "release");
+            assertThat(table.refs()).doesNotContainKey("release");
+        }
+    }
 
     @Test
     void datasetRetentionSurvivesRealExpiryAndRejectsWrongIncarnation() throws IOException {
@@ -298,6 +341,89 @@ class IcebergSnapshotPinProviderTest {
     }
 
     @Test
+    void expirationChecksTheOriginalMaintenanceLeaseAtTheMetadataCommit() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "expiring"), new Schema(
+                    Types.NestedField.required(1, "id", Types.LongType.get())));
+            table.newAppend().commit();
+            long retained = table.currentSnapshot().snapshotId();
+            table.newAppend().commit();
+            var base = ((org.apache.iceberg.HasTableOperations) table).operations().refresh();
+            var original = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(
+                    java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), "holder", 1,
+                    IcebergReadBinder.currentVersion(base).token());
+            var live = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var prepared = IcebergSnapshotExpiration.prepare(catalog, table, 1, System.currentTimeMillis() + 1000,
+                    java.util.Optional.of(original), () -> {
+                        if (!live.get()) throw new IllegalStateException("retired maintenance owner");
+                    });
+            live.set(false);
+            assertThatThrownBy(prepared::commit).hasMessageContaining("retired maintenance owner");
+            table.refresh();
+            assertThat(table.snapshot(retained)).isNotNull();
+            table.newAppend().commit();
+            assertThatThrownBy(() -> IcebergSnapshotExpiration.prepare(catalog, table, 1,
+                    System.currentTimeMillis() + 1000, java.util.Optional.of(original), () -> {}))
+                    .hasMessageContaining("admitted table version");
+        }
+    }
+
+    @Test
+    void alteredOwnerCannotAuthorizeRetentionReleaseOrExpiration() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), new Schema(
+                    Types.NestedField.required(1, "id", Types.LongType.get())));
+            table.newAppend().commit();
+            long snapshot = table.currentSnapshot().snapshotId();
+            String token = Long.toString(snapshot);
+            var owner = new SnapshotPinOwner("index-1", 0, "attempt-1");
+            String tag = SnapshotPinTags.forSnapshot(owner.indexId(), owner.generation(), owner.attemptId(), token);
+            var pins = new IcebergSnapshotPinProvider(catalog);
+            pins.pinSnapshot("cat", "db", "items", token, owner);
+            table.refresh();
+            table.newAppend().commit();
+            long deadline = System.currentTimeMillis() + 1000;
+            var prepared = IcebergSnapshotExpiration.prepare(catalog, table, 1, deadline);
+            table.manageSnapshots().setMaxRefAgeMs(tag, 1L).commit();
+            assertThatThrownBy(prepared::commit).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("metadata changed");
+            assertThatThrownBy(() -> pins.pinSnapshot("cat", "db", "items", token, owner))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "items", token, owner))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            assertThatThrownBy(() -> pins.unpinSnapshot("cat", "db", "items", token, owner))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            assertThatThrownBy(() -> pins.getPinnedSnapshots("cat", "db", "items"))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            assertThatThrownBy(() -> pins.getSnapshotPinsForIndex("cat", "db", "items", owner.indexId()))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            assertThatThrownBy(() -> IcebergSnapshotExpiration.preview(table, 1, deadline))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            assertThatThrownBy(() -> IcebergSnapshotExpiration.commit(catalog, table, 1, deadline))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            table.refresh();
+            assertThat(table.snapshot(snapshot)).isNotNull();
+            assertThat(table.refs().get(tag).maxRefAgeMs()).isEqualTo(1L);
+            table.manageSnapshots().removeTag(tag).commit();
+            table.manageSnapshots().createTag(tag, snapshot).commit();
+            assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "items", token, owner))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("retention");
+            table.manageSnapshots().removeTag(tag).commit();
+            table.manageSnapshots().createBranch(tag, snapshot).commit();
+            assertThatThrownBy(() -> pins.getPinnedSnapshots("cat", "db", "items"))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("differs");
+            assertThatThrownBy(() -> pins.getSnapshotPinsForIndex("cat", "db", "items", owner.indexId()))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("differs");
+            assertThatThrownBy(() -> IcebergSnapshotExpiration.commit(catalog, table, 1, deadline))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("differs");
+        }
+    }
+
+    @Test
     void replacementSnapshotKeepsOldRefUntilItsOwnRelease() throws IOException {
         HadoopTestGuard.assumeHadoopCompatible();
         try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
@@ -317,15 +443,28 @@ class IcebergSnapshotPinProviderTest {
             var secondFile = DataFiles.builder(table.spec())
                     .withPath(table.location() + "/data/second.parquet")
                     .withFormat(FileFormat.PARQUET).withRecordCount(1).withFileSizeInBytes(32).build();
-            table.newFastAppend().appendFile(secondFile).commit();
+            table.refresh();
+            table.newRewrite().rewriteFiles(Set.of(firstFile), Set.of(secondFile)).commit();
+            assertThat(table.currentSnapshot().operation()).isEqualTo(org.apache.iceberg.DataOperations.REPLACE);
             long second = table.currentSnapshot().snapshotId();
             pins.pinSnapshot("cat", "db", "items", Long.toString(second), secondOwner);
+            long deadline = System.currentTimeMillis() + 1000;
+            pins.unpinSnapshot("cat", "db", "items", Long.toString(first), secondOwner);
+            assertThat(IcebergSnapshotExpiration.preview(table, 1, deadline)).isZero();
+            assertThat(IcebergSnapshotExpiration.commit(catalog, table, 1, deadline)).isZero();
+            table.refresh();
+            assertThat(table.snapshot(first)).isNotNull();
             assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", "index-1"))
                     .containsExactlyInAnyOrder(
                             new SnapshotPinReference(Long.toString(first), firstOwner),
                             new SnapshotPinReference(Long.toString(second), secondOwner));
 
             pins.unpinSnapshot("cat", "db", "items", Long.toString(first), firstOwner);
+            assertThat(IcebergSnapshotExpiration.preview(table, 1, deadline)).isOne();
+            assertThat(IcebergSnapshotExpiration.commit(catalog, table, 1, deadline)).isOne();
+            table.refresh();
+            assertThat(table.snapshot(first)).isNull();
+            pins.validateSnapshotPin("cat", "db", "items", Long.toString(second), secondOwner);
             assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", "index-1"))
                     .containsExactly(new SnapshotPinReference(Long.toString(second), secondOwner));
         }

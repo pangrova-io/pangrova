@@ -117,13 +117,33 @@ final class QueryDurableRecovery implements AutoCloseable {
         return deferred;
     }
 
+    /** Seals and cleans only after the joined current result and its predecessors have all exited. */
+    boolean cleanupJoinedResult(ExecutionAnchor claim,
+            org.pangrova.persistence.query.api.state.LiveReadCheckpointJournal journal) {
+        if (shuffleCleanupIntents == null) {
+            throw new IllegalStateException("Joined result cleanup requires governed remote Shuffle");
+        }
+        return switch (journal.confirmJoinedResultDrains(claim)) {
+            case CONFIRMED -> {
+                cleanupProvenRemote(claim);
+                yield true;
+            }
+            // The successor now holds the same frozen scope; no local cleanup may use a stale grant.
+            case LOST_CLAIM -> true;
+            default -> false;
+        };
+    }
+
     boolean releaseRecoveredQuery(ExecutionAnchor claim) {
         boolean remote = shuffleCleanupIntents != null;
-        if (remote && shuffleCleanupIntents.prepareProvenRecovery(claim)) {
-            var owner = new ShuffleExecutionOwner(claim.ownerId(), claim.ownerIncarnation(), claim.fencingToken());
-            queryDispatcher.recoverShuffleCleanup(claim.executionId(), owner);
-        }
+        if (remote) cleanupProvenRemote(claim);
         return coordination.releaseDrainedRecoveryClaim(claim, remote);
     }
 
+    private void cleanupProvenRemote(ExecutionAnchor claim) {
+        if (shuffleCleanupIntents.prepareProvenRecovery(claim)) {
+            var owner = new ShuffleExecutionOwner(claim.ownerId(), claim.ownerIncarnation(), claim.fencingToken());
+            queryDispatcher.recoverShuffleCleanup(claim.executionId(), owner);
+        }
+    }
 }

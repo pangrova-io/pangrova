@@ -15,14 +15,13 @@ package org.pangrova.worker.task;
 
 import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.worker.exception.TaskAdmissionException;
-import org.pangrova.worker.task.report.TaskStatusReporter;
 import org.pangrova.worker.enums.TaskState;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
-import org.pangrova.protocol.execution.TaskDescriptor;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -139,6 +138,12 @@ final class TaskSubmissionHandler {
     private TaskAdmissionRegistry.Reservation reserveSubmission(SubmitTaskRequest request) {
         var canonical = request.taskRequest();
         owner.verifyExecutionOwnerForAdmission(request);
+        // The stage wire contract alone does not establish durable dispatch and drain ownership.
+        if (canonical.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE
+                && !owner.compactionStageSupported(canonical)) {
+            throw new TaskAdmissionException(TaskAdmissionReason.CLOSED,
+                    "Distributed compaction staging is not qualified for Worker admission");
+        }
         if (canonical.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST
                 && !owner.cdcIngestSupported()) {
             throw new TaskAdmissionException(TaskAdmissionReason.CLOSED,
@@ -244,32 +249,14 @@ final class TaskSubmissionHandler {
         owner.tasks.remove(info);
     }
 
-    String submitTask(TaskDescriptor descriptor) {
-        checkNotNull(descriptor, "descriptor must not be null");
-        owner.verifyControlEpochForAdmission(null);
-        owner.tasks.requireCapacity();
-        String taskId =
-                owner.tasks.nextId(descriptor.queryId().toString());
-        String queryId = descriptor.queryId().toString();
-        TaskInfo info = new TaskInfo(taskId, queryId, descriptor, Instant.now());
-        owner.tasks.register(info);
-        owner.transition(taskId, TaskState.INITIALIZING);
-        QueryCancellationPropagator prop = owner.cancellationPropagator;
-        if (prop != null) {
-            prop.registerTask(queryId, taskId);
-        }
-        if (owner.statusCollector != null) {
-            owner.statusCollector.logTaskSubmitted(taskId);
-        }
-        LOG.info("event=task_submitted_no_wiring taskId={} queryId={}", taskId, queryId);
-        return taskId;
-    }
-
     private void reserveTenantQuota(TaskInfo info) {
         TenantExecutionQuotaEnforcer enforcer = owner.quotaEnforcer;
         String tenantId = info.request().taskRequest().getSecurity().getTenantId();
         if (enforcer != null && tenantId != null && !tenantId.isBlank()) {
-            if (!enforcer.tryReserveTask(info.taskId(), tenantId)) {
+            long heap = info.memoryAccount().requestedJvmHeapReservationBytes();
+            boolean reserved = heap > 0 ? enforcer.tryReserveTask(info.taskId(), tenantId, heap)
+                    : enforcer.tryReserveTask(info.taskId(), tenantId);
+            if (!reserved) {
                 throw new IllegalStateException(
                         "Tenant quota exceeded: tenantId="
                                 + tenantId

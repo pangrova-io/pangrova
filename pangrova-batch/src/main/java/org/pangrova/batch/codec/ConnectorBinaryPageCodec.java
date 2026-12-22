@@ -2,7 +2,7 @@ package org.pangrova.batch.codec;
 
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.batch.api.page.NativePage;
-import org.pangrova.batch.api.enums.BatchFormat;
+import org.pangrova.batch.api.page.enums.BatchFormat;
 
 import org.pangrova.common.api.annotation.Experimental;
 
@@ -51,6 +51,12 @@ public final class ConnectorBinaryPageCodec {
 
     private ConnectorBinaryPageCodec() {
         throw new AssertionError("Utility class");
+    }
+
+    /** Reports the existing binary codec's supported non-null canonical Java scalar classes. */
+    public static boolean supportsRawClass(Class<?> valueClass) {
+        return valueClass == String.class || valueClass == Integer.class || valueClass == Long.class
+                || valueClass == Double.class || valueClass == Boolean.class;
     }
 
     /**

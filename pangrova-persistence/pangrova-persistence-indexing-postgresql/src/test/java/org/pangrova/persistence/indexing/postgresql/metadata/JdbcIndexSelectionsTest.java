@@ -1,5 +1,10 @@
 package org.pangrova.persistence.indexing.postgresql.metadata;
 
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
+import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectReceipt;
+import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectScope;
 import org.pangrova.persistence.indexing.api.enums.ScalarGenerationCoverageState;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
@@ -16,6 +21,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import javax.sql.DataSource;
@@ -32,7 +39,6 @@ import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
-import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
 
@@ -64,13 +70,6 @@ class JdbcIndexSelectionsTest {
         store.registerIndex(descriptor("foreign", "other", IndexState.READY, IndexType.VECTOR));
         assertThat(store.findIndexesByIds(List.of(SPECIAL, SPECIAL, "missing"))).containsOnlyKeys(SPECIAL);
         assertThat(store.findIndexesByIds(List.of())).isEmpty();
-        assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
-                List.of(SPECIAL), false)).extracting(IndexDescriptor::indexId).containsExactly(SPECIAL);
-        assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
-                List.of("missing", SPECIAL, SPECIAL), true)).extracting(IndexDescriptor::indexId)
-                .containsExactlyInAnyOrder(SPECIAL, "stale");
-        assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
-                List.of(), true)).isEmpty();
         assertThat(store.findIndexesByIds(List.of("building", "foreign"))).hasSize(2);
     }
 
@@ -154,6 +153,56 @@ class JdbcIndexSelectionsTest {
     }
 
     @Test
+    void querySelectsOnlyAnActiveOriginalS3ArtifactOnTheSameDeployment() {
+        assertOriginalSelection(StorageType.S3, "s3://bucket/");
+    }
+
+    @Test
+    void querySelectsOnlyAnActiveOriginalOssArtifactOnTheSameDeployment() {
+        assertOriginalSelection(StorageType.OSS, "oss://bucket/");
+    }
+
+    private void assertOriginalSelection(StorageType provider, String root) {
+        String id = UUID.randomUUID().toString();
+        String owner = UUID.randomUUID().toString();
+        String data = root + "wh/data.parquet";
+        String key = "wh/index/v3/catalog/schema/table/" + id + "/g0/" + owner + "/"
+                + org.pangrova.common.crypto.Sha256Digests.sha256Hex(data).substring(0, 32) + ".idx";
+        String path = root + key;
+        var scope = new ObjectScope("tenant", "catalog", "schema", "original", 2);
+        var target = new ExactObjectRevision.Target(provider, "b".repeat(64), key, 256);
+        var receipt = new ObjectReceipt(target.acknowledged("first-version"), "a".repeat(64));
+        store.registerIndexWithBuildAuthority(descriptor(id, "tenant", IndexState.BUILDING), BUILDER);
+        assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim(id, 0, owner, Instant.now())).isTrue();
+        var intent = new ScalarArtifactIntent(id, 0, owner, data, path);
+        store.beginScalarArtifactWrite(intent);
+        store.claimScalarObject(scope, path, target, receipt.sha256());
+        store.recordScalarObject(scope, path, receipt);
+        store.markScalarArtifactDrained(intent);
+        store.registerIndexFile(owner, new IndexFileMapping(id, data, path, 10, 256, receipt.sha256(),
+                0, "original-object", 0, Instant.EPOCH, 10000));
+        var selected = new IndexFileSelection(0, "snapshot", id + "-source-0", IndexType.BTREE, Optional.of(scope));
+        assertThat(store.batchGetIndexArtifacts(Map.of(id, selected), List.of(data))).isEmpty();
+        publish(id, 0);
+        var result = store.batchGetIndexArtifacts(Map.of(id, selected), List.of(data)).get(id).get(data);
+        assertThat(result.originalRevision()).contains(receipt.object());
+        assertThat(result.catalogIncarnation()).isEqualTo(scope.incarnation());
+        assertThat(result.catalogRevision()).isEqualTo(scope.revision());
+        assertThat(store.getIndexFileMappings(id)).allSatisfy(row -> assertThat(row.originalRevision()).isEmpty());
+        assertThat(store.batchGetIndexArtifacts(Map.of(id, selected), List.of(data + "-other"))).isEmpty();
+        var local = new IndexFileSelection(0, "snapshot", id + "-source-0", IndexType.BTREE);
+        assertThat(store.batchGetIndexArtifacts(Map.of(id, local), List.of(data))).isEmpty();
+        for (var wrong : List.of(new ObjectScope("other", "catalog", "schema", "original", 2),
+                new ObjectScope("tenant", "catalog", "schema", "replacement", 2),
+                new ObjectScope("tenant", "catalog", "schema", "original", 3))) {
+            var denied = new IndexFileSelection(0, "snapshot", id + "-source-0", IndexType.BTREE, Optional.of(wrong));
+            assertThat(store.batchGetIndexArtifacts(Map.of(id, denied), List.of(data))).isEmpty();
+        }
+        store.dropIndex(id, Instant.EPOCH.plusSeconds(2));
+        assertThat(store.batchGetIndexArtifacts(Map.of(id, selected), List.of(data))).isEmpty();
+    }
+
+    @Test
     void unqualifiedWriterCannotSupplyMappingsEvenWhenTheSelectedIdentityMatches() {
         String id = "unqualified";
         store.registerIndexWithBuildAuthority(descriptor(id, "tenant", IndexState.BUILDING), BUILDER);
@@ -199,8 +248,6 @@ class JdbcIndexSelectionsTest {
                     .isEmpty();
             assertThat(store.findPublishedIndexCandidates("tenant", "catalog", "schema", "table",
                     "snapshot", List.of(SPECIAL))).isEmpty();
-            assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
-                    List.of(SPECIAL), false)).isEmpty();
             // Rejected query eligibility does not remove any prior publication or mapping.
             assertThat(store.findActiveIndexGeneration(id)).contains(publication);
             assertThat(store.getIndexedDataFilePaths(id, 0)).containsExactly("actual-data");

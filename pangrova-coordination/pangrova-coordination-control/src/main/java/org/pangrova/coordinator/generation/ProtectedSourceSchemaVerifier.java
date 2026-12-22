@@ -4,25 +4,22 @@ import io.substrait.proto.NamedStruct;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.planner.analysis.AuthorizedRelation;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.planner.substrait.NativeDatasetSchemaCompiler;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
-import java.util.Objects;
+import java.util.Set;
 
 /** Verifies exact historical source schema against the server-compiled scan, without reading rows. */
 public final class ProtectedSourceSchemaVerifier {
-    private final CatalogRegistry catalogRegistry;
+    private ProtectedSourceSchemaVerifier() {}
 
-    public ProtectedSourceSchemaVerifier(CatalogRegistry catalogRegistry) {
-        this.catalogRegistry = Objects.requireNonNull(catalogRegistry, "catalogRegistry must not be null");
-    }
-
-    /** Checks that a protected source still matches the authorized relation. */
-    public void verify(QualifiedTableName source, String snapshot, ConnectorSession session,
-                AuthorizedRelation compiled) {
+    /** Returns the checked historical handle for binding by this query's metadata owner. */
+    public static ConnectorTableHandle selectCompatible(QualifiedTableName source, String snapshot,
+            ConnectorSession session, ConnectorMetadata metadata) {
         if (!source.catalog().equals(session.getCatalog().orElse(null))
                 || !source.schema().equals(session.getSchema().orElse(null))) {
             throw invalid("Protected source connector scope differs from the compiled source");
@@ -30,11 +27,6 @@ public final class ProtectedSourceSchemaVerifier {
         if (snapshot == null || snapshot.isBlank()) {
             throw invalid("Protected materialization requires one exact source snapshot token");
         }
-        byte[] expected = compiled.sourceSchemas().get(source.toString());
-        if (expected == null || expected.length == 0 || compiled.sourceSchemas().size() != 1) {
-            throw invalid("Authenticated compiler did not provide one exact source scan schema");
-        }
-        var metadata = catalogRegistry.getCatalog(source.catalog()).getMetadata(session);
         var current = metadata.getTableHandle(session, new SchemaTableName(source.schema(), source.table()));
         if (current == null) {
             throw invalid("Protected source table no longer exists");
@@ -51,16 +43,16 @@ public final class ProtectedSourceSchemaVerifier {
                 || !historical.typedColumns().equals(currentSchema.typedColumns())) {
             throw invalid("Protected source historical schema is absent or differs from its table identity");
         }
-        compareSchema(expected, historical);
+        return pinned;
     }
 
     /** Verifies the exact historical declaration already bound by this protected compilation. */
     public static void verifySelected(QualifiedTableName source,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection, AuthorizedRelation compiled) {
-        if (compiled.sourceSchemas().size() != 1) {
+        if (!compiled.sourceSchemaNames().equals(Set.of(source.toString()))) {
             throw invalid("Authenticated compiler did not provide one exact source scan schema");
         }
-        verifySelectedMember(source, selection, compiled.sourceSchemas().get(source.toString()));
+        verifySelectedMember(source, selection, compiled.requireSourceSchema(source.toString()));
     }
 
     /** Reuses the same exact declaration check for an independently enrolled member of a version vector. */

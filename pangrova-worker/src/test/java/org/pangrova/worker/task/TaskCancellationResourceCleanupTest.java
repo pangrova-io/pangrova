@@ -3,7 +3,7 @@ package org.pangrova.worker.task;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.protocol.v2.TaskState;
@@ -113,6 +113,22 @@ class TaskCancellationResourceCleanupTest {
     }
 
     @Test
+    void cancellingASealedUnclaimedResultReleasesItsBufferedRows() throws Exception {
+        try (var runtime = new ActualNativeTaskFixture();
+                var tasks = new ActualTaskManagerFixture(runtime, "sealed-unclaimed-result")) {
+            var request = runtime.valuesRequest(true);
+            var info = tasks.submitReadable(request);
+            long handle = info.executorHandle();
+            await().atMost(Duration.ofSeconds(20))
+                    .until(() -> runtime.drainEvidence(handle, request).getProducerStopped());
+            assertThat(runtime.drainEvidence(handle, request).getDrained()).isFalse();
+            assertThat(tasks.manager().cancelTask(info.taskId()).isSuccess()).isTrue();
+            tasks.awaitState(info, org.pangrova.worker.enums.TaskState.CANCELLED);
+            assertRetired(runtime, info, handle);
+        }
+    }
+
+    @Test
     void failedNativeJoinKeepsBudgetAndRetriesAfterActualRpcDrains() throws Exception {
         try (var runtime = new ActualNativeTaskFixture();
              var tasks = new ActualTaskManagerFixture(runtime, "actual-cancel-rpc")) {
@@ -135,12 +151,11 @@ class TaskCancellationResourceCleanupTest {
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("sealed");
                 assertThat(runtime.drainEvidence(handle, request).getDrained()).isFalse();
             }
-            // The one production cleanup sweep retries the actual failed
-            // controller continuation. There is no fake 'next release succeeds'.
-            await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
-                tasks.manager().cleanupTerminalTasks(Duration.ofDays(1));
-                assertThat(info.getState()).isEqualTo(org.pangrova.worker.enums.TaskState.CANCELLED);
-            });
+            // Closing the client can precede the server releasing the final exported batch.
+            await().atMost(Duration.ofSeconds(20))
+                    .until(() -> runtime.drainEvidence(handle, request).getDrained());
+            tasks.manager().cleanupTerminalTasks(Duration.ofDays(1));
+            assertThat(info.getState()).isEqualTo(org.pangrova.worker.enums.TaskState.CANCELLED);
             assertRetired(runtime, info, handle);
         }
     }

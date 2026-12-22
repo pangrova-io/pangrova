@@ -35,30 +35,20 @@ final class SelfIntelligenceBootstrap {
     private static final long LAYOUT_INTERVAL_MINUTES = 60;
     private final ModuleIntegrationBootstrap moduleBootstrap;
     private final ScheduledExecutorService schedulerExecutor;
-    private final org.pangrova.ai.control.embedding.EmbeddingModelRegistry
-            embeddingModelRegistry;
-
     private org.pangrova.planner.advisor.QueryPatternRecorder patternRecorder;
     private org.pangrova.coordinator.ai.layout.DataLayoutAdvisor layoutAdvisor;
     private java.util.concurrent.ScheduledFuture<?> layoutFuture;
 
     SelfIntelligenceBootstrap(
             ModuleIntegrationBootstrap moduleBootstrap,
-            ScheduledExecutorService schedulerExecutor,
-            org.pangrova.ai.control.embedding.EmbeddingModelRegistry
-                    embeddingModelRegistry) {
+            ScheduledExecutorService schedulerExecutor) {
         this.moduleBootstrap = moduleBootstrap;
         this.schedulerExecutor = schedulerExecutor;
-        this.embeddingModelRegistry = embeddingModelRegistry;
     }
 
-    void initialize(QueryExecutionBootstrap queryExecutionBootstrap) {
+    void initialize() {
         patternRecorder = new org.pangrova.planner.advisor.QueryPatternRecorder(PATTERN_CAPACITY);
         layoutAdvisor = new org.pangrova.coordinator.ai.layout.DataLayoutAdvisor(patternRecorder);
-        if (queryExecutionBootstrap != null && embeddingModelRegistry != null) {
-            queryExecutionBootstrap.registerEmbeddingModelTasks(embeddingModelRegistry);
-            LOG.info("event=embedding_model_tasks_registered");
-        }
         scheduleLayoutAdvisor();
         LOG.info("event=self_intelligence_initialized patternCapacity={}", PATTERN_CAPACITY);
     }

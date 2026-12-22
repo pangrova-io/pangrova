@@ -30,7 +30,7 @@ class StatementDispatcherListenerPropertyTest {
 
     private static final Statement DUMMY_STMT = new CreateTableStatement(
             Identifier.of("c", "s", "t"), List.of(), false,
-            List.of(), List.of(), Optional.empty(), Map.of());
+            List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
 
     /**
      * Property 4: Listener priority ordering.

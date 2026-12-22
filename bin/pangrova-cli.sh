@@ -54,7 +54,7 @@ Durable SQL Session Options:
                            Exact revision for selected SQL; requires --file, session ID and key
 
 Detached Query Job Options:
-  --query-job-action <submit|status|cancel|await|consume>
+  --query-job-action <submit|submit-history-merge|status|cancel|await|consume>
                            One owner-bound job operation (JSON stdout)
   --query-job-receipt <path>
                            Private durable submission receipt (new on submit)
@@ -65,6 +65,11 @@ Detached Query Job Options:
   --query-job-output <path>
                            Consume-only dedicated new Arrow IPC result file
                            Submit uses --file and optional exact session selection
+  --result-tls-root-ca <PEM>
+                           Trust roots for Flight consumption
+  --result-tls-certificate-chain <PEM> --result-tls-private-key <PEM>
+                           For mutual TLS supply both and explicit result trust roots
+  submit-history-merge     Use --dataset-history-request <enrollment> and --idempotency-key <key>
 
 Query Diagnostics Options:
   --query-diagnostics-action <history|profile>
@@ -73,11 +78,29 @@ Query Diagnostics Options:
   --query-profile-source <current|history>
                            Required for profile only; stdout omits the original SQL
 
-Dataset Metadata Options:
+Dataset Options:
   --dataset-action status  Observe one exact logical Dataset version (JSON stdout)
   --dataset-catalog <name> --dataset-schema <name> --dataset-name <name>
                            Exact Dataset identity (no default or latest selection)
-  --dataset-version <n>    Positive signed 64-bit version; no read lease is opened
+  --dataset-version <n>    Positive signed 64-bit version
+  --dataset-action export|page --dataset-output <new Arrow IPC file>
+  --dataset-start <n> --dataset-stop <n> [--dataset-columns <JSON array>]
+                           Required range for materialized reads
+  --dataset-checkpoint-out <new file> [--dataset-checkpoint-in <file>]
+                           Required candidate file for page and physical-page
+  --dataset-page-rows <n>  Optional cap for page, mandatory for physical-page
+  --dataset-action physical-members --dataset-member-limit <n> [--dataset-member-after <token>]
+  --dataset-action physical-page --dataset-member <start> --dataset-columns <JSON array>
+                           Supply new IPC output and checkpoint files as above
+
+Retained History Options:
+  --dataset-action history-source|history-progress --dataset-stream <name>
+  --dataset-action history-range|history-head|history-materialize --dataset-stream <name>
+  --dataset-action history-enroll|history-export
+  --dataset-history-request <path>
+                           Required except for history-source and history-progress
+  history-head, history-materialize, history-enroll and history-export require exact Dataset identity.
+  history-materialize and history-export require --dataset-output. Only history-export accepts --dataset-checkpoint.
 
 Stage Import Options:
   --stage-import-action <submit|status|sources|cancel|await>

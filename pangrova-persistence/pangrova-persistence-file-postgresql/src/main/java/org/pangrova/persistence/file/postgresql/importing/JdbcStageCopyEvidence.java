@@ -258,7 +258,7 @@ final class JdbcStageCopyEvidence {
     }
 
     /** Bounded page IDs are an actual typed PostgreSQL parameter, never SQL text. */
-    private static final class SourceSelection implements AutoCloseable {
+    static final class SourceSelection implements AutoCloseable {
         private final Array ids;
 
         SourceSelection(Connection connection, List<String> selected) throws SQLException {

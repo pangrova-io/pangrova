@@ -97,7 +97,10 @@ class StageImportFileDeclarationTest {
         var parent = new ExecutionAnchor(submission.executionId(), "owner", "incarnation", 1,
                 Instant.EPOCH, Instant.EPOCH.plusSeconds(60));
         var session = new QuerySession(plan.childExecutionId(), Map.of(), USER, "tenant", Optional.empty(),
-                new OtelExecutionTraceContextFactory().capture()).withStageImportWrite(
+                new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()).withStageImportWrite(
                         StageImportWriteAdmission.permit(binding, manifest.importId(), manifest.sha256(), parent));
         return new Fixture(admission, session, plan.sql(), (InsertStatement) new AntlrSqlParser().parse(plan.sql()));
     }

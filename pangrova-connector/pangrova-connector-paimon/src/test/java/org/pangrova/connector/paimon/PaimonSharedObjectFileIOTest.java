@@ -32,9 +32,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /** SPI ownership/stream tests; protocol qualification lives in the actual S3/OSS SDK tests. */
 class PaimonSharedObjectFileIOTest {
@@ -341,6 +344,53 @@ class PaimonSharedObjectFileIOTest {
         }
     }
 
+    @Test
+    void sameWorkerReadGrantChargesIndependentVerificationAndEveryReopenedRange() throws Exception {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var owner = new Owner(provider, false);
+            String rootUri = path(owner, "events").toString();
+            var profile = location(owner).profile();
+            var location = ObjectLocation.forRoot(profile.name(), provider, rootUri, profile.endpoint(),
+                    profile.region(), profile.credentials(), profile.options());
+            String schema = "1".repeat(64);
+            var head = new PaimonSnapshotCommitPolicy.Head(java.util.UUID.randomUUID(), "main", rootUri,
+                    location.revisionScopeSha256(), java.util.UUID.randomUUID(), 0);
+            var root = new org.pangrova.protocol.catalog.PaimonRetainedPublication.Root(
+                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lake", "installed", 1),
+                    "tenant", head.tableId(), "main", "db", "events", head.scope(), 0, schema);
+            var plan = new org.pangrova.protocol.catalog.PaimonStagedObject.Plan(root, head.revision(), 0, schema);
+            var parent = PaimonOriginalAppendParent.from(head, root, schema, Optional.empty());
+            var meter = new PaimonStageReadBudget(16);
+            var ledger = new StageJournal();
+            var writer = new PaimonReservedObjectWriter(plan, ledger, owner.store, location, meter, () -> {});
+            byte[] bytes = {1, 2, 3, 4};
+            var slot = writer.reserve(rootUri + "/manifest/original", bytes.length,
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes));
+            writer.submit(slot, new ByteArrayInputStream(bytes));
+            var receipt = writer.verify(slot);
+            assertThat(meter.charged()).isEqualTo(4);
+            try (var staged = PaimonSharedObjectFileIO.staging(plan, parent, Optional.empty(), ledger, location,
+                    new Owner(provider, owner.store), staging, 1024, 1024, meter, () -> {})) {
+                var exact = new org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt(
+                        slot.uri(), ledger.observed(slot), receipt.sha256());
+                staged.admitVerified(slot, exact);
+                assertThat(meter.charged()).isEqualTo(8);
+                try (var input = staged.newInputStream(new Path(slot.uri()))) {
+                    assertThat(input.read()).isEqualTo(1);
+                    assertThat(meter.charged()).isEqualTo(12);
+                    input.seek(0);
+                    assertThat(input.read()).isEqualTo(1);
+                    assertThat(meter.charged()).isEqualTo(16);
+                    input.seek(0);
+                    int ranges = owner.store.ranges.size();
+                    assertThatThrownBy(input::read).hasMessageContaining("cumulative read grant exceeded");
+                    assertThat(meter.charged()).isEqualTo(16);
+                    assertThat(owner.store.ranges).hasSize(ranges);
+                }
+            }
+        }
+    }
+
     private static void verifyStagedSdkFiles(org.apache.paimon.table.FileStoreTable table,
             org.apache.paimon.fs.local.LocalFileIO local, StorageType provider) throws Exception {
         var owner = new Owner(provider, false);
@@ -365,7 +415,8 @@ class PaimonSharedObjectFileIOTest {
         var budget = new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
         var snapshot = table.snapshotManager().latestSnapshot();
         var selected = PaimonManifestClosure.inspectAppend(table, snapshot, local, budget);
-        var receipts = new HashMap<String, PaimonRetainedObjects.Member>();
+        var parent = PaimonOriginalAppendParent.from(head, root, schema, Optional.empty());
+        var originalObjects = new ArrayList<org.pangrova.protocol.catalog.PaimonStagedObject>();
         while (selected.hasNext()) {
             var sdkPath = java.nio.file.Path.of(selected.next().uri());
             String key = java.nio.file.Path.of(table.location().toString()).relativize(sdkPath).toString();
@@ -389,20 +440,31 @@ class PaimonSharedObjectFileIOTest {
             owner.store.reservedPutSupported = true;
             writer.submit(slot, new ByteArrayInputStream(source));
             owner.store.replace(key, java.util.UUID.randomUUID().toString(), new byte[source.length]);
-            // A recovered read-only adapter is sufficient for the already acknowledged exact version.
-            owner.store.reservedPutSupported = false;
-            var restart = new PaimonReservedObjectWriter(plan, journal, owner.store, location);
-            var verified = restart.verify(slot);
-            owner.store.reservedPutSupported = true;
-            assertThat(verified.sha256()).isEqualTo(slot.sha256());
-            receipts.put(slot.uri(), new PaimonRetainedObjects.Member(slot.scope(), journal.observed(slot), slot.sha256()));
+            originalObjects.add(slot);
         }
+        // Adopt the original SDK outputs through the same stage/ledger while the provider is read-only.
+        // This fixture supplies provider receipts; it is not a production compaction publication authority.
+        int originalPuts = owner.store.reservedPuts;
+        owner.store.reservedPutSupported = false;
+        Map<String, PaimonRetainedObjects.Member> receipts;
+        try (var restarted = PaimonSharedObjectFileIO.staging(plan, parent, Optional.empty(), journal, location,
+                new Owner(provider, owner.store), java.nio.file.Path.of(table.location().toString()),
+                16_000_000, 16_000_000)) {
+            for (var slot : originalObjects) {
+                var original = new org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt(
+                        slot.uri(), journal.observed(slot), slot.sha256());
+                restarted.admitVerified(slot, original);
+            }
+            receipts = restarted.freezeStagedMembers().members();
+        }
+        owner.store.reservedPutSupported = true;
+        assertThat(owner.store.reservedPuts).isEqualTo(originalPuts);
         assertThat(receipts.keySet()).anyMatch(key -> key.endsWith(".parquet")).anyMatch(key -> key.contains("/manifest/"));
         assertThat(journal.verified).isEqualTo(receipts.size());
         var corrupted = writer.reserve(rootUri + "/manifest/corrupt", 1,
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(new byte[]{8}));
         writer.submit(corrupted, new ByteArrayInputStream(new byte[]{7}));
-        assertThatThrownBy(() -> writer.verify(corrupted)).hasMessageContaining("reserved digest");
+        assertThatThrownBy(() -> writer.verify(corrupted)).hasMessageContaining("Reserved object bytes differ");
         assertThat(journal.verified).isEqualTo(receipts.size());
         var fault = writer.reserve(rootUri + "/manifest/lost", 1,
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(new byte[]{3}));
@@ -464,11 +526,13 @@ class PaimonSharedObjectFileIOTest {
             var accepted = new org.pangrova.protocol.catalog.PaimonRetainedPublication(root, planned.revision(), 1,
                     original.fingerprint(), original.requestDigest(), original.membershipDigest(), selected.receipts().size());
             parent = PaimonOriginalAppendParent.from(planned, root, schema,
-                    Optional.of(new org.pangrova.protocol.catalog.PaimonAcceptedRequest(accepted, original)));
+                    Optional.of(new org.pangrova.protocol.catalog.PaimonAcceptedRequest(accepted, original,
+                            PaimonAcceptedRequestKind.APPEND)));
         }
         var reader = new Owner(provider, false);
         var fresh = stagedObjects(table, snapshot, local, reader, head, budget);
         var exact = new PaimonRetainedObjects(head.scope(), fresh);
+        requireCancelledRanges(reader, exact, parent);
         var member = fresh.entrySet().iterator().next();
         String key = member.getKey();
         var mismatched = new HashMap<>(fresh);
@@ -520,6 +584,72 @@ class PaimonSharedObjectFileIOTest {
             }
             assertThat(reader.store.ranges).hasSize(1);
             assertThat(reader.store.heads).isZero();
+        }
+    }
+
+    private enum CancellationPoint {
+        BEFORE_CHARGE, AFTER_CHARGE, AFTER_OPEN, BETWEEN_READS, DURING_READ, FINAL_CLOSE, FAILED_ABORT
+    }
+
+    private static void requireCancelledRanges(Owner source, PaimonRetainedObjects inventory,
+            PaimonOriginalAppendParent parent) throws Exception {
+        var parquet = inventory.members().entrySet().stream()
+                .filter(entry -> entry.getKey().endsWith(".parquet")).findFirst().orElseThrow();
+        var revision = parquet.getValue().revision();
+        int length = Math.toIntExact(revision.sizeBytes());
+        assertThat(length).isBetween(2, 64 * 1024);
+        for (var point : CancellationPoint.values()) {
+            var owner = new Owner(source.type, false);
+            var store = owner.store;
+            String key = location(owner).requireRevisionPath(source.type, revision);
+            store.replace(key, revision.versionId(), source.store.versions.get(revision.versionId()));
+            store.useExactResponse = true;
+            store.failAbort = point == CancellationPoint.FAILED_ABORT;
+            var meter = new PaimonStageReadBudget(length);
+            var cancelled = new AtomicBoolean();
+            var failure = new CancellationException("original reader cancelled");
+            Runnable checkpoint = () -> {
+                boolean stop = switch (point) {
+                    case BEFORE_CHARGE, BETWEEN_READS, FAILED_ABORT -> cancelled.get();
+                    case AFTER_CHARGE -> meter.charged() != 0;
+                    case AFTER_OPEN -> !store.ranges.isEmpty();
+                    case DURING_READ -> store.responseReads > 0;
+                    case FINAL_CLOSE -> store.responseCloses > 0;
+                };
+                if (stop) throw failure;
+            };
+            var io = PaimonSharedObjectFileIO.published(path(owner, "").toString(), location(owner),
+                    owner, inventory, parent, meter, new PaimonCompactionCheckpoint(checkpoint, () -> {}));
+            var input = io.newInputStream(new Path(parquet.getKey()));
+            boolean partial = point == CancellationPoint.BETWEEN_READS || point == CancellationPoint.FAILED_ABORT;
+            if (partial) assertThat(input.read()).isEqualTo('P');
+            cancelled.set(true);
+            byte[] bytes = new byte[point == CancellationPoint.FINAL_CLOSE ? length : 1];
+            assertThatThrownBy(() -> input.read(bytes, 0, bytes.length)).isSameAs(failure);
+            assertThat(input.getPos()).isEqualTo(partial ? 1L : 0L);
+            assertThatThrownBy(input::read).isInstanceOf(IOException.class).hasMessageContaining("closed");
+            assertThatThrownBy(() -> input.seek(0)).isInstanceOf(IOException.class).hasMessageContaining("closed");
+            assertThat(meter.charged()).isEqualTo(point == CancellationPoint.BEFORE_CHARGE ? 0L : length);
+            boolean opened = point != CancellationPoint.BEFORE_CHARGE && point != CancellationPoint.AFTER_CHARGE;
+            assertThat(store.ranges).hasSize(opened ? 1 : 0);
+            assertThat(store.responseReads).isEqualTo(opened && point != CancellationPoint.AFTER_OPEN ? 1 : 0);
+            assertThat(store.responseCloses).isEqualTo(point == CancellationPoint.FINAL_CLOSE ? 1 : 0);
+            int aborts = opened && point != CancellationPoint.FINAL_CLOSE ? 1 : 0;
+            assertThat(store.responseAborts).isEqualTo(aborts);
+            assertThatThrownBy(io::close).hasMessageContaining("active streams");
+            if (store.failAbort) {
+                assertThat(failure.getSuppressed()).singleElement().satisfies(
+                        cleanup -> assertThat(cleanup).hasMessageContaining("uncertain abort"));
+                assertThatThrownBy(input::close).hasMessageContaining("release failed");
+                assertThatThrownBy(io::close).hasMessageContaining("active streams");
+                assertThat(owner.closes).isZero();
+            } else {
+                assertThat(failure.getSuppressed()).isEmpty();
+                input.close();
+                io.close();
+                assertThat(owner.closes).isOne();
+            }
+            assertThat(store.responseAborts).isEqualTo(aborts);
         }
     }
 
@@ -590,15 +720,33 @@ class PaimonSharedObjectFileIOTest {
     static PaimonSharedObjectFileIO compactionInput(org.apache.paimon.table.FileStoreTable table,
             org.apache.paimon.Snapshot snapshot, org.apache.paimon.fs.local.LocalFileIO local,
             PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget) throws IOException {
+        var selected = PaimonManifestClosure.inspectCompactionSelection(table, snapshot, local, budget, () -> {});
+        return snapshotInput(table, head, selected);
+    }
+
+    static PaimonSharedObjectFileIO appendCompactedInput(org.apache.paimon.table.FileStoreTable table,
+            org.apache.paimon.Snapshot snapshot, org.apache.paimon.fs.local.LocalFileIO local,
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget) throws IOException {
+        var selected = PaimonManifestClosure.inspectAppendCompactedBase(table, snapshot, local, budget, () -> {});
+        return snapshotInput(table, head, selected);
+    }
+
+    static PaimonSharedObjectFileIO snapshotInput(org.apache.paimon.table.FileStoreTable table,
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Selection selected) throws IOException {
+        return snapshotInput(table, head, selected, (key, ordinal) -> "compacted-" + ordinal);
+    }
+
+    static PaimonSharedObjectFileIO snapshotInput(org.apache.paimon.table.FileStoreTable table,
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Selection selected,
+            java.util.function.BiFunction<String, Integer, String> versionId) throws IOException {
         var owner = new Owner(StorageType.S3, false);
         var route = location(owner);
-        var selected = PaimonManifestClosure.inspectCompactionSelection(table, snapshot, local, budget, () -> {});
         var objects = new HashMap<String, PaimonRetainedObjects.Member>();
         for (var file : selected.objects()) {
             var localFile = java.nio.file.Path.of(file.uri());
             String key = "events/" + java.nio.file.Path.of(table.location().toString()).relativize(localFile);
             byte[] bytes = java.nio.file.Files.readAllBytes(localFile);
-            String version = "compacted-" + objects.size();
+            String version = versionId.apply(key, objects.size());
             owner.store.replace(key, version, bytes);
             objects.put(path(owner, key).toString(), new PaimonRetainedObjects.Member(head.namespaceId(),
                     route.exactRevision(key, version, bytes.length),
@@ -687,6 +835,7 @@ class PaimonSharedObjectFileIOTest {
 
         @Override public StorageType storageType() { return type; }
         @Override public ObjectStoreAccessor accessor(StorageProfile profile) { return store; }
+        int closes() { return closes; }
         @Override public void close() {
             closes++;
             if (closeFailure) throw new IllegalStateException("fixture retirement failure");
@@ -705,12 +854,14 @@ class PaimonSharedObjectFileIOTest {
         int heads;
         int createCalls;
         int reservedPuts;
+        boolean exactReads = true;
         boolean reservedPutSupported = true;
         boolean losePutReply;
         private boolean failCloseOnce;
         private boolean useExactResponse;
         private boolean failAbort;
         private boolean failReadOnce;
+        private int responseReads;
         private int responseCloses;
         private int responseAborts;
 
@@ -718,6 +869,8 @@ class PaimonSharedObjectFileIOTest {
             this.type = type;
             this.conditional = conditional;
         }
+
+        int exactStats() { return exactStats; }
 
         FileStat replace(String path, String version, byte[] bytes) {
             var stat = new FileStat(path, bytes.length, Instant.EPOCH, "etag", null, version, null, version);
@@ -753,7 +906,7 @@ class PaimonSharedObjectFileIOTest {
                 long length, String expectedVersion) {
             throw new AssertionError("Mutable range path must not be used");
         }
-        @Override public boolean supportsExactVersionReads() { return true; }
+        @Override public boolean supportsExactVersionReads() { return exactReads; }
         @Override public boolean supportsReservedPut(ObjectLocation location) {
             return reservedPutSupported && location.profile().type() == type;
         }
@@ -798,6 +951,7 @@ class PaimonSharedObjectFileIOTest {
                         failReadOnce = false;
                         throw new IOException("ordinary read failure");
                     }
+                    responseReads++;
                     return super.read(buffer, offset, length);
                 }
             };

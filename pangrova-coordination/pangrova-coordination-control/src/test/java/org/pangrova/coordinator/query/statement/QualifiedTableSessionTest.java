@@ -17,7 +17,10 @@ class QualifiedTableSessionTest {
         var original = StatementTestSessions.context();
         var context = new QuerySession(original.queryId(),
                 Map.of("catalog", "actual_catalog", "schema", "actual_schema"),
-                original.userIdentity(), original.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                original.userIdentity(), original.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         assertThat(SessionTableNames.resolveTableRef(List.of("docs"), context))
                 .isEqualTo(new QualifiedTableName("actual_catalog", "actual_schema", "docs"));
         assertThat(SessionTableNames.resolveTableRef(List.of("target_schema", "docs"), context))
@@ -32,7 +35,10 @@ class QualifiedTableSessionTest {
         var context = new QuerySession(original.queryId(), Map.of(
                 "catalog", "wrong", "schema", "wrong", "user", "spoofed-user",
                 "tenant_id", "spoofed-tenant", "pangrova.tenant_id", "spoofed-alias"),
-                original.userIdentity(), original.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                original.userIdentity(), original.tenantId(), java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         var session = SessionContextConverter.toConnectorSession(context, "target_catalog", "target_schema");
         assertThat(session.getUser()).isEqualTo("statement-user");
         assertThat(session.getCatalog()).contains("target_catalog");

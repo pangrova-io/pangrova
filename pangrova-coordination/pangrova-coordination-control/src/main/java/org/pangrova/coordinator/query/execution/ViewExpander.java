@@ -46,6 +46,11 @@ final class ViewExpander {
     }
 
     Analysis expand(Analysis input, QuerySession context) {
+        return expand(input, context, (reference, name) -> {});
+    }
+
+    Analysis expand(Analysis input, QuerySession context, java.util.function.BiConsumer<Reference,
+            QualifiedTableName> beforeViewLookup) {
         if (catalogRegistry == null || input.references().isEmpty()) {
             return input;
         }
@@ -53,7 +58,8 @@ final class ViewExpander {
                 new HashMap<>();
         Analysis expanded = input;
         for (int depth = 0; depth < MAX_EXPANSION_DEPTH; depth++) {
-            Analysis next = expanded.rewriteNames(reference -> expandReference(reference, context, definitions));
+            Analysis next = expanded.rewriteNames(reference ->
+                    expandReference(reference, context, definitions, beforeViewLookup));
             if (next == expanded) {
                 return expanded;
             }
@@ -63,7 +69,8 @@ final class ViewExpander {
     }
 
     private String expandReference(Reference reference, QuerySession context,
-            Map<QualifiedTableName, Optional<String>> definitions) {
+            Map<QualifiedTableName, Optional<String>> definitions,
+            java.util.function.BiConsumer<Reference, QualifiedTableName> beforeViewLookup) {
         var ref = reference.table();
         var parts = ref.name().parts();
         if (reference.cte() || parts.size() != 3 || ref.systemTableRef().isPresent()) {
@@ -71,6 +78,7 @@ final class ViewExpander {
         }
         var name = new QualifiedTableName(
                 parts.get(0), parts.get(1), parts.get(2));
+        beforeViewLookup.accept(reference, name);
         var definition = definitions.computeIfAbsent(name,
                 key -> lookupView(key.catalog(), key.schema(), key.table(), context));
         if (definition.isEmpty()) {

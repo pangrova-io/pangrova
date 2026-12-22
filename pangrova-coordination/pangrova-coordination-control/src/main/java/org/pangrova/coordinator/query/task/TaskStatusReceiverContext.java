@@ -43,28 +43,6 @@ public record TaskStatusReceiverContext(
         WriteCommitJournal writeCommitJournal,
         GenerationWorkReportSink artifactWorkReportSink) {
 
-    /** Compatibility constructor for callers that cannot dispatch background artifact work. */
-    // The compatibility adapter retains exact fields for existing report producers.
-    @SuppressWarnings("checkstyle:ParameterNumber")
-    public TaskStatusReceiverContext(
-            QueryManager queryManager,
-            CoordinatorTaskTracker taskTracker,
-            WorkerManager workerManager,
-            SpeculativeTaskLauncher speculativeLauncher,
-            DuplicateTaskResolver duplicateResolver,
-            TaskDispatcher taskDispatcher,
-            QueryStateJournalPort stateJournal,
-            CatalogRegistry catalogRegistry,
-            NativeWriteCommitTracker writeCommitTracker,
-            StageCompletionCallback stageCompletionCallback,
-            LineageEventEmitter lineageEmitter,
-            WriteCommitJournal writeCommitJournal) {
-        this(queryManager, taskTracker, workerManager, speculativeLauncher,
-                duplicateResolver, taskDispatcher, stateJournal, catalogRegistry,
-                writeCommitTracker, stageCompletionCallback, lineageEmitter,
-                writeCommitJournal, GenerationWorkReportSink.rejecting());
-    }
-
     public TaskStatusReceiverContext {
         checkNotNull(queryManager, "queryManager must not be null");
         checkNotNull(taskTracker, "taskTracker must not be null");

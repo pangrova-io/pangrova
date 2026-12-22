@@ -49,6 +49,9 @@ public final class SourceFreeQueryFixture {
     /** Creates only a component-test identity; it is not HTTP authentication evidence. */
     public static QuerySession session(String queryId) {
         return new QuerySession(queryId, Map.of(),
-                new UserIdentity("fixture-subject", Set.of(), Map.of(), Instant.EPOCH), "fixture-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+                new UserIdentity("fixture-subject", Set.of(), Map.of(), Instant.EPOCH), "fixture-tenant", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 }

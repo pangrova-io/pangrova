@@ -1,0 +1,9 @@
+diff --git a/velox/exec/RowContainer.cpp b/velox/exec/RowContainer.cpp
+index 5a3e8e2..ae843dc 100644
+--- a/velox/exec/RowContainer.cpp
++++ b/velox/exec/RowContainer.cpp
+@@ -102 +102,3 @@ void Accumulator::destroy(folly::Range<char**> groups) {
+-  destroyFunction_(groups);
++  if (destroyFunction_) {
++    destroyFunction_(groups);
++  }

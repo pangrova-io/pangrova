@@ -79,7 +79,10 @@ Guarantees:
   quarantined attempts are retried after the quiescing grace even while their
   anchor lives. A live coordinator is never robbed of its in-flight attempt.
 - Reader-pin insertion serializes with generation collection, so a generation
-  selected by GC cannot be dropped after a concurrent reader pinned it.
+  selected by GC cannot be dropped after a concurrent reader pinned it. When
+  the connector owns a retained output and the query has its committed receipt,
+  the reader must reopen that exact version. A missing hold is not a reason
+  to read the connector's current version.
 - A scheduled refresh that loses to a concurrent publication releases its
   lease and retries after the base backoff without counting a failure.
   Reconciliation, source-pin reclamation, and GC run on their own executor, so
@@ -95,7 +98,10 @@ Guarantees:
   proves the commit or proves its absence settles the attempt. `DROP` settles
   every remaining attempt of the object, so a quarantined name can be recreated.
 - A replayed command id is scoped to the object that recorded it and re-checks
-  the caller's authority before returning the stored outcome.
+  the caller's authority before returning the stored outcome. If two calls
+  race to publish that same reserved attempt, only the winning transaction
+  moves the head. The other call can return that exact committed publication
+  after its transaction rolls back, without issuing another write.
 
 ### 2.3 Query Rewrite
 
@@ -111,6 +117,12 @@ the original plan; a rewrite never falls back to an approximate result. The
 rewritten plan scans the physical generation table stored under
 `<catalog>.__pangrova_materializations.__pg_mat_<32 hex>`, and the reader pin
 for that generation is leased through the same path as Dynamic Table reads.
+
+An expired query lease prevents new reads. Garbage collection also checks
+whether the query still has a durable execution record. While that record
+exists, the generation stays protected, including during Coordinator
+takeover when Workers may still be finishing an earlier read. Once the
+execution has drained, the usual retention and pin checks apply.
 
 Session properties:
 
@@ -284,7 +296,7 @@ SecurityPolicyEventPublisher.publish(SecurityPolicyChangeEvent)
 ```
 
 **Design points**:
-- Events are defined in `pangrova-security-api`; the only current implementation is the test-kit `LocalSecurityPolicyEventBus`. A production subscriber and cache-tag/user-index invalidation remain to be implemented.
+- Events are defined in `pangrova-security-api`; no publisher implementation is wired today. A production publisher, subscriber, and cache-tag/user-index invalidation remain to be implemented.
 - Per-table invalidation uses a cache tag mechanism: each cache entry is associated with the list of tables it involves, and is invalidated in bulk by tag on change.
 - Per-user invalidation uses a user index: cache entries are given a secondary index by `tenant_id + user_principal`.
 - L1/L2 invalidation and Redis Pub/Sub broadcast are target design; no `result-cache.l1.degraded-ttl` config key exists today.
@@ -970,10 +982,14 @@ This section defines the metrics and tracing integration points for the query op
 
 From the span hierarchy defined in [14 §8.2](./observability.md):
 
-- `query.optimize` — Top-level optimization span (Coordinator, INTERNAL)
-  - `query.optimize.rbo` — Rule-based optimization phase
-  - `query.optimize.cbo` — Cost-based optimization phase
-  - `query.optimize.statistics` — Statistics collection phase
+`QueryTracer.startPhaseSpan(phase, parent)` produces a `query.<phase>` span, but no production
+caller starts an optimization-phase span today. The spans below are therefore **not emitted** and
+must not be relied on by dashboards, alerts or SLOs:
+
+- `query.optimize` — Top-level optimization span (not emitted)
+  - `query.optimize.rbo` — Rule-based optimization phase (not emitted)
+  - `query.optimize.cbo` — Cost-based optimization phase (not emitted)
+  - `query.optimize.statistics` — Statistics collection phase (not emitted)
 
 ### 10.3 Log Events
 

@@ -16,21 +16,23 @@ final class QueryTerminalEvents {
     private final org.pangrova.query.lifecycle.QueryAdmissionPort admission;
     private final LongCounter completed;
     private final LongCounter failed;
+    private final QueryLifecycleMetrics lifecycleMetrics;
 
     QueryTerminalEvents(org.pangrova.query.lifecycle.QueryAuditPort audit,
             org.pangrova.query.lifecycle.QueryAdmissionPort admission,
-            LongCounter completed, LongCounter failed) {
+            LongCounter completed, LongCounter failed, QueryLifecycleMetrics lifecycleMetrics) {
         this.audit = audit;
         this.admission = admission;
         this.completed = completed;
         this.failed = failed;
+        this.lifecycleMetrics = lifecycleMetrics;
     }
 
     void emit(QueryTerminalCleanup.Context context) {
         String queryId = context.queryId();
         QueryState state = context.state().getState();
         QueryFailure failure = context.state().getError().orElse(null);
-        if (context.state().takeAdmissionHealthProbe()) {
+        lifecycleMetrics.observeTerminal(context.state());        if (context.state().takeAdmissionHealthProbe()) {
             effect(queryId, "admission", () -> admission.recordOutcome(state, failure));
         }
         if (state == QueryState.FINISHED) {

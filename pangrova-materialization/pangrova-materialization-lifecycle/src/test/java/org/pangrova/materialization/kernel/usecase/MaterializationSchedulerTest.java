@@ -151,6 +151,25 @@ class MaterializationSchedulerTest {
     }
 
     @Test
+    void inactiveOwnerRetainsOnlyItsOriginalClaimAndNeverStartsARefresh() {
+        repository.putSchedule(Schedule.scheduled(OBJECT, LAG, NOW.minusSeconds(5)));
+        assertThat(scheduler.runOnce(() -> false)).isEmpty();
+        assertThat(repository.findSchedule(OBJECT).orElseThrow().lease()).isEmpty();
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        var lost = scheduler.runOnce(() -> checks.incrementAndGet() == 1).orElseThrow();
+        assertThat(lost.settlementStatus()).isEqualTo(ScheduleSettlementStatus.OWNER_INACTIVE);
+        assertThat(lost.succeeded()).isFalse();
+        assertThat(refresher.calls).isEmpty();
+        assertThat(repository.findSchedule(OBJECT)).contains(lost.claimed().schedule());
+        // The next actual owner uses normal lease expiry and the same durable command identity.
+        clock.advance(Duration.ofMinutes(2));
+        var next = scheduler.runOnce().orElseThrow();
+        assertThat(next.claimed().commandId()).isEqualTo(lost.claimed().commandId());
+        assertThat(next.settlementStatus()).isEqualTo(ScheduleSettlementStatus.SETTLED);
+        assertThat(refresher.calls).hasSize(1);
+    }
+
+    @Test
     void successfulCallbackWithExpiredClaimReportsLossAndReplaysPublication() {
         Instant due = NOW.minusSeconds(5);
         repository.putSchedule(Schedule.scheduled(OBJECT, LAG, due));

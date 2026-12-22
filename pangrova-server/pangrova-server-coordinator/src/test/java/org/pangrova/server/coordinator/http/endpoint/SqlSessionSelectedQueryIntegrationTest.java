@@ -128,7 +128,7 @@ class SqlSessionSelectedQueryIntegrationTest extends ContainerTestBase {
                     current, "java-read")).isInstanceOf(PangrovaClientException.class);
             assertThatThrownBy(() -> client.submitSessionQuery(SELECT, Map.of(), opened.selection(), "java-stale"))
                     .isInstanceOfSatisfying(PangrovaClientException.class, failure ->
-                            assertThat(failure.errorCode()).isEqualTo("SQL_SESSION_REVISION_CONFLICT"));
+                            assertThat(failure.errorCode()).isEqualTo("SESSION_REVISION_CONFLICT"));
 
             var invalid = client.beginSessionQuery("SET schema = NULL", Map.of(), current, "java-set-null");
             var invalidStatus = invalid.awaitStatus(QueryWaitTarget.TERMINAL, System.currentTimeMillis() + 5_000);

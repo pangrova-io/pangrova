@@ -2,6 +2,7 @@ package org.pangrova.connector.api.materialization;
 
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.connector.api.enums.ChangeSetMode;
+import org.pangrova.connector.api.enums.RetainedReadContract;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
@@ -161,6 +162,16 @@ public interface SourceProvider {
     }
 
     /**
+     * Declares the connector's supported original retained-read execution representation.
+     * This does not qualify an individual table or token; the original source description,
+     * durable hold, and read admission are still required. Default implementations cannot
+     * participate in the original retained execution path.
+     */
+    default java.util.Optional<RetainedReadContract> originalRetainedReadContract() {
+        return java.util.Optional.empty();
+    }
+
+    /**
      * Describes an original retained FULL endpoint only when this selected table supports both
      * exact acquisition and its corresponding durable release. Empty means the connector has
      * not qualified this cohort; the existing ordinary materialization path remains separate.
@@ -199,6 +210,15 @@ public interface SourceProvider {
     }
 
     /**
+     * Private snapshot CDC planning over two independently held, fixed-shape endpoints.
+     * A returned proof is not production execution admission or a public capability.
+     */
+    default ChangeSetPlan snapshotCdcChangeSet(PinnedSource from, PinnedSource to, java.util.List<String> grouping) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot plan snapshot CDC membership");
+    }
+
+    /**
      * Private positive retained-role release. The caller must persist the exact
      * release intent after proven execution drain before invoking this method.
      * Missing or changed source identity is not an absence acknowledgement.
@@ -206,6 +226,11 @@ public interface SourceProvider {
     default RetainedReadRelease.Receipt releaseRetainedRead(RetainedReadRelease.Request request) {
         throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
                 "Connector cannot verify exact retained read release");
+    }
+
+    /** Existing ordinary hold observation is optional and grants no execution or release authority. */
+    default java.util.Optional<OrdinarySourceHoldObserver> ordinaryHoldObserver() {
+        return java.util.Optional.empty();
     }
 
     /**

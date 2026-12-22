@@ -4,7 +4,7 @@ import org.pangrova.common.api.annotation.Experimental;
 
 import org.pangrova.filesystem.api.object.FileListing;
 
-/** Lists one Worker page for an already-issued file access grant. */
+/** Returns one recursive LIST page or a single exact HEAD selection (zero or one file, no cursor). */
 @FunctionalInterface
 @Experimental
 public interface FileListingClient {

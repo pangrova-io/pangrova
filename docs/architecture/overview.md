@@ -44,6 +44,19 @@ See the [SQL reference](../sql-reference/index.md) for statement-specific bounda
 
 ![Pangrova topology: clients, Coordinator, durable control state, Workers, Native execution, connector layer, lakehouse storage, and platform services](../../website/static/img/architecture-overview.png)
 
+For a single-page map of all four views — process topology, Maven module layering,
+statement lifecycle, and the Java/Native plus external-state boundary — see the
+system panorama. Counts and layer membership are derived from
+`.pangrova/modules.yaml` when the figure is regenerated
+(`python3 website/scripts/generate-diagrams.py panorama`), so they track the
+manifest rather than this page.
+
+![Pangrova system panorama: runtime topology, Maven module layering, one-SELECT lifecycle, native targets, and external dependency ownership](../../website/static/img/diagrams/system-panorama.svg)
+
+The panorama marks dashed borders for optional providers and for configuration
+that is shipped but not read by the production bootstrap. Treat a dashed tile as
+design intent until the matching entry point and test are present.
+
 The diagram describes the main relational execution path. When a Coordinator hosts
 both streaming and query roles, the streaming scheduler disables its local pipeline and
 dispatches bounded CDC ingest tasks to Workers; the Coordinator retains journal
@@ -206,10 +219,15 @@ dialect, diagnostic/recovery values and the parsing/statement-extension contract
 Core owns ANTLR, cache, builders, formatting, type syntax parsing and mutable
 source locations. Generated grammar sources are not hand-edited. API recovery returns a partial AST and errors, while explicit
 Core tooling may inspect `RecoveryParseDetails` and its invocation-local ANTLR tree.
-The extension registry publishes one immutable sorted snapshot per change. Default
-parser construction creates an empty registry; service discovery remains explicit,
-and no production custom-statement provider is currently registered. Registration
-does not invalidate existing parse-cache entries.
+When constructing a SELECT in Java, supply all `Query` record components, including joins,
+window definitions, ordering, row limit and offset. An absent clause uses an empty list or
+`Optional.empty()` according to its component type. `FunctionCall` also requires an explicit
+aggregate filter, so a planner rewrite can carry the original predicate forward.
+The extension registry publishes one immutable sorted snapshot per change. The
+planner parser factory discovers statement providers through `ServiceLoader` from
+the explicit registry, while direct default parser construction starts empty; no
+production custom-statement provider is currently registered. Registration does
+not invalidate existing parse-cache entries.
 
 The Coordinator routes clustering SQL to the governed Iceberg maintenance
 path. The [maintenance reference](../sql-reference/maintenance.md#clustering)
@@ -228,7 +246,7 @@ are usable. See [Query Optimization](query-optimization.md) and [AI Architecture
 
 ### 5.5 Native Execution
 
-`pangrova-worker-native` owns Velox integration, Native operators, storage readers
+`pangrova-velox` owns Velox integration, Native operators, storage readers
 and writers, artifact processing, exchange, memory, and result production.
 Native registries are C++ integration points, not Java service-loader interfaces.
 
@@ -243,7 +261,7 @@ This is a selected ownership map, not a fixed count of Maven reactor modules.
 | Parsing and planning | `pangrova-parser`, `pangrova-planner` |
 | Coordination and metadata | `pangrova-coordination/pangrova-coordination-control`, `pangrova-metadata/pangrova-metadata-catalog` |
 | Query and durable generation contracts/runtime | `pangrova-query`; `pangrova-generation` contains API, codec and core leaves; immutable generation values belong to Generation API, wire layouts/encoding to Codec, and storage contracts and PostgreSQL implementations live in `pangrova-persistence/pangrova-persistence-generation-api` / `pangrova-persistence-generation-postgresql`, with borrowed-connection ports in `pangrova-persistence/pangrova-persistence-jdbc-api` (cross-domain transaction providers live in Workflow PostgreSQL, publication stores in Generation PostgreSQL, and Server composes them) |
-| Execution | `pangrova-worker`, `pangrova-worker-native`, `pangrova-shuffle`, `pangrova-transport` |
+| Execution | `pangrova-worker`, `pangrova-velox`, `pangrova-shuffle`, `pangrova-transport` |
 | Connectors | `pangrova-connector/pangrova-connector-api` (API/SPI), `pangrova-connector/pangrova-connector-runtime`, `pangrova-connector-{iceberg,paimon,lance}` providers |
 | Platform services | Security API/Core, PostgreSQL/Tenant-memory persistence, and authentication/policy/secret/KMS Providers, `pangrova-operations`, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |
 | Server, clients and packaging | `pangrova-server/pangrova-server-coordinator`, `pangrova-client`, `pangrova-standalone`, `pangrova-native-bundle` |

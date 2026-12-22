@@ -8,7 +8,7 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.pangrova.protocol.task.WorkerTerminalTaskReports;
+import org.pangrova.protocol.catalog.WorkerTerminalTaskReports;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -390,7 +390,7 @@ class CanonicalTaskReportValidatorTest {
                 .setNativeObjectReads(org.pangrova.protocol.v2.NativeObjectReadStats.newBuilder()
                         .setS3SdkAttempts(1).setS3SdkRetries(2))
                 .build();
-        assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.nativeObjectReadsWithinUsage(invalid)).isFalse();
+        assertThat(org.pangrova.protocol.catalog.CanonicalTaskRequests.nativeObjectReadsWithinUsage(invalid)).isFalse();
     }
 
     @Test
@@ -510,7 +510,7 @@ class CanonicalTaskReportValidatorTest {
         ArtifactWriteBinding target = artifactTarget();
         OperatorBinding model = OperatorBinding.newBuilder()
                 .setPlanNodeId("model-invocation")
-                .setModel(ModelBinding.newBuilder().setServiceId("model-service"))
+                .setModel(ModelBinding.newBuilder())
                 .build();
         OperatorBinding sink = OperatorBinding.newBuilder()
                 .setPlanNodeId("artifact-build")

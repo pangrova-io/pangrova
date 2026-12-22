@@ -23,6 +23,10 @@ SELECT CAST('2024-01-15' AS DATE);
 SELECT CAST(TIMESTAMP '2024-01-15 10:30:00' AS DATE);  -- truncates to 2024-01-15
 ```
 
+A `DATE` literal is validated while the statement is parsed: the text must be a complete
+`YYYY-MM-DD` calendar day, so `DATE '2024-01'`, `DATE '2024-1-5'` and `DATE '2024-02-30'` are parse
+errors that report the position of the literal instead of failing later during planning.
+
 A string cast must contain a complete valid date; invalid input produces a runtime error.
 `DATE` is not a cast target for numeric values.
 

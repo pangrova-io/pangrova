@@ -7,7 +7,7 @@ import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.strategies.normalization.IndexValueNormalizer;
 import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
 import org.pangrova.indexing.api.enums.IndexType;
-import org.pangrova.indexing.api.data.HashIndexData;
+import org.pangrova.indexing.api.data.hash.HashIndexData;
 import org.pangrova.indexing.api.data.IndexData;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.InList;
@@ -66,6 +66,10 @@ public final class HashStrategyProvider implements IndexStrategyProvider {
     @Override
     public IndexData build(Iterator<List<Comparable<?>>> values, Map<String, String> properties) {
         double loadFactor = doubleProp(properties, PROP_LOAD_FACTOR, DEFAULT_LOAD_FACTOR);
+        // A full probe must never silently discard a key that can later exclude a file.
+        if (!(loadFactor >= 1.0 / INITIAL_CAPACITY && loadFactor <= 1.0)) {
+            throw new IllegalArgumentException("hash.load_factor must fit at least one initial slot and be at most 1");
+        }
         HashTableState state = new HashTableState(INITIAL_CAPACITY);
 
         while (values.hasNext()) {
@@ -129,7 +133,7 @@ public final class HashStrategyProvider implements IndexStrategyProvider {
                 return false; // already present
             }
         }
-        return false;
+        throw new IllegalStateException("Hash index table exhausted before resize");
     }
 
     /**

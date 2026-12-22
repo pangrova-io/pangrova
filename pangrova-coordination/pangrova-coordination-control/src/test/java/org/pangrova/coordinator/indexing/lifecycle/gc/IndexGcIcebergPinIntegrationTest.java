@@ -141,7 +141,7 @@ class IndexGcIcebergPinIntegrationTest {
                     .extracting(IndexFileMapping::generation).containsExactlyInAnyOrder(0, 1);
 
             var context = new IndexGcContext(indexes, new IndexStorageManager(),
-                    descriptorForFile -> new org.pangrova.indexing.storage.LocalFileSystemAccessor(),
+                    descriptorForFile -> new org.pangrova.testing.testkit.LocalFileSystemAccessor(),
                     config, pin);
             try (var gc = new IndexGarbageCollector(context, null)) {
                 assertThat(gc.runGc().purgedCount()).isZero();

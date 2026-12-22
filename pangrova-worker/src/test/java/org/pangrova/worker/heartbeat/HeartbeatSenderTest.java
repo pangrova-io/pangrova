@@ -263,6 +263,54 @@ class HeartbeatSenderTest {
     }
 
     @Test
+    void workerDrainReceivesTheLastAcknowledgementBeforeClosingItsHttpClient() throws Exception {
+        CountDownLatch received = new CountDownLatch(1);
+        CountDownLatch draining = new CountDownLatch(1);
+        AtomicLong epoch = new AtomicLong();
+        ScheduledExecutorService executor = new ScheduledThreadPoolExecutor(1) {
+            @Override public void shutdown() {
+                super.shutdown();
+                draining.countDown();
+            }
+        };
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/worker/heartbeat", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                received.countDown();
+                if (!draining.await(3, TimeUnit.SECONDS)) {
+                    throw new java.io.IOException("Missing Worker drain fence");
+                }
+                byte[] response = "{\"status\":\"ok\",\"coordinator_epoch\":42}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new java.io.IOException("Heartbeat response interrupted", interrupted);
+            }
+        });
+        server.start();
+        var sender = new HeartbeatSender(
+                new HeartbeatConfig("http://127.0.0.1:" + server.getAddress().getPort(), "w-drain", 10_000),
+                () -> new HeartbeatRequest("w-drain", "NONE", 0.1, 0, 1024L, HEARTBEAT_IDENTITY), executor);
+        sender.setCoordinatorEpochObserver(epoch::set);
+        try {
+            sender.start();
+            assertTrue(received.await(3, TimeUnit.SECONDS));
+            org.pangrova.worker.bootstrap.lifecycle.WorkerShutdownSequence.stopHeartbeat(sender, executor);
+            assertEquals(42L, epoch.get());
+            assertTrue(executor.isTerminated());
+            assertFalse(sender.isRunning());
+        } finally {
+            draining.countDown();
+            sender.stop();
+            executor.shutdownNow();
+            server.stop(0);
+        }
+    }
+
+    @Test
     void firstHeartbeatPublishesResourceSnapshotBeforePeriodicInterval() throws Exception {
         CountDownLatch received = new CountDownLatch(1);
         CountDownLatch acknowledged = new CountDownLatch(1);

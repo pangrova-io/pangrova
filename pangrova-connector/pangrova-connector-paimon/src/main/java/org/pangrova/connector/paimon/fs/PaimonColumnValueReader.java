@@ -96,6 +96,13 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
     @Override
     public RowCursor readColumns(String dataFilePath, List<String> columnNames)
             throws IOException {
+        return openCursor(table, resolveSourceSplit(dataFilePath), columnNames, () -> {});
+    }
+
+    /** Read one already reconciled file using its caller-owned, original-version FileIO. */
+    public static RowCursor openCursor(FileStoreTable table, DataSplit split, List<String> columnNames,
+            Runnable checkpoint) throws IOException {
+        checkpoint.run();
         RowType rowType = table.rowType();
         int[] projectedIndices = resolveColumnIndices(rowType, columnNames);
         DataType[] projectedTypes = resolveProjectedTypes(rowType, projectedIndices);
@@ -105,9 +112,9 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
 
         try {
             RecordReader<InternalRow> reader = readBuilder.newRead()
-                    .createReader(resolveSourceSplit(dataFilePath));
+                    .createReader(split);
 
-            var cursor = new PaimonRowIterator(reader, columnNames.size(), projectedTypes);
+            var cursor = new PaimonRowIterator(reader, columnNames.size(), projectedTypes, checkpoint);
             try {
                 cursor.advanceBatch();
                 return cursor;
@@ -116,7 +123,7 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
                 throw failure;
             }
         } catch (Exception e) {
-            throw new IOException("Failed to read columns from " + dataFilePath, e);
+            throw new IOException("Failed to read columns from " + split.bucketPath(), e);
         }
     }
 
@@ -140,7 +147,7 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
                 .build();
     }
 
-    private int[] resolveColumnIndices(RowType rowType, List<String> columnNames) {
+    private static int[] resolveColumnIndices(RowType rowType, List<String> columnNames) {
         List<DataField> fields = rowType.getFields();
         int[] indices = new int[columnNames.size()];
         for (int i = 0; i < columnNames.size(); i++) {
@@ -182,6 +189,7 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
 
         private final RecordReader<InternalRow> reader;
         private final int columnCount;
+        private final Runnable checkpoint;
         private final DataType[] columnTypes;
         private RecordReader.RecordIterator<InternalRow> currentBatch;
         private InternalRow nextRow;
@@ -189,7 +197,8 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
         private boolean drained;
 
         PaimonRowIterator(RecordReader<InternalRow> reader, int columnCount,
-                          DataType[] columnTypes) {
+                          DataType[] columnTypes, Runnable checkpoint) {
+            this.checkpoint = checkpoint;
             this.reader = reader;
             this.columnCount = columnCount;
             this.columnTypes = columnTypes;
@@ -250,6 +259,7 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
         }
 
         private void advanceBatch() throws IOException {
+            checkpoint.run();
             currentBatch = reader.readBatch();
             if (currentBatch == null) close();
         }

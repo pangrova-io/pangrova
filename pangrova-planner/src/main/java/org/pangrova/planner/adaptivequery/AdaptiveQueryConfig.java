@@ -28,10 +28,14 @@ public record AdaptiveQueryConfig(
     private static final long DEFAULT_BROADCAST_THRESHOLD_BYTES = 10L * 1024 * 1024;
 
     /** AQE disabled with default thresholds. */
-    public static final AdaptiveQueryConfig DISABLED = new AdaptiveQueryConfig(false);
+    public static final AdaptiveQueryConfig DISABLED = new AdaptiveQueryConfig(
+            false, DEFAULT_TARGET_PARTITION_BYTES, DEFAULT_SKEW_THRESHOLD_RATIO,
+            DEFAULT_SKEW_MIN_BYTES, DEFAULT_MIN_PARTITIONS, DEFAULT_BROADCAST_THRESHOLD_BYTES);
 
     /** AQE enabled with default thresholds. */
-    public static final AdaptiveQueryConfig ENABLED = new AdaptiveQueryConfig(true);
+    public static final AdaptiveQueryConfig ENABLED = new AdaptiveQueryConfig(
+            true, DEFAULT_TARGET_PARTITION_BYTES, DEFAULT_SKEW_THRESHOLD_RATIO,
+            DEFAULT_SKEW_MIN_BYTES, DEFAULT_MIN_PARTITIONS, DEFAULT_BROADCAST_THRESHOLD_BYTES);
 
     public AdaptiveQueryConfig {
         if (targetPartitionBytes <= 0) {
@@ -53,24 +57,5 @@ public record AdaptiveQueryConfig(
             throw new IllegalArgumentException("broadcastThresholdBytes must be positive, got: "
                     + broadcastThresholdBytes);
         }
-    }
-
-    /**
-     * Backward-compatible constructor: enabled flag only, all thresholds use defaults.
-     */
-    public AdaptiveQueryConfig(boolean enabled) {
-        this(enabled, DEFAULT_TARGET_PARTITION_BYTES, DEFAULT_SKEW_THRESHOLD_RATIO,
-                DEFAULT_SKEW_MIN_BYTES, DEFAULT_MIN_PARTITIONS, DEFAULT_BROADCAST_THRESHOLD_BYTES);
-    }
-
-    /**
-     * Backward-compatible constructor without broadcast threshold.
-     */
-    public AdaptiveQueryConfig(boolean enabled, long targetPartitionBytes,
-                               double skewPartitionThresholdRatio,
-                               long skewPartitionMinBytes,
-                               int minPartitionsForCoalesce) {
-        this(enabled, targetPartitionBytes, skewPartitionThresholdRatio,
-                skewPartitionMinBytes, minPartitionsForCoalesce, DEFAULT_BROADCAST_THRESHOLD_BYTES);
     }
 }

@@ -225,6 +225,33 @@ class FileClientTest {
     }
 
     @Test
+    void closingRestOwnerSealsEveryWorkerScopeAndItsActiveReaders() throws Exception {
+        try (var fixture = new Fixture(exchange -> {
+            if (exchange.getRequestURI().getPath().endsWith("/head")) {
+                json(exchange, 200, stat(LOCATION.path(), DATA.length));
+            } else {
+                range(exchange, DATA.length, 0, DATA.length, false);
+            }
+        }, operation -> {});
+                var rest = fixture.rest()) {
+            var config = fixture.config(2, Duration.ofSeconds(3));
+            var first = rest.files(config);
+            var second = rest.files(config);
+            var version = first.stat(LOCATION);
+            try (var reader = first.openRange(version);
+                    var channel = second.openSeekable(version, 2, 2)) {
+                assertThat(reader.read(new byte[2], 0, 2)).isEqualTo(2);
+                rest.close();
+                assertThat(channel.isOpen()).isFalse();
+                assertThatThrownBy(() -> reader.read(new byte[2], 0, 2)).isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> first.stat(LOCATION)).isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> rest.files(config)).isInstanceOf(IllegalStateException.class);
+            }
+            assertThat(fixture.grantCalls).hasValue(2);
+        }
+    }
+
+    @Test
     void closingFacadeSealsActiveReaderAndNewGrants() throws Exception {
         try (var fixture = new Fixture(exchange -> {
             if (exchange.getRequestURI().getPath().endsWith("/head")) {

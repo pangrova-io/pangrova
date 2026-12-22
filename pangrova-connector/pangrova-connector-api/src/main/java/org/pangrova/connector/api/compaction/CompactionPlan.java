@@ -84,6 +84,11 @@ public record CompactionPlan(ConnectorMaintenanceRun run, TableIdentity table, T
                 throw new IllegalArgumentException("Invalid compaction budget");
             }
         }
+
+        /** Maximum UTF-8 bytes for one input or output reference, before page cursor overhead. */
+        public int maxReferenceBytesPerGroup() {
+            return Math.min(MAX_REFERENCE_BYTES, maxReferenceBytesPerPage);
+        }
     }
 
     /**

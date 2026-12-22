@@ -88,25 +88,45 @@ public final class SplitFetcher {
                 SplitSink.visiting(visitor), Optional.empty());
     }
 
+    /**
+     * Synchronously visits a complete bound source set using a caller-owned metadata budget.
+     * Unlike the stage collector, this variant never accumulates a list. The budget is shared
+     * across sources, including their encoded metadata credits and deadline.
+     */
+    public static void visitBoundConnectorSplits(
+            List<SplitSourceDescriptor> sources, CatalogRegistry registry,
+            Map<String, Long> snapshotOverrides, List<String> queryOutputColumns,
+            QuerySession context, SplitPlanningBudget budget, Consumer<ConnectorSplit> visitor) {
+        Objects.requireNonNull(budget, "metadata budget");
+        enumerate(sources, registry, snapshotOverrides, queryOutputColumns, context,
+                SplitSink.visiting(visitor, budget.remainingSplits()), Optional.empty(), budget);
+    }
+
     private static void enumerate(List<SplitSourceDescriptor> sources, CatalogRegistry registry,
             Map<String, Long> snapshotOverrides, List<String> queryOutputColumns, QuerySession context,
             FileGranularity fileGranularity, SplitSink sink, Optional<MaterializationScanScope> materialization) {
+        enumerate(sources, registry, snapshotOverrides, queryOutputColumns, context, sink, materialization,
+                new SplitPlanningBudget(deadlineAfter(SPLIT_FETCH_TIMEOUT_MS), MAX_SPLITS_PER_STAGE,
+                        fileGranularity));
+    }
+
+    private static void enumerate(List<SplitSourceDescriptor> sources, CatalogRegistry registry,
+            Map<String, Long> snapshotOverrides, List<String> queryOutputColumns, QuerySession context,
+            SplitSink sink, Optional<MaterializationScanScope> materialization, SplitPlanningBudget stage) {
         if (sources.isEmpty()) return;
         if (registry == null) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_SPLIT_FETCH_FAILED,
                     "Table split enumeration requires a configured catalog registry");
         }
         Map<PlanningRelationAuthority, SplitSourceDescriptor> unique = deduplicateSources(sources);
-        long deadlineNanos = deadlineAfter(SPLIT_FETCH_TIMEOUT_MS);
-        var stage = new SplitPlanningBudget(deadlineNanos, MAX_SPLITS_PER_STAGE, fileGranularity);
         for (SplitSourceDescriptor desc : unique.values()) {
             requireUninterruptedEnumeration();
-            checkSplitFetchLimits(sink.count(), deadlineNanos);
+            sink.checkLimits(sink.count(), stage.deadlineNanos());
             fetchConnectorSplits(desc, registry, snapshotOverrides, queryOutputColumns, context, sink,
                     stage, materialization);
         }
         requireUninterruptedEnumeration();
-        checkSplitFetchLimits(sink.count(), deadlineNanos);
+        sink.checkLimits(sink.count(), stage.deadlineNanos());
     }
 
     /**
@@ -183,6 +203,36 @@ public final class SplitFetcher {
             Map<String, Long> snapshotOverrides, List<String> queryOutputColumns,
             QuerySession context, SplitSink sink, SplitPlanningBudget stage,
             Optional<MaterializationScanScope> materialization) {
+        var protectedBinding = desc.readBinding();
+        if (protectedBinding.isPresent() && (org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot
+                .isExternalRead(protectedBinding.orElseThrow())
+                || org.pangrova.connector.api.metadata.ExternalRegistrationReadDiscovery
+                        .isExternalRead(protectedBinding.orElseThrow()))) {
+            var session = SessionContextConverter.toConnectorSession(context, desc.catalogName(), desc.schemaName());
+            var owner = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(
+                    session.getQueryAuthority().orElseThrow());
+            try (var operation = owner.enterOperation()) {
+                var selection = protectedBinding.orElseThrow();
+                var key = desc.relationAuthority().base();
+                owner.requireProtectedExternalRead(session, key, selection);
+                var override = snapshotOverrides.get(org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors
+                        .tableKey(desc.catalogName(), desc.schemaName(), desc.tableName()));
+                if (materialization.isPresent() || context.snapshotReadFence().isPresent()
+                        || (override != null && selection.snapshotId().orElseThrow() != override)) {
+                    throw new SecurityException("External Iceberg requires the protected original SELECT");
+                }
+                if (desc.constraint() == Constraint.NONE) return;
+                var splits = registry.planExternalIcebergRead(key, session, selection,
+                        stage.forSource(stage.remainingSplits() - sink.count(), FileGranularity.WHOLE_OBJECT));
+                sink.checkLimits((long) sink.count() + splits.size(), stage.deadlineNanos());
+                for (var split : splits) {
+                    sink.checkItem(stage.deadlineNanos());
+                    owner.requireProtectedExternalRead(session, key, selection);
+                    sink.accept(split);
+                }
+                return;
+            }
+        }
         var expectedCatalog = materialization.map(scope ->
                 RetainedScanEvidence.require(scope.readScope(), desc).catalogSha256())
                 .or(() -> context.snapshotReadFence().map(fence ->

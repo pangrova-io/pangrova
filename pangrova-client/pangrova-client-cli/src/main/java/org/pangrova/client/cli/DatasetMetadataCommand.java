@@ -1,8 +1,8 @@
 package org.pangrova.client.cli;
 
 import org.pangrova.client.http.DatasetClient;
-import org.pangrova.common.client.metadata.DatasetVersionId;
-import org.pangrova.common.client.metadata.DatasetVersionStatus;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
 
 import java.util.Map;
 import java.util.Objects;
@@ -41,8 +41,12 @@ record DatasetMetadataCommand(DatasetVersionId id) {
                 throw new IllegalArgumentException("Dataset observation does not accept " + option);
             }
         }
-        return new DatasetMetadataCommand(new DatasetVersionId(required(params, CATALOG), required(params, SCHEMA),
-                required(params, NAME), version(required(params, VERSION))));
+        return new DatasetMetadataCommand(parseId(params));
+    }
+
+    static DatasetVersionId parseId(Map<String, String> params) {
+        return new DatasetVersionId(required(params, CATALOG), required(params, SCHEMA),
+                required(params, NAME), version(required(params, VERSION)));
     }
 
     private static String required(Map<String, String> params, String option) {

@@ -5,7 +5,7 @@ import org.pangrova.indexing.strategies.hash.provider.HashStrategyProvider;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.data.BloomFilterIndexData;
-import org.pangrova.indexing.api.data.HashIndexData;
+import org.pangrova.indexing.api.data.hash.HashIndexData;
 import org.pangrova.indexing.api.data.IndexData;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.InList;
@@ -28,6 +28,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 class HashStrategyProviderTest {
 
     private final HashStrategyProvider provider = new HashStrategyProvider();
+
+    @Test
+    void invalidLoadFactorsCannotPublishIncompleteMembership() {
+        for (var value : List.of("NaN", "0", "0.001", "1.1", "Infinity")) {
+            org.assertj.core.api.Assertions.assertThatIllegalArgumentException()
+                    .isThrownBy(() -> provider.build(Collections.emptyIterator(), Map.of("hash.load_factor", value)))
+                    .withMessageContaining("hash.load_factor");
+        }
+    }
 
     @Test
     void supportedTypeIsHash() {

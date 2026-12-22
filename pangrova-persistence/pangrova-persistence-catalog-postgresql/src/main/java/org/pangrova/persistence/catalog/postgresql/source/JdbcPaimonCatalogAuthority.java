@@ -1,11 +1,12 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.query.postgresql.state.JdbcStatementAdmission;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
@@ -79,6 +80,7 @@ public final class JdbcPaimonCatalogAuthority {
     private final SourceCatalogDeployment deployment;
     private final Security security;
     private final JdbcCatalogWriteGuard guard;
+    private final JdbcPaimonCatalogSelection selection;
 
     /** Borrows the database pool and the authorities from the trusted catalog assembly. */
     public JdbcPaimonCatalogAuthority(DataSource data, SourceCatalogDeployment deployment, Security security) {
@@ -86,6 +88,7 @@ public final class JdbcPaimonCatalogAuthority {
         this.deployment = Objects.requireNonNull(deployment);
         this.security = Objects.requireNonNull(security);
         this.guard = new JdbcCatalogWriteGuard(deployment, security.models(), security.tables());
+        this.selection = new JdbcPaimonCatalogSelection(data, deployment);
     }
 
     /** Borrow the same original authenticated execution across all three SDK authority ports. */
@@ -123,6 +126,11 @@ public final class JdbcPaimonCatalogAuthority {
         @Override public java.util.List<PaimonAppendAuthority.IssuedObject> adoptOriginalWorkers(
                 PaimonStagedObject.Plan plan) {
             return JdbcPaimonCatalogAuthority.this.adoptOriginalWorkers(owner, plan);
+        }
+
+        @Override public java.util.List<PaimonAppendAuthority.IssuedFixedBatch> adoptOriginalFixedWorkers(
+                PaimonStagedObject.Plan plan) {
+            return JdbcPaimonCatalogAuthority.this.adoptOriginalFixedWorkers(owner, plan);
         }
 
         @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha) {
@@ -190,12 +198,12 @@ public final class JdbcPaimonCatalogAuthority {
             try {
                 AuthorizationTransactionGate.lockMutation(connection);
                 fence(connection, owner);
-                JdbcQueryStateJournal.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
+                JdbcStatementAdmission.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
                 guard.requireCatalog(connection, root.tenant());
                 JdbcTenantStore.requireTableTenant(connection, actor.principal(), root.tenant(),
                         new QualifiedTableName(deployment.catalog(), root.schema(), root.table()));
                 var declaration = guard.currentDeclaration(connection);
-                if (!"paimon".equals(declaration.provider())) {
+                if (!ConnectorFormat.PAIMON.connectorId().equals(declaration.provider())) {
                     throw new IllegalStateException("Expected the authoritative Paimon deployment");
                 }
                 scope.require(declaration, root);
@@ -205,7 +213,7 @@ public final class JdbcPaimonCatalogAuthority {
                 JdbcPaimonInitialSchemas.create(connection, root, revision, seed);
                 registration.register(connection, root, actor);
                 fence(connection, owner);
-                JdbcQueryStateJournal.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
+                JdbcStatementAdmission.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
                 connection.commit();
                 return revision;
             } catch (RuntimeException | SQLException | Error failure) {
@@ -219,6 +227,66 @@ public final class JdbcPaimonCatalogAuthority {
 
     public record PlanningInput(Root root, UUID revision, long snapshot, PaimonInitialSchema seed,
             SourceCatalogDeclaration declaration) {}
+
+    @FunctionalInterface
+    public interface UnpublishedAddition {
+        void authorize(Connection connection) throws SQLException;
+    }
+
+    /** Revalidate the statement, deployment, current grant and physical name reservation in the same transaction. */
+    public void evolveUnpublished(ExecutionAnchor owner, UserIdentity actor, String sql,
+            org.pangrova.connector.api.metadata.SourceTableKey key,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity, PlanningInput planned,
+            PaimonInitialSchema next, UnpublishedAddition addition) {
+        try (var c = connections.open()) {
+            c.setAutoCommit(false);
+            try {
+                AuthorizationTransactionGate.lockMutation(c);
+                fence(c, owner);
+                JdbcStatementAdmission.requireLiveStatement(c, owner, key.tenant(), actor.principal(), sql);
+                guard.requireCatalog(c, key.tenant());
+                var declaration = guard.currentDeclaration(c);
+                JdbcTenantStore.requireTableTenant(c, actor.principal(), key.tenant(),
+                        new QualifiedTableName(deployment.catalog(), key.table().schema(), key.table().table()));
+                var head = JdbcPaimonInitialSchemas.head(c, deployment, key.tenant(),
+                        UUID.fromString(identity.formatTableUuid()), true);
+                var root = head.root();
+                if (head.snapshot() == 0) {
+                    var selected = selection.initial(c, key, declaration).orElseThrow();
+                    if (!selected.root().equals(root) || !selected.revision().equals(head.revision())
+                            || !selected.seed().equals(head.seed())) {
+                        throw new SecurityException("Paimon ADD COLUMN differs from its empty declaration");
+                    }
+                } else {
+                    var selected = selection.select(c, key, java.util.OptionalLong.empty(), declaration).orElseThrow();
+                    var published = selected.publication();
+                    if (!published.root().equals(root) || !published.revision().equals(head.revision())
+                            || published.snapshot() != head.snapshot() || !selected.seed().equals(head.seed())) {
+                        throw new SecurityException("Paimon ADD COLUMN differs from its original publication");
+                    }
+                }
+                if (!ConnectorFormat.PAIMON.connectorId().equals(declaration.provider())
+                        || !ConnectorFormat.PAIMON.formatName().equals(identity.format())
+                        || !"s3".equals(URI.create(root.scope().tableRoot()).getScheme())
+                        || !root.scope().tableRoot().equals(identity.location())
+                        || !root.schemaFingerprint().equals(identity.schemaFingerprint()) || root.schemaId() != 0
+                        || !planned.equals(new PlanningInput(root, head.revision(), head.snapshot(),
+                                head.seed(), declaration))) {
+                    throw new SecurityException("Paimon ADD COLUMN target differs from the admitted head");
+                }
+                addition.authorize(c);
+                JdbcPaimonInitialSchemas.advance(c, head, owner.executionId(), actor.principal(), next);
+                fence(c, owner);
+                JdbcStatementAdmission.requireLiveStatement(c, owner, key.tenant(), actor.principal(), sql);
+                c.commit();
+            } catch (RuntimeException | SQLException | Error failure) {
+                org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure(c, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Paimon schema transaction outcome is unconfirmed", failure);
+        }
+    }
 
     /** Exact metadata observation after trusted planner admission, without opening a provider or mutable catalog. */
     public PlanningInput planningInput(String tenant, UUID table) {
@@ -236,15 +304,19 @@ public final class JdbcPaimonCatalogAuthority {
         return readMetadata(tenant, (connection, declaration) -> {
             var head = JdbcPaimonInitialSchemas.head(connection, deployment, tenant, table, false);
             Optional<PaimonRetainedPublication> parent = Optional.empty();
+            var prior = head.seed();
             if (head.snapshot() > 0) {
-                var accepted = JdbcPaimonAcceptedRequests.requirePublication(connection, head.root(),
+                var accepted = JdbcPaimonAcceptedRequests.appendParent(connection, head.root(),
                         head.revision(), head.snapshot());
-                JdbcPaimonInitialSchemas.requireAcceptedSeed(connection, accepted, head.seed());
+                prior = JdbcPaimonInitialSchemas.acceptedSeed(connection, accepted);
+                if (head.root().equals(accepted.root()) && !prior.equals(head.seed())) {
+                    throw new IllegalStateException("Paimon append differs from the selected SDK declaration");
+                }
                 parent = Optional.of(accepted);
             }
-            var selection = new org.pangrova.protocol.catalog.PaimonAppendSelection(
-                    head.root(), head.revision(), head.snapshot(), head.seed(), parent);
-            return new AppendPlanningInput(selection, declaration);
+            var appendSelection = new org.pangrova.protocol.catalog.PaimonAppendSelection(
+                    head.root(), head.revision(), head.snapshot(), head.seed(), parent, prior.sha256());
+            return new AppendPlanningInput(appendSelection, declaration);
         });
     }
 
@@ -261,8 +333,12 @@ public final class JdbcPaimonCatalogAuthority {
         return readMetadata(tenant, (connection, declaration) -> {
             var root = JdbcPaimonInitialSchemas.namedHead(connection, deployment, tenant, schema, table);
             var publication = JdbcPaimonAcceptedRequests.requireSnapshot(connection, root.root(), snapshot);
-            JdbcPaimonInitialSchemas.requireAcceptedSeed(connection, publication, root.seed());
-            return new SelectedMetadata(publication, root.seed(), declaration);
+            var seed = JdbcPaimonInitialSchemas.acceptedSeed(connection, publication);
+            if (snapshot == root.snapshot() && !root.root().followsOriginal(publication.root())
+                    && !root.seed().equals(seed)) {
+                throw new IllegalStateException("Paimon current SDK declaration differs from the admitted head");
+            }
+            return new SelectedMetadata(publication, seed, declaration);
         });
     }
 
@@ -298,6 +374,7 @@ public final class JdbcPaimonCatalogAuthority {
             var head = JdbcPaimonInitialSchemas.head(c, deployment, intent.tenantId(), table, true);
             var root = head.root();
             var revision = head.revision();
+            var seed = head.seed();
             long snapshot = head.snapshot();
             if (replay.isPresent()) {
                 var proposal = replay.orElseThrow().proposal();
@@ -305,14 +382,77 @@ public final class JdbcPaimonCatalogAuthority {
                     throw new SecurityException("Paimon replay belongs to another table");
                 }
                 requireReplay(c, owner, intent, proposal);
+                if (intent.state() == WriteCommitState.COMMITTED && root.schemaId() == 1) {
+                    var original = committedTarget(c, root, proposal);
+                    root = original.root();
+                    seed = JdbcPaimonInitialSchemas.acceptedSeed(c, original);
+                }
                 revision = proposal.parentRevision();
                 snapshot = proposal.parentSnapshot();
             } else {
                 requireOriginalParent(c, owner, root, revision, snapshot, intent);
             }
             return new AppendInput(new PaimonStagedObject.Plan(root, revision, snapshot,
-                    intent.commitFingerprint()), head.seed(), project(intent), replay.isPresent(),
+                    intent.commitFingerprint()), seed, project(intent), replay.isPresent(),
                     acceptedOriginalParent(c, root, revision, snapshot));
+        });
+    }
+
+    /** Complete every elected zero-row APPEND receipt under the existing exact original Paimon owner. */
+    public void finishEmptyAppend(ExecutionAnchor owner, UUID table) {
+        authorized(owner, (c, intent) -> {
+            var fragments = intent.fragments();
+            if (!"INSERT".equals(intent.writeMode()) || !admittedOwner(owner, intent)
+                    || intent.baseSnapshotId() < -1
+                    || intent.publication() != null || intent.state() == WriteCommitState.ABORTED
+                    || fragments.isEmpty() || !fragments.stream().allMatch(
+                            org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt::isEnvelope)) {
+                throw new IllegalStateException("No exact original fenced empty Paimon APPEND");
+            }
+            var head = JdbcPaimonInitialSchemas.head(c, deployment, intent.tenantId(), table, true);
+            var root = head.root();
+            var receipt = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.decode(fragments.get(0));
+            var revision = receipt.parentRevision();
+            long snapshot = intent.baseSnapshotId() < 0 ? 0 : intent.baseSnapshotId();
+            var plan = new PaimonStagedObject.Plan(root, revision, snapshot, intent.commitFingerprint());
+            requireOriginalPlan(owner, root, snapshot, intent);
+            security.plan().verify(project(intent), guard.currentDeclaration(c), root, revision, snapshot);
+            if (snapshot > 0) JdbcPaimonAcceptedRequests.appendParent(c, root, revision, snapshot);
+            JdbcPaimonWorkerReceipts.requireEmptyAppend(c, intent, plan);
+            if (intent.state() == WriteCommitState.COMMITTED) return null;
+            requireOriginalParent(c, owner, root, revision, snapshot, intent);
+            JdbcWriteCommitJournal.commitOriginalAppendNoChange(c, intent);
+            return null;
+        });
+    }
+
+    /** Completes a zero-effect original DELETE in its existing journal without publishing any new snapshot. */
+    public void finishEmptyMutation(ExecutionAnchor owner, UUID table) {
+        authorized(owner, (c, intent) -> {
+            if (!java.util.List.of("DELETE", "MERGE").contains(intent.writeMode()) || intent.baseSnapshotId() <= 0
+                    || !sameOwner(owner, intent) || owner.fencingToken() != intent.executionFencingToken()
+                    || intent.publication() != null || intent.state() == WriteCommitState.ABORTED) {
+                throw new IllegalStateException("No original fenced zero-effect Paimon DELETE");
+            }
+            var head = JdbcPaimonInitialSchemas.head(c, deployment, intent.tenantId(), table, true);
+            var root = head.root();
+            var parent = JdbcPaimonAcceptedRequests.requireSnapshot(c, root, intent.baseSnapshotId());
+            var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshot(),
+                    intent.commitFingerprint());
+            requireOriginalPlan(owner, root, parent.snapshot(), intent);
+            security.plan().verify(project(intent), guard.currentDeclaration(c), root,
+                    parent.revision(), parent.snapshot());
+            JdbcPaimonWorkerReceipts.requireEmptyMutation(c, intent, plan);
+            if (intent.state() == WriteCommitState.COMMITTED) return null;
+            requireOriginalParent(c, owner, root, parent.revision(), parent.snapshot(), intent);
+            try (var terminal = c.prepareStatement("UPDATE write_commit_journal SET state='COMMITTED' "
+                    + "WHERE query_id=? AND commit_fingerprint=? AND state='PENDING' AND published_version IS NULL "
+                    + "AND manifest_sha256 IS NULL")) {
+                terminal.setString(1, intent.queryId());
+                terminal.setString(2, intent.commitFingerprint());
+                if (terminal.executeUpdate() != 1) throw new IllegalStateException("Original DELETE terminal changed");
+            }
+            return null;
         });
     }
 
@@ -437,9 +577,8 @@ public final class JdbcPaimonCatalogAuthority {
         return authorized(owner, (c, intent) -> {
             requireOriginalParent(c, owner, root, plannedRevision, plannedSnapshot, intent);
             if (plannedSnapshot == 0) return java.util.Optional.empty();
-            var accepted = JdbcPaimonAcceptedRequests.requirePublication(c, root, plannedRevision, plannedSnapshot);
-            return java.util.Optional.of(new PaimonAcceptedRequest(accepted,
-                    JdbcPaimonAcceptedRequests.original(c, accepted)));
+            var accepted = JdbcPaimonAcceptedRequests.appendParent(c, root, plannedRevision, plannedSnapshot);
+            return java.util.Optional.of(JdbcPaimonAcceptedRequests.accepted(c, accepted));
         });
     }
 
@@ -450,9 +589,8 @@ public final class JdbcPaimonCatalogAuthority {
         Objects.requireNonNull(accepted);
         return stage(owner, plan, c -> {
             if (accepted.snapshot() != plan.parentSnapshot() || !accepted.revision().equals(plan.parentRevision())
-                    || !accepted.root().equals(plan.root())
                     || accepted.memberCount() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS
-                    || !accepted.equals(JdbcPaimonAcceptedRequests.requirePublication(c, plan.root(),
+                    || !accepted.equals(JdbcPaimonAcceptedRequests.appendParent(c, plan.root(),
                             plan.parentRevision(), plan.parentSnapshot()))) {
                 throw new SecurityException("Paimon parent membership differs from the original append");
             }
@@ -481,6 +619,15 @@ public final class JdbcPaimonCatalogAuthority {
         });
     }
 
+    /** Exact multi-output adoption uses the same current original execution and per-slot provider authority. */
+    public java.util.List<PaimonAppendAuthority.IssuedFixedBatch> adoptOriginalFixedWorkers(
+            ExecutionAnchor owner, PaimonStagedObject.Plan plan) {
+        return authorized(owner, (c, intent) -> {
+            requireActiveStage(c, owner, plan, intent);
+            return JdbcPaimonWorkerReceipts.adoptFixed(c, intent, plan);
+        });
+    }
+
     /** Reserve one SDK-generated name, before any physical submission. No reusable allocation or namespace override. */
     public PaimonStagedObject reserveStage(ExecutionAnchor owner, PaimonStagedObject.Plan plan,
             String uri, long bytes, String sha256) {
@@ -489,6 +636,7 @@ public final class JdbcPaimonCatalogAuthority {
 
     /** Durable single-submission fence, which must succeed before issuing PUT. */
     public void beginStage(ExecutionAnchor owner, PaimonStagedObject slot) {
+        slot.requireOrdinary();
         stage(owner, slot.plan(), c -> {
             JdbcPaimonStagedObjects.start(c, slot);
             return null;
@@ -497,20 +645,24 @@ public final class JdbcPaimonCatalogAuthority {
 
     /** Retain the originating provider acknowledgement, never a latest-key observation. */
     public void acknowledgeStage(ExecutionAnchor owner, PaimonStagedObject slot, ExactObjectRevision revision) {
-        receipt(owner, slot.plan(), c -> {
+        slot.requireOrdinary();
+        JdbcObjectAcknowledgement.record(recorded -> receipt(owner, slot.plan(), c -> {
             JdbcPaimonStagedObjects.acknowledge(c, slot, revision);
+            recorded.accept(revision);
             return null;
-        });
+        }), () -> observedStage(owner, slot));
     }
 
     /** Recover only the exact acknowledgement already retained for this execution. */
     public ExactObjectRevision observedStage(ExecutionAnchor owner, PaimonStagedObject slot) {
+        slot.requireOrdinary();
         return receipt(owner, slot.plan(), c -> JdbcPaimonStagedObjects.observed(c, slot));
     }
 
     /** A trusted format staging verifier has read and hashed this acknowledgement. */
     public CatalogObjectMembership.Receipt confirmStage(ExecutionAnchor owner, PaimonStagedObject slot,
             ExactObjectRevision revision, String verifiedDigest) {
+        slot.requireOrdinary();
         return receipt(owner, slot.plan(), c -> JdbcPaimonStagedObjects.verify(c, slot, revision, verifiedDigest));
     }
 
@@ -682,21 +834,36 @@ public final class JdbcPaimonCatalogAuthority {
                                 row.getString("schema_name") + "." + row.getString("table_name"))) {
                     throw new SecurityException("Paimon table is not owned by this exact deployment and tenant");
                 }
-                var originalParent = acceptedOriginalParent(c, JdbcPaimonAcceptedRequests.root(row),
-                        p.parentRevision(), p.parentSnapshot());
-                security.sdk().verify(project(intent), p, guard.currentDeclaration(c), row.getLong("schema_id"),
-                        row.getString("schema_fingerprint"), originalParent);
+                var target = JdbcPaimonAcceptedRequests.root(row);
+                if (intent.state() == WriteCommitState.COMMITTED && target.schemaId() == 1) {
+                    target = committedTarget(c, target, p).root();
+                }
+                var originalParent = acceptedOriginalParent(c, target, p.parentRevision(), p.parentSnapshot());
+                security.sdk().verify(project(intent), p, guard.currentDeclaration(c), target.schemaId(),
+                        target.schemaFingerprint(), originalParent);
                 return p.parentRevision().equals(row.getObject("reference_revision", UUID.class))
                         && p.parentSnapshot() == row.getLong("snapshot_id");
             }
         }
     }
 
+    /** A lost ACK may be replayed after a successful ALTER. The new schema is not its write target. */
+    private static PaimonRetainedPublication committedTarget(Connection c, Root current, PaimonCatalogProposal p)
+            throws SQLException {
+        var accepted = JdbcPaimonAcceptedRequests.requireSnapshot(c, current, Math.addExact(p.parentSnapshot(), 1L));
+        if (!accepted.fingerprint().equals(p.fingerprint())
+                || !accepted.requestSha256().equals(p.requestDigest())
+                || !accepted.membershipSha256().equals(p.membershipDigest())) {
+            throw new IllegalStateException("Paimon replay differs from its accepted SDK publication");
+        }
+        return accepted;
+    }
+
     private static Optional<PaimonAcceptedRequest> acceptedOriginalParent(Connection c, Root root, UUID revision,
             long snapshot) throws SQLException {
         if (snapshot == 0) return Optional.empty();
-        var accepted = JdbcPaimonAcceptedRequests.requirePublication(c, root, revision, snapshot);
-        return Optional.of(new PaimonAcceptedRequest(accepted, JdbcPaimonAcceptedRequests.original(c, accepted)));
+        var accepted = JdbcPaimonAcceptedRequests.appendParent(c, root, revision, snapshot);
+        return Optional.of(JdbcPaimonAcceptedRequests.accepted(c, accepted));
     }
 
 

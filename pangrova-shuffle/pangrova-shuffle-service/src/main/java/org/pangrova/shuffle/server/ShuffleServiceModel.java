@@ -204,6 +204,35 @@ final class ShuffleServiceModel {
         }
     }
 
+    /** A successor may observe immutable original publication, not allocate, finalize, or acquire a read grant. */
+    record FinalizedObservation(AllocationIdentity original, AllocationShape shape,
+            ExecutionOwnerIdentity issuedOwner, ExecutionOwnerIdentity observingOwner) {
+        FinalizedObservation {
+            java.util.Objects.requireNonNull(original);
+            java.util.Objects.requireNonNull(shape);
+            java.util.Objects.requireNonNull(issuedOwner);
+            java.util.Objects.requireNonNull(observingOwner);
+            if (original.shuffleId().isBlank() || original.queryId().isBlank() || original.stageId() < 0
+                    || original.planEpoch() <= 0 || shape.partitionCount() <= 0 || shape.expectedProducerCount() <= 0
+                    || shape.producerSetChecksum().length != 32 || issuedOwner.getFencingToken() <= 0
+                    || observingOwner.getFencingToken() <= issuedOwner.getFencingToken()) {
+                throw new IllegalArgumentException("Finalized observation needs an exact original successor scope");
+            }
+        }
+
+        void requireOriginal(Allocation active) {
+            if (!active.identity().equals(original) || !active.owner().equals(issuedOwner)
+                    || active.shape().partitionCount() != shape.partitionCount()
+                    || active.shape().expectedProducerCount() != shape.expectedProducerCount()
+                    || !MessageDigest.isEqual(active.shape().producerSetChecksum(), shape.producerSetChecksum())) {
+                throw new IllegalArgumentException("Stored Shuffle allocation differs from the original publication");
+            }
+            if (active.state() != ShuffleAllocationState.FINALIZED) {
+                throw new IllegalStateException("Original Shuffle allocation is not finalized");
+            }
+        }
+    }
+
     record FinalizeCommand(
             String shuffleId,
             FinalizeFence fence,

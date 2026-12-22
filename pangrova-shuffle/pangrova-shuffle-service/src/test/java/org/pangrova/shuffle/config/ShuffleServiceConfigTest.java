@@ -1,14 +1,27 @@
 package org.pangrova.shuffle.config;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ShuffleServiceConfigTest {
+
+    @Test
+    void rejectsRepeatedKeysBeforeBindingAndOmitsSourceValues(@TempDir Path directory) throws Exception {
+        Path yaml = directory.resolve("shuffle.yml");
+        Files.writeString(yaml, "database:\n  password-file: first-private-path\n  password-file: second-private-path\n");
+        assertThatThrownBy(() -> ShuffleServiceConfig.load(yaml))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Duplicate shuffle configuration key at line 3, column 3")
+                .hasNoCause();
+    }
 
     @Test
     void rejectsUnknownSecurityKey() {

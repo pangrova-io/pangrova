@@ -43,6 +43,12 @@ import org.pangrova.query.api.submission.AsyncSubmitConfig;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.query.runtime.QueryManagerContext;
+import org.pangrova.security.api.enums.TenantRole;
+import org.pangrova.security.api.enums.TenantStatus;
+import org.pangrova.security.api.tenant.ResolvedTenantContext;
+import org.pangrova.security.api.tenant.ResourceQuota;
+import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.constants.TestObservability;
 
@@ -64,6 +70,108 @@ class QueryManagerDurableAcceptanceTest {
         releaseSecond.countDown();
         executor.shutdownNow();
         assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void acceptedWriteExecutesOnlyTheOriginalClosureAndReplaysOnlyItsReceipt() throws Exception {
+        var journal = new InMemoryQueryStateJournal();
+        var first = manager(firstDispatcher, journal);
+        var second = manager(secondDispatcher, journal);
+        var observed = new CompletableFuture<String>();
+        var calls = new AtomicInteger();
+        org.pangrova.query.lifecycle.QueryExecutionPort.AdmittedWrite write = (state, owner) -> {
+            calls.incrementAndGet();
+            observed.complete(owner.queryId());
+            state.tryTransition(QueryState.PLANNING);
+            state.markNoResult();
+            state.toFinisher().run();
+            return CompletableFuture.completedFuture(org.pangrova.query.lifecycle.QueryDispatchOutcome.none());
+        };
+        var receipt = first.submitAcceptedWrite("original", "PRIVATE WRITE",
+                session("original", "alice").withTenantId("tenant"), routedWrite(FINGERPRINT), write)
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertThat(receipt.state()).isEqualTo(QueryState.QUEUED);
+        assertThat(observed.get(5, TimeUnit.SECONDS)).isEqualTo("original");
+        var replay = second.submitAcceptedWrite("duplicate", "PRIVATE WRITE",
+                session("duplicate", "alice").withTenantId("tenant"), routedWrite(FINGERPRINT), write)
+                .toCompletableFuture().get(5, TimeUnit.SECONDS);
+        assertThat(replay).isEqualTo(receipt);
+        assertThatThrownBy(() -> second.submitAcceptedWrite("conflict", "PRIVATE WRITE",
+                session("conflict", "alice").withTenantId("tenant"), routedWrite("e".repeat(64)), write))
+                .isInstanceOf(IdempotencyConflictException.class);
+        assertThatThrownBy(() -> first.submitAcceptedWrite("foreign", "PRIVATE WRITE",
+                session("foreign", "mallory").withTenantId("tenant"), routedWrite(FINGERPRINT), write))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> first.submitAcceptedWrite("unsigned", "PRIVATE WRITE",
+                session("unsigned", "alice").withTenantId("tenant"), acceptance("alice", FINGERPRINT), write))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(firstDispatcher.calls).hasValue(0);
+        assertThat(secondDispatcher.calls).hasValue(0);
+        assertThat(calls).hasValue(1);
+    }
+
+    @Test
+    void acceptedWriteRejectsTenantChangesAndSynchronousOwnersBeforeRecordingAcceptance() {
+        var journal = new InMemoryQueryStateJournal();
+        var base = QueryManagerTestContexts.minimalAsync(firstDispatcher, TestObservability.TRACING,
+                AsyncSubmitConfig.defaultEnabled(), executor, journal);
+        var tenant = new Tenant("other", "Changed tenant", TenantStatus.ACTIVE,
+                new ResourceQuota(0, 10, 10, 0, 0, 0, 0, 0), List.of(), List.of(), null, Map.of(),
+                Instant.EPOCH, "fixture");
+        var manager = new QueryManager(new QueryManagerContext(base.queryDispatcher(), base.tracingProvider(),
+                base.metricsProvider(), (actor, usage) -> new ResolvedTenantContext(tenant, TenantRole.MEMBER),
+                base.admission(), base.audit(), base.journal(), base.eventDispatcher(), base.asyncSubmitConfig(),
+                base.asyncExecutor(), base.submitDeadlines(), base.traceContexts()));
+        var caller = session("denied", "alice").withTenantId("tenant");
+        org.pangrova.query.lifecycle.QueryExecutionPort.AdmittedWrite write = (state, owner) -> {
+            throw new AssertionError("Unadmitted write was dispatched");
+        };
+        assertThatThrownBy(() -> manager.submitAcceptedWrite("denied", "PRIVATE WRITE", caller,
+                routedWrite(FINGERPRINT), write))
+                .isInstanceOf(org.pangrova.query.api.exception.QueryRejectedException.class)
+                .hasMessageContaining("original authenticated tenant");
+        var sync = new QueryManager(QueryManagerTestContexts.minimal(secondDispatcher, TestObservability.TRACING,
+                journal));
+        assertThatThrownBy(() -> sync.submitAcceptedWrite("denied", "PRIVATE WRITE", caller,
+                routedWrite(FINGERPRINT), write)).isInstanceOf(IllegalStateException.class);
+        assertThat(journal.findAcceptance("alice", KEY_DIGEST)).isEmpty();
+    }
+
+    @Test
+    void cancellationWhileQueuedCannotReissueAnAcceptedWrite() throws Exception {
+        var queue = Executors.newSingleThreadExecutor();
+        var release = new CountDownLatch(1);
+        try {
+            queue.submit(() -> release.await(10, TimeUnit.SECONDS));
+            var manager = new QueryManager(QueryManagerTestContexts.minimalAsync(firstDispatcher,
+                    TestObservability.TRACING, AsyncSubmitConfig.defaultEnabled(), queue,
+                    new InMemoryQueryStateJournal()));
+            var calls = new AtomicInteger();
+            org.pangrova.query.lifecycle.QueryExecutionPort.AdmittedWrite write = (state, owner) -> {
+                calls.incrementAndGet();
+                throw new AssertionError("Cancelled write was dispatched");
+            };
+            var receipt = manager.submitAcceptedWrite("queued", "PRIVATE WRITE",
+                    session("queued", "alice").withTenantId("tenant"), routedWrite(FINGERPRINT), write)
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS);
+            assertThat(manager.cancelQuery(receipt.queryId())).isTrue();
+            release.countDown();
+            assertThat(manager.submitAcceptedWrite("replay", "PRIVATE WRITE",
+                    session("replay", "alice").withTenantId("tenant"), routedWrite(FINGERPRINT), write)
+                    .toCompletableFuture().get(5, TimeUnit.SECONDS)).isEqualTo(receipt);
+            queue.submit(() -> { }).get(5, TimeUnit.SECONDS);
+            assertThat(calls).hasValue(0);
+            assertThat(firstDispatcher.calls).hasValue(0);
+        } finally {
+            release.countDown();
+            queue.shutdownNow();
+            assertThat(queue.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static QueryAcceptanceRequest routedWrite(String fingerprint) {
+        return new QueryAcceptanceRequest("alice", KEY_DIGEST, fingerprint,
+                new org.pangrova.common.client.query.QueryOwnerEndpoint("local", "incarnation", "host", 80, "ticket"));
     }
 
     @Test
@@ -292,6 +400,41 @@ class QueryManagerDurableAcceptanceTest {
     }
 
     @Test
+    void onlyAuthenticatedOrdinaryDuplicateCanOfferTheSameOriginalReadAfterCandidateRelease() throws Exception {
+        var journal = new InMemoryQueryStateJournal();
+        var first = manager(firstDispatcher, journal);
+        var second = manager(secondDispatcher, journal);
+        var key = acceptance("alice", FINGERPRINT);
+        var original = first.submitAuthenticatedQueryAsync("q-original", "SELECT 1",
+                session("q-original", "alice"), key).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        var observed = new java.util.concurrent.CopyOnWriteArrayList<QueryManager.OrdinaryQueryRetry>();
+        second.bindOrdinaryRetryObserver(replay -> {
+            assertThat(second.getStateMachine("q-http-retry")).isNull();
+            observed.add(replay);
+        });
+        assertThat(second.submitQueryAsync("q-untrusted", "SELECT 1", session("q-untrusted", "alice"), key)
+                .toCompletableFuture().get(5, TimeUnit.SECONDS)).isEqualTo(original);
+        assertThat(observed).isEmpty();
+        assertThat(second.submitAuthenticatedQueryAsync("q-http-retry", "SELECT 1",
+                session("q-http-retry", "alice"), key).toCompletableFuture().get(5, TimeUnit.SECONDS))
+                .isEqualTo(original);
+        assertThat(observed).hasSize(1);
+        assertThat(observed.get(0).original().receipt()).isEqualTo(original);
+        assertThat(observed.get(0).session().queryId()).isEqualTo(original.queryId());
+        assertThat(observed.get(0).request().ownerEndpoint()).isNull();
+        assertThat(observed.get(0).sql()).isEqualTo("SELECT 1");
+        assertThat(secondDispatcher.calls).hasValue(0);
+
+        var atCapacity = manager(secondDispatcher, journal, new CountingAdmission(true));
+        atCapacity.bindOrdinaryRetryObserver(observed::add);
+        assertThat(atCapacity.submitAuthenticatedQueryAsync("q-full", "SELECT 1", session("q-full", "alice"), key)
+                .toCompletableFuture().get(5, TimeUnit.SECONDS)).isEqualTo(original);
+        assertThat(observed).hasSize(2);
+        assertThat(atCapacity.getStateMachine("q-full")).isNull();
+        assertThat(secondDispatcher.calls).hasValue(0);
+    }
+
+    @Test
     void capacityDenialOnlyReplaysTheMatchingPrincipalAndExplicitKey() throws Exception {
         var journal = new InMemoryQueryStateJournal();
         var original = manager(firstDispatcher, journal).submitQueryAsync("q-original", "SELECT 1",
@@ -393,7 +536,10 @@ class QueryManagerDurableAcceptanceTest {
     private static QuerySession session(String queryId, String principal) {
         return new QuerySession(queryId, Map.of(),
                 new UserIdentity(principal, Set.of(), Map.of(), Instant.EPOCH), null,
-                Optional.empty(), new OtelExecutionTraceContextFactory().capture());
+                Optional.empty(), new OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static final class CountingAdmission implements org.pangrova.query.lifecycle.QueryAdmissionPort {

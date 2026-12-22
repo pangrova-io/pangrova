@@ -23,6 +23,7 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 
 import java.util.ArrayList;
@@ -214,7 +215,9 @@ public final class FilterPredicateExtractor {
             extractInPredicate(call, scan, out);
             return true;
         }
-        if (kind == SqlKind.LIKE && call.getOperands().size() == 2) {
+        // Negated and dialect-specific operators can also report SqlKind.LIKE.
+        // Absence of a required gram is a proof only for ordinary positive LIKE.
+        if (call.getOperator() == SqlStdOperatorTable.LIKE && call.getOperands().size() == 2) {
             extractLikePredicate(call, scan, out);
             return true;
         }

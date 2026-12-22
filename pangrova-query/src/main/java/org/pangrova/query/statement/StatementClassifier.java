@@ -15,14 +15,16 @@ public final class StatementClassifier {
     public static StatementCategory categorize(Statement statement) {
         return switch (statement.type()) {
             case CREATE_CATALOG, ALTER_CATALOG, DROP_CATALOG, CREATE_SCHEMA, CREATE_TABLE, CREATE_TABLE_AS_SELECT,
-                    DROP_TABLE, ALTER_TABLE, CREATE_BRANCH, DROP_BRANCH, CREATE_TAG, DROP_TAG,
+                    DROP_TABLE, ALTER_TABLE, REGISTER_TABLE, UNREGISTER_TABLE,
+                    CREATE_BRANCH, DROP_BRANCH, CREATE_TAG, DROP_TAG,
                     CREATE_VIEW, DROP_VIEW, CREATE_EMBEDDING_MODEL, ALTER_EMBEDDING_MODEL,
                     DROP_EMBEDDING_MODEL, CREATE_STORAGE_PROFILE, DROP_STORAGE_PROFILE,
                     CREATE_SEMANTIC_VIEW, PUBLISH_SEMANTIC_VIEW, CREATE_FEATURE_VIEW,
                     PUBLISH_FEATURE_VIEW, MATERIALIZE_FEATURE_VIEW, CREATE_TRAINING_DATASET,
                     PUBLISH_TRAINING_DATASET, RETIRE_TRAINING_DATASET, CREATE_STAGE, ALTER_STAGE,
                     DROP_STAGE, CREATE_VOLUME, ALTER_VOLUME, DROP_VOLUME,
-                    GRANT_PRIVILEGE, REVOKE_PRIVILEGE -> StatementCategory.DDL;
+                    GRANT_PRIVILEGE, REVOKE_PRIVILEGE, CANCEL_BACKFILL,
+                    CREATE_DATA_QUALITY_RULE, DROP_DATA_QUALITY_RULE -> StatementCategory.DDL;
             case SET_SESSION -> StatementCategory.SESSION;
             case INSERT, INSERT_OVERWRITE, INSERT_SELECT, DELETE, UPDATE, MERGE -> StatementCategory.DML;
             case EXPLAIN -> StatementCategory.EXPLAIN;
@@ -33,8 +35,9 @@ public final class StatementClassifier {
                     SHOW_MATERIALIZATIONS, SHOW_MATERIALIZATION_DEPENDENCIES,
                     SHOW_MATERIALIZATION_GC_HISTORY, SHOW_MATERIALIZATION_REFRESH_HISTORY,
                     USE_BRANCH, SHOW_VOLUMES, DESCRIBE_VOLUME, SHOW_STAGES, DESCRIBE_STAGE, LIST_STAGE,
-                    SHOW_PRIVILEGE_MUTATION -> StatementCategory.SHOW;
-            case CALL, COMPACT, OPTIMIZE, VACUUM, ANALYZE, REMOVE_STAGE -> StatementCategory.MAINTENANCE;
+                    SHOW_PRIVILEGE_MUTATION, SHOW_DATA_QUALITY_RULES -> StatementCategory.SHOW;
+            case CALL, COMPACT, OPTIMIZE, VACUUM, ANALYZE, REMOVE_STAGE,
+                    RUN_DATA_QUALITY_CHECK -> StatementCategory.MAINTENANCE;
             case CREATE_DYNAMIC_TABLE, CREATE_CONTINUOUS_QUERY, ALTER_DYNAMIC_TABLE,
                     DROP_DYNAMIC_TABLE, SHOW_DYNAMIC_TABLES, DESCRIBE_DYNAMIC_TABLE -> StatementCategory.DYNAMIC_TABLE;
             case CREATE_MATERIALIZED_VIEW, ALTER_MATERIALIZED_VIEW, DROP_MATERIALIZED_VIEW,
@@ -45,8 +48,10 @@ public final class StatementClassifier {
             case GRANT_TENANT, REVOKE_TENANT -> StatementCategory.TENANT;
             case CREATE_STREAM, ALTER_STREAM, DROP_STREAM, SHOW_STREAMS, DESCRIBE_STREAM -> StatementCategory.STREAM;
             case QUERY, SET_QUERY, CTE_QUERY, INCREMENTAL_READ -> StatementCategory.QUERY;
-            // These parsed operations have no execution implementation. Never fall through to a query.
-            case BACKFILL_COLUMN, CANCEL_BACKFILL -> StatementCategory.UNKNOWN;
+            // Only a whole-column request can reuse the original immutable source page inventory.
+            case BACKFILL_COLUMN -> statement instanceof org.pangrova.parser.api.ast.statement.BackfillColumnStatement b
+                    && b.whereClause().isEmpty() && b.batchSize().isEmpty() && b.concurrency().isEmpty()
+                    ? StatementCategory.DDL : StatementCategory.UNKNOWN;
         };
     }
 

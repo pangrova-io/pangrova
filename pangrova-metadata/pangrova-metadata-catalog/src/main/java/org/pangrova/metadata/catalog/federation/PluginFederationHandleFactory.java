@@ -2,7 +2,6 @@ package org.pangrova.metadata.catalog.federation;
 
 import org.pangrova.metadata.api.catalog.FederatedCatalog;
 import org.pangrova.metadata.cache.TieredMetadataCache;
-import org.pangrova.metadata.catalog.handle.CachingFederatedCatalog;
 import org.pangrova.metadata.api.catalog.FederatedCatalogFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
@@ -41,7 +40,7 @@ public final class PluginFederationHandleFactory implements FederationHandleFact
     public CatalogHandle create(CatalogDescriptor descriptor) {
         String provider = descriptor.provider();
         FederatedCatalogFactory factory = resolveFactory(provider);
-        Map<String, String> resolvedProps = resolveProperties(descriptor.properties());
+        Map<String, String> resolvedProps = resolveProperties(descriptor.providerProperties());
         FederatedCatalog adapter = Objects.requireNonNull(factory.create(resolvedProps),
                 "Federated catalog provider returned null: " + provider);
         LOG.info("event=federation_catalog_created catalog={} provider={}", descriptor.name(), provider);

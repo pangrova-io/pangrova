@@ -9,21 +9,28 @@ import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidenc
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
+import org.pangrova.streaming.api.exception.StreamingStoreException;
 import org.pangrova.streaming.api.enums.CdcWatermarkState;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
+import org.postgresql.ds.PGSimpleDataSource;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
+import java.net.InetAddress;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -46,6 +53,147 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
     @Test
     void allPartitionFrontierAndLateBlock() throws Exception {
         verify(MigratedPostgres.create());
+    }
+
+    @Test
+    void contiguousRangeLatenessDoesNotDependOnReceiptGrouping() throws Exception {
+        verifyContiguousRangeOrder(MigratedPostgres.create());
+    }
+
+    static void verifyContiguousRangeOrder(DataSource db) {
+        var grouped = activeAtFiveSeconds(db);
+        var groupedLate = grouped.commit(INCARNATION, 0, 3, 0, 1,
+                known(0, 1, 2, 100, 100), known(0, 2, 3, 94, 94));
+        var accepted = Map.of(FIRST, 3L, SECOND, 1L);
+        assertThat(grouped.store.acknowledgeCommitted(grouped.stream, groupedLate.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(accepted);
+        // The grouped transaction never publishes the first range's candidate maximum.
+        assertStatus(grouped, CdcWatermarkState.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(5)));
+        grouped.journal.acknowledgeNoDeferredWork(groupedLate.commitFingerprint());
+        grouped.journal.purge(groupedLate.queryId());
+        assertThat(grouped.journal.getEntry(groupedLate.queryId())).isEmpty();
+        var replacement = grouped.stream.withReacquisition("grouped-recovery-owner");
+        new JdbcStreamStateStore(db).saveStateIfEpoch(replacement, grouped.stream.epoch());
+        var reopened = new JdbcStreamOffsetStore(db);
+        assertThat(reopened.acknowledgeCommitted(replacement, groupedLate.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(accepted);
+        assertThat(reopened.watermarkSnapshot(replacement)).hasValueSatisfying(status -> {
+            assertThat(status.state()).isEqualTo(CdcWatermarkState.BLOCKED_LATE);
+            assertThat(status.historicalFrontier()).contains(Instant.ofEpochSecond(5));
+            assertThat(status.currentFrontier()).isEmpty();
+        });
+
+        var separate = activeAtFiveSeconds(db);
+        var high = separate.commit(INCARNATION, 0, 2, 0, 1, known(0, 1, 2, 100, 100));
+        assertThat(separate.store.acknowledgeCommitted(separate.stream, high.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 2L, SECOND, 1L));
+        assertStatus(separate, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(15)));
+        var late = separate.commit(INCARNATION, 0, 3, 0, 1, known(0, 2, 3, 94, 94));
+        assertThat(separate.store.acknowledgeCommitted(separate.stream, late.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(accepted);
+        assertStatus(separate, CdcWatermarkState.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(15)));
+
+        var onBound = activeAtFiveSeconds(db);
+        var inOrder = onBound.commit(INCARNATION, 0, 3, 0, 1,
+                known(0, 1, 2, 100, 100), known(0, 2, 3, 95, 95));
+        assertThat(onBound.store.acknowledgeCommitted(onBound.stream, inOrder.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(accepted);
+        assertStatus(onBound, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(15)));
+    }
+
+    private static Fixture activeAtFiveSeconds(DataSource db) {
+        var f = new Fixture(db);
+        var original = f.commit(INCARNATION, 0, 1, 0, 1, known(0, 0, 1, 10, 10), known(1, 0, 1, 20, 20));
+        assertThat(f.store.acknowledgeCommitted(f.stream, original.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 1L));
+        assertStatus(f, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(5)));
+        return f;
+    }
+
+    @Test
+    void lostCommitReplyPreservesTheExactOffsetAndFrontierWithoutAnotherWrite() throws Exception {
+        verifyLostCommitReply((PGSimpleDataSource) MigratedPostgres.create());
+    }
+
+    static void verifyLostCommitReply(PGSimpleDataSource db) throws Exception {
+        var fixture = activeAtFiveSeconds(db);
+        var original = fixture.commit(INCARNATION, 0, 2, 0, 2,
+                known(0, 1, 2, 30, 30), known(1, 1, 2, 28, 28));
+        fixture.journal.acknowledgeNoDeferredWork(original.commitFingerprint());
+        var expected = Map.of(FIRST, 2L, SECOND, 2L);
+        try (var wire = new PostgresCommitWireFault(db.getServerNames()[0], db.getPortNumbers()[0])) {
+            wire.armCommitResponseLoss();
+            try {
+                var throughWire = new JdbcStreamOffsetStore(relayed(db, wire.port()));
+                assertThatThrownBy(() -> throughWire.acknowledgeCommitted(fixture.stream, original.commitFingerprint()))
+                        .isInstanceOf(StreamingStoreException.class).hasCauseInstanceOf(SQLException.class)
+                        .satisfies(failure -> assertThat(((SQLException) failure.getCause()).getSQLState())
+                                .isEqualTo("08006"));
+                assertThat(wire.awaitActualCommit()).isTrue();
+                // Observe real PostgreSQL state, not the return value from the interrupted connection.
+                assertThat(fixture.store.loadOffsets(fixture.stream.streamName())).isEqualTo(expected);
+                assertStatus(fixture, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(23)));
+            } finally {
+                wire.allowReconciliation();
+            }
+        }
+
+        fixture.journal.purge(original.queryId());
+        assertThat(fixture.journal.getEntry(original.queryId())).isEmpty();
+        var current = fixture.stream.withReacquisition("commit-reply-successor");
+        new JdbcStreamStateStore(db).saveStateIfEpoch(current, fixture.stream.epoch());
+        var checked = new JdbcWriteCommitJournal(db)
+                .findCdcCheckpoint(current.tenantId(), current.streamName(), current.checkpointId()).orElseThrow();
+        assertThat(checked.state()).isEqualTo(WriteCommitState.COMMITTED);
+        assertThat(checked.commitFingerprint()).isEqualTo(original.commitFingerprint());
+        assertThat(checked.cdcSource()).isEqualTo(original.cdcSource());
+        var reopened = new JdbcStreamOffsetStore(db);
+        var previous = reopened.watermarkSnapshot(current).orElseThrow();
+        var rowVersions = acknowledgementRowVersions(db, fixture);
+        assertThat(rowVersions).hasSize(5);
+        assertThat(reopened.acknowledgeCommitted(current, checked.commitFingerprint())).isEqualTo(expected);
+        assertThat(reopened.watermarkSnapshot(current)).contains(previous);
+        assertThat(acknowledgementRowVersions(db, fixture)).containsExactlyElementsOf(rowVersions);
+    }
+
+    private static PGSimpleDataSource relayed(PGSimpleDataSource original, int port) {
+        var relayed = new PGSimpleDataSource();
+        relayed.setURL(original.getURL());
+        relayed.setServerNames(new String[]{InetAddress.getLoopbackAddress().getHostAddress()});
+        relayed.setPortNumbers(new int[]{port});
+        relayed.setUser(original.getUser());
+        relayed.setPassword(original.getPassword());
+        relayed.setCurrentSchema(original.getCurrentSchema());
+        relayed.setSslMode("disable");
+        relayed.setGssEncMode("disable");
+        return relayed;
+    }
+
+    /** Identical PostgreSQL MVCC versions also rule out physically reapplying an identical acknowledgement. */
+    private static List<String> acknowledgementRowVersions(DataSource db, Fixture fixture) throws SQLException {
+        try (var connection = db.getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT 'offset' AS kind,topic,partition_id,xmin::text AS version
+                        FROM ingestion_stream_offsets WHERE stream_name=?
+                        UNION ALL
+                        SELECT 'progress',topic,partition_id,xmin::text
+                        FROM cdc_watermark_partition_progress WHERE policy_id=?
+                        UNION ALL
+                        SELECT 'policy','',-1,xmin::text FROM cdc_watermark_policies WHERE policy_id=?
+                        ORDER BY kind,topic,partition_id
+                        """)) {
+            query.setString(1, fixture.stream.streamName());
+            query.setObject(2, fixture.policy.policyId());
+            query.setObject(3, fixture.policy.policyId());
+            try (var rows = query.executeQuery()) {
+                var versions = new ArrayList<String>();
+                while (rows.next()) {
+                    versions.add(rows.getString(1) + ':' + rows.getString(2) + ':' + rows.getInt(3)
+                            + ':' + rows.getString(4));
+                }
+                return List.copyOf(versions);
+            }
+        }
     }
 
     @Test
@@ -216,7 +364,7 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
     }
 
     static void verifyScale(DataSource db) {
-        int partitions = 128;
+        int partitions = 513;
         var stream = new StreamState("scale-" + UUID.randomUUID(), "tenant", "checkpoint-" + UUID.randomUUID(),
                 StreamLifecycleState.RUNNING, "fixture.schema.table", PROVIDER, Map.of(), "debezium-json", Map.of(),
                 "creator", "owner", 1L, 1, null, 0L, 0L, 0L, null, Instant.EPOCH, Instant.EPOCH);
@@ -235,9 +383,13 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         var timestamp = Instant.ofEpochSecond(-1, 123456789);
         var observedExtents = java.util.stream.IntStream.range(0, partitions)
                 .mapToObj(part -> new CdcSourceInventory.PartitionExtent("orders", part, 0, 1)).toList();
-        var evidence = java.util.stream.IntStream.range(0, partitions).mapToObj(part -> new RangeEvidence(
-                new OffsetRange("orders", part, 0, 1), 1, 0, 1, 0,
-                Optional.of(timestamp.plusSeconds(part)), Optional.of(timestamp.plusSeconds(part)))).toList();
+        var evidence = java.util.stream.IntStream.range(0, partitions).mapToObj(part ->
+                part == partitions - 1
+                        ? new RangeEvidence(new OffsetRange("orders", part, 0, 1), 1, 1, 0, 0,
+                                Optional.empty(), Optional.empty())
+                        : new RangeEvidence(new OffsetRange("orders", part, 0, 1), 1, 0, 1, 0,
+                                Optional.of(timestamp.plusSeconds(part)),
+                                Optional.of(timestamp.plusSeconds(part)))).toList();
         var observed = new CdcWatermarkPolicy(policy.policyId(), policy.allowedLateness(),
                 new CdcSourceInventory(PROVIDER, INCARNATION, observedExtents));
         var source = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(),
@@ -250,8 +402,35 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         var offsets = store.acknowledgeCommitted(stream, intent.commitFingerprint());
         assertThat(offsets).hasSize(partitions);
         assertThat(offsets.values()).containsOnly(1L);
-        assertThat(store.watermarkSnapshot(stream).orElseThrow().currentFrontier())
-                .contains(timestamp.minus(policy.allowedLateness()));
+        assertThat(store.watermarkSnapshot(stream).orElseThrow().state())
+                .isEqualTo(CdcWatermarkState.INITIALIZING);
+        assertThat(store.watermarkSnapshot(stream).orElseThrow().currentFrontier()).isEmpty();
+
+        var last = partitions - 1;
+        var laterExtents = java.util.stream.IntStream.range(0, partitions)
+                .mapToObj(part -> new CdcSourceInventory.PartitionExtent("orders", part, 0, part == last ? 2 : 1))
+                .toList();
+        var laterPolicy = new CdcWatermarkPolicy(policy.policyId(), policy.allowedLateness(),
+                new CdcSourceInventory(PROVIDER, INCARNATION, laterExtents));
+        var lastRange = new OffsetRange("orders", last, 1, 2);
+        var lastTime = timestamp.plusSeconds(last);
+        var lastEvent = new RangeEvidence(lastRange, 1, 0, 1, 0, Optional.of(lastTime), Optional.of(lastTime));
+        var laterSource = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(), List.of(lastRange),
+                Optional.of(new CdcCommitEventTimeEvidence(stream.sourceFormat(), List.of(lastEvent))),
+                Optional.of(laterPolicy), Optional.of(laterPolicy.inventory().physicalSource()));
+        var later = CoordinatorWriteReceiptFixtures.cdcIntent(stream, laterSource);
+        journal.recordIntent(later);
+        journal.markCommitted(later.queryId());
+        var replacement = stream.withReacquisition("scale-new-owner");
+        new JdbcStreamStateStore(db).saveStateIfEpoch(replacement, stream.epoch());
+        var reopened = new JdbcStreamOffsetStore(db);
+        var advanced = reopened.acknowledgeCommitted(replacement, later.commitFingerprint());
+        assertThat(advanced).hasSize(partitions).containsEntry(new TopicPartitionOffset("orders", last), 2L);
+        assertThat(advanced.entrySet().stream().filter(entry -> entry.getValue() == 1L)).hasSize(partitions - 1);
+        var frontier = timestamp.minus(policy.allowedLateness());
+        assertThat(reopened.watermarkSnapshot(replacement).orElseThrow().currentFrontier()).contains(frontier);
+        assertThat(reopened.acknowledgeCommitted(replacement, intent.commitFingerprint())).isEqualTo(advanced);
+        assertThat(reopened.watermarkSnapshot(replacement).orElseThrow().currentFrontier()).contains(frontier);
     }
 
     private static void concurrentAcknowledge(DataSource db, Fixture f, WriteCommitEntry accepted,

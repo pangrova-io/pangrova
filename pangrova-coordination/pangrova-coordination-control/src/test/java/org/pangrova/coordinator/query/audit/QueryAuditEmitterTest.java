@@ -25,8 +25,8 @@ class QueryAuditEmitterTest {
         var events = new java.util.ArrayList<AuditEvent>();
         var service = new QueryAuditService(new InMemoryQueryAuditStore(4));
         var emitter = new QueryAuditEmitter(events::add, service);
-        var audit = QueryAuditRecord.wallTimeOnly(
-                "cancelled-query", "alice", "SELECT 42", "tenant-a", 41, Instant.now(), false);
+        var audit = QueryAuditRecord.terminal("cancelled-query", "alice", "SELECT 42", "tenant-a",
+                0, null, 41, Instant.now(), false);
         emitter.emitQueryTerminal(QueryState.CANCELLED, audit, null);
         assertThat(events).singleElement().satisfies(event -> {
             assertThat(event.eventType()).isEqualTo(AuditEventType.QUERY_CANCELLED);
@@ -139,6 +139,6 @@ class QueryAuditEmitterTest {
 
     private static QueryAuditRecord record(String queryId, String principal, String tenant, long millis,
             boolean success) {
-        return QueryAuditRecord.wallTimeOnly(queryId, principal, null, tenant, millis, Instant.now(), success);
+        return QueryAuditRecord.terminal(queryId, principal, null, tenant, 0, null, millis, Instant.now(), success);
     }
 }

@@ -140,7 +140,8 @@ public final class ShuffleServerRuntime implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        maintenance.shutdownNow();
+        // Stop scheduling new sweeps but let the current durable recovery operation exit its backends.
+        maintenance.shutdown();
         server.shutdown();
         boolean interrupted = false;
         try {
@@ -151,11 +152,31 @@ public final class ShuffleServerRuntime implements AutoCloseable {
             interrupted = true;
             server.shutdownNow();
         } finally {
-            transport.close();
-            engine.close();
-            if (interrupted) {
-                Thread.currentThread().interrupt();
+            try {
+                awaitMaintenanceDrain(maintenance);
+                interrupted |= Thread.interrupted();
+                try (var backends = engine) {
+                    transport.close();
+                }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    /** Joining the actual maintenance caller precedes retirement of its shared object and metadata clients. */
+    static void awaitMaintenanceDrain(ScheduledExecutorService maintenance) {
+        boolean interrupted = false;
+        try {
+            while (!maintenance.isTerminated()) {
+                try {
+                    maintenance.awaitTermination(GRACEFUL_SHUTDOWN_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 }

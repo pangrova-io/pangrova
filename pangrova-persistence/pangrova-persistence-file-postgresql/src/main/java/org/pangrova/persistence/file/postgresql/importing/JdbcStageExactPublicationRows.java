@@ -1,6 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
-import org.pangrova.file.api.enums.StageTransferKind;
+import org.pangrova.file.api.importing.enums.StageTransferKind;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -21,6 +21,23 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 
 /** Durable append-only physical publication facts; the caller owns the existing Stage transaction and nonce fence. */
 final class JdbcStageExactPublicationRows {
+    private static final String JOINED_SOURCES = """
+            SELECT DISTINCT a.source_sha256,j.selected_publication_id,r.provider,r.scope_sha256,
+                r.object_key,ack.version_id,r.content_bytes
+            FROM stage_import_copy_admissions a
+            JOIN stage_import_exact_joined_selections j ON j.nonce_sha256=a.nonce_sha256
+                AND j.closed_result_sha256=a.closed_result_sha256
+            JOIN stage_import_exact_publication_reservations r ON r.publication_id=j.selected_publication_id
+            JOIN stage_import_exact_publication_acks ack ON ack.publication_id=r.publication_id
+            WHERE a.import_id=? AND a.execution_id=? AND a.manifest_sha256=?
+                AND a.closed_kind='RESULT' AND a.closed_succeeded AND a.redeemed
+                AND a.closed_result_sha256=encode(sha256(a.closed_result_bytes),'hex')
+                AND stage_exact_joined_selection_matches(j.nonce_sha256,j.candidate_publication_id,
+                    j.selected_publication_id)
+            """;
+    private static final String ALL_JOINED_SOURCES = JOINED_SOURCES + " LIMIT ?";
+    private static final String PAGE_JOINED_SOURCES = JOINED_SOURCES + " AND a.source_sha256=ANY(?) LIMIT ?";
+
     private JdbcStageExactPublicationRows() {}
 
     /** Also works against a pre-V200 schema during legacy upgrade and existing receipt replay. */
@@ -275,31 +292,39 @@ final class JdbcStageExactPublicationRows {
             StageImportStore.State state, boolean complete) throws SQLException {
         var manifest = state.manifest();
         requireJoinedObservationDrain(connection, manifest);
+        var joined = joinedSelections(connection, manifest, state.prepared(), null);
+        var result = new ArrayList<StageImportManifest.JoinedExactCopy>();
+        for (var source : manifest.sources()) {
+            var copy = joined.get(source.sha256());
+            if (copy == null) {
+                if (complete) throw denied();
+                continue;
+            }
+            result.add(copy);
+        }
+        if (joined.size() != result.size()) throw denied();
+        return List.copyOf(result);
+    }
+
+    static java.util.Map<String, StageImportManifest.JoinedExactCopy> joinedSelections(Connection connection,
+            StageImportManifest manifest, List<StageImportManifest.CopyReceipt> receipts, List<String> page)
+            throws SQLException {
         var prepared = new HashMap<String, StageImportManifest.CopyReceipt>();
-        for (var receipt : state.prepared()) {
+        for (var receipt : receipts) {
             manifest.requireReceipt(receipt);
             if (prepared.putIfAbsent(receipt.sourceSha256(), receipt) != null) throw denied();
         }
         var joined = new HashMap<String, StageImportManifest.JoinedExactCopy>();
-        try (var query = connection.prepareStatement("""
-                SELECT DISTINCT a.source_sha256,j.selected_publication_id,r.provider,r.scope_sha256,
-                    r.object_key,ack.version_id,r.content_bytes
-                FROM stage_import_copy_admissions a
-                JOIN stage_import_exact_joined_selections j ON j.nonce_sha256=a.nonce_sha256
-                    AND j.closed_result_sha256=a.closed_result_sha256
-                JOIN stage_import_exact_publication_reservations r ON r.publication_id=j.selected_publication_id
-                JOIN stage_import_exact_publication_acks ack ON ack.publication_id=r.publication_id
-                WHERE a.import_id=? AND a.execution_id=? AND a.manifest_sha256=?
-                    AND a.closed_kind='RESULT' AND a.closed_succeeded AND a.redeemed
-                    AND a.closed_result_sha256=encode(sha256(a.closed_result_bytes),'hex')
-                    AND stage_exact_joined_selection_matches(j.nonce_sha256,j.candidate_publication_id,
-                        j.selected_publication_id)
-                LIMIT ?
-                """)) {
+        // The live client observes only already joined sources in its page. It cannot grant a reader lease.
+        try (var filter = new JdbcStageCopyEvidence.SourceSelection(connection, page);
+                var query = page == null ? connection.prepareStatement(ALL_JOINED_SOURCES)
+                        : connection.prepareStatement(PAGE_JOINED_SOURCES)) {
             query.setObject(1, manifest.importId());
             query.setString(2, manifest.executionId());
             query.setString(3, manifest.sha256());
-            query.setInt(4, manifest.sources().size() + 1);
+            filter.bind(query, 4);
+            int count = page == null ? manifest.sources().size() : page.size();
+            query.setInt(page == null ? 4 : 5, count + 1);
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     String source = rows.getString(1);
@@ -314,17 +339,7 @@ final class JdbcStageExactPublicationRows {
                 }
             }
         }
-        var result = new ArrayList<StageImportManifest.JoinedExactCopy>();
-        for (var source : manifest.sources()) {
-            var copy = joined.get(source.sha256());
-            if (copy == null) {
-                if (complete) throw denied();
-                continue;
-            }
-            result.add(copy);
-        }
-        if (joined.size() != result.size()) throw denied();
-        return List.copyOf(result);
+        return joined;
     }
 
     private static void requireJoinedObservationDrain(Connection connection, StageImportManifest manifest)

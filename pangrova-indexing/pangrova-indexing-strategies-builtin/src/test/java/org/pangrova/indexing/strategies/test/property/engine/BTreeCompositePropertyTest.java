@@ -27,7 +27,7 @@ class BTreeCompositePropertyTest {
         for (int i = count; i > 0; i--) rows.add(List.of((long) (i % 5), "v" + (i % 9)));
         var provider = new BTreeStrategyProvider();
         var data = provider.build(rows.iterator(), Map.of("btree.page_size", Integer.toString(pageSize)));
-        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)));
+        var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)), true);
         var restored = serializer.deserialize(serializer.serialize(data)).orElseThrow();
         for (List<Comparable<?>> row : rows) {
             assertThat(provider.evaluate(restored, new EqualTo("bound-key", new CompositeIndexKey(row))))

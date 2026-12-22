@@ -41,7 +41,8 @@ public final class CdcTaskPlanner {
      * conservative maximum for one commit; it is not an asserted throughput optimum.
      */
     public record BatchWindow(int maxTasks, Optional<TopicPartitionOffset> startAfter) {
-        private static final int MAX_TASKS_PER_PUBLICATION = 8;
+        private static final int MAX_TASKS_PER_PUBLICATION =
+                org.pangrova.persistence.query.api.commit.CdcPreparedExecution.MAX_TASKS;
 
         public BatchWindow {
             if (maxTasks <= 0 || maxTasks > MAX_TASKS_PER_PUBLICATION) {
@@ -52,7 +53,7 @@ public final class CdcTaskPlanner {
 
         /**
          * The standard bounded window, optionally starting after the last successfully published partition.
-         * @param startAfter local fairness hint
+         * @param startAfter advisory scheduling position
          * @return bounded window
          */
         public static BatchWindow startingAfter(Optional<TopicPartitionOffset> startAfter) {
@@ -80,7 +81,7 @@ public final class CdcTaskPlanner {
                 baseAttempt, security, baseGrant, deadlineEpochMs, targetTableUuid, baseSnapshotId);
     }
 
-    /** Builds one bounded publication from the original complete checkpoint and a local fairness hint. */
+    /** Builds one bounded publication from the original complete checkpoint and an advisory scheduling position. */
     public static CdcTaskPlan plan(
             StreamState stream,
             SourceOffsets source,
@@ -225,6 +226,34 @@ public final class CdcTaskPlanner {
                 offsets.put(new TopicPartitionOffset(extent.topic(), extent.partition()), extent.endOffset());
             }
             return Map.copyOf(offsets);
+        }
+
+        /**
+         * Starts a cyclic bounded window at the oldest pending partition in the
+         * checkpoint owner's durable advancement order. This is only placement:
+         * physical source extents and the frozen committed-offset map remain
+         * the complete sole source of admissible ranges.
+         */
+        public Optional<TopicPartitionOffset> startAfterOldestPending(
+                Map<TopicPartitionOffset, Long> committed, List<TopicPartitionOffset> advanceOrder) {
+            requireCompleteCheckpoint(committed);
+            var partitions = inventory.partitions();
+            Map<TopicPartitionOffset, Integer> byKey = new HashMap<>();
+            for (int i = 0; i < partitions.size(); i++) {
+                var extent = partitions.get(i);
+                byKey.put(new TopicPartitionOffset(extent.topic(), extent.partition()), i);
+            }
+            for (var key : Objects.requireNonNull(advanceOrder, "advance order")) {
+                var index = byKey.get(key);
+                if (index == null || committed.get(key) >= partitions.get(index).endOffset()) {
+                    continue;
+                }
+                // Existing windows accept the preceding canonical partition.
+                // Selecting the first key in the cycle needs the final predecessor.
+                var previous = partitions.get(index == 0 ? partitions.size() - 1 : index - 1);
+                return Optional.of(new TopicPartitionOffset(previous.topic(), previous.partition()));
+            }
+            return Optional.empty();
         }
 
         /** No existing checkpoint partition may disappear from the provider's full source view. */

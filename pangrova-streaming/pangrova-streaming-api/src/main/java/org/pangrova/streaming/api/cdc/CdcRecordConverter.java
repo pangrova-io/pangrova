@@ -5,6 +5,7 @@ import org.pangrova.streaming.api.source.SourceRecord;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.BiConsumer;
 
 /**
@@ -31,6 +32,34 @@ public interface CdcRecordConverter {
      * Malformed records and unsupported controls must be rejected, never represented as an empty change.
      */
     CdcDecodedRecord decode(SourceRecord record);
+
+    /**
+     * Optionally observes supported declarations in an actual source record.
+     * This separate, read-only operation never qualifies producer affinity or mutation ordering,
+     * and is not a substitute for decoding the record. Ordinary decoding need not inspect this
+     * metadata. Existing or unsupported providers return no evidence.
+     */
+    default CdcDeclaredSourceEvidence observeDeclaredSourceEvidence(SourceRecord record) {
+        return CdcDeclaredSourceEvidence.empty();
+    }
+
+    /**
+     * Observes just the original typed transport key, when that is the caller's only required
+     * declaration. Providers may avoid parsing the record value or unrelated transaction facts.
+     * This never qualifies producer routing or target key ownership.
+     */
+    default Optional<CdcDeclaredSourceEvidence.TransportKey> observeDeclaredTransportKey(SourceRecord record) {
+        return observeDeclaredSourceEvidence(record).transportKey();
+    }
+
+    /**
+     * Observes both original image declarations of a schema-bearing source record.
+     * This is optional, read-only and not publication or source ownership proof.
+     * Schema-less/unsupported providers never infer a type from an actual null.
+     */
+    default Optional<CdcSourceImageSchema> observeImageSchema(SourceRecord record) {
+        return Optional.empty();
+    }
 
     /** Decodes whole source records, routing an entire failed record to the dead-letter callback. */
     default List<CdcEnvelope> convertBatch(List<SourceRecord> records,

@@ -11,10 +11,9 @@ import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.observability.noop.NoOpTracingProvider;
-import org.pangrova.coordinator.resilience.breaker.CircuitBreaker;
+import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.observability.api.tracing.TracingProvider;
-import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.testing.testkit.TestExchangeTransport;
 import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.task.TaskManager;
@@ -87,7 +86,7 @@ class RemoteTaskDispatcherAsyncTest {
 
     @Test
     void dispatchAsync_circuitOpen_returnsFailedFuture() {
-        CircuitBreaker breaker = forceOpenBreaker();
+        CircuitBreakerPolicy breaker = forceOpenBreaker();
         RemoteTaskDispatcher cbDispatcher = new RemoteTaskDispatcher(breaker, TRACING);
 
         CompletableFuture<DispatchResult> future =
@@ -125,30 +124,18 @@ class RemoteTaskDispatcherAsyncTest {
     }
 
     private WorkerInfo activeWorker(int httpPort) {
-        return new WorkerInfo(
-                "w-1", "localhost", httpPort, 0, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.1, 0, 4L * 1024 * 1024 * 1024,
-                Instant.now(), 0.9, null, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                taskManager.workerExecutionIdentity());
+        return new WorkerInfo("w-1", "localhost", httpPort, 0, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 0.9, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, taskManager.workerExecutionIdentity());
     }
 
     private static WorkerInfo unreachableWorker() {
-        return new WorkerInfo(
-                "w-bad", "unreachable-host", 99999, 0, 0,
-                HealthState.ACTIVE, MemoryPressure.NONE,
-                0.1, 0, 4L * 1024 * 1024 * 1024,
-                Instant.now(), 0.9, null, 2,
-                null, List.of(), null,
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(),
-                org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-bad"));
+        return new WorkerInfo("w-bad", "unreachable-host", 99999, 0, 0, HealthState.ACTIVE, MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024, Instant.now(), 0.9, null, 2, null, List.of(), null, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0, org.pangrova.coordinator.worker.TestWorkerInfoBuilder.executionIdentity("w-bad"));
     }
 
-    private static CircuitBreaker forceOpenBreaker() {
-        CircuitBreaker breaker = new CircuitBreaker(0.01, 1, 60_000, 3, java.time.Clock.systemUTC());
-        breaker.onFailure();
-        return breaker;
+    private static CircuitBreakerPolicy forceOpenBreaker() {
+        return new CircuitBreakerPolicy() {
+            @Override public boolean allowRequest(String target) { return false; }
+            @Override public void recordSuccess(String target) {}
+            @Override public void recordFailure(String target, Throwable cause) {}
+        };
     }
 }

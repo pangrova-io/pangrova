@@ -6,6 +6,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.SourceSnapshotReport;
 import org.pangrova.protocol.v2.TaskReport;
@@ -20,6 +21,8 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -40,6 +43,42 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Local process diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
+    void lateralSeriesOverStoredRangesRetainsPerRowBoundsAcrossWorkers() throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                String table = "spec_catalog.default.series_ranges";
+                processes.command("CREATE TABLE " + table + " (grp BIGINT, lo BIGINT, hi BIGINT, inc BIGINT)",
+                        ResultProtocol.GRPC_TLS);
+                for (String row : List.of("(1,1,3,1)", "(2,4,2,1)", "(3,8,9,1)", "(4,12,9,-2)")) {
+                    processes.command("INSERT INTO " + table + " VALUES " + row, ResultProtocol.GRPC_TLS);
+                }
+                processes.startSecondWorker();
+                var result = processes.query("SELECT r.grp, SUM(s.n) AS total FROM " + table + " AS r "
+                        + "CROSS JOIN LATERAL TABLE(GENERATE_SERIES(r.lo,r.hi,r.inc)) AS s(n) "
+                        + "GROUP BY r.grp ORDER BY r.grp", ResultProtocol.GRPC_TLS);
+                assertThat(resultRows(result.output())).containsExactly(
+                        List.of("1", "6"), List.of("3", "17"), List.of("4", "22"));
+                Awaitility.await("lateral series releases both producers").atMost(Duration.ofSeconds(30))
+                        .untilAsserted(() -> {
+                            assertThat(releasedWorkers(processes, result.queryId()))
+                                    .contains("local-worker-1", "local-worker-2");
+                            assertThat(processes.status(result.queryId()).drained()).isTrue();
+                            assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
+                            assertThat(processes.activeTenantReservations()).isZero();
+                        });
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                LOG.info("event=lateral_series_verified queryId={} result={}", result.queryId(), resultRows(result.output()));
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Lateral series diagnostics at " + processes.retainDiagnostics()));
                 throw failure;
             }
         }
@@ -225,9 +264,10 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
         seedJoinInput(processes, right, 200, 3);
         processes.startSecondWorker();
 
-        var result = processes.query("SELECT COALESCE(l.payload, 0) AS lp, COALESCE(r.payload, 0) AS rp "
-                + "FROM " + left + " l FULL OUTER JOIN " + right + " r ON l.id = r.id ORDER BY lp, rp",
-                ResultProtocol.GRPC_TLS);
+        var execution = observeJoinBeforeRetirement(processes,
+                "SELECT COALESCE(l.payload, 0) AS lp, COALESCE(r.payload, 0) AS rp "
+                        + "FROM " + left + " l FULL OUTER JOIN " + right + " r ON l.id = r.id ORDER BY lp, rp");
+        var result = execution.result();
         assertThat(resultRows(result.output())).containsExactly(
                 List.of("0", "203"), List.of("0", "204"), List.of("101", "201"), List.of("101", "202"),
                 List.of("102", "201"), List.of("102", "202"), List.of("103", "0"), List.of("104", "0"));
@@ -239,6 +279,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
             assertThat(matcher.find()).isTrue();
             int joinStage = Integer.parseInt(matcher.group(1));
             assertThat(releasedStagePartitions(processes, result.queryId(), joinStage)).containsExactly(0);
+            assertOriginalJoinIssuance(processes, result.queryId(), joinStage, execution.admitted());
             assertThat(releasedWorkers(processes, result.queryId())).contains("local-worker-1", "local-worker-2");
             assertThat(processes.status(result.queryId()).drained()).isTrue();
             assertThat(processes.activeTenantReservations()).isZero();
@@ -247,7 +288,64 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
         assertThat(processes.reports().forwardingFailures()).isEmpty();
     }
 
-    private static void seedJoinInput(IndependentLocalProcesses processes, String table, int base, int unmatched)
+    private record JoinExecution(IndependentLocalProcesses.QueryResult result,
+            List<OriginalStageIssuanceBarrier.Issuance> admitted) { }
+
+    // JdbcExecutionRetirement deletes the task journal on drain. Observe it while the final
+    // output report is in flight, then compare those sealed attempts to the actual released reports.
+    private static JoinExecution observeJoinBeforeRetirement(IndependentLocalProcesses processes, String sql)
+            throws Exception {
+        var previous = processes.reports().deliveries().stream()
+                .map(delivery -> delivery.report().queryId()).collect(Collectors.toSet());
+        var terminal = new CompletableFuture<String>();
+        try (var held = processes.reports().holdReports(report -> {
+            if (report.stageId() != 0 || !"FINISHED".equals(report.state())
+                    || previous.contains(report.queryId())) return false;
+            terminal.complete(report.queryId());
+            return true;
+        })) {
+            var client = ManagedExecutorFactory.newSingleThreadExecutor("observe-join-issuance");
+            try {
+                var future = client.submit(() -> processes.query(sql, ResultProtocol.GRPC_TLS));
+                Awaitility.await("final output report before query retirement").atMost(Duration.ofSeconds(90))
+                        .until(() -> {
+                            if (future.isDone()) future.get();
+                            return terminal.isDone();
+                        });
+                var id = terminal.get();
+                var admitted = OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(), id);
+                held.close();
+                var result = future.get(90, TimeUnit.SECONDS);
+                assertThat(result.queryId()).isEqualTo(id);
+                return new JoinExecution(result, admitted);
+            } finally {
+                held.close();
+                client.shutdownNow();
+                assertThat(client.awaitTermination(35, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    private static void assertOriginalJoinIssuance(IndependentLocalProcesses processes, String queryId,
+            int joinStage, List<OriginalStageIssuanceBarrier.Issuance> admitted) throws Exception {
+        var consumer = admitted.stream().filter(task -> task.stageId() == joinStage).toList();
+        var released = successfulReleasedReports(processes, queryId);
+        assertThat(consumer).singleElement().satisfies(task -> {
+            assertThat(task.partitionId()).isZero();
+            assertThat(released).anySatisfy(report -> {
+                var attempt = report.getAttempt();
+                assertThat(attempt.getTaskId()).isEqualTo(task.taskId());
+                assertThat(attempt.getPartitionId()).isEqualTo(task.partitionId());
+                assertThat(attempt.getExecutionOwner().getFencingToken()).isEqualTo(task.ownerFence());
+                var identity = attempt.getWorkerExecutionIdentity();
+                assertThat(identity.getAdmissionDomainId()).isEqualTo(task.workerAdmissionDomain());
+                assertThat(identity.getIncarnationId()).isEqualTo(task.workerIncarnation());
+            });
+        });
+        assertThat(admitted).extracting(OriginalStageIssuanceBarrier.Issuance::taskId).doesNotHaveDuplicates();
+    }
+
+    static void seedJoinInput(IndependentLocalProcesses processes, String table, int base, int unmatched)
             throws Exception {
         processes.command("CREATE TABLE " + table + " (id BIGINT, payload BIGINT)", ResultProtocol.GRPC_TLS);
         var keys = List.of("1", "1", Integer.toString(unmatched), "NULL");
@@ -257,7 +355,7 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
         }
     }
 
-    private static List<List<String>> resultRows(String output) {
+    static List<List<String>> resultRows(String output) {
         return resultRows(output, 2);
     }
 

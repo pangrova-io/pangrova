@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
+import org.pangrova.streaming.api.exception.StreamingStoreException;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
@@ -199,6 +200,39 @@ class JdbcStreamStateStoreTest extends ContainerTestBase {
 
         StreamState got = store.loadState("s-special").orElseThrow();
         assertThat(got.sourceProperties()).isEqualTo(props);
+    }
+
+    @Test
+    void eventPropertiesMatchThePostgresCustodyPredicateAfterAnEpochChange() throws Exception {
+        var state = newState("events", "t").toBuilder()
+                .streamProperties(Map.of("cdc.target.kind", " event_table ", "key", "one=two\nthree"))
+                .sourceProperties(Map.of("topic", "events", "group.id", "reader"))
+                .build();
+        assertThat(store.createState(state)).isTrue();
+        var stored = store.loadState("events").orElseThrow();
+        assertThat(stored.streamProperties()).containsEntry("cdc.target.kind", "EVENT_TABLE")
+                .containsEntry("key", "one=two\nthree");
+        store.saveStateIfEpoch(stored.withReacquisition("another"), stored.epoch());
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                SELECT source_properties::jsonb->>'topic', stream_properties::jsonb->>'cdc.target.kind'
+                FROM ingestion_stream_state WHERE stream_name='events' AND epoch=?
+                """)) {
+            statement.setLong(1, state.epoch() + 1);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("events");
+                assertThat(rows.getString(2)).isEqualTo("EVENT_TABLE");
+            }
+        }
+    }
+
+    @Test
+    void rejectsCorruptPropertiesWithoutCoercingOrDroppingEntries() {
+        for (String invalid : List.of("key=value", "[]", "null", "{\"a\":1}", "{\"a\":null}",
+                "{\"a\":\"b\",\"a\":\"c\"}", "{} {}")) {
+            assertThatThrownBy(() -> JdbcStreamStateStore.deserializeMap(invalid))
+                    .isInstanceOf(StreamingStoreException.class);
+        }
     }
 
     @Test

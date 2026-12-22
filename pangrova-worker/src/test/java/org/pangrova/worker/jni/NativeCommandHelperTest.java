@@ -14,25 +14,12 @@ import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.pangrova.protocol.v2.RuntimeFilter;
 import org.pangrova.protocol.v2.RuntimeFilterScope;
 import org.pangrova.protocol.v2.TypedValue;
-import org.pangrova.protocol.v2.UpdateResourceGrantRequest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Contract tests for the canonical v2 JVM-to-Native command envelope. */
 class NativeCommandBuilderTest {
-
-    @Test
-    void updateResourceGrantIsTypedAndDoesNotDuplicateProcessHandle() throws Exception {
-        RuntimeCommand command = parseCommand(NativeCommandBuilder.updateMemoryLimit(1024 * 1024L));
-        assertThat(command.getProtocol().getMajor()).isEqualTo(2);
-        assertThat(command.getCommandType())
-                .isEqualTo(RuntimeCommandType.RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT);
-        UpdateResourceGrantRequest request = command.getPayload()
-                .unpack(UpdateResourceGrantRequest.class);
-        assertThat(request.getResourceGrant().getNativeMemoryBytes()).isEqualTo(1024 * 1024L);
-        assertThat(command.getAttempt().getTaskId()).isEmpty();
-    }
 
     @Test
     void commandTypesProduceCanonicalEnvelopes() {
@@ -108,8 +95,6 @@ class NativeCommandBuilderTest {
 
     @Test
     void invalidArgumentsAreRejected() {
-        assertThatThrownBy(() -> NativeCommandBuilder.updateMemoryLimit(0))
-                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> NativeCommandBuilder.evictCache(" "))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> NativeCommandBuilder.buildCommand(

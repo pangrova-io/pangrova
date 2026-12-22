@@ -57,10 +57,10 @@ class SpeculativeExecutionE2ETest extends SqlE2ETestBase {
         @DisplayName("detects straggler when 75%+ tasks completed and outlier exceeds median*1.5")
         void detectsStragglerWithCompletionThreshold() {
             List<TaskDuration> tasks = List.of(
-                    new TaskDuration("t1", 5_000, true, false),
-                    new TaskDuration("t2", 6_000, true, false),
-                    new TaskDuration("t3", 5_500, true, false),
-                    new TaskDuration("t4", 50_000, false, false));
+                    new TaskDuration("t1", 5_000, true, false, -1.0, -1L),
+                    new TaskDuration("t2", 6_000, true, false, -1.0, -1L),
+                    new TaskDuration("t3", 5_500, true, false, -1.0, -1L),
+                    new TaskDuration("t4", 50_000, false, false, -1.0, -1L));
 
             List<String> stragglers = detector.detectStragglers(tasks);
 
@@ -71,10 +71,10 @@ class SpeculativeExecutionE2ETest extends SqlE2ETestBase {
         @DisplayName("returns empty when completion ratio below 75%")
         void noDetectionBelowCompletionThreshold() {
             List<TaskDuration> tasks = List.of(
-                    new TaskDuration("t1", 5_000, true, false),
-                    new TaskDuration("t2", 50_000, false, false),
-                    new TaskDuration("t3", 40_000, false, false),
-                    new TaskDuration("t4", 30_000, false, false));
+                    new TaskDuration("t1", 5_000, true, false, -1.0, -1L),
+                    new TaskDuration("t2", 50_000, false, false, -1.0, -1L),
+                    new TaskDuration("t3", 40_000, false, false, -1.0, -1L),
+                    new TaskDuration("t4", 30_000, false, false, -1.0, -1L));
 
             List<String> stragglers = detector.detectStragglers(tasks);
 
@@ -85,10 +85,10 @@ class SpeculativeExecutionE2ETest extends SqlE2ETestBase {
         @DisplayName("skips tasks that already have speculative copies")
         void skipsTasksWithExistingSpeculativeCopies() {
             List<TaskDuration> tasks = List.of(
-                    new TaskDuration("t1", 5_000, true, false),
-                    new TaskDuration("t2", 5_500, true, false),
-                    new TaskDuration("t3", 6_000, true, false),
-                    new TaskDuration("t4", 50_000, false, true));
+                    new TaskDuration("t1", 5_000, true, false, -1.0, -1L),
+                    new TaskDuration("t2", 5_500, true, false, -1.0, -1L),
+                    new TaskDuration("t3", 6_000, true, false, -1.0, -1L),
+                    new TaskDuration("t4", 50_000, false, true, -1.0, -1L));
 
             List<String> stragglers = detector.detectStragglers(tasks);
 
@@ -99,10 +99,10 @@ class SpeculativeExecutionE2ETest extends SqlE2ETestBase {
         @DisplayName("skips tasks below minimum duration threshold (10s)")
         void skipsTasksBelowMinDuration() {
             List<TaskDuration> tasks = List.of(
-                    new TaskDuration("t1", 1_000, true, false),
-                    new TaskDuration("t2", 1_200, true, false),
-                    new TaskDuration("t3", 1_100, true, false),
-                    new TaskDuration("t4", 5_000, false, false));
+                    new TaskDuration("t1", 1_000, true, false, -1.0, -1L),
+                    new TaskDuration("t2", 1_200, true, false, -1.0, -1L),
+                    new TaskDuration("t3", 1_100, true, false, -1.0, -1L),
+                    new TaskDuration("t4", 5_000, false, false, -1.0, -1L));
 
             List<String> stragglers = detector.detectStragglers(tasks);
 
@@ -188,7 +188,7 @@ class SpeculativeExecutionE2ETest extends SqlE2ETestBase {
         @DisplayName("enabled config activates straggler evaluation")
         void enabledConfigActivatesEvaluation() {
             CoordinatorTaskTracker tracker = new CoordinatorTaskTracker();
-            SpeculationConfig config = new SpeculationConfig(true, 5_000L);
+            SpeculationConfig config = new SpeculationConfig(true, 5_000L, true, true, SpeculationConfig.DEFAULT_DATA_SKEW_MULTIPLIER, java.util.Map.of(), SpeculationConfig.DEFAULT_MEDIAN_MULTIPLIER, 0L);
             SpeculativeStageHandler handler = new SpeculativeStageHandler(
                     config,
                     new StragglerDetector(),
@@ -204,7 +204,7 @@ class SpeculativeExecutionE2ETest extends SqlE2ETestBase {
         @DisplayName("null detector and launcher are handled gracefully when enabled")
         void nullDetectorLauncherHandledGracefully() {
             CoordinatorTaskTracker tracker = new CoordinatorTaskTracker();
-            SpeculationConfig config = new SpeculationConfig(true, 10_000L);
+            SpeculationConfig config = new SpeculationConfig(true, 10_000L, true, true, SpeculationConfig.DEFAULT_DATA_SKEW_MULTIPLIER, java.util.Map.of(), SpeculationConfig.DEFAULT_MEDIAN_MULTIPLIER, 0L);
             SpeculativeStageHandler handler = new SpeculativeStageHandler(
                     config, null, null, new CoordinatorSpeculativeTaskRegistry(tracker));
 
@@ -228,7 +228,7 @@ class SpeculativeExecutionE2ETest extends SqlE2ETestBase {
         @DisplayName("rejects non-positive detection interval")
         void rejectsNonPositiveInterval() {
             org.assertj.core.api.Assertions.assertThatThrownBy(
-                    () -> new SpeculationConfig(true, 0))
+                    () -> new SpeculationConfig(true, 0, true, true, SpeculationConfig.DEFAULT_DATA_SKEW_MULTIPLIER, java.util.Map.of(), SpeculationConfig.DEFAULT_MEDIAN_MULTIPLIER, 0L))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("detectionIntervalMs must be positive");
         }
@@ -236,7 +236,7 @@ class SpeculativeExecutionE2ETest extends SqlE2ETestBase {
         @Test
         @DisplayName("accepts valid enabled config")
         void acceptsValidConfig() {
-            SpeculationConfig config = new SpeculationConfig(true, 15_000L);
+            SpeculationConfig config = new SpeculationConfig(true, 15_000L, true, true, SpeculationConfig.DEFAULT_DATA_SKEW_MULTIPLIER, java.util.Map.of(), SpeculationConfig.DEFAULT_MEDIAN_MULTIPLIER, 0L);
 
             assertThat(config.enabled()).isTrue();
             assertThat(config.detectionIntervalMs()).isEqualTo(15_000L);

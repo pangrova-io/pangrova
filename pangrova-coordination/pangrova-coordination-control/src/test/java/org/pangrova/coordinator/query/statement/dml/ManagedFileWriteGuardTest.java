@@ -46,13 +46,14 @@ class ManagedFileWriteGuardTest {
     }
 
     private static ConnectorTableMetadata table(Map<String, String> properties) {
-        return new ConnectorTableMetadata(new SchemaTableName("s", "t"), COLUMNS, properties);
+        return new ConnectorTableMetadata(new SchemaTableName("s", "t"), COLUMNS, List.of(), properties);
     }
 
     private static List<Expression> fileRow() {
         return List.of(
                 Literal.ofInteger(1L),
                 new FunctionCall(Identifier.of("FILE_FROM_URL"),
-                        List.<Expression>of(Literal.ofString("s3://b/photo.jpg"))));
+                        List.<Expression>of(Literal.ofString("s3://b/photo.jpg")),
+                        false, java.util.Optional.empty()));
     }
 }

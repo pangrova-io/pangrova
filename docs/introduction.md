@@ -41,15 +41,19 @@ Start with a deployment, connect a client, or find the task you want to complete
 ## Clients
 
 Choose the interface for your application. All paths use the configured
-Pangrova service and its authorization boundaries.
+Pangrova service and its authorization boundaries. The REST Catalog API is a
+server-side catalog surface for external tooling, not a client.
 
 <div class="docs-card-grid">
   <a class="docs-card" href="getting-started/clients/cli/"><strong>CLI</strong><span>Explore catalogs and run SQL interactively.</span></a>
   <a class="docs-card" href="getting-started/clients/jdbc/"><strong>JDBC</strong><span>Connect Java applications and JDBC-compatible tools.</span></a>
   <a class="docs-card" href="getting-started/clients/python/"><strong>Python SDK</strong><span>Install from source; submit authenticated SQL, stream Arrow batches, and read governed data.</span></a>
   <a class="docs-card" href="getting-started/clients/rest-api/"><strong>REST API</strong><span>Submit queries, observe execution, and use the documented HTTP and Flight interfaces.</span></a>
-  <a class="docs-card" href="getting-started/clients/rest-catalog-api/"><strong>REST Catalog API</strong><span>Integrate supported catalog operations with external tooling.</span></a>
+  <a class="docs-card" href="getting-started/clients/rest-catalog-api/"><strong>REST Catalog API</strong><span>Server-side catalog API for external tooling; not a client module.</span></a>
 </div>
+
+See the [Client Capability Matrix](getting-started/clients/client-capability-matrix.md)
+for the verified capability surface of each client.
 
 See the [CLI Demo](getting-started/clients/cli-demo.mdx) for a short recorded
 example of the interactive workflow.

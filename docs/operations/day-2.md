@@ -14,11 +14,11 @@ sidebar_label: "Day-2 Operations"
 | Capability | Entry and authority in this distribution |
 | --- | --- |
 | Recovery | The Coordinator constructs `RecoveryPlaybook` when `operations.enabled` is true. Explicit incidents with no installed handler are counted as escalations. Worker loss, timeout and OOM have no installed automatic remediation. |
-| Scaling | `AutoScalingController` implements scaling decisions for an injected worker-count source, executor and shuffle residency policy. Unknown residency keeps the current worker pool on scale-in. `KubernetesScalingExecutor` requires a host-supplied deployment client. The server has no Kubernetes client, autoscaling loop or predictive model wired. |
-| Upgrade | The distribution ships `bin/pangrova-rolling-upgrade.sh`. The experimental Java controller requires a caller-supplied `NodeOperations` implementation. Verification must succeed before a node is reported upgraded. |
-| Asynchronous DDL | `AsyncDdlExecutor` requires a job store with atomic state transitions and a callback. There is no shipped production job store or SQL dispatcher for this executor. Cancelling fences completion and skips queued work. A callback already executing can finish its external side effects. |
-| JVM diagnostics | `JvmDiagnostics` uses the JDK for thread dumps, heap dumps and Flight Recorder. Trusted hosts supply caller identity for heap dumps and close the diagnostic service to release active recordings and the scavenger. The distribution does not register a diagnostics HTTP endpoint. |
-| DR and config | The replication target, failover executor and hot-reload callbacks require host integration. The running Coordinator does not wire them from the examples below. |
+| Scaling | No in-process autoscaler is shipped. Experimental scaling and suspend controller prototypes were retired because no server loop or Kubernetes client was wired. Use the deployment platform Worker controls and verify endpoint, resource and registry evidence before scaling in. |
+| Upgrade | The distribution ships `bin/pangrova-rolling-upgrade.sh` for process lifecycle, library backup and readiness checks. The experimental Java controller prototype was retired because it required a host-supplied node operations implementation. |
+| Asynchronous DDL | Not shipped. The experimental asynchronous DDL executor prototype was retired because there was no production job store or SQL dispatcher. Use synchronous DDL and reconcile the committed outcome. |
+| JVM diagnostics | Not shipped as an in-process API. The experimental diagnostics and hot-reload prototypes were retired because the distribution registers no diagnostics HTTP endpoint or dynamic configuration API. Use deployment-level JVM tooling and restart-based configuration changes. |
+| DR and config | Metadata replication and configuration hot-reload are deployment-owner responsibilities; the running Coordinator does not wire the retired operations prototypes. |
 
 ## Operate an existing deployment
 
@@ -27,6 +27,20 @@ Use [Planning](../deployment/planning.md) and the [Production checklist](../depl
 ## Protocol-epoch upgrades
 
 The distribution uses one canonical Java/Native protocol descriptor epoch. Keep matching artifacts for each role; an older or newer descriptor is not implicitly compatible. The shipped rolling-upgrade helper manages process lifecycle, library backup and readiness checks, rather than proving arbitrary version-pair, metadata-migration or rollback safety.
+
+For Helm deployments, the Kubernetes Deployment and StatefulSet controllers
+own rollout reconciliation. Track the Coordinator Deployment generation and
+ReplicaSets, the Worker StatefulSet revisions, and each Pod's UID, readiness
+and `status.containerStatuses[].imageID`. After an operator restart, inspect
+those objects before issuing a new change. The Worker exits its draining
+lifecycle after its tasks complete and deregistration is acknowledged.
+Record those engine receipts alongside the rollout revision and an
+authenticated query result. A Pod readiness response alone covers process
+readiness.
+
+Upgrade safety remains the deployment owner's responsibility. The deployment
+owner verifies the actual healthy runtime version before traffic restoration,
+stops the rollout on failure, and records the durable rollout outcome.
 
 Before upgrading a role:
 
@@ -40,7 +54,7 @@ See [JNI runtime](../architecture/jni-runtime.md) for protocol and artifact iden
 
 ## Online DDL
 
-Use the published [DDL reference](../sql-reference/ddl.md) for supported synchronous operations and connector-specific restrictions. The experimental asynchronous executor has no public `SHOW DDL JOBS`, `CANCEL DDL JOB` or `ALTER ... ASYNC` SQL route in this distribution. Coordinate maintenance with table owners, and reconcile the committed operation outcome before retrying any ambiguous DDL.
+Use the published [DDL reference](../sql-reference/ddl.md) for supported synchronous operations and connector-specific restrictions. Asynchronous DDL submission is not available in this distribution; there is no public `SHOW DDL JOBS`, `CANCEL DDL JOB` or `ALTER ... ASYNC` SQL route. Coordinate maintenance with table owners, and reconcile the committed operation outcome before retrying any ambiguous DDL.
 
 ## Disaster recovery
 
@@ -52,7 +66,7 @@ Plan database backup/restore, failover, object retention and persistent role ide
 
 Adjust the deployed Worker count using the deployment's supported controls. Verify advertised endpoints, resource budgets and the authenticated Worker registry. Drain affected executions and confirm exact shuffle ownership and cleanup before removing a Worker. Unknown residency is not an authorization to remove artifacts or scale in.
 
-The experimental scaling module is an extension point, not a running Kubernetes autoscaler. Configure and qualify any external scaling integration separately. See the [Helm guide](../deployment/helm-kubernetes.md) and [resource configuration](../configuration/resources.md).
+No in-process autoscaler is shipped. Configure and qualify any external scaling integration separately. See the [Helm guide](../deployment/helm-kubernetes.md) and [resource configuration](../configuration/resources.md).
 
 ## Configuration changes
 
@@ -73,6 +87,13 @@ The role launchers accept `--config <path>` and `--daemon`. The shipped health h
 
 Follow the appropriate [recovery runbook](game-day/index.md). Establish the affected scope, preserve exact owner/epoch and query or operation evidence, and coordinate recovery with the deployment owner. A new operation requiring live authorization or metadata authority must fail closed when that authority is unavailable. Do not blindly retry uncertain commits or delete objects based on age or names. Treat unproven drain and ownership as recovery blockers.
 
+For a managed Lance Blob write, the Coordinator logs
+`event=blob_stage_unconfirmed` with the original query ID, commit fingerprint,
+RPC failure and phase. The phase identifies preparation (`prepare`),
+member verification (`members`), candidate observation (`observe`), or
+retirement (`retire`). Use the identifiers to follow the existing
+invocation on its assigned Worker before deciding how to recover.
+
 ## Post-recovery checklist
 
 - [ ] Current authoritative metadata and control state verified.
@@ -89,10 +110,31 @@ Use [observability configuration](../configuration/observability.md) and the [ob
 
 ## Conditional Iceberg branch TTL cleanup
 
-Tables with `branch.ttl` use conditional branch removal against the observed
-snapshot. `main` and tags are never cleanup candidates. A conflict or unknown
-commit result defers work until a later fresh scan; it does not replay an
-unconditional drop or continue acting on the stale ref listing.
+The maintenance leader scans the table control registry in pages. An automatic
+drop requires an active `MANAGED` registration in the maintenance tenant's scope,
+a catalog visible to `system`, and the original deployment and physical table
+identity. An `OBSERVED` table or a `LINKED` table with a compaction or expiration
+grant cannot enter this cleanup. Losing leadership invalidates the old scan,
+including when the same process becomes leader again.
+
+Set a positive `branch.ttl` such as `7d12h` on the table to opt in. Age is
+measured from the branch head snapshot's commit timestamp. Invalid and overflowing
+durations are ignored. `main`, tags and internal pins are excluded. A branch
+with an explicit Iceberg reference lifetime remains protected until both
+intervals have elapsed. The Coordinator records `reason=reference_lifetime`
+when that interval prevents a drop and continues with other branches.
+
+The conditional removal checks the original metadata file, table UUID, location,
+reference type and head snapshot. After a successful drop the next decision
+requires a fresh metadata base and the same TTL. A changed base, conflict or
+unknown commit result stops work on that table until a later fresh scan.
+The Coordinator never retries with an unconditional drop. Paimon has no
+qualified conditional branch removal and cannot take this automatic path.
+
+Standalone `CREATE` and `DROP` operations on branches and tags require table
+`ALTER` and current catalog visibility for the caller's tenant. With
+`pangrova.table-control.external-readonly=true` they use the same managed
+ownership and physical identity checks as `ALTER TABLE` before changing a reference.
 
 PostgreSQL-backed SDK `JdbcCatalog` instances support this operation through an
 atomic SQL comparison of the complete old metadata location. This also protects

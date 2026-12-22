@@ -134,11 +134,11 @@ class SpeculativeExecutionIntegrationStatusTest {
 
         // Scenario: 80% completed (fast), 20% running (slow)
         List<TaskDuration> tasks = List.of(
-                new TaskDuration("t1", 3000, true, false),
-                new TaskDuration("t2", 4000, true, false),
-                new TaskDuration("t3", 3500, true, false),
-                new TaskDuration("t4", 4500, true, false),
-                new TaskDuration("t5", 60000, false, false));
+                new TaskDuration("t1", 3000, true, false, -1.0, -1L),
+                new TaskDuration("t2", 4000, true, false, -1.0, -1L),
+                new TaskDuration("t3", 3500, true, false, -1.0, -1L),
+                new TaskDuration("t4", 4500, true, false, -1.0, -1L),
+                new TaskDuration("t5", 60000, false, false, -1.0, -1L));
 
         List<String> stragglers = detector.detectStragglers(tasks);
         assertThat(stragglers)
@@ -178,11 +178,11 @@ class SpeculativeExecutionIntegrationStatusTest {
 
         // Step 1: Detect stragglers
         List<TaskDuration> tasks = List.of(
-                new TaskDuration("t1", 2000, true, false),
-                new TaskDuration("t2", 2500, true, false),
-                new TaskDuration("t3", 3000, true, false),
-                new TaskDuration("t4", 2000, true, false),
-                new TaskDuration("slow", 50000, false, false));
+                new TaskDuration("t1", 2000, true, false, -1.0, -1L),
+                new TaskDuration("t2", 2500, true, false, -1.0, -1L),
+                new TaskDuration("t3", 3000, true, false, -1.0, -1L),
+                new TaskDuration("t4", 2000, true, false, -1.0, -1L),
+                new TaskDuration("slow", 50000, false, false, -1.0, -1L));
 
         List<String> stragglers = detector.detectStragglers(tasks);
         assertThat(stragglers).containsExactly("slow");

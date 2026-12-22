@@ -119,14 +119,17 @@ record. No Maven repository or source checkout is required for launch.
 The Coordinator classpath includes the generation metadata codec for table declarations
 and the security codec for revalidating durable authorization scopes.
 
-The pipeline still runs complete reusable CI before packaging. macOS archives
-reuse the exact tested same-run Native classifier and raw library. Linux retains
-the pinned self-contained production Docker build and ABI checks rather than
-substituting the dev-release Native binary. Each extracted platform archive
-checks the packaged Java entry points and invokes the real Worker Native loader;
-the raw library and classifier resource must be byte-identical. This is
-packaging and load evidence, not full database or cross-platform deployment
-qualification of those separately built Linux binaries. SHA-256 manifests are
+The pipeline runs complete reusable CI before packaging. macOS archives
+reuse the exact tested same-run Native classifier and raw library. Linux builds
+each architecture on a matching native runner. The pipeline verifies the runner
+architecture before the pinned production Docker build and ABI checks.
+Each extracted platform archive
+checks the packaged Java entry points. Separate JVMs invoke the Worker Native
+loader using the Worker and Standalone classpaths because Standalone starts an
+embedded Worker. The Coordinator classpath excludes the Native classifier.
+The raw library and classifier resource must be byte-identical. These checks
+verify packaging and loading. Database and cross-platform deployment tests
+remain necessary for the Linux binaries. SHA-256 manifests are
 integrity receipts, not signed attestations. Perform the remaining production
 gates, including real SQL, object storage, failover and upgrade/rollback, for the
 actual candidate. A manual Release workflow dispatch assembles and retains the

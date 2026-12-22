@@ -130,21 +130,6 @@ public record WorkerInfo(
                 capabilityInventory, copyTaskTlsPort, workerExecutionIdentity, null);
     }
 
-    /** Compatibility constructor for snapshots without a dedicated COPY task listener. */
-    @SuppressWarnings("checkstyle:ParameterNumber")
-    public WorkerInfo(String workerId, String host, int httpPort, int transportPort,
-                      int resultServerPort, HealthState healthState, MemoryPressure memoryPressure,
-                      double cpuUtilization, int inFlightTaskCount, long availableMemoryBytes,
-                      Instant lastHeartbeat, double performanceScore, String resourcePoolId,
-                      int protocolVersion, String rackId, List<String> dataLocality,
-                      CacheCatalogSummary cacheSummary, CapabilityInventory capabilityInventory,
-                      WorkerExecutionIdentity workerExecutionIdentity) {
-        this(workerId, host, httpPort, transportPort, resultServerPort, healthState,
-                memoryPressure, cpuUtilization, inFlightTaskCount, availableMemoryBytes,
-                lastHeartbeat, performanceScore, resourcePoolId, protocolVersion, rackId,
-                dataLocality, cacheSummary, capabilityInventory, 0, workerExecutionIdentity);
-    }
-
     public WorkerInfo {
         checkNotNull(workerExecutionIdentity, "workerExecutionIdentity must not be null");
         checkNotNull(workerId, "workerId must not be null");

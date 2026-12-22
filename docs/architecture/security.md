@@ -24,6 +24,12 @@ verification uses real PostgreSQL and the production statement dispatcher.
 pipeline and actual Iceberg/Native reads. Its bearer authenticator is a test
 identity fixture; OAuth2/LDAP implementations have separate integration coverage. See [SQL privilege administration](#sql-privilege-administration).
 
+A secured Coordinator checks its PostgreSQL role, user membership, group membership
+and grant projections before accepting traffic. PostgreSQL validates the required
+columns and read privileges in a single zero-row query. Startup succeeds with an
+empty authority and fails if a required column or permission is missing. Request-time
+authorization continues to read current memberships and grants.
+
 ## Current module boundary
 
 `pangrova-security` is now an aggregator. Its API artifact owns calling and plugin contracts under `.api`;
@@ -72,14 +78,12 @@ and uses one instance monitor, with no durability or cross-process guarantee.
 outward metastore error code; a commit exception does not prove rejection.
 
 
-`SecurityPolicyEventPublisher` is a notification contract. `LocalSecurityPolicyEventBus`
-is now a Testing Kit fixture after the caller audit found only test consumers. It
-is synchronous and process-local: listener exceptions are logged and isolated, with
-no durability, replay or atomic-outbox guarantee. Empty row-policy and column-mask
-stores are also test-only fixtures, never a production authorization fallback. The former
-SecurityStatementHandler/event bus mutation path has been removed. Production SQL privilege
-and tenant mutations are registered by `SecurityAdministrationBootstrap` and recheck current
-PostgreSQL authority; test-only event delivery is not an alternative authorization path.
+`SecurityPolicyEventPublisher` is a notification contract with no wired publisher
+implementation today. Empty row-policy and column-mask stores are test-only fixtures,
+never a production authorization fallback. The former SecurityStatementHandler/event bus
+mutation path has been removed. Production SQL privilege and tenant mutations are
+registered by `SecurityAdministrationBootstrap` and recheck current PostgreSQL authority;
+event delivery is not an alternative authorization path.
 
 The lightweight `pangrova-security-secrets` runtime owns template expansion and
 provider discovery for Coordinator, Worker, and AI. Its registry rejects duplicate
@@ -838,28 +842,10 @@ Long-running queries (such as large table scans or complex JOINs) may encounter 
 
 ![Query-Level Token Lifecycle](../../website/static/img/diagrams/generated/security-21-2679a0634f.svg)
 
-```java
-/**
- * Query-level token binding
- */
-public class QueryTokenBinder {
-
-    /**
-     * At query submission: validate token → extract identity → bind to QueryContext
-     * Query execution thereafter no longer depends on the original token
-     */
-    public QueryContext bindToken(AuthenticationResult authResult, QueryRequest request) {
-        UserIdentity identity = authResult.getUserIdentity();
-
-        return QueryContext.builder()
-            .queryId(generateQueryId())
-            .userIdentity(identity)           // Bind identity, do not retain the token
-            .authenticatedAt(Instant.now())
-            .sessionProperties(request.getSessionProperties())
-            .build();
-    }
-}
-```
+The coordinator validates credentials once at query submission and carries only
+the authenticated identity and session properties into the query's execution
+context; execution does not retain or revalidate the bearer credential per stage.
+Authentication is fail-closed at the server entry point.
 
 ### 8.2 Security Configuration Reference
 
@@ -976,7 +962,7 @@ The query result cache includes security dimensions in its fingerprint to preven
   - RLS policy change → invalidates all cache entries for the affected table
   - Column mask change → invalidates all cache entries for the affected table
   - Role assignment change → invalidates all cache entries for the affected user
-- `SecurityPolicyChangeEvent` and `SecurityPolicyEventPublisher` define the event contract. A production cache-invalidation subscriber is target design; the current test-kit implementation is `LocalSecurityPolicyEventBus`.
+- `SecurityPolicyChangeEvent` and `SecurityPolicyEventPublisher` define the event contract. A production publisher, subscriber, and cache-invalidation path are target design; none is wired today.
 
 This design ensures that the result cache respects all security boundaries defined in this document (authentication, RBAC, RLS, column masking) without requiring callers to manually manage cache coherence.
 
@@ -1000,7 +986,7 @@ This section defines the metrics and tracing integration points for the security
 | `pangrova.security.authz.latency` | AccessControl | Authorization check latency |
 | `pangrova.security.rls.filters_injected` | AccessControl | RLS filters injected |
 | `pangrova.security.column_masks.applied` | AccessControl | Column masks applied |
-| `pangrova.security.audit.events` | AuditLogger | Audit events recorded |
+| `pangrova.security.audit.events` | AuditEventEmitter | Audit events recorded |
 
 ### 11.2 Tracing Spans
 
@@ -1030,6 +1016,12 @@ See [14 §7](./observability.md) for structured logging format.
 > **Audit implementation:** Security events use `AuditEventEmitter`. A separate
 > resource-audit logger and the unified `audit_events` storage model described in
 > the observability target design are not currently implemented.
+>
+> `AuditEventEmitter` writes asynchronously on a single bounded worker with a
+> queue capacity of 1000 events. `emit` never blocks the caller and never throws:
+> a writer failure is isolated, and an event that cannot be enqueued because the
+> queue is full is dropped and counted by `eventsDroppedTotal()`, which logs an
+> alert every 100 dropped events. A dropped event is lost, not retried.
 
 
 > **Configuration status:** Only the keys listed in
@@ -1049,22 +1041,26 @@ See [14 §7](./observability.md) for structured logging format.
 > ```
 
 
-> **Security Error Codes**: Security-related error codes are defined in [resilience.md §2.2](./resilience.md) at range 1800–1899: `AUTHENTICATION_FAILED(1801)`, `TOKEN_EXPIRED(1802)`, `RLS_POLICY_ERROR(1803)`, `COLUMN_MASK_ERROR(1804)`, `AUDIT_WRITE_FAILED(1805)`. These codes cover authentication failures, token expiry, RLS/masking policy errors, and audit write failures. All security components (Authenticator, AccessControl, AuditLogger) should throw `PangrovaException` with the corresponding error code from this range.
+> **Security Error Codes**: Security-related error codes are defined in [resilience.md §2.2](./resilience.md) at range 1800–1899: `AUTHENTICATION_FAILED(1801)`, `TOKEN_EXPIRED(1802)`, `RLS_POLICY_ERROR(1803)`, `COLUMN_MASK_ERROR(1804)`, `AUDIT_WRITE_FAILED(1805)`. These codes cover authentication failures, token expiry, RLS/masking policy errors, and audit write failures. All security components (Authenticator, AccessControl, and audit emitters) should throw `PangrovaException` with the corresponding error code from this range.
 
 ## SQL privilege administration
 
 ```sql
 GRANT SELECT, INSERT ON TABLE lake.sales.orders TO ROLE analysts, loaders;
+GRANT USAGE_MODEL ON MODEL ranker TO ROLE analysts;
+REVOKE MANAGE_MODEL ON MODEL ranker FROM ROLE analysts CASCADE;
 GRANT SELECT ON SCHEMA lake.sales TO ROLE delegation_team WITH GRANT OPTION;
 REVOKE GRANT OPTION FOR SELECT ON SCHEMA lake.sales FROM ROLE delegation_team CASCADE;
 REVOKE SELECT ON TABLE lake.sales.orders FROM ROLE analysts RESTRICT;
 ```
 
-The supported scope kinds are CATALOG, SCHEMA, TABLE, VOLUME, STAGE, and
-STORAGE PROFILE (`STORAGE_PROFILE` is also accepted). Table/volume/stage names
-use the session catalog and schema when omitted. Schema names accept one or two
-components; catalog/profile names accept one. Quoted names preserve component
-boundaries and case. Literal wildcard targets are rejected. Privileges must be
+The supported scope kinds are CATALOG, SCHEMA, TABLE, VOLUME, STAGE,
+STORAGE PROFILE (`STORAGE_PROFILE` is also accepted), and MODEL. Table/volume/stage
+names use the session catalog and schema when omitted. Schema names accept one or two
+components; catalog/profile/model names accept one. Quoted names preserve component
+boundaries and case. Literal wildcard targets are rejected. Multi-word model
+privileges are single identifiers (`USAGE_MODEL`, `MANAGE_MODEL`), like
+`USAGE_STAGE`. Privileges must be
 valid for their scope; OWNER is managed through ownership operations, not GRANT.
 Column-specific grants, user recipients, role membership DDL and role inheritance
 are not exposed by this SQL grammar. Existing roles and trusted bootstrap grants
@@ -1139,6 +1135,35 @@ committed revoke. Compilation applies current policy before optimization; the
 legacy coordinator result-cache facade does not serve cached result bytes.
 This does not promise cancellation of queries already admitted before revocation.
 
+### Governed AI model authority
+
+`MODEL` is an exact-name scope carrying `USAGE_MODEL` (place a model deployment in
+a query) and `MANAGE_MODEL` (administer the model entry). A MODEL grant covers only
+models: it never covers a table, volume, stage, or column, and a namespace grant
+never covers a model. `Privilege.implies` remains OWNER > ALL > specific, so
+`MANAGE_MODEL` does not imply `USAGE_MODEL`; an administrator grants both explicitly.
+SQL targets must be exact names — `GRANT USAGE_MODEL ON MODEL "*" ...` is rejected —
+so broad model reach comes only from an administrative store grant.
+Every registry operation, including a read of a single model, decides the grant before
+it reports whether the name is registered, so an unprivileged caller cannot use the
+registry to enumerate which models exist. `SHOW EMBEDDING MODELS` returns only the
+names the caller's current grants cover.
+
+The Coordinator enforces `USAGE_MODEL` at the point a deployment is chosen, not only
+at provider egress. `DefaultWorkerSelector.resolveExactModel` checks the invoking
+principal for every governed model — including `AI_EMBED`, whose registry grant check
+remains in force — and `RetrievalIntentCollector` resolves Cross-Encoder rerank
+through that same selector instead of scanning Worker inventories itself. A selector
+without an access-control authority, or a query without an authenticated principal,
+places no model at all.
+
+Inventory validation closes the loop: `CapabilityInventoryCodec` rejects a
+`CAPABILITY_KIND_MODEL_INVOCATION` or `CAPABILITY_KIND_RERANK` descriptor whose
+`required_privilege` is not `AI_MODEL_USAGE`. The privilege Native enforces on the
+Worker callback is therefore the same privilege the Coordinator checked at placement,
+and that field can no longer be decorative. Worker-side egress governance —
+`AI_MEDIA_EGRESS`, budgets, concurrency, secret resolution — is unchanged.
+
 Tests: `PrivilegeDdlParserTest`, `JdbcPrivilegeMutationRepositoryTest`, and
 `PrivilegeSqlExecutionTest` cover grammar/printing, real PostgreSQL transactions,
 current-role races, lost commit acknowledgement, audit rollback, dependency
@@ -1149,3 +1174,8 @@ proves the SQL-issued grant enables reads and a subsequent SQL revoke denies the
 same query, and rejects unauthenticated submission. Production OAuth2/LDAP checks
 remain separately exercised by `SecurityAuthFlowE2ETest`; the Native SQL test uses
 the fixture's explicit bearer authenticator, not a bypass or an assumed user name.
+Model authority is covered by `ModelGrantAuthorityTest` (scope containment),
+`PrivilegeDdlParserTest` (MODEL grant/revoke grammar and printing),
+`CapabilityInventoryCodecTest` (the `AI_MODEL_USAGE` descriptor rule), and
+`DefaultWorkerSelectorModelResolutionTest` plus `RetrievalRerankModelSelectionTest`
+(principal-checked placement of an exact deployment and of a Cross-Encoder reranker).

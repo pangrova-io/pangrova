@@ -10,8 +10,8 @@ import java.util.List;
 import java.util.function.Supplier;
 
 /**
- * Pre-defined worker-level metrics: task counters, duration histograms,
- * memory gauges, and I/O counters.
+ * Pre-defined worker-level metrics: task counters, duration histograms and
+ * memory gauges.
  *
  * <p>Metric naming follows OTel conventions:</p>
  * <ul>
@@ -32,10 +32,6 @@ public final class WorkerMetrics {
     private final DoubleHistogram taskDuration;
     private final ObservableDoubleGauge memoryUsed;
     private final ObservableDoubleGauge memoryReserved;
-    private final LongCounter ioBytesRead;
-    private final LongCounter ioBytesWritten;
-    private final LongCounter ioRowsRead;
-    private final LongCounter ioRowsWritten;
 
     /**
      * Registers the full worker metric set, wiring memory gauges to the given suppliers.
@@ -57,14 +53,6 @@ public final class WorkerMetrics {
                 "pangrova.worker.memory.used", "Memory used", "bytes", memoryUsedSupplier);
         this.memoryReserved = provider.createGauge(
                 "pangrova.worker.memory.reserved", "Memory reserved", "bytes", memoryReservedSupplier);
-        this.ioBytesRead = provider.createCounter(
-                "pangrova.worker.io.bytes.read", "Total bytes read", "bytes");
-        this.ioBytesWritten = provider.createCounter(
-                "pangrova.worker.io.bytes.written", "Total bytes written", "bytes");
-        this.ioRowsRead = provider.createCounter(
-                "pangrova.worker.io.rows.read", "Total rows read", "rows");
-        this.ioRowsWritten = provider.createCounter(
-                "pangrova.worker.io.rows.written", "Total rows written", "rows");
     }
 
     public LongCounter getTasksReceived() { return tasksReceived; }
@@ -76,14 +64,6 @@ public final class WorkerMetrics {
     public LongUpDownCounter getTasksRunning() { return tasksRunning; }
 
     public DoubleHistogram getTaskDuration() { return taskDuration; }
-
-    public LongCounter getIoBytesRead() { return ioBytesRead; }
-
-    public LongCounter getIoBytesWritten() { return ioBytesWritten; }
-
-    public LongCounter getIoRowsRead() { return ioRowsRead; }
-
-    public LongCounter getIoRowsWritten() { return ioRowsWritten; }
 
     public ObservableDoubleGauge getMemoryUsed() { return memoryUsed; }
 

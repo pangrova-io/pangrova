@@ -1,7 +1,6 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.worker.exchange.ExchangeConnectionPoolConfig;
-import org.pangrova.worker.heartbeat.WorkerHealthSnapshot;
 import org.pangrova.worker.memory.TaskMemorySpillTrigger;
 import org.junit.jupiter.api.Test;
 
@@ -47,36 +46,6 @@ class WorkerFindingsTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new TaskMemorySpillTrigger(1.5))
                 .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    // ── 13.1.4 Worker health check enhancement ──
-
-    @Test
-    void healthSnapshot_healthy() {
-        WorkerHealthSnapshot snapshot = new WorkerHealthSnapshot(
-                "LOW", 5, 100_000_000L, true, 500_000_000L, 1_000_000_000L, 200_000_000L, 3600);
-        assertThat(snapshot.isHealthy()).isTrue();
-    }
-
-    @Test
-    void healthSnapshot_unhealthy_criticalMemory() {
-        WorkerHealthSnapshot snapshot = new WorkerHealthSnapshot(
-                "CRITICAL", 5, 100_000_000L, true, 500_000_000L, 1_000_000_000L, 200_000_000L, 3600);
-        assertThat(snapshot.isHealthy()).isFalse();
-    }
-
-    @Test
-    void healthSnapshot_unhealthy_nativeDead() {
-        WorkerHealthSnapshot snapshot = new WorkerHealthSnapshot(
-                "NONE", 0, 100_000_000L, false, 500_000_000L, 1_000_000_000L, 200_000_000L, 3600);
-        assertThat(snapshot.isHealthy()).isFalse();
-    }
-
-    @Test
-    void healthSnapshot_unhealthy_noDisk() {
-        WorkerHealthSnapshot snapshot = new WorkerHealthSnapshot(
-                "NONE", 0, 0L, true, 500_000_000L, 1_000_000_000L, 200_000_000L, 3600);
-        assertThat(snapshot.isHealthy()).isFalse();
     }
 
     // ── 13.1.6 Exchange client connection pooling ──
@@ -130,36 +99,5 @@ class WorkerFindingsTest {
         propagator.registerTask("q1", "task-1");
         propagator.cancelQuery("q1");
         assertThat(propagator.trackedQueryCount()).isEqualTo(0);
-    }
-
-    // ── 13.1.8 Worker per-task metrics ──
-
-    @Test
-    void taskMetricsSnapshot_creation() {
-        TaskMetricsSnapshot metrics = new TaskMetricsSnapshot(
-                "task-1", "query-1", 5_000_000_000L, 10_000_000_000L,
-                256_000_000L, 1_000_000L, 500_000_000L, 100_000_000L, 50_000_000L);
-        assertThat(metrics.taskId()).isEqualTo("task-1");
-        assertThat(metrics.cpuTimeMs()).isEqualTo(5000);
-        assertThat(metrics.wallTimeMs()).isEqualTo(10000);
-        assertThat(metrics.memoryPeakBytes()).isEqualTo(256_000_000L);
-        assertThat(metrics.rowsProcessed()).isEqualTo(1_000_000L);
-        assertThat(metrics.bytesRead()).isEqualTo(500_000_000L);
-        assertThat(metrics.bytesWritten()).isEqualTo(100_000_000L);
-        assertThat(metrics.spillBytes()).isEqualTo(50_000_000L);
-    }
-
-    @Test
-    void taskMetricsSnapshot_rejectsBlankTaskId() {
-        assertThatThrownBy(() -> new TaskMetricsSnapshot(
-                "", "query-1", 0, 0, 0, 0, 0, 0, 0))
-                .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    void taskMetricsSnapshot_rejectsNegativeCpuTime() {
-        assertThatThrownBy(() -> new TaskMetricsSnapshot(
-                "task-1", "query-1", -1, 0, 0, 0, 0, 0, 0))
-                .isInstanceOf(IllegalArgumentException.class);
     }
 }

@@ -3,6 +3,7 @@ package org.pangrova.materialization.api.port;
 import org.pangrova.common.api.annotation.Experimental;
 
 import org.pangrova.materialization.api.domain.MaterializationId;
+import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 
 /**
@@ -32,4 +33,9 @@ public interface PhysicalGenerationStore {
      * @param table physical table identity
      */
     void drop(MaterializationId object, PhysicalTableRef table);
+
+    /** Original generation-aware no-reader GC; the connector releases only its actual durable output owner. */
+    default void drop(Generation generation) {
+        drop(generation.object(), generation.physicalTable());
+    }
 }

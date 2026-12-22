@@ -6,7 +6,7 @@ import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.observability.api.tracing.Context;
 import org.pangrova.observability.api.tracing.Span;
-import org.pangrova.observability.api.enums.SpanKind;
+import org.pangrova.observability.api.tracing.enums.SpanKind;
 import org.pangrova.observability.api.tracing.TextMapGetter;
 import org.pangrova.observability.api.tracing.TextMapSetter;
 import org.pangrova.observability.api.tracing.TracingProvider;

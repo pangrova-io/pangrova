@@ -3,6 +3,7 @@ package org.pangrova.client.http;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.session.RetryPolicy;
 
@@ -94,12 +95,15 @@ class ControlResponseLimitTest {
             peer.server.createContext("/file", exchange ->
                     respond(exchange, 200, data, true, "application/octet-stream"));
             HttpRequest request = peer.request("/file", TIMEOUT).request();
-            assertThat(BoundedHttpExchange.bytes(owner.client(), request, data.length, TIMEOUT).body())
+            assertThat(BoundedHttpExchange.bytes(owner.client(), request, data.length, TIMEOUT,
+                    HttpExchangePurpose.FILE).body())
                     .containsExactly(data);
-            assertThatThrownBy(() -> BoundedHttpExchange.bytes(owner.client(), request, data.length - 1, TIMEOUT))
+            assertThatThrownBy(() -> BoundedHttpExchange.bytes(owner.client(), request, data.length - 1,
+                    TIMEOUT, HttpExchangePurpose.FILE))
                     .isInstanceOfSatisfying(PangrovaProtocolException.class, error ->
-                            assertThat(error.errorCode()).isEqualTo("INVALID_FILE_RESPONSE"));
-            try (var stream = BoundedHttpExchange.stream(owner.client(), request, TIMEOUT).body()) {
+                            assertThat(error.errorCode()).isEqualTo("CONTROL_RESPONSE_LIMIT_EXCEEDED"));
+            try (var stream = BoundedHttpExchange.stream(owner.client(), request, TIMEOUT,
+                    HttpExchangePurpose.FILE).body()) {
                 assertThat(stream.readNBytes(data.length)).containsExactly(data);
             }
         }

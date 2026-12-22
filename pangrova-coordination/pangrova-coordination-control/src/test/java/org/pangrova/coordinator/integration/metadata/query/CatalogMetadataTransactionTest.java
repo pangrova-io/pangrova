@@ -6,6 +6,7 @@ import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStor
 
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 
 import org.pangrova.metadata.catalog.CatalogMetadata;
 import org.pangrova.metadata.cache.TieredMetadataCache;
@@ -85,6 +86,8 @@ class CatalogMetadataTransactionTest {
 
     @AfterEach
     void tearDown() {
+        // The registry can only retire its handles once every borrowed query session is released.
+        queries.keySet().forEach(this::cleanup);
         registry.shutdown();
         dispatcher.shutdown();
     }
@@ -193,6 +196,16 @@ class CatalogMetadataTransactionTest {
         @Override
         public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle h) {
             return TableStatistics.UNKNOWN;
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

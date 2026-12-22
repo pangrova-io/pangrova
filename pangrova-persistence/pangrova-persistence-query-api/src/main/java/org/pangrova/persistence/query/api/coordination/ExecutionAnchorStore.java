@@ -60,6 +60,12 @@ public interface ExecutionAnchorStore {
         throw new UnsupportedOperationException("Atomic durable query admission is unavailable");
     }
 
+    /** Acquires one server-authored quality read under an exact, live, charged parent execution. */
+    default Optional<QueryAcquisition> tryAcquireQualityRead(String executionId, ExecutionAnchor parent,
+            Duration leaseDuration, String tenantId) {
+        throw new UnsupportedOperationException("Durable quality read admission is unavailable");
+    }
+
     /**
      * Renews every live anchor held by one exact process incarnation in one batch.
      *

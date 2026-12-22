@@ -30,6 +30,49 @@ class ConnectorIssuedScopeTest {
     }
 
     @Test
+    void connectorOperationExitRestoresEachListenerRegistrationContext() {
+        var tracker = new CoordinatorTaskTracker();
+        var thread = Thread.currentThread();
+        var original = thread.getContextClassLoader();
+        var firstOwner = new ClassLoader(original) {};
+        var secondOwner = new ClassLoader(original) {};
+        var sdk = new ClassLoader(original) {};
+        var notifications = new java.util.ArrayList<String>();
+        try {
+            thread.setContextClassLoader(firstOwner);
+            tracker.addQueryDrainProgressListener(query -> {
+                assertThat(thread.getContextClassLoader()).isSameAs(firstOwner);
+                notifications.add("first:" + query);
+            });
+            thread.setContextClassLoader(secondOwner);
+            tracker.addQueryDrainProgressListener(query -> {
+                assertThat(thread.getContextClassLoader()).isSameAs(secondOwner);
+                notifications.add("second:" + query);
+            });
+            thread.setContextClassLoader(original);
+            var authority = tracker.openQueryIssuance("connector-context");
+            assertThat(tracker.openQueryIssuance("connector-context")).isSameAs(authority);
+            var first = authority.enterOperation();
+            var last = authority.enterOperation();
+            tracker.sealQueryIssuance("connector-context");
+            thread.setContextClassLoader(sdk);
+            first.close();
+            assertThat(notifications).isEmpty();
+            assertThat(thread.getContextClassLoader()).isSameAs(sdk);
+            last.close();
+            assertThat(notifications).containsExactly("first:connector-context", "second:connector-context");
+            assertThat(thread.getContextClassLoader()).isSameAs(sdk);
+            last.close();
+            assertThat(notifications).hasSize(2);
+            thread.setContextClassLoader(original);
+            tracker.requireQueryExecutionDrained("connector-context");
+            tracker.retireQueryIssuance("connector-context");
+        } finally {
+            thread.setContextClassLoader(original);
+        }
+    }
+
+    @Test
     void connectorCleanupClaimsTheSameIssuedTaskDrainEvidence() {
         var registry = new TaskIdentityRegistry();
         var state = new QueryStateMachine();

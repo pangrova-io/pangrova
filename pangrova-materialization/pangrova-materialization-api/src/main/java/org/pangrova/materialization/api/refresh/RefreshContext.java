@@ -6,6 +6,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
@@ -25,6 +26,7 @@ import static org.pangrova.common.validation.Preconditions.requireNonNullField;
  * @param candidateTable reserved candidate table
  * @param changeSets connector change-set plans, empty for full refresh
  * @param changeProof verified change proof, when an incremental strategy is used
+ * @param retainedBase exact generation and original producer whose base read must use logical SQL authority
  * @param partitionAlignment source partition columns exposed by the definition
  */
 public record RefreshContext(
@@ -34,7 +36,7 @@ public record RefreshContext(
         PhysicalTableRef candidateTable,
         Map<SourceRef, ChangeSetPlan> changeSets,
         Optional<ChangeProof> changeProof,
-        PartitionAlignment partitionAlignment) {
+        PartitionAlignment partitionAlignment, Optional<Base> retainedBase) {
 
     public RefreshContext {
         if (definition == null || sourceVector == null || candidateTable == null) {
@@ -43,6 +45,11 @@ public record RefreshContext(
         baseGeneration = requireNonNullField(baseGeneration, "baseGeneration");
         changeSets = changeSets == null ? Map.of() : Map.copyOf(changeSets);
         changeProof = requireNonNullField(changeProof, "changeProof");
+        retainedBase = requireNonNullField(retainedBase, "retainedBase");
+        if (retainedBase.isPresent() && !baseGeneration.map(value -> new Base(value.id(), value.producingAttempt()))
+                .equals(retainedBase)) {
+            throw new IllegalArgumentException("Logical read must belong to the retained base and its producer");
+        }
         partitionAlignment = partitionAlignment == null
                 ? PartitionAlignment.NONE : partitionAlignment;
         if (!declared(sourceVector.snapshots().keySet())
@@ -58,6 +65,14 @@ public record RefreshContext(
                 && !baseGeneration.get().object().equals(definition.object())) {
             throw new IllegalArgumentException("base generation belongs to a different object");
         }
+    }
+
+    /** Ordinary strategies have no independently retained base relation. */
+    public RefreshContext(DefinitionRevision definition, Optional<Generation> baseGeneration, SourceVector sourceVector,
+            PhysicalTableRef candidateTable, Map<SourceRef, ChangeSetPlan> changeSets,
+            Optional<ChangeProof> changeProof, PartitionAlignment partitionAlignment) {
+        this(definition, baseGeneration, sourceVector, candidateTable, changeSets, changeProof, partitionAlignment,
+                Optional.empty());
     }
 
     // An upstream materialization is republished under a new physical table, so

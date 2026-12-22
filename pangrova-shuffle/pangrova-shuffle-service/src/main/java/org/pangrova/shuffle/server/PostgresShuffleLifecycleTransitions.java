@@ -31,6 +31,7 @@ import static org.pangrova.shuffle.server.ShuffleServiceModel.CleanupStart;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.FinalizeCommand;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.FinalizeResult;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.FinalizedPartition;
+import static org.pangrova.shuffle.server.ShuffleServiceModel.FinalizedObservation;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.PartitionPublication;
 import static org.pangrova.shuffle.server.persistence.JdbcTransactions.transaction;
 
@@ -74,6 +75,45 @@ final class PostgresShuffleLifecycleTransitions {
             markFinalized(connection, allocation);
             return result(allocation, command.partitions().stream().map(PartitionPublication::partition).toList());
         });
+    }
+
+    FinalizeResult observeFinalized(FinalizedObservation request) {
+        return transaction(dataSource, connection -> {
+            var original = request.original();
+            ExecutionAnchorFence.requireLiveOwner(connection, original.queryId(), request.observingOwner(), true);
+            var scope = PostgresShuffleStore.lockExistingQueryScope(connection, original.queryId());
+            if (scope == null || !"ACTIVE".equals(scope.state()) || !scope.owner().equals(request.issuedOwner())) {
+                throw new IllegalStateException("Original Shuffle query scope is not retained");
+            }
+            PostgresShuffleStore.requireNoCleanupIntent(connection, original.queryId());
+            requireRetainedObservation(connection, scope.cleanupExpiresAtMs());
+            var allocation = PostgresShuffleRecords.findAllocation(connection, original.shuffleId(), true)
+                    .orElseThrow(() -> new IllegalStateException("Original Shuffle allocation is missing"));
+            request.requireOriginal(allocation);
+            var finalized = readFinalization(connection, allocation);
+            if (finalized.partitions().size() != allocation.shape().partitionCount()) {
+                throw new IllegalStateException("Original Shuffle publication is missing finalized partitions");
+            }
+            for (int index = 0; index < finalized.partitions().size(); index++) {
+                if (finalized.partitions().get(index).partitionId() != index) {
+                    throw new IllegalStateException("Original Shuffle publication partition identity differs");
+                }
+            }
+            return finalized;
+        });
+    }
+
+    private static void requireRetainedObservation(Connection connection, long cleanupExpiry) throws SQLException {
+        // The scope row is locked. Re-evaluate the server clock after acquiring that lock.
+        String sql = "SELECT ? > (extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+        try (var statement = connection.prepareStatement(sql)) {
+            statement.setLong(1, cleanupExpiry);
+            try (var result = statement.executeQuery()) {
+                if (!result.next() || !result.getBoolean(1)) {
+                    throw new IllegalStateException("Original Shuffle retention expired before observation");
+                }
+            }
+        }
     }
 
     String beginManifestWrite(Allocation selected, String key, long recoveryDelayMs) {

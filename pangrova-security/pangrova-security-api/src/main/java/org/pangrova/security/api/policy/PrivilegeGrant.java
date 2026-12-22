@@ -43,7 +43,7 @@ public record PrivilegeGrant(
      * does NOT satisfy table-level SELECT checks.
      */
     public boolean coversTable(String cat, String sch, String tbl) {
-        if (isColumnScoped() || isStorageProfile() || isFileSpace()) {
+        if (isColumnScoped() || isStorageProfile() || isFileSpace() || isModel()) {
             return false;
         }
         return matchesOrWild(catalog, cat)
@@ -59,8 +59,20 @@ public record PrivilegeGrant(
                 && schema == null && table == null && column == null;
     }
 
+    /** Model grants name an account-scoped model and never satisfy table or file-space checks. */
+    public boolean coversModel(String modelName) {
+        return "MODEL".equalsIgnoreCase(objectType)
+                && catalog != null
+                && ("*".equals(catalog) || catalog.equals(modelName))
+                && schema == null && table == null && column == null;
+    }
+
     private boolean isStorageProfile() {
         return "STORAGE_PROFILE".equalsIgnoreCase(objectType);
+    }
+
+    private boolean isModel() {
+        return "MODEL".equalsIgnoreCase(objectType);
     }
 
     private boolean isFileSpace() {
@@ -80,7 +92,7 @@ public record PrivilegeGrant(
      * Returns true if this grant covers the given column.
      */
     public boolean coversColumn(String cat, String sch, String tbl, String col) {
-        if (isStorageProfile() || isFileSpace()) {
+        if (isStorageProfile() || isFileSpace() || isModel()) {
             return false;
         }
         // Column-level check: verify catalog/schema/table match directly

@@ -34,13 +34,38 @@ import java.util.OptionalLong;
 public interface CdcSourceReader extends AutoCloseable {
 
     /**
-     * Poll a batch of raw records from the source.
+     * Poll a batch of raw records from the source. Between seeks, records from each assigned
+     * partition must arrive in strictly increasing offset order within and across polls.
+     * Offset gaps and interleaving between different partitions are permitted.
      *
      * @param maxRecords maximum number of records to return
      * @param timeout    maximum time to wait for records
      * @return list of raw records (empty if none available within timeout)
      */
     List<SourceRecord> pollBatch(int maxRecords, Duration timeout);
+
+    /**
+     * A complete-record delivery window bounded by both count and logical raw bytes.
+     * Providers that can page a fetched cohort must preserve unread positions.
+     * The default validates component providers without acknowledging or trimming their results.
+     */
+    default List<SourceRecord> pollBatch(int maxRecords, long maxPayloadBytes, Duration timeout) {
+        if (maxRecords <= 0 || maxPayloadBytes <= 0) {
+            throw new IllegalArgumentException("CDC source delivery requires positive count and byte bounds");
+        }
+        var result = pollBatch(maxRecords, timeout);
+        if (result == null || result.size() > maxRecords) {
+            throw new IllegalStateException("CDC source exceeded its admitted delivery count");
+        }
+        long payload = 0;
+        for (var record : result) {
+            payload = Math.addExact(payload, record.payloadBytes());
+            if (payload > maxPayloadBytes) {
+                throw new IllegalStateException("CDC source exceeded its admitted delivery bytes");
+            }
+        }
+        return result;
+    }
 
     /**
      * Commit offsets for explicit offset management.
@@ -87,6 +112,17 @@ public interface CdcSourceReader extends AutoCloseable {
     default Map<TopicPartitionOffset, CdcTraversedPosition> traversedPositions(
             Collection<TopicPartitionOffset> partitions) {
         return Map.of();
+    }
+
+    /**
+     * Stops fetching partitions that have exhausted every admitted range in this Worker task.
+     *
+     * <p>The owned assignment and source identity are unchanged. This is a read-side
+     * flow-control hint only: it neither acknowledges offsets nor establishes traversal.
+     * Providers without partition-level flow control may ignore the hint; callers still
+     * enforce the exact ranges. A new explicit seek resets any such pause.</p>
+     */
+    default void pauseCompletedPartitions(Collection<TopicPartitionOffset> partitions) {
     }
 
     /** Last known unconsumed offset distance across assigned partitions, sampled on the polling thread. */

@@ -1,0 +1,73 @@
+diff --git a/velox/exec/Exchange.cpp b/velox/exec/Exchange.cpp
+index c72cfea..92a3c8d 100644
+--- a/velox/exec/Exchange.cpp
++++ b/velox/exec/Exchange.cpp
+@@ -22,0 +23,2 @@
++#include <limits>
++
+@@ -58,0 +61,19 @@ std::unique_ptr<folly::IOBuf> mergePages(
++
++RowVectorPtr coalesceColumnarBatches(
++    const std::vector<RowVectorPtr>& batches,
++    const RowTypePtr& type,
++    vector_size_t rows,
++    memory::MemoryPool* pool) {
++  VELOX_CHECK(!batches.empty());
++  if (batches.size() == 1) {
++    return batches.front();
++  }
++  auto combined = std::dynamic_pointer_cast<RowVector>(
++      BaseVector::create(type, rows, pool));
++  vector_size_t offset{0};
++  for (const auto& batch : batches) {
++    combined->copy(batch.get(), offset, 0, batch->size());
++    offset += batch->size();
++  }
++  return combined;
++}
+@@ -80 +101,3 @@ Exchange::Exchange(
+-          serdeKind_)},
++          serdeKind_,
++          driverCtx->queryConfig(),
++          exchangeNode->id())},
+@@ -207,0 +231 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
++  std::vector<RowVectorPtr> batches;
+@@ -228,0 +253 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
++      RowVectorPtr batch;
+@@ -233,2 +258,2 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
+-          &result_,
+-          resultOffset,
++          &batch,
++          0,
+@@ -236,2 +261,8 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
+-
+-      resultOffset = result_->size();
++      VELOX_CHECK_NOT_NULL(batch);
++      VELOX_CHECK(*batch->type() == *outputType_);
++      VELOX_CHECK_LE(
++          batch->size(),
++          std::numeric_limits<vector_size_t>::max() - resultOffset,
++          "Columnar exchange output exceeds vector row capacity");
++      resultOffset += batch->size();
++      batches.push_back(std::move(batch));
+@@ -253,2 +284,6 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
+-  const auto numOutputRows = result_->size();
+-  VELOX_CHECK_GT(numOutputRows, 0);
++  VELOX_CHECK_GT(resultOffset, 0);
++  // Decode each input into an independent owner, then copy each row at most
++  // once. Never append by recopying the accumulated prefix, or mutate an
++  // earlier output that a downstream operator may still own.
++  auto combined =
++      coalesceColumnarBatches(batches, outputType_, resultOffset, pool());
+@@ -257 +292 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
+-      result_->estimateFlatSize() / numOutputRows,
++      combined->estimateFlatSize() / resultOffset,
+@@ -259,0 +295,8 @@ RowVectorPtr Exchange::getOutputFromColumnarPages(VectorSerde* serde) {
++  addRuntimeStat(
++      "columnarCoalesceInputBatches",
++      RuntimeCounter(static_cast<int64_t>(batches.size())));
++  addRuntimeStat(
++      "columnarCoalesceCopiedRows",
++      RuntimeCounter(batches.size() > 1 ? resultOffset : 0));
++  result_ = std::move(combined);
++

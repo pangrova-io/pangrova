@@ -159,8 +159,7 @@ class VectorSearchRewriterEligibilityTest {
 
     static SqlCompiler compiler() {
         CalciteSchema root = CalciteSchema.createRootSchema(false);
-        var metadata = new ConnectorTableMetadata(new SchemaTableName("schema", "items"),
-                List.of("id", "embedding"), Map.of());
+        var metadata = new ConnectorTableMetadata(new SchemaTableName("schema", "items"), List.of("id", "embedding"), List.of(), Map.of());
         var selection = new ConnectorReadSelection(new SourceHandle(),
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 new TableStatistics(1_000_000, 80_000_000, 2, Map.of()),

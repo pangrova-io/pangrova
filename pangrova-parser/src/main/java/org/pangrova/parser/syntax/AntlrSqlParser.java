@@ -98,6 +98,13 @@ public class AntlrSqlParser implements org.pangrova.parser.api.syntax.SqlParser 
     private final AtomicLong sllSuccessCount = new AtomicLong();
     private final AtomicLong sllFallbackCount = new AtomicLong();
 
+
+    /** Creates a default parser whose extension registry discovers ServiceLoader providers. */
+    public static AntlrSqlParser withDiscoveredExtensions() {
+        return new AntlrSqlParser(DEFAULT_MAX_SQL_LENGTH, DEFAULT_MAX_TREE_DEPTH, DEFAULT_CACHE_INITIAL_SIZE,
+                SqlDialect.PANGROVA, StatementParserRegistry.createWithServiceLoader());
+    }
+
     public AntlrSqlParser() {
         this(DEFAULT_MAX_SQL_LENGTH, DEFAULT_MAX_TREE_DEPTH, DEFAULT_CACHE_INITIAL_SIZE,
                 SqlDialect.PANGROVA, new StatementParserRegistry());

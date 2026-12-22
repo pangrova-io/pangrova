@@ -15,7 +15,7 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[3]
-RUNNER = ROOT / "pangrova-worker-native/bin/run-native-tests.py"
+RUNNER = ROOT / "pangrova-velox/bin/run-native-tests.py"
 MODULE = "pangrova-connector/pangrova-connector-lance"
 BROKER = "org/pangrova/connector/lance/LanceManagedSourceFixtureBroker.class"
 
@@ -25,7 +25,7 @@ class NativeJavaFixtureTest(unittest.TestCase):
         fixture = tempfile.TemporaryDirectory(prefix="native java fixture ")
         self.addCleanup(fixture.cleanup)
         self.root = Path(fixture.name)
-        self.runner = self.root / "pangrova-worker-native/bin/run-native-tests.py"
+        self.runner = self.root / "pangrova-velox/bin/run-native-tests.py"
         self.runner.parent.mkdir(parents=True)
         shutil.copyfile(RUNNER, self.runner)
         broker = self.root / MODULE / "target/test-classes" / BROKER

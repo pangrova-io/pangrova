@@ -1,12 +1,12 @@
 package org.pangrova.filesystem.api.object;
 
-import org.pangrova.filesystem.api.enums.ObjectNamespaceCreateOutcome;
 import java.io.InputStream;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
+import org.pangrova.filesystem.api.object.enums.ObjectNamespaceCreateOutcome;
 
 import org.pangrova.common.api.annotation.Experimental;
 

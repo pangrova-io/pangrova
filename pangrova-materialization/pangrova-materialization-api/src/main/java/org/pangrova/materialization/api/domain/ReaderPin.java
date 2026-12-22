@@ -14,7 +14,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * @param generation pinned generation
  * @param reader owning query or refresh attempt
  * @param owner principal or attempt label for audit
- * @param expiresAt instant after which the pin no longer protects the generation
+ * @param expiresAt read lease deadline, independent of physical drain and explicit release
  * @param heartbeatAt last heartbeat instant
  */
 public record ReaderPin(
@@ -52,7 +52,8 @@ public record ReaderPin(
     }
 
     /**
-     * Returns whether the pin still protects the generation.
+     * Returns whether the lease is current. Reclamation must also check the
+     * durable execution owner and any explicit release requirements.
      *
      * @param now current instant
      * @return true when not expired

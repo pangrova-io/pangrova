@@ -1,0 +1,42 @@
+package org.pangrova.server.worker.bootstrap;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.worker.bootstrap.WorkerBootstrap;
+import org.pangrova.worker.bootstrap.ownership.WorkerLanceFinalizationDeployment;
+import org.pangrova.worker.transport.CompactionStageChannel;
+import org.pangrova.worker.catalog.LanceFinalizationTaskClient;
+import org.pangrova.worker.catalog.LanceFinalizationSpillSettings;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
+import org.pangrova.worker.file.ObjectStoreAccessorFactory;
+
+import java.util.Objects;
+import java.util.Optional;
+
+/** One explicitly installed final publication or independent observation role, never both. */
+@Internal
+public record LanceFinalizationWorkerRole(TrustedLanceFinalizationWorkerRelease release,
+        ResolverFactory local, int maxConcurrent,
+        Optional<LanceFinalizationSpillSettings> indexedSpill) {
+    /** Bind the admitted local catalog only after the existing Worker runtime owns the channel and accessors. */
+    @FunctionalInterface
+    public interface ResolverFactory {
+        LanceFinalizationTaskClient.LocalResolver bind(CompactionStageChannel channel, WorkerCatalogRuntime catalogs,
+                ObjectStoreAccessorFactory accessors);
+    }
+
+    public LanceFinalizationWorkerRole {
+        Objects.requireNonNull(release);
+        Objects.requireNonNull(local);
+        Objects.requireNonNull(indexedSpill);
+        if (maxConcurrent <= 0) {
+            throw new IllegalArgumentException("Expected bounded Lance finalization concurrency");
+        }
+    }
+
+    void install(WorkerBootstrap bootstrap, CompactionStageChannel channel, WorkerCatalogRuntime catalogs,
+            ObjectStoreAccessorFactory accessors, int stageConcurrency) {
+        release.install(bootstrap, new WorkerLanceFinalizationDeployment(release.qualification(),
+                LanceFinalizationTaskClient.bind(channel, local.bind(channel, catalogs, accessors)),
+                Math.min(maxConcurrent, stageConcurrency), indexedSpill));
+    }
+}

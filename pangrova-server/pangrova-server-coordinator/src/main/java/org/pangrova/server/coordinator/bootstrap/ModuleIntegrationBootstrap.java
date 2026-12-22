@@ -1,5 +1,19 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import java.util.List;
+import java.util.function.BiFunction;
+import org.pangrova.types.value.TypedRow;
+import org.pangrova.server.coordinator.governance.InsertQualityRuleExecutor;
+import org.pangrova.governance.api.quality.QualityRuleExecutor;
+import org.pangrova.governance.api.quality.WriteQualityGate;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
+import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
+
+import java.util.Optional;
+import java.util.function.Supplier;
+
+import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordination.api.leadership.MaintenanceLeadershipListener;
 import org.pangrova.coordinator.resilience.resilience4j.ResilienceRegistry;
@@ -14,8 +28,11 @@ import org.pangrova.governance.runtime.quality.CronScheduler;
 import org.pangrova.governance.runtime.quality.DataQualityAlerter;
 import org.pangrova.governance.runtime.quality.GovernanceStatementHandler;
 import org.pangrova.governance.runtime.quality.LogAlertChannel;
-import org.pangrova.governance.runtime.quality.UnconfiguredQualityRuleExecutor;
+import org.pangrova.governance.runtime.quality.QualityScheduleDiscovery;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 import org.pangrova.persistence.governance.postgresql.JdbcGovernanceAuditTrail;
@@ -50,11 +67,41 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     private CdcRegistrationHandler cdcRegistrationHandler;
     private MaintenanceScheduler maintenanceScheduler;
     private org.pangrova.table.api.maintenance.MaintenanceTableSource maintenanceTableSource;
+    private ControlledTableMaintenance controlledMaintenance;
+
+    /** Manual statements and the optional periodic scheduler borrow the same maintenance owner. */
+    synchronized ControlledTableMaintenance controlledMaintenance(CatalogRegistry catalogs, String coordinatorId) {
+        if (closing || closed) {
+            throw new IllegalStateException("Coordinator maintenance is closed");
+        }
+        java.util.Objects.requireNonNull(catalogs, "catalogs");
+        if (catalogRegistry != null && catalogRegistry != catalogs) {
+            throw new IllegalArgumentException("Maintenance must use the existing catalog authority");
+        }
+        if (controlledMaintenance == null) {
+            catalogRegistry = catalogs;
+            controlledMaintenance = new ControlledTableMaintenance(catalogs, catalogs.tableMaintenance(),
+                    distributedLease, coordinatorId, new OtelExecutionTraceContextFactory());
+        }
+        return controlledMaintenance;
+    }
+
+    synchronized void installWorkerCompaction(WorkerCompactionRunHost host) {
+        if (closing || closed || controlledMaintenance == null) {
+            throw new IllegalStateException("Governed coordinator maintenance is not running");
+        }
+        controlledMaintenance.installWorkerCompaction(host);
+    }
 
     // Governance
     private GovernanceContext governanceModule;
-    private org.pangrova.governance.api.quality.WriteQualityGate writeQualityGate;
+    private org.pangrova.server.coordinator.governance.CoordinatorQualityRuleExecutor qualityExecutor;
+    private final java.util.concurrent.atomic.AtomicReference<CoordinatorQualityQueryRunner> qualityRunner =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private org.pangrova.transport.client.FlightResultFetcher qualityResultFetcher;
+    private BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> writeQualityGate;
     private LineageEventEmitter lineageEmitter;
+    private org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
 
     // Resilience
     private ResilienceRegistry resilienceRegistry;
@@ -77,7 +124,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     // AI infrastructure maintenance
     private org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask branchTtlCleanupTask;
 
-    private org.pangrova.metadata.catalog.registry.CatalogRegistry catalogRegistry;
+    @GuardedBy("this")
+    private CatalogRegistry catalogRegistry;
     private final CatalogMaintenance catalogMaintenance;
 
     ModuleIntegrationBootstrap() {
@@ -89,6 +137,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     // Distributed lease (shared across indexing and DT refresh)
+    @GuardedBy("this")
     private org.pangrova.persistence.coordination.api.lease.DistributedLease distributedLease;
 
     @Override
@@ -141,8 +190,15 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     /** Supplies the catalog authority required by governance assembly and streaming. */
-    void setCatalogRegistry(org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs) {
+    synchronized void setCatalogRegistry(CatalogRegistry catalogs) {
+        if (controlledMaintenance != null && catalogRegistry != catalogs) {
+            throw new IllegalStateException("Cannot replace the live maintenance catalog authority");
+        }
         this.catalogRegistry = catalogs;
+    }
+
+    private synchronized CatalogRegistry getCatalogRegistry() {
+        return catalogRegistry;
     }
 
     synchronized void setStreamingBootstrap(StreamingBootstrap streamingBootstrap) {
@@ -155,7 +211,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     void startStreaming(CoordinatorBootstrapConfig config, DataSource dataSource) {
-        startStreaming(config, dataSource, catalogRegistry);
+        startStreaming(config, dataSource, getCatalogRegistry());
     }
 
     void startStreaming(CoordinatorBootstrapConfig config, DataSource dataSource,
@@ -164,7 +220,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             LOG.info("Phase skipped: streaming not enabled");
             return;
         }
-        this.catalogRegistry = catalogs;
+        setCatalogRegistry(catalogs);
         MaintenanceScheduler scheduler = buildMaintenanceScheduler(catalogs, config);
         this.maintenanceScheduler = scheduler;
         CdcRegistrationStore cdcStore = createCdcRegistrationStore(dataSource);
@@ -189,6 +245,12 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         }
     }
 
+    /** Join the actual automatic table visitors before their query or catalog owners close. */
+    void drainTableMaintenance() {
+        var scheduler = maintenanceScheduler;
+        if (scheduler != null) scheduler.close();
+    }
+
     private static CdcRegistrationStore createCdcRegistrationStore(DataSource dataSource) {
         if (dataSource == null) {
             return new InMemoryCdcRegistrationStore();
@@ -198,6 +260,11 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     void startGovernance(CoordinatorBootstrapConfig config, DataSource dataSource, ColumnTagService columnTagService) {
+        startGovernance(config, dataSource, columnTagService, null);
+    }
+
+    void startGovernance(CoordinatorBootstrapConfig config, DataSource dataSource, ColumnTagService columnTagService,
+            Supplier<Optional<ScheduledQualityTerm>> scheduledTerm) {
         if (!config.governanceEnabled()) {
             LOG.info("Phase skipped: governance not enabled");
             return;
@@ -206,38 +273,110 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             throw new IllegalStateException("Enabled governance requires the durable metadata datasource");
         }
         QualityRuleStore ruleStore = new org.pangrova.metadata.governance.TableControlQualityRuleStore(
-                java.util.Objects.requireNonNull(catalogRegistry, "catalogRegistry").tableGovernance(),
+                java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry").tableGovernance(),
                 org.pangrova.persistence.governance.postgresql.QualityRuleStores.jdbc(dataSource));
         lineageEmitter = LineageBackendConfiguration.createEmitter(
                 new org.pangrova.persistence.query.postgresql.lineage.JdbcQueryLineageOutbox(dataSource));
+        String lineageNamespace = System.getProperty("pangrova.lineage.namespace", "pangrova");
+        lineageResource = new org.pangrova.server.coordinator.http.endpoint.LineageResource(
+                new org.pangrova.persistence.query.postgresql.lineage.JdbcLineageQueryRepository(dataSource),
+                new org.pangrova.persistence.query.postgresql.audit.JdbcQueryAuditStore(dataSource),
+                () -> tenantResolver, lineageNamespace);
         AlertChannelRegistry channelRegistry = new AlertChannelRegistry();
         channelRegistry.register(new LogAlertChannel());
         DataQualityAlerter alerter = new DataQualityAlerter(channelRegistry);
-        org.pangrova.governance.api.quality.QualityRuleExecutor qualityExecutor =
-                new UnconfiguredQualityRuleExecutor();
+        var qualityRuleExecutor =
+                new org.pangrova.server.coordinator.governance.CoordinatorQualityRuleExecutor();
+        this.qualityExecutor = qualityRuleExecutor;
         GovernanceStatementHandler handler = new GovernanceStatementHandler(
-                ruleStore, qualityExecutor, alerter);
-        CronScheduler cronScheduler = new CronScheduler(handler, this::isMaintenanceLeader,
-                new JdbcGovernanceAuditTrail(dataSource));
+                ruleStore, qualityRuleExecutor, alerter);
+        var audit = new JdbcGovernanceAuditTrail(dataSource);
+        CronScheduler cronScheduler = scheduledTerm == null
+                ? new CronScheduler(handler, this::isMaintenanceLeader, audit)
+                : CronScheduler.forScheduledHandler((rule, observedEpoch) -> scheduledTerm.get()
+                        .filter(term -> term.epoch() == observedEpoch).flatMap(term -> {
+                            var runner = qualityRunner.get();
+                            if (runner == null) return Optional.empty();
+                            return handler.handleScheduledRule(rule,
+                                    new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(
+                                            runner.forScheduledTerm(term)));
+                        }), this::isMaintenanceLeader, audit);
+        if (scheduledTerm != null) {
+            var discovery = new QualityScheduleDiscovery(ruleStore, cronScheduler, () ->
+                    isMaintenanceLeader() && qualityRunner.get() != null
+                            ? scheduledTerm.get().map(ScheduledQualityTerm::epoch).orElse(0L) : 0L);
+            catalogMaintenance.setQualityDiscovery(discovery::tick);
+        }
         governanceModule = new GovernanceContext(new GovernanceDeps(
-                lineageEmitter, handler, null, cronScheduler, ruleStore, columnTagService));
+                lineageEmitter, handler, null, cronScheduler, columnTagService));
         try {
-            governanceModule.initialize();
+            // Quality rule schedules start only after the query-owned executor is installed.
+            governanceModule.initialize(false);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, this::closeGovernance);
             throw failure;
         }
         writeQualityGate = writeQualityGateEnabled()
-                ? new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
-                        ruleStore, qualityExecutor)
+                ? (parent, input) -> new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
+                        ruleStore, writeRuleExecutor(parent, input))
                 : null;
         LOG.info("event=governance_initialized ruleStore={} stableTagAuthority=true writeQualityGate={}",
                 ruleStore.getClass().getSimpleName(), writeQualityGate != null);
     }
 
+    GovernanceContext getGovernanceContext() {
+        return governanceModule;
+    }
+
     /** Pre-commit quality gate; null when governance is disabled or the gate is turned off. */
-    org.pangrova.governance.api.quality.WriteQualityGate getWriteQualityGate() {
+    BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> getWriteQualityGate() {
         return writeQualityGate;
+    }
+
+    private QualityRuleExecutor writeRuleExecutor(ExecutionAnchor parent, Supplier<List<TypedRow>> input) {
+        var committed = qualityReadExecutor(parent);
+        return parent == null ? committed : new InsertQualityRuleExecutor(committed, input, parent.executionId());
+    }
+
+    QualityRuleExecutor qualityReadExecutor(ExecutionAnchor parent) {
+        var runner = qualityRunner.get();
+        if (runner == null || parent == null) {
+            return new org.pangrova.governance.runtime.quality.UnconfiguredQualityRuleExecutor();
+        }
+        return new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(runner.forParent(parent));
+    }
+
+    /** Installs the authorized query runner after the query runtime and tenant authority exist. */
+    void installQualityQueryRunner(org.pangrova.query.runtime.QueryManager queries,
+            TenantResolver tenants,
+            org.pangrova.observability.api.tracing.ExecutionTraceContextFactory traces,
+            org.pangrova.transport.client.security.ResultTransportSecurity resultSecurity,
+            java.time.Duration timeout,
+            org.pangrova.table.api.policy.TablePolicyAuthority targets) {
+        if (qualityExecutor == null) return;
+        if (qualityExecutor.isInstalled()) {
+            throw new IllegalStateException("Quality query runner is already installed");
+        }
+        if (queries == null || tenants == null || targets == null) {
+            LOG.warn("event=quality_runner_not_installed reason=missing_{}",
+                    queries == null ? "query_manager" : tenants == null ? "tenant_resolver" : "table_authority");
+            return;
+        }
+        var fetcher = new org.pangrova.transport.client.FlightResultFetcher(resultSecurity);
+        try {
+            var runner = new CoordinatorQualityQueryRunner(
+                    queries, tenants, traces, fetcher, timeout, targets);
+            qualityExecutor.install(
+                    new org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor(runner));
+            qualityResultFetcher = fetcher;
+            qualityRunner.set(runner);
+            governanceModule.schedulePersistedRules();
+            LOG.info("event=quality_runner_installed");
+        } catch (RuntimeException | Error failure) {
+            qualityRunner.set(null);
+            ResourceCloser.closeAll(failure, fetcher::close);
+            throw failure;
+        }
     }
 
     private static boolean writeQualityGateEnabled() {
@@ -294,6 +433,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     MaintenanceScheduler getMaintenanceScheduler() { return maintenanceScheduler; }
     LineageEventEmitter getLineageEmitter() { return lineageEmitter; }
 
+    org.pangrova.server.coordinator.http.endpoint.LineageResource getLineageResource() { return lineageResource; }
+
     CircuitBreakerPolicy getCircuitBreakerPolicy() { return resilienceRegistry; }
     ResilienceRegistry getResilienceRegistry() { return resilienceRegistry; }
     TenantResolver getTenantResolver() { return tenantResolver; }
@@ -301,9 +442,14 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     org.pangrova.operations.recovery.RecoveryPlaybook getRecoveryPlaybook() { return recoveryPlaybook; }
     IndexingBootstrap getIndexingBootstrap() { return indexingBootstrap; }
     IndexQueryBootstrap getIndexQueryBootstrap() { return indexQueryBootstrap; }
-    org.pangrova.persistence.coordination.api.lease.DistributedLease getDistributedLease() { return distributedLease; }
+    synchronized org.pangrova.persistence.coordination.api.lease.DistributedLease getDistributedLease() {
+        return distributedLease;
+    }
 
-    void setDistributedLease(org.pangrova.persistence.coordination.api.lease.DistributedLease lease) {
+    synchronized void setDistributedLease(org.pangrova.persistence.coordination.api.lease.DistributedLease lease) {
+        if (controlledMaintenance != null && distributedLease != lease) {
+            throw new IllegalStateException("Cannot replace the live maintenance lease authority");
+        }
         this.distributedLease = lease;
     }
 
@@ -311,15 +457,15 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                          org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
                          GenerationJobStore artifactBuildStore) {
         try {
-            var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(
-                    java.util.Objects.requireNonNull(catalogRegistry, "catalogRegistry"));
+            var catalogs = java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry");
+            var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(catalogs);
             var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation();
             var snapshotValidator = new org.pangrova.coordinator.indexing.ddl.ArtifactSnapshotPinValidator(
-                    artifactBuildStore, catalogRegistry,
+                    artifactBuildStore, catalogs,
                     session -> accessors.forSession(session).resolveSnapshotPinProvider(), compilation);
             indexQueryBootstrap = new IndexQueryBootstrap(
                     metadataStore, metricsProvider, INDEX_EVAL_TIMEOUT_MS, 0,
-                    catalogRegistry, snapshotValidator::validate, compilation::close);
+                    catalogs, snapshotValidator::validate, compilation::close);
             LOG.info("Phase: index-query — initialized (query-only split filter)");
         } catch (Exception e) {
             LOG.warn("event=index_query_start_failed error={} action=skip_index_filtering",
@@ -378,7 +524,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         startIndexing(metadataStore, buildClaims, catalog, metricsProvider, accessControl,
                 baseIndexPath, lease, artifactBuildStore,
                 artifactPublicationStore, leaderElection, null,
-                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings());
+                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings(), null);
     }
 
     void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
@@ -395,7 +541,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         startIndexing(metadataStore, buildClaims, catalog, metricsProvider, accessControl,
                 baseIndexPath, lease, artifactBuildStore, artifactPublicationStore,
                 leaderElection, indexingConfig,
-                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings());
+                org.pangrova.coordinator.generation.DurableGenerationPublisher.defaultSettings(), null);
     }
 
     void startIndexing(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,
@@ -409,13 +555,14 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                        GenerationPublicationStore artifactPublicationStore,
                        org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection leaderElection,
                        org.pangrova.indexing.config.IndexingConfig indexingConfig,
-                       PollSettings publicationSettings) {
+                       PollSettings publicationSettings,
+                       org.pangrova.security.api.secret.SecretResolver secrets) {
         IndexingBootstrap candidate = null;
         try {
             candidate = new IndexingBootstrap(
                     baseIndexPath, lease, artifactBuildStore,
                     artifactPublicationStore, leaderElection, indexingConfig, publicationSettings);
-            candidate.start(metadataStore, buildClaims, catalog, metricsProvider, accessControl);
+            candidate.start(metadataStore, buildClaims, catalog, metricsProvider, accessControl, secrets);
             indexingBootstrap = candidate;
             LOG.info("Phase: indexing — initialized");
         } catch (RuntimeException | Error failure) {
@@ -476,10 +623,22 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     private void closeGovernance() {
-        closeModule(governanceModule, "governance");
-        governanceModule = null;
-        lineageEmitter = null;
-        writeQualityGate = null;
+        catalogMaintenance.setQualityDiscovery(null);
+        try {
+            closeModule(governanceModule, "governance");
+        } finally {
+            governanceModule = null;
+            qualityExecutor = null;
+            qualityRunner.set(null);
+            lineageEmitter = null;
+            lineageResource = null;
+            writeQualityGate = null;
+            try {
+                closeModule(qualityResultFetcher, "quality-result-fetcher");
+            } finally {
+                qualityResultFetcher = null;
+            }
+        }
     }
 
     private void closeResilience() {
@@ -507,15 +666,16 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         if (catalogs == null) {
             // Metadata-less mode has no ownership records. Keep the scheduler idle
             // rather than maintaining tables nobody has proved Pangrova may touch.
-            this.maintenanceTableSource = java.util.List::of;
+            this.maintenanceTableSource = (after, limit) -> new org.pangrova.table.api.maintenance
+                    .MaintenanceTableSource.Page(java.util.List.of(), java.util.Optional.empty());
             return AbsentTableMaintenance.createDefaultScheduler();
         }
         org.pangrova.table.maintenance.TableControlMaintenanceService policies =
                 catalogs.tableMaintenance();
         org.pangrova.table.maintenance.MaintenanceConfig maintenanceConfig =
                 org.pangrova.table.maintenance.MaintenanceConfig.defaults();
-        var executor = new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
-                catalogs, policies, distributedLease, config.coordinatorId(), new OtelExecutionTraceContextFactory());
+        var executor = controlledMaintenance(catalogs, config.coordinatorId());
+        // The same owner is used even if SQL starts before this optional scheduler.
         this.maintenanceTableSource =
                 new org.pangrova.coordinator.maintenance.ControlledTableSource(
                         catalogs.tableControl(), policies);

@@ -67,6 +67,10 @@ public final class RetrievalTopKPlanBinder {
                         "Unmatched exact Top-K bindings: expected=" + bindings.size()
                                 + " bound=" + cursor.boundCount());
             }
+            if (bindings.stream().anyMatch(binding -> BuiltInCapabilityIdentifiers.BM25_RETRIEVAL_ID
+                    .equals(binding.capability().getCapabilityId()))) {
+                FullTextRetrievalMarkers.retireMaterializedScores(builder, cursor.functionNames());
+            }
             return new BoundExecutionPlan(
                     builder.build().toByteArray(), cursor.operatorBindings());
         } catch (InvalidProtocolBufferException e) {

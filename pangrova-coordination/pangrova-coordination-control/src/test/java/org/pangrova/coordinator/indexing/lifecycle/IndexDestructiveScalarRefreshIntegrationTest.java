@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -224,8 +225,6 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                         org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
                 assertThat(fixture.indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items",
                         snapshot(table), List.of("id"))).isEmpty();
-                assertThat(fixture.indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items",
-                        List.of("id"), false)).isEmpty();
                 var selection = new org.pangrova.persistence.indexing.api.metadata.IndexFileSelection(
                         incompatible.generation(), incompatible.sourceSnapshot(),
                         incompatible.sourceId(), base.indexType());
@@ -582,7 +581,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                     Map.of(), "", Set.of(TENANT)));
             resolver = new ConnectorAccessorResolver(registry);
             var providers = new IndexEngineRegistry(List.of(strategy));
-            serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()), true);
             indexBasePath = indexDirectory.toUri().toString();
             var config = new IndexingConfig(indexBasePath, false, null, null);
             builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers, new IndexStorageManager(),
@@ -608,7 +607,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
 
         String create(String name) {
             try (var ddl = new IndexDdlExecutor(
-                    new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+                    new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeCreateIndex(new CreateIndexStatement(name,
                         org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"),
                         List.of("id"), "BTREE", false, Map.of(), true), actor());
@@ -619,7 +618,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
 
         void rebuild(String name) {
             try (var ddl = new IndexDdlExecutor(
-                    new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+                    new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(name,
                         org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")), actor());
             }
@@ -698,8 +697,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
             try {
                 var handle = metadata.getPhysicalTableHandle(session, RELATION).withTimeTravelSnapshot(snapshot);
                 var selected = metadata.bindRead(session, handle);
-                var source = new SplitSourceDescriptor("cat", "db", "items", Constraint.EMPTY,
-                        List.of("id"), Optional.of(selected));
+                var source = new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("cat", "db", "items")), Constraint.EMPTY, List.of("id"), Optional.of(selected));
                 List<ConnectorSplit> splits = new ArrayList<>();
                 var planned = connector.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(),
                         session, metadata, selected, DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard());
@@ -710,7 +708,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                 }
                 List<ConnectorSplit> qualified = splits;
                 if (index != null) {
-                    var fetcher = new IndexAwareSplitFetcher(registry, null, indexes);
+                    var fetcher = new IndexAwareSplitFetcher(registry, null, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                     assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id",
                             List.of(source), Map.of())).contains(index);
                     try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {
@@ -773,7 +771,10 @@ class IndexDestructiveScalarRefreshIntegrationTest {
         private static QuerySession actor() {
             return new QuerySession("scalar-destructive", Map.of(),
                     new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
-                    new OtelExecutionTraceContextFactory().capture());
+                    new OtelExecutionTraceContextFactory().capture(),
+                    new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                    java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         }
 
         @Override public void close() {

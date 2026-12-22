@@ -12,7 +12,10 @@ import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.DuplicateKeyException;
+import org.yaml.snakeyaml.error.Mark;
 
 /**
  * Loads YAML configuration files into a flat {@code Map<String, String>} suitable
@@ -26,6 +29,8 @@ import org.yaml.snakeyaml.Yaml;
  *   <li>{@code ${VAR_NAME:-default}} syntax for fallback values</li>
  *   <li>Classpath resource loading for bundled defaults</li>
  *   <li>Merge support: CLI YAML overrides classpath defaults</li>
+ *   <li>Within one document, a key reached both as a dotted literal and as a nested mapping is
+ *       rejected instead of resolved by mapping order, as is a key repeated in one mapping</li>
  * </ul>
  *
  * <p>All returned maps are unmodifiable.</p>
@@ -61,7 +66,7 @@ public final class YamlConfigLoader {
         Objects.requireNonNull(yamlPath, "yamlPath must not be null");
         Objects.requireNonNull(env, "env must not be null");
         try (InputStream in = Files.newInputStream(yamlPath)) {
-            return parseAndFlatten(in, env);
+            return parseAndFlatten(in, env, "file " + yamlPath);
         }
     }
 
@@ -89,7 +94,7 @@ public final class YamlConfigLoader {
             if (in == null) {
                 throw new IOException("Classpath resource not found: " + resourceName);
             }
-            return parseAndFlatten(in, env);
+            return parseAndFlatten(in, env, "classpath resource " + resourceName);
         }
     }
 
@@ -124,9 +129,28 @@ public final class YamlConfigLoader {
 
     // --- Internal helpers ---
 
-    private static Map<String, String> parseAndFlatten(InputStream in, Map<String, String> env) {
-        Yaml yaml = new Yaml();
-        Object document = yaml.load(in);
+    private static Map<String, String> parseAndFlatten(InputStream in, Map<String, String> env,
+                                                       String source) {
+        LoaderOptions options = new LoaderOptions();
+        // One mapping must not name the same key twice: the later scalar would replace the
+        // earlier one while both keep their original position in the file.
+        options.setAllowDuplicateKeys(false);
+        Yaml yaml = new Yaml(options);
+        Object document;
+        try {
+            document = yaml.load(in);
+        } catch (DuplicateKeyException duplicate) {
+            // SnakeYAML renders the offending source lines, which can be credentials, so only the
+            // repeated key and its two positions are reported. No cause is chained for the same
+            // reason: the stack trace would print the same snippets again.
+            String key = repeatedKey(duplicate);
+            throw new IllegalArgumentException("Configuration " + source + " repeats "
+                    + (key == null ? "a mapping key" : "the mapping key '" + key + "'")
+                    + " at line " + line(duplicate.getContextMark()) + ", column "
+                    + column(duplicate.getContextMark()) + " and at line "
+                    + line(duplicate.getProblemMark()) + ", column "
+                    + column(duplicate.getProblemMark()) + ". Keep one entry per key.");
+        }
         if (document == null) {
             return Collections.unmodifiableMap(new HashMap<>());
         }
@@ -134,27 +158,74 @@ public final class YamlConfigLoader {
             throw new IllegalArgumentException(
                     "YAML root must be a mapping, got: " + document.getClass().getSimpleName());
         }
-        Map<?, ?> root = (Map<?, ?>) document;
-
-        Map<String, String> flat = new LinkedHashMap<>();
-        flatten("", root, flat);
+        Map<String, String> flat = new Flattener(source).flatten((Map<?, ?>) document);
         resolvePlaceholders(flat, env);
         return Collections.unmodifiableMap(flat);
     }
 
-    private static void flatten(String prefix, Map<?, ?> map, Map<String, String> result) {
-        for (Map.Entry<?, ?> entry : map.entrySet()) {
-            // SnakeYAML parses YAML boolean keywords (true/false/yes/no/on/off)
-            // as Boolean even when used as map keys. String.valueOf handles this
-            // safely by converting any non-String key type to its string representation.
-            String rawKey = String.valueOf(entry.getKey());
-            String key = prefix.isEmpty() ? rawKey : prefix + "." + rawKey;
-            Object value = entry.getValue();
+    /** SnakeYAML names the repeated key in its problem text; the surrounding values are not there. */
+    private static String repeatedKey(DuplicateKeyException duplicate) {
+        String problem = duplicate.getProblem();
+        String prefix = "found duplicate key ";
+        return problem != null && problem.startsWith(prefix)
+                ? problem.substring(prefix.length()).trim() : null;
+    }
 
-            if (value instanceof Map) {
-                flatten(key, (Map<?, ?>) value, result);
-            } else if (value != null) {
-                result.put(key, String.valueOf(value));
+    private static int line(Mark mark) {
+        return mark.getLine() + 1;
+    }
+
+    private static int column(Mark mark) {
+        return mark.getColumn() + 1;
+    }
+
+    /**
+     * Flattens one document into dot-separated keys, rejecting a key that two different YAML
+     * shapes produce. A dotted literal key and the nested mapping of the same name resolve to
+     * one result key, so whichever the mapping happens to list last would silently win.
+     */
+    private static final class Flattener {
+        private final String source;
+        private final Map<String, String> values = new LinkedHashMap<>();
+        private final Map<String, String> locations = new LinkedHashMap<>();
+
+        Flattener(String source) {
+            this.source = source;
+        }
+
+        Map<String, String> flatten(Map<?, ?> root) {
+            walk("", "", root);
+            return values;
+        }
+
+        private void walk(String key, String location, Map<?, ?> map) {
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                // SnakeYAML parses YAML boolean keywords (true/false/yes/no/on/off)
+                // as Boolean even when used as map keys. String.valueOf handles this
+                // safely by converting any non-String key type to its string representation.
+                String rawKey = String.valueOf(entry.getKey());
+                String childKey = key.isEmpty() ? rawKey : key + "." + rawKey;
+                // Only a literal dotted key is quoted; a nested chain reads as a -> b.
+                String segment = rawKey.indexOf('.') < 0 ? rawKey : '"' + rawKey + '"';
+                String childLocation = location.isEmpty() ? segment : location + " -> " + segment;
+                Object value = entry.getValue();
+                if (value instanceof Map) {
+                    walk(childKey, childLocation, (Map<?, ?>) value);
+                } else {
+                    publish(childKey, childLocation, value);
+                }
+            }
+        }
+
+        private void publish(String key, String location, Object value) {
+            String prior = locations.putIfAbsent(key, location);
+            if (prior != null) {
+                throw new IllegalArgumentException("Configuration key '" + key + "' in " + source
+                        + " is written twice through different YAML shapes: " + prior + " and "
+                        + location + ". Keep one unambiguous form.");
+            }
+            if (value != null) {
+                values.put(key, String.valueOf(value));
             }
         }
     }

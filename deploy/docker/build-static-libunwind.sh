@@ -4,6 +4,15 @@
 # an AArch64 shared object (R_AARCH64_ADR_PREL_PG_HI21 on __stack_chk_guard).
 set -euo pipefail
 
+verify_sha256() {
+    local expected="$1" file="$2"
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s  %s\n' "$expected" "$file" | sha256sum -c -
+    else
+        printf '%s  %s\n' "$expected" "$file" | shasum -a 256 -c
+    fi
+}
+
 fetch_pinned_archive() {
     local archive="$1" expected="$2"
     shift 2
@@ -15,7 +24,7 @@ fetch_pinned_archive() {
             --connect-timeout 20 --max-time 90 "$origin" -o "$partial"; then
             # A successful response with different bytes is an integrity
             # failure, not a transport failure to be hidden by another source.
-            if ! printf '%s  %s\n' "$expected" "$partial" | sha256sum -c -; then
+            if ! verify_sha256 "$expected" "$partial"; then
                 echo "Pinned archive digest mismatch from $origin" >&2
                 rm -f -- "$partial"
                 return 1

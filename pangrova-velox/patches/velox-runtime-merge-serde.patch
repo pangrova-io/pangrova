@@ -1,0 +1,42 @@
+diff --git a/velox/exec/OperatorUtils.h b/velox/exec/OperatorUtils.h
+index 909a208..7ab49db 100644
+--- a/velox/exec/OperatorUtils.h
++++ b/velox/exec/OperatorUtils.h
+@@ -321 +321,2 @@ class BlockedOperatorFactory : public Operator::PlanNodeTranslator {
+-/// settings. Optionally configures minimum compression ratio.
++/// settings from the actual query and operator binding. Optionally configures
++/// minimum compression ratio on the newly created independent options object.
+@@ -324,0 +326,2 @@ std::unique_ptr<VectorSerde::Options> getVectorSerdeOptions(
++    const core::QueryConfig& queryConfig,
++    const std::string& planNodeId,
+diff --git a/velox/exec/OperatorUtils.cpp b/velox/exec/OperatorUtils.cpp
+index c4ed55d..bd763da 100644
+--- a/velox/exec/OperatorUtils.cpp
++++ b/velox/exec/OperatorUtils.cpp
+@@ -588,0 +589,2 @@ std::unique_ptr<VectorSerde::Options> getVectorSerdeOptions(
++    const core::QueryConfig& queryConfig,
++    const std::string& planNodeId,
+@@ -590,3 +592,11 @@ std::unique_ptr<VectorSerde::Options> getVectorSerdeOptions(
+-  std::unique_ptr<VectorSerde::Options> options = kind == "Presto"
+-      ? std::make_unique<serializer::presto::PrestoVectorSerde::PrestoOptions>()
+-      : std::make_unique<VectorSerde::Options>();
++  const auto& factory = queryConfig.vectorSerdeOptionsFactory();
++  std::unique_ptr<VectorSerde::Options> options;
++  if (factory) {
++    VELOX_USER_CHECK(!planNodeId.empty(), "Vector serde requires an actual plan node identity");
++    options = factory->create(kind, planNodeId);
++    VELOX_USER_CHECK_NOT_NULL(options, "Query-owned vector serde factory returned no options");
++  } else {
++    options = kind == "Presto"
++        ? std::make_unique<serializer::presto::PrestoVectorSerde::PrestoOptions>()
++        : std::make_unique<VectorSerde::Options>();
++  }
+diff --git a/velox/exec/Merge.cpp b/velox/exec/Merge.cpp
+index 0f42d3d..a1955e7 100644
+--- a/velox/exec/Merge.cpp
++++ b/velox/exec/Merge.cpp
+@@ -787 +787,3 @@ MergeExchange::MergeExchange(
+-          mergeExchangeNode->serdeKind())) {}
++          mergeExchangeNode->serdeKind(),
++          driverCtx->queryConfig(),
++          mergeExchangeNode->id())) {}

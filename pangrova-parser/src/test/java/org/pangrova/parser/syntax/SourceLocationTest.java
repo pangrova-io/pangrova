@@ -4,7 +4,7 @@ import org.pangrova.parser.build.antlr.PangrovaSqlLexer;
 import org.pangrova.parser.build.antlr.PangrovaSqlParser;
 import org.pangrova.parser.build.AstBuilder;
 
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.build.SourceLocationRegistry;
 import org.pangrova.parser.api.ast.Statement;
 import org.antlr.v4.runtime.CharStreams;

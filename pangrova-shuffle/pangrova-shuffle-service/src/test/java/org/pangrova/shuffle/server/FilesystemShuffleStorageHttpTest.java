@@ -103,7 +103,7 @@ class FilesystemShuffleStorageHttpTest {
         }
     }
 
-    private static void serve(HttpExchange request, AtomicInteger uncertain, AtomicInteger deletes) throws IOException {
+    private static void serve(HttpExchange request, AtomicInteger uncertain, AtomicInteger deletes) throws Exception {
         String key = request.getRequestURI().getPath();
         assertThat(key).matches("/bucket(?:/warehouse/run/[^/]+|/?)");
         String query = request.getRequestURI().getRawQuery();
@@ -146,7 +146,11 @@ class FilesystemShuffleStorageHttpTest {
                     .getBytes(StandardCharsets.UTF_8));
         } else if ("POST".equals(request.getRequestMethod())) {
             assertThat(query).contains("delete");
-            String xml = new String(request.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            byte[] payload = request.getRequestBody().readAllBytes();
+            byte[] transportChecksum = java.security.MessageDigest.getInstance("MD5").digest(payload);
+            assertThat(request.getRequestHeaders().getFirst("Content-MD5"))
+                    .isEqualTo(Base64.getEncoder().encodeToString(transportChecksum));
+            String xml = new String(payload, StandardCharsets.UTF_8);
             assertThat(xml).contains(ROOT + "node", V1, ROOT + "old", "marker-2", "<VersionId>null</VersionId>");
             String result = deletes.incrementAndGet() == 1
                     ? "<DeleteResult><Error><Key>warehouse/run/node</Key><VersionId>" + V1

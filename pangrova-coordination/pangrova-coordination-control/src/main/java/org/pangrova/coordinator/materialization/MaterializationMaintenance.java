@@ -4,12 +4,10 @@ import org.pangrova.materialization.usecase.enums.ScheduleSettlementStatus;
 import org.pangrova.query.runtime.QueryManager;
 
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
-import org.pangrova.query.api.enums.QueryState;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -18,11 +16,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.pangrova.common.concurrency.ExecutorDrain;
-import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
-import org.pangrova.query.lifecycle.QueryStateMachine;
-import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.domain.CommandId;
@@ -35,13 +30,17 @@ import org.pangrova.materialization.api.port.CommitRecovery;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PhysicalGenerationStore;
 import org.pangrova.materialization.api.port.SourceSnapshotPinner;
+import org.pangrova.coordinator.maintenance.MaterializationGcExecutor;
+import org.pangrova.coordinator.maintenance.UnifiedGcCoordinator;
+import org.pangrova.coordinator.maintenance.contract.ScheduledFence;
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
 import org.pangrova.materialization.usecase.GcPolicy;
+import org.pangrova.materialization.usecase.GcReport;
 import org.pangrova.materialization.usecase.GenerationGarbageCollector;
-import org.pangrova.materialization.usecase.MaterializationReconciler;
+import org.pangrova.materialization.usecase.MaterializationRecoveryScheduler;
 import org.pangrova.materialization.usecase.MaterializationScheduler;
 import org.pangrova.materialization.usecase.RefreshMaterialization;
 import org.pangrova.materialization.usecase.SourcePinSweeper;
-import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,17 +68,16 @@ public final class MaterializationMaintenance implements AutoCloseable {
     private final QueryManager queryManager;
     private final MaterializationRepository repository;
     private final CommitRecovery recovery;
-    private final GenerationGarbageCollector collector;
+    private final MaterializationGcExecutor generationGc;
     private final SourcePinSweeper sourcePins;
     private final CoordinatorRetainedReadRelease retainedReads;
     private final MaterializationScheduler scheduler;
     private final ScheduledExecutorService ticker;
     private final ExecutorService controlExecutor;
-    private final ExecutorService refreshExecutor;
+    private final MaterializationRefreshAdmission scheduledRefreshes;
     private final Settings settings;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean controlScheduled = new AtomicBoolean();
-    private final AtomicBoolean schedulesScheduled = new AtomicBoolean();
     private volatile ScheduledFuture<?> tickTask;
     private boolean retainedExtraBudget;
 
@@ -104,8 +102,9 @@ public final class MaterializationMaintenance implements AutoCloseable {
         this.queryManager = java.util.Objects.requireNonNull(queryManager, "queryManager");
         this.repository = kernels.repository();
         this.recovery = java.util.Objects.requireNonNull(recovery, "recovery");
-        this.collector = new GenerationGarbageCollector(repository, dependencies.store(),
-                kernels.clock());
+        this.generationGc = new MaterializationGcExecutor(
+                new GenerationGarbageCollector(repository, dependencies.store(), kernels.clock()),
+                dependencies.settings().gcPolicy(), this::reportGenerationGc);
         this.sourcePins = new SourcePinSweeper(repository, dependencies.sourcePinning(),
                 kernels.clock());
         this.retainedReads = kernels.retainedReadRelease();
@@ -113,7 +112,8 @@ public final class MaterializationMaintenance implements AutoCloseable {
         this.scheduler = new MaterializationScheduler(repository, this::refresh, settings.scheduler());
         this.ticker = dependencies.ticker();
         this.controlExecutor = dependencies.controlExecutor();
-        this.refreshExecutor = dependencies.refreshExecutor();
+        this.scheduledRefreshes = new MaterializationRefreshAdmission(dependencies.refreshExecutor(), ticker,
+                settings.schedulesPerTick());
     }
 
     /** Construction-time collaborators of the maintenance loops. */
@@ -143,13 +143,16 @@ public final class MaterializationMaintenance implements AutoCloseable {
     }
 
     private void tick() {
-        if (!running.get() || !isElected()) {
-            return;
-        }
-        submit(controlScheduled, controlExecutor, this::runControlPlane,
+        long leaderEpoch = coordination.getActiveLeaderEpoch();
+        if (!ownsLeadership(leaderEpoch)) return;
+        submit(controlScheduled, controlExecutor, () -> runControlPlane(leaderEpoch),
                 "materialization_maintenance_failed");
-        submit(schedulesScheduled, refreshExecutor, this::runSchedules,
-                "materialization_schedules_failed");
+        scheduledRefreshes.offer(() -> ownsLeadership(leaderEpoch), () -> runSchedule(leaderEpoch));
+    }
+
+    private boolean ownsLeadership(long leaderEpoch) {
+        return running.get() && leaderEpoch > 0 && coordination.isLeader(coordinatorId)
+                && coordination.getActiveLeaderEpoch() == leaderEpoch;
     }
 
     /**
@@ -165,7 +168,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
             return;
         }
         try {
-            executor.execute(() -> {
+            executor.execute(() -> ExecutorDrain.runOwned(executor, () -> {
                 try {
                     task.run();
                 } catch (RuntimeException failure) {
@@ -173,67 +176,70 @@ public final class MaterializationMaintenance implements AutoCloseable {
                 } finally {
                     scheduled.set(false);
                 }
-            });
+            }));
         } catch (RejectedExecutionException rejected) {
             scheduled.set(false);
             LOG.debug("event=materialization_maintenance_rejected eventName={}", failureEvent);
         }
     }
 
-    void runOnce() {
-        runControlPlane();
-        runSchedules();
-    }
-
     /** Reconciliation, source-pin reclamation, and generation GC. */
-    void runControlPlane() {
-        if (!running.get() || !isElected()) {
-            return;
-        }
+    private void runControlPlane(long leaderEpoch) {
+        if (!ownsLeadership(leaderEpoch)) return;
         reconcile();
+        if (!ownsLeadership(leaderEpoch)) return;
         sweepSourceReads();
         try {
-            var report = collector.runOnce(settings.gcPolicy());
-            if (report.collected() > 0 || report.failed() > 0) {
-                LOG.info("event=materialization_gc_examined={} collected={} failed={}",
-                        report.examined(), report.collected(), report.failed());
-            }
+            UnifiedGcCoordinator.runScheduledDomain(generationGc, java.time.Clock.systemUTC(),
+                    new ScheduledFence(GcDomain.MATERIALIZATION, leaderEpoch, this::ownsLeadership));
         } catch (RuntimeException failure) {
             LOG.warn("event=materialization_gc_failed error={}", failure.getMessage(), failure);
         }
     }
 
-    private void runSchedules() {
-        if (!running.get() || !isElected()) {
-            return;
+    private void reportGenerationGc(GcReport report) {
+        if (report.scannedGenerationRows() > 0 || report.expiredQueryPins() > 0) {
+            LOG.info("event=materialization_gc examined={} collected={} skipped={} failed={} expiredQueryPins={}"
+                            + " scannedGenerationRows={} scanPages={} sweepExhausted={}",
+                    report.examined(), report.collected(), report.skipped(), report.failed(),
+                    report.expiredQueryPins(), report.scannedGenerationRows(), report.scanPages(),
+                    report.sweepExhausted());
         }
-        for (int executed = 0; executed < settings.schedulesPerTick() && running.get(); executed++) {
-            MaterializationScheduler.Run run;
-            try {
-                Optional<MaterializationScheduler.Run> claimed = scheduler.runOnce();
-                if (claimed.isEmpty()) {
-                    return;
-                }
-                run = claimed.orElseThrow();
-            } catch (RuntimeException failure) {
-                LOG.warn("event=materialization_scheduler_tick_failed error={}",
-                        failure.getMessage(), failure);
-                return;
-            }
-            if (run.settlementStatus() == ScheduleSettlementStatus.CLAIM_LOST) {
-                LOG.warn("event=materialization_schedule_claim_lost object={} refreshSucceeded={} "
-                        + "refreshDeferred={} error={}",
-                        run.claimed().object().canonicalName(), run.succeeded(), run.deferred(),
-                        run.failure() == null ? "none" : run.failure().getMessage());
-            } else if (run.deferred()) {
-                LOG.debug("event=materialization_schedule_deferred object={}",
-                        run.claimed().object().canonicalName());
-            } else if (!run.succeeded()) {
-                LOG.warn("event=materialization_schedule_failed object={} error={}",
-                        run.claimed().object().canonicalName(),
-                        run.failure() == null ? "unknown" : run.failure().getMessage());
-            }
+    }
+
+    private boolean runSchedule(long leaderEpoch) {
+        MaterializationScheduler.Run run;
+        try {
+            var claimed = scheduler.runOnce(() -> ownsLeadership(leaderEpoch));
+            if (claimed.isEmpty()) return false;
+            run = claimed.orElseThrow();
+        } catch (RuntimeException failure) {
+            LOG.warn("event=materialization_scheduler_tick_failed error={}",
+                    failure.getMessage(), failure);
+            return false;
         }
+        if (run.settlementStatus() == ScheduleSettlementStatus.OWNER_INACTIVE) {
+            LOG.debug("event=materialization_schedule_admission_ended object={}",
+                    run.claimed().object().canonicalName());
+        } else if (run.settlementStatus() == ScheduleSettlementStatus.CLAIM_LOST) {
+            LOG.warn("event=materialization_schedule_claim_lost object={} refreshSucceeded={} "
+                    + "refreshDeferred={} error={}",
+                    run.claimed().object().canonicalName(), run.succeeded(), run.deferred(),
+                    run.failure() == null ? "none" : run.failure().getMessage());
+        } else if (run.deferred()) {
+            LOG.debug("event=materialization_schedule_deferred object={}",
+                    run.claimed().object().canonicalName());
+        } else if (run.succeeded() && run.failure() != null) {
+            LOG.warn("event=materialization_schedule_publication_recovered object={} callbackError={}",
+                    run.claimed().object().canonicalName(), run.failure().getMessage());
+        } else if (!run.succeeded()) {
+            LOG.warn("event=materialization_schedule_failed object={} error={}",
+                    run.claimed().object().canonicalName(),
+                    run.failure() == null ? "unknown" : run.failure().getMessage());
+        }
+        // Settlement releases the original durable claim. Success, deferred and failed (backoff)
+        // settlements all permit unrelated due schedules to progress; lost claims do not.
+        return run.settlementStatus() == ScheduleSettlementStatus.SETTLED;
     }
 
     record SourceReadBudget(int ordinaryAttempts, int retainedMembers) {
@@ -291,15 +297,18 @@ public final class MaterializationMaintenance implements AutoCloseable {
         }
         try {
             CoordinatorExecutionFence fence = kernels.fence(queryId);
-            MaterializationReconciler reconciler = new MaterializationReconciler(
+            MaterializationRecoveryScheduler recoveryScheduler = new MaterializationRecoveryScheduler(
                     repository, recovery, kernels.verifier(), fence, fence,
-                    kernels.clock(), settings.recoveryLease());
-            var report = reconciler.runOnce(settings.recoveryGrace());
-            if (report.examined() > 0) {
+                    kernels.clock(), settings.recoveryLease(), settings.recoveryGrace());
+            var distributed = recoveryScheduler.runRecoveryPass();
+            var report = distributed.reconcileReport();
+            if (report.examined() > 0 || !report.scanExhausted() || !report.cursorAdvanced()) {
                 LOG.info("event=materialization_reconciled examined={} adopted={} "
-                                + "superseded={} abandoned={} quarantined={} failed={}",
-                        report.examined(), report.adopted(), report.superseded(),
-                        report.abandoned(), report.quarantined(), report.failed());
+                                + "superseded={} abandoned={} quarantined={} failed={} deadWorkerAttempts={} "
+                                + "scanVisited={} scanExhausted={} cursorAdvanced={}",
+                        report.examined(), report.adopted(), report.superseded(), report.abandoned(),
+                        report.quarantined(), report.failed(), distributed.deadWorkerAttempts(),
+                        report.scanVisited(), report.scanExhausted(), report.cursorAdvanced());
             }
         } catch (RuntimeException failure) {
             LOG.warn("event=materialization_reconcile_failed error={}",
@@ -324,68 +333,17 @@ public final class MaterializationMaintenance implements AutoCloseable {
                 .findDefinition(object, header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
         String queryId = "mat-refresh-" + UUID.randomUUID();
-        if (!coordination.acquireQueryOwnership(queryId, coordinatorId)) {
-            throw MaterializationException.fenceRejected(
-                    "materialization refresh could not acquire query ownership for "
-                            + object.canonicalName());
-        }
-        QueryStateMachine state = null;
-        try {
-            QuerySession session = new QuerySession(
-                    queryId, definition.sessionProperties(),
-                    new UserIdentity(header.definer().name(), definition.definerGroups(),
-                            Map.of(), Instant.now()),
-                    object.tenant().value(), java.util.Optional.empty(), traceContexts.capture());
-            state = queryManager.registerInternalExecution(session, definition.sql());
-            StatementExecutionContext context = new StatementExecutionContext(
-                    state, queryId, session.withQueryAuthority(state.connectorAuthority()));
-            kernels.service(context).refresh(new RefreshMaterialization(
-                    object, header.definer(), TriggerKind.SCHEDULED, commandId, java.util.Optional.of(claim)));
-            // Nothing else owns this query: no StatementDispatcher will publish an
-            // acknowledgement, so the refresh itself performs the terminal transition
-            // after publication and hands the query to terminal cleanup.
-            finish(state, queryId);
-        } catch (RuntimeException failure) {
-            fail(state, queryId, failure);
-            throw failure;
-        } finally {
-            if (state == null) {
-                coordination.releaseQueryOwnership(queryId, coordinatorId);
-            } else if (!state.isTerminal()) {
-                fail(state, queryId, new IllegalStateException(
-                        "materialization refresh returned without a terminal query state"));
-            }
-        }
-    }
-
-    private void finish(QueryStateMachine state, String queryId) {
-        state.tryTransition(QueryState.FINISHING);
-        if (!state.tryTransition(QueryState.FINISHED)) {
-            throw new IllegalStateException(
-                    "materialization refresh did not reach FINISHED for " + queryId);
-        }
-        queryManager.onAllTasksFinished(queryId);
-    }
-
-    private void fail(QueryStateMachine state, String queryId, RuntimeException failure) {
-        if (state == null || state.isTerminal()) {
-            return;
-        }
-        try {
-            queryManager.onTaskFailed(queryId, error(failure));
-        } catch (RuntimeException settlementFailure) {
-            failure.addSuppressed(settlementFailure);
-            LOG.warn("event=materialization_refresh_terminal_failed queryId={} error={}",
-                    queryId, settlementFailure.getMessage(), settlementFailure);
-        }
-    }
-
-    private static QueryFailure error(RuntimeException failure) {
-        PangrovaErrorCode code = failure instanceof PangrovaException known
-                && known.getErrorCode() != null
-                ? known.getErrorCode() : PangrovaErrorCode.MATERIALIZATION_REPOSITORY_FAILURE;
-        return new QueryFailure(code.getCode(), "MATERIALIZATION_ERROR",
-                failure.getMessage() == null ? code.getDescription() : failure.getMessage(), null);
+        QuerySession session = new QuerySession(
+                queryId, definition.sessionProperties(),
+                new UserIdentity(header.definer().name(), definition.definerGroups(),
+                        Map.of(), Instant.now()),
+                object.tenant().value(), java.util.Optional.empty(), traceContexts.capture(),
+                new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
+                java.util.Map.of(), false, java.util.OptionalLong.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
+        queryManager.executeInternalWrite(session, definition.sql(), context ->
+                kernels.service(context).refresh(new RefreshMaterialization(
+                        object, header.definer(), TriggerKind.SCHEDULED, commandId, java.util.Optional.of(claim))));
     }
 
     private boolean isElected() {
@@ -399,8 +357,10 @@ public final class MaterializationMaintenance implements AutoCloseable {
         if (task != null) {
             task.cancel(false);
         }
-        ExecutorDrain.shutdownAndAwait(controlExecutor, SHUTDOWN_TIMEOUT_MILLIS);
-        ExecutorDrain.shutdownAndAwait(refreshExecutor, SHUTDOWN_TIMEOUT_MILLIS);
+        scheduledRefreshes.seal();
+        ResourceCloser.closeAll(null,
+                () -> ExecutorDrain.shutdownAndAwait(controlExecutor, SHUTDOWN_TIMEOUT_MILLIS),
+                () -> scheduledRefreshes.drain(SHUTDOWN_TIMEOUT_MILLIS));
         LOG.info("event=materialization_maintenance_stopped coordinatorId={}", coordinatorId);
     }
 
@@ -408,7 +368,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
      * Maintenance policy.
      *
      * @param tickInterval delay between maintenance ticks
-     * @param schedulesPerTick maximum due schedules claimed per tick
+     * @param schedulesPerTick maximum concurrent scheduled callbacks and new admissions per bounded pass
      * @param sourcePinsPerTick maximum settled attempts whose source pins are reclaimed per tick
      * @param recoveryGrace minimum attempt age before reconciliation
      * @param recoveryLease publication fence lease for recovered attempts

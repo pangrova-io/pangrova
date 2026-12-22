@@ -24,7 +24,11 @@ v2 definitions and current JNI exports take precedence over historical snippets.
 its exact issued `ConnectorQueryAuthority`; copying a session never creates,
 replaces or closes that lifetime. Tenant/property enrichment retains source
 snapshots, incremental ranges and the trusted internal-materialization marker.
-Client properties cannot set those trusted fields. SPI session conversion does
+Only the Coordinator can supply these fields. The planner normalizes table
+keys before binding incremental ranges. Conflicting ranges for the same key
+fail planning, including keys that differ only in case. Quoted components
+preserve literal dots, so a dot inside a name cannot change the source table.
+SPI session conversion does
 not authenticate a caller or derive a trusted tenant from a name. The Query API
 exposes the journal session identity as a data record. Admission and recovery
 JSON use the shared canonical mapper through standard Java value types.
@@ -39,6 +43,10 @@ QueryManager and its lifecycle orchestration now live in `pangrova-query`'s
 runtime package behind explicit execution, admission, audit, journal and tenant
 ports; the Coordinator supplies the adapters. Query API still loads without the
 SDK, Coordinator, Worker, Client DTOs or provider implementations.
+
+The protocol source package defines the wire representation shared by task validation and storage consumers. For an exact Paimon logical read on OSS it checks the retained table root, member revisions and total bytes against the original task grant. For CDC event output it checks the original storage allocation, checkpoint and authorization digest. The catalog layer selects qualified readers and owns durable event receipts.
+
+For durable artifact work the Coordinator computes the largest available Worker memory grant after outstanding dispatch reservations. PostgreSQL applies that bound before ordering and limiting runnable jobs. An oversized job remains pending with its attempt count intact while smaller jobs can run. Dispatch checks the selected Worker's current capacity again before submission.
 
 ## 1. End-to-End Query Flow
 
@@ -310,6 +318,12 @@ original storage namespace retain the staging obligation.
 Note: the diagram above shows only the result path. Data from the Compute Workers is aggregated to the Output Worker via Arrow Flight Shuffle, and the Output Worker then streams the results back to the Client.
 
 ### Live split enumeration and published reads
+
+The Coordinator issues source stages from the initial scheduling loop,
+explicit probe releases and retries. Completion callbacks can schedule
+stages that depend on those sources. This keeps an empty input that
+finishes immediately from reserving resources on behalf of another
+source while the initial loop is still placing it.
 
 SQL `CHANGES BETWEEN SNAPSHOT` binds its range during authenticated compilation.
 The ordinary distributed planner applies projections, filters, ordering and limits
@@ -965,8 +979,8 @@ publication routing and generic immutable read binding live in `pangrova-generat
 branch; query-side retrieval planning selects the capability and handles permitted exact-plan
 fallback. Task-local materialization still verifies the exact source object coverage and checksum.
 
-AI Control owns the catalog export request and transaction adapter, exposed by
-`ai.control.assembly.AiInfrastructureStores` as a catalog-export port. Process assembly supplies
+AI Control owns the catalog export request; the persistence transaction adapter is exposed by
+`persistence.ai.postgresql.controlplane.DataCatalogStores` as a catalog-export port. Process assembly supplies
 the real job-submission transaction provider explicitly; the AI factory has no default Metadata
 lookup. It inserts the generic build and Feature View/Training Dataset association on one
 connection, and rolls back both on failure. Generic job/stage/exchange ports currently belong to
@@ -991,8 +1005,12 @@ Arrow Flight (data plane):
 
 **Query API (Coordinator REST, v2)**
 
-Version-checked REST requests send `X-Pangrova-Api-Version: 2`. The Coordinator
-accepts version 2 only. Query submission, live state, cancellation, and result
+Version-checked REST requests send `X-Pangrova-Api-Version: 2`. A request that
+omits the header is served at the current version and the omission is recorded
+once per Coordinator process; a value outside the supported range is rejected
+with HTTP 422 and `API_VERSION_UNSUPPORTED`. Pangrova keeps no
+backward-compatible REST version, so the rejected value is the compatibility
+signal. Query submission, live state, cancellation, and result
 retrieval share the explicit result-disposition contract.
 
 Submit query `POST /v1/query/submit`
@@ -1050,15 +1068,28 @@ Live response:
     "version": 7,
     "drained": false,
     "stats": {
-        "elapsed_time_ms": 2300,
+        "elapsed_time_ms": null,
         "queued_time_ms": 12,
-        "rows_returned": 1000000
+        "rows_returned": null,
+        "rows_written": null,
+        "affected_rows": null
     }
 }
 ```
 
 Live status always includes `result_disposition`, `version`, and `drained`.
 Optional `error`, `stats`, and `result_endpoint` fields are omitted when absent.
+Every key inside a published `stats` object is serialized, so an unprovable
+counter is visible as `null` rather than a zero. Each counter carries only what
+this Coordinator can prove: `queued_time_ms` is measured once when the query
+first reaches `RUNNING` and stays absent for a query that never executed;
+`elapsed_time_ms` is the terminal audit wall time, so a live status reports it
+as `null`; `rows_written` and `affected_rows` come from the connector commit and
+appear only on the terminal status of a write statement, with a copy-on-write
+rewrite proving published rows but not an affected count. `rows_returned` is
+never reported, because result rows stream to the client from a Worker and the
+Coordinator observes no delivery count it could state honestly. Totals are never
+summed from per-task reports, which double-count under speculation.
 Result endpoint protocols are canonical: `grpc` or `grpc+tls`.
 `version` orders live owner snapshots and supports bounded waits. A live owner
 publishes `drained` after local resources have exited and the execution anchor
@@ -1091,9 +1122,16 @@ acknowledgement. `TaskSubmission.task` carries one typed v2 `TaskRequest`.
 Private COPY submissions use the Worker mutual-TLS listener and carry the
 original canonical bytes and scoped ticket in `TaskSubmission.copy`. The
 Worker keeps the ticket outside the Native request. HTTP admission verifies the
-immutable task structure and plan checksum once in Worker Java. The validated
-submission is passed through task routing to Native task creation and projected
-directly into typed AI callback authority for local registration. Binary callback
+immutable task structure and plan checksum in Worker Java. The HTTP adapter
+retains the validated submission and its typed callback context together through
+task routing and Native task creation. Admission checks a compaction task against its
+JVM preparation grant. Relational execution and callbacks crossing JNI require a
+positive Native memory grant. For retained reads, admission checks the
+reader against the whole task, including the physical source projection and the
+I/O grant for export stages. Native read qualification checks the same process
+identity, control epoch and execution owner that Worker task admission uses.
+A read can only observe its admitted execution owner. This check leaves the owner and its
+retention deadline intact. An epoch or owner change fences a read still being prepared. Binary callback
 decoding and validation apply when a callback crosses JNI. Native also validates
 the local execution request at that boundary. Worker admission, memory accounting
 and progress reports read task metadata from the canonical request. Scan split
@@ -1239,6 +1277,14 @@ work-unit evidence was available; they do not claim that every split physically
 ran and failed. A reconciled report cannot claim success. Terminal reports with
 an unspecified origin, missing canonical bytes, or mismatched identity/coverage
 are rejected.
+
+During shutdown the Worker seals new admissions and waits for the setup
+callbacks to exit before retrying their retained cleanup actions. Each
+outstanding owner gets a cleanup attempt even if another owner fails.
+Until preparation, rollback and admission have drained, the Worker keeps
+the task executor and transports available for reconciliation. An attempt
+that failed before handoff can return a closed-without-owner receipt only
+after its rollback finishes. It never enters Native retirement.
 
 A cancellation request first enters the Worker-only, nonterminal `CANCELLING`
 state and signals Native. This local state or Native's `CANCELLED` status alone
@@ -1525,7 +1571,7 @@ Output Tasks appear not only at the final output; intermediate Stages also have 
 
 ![SQL: SELECT c.name, SUM(o.amount)](../../website/static/img/diagrams/generated/query-execution-35-e4e3e43479.svg)
 
-The TaskDescriptor content of each Stage:
+The task content of each Stage:
 
 | Stage | splits | exchange_sources | output_config |
 |-------|--------|------------------|---------------|
@@ -1764,7 +1810,10 @@ requires `STREAM`; update paths accept terminal `NONE` without opening Flight. T
 JDBC result set holds the current Flight batch,
 while the Arrow allocator bounds the transport receive window. Closing a partial
 result closes the Flight call and requests cancellation for its active query
-identity. Cancellation acknowledgement and physical release are separate events.
+identity. An explicit cancellation revokes result access and discards queued rows,
+including a sealed page that no client opened. A normal producer completion keeps
+those rows available for Flight. Readers and exported Arrow batches retain their
+own resources until they close.
 
 #### 3.3.12 Configuration Reference
 
@@ -1887,8 +1936,8 @@ grant/admission contract is unchanged by this setting.
 
 Parallelism calculation pseudocode:
 ```
-// Computed by the Coordinator when building the TaskDescriptor
-int computeDriverCount(Pipeline pipeline, TaskDescriptor task) {
+// Computed by the Coordinator when building the TaskRequest
+int computeDriverCount(Pipeline pipeline, TaskRequest task) {
     if (pipeline.hasTableScan()) {
         return clamp(task.splits.size(), minDrivers, maxDrivers);
     }
@@ -2329,17 +2378,20 @@ reads. Timestamp-based time travel is not available through this syntax.
 
 
 
-The authoritative internal `TableMaintenance` contract belongs to Table; [streaming.md §2.9](./streaming.md) describes it. The interface returns futures, but the current Coordinator adapter executes connector
-procedures synchronously before completing them. Physical cancellation and recovery
-require independent qualification. The interface provides:
+The authoritative internal `TableMaintenance` contract belongs to Table;
+[streaming.md §2.9](./streaming.md) describes it. The scheduler owns one actual
+execution call and passes its deadline/stop check through the Coordinator to
+new maintenance actions. A timeout requests interruption without freeing the
+slot or inferring physical Worker drain. Shutdown joins the automatic table
+visitors before closing their query, connector or HA dependencies. The interface provides:
 
 | Method | Return Type | Description |
 |--------|-------------|-------------|
-| `compactAsync(tableName)` | `CompletableFuture<CompactionResult>` | Merge small files and equality delete files |
-| `cleanOrphansAsync(tableName, olderThan)` | `CompletableFuture<OrphanCleanupResult>` | Remove files not referenced by any snapshot |
-| `expireSnapshotsAsync(tableName, olderThan)` | `CompletableFuture<SnapshotExpirationResult>` | Expire old snapshots |
+| `compact(tableName, requireActive)` | `CompactionResult` | Merge small files and equality delete files |
+| `cleanOrphans(tableName, olderThan, requireActive)` | `OrphanCleanupResult` | Remove files not referenced by any snapshot |
+| `expireSnapshots(tableName, olderThan, requireActive)` | `SnapshotExpirationResult` | Expire old snapshots |
 | `getMaintenanceStatus(tableName)` | `MaintenanceStatus` | Get explicitly available maintenance metrics and terminal attempt history (synchronous) |
-| `runScheduledMaintenanceAsync(tableName)` | `CompletableFuture<ScheduledMaintenanceOutcome>` | Distinguish compaction completion, other completed operations and a skipped cycle |
+| `runScheduledMaintenance(tableName, requireActive)` | `ScheduledMaintenanceOutcome` | Distinguish compaction completion, other completed operations and a skipped cycle |
 
 Coordinator composition supplies `CoordinatorTableMaintenance` to the Table-owned
 `MaintenanceScheduler`; SQL maintenance continues through the existing
@@ -2528,6 +2580,21 @@ partition splits, deployed resource limits, and evidence of physical release.
 
 
 
+### Native runtime ownership
+
+The application installs one immutable scalar resolution policy before
+registering built-in functions. Each query holds a registry snapshot with
+the selected factories and policy. The SDK supplies entries and physical
+signature matching. Pangrova supplies the generated overload order and
+special-form type rules. Registration and maintenance use the same policy.
+An attempt to replace the installed policy fails before query execution.
+
+Worker shutdown stops new borrowers and drains task owners before changing
+the Velox memory manager. Live application pools, retained internal leaves,
+an attached cache or outstanding allocator bytes prevent replacement.
+The previous allocator and arbitration listener remain bound until drain.
+A subsequent startup may change capacity and the listener.
+
 ## 17. Observability Integration
 
 This section defines the metrics and tracing integration points for the query execution layer. For the full observability design, see [observability.md](./observability.md).
@@ -2541,7 +2608,7 @@ The following metrics from [14 §3](./observability.md) are emitted by query exe
 | `pangrova.query.submitted_total` | counter | QueryCoordinator | Total queries submitted |
 | `pangrova.query.completed_total` | counter | QueryCoordinator | Total queries completed (label: status) |
 | `pangrova.query.latency_ms` | histogram | QueryCoordinator | End-to-end query latency |
-| `pangrova.stage.task_count` | gauge | StageScheduler | Active tasks per stage |
+| `pangrova.stage.task_count` | gauge | DownstreamStageScheduler | Active tasks per stage |
 | `pangrova.task.execution_time_ms` | histogram | TaskExecutor | Per-task execution time |
 | `pangrova.shuffle.bytes_transferred` | counter | ShuffleManager | Shuffle data volume |
 | `pangrova.dynamic_filter.rows_filtered` | counter | DynamicFilterService | Rows eliminated by dynamic filters |
@@ -2591,6 +2658,20 @@ For the embedded shuffle architecture (current default), see §3.3.9 (Shuffle Bu
 ![Node](../../website/static/img/diagrams/generated/query-execution-78-0f286c8a72.svg)
 
 ### 18.2 Shuffle Service API
+
+At registration, the service checks the entire canonical protocol identity
+before allocating a shuffle. A mismatch, including a different runtime
+descriptor digest, returns `INVALID_ARGUMENT` with a protocol mismatch
+diagnostic. Redeploy matching Coordinator, Worker and Shuffle artifacts
+before resuming the job. Verifying the checksum of each artifact alone
+cannot establish that the processes use the same protocol.
+
+For each task grant and each write window, the service checks for a stored
+adaptive layout while locking the live execution owner. When one exists it
+also validates the original task intent and deadline. For an ordinary read
+under the same owner, the published partition lookup checks the cleanup
+fence while the query scope remains locked. Recovery still requires the
+original allocation and read grant.
 
 ```protobuf
 service ShuffleService {

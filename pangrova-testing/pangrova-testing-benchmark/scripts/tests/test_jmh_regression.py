@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from zipfile import ZipFile, ZipInfo
 
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
@@ -35,10 +36,10 @@ class JmhGateTest(unittest.TestCase):
         self.baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
         return self.invoke(threshold)
 
-    def invoke(self, threshold="0.10"):
+    def invoke(self, threshold="0.10", options=()):
         return subprocess.run(
             ["bash", str(SCRIPT_DIR / "jmh-regression-check.sh"), str(self.current_path),
-             str(self.baseline_path), threshold], capture_output=True, text=True, check=False,
+             str(self.baseline_path), threshold, *options], capture_output=True, text=True, check=False,
         )
 
     def test_all_modes_use_correct_direction_and_exact_threshold(self):
@@ -175,6 +176,37 @@ class JmhGateTest(unittest.TestCase):
         result = self.run_gate(current, entries)
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("PASS", result.stdout)
+
+    def jar(self, name, content, year=2020, comment=b""):
+        path = Path(self.directory.name) / name
+        with ZipFile(path, "w") as archive:
+            archive.writestr(ZipInfo("some/Class.class", (year, 1, 1, 0, 0, 0)), content)
+            archive.comment = comment
+        return str(path)
+
+    def test_equivalent_harness_with_elapsed_time_drift_is_unqualified(self):
+        left = self.jar("left.jar", b"same", year=2020)
+        right = self.jar("right.jar", b"same", year=2021)
+        for score, code in ((90, 0), (89, 2), (110, 0), (111, 2)):
+            with self.subTest(score=score):
+                self.run_gate([measurement(score)], [measurement()])
+                result = self.invoke(options=("--harnesses", left, right))
+                self.assertEqual(result.returncode, code, result.stderr)
+                if code == 2:
+                    self.assertIn("MEASUREMENT_UNQUALIFIED", result.stderr)
+                    self.assertNotIn("PASSED", result.stdout)
+
+    def test_different_or_unreadable_harness_does_not_mask_results(self):
+        left = self.jar("left.jar", b"same")
+        self.run_gate([measurement(89)], [measurement()])
+        for right in (self.jar("right.jar", b"changed"),
+                      self.jar("comment.jar", b"same", comment=b"different")):
+            result = self.invoke(options=("--harnesses", left, right))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertNotIn("MEASUREMENT_UNQUALIFIED", result.stderr)
+        result = self.invoke(options=("--harnesses", left, left + ".missing"))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("PASSED", result.stdout)
 
 
 if __name__ == "__main__":

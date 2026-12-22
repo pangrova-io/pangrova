@@ -5,6 +5,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -52,6 +53,13 @@ public sealed interface ColumnValue {
     record DateValue(LocalDate value) implements ColumnValue {
     }
 
+    /** Time of day with its exact Java nanosecond value, independent of provider storage units. */
+    record TimeValue(LocalTime value) implements ColumnValue {
+        public TimeValue {
+            java.util.Objects.requireNonNull(value, "TIME value");
+        }
+    }
+
     record TimestampValue(LocalDateTime value) implements ColumnValue {
     }
 
@@ -65,6 +73,16 @@ public sealed interface ColumnValue {
         @Override
         public byte[] value() {
             return value.clone();
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof BytesValue bytes && java.util.Arrays.equals(value, bytes.value);
+        }
+
+        @Override
+        public int hashCode() {
+            return java.util.Arrays.hashCode(value);
         }
     }
 
@@ -143,6 +161,13 @@ public sealed interface ColumnValue {
         if (raw instanceof byte[] bytes) {
             return new BytesValue(bytes);
         }
+        if (raw instanceof java.nio.ByteBuffer buffer) {
+            // The SDK owns its buffer. Copy exactly its visible remaining bytes without moving its cursor.
+            var view = buffer.duplicate();
+            byte[] bytes = new byte[view.remaining()];
+            view.get(bytes);
+            return new BytesValue(bytes);
+        }
         if (raw instanceof float[] floats) {
             return new VectorValue(floats);
         }
@@ -216,6 +241,10 @@ public sealed interface ColumnValue {
         if (raw == null) {
             return new NullValue();
         }
+        if (raw instanceof Byte || raw instanceof Short) {
+            // Canonical integer storage preserves both entire narrow signed domains without loss.
+            return new IntValue(((Number) raw).intValue());
+        }
         if (raw instanceof Integer value) {
             return new IntValue(value);
         }
@@ -246,6 +275,9 @@ public sealed interface ColumnValue {
         }
         if (raw instanceof LocalDate value) {
             return new DateValue(value);
+        }
+        if (raw instanceof LocalTime value) {
+            return new TimeValue(value);
         }
         if (raw instanceof LocalDateTime value) {
             return new TimestampValue(value);
@@ -298,6 +330,9 @@ public sealed interface ColumnValue {
             return value.value();
         }
         if (columnValue instanceof DateValue value) {
+            return value.value();
+        }
+        if (columnValue instanceof TimeValue value) {
             return value.value();
         }
         if (columnValue instanceof TimestampValue value) {

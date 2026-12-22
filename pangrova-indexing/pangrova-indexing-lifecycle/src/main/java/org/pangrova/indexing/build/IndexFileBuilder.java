@@ -1,11 +1,10 @@
 package org.pangrova.indexing.build;
 
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents;
 
+import java.io.Closeable;
 import java.io.IOException;
-import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -51,8 +50,8 @@ final class IndexFileBuilder {
         try {
             acquired = Objects.requireNonNull(
                     reader.readColumns(file.filePath(), descriptor.columnNames()), "source cursor");
-            try (var cursor = acquired) {
-                rows = new CountingRows(cursor, cancelled);
+            try (var source = readDrain.trackClose(acquired)) {
+                rows = new CountingRows(acquired, cancelled);
                 try {
                     requireActive(cancelled);
                     data = provider.build(rows, descriptor.properties());
@@ -82,7 +81,7 @@ final class IndexFileBuilder {
             throw new IllegalStateException("Scalar source cursor did not prove drain");
         }
         requireActive(cancelled);
-        byte[] bytes = context.serializer().serialize(data);
+        var prepared = context.serializer().prepare(data);
         requireActive(cancelled);
         String indexFilePath = layout.indexFilePath(descriptor, attemptId, file.filePath());
         var artifact = new ScalarArtifactIntent(descriptor.indexId(), descriptor.generation(),
@@ -91,7 +90,7 @@ final class IndexFileBuilder {
             artifactIntents.beginScalarArtifactWrite(artifact);
         }
         // A failed or uncertain storage close deliberately leaves WRITING evidence.
-        context.storageManager().writeIndex(fileSystemAccessor, indexFilePath, bytes);
+        var written = context.storageManager().writeIndex(fileSystemAccessor, indexFilePath, prepared);
         if (artifactIntents != null) {
             artifactIntents.markScalarArtifactDrained(artifact);
         }
@@ -101,8 +100,8 @@ final class IndexFileBuilder {
                 file.filePath(),
                 indexFilePath,
                 rows.count(),
-                bytes.length,
-                checksum(bytes));
+                written.sizeBytes(),
+                written.checksum());
     }
 
     private static boolean positiveDrain(ColumnValueReader.RowCursor cursor, CountingRows rows, Throwable primary) {
@@ -126,8 +125,17 @@ final class IndexFileBuilder {
             pending = true;
         }
 
+        // A positive isDrained() cannot override a failed close, even if the
+        // close exception was suppressed by an earlier strategy failure.
+        Closeable trackClose(ColumnValueReader.RowCursor cursor) {
+            return () -> {
+                cursor.close();
+                pending = false;
+            };
+        }
+
         void finish(boolean drained) {
-            unknown |= !drained;
+            unknown |= pending || !drained;
             pending = false;
         }
 
@@ -140,11 +148,6 @@ final class IndexFileBuilder {
         if (cancelled.getAsBoolean()) {
             throw new CancellationException("Index build was cancelled");
         }
-    }
-
-    private static String checksum(byte[] bytes) {
-        return HexFormat.of().formatHex(
-                Sha256Digests.sha256().digest(bytes));
     }
 
     private static final class CountingRows implements Iterator<List<Comparable<?>>> {

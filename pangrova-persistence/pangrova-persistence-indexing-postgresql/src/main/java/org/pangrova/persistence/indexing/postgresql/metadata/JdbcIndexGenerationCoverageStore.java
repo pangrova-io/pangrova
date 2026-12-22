@@ -2,6 +2,7 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.indexing.api.codec.NativeIndexManifestDigest;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -12,6 +13,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.exception.NativeIndexCoverageInvalidException;
 
 import javax.sql.DataSource;
+import java.net.URI;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -109,7 +111,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                 requiredLong(result, "published_object_count"),
                 requiredLong(result, "published_row_count"),
                 requiredLong(result, "published_total_bytes"),
-                result.getTimestamp("published_at") != null);
+                result.getTimestamp("published_at") != null, result.getString("staging_uri"));
     }
 
     private static long requiredLong(ResultSet result, String column) throws SQLException {
@@ -216,13 +218,14 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
     private static List<PageRow> loadPages(Connection connection, JobRow job) throws SQLException {
         List<PageRow> pages = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT page_id,page_kind,state FROM artifact_build_pages "
+                "SELECT page_id,page_kind,state,fencing_token FROM artifact_build_pages "
                         + "WHERE tenant_id=? AND job_id=? ORDER BY page_ordinal")) {
             statement.setString(1, job.tenantId());
             statement.setString(2, job.jobId());
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
-                    pages.add(new PageRow(result.getString(1), result.getString(2), result.getString(3)));
+                    pages.add(new PageRow(result.getString(1), result.getString(2), result.getString(3),
+                            result.getLong(4)));
                 }
             }
         }
@@ -317,12 +320,16 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
             throw new NativeIndexCoverageInvalidException("Published Native work pages have missing outputs");
         }
         long finalizers = 0;
+        String scope = null;
         for (PageRow page : pages) {
             Map<String, Role> expected = rolesFor(contract, page.kind());
             Map<String, OutputRow> actual = new HashMap<>();
+            String prefix = job.stagingUri() + "/attempt-"
+                    + Sha256Digests.sha256Hex(page.pageId() + ":" + page.fence()) + "/";
             for (OutputRow output : byPage.get(page.pageId())) {
                 Role role = expected.get(output.objectRole());
                 validateOutput(job, page.pageId(), sourcePages.get(page.pageId()), output, role);
+                scope = validateReceipt(output, page.fence(), prefix, scope);
                 if (actual.put(output.objectRole(), output) != null) {
                     throw new NativeIndexCoverageInvalidException("Published Native work page repeats an object role");
                 }
@@ -370,10 +377,26 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
         return expectedScopeId.equals(output.sourceObjectId());
     }
 
-    private static void validateOutputContents(JobRow job, OutputRow output) {
-        if (!output.s3VersionId().isEmpty() || output.exactRevision().isPresent()) {
-            throw new NativeIndexCoverageInvalidException("Native artifact storage receipts are not yet qualified");
+    // Replay the exact admitted page path before comparing the receipt-bearing manifest digest.
+    // Coverage never makes a fresh request to the object store or grants access to its contents.
+    private static String validateReceipt(OutputRow output, long fence, String prefix, String scope) {
+        var receipt = output.exactRevision().orElseThrow(() ->
+                new NativeIndexCoverageInvalidException("Native index output lacks an exact object revision"));
+        URI object;
+        try {
+            object = URI.create(output.opaqueUri());
+        } catch (IllegalArgumentException malformed) {
+            throw new NativeIndexCoverageInvalidException("Native index output URI is malformed");
         }
+        if (fence <= 0 || !output.opaqueUri().startsWith(prefix) || output.opaqueUri().length() == prefix.length()
+                || !receipt.matchesArtifact(object, output.sizeBytes(), output.s3VersionId())
+                || (scope != null && !scope.equals(receipt.scopeSha256()))) {
+            throw new NativeIndexCoverageInvalidException("Native index output differs from its published page");
+        }
+        return receipt.scopeSha256();
+    }
+
+    private static void validateOutputContents(JobRow job, OutputRow output) {
         if (!job.encryptionKeyRef().equals(output.encryptionKeyRef())
                 || output.sizeBytes() <= 0 || output.rowCount() < 0
                 || output.objectId() == null || output.objectId().isBlank()
@@ -468,9 +491,9 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
             int formatMajor, int formatMinor, String schemaSha256, String writerBuildId,
             String encryptionKeyRef, int expectedPages, int completedPages, String manifestSha256,
             long publishedObjectCount, long publishedRowCount, long publishedTotalBytes,
-            boolean published) {}
+            boolean published, String stagingUri) {}
 
-    private record PageRow(String pageId, String kind, String state) {}
+    private record PageRow(String pageId, String kind, String state, long fence) {}
 
     private record OutputRow(
             String pageId, String objectId, String opaqueUri, String objectRole,

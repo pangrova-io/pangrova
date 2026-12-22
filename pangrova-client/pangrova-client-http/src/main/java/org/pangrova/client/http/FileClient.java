@@ -29,6 +29,7 @@ import java.util.Optional;
 public final class FileClient implements AutoCloseable {
     public static final int MAX_PAGE_SIZE = 1000;
 
+    private final RestHttpClientOwner owner;
     private final FileCoordinatorTransport coordinator;
     private final WorkerFileTransport worker;
     @GuardedBy("this")
@@ -36,7 +37,8 @@ public final class FileClient implements AutoCloseable {
     @GuardedBy("this")
     private boolean sealed;
 
-    FileClient(FileTransportConfig config, FileCoordinatorTransport coordinator) {
+    FileClient(FileTransportConfig config, FileCoordinatorTransport coordinator, RestHttpClientOwner owner) {
+        this.owner = Objects.requireNonNull(owner);
         this.coordinator = Objects.requireNonNull(coordinator);
         this.worker = new WorkerFileTransport(Objects.requireNonNull(config));
     }
@@ -318,5 +320,6 @@ public final class FileClient implements AutoCloseable {
             }
         }
         if (failure != null) throw failure;
+        owner.release(this);
     }
 }

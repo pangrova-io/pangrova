@@ -4,7 +4,6 @@ import org.pangrova.common.api.annotation.Internal;
 
 import org.pangrova.table.api.enums.ScheduledMaintenanceOutcome;
 import java.time.Duration;
-import java.util.concurrent.CompletableFuture;
 
 /**
  * SPI for table maintenance operations.
@@ -12,11 +11,16 @@ import java.util.concurrent.CompletableFuture;
 @Internal
 public interface TableMaintenance {
 
-    CompletableFuture<CompactionResult> compactAsync(String tableName);
+    /**
+     * The caller owns the execution thread until this operation returns. The callback checks
+     * its deadline or stop request before new physical work; an interrupted wait is not a
+     * physical drain or a format publication receipt.
+     */
+    CompactionResult compact(String tableName, Runnable requireActive);
 
-    CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan);
+    OrphanCleanupResult cleanOrphans(String tableName, Duration olderThan, Runnable requireActive);
 
-    CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan);
+    SnapshotExpirationResult expireSnapshots(String tableName, Duration olderThan, Runnable requireActive);
 
     MaintenanceStatus getMaintenanceStatus(String tableName);
 
@@ -40,7 +44,8 @@ public interface TableMaintenance {
      * recorded history entry per operation. Returns whether compaction, another operation, or no operation
      * completed. A completed procedure does not imply any unreported metric.</p>
      */
-    default CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName) {
-        return compactAsync(tableName).thenApply(result -> ScheduledMaintenanceOutcome.forCompaction(result.outcome()));
+    default ScheduledMaintenanceOutcome runScheduledMaintenance(String tableName, Runnable requireActive) {
+        requireActive.run();
+        return ScheduledMaintenanceOutcome.forCompaction(compact(tableName, requireActive).outcome());
     }
 }

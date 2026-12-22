@@ -1,0 +1,94 @@
+diff --git a/velox/common/memory/MemoryManagerLifecycle.h b/velox/common/memory/MemoryManagerLifecycle.h
+new file mode 100644
+index 0000000..0c0b965
+--- /dev/null
++++ b/velox/common/memory/MemoryManagerLifecycle.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include "velox/common/memory/Memory.h"
++
++namespace facebook::velox::memory {
++
++/// An embedding runtime must exclude new borrowers throughout retirement.
++/// MemoryManager remains unchanged for clients that never replace it.
++class MemoryManagerLifecycle final {
++ public:
++  static void requireQuiescent(const MemoryManager& owner);
++  static MemoryManager& installAfterDrain(
++      const MemoryManager::Options& options,
++      const MemoryManager* owner = nullptr);
++};
++
++} // namespace facebook::velox::memory
+diff --git a/velox/common/memory/Memory.cpp b/velox/common/memory/Memory.cpp
+index 7c1f9d8..f3d75b2 100644
+--- a/velox/common/memory/Memory.cpp
++++ b/velox/common/memory/Memory.cpp
+@@ -17 +17 @@
+-#include "velox/common/memory/Memory.h"
++#include "velox/common/memory/MemoryManagerLifecycle.h"
+@@ -38,0 +39 @@ struct SingletonState {
++  bool tracksPools{false};
+@@ -216,0 +218 @@ MemoryManager& MemoryManager::deprecatedGetInstance(
++  state.tracksPools = !options.disableMemoryPoolTracking;
+@@ -230,0 +233 @@ void MemoryManager::initialize(const MemoryManager::Options& options) {
++  state.tracksPools = !options.disableMemoryPoolTracking;
+@@ -233,0 +237,55 @@ void MemoryManager::initialize(const MemoryManager::Options& options) {
++namespace {
++// Requires the singleton lock and an embedding-runtime admission fence.
++void checkDrained(const SingletonState& state, const MemoryManager& owner) {
++  if (state.instance.load(std::memory_order_acquire) != &owner) {
++    throw std::logic_error("Velox memory manager ownership changed");
++  }
++  const auto pools = owner.numPools();
++  const auto bytes = owner.getTotalBytes();
++  auto* root = owner.tracePool()->parent();
++  // Each built-in leaf owns one parent reference. visitChildren retains
++  // exactly one temporary reference per child in addition to its owner.
++  bool retained = root->weak_from_this().use_count() !=
++      static_cast<long>(1 + root->getChildCount());
++  root->visitChildren([&](MemoryPool* child) {
++    retained |= child->weak_from_this().use_count() != 2;
++    return !retained;
++  });
++  // numPools excludes shared leaves but includes spill, cache and trace.
++  if (!state.tracksPools || pools != 3 || bytes != 0 || retained) {
++    throw std::logic_error("Velox memory is still owned: pools=" +
++        std::to_string(pools) + " bytes=" + std::to_string(bytes) +
++        " retained=" + std::to_string(retained) + " " + owner.toString(true));
++  }
++}
++} // namespace
++
++void MemoryManagerLifecycle::requireQuiescent(const MemoryManager& owner) {
++  auto& state = singletonState();
++  std::lock_guard<std::mutex> lock(state.mutex);
++  checkDrained(state, owner);
++}
++
++MemoryManager& MemoryManagerLifecycle::installAfterDrain(
++    const MemoryManager::Options& options, const MemoryManager* owner) {
++  VELOX_CHECK(!options.disableMemoryPoolTracking, "Pool tracking is required");
++  auto& state = singletonState();
++  std::unique_ptr<MemoryManager> retired;
++  MemoryManager* installed;
++  {
++    std::lock_guard<std::mutex> lock(state.mutex);
++    auto* current = state.instance.load(std::memory_order_acquire);
++    if (owner && current != owner) {
++      throw std::logic_error("Velox memory manager ownership changed");
++    }
++    if (current) {
++      checkDrained(state, *current);
++    }
++    installed = new MemoryManager(options);
++    state.tracksPools = true;
++    retired.reset(state.instance.exchange(installed, std::memory_order_acq_rel));
++  }
++  // Shutdown and arbitration callbacks must run outside singletonState.mutex.
++  return *installed;
++}
++
+@@ -252,0 +311 @@ MemoryManager& MemoryManager::testingSetInstance(
++  state.tracksPools = !options.disableMemoryPoolTracking;

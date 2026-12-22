@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import java.util.Locale;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.common.api.annotation.Internal;
@@ -8,8 +9,12 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec.SelectedReadReceipts;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.DataSplit;
 
 /** Format-independent identity checks shared by retained metadata qualification and its selected split coverage. */
@@ -32,12 +37,48 @@ public final class DatasetSelectedSourceEvidence {
                 || selected.snapshotId().isEmpty()
                 || !Long.toString(selected.snapshotId().orElseThrow()).equals(source.snapshot())
                 || !expected.equals(physical)
-                || ("PAIMON".equals(source.format()) && selected.schemaIdentity().isEmpty())) {
+                || (ConnectorFormat.fromFormatName(source.format()) == ConnectorFormat.PAIMON
+                        && selected.schemaIdentity().isEmpty())) {
             throw new IllegalStateException("Dataset compiled selected member differs from its retained source");
         }
         ProtectedSourceSchemaVerifier.verifySelectedMember(
                 new QualifiedTableName(scan.catalogName(), scan.schemaName(), scan.tableName()), selected,
                 compiledSchema);
+    }
+
+    /** Binds partition descriptors to the complete independently reopened catalog publication. */
+    static void requirePartitionPublication(DataSplit split, AcceptedSourceSnapshotRef accepted) {
+        var detail = split.getFileDetail();
+        if (!detail.hasScanPartition() || !detail.getScanPartition().hasAcceptedSnapshot()
+                || !accepted.equals(detail.getScanPartition().getAcceptedSnapshot())) {
+            throw new IllegalStateException("Retained partition differs from its exact catalog publication");
+        }
+    }
+
+    /** Match the independently resolved provider, bucket, root and revision scope before asking the SDK. */
+    static void requirePartitionRoute(DataSplit split, ObjectLocation route) {
+        var publication = split.getFileDetail().getScanPartition().getAcceptedSnapshot();
+        var provider = route.profile().type().name().toLowerCase(Locale.ROOT);
+        String root = provider + "://" + route.profile().bucket() + "/" + route.baseKey();
+        if (!split.hasCatalog() || !publication.getCatalog().equals(split.getCatalog())
+                || !root.equals(publication.getDatasetUri()) || !root.equals(split.getOpaqueLocation())
+                || !java.security.MessageDigest.isEqual(publication.getExactRevisionScopeSha256().toByteArray(),
+                        java.util.HexFormat.of().parseHex(route.revisionScopeSha256()))) {
+            throw new IllegalArgumentException("Retained partition differs from its original provider route");
+        }
+    }
+
+    /** Reuse the route owner, rather than guessing a provider from a receipt or requiring S3 downstream. */
+    static SelectedReadReceipts requirePartitionReceipts(DataSplit split, ObjectLocation route) {
+        requirePartitionRoute(split, route);
+        var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(
+                split.getFileDetail().getScanPartition());
+        var provider = route.profile().type();
+        route.requireRevisionPath(provider, selection.manifest().revision());
+        for (var receipt : selection.objects()) {
+            route.requireRevisionPath(provider, receipt.revision());
+        }
+        return selection;
     }
 
     /**
@@ -46,17 +87,21 @@ public final class DatasetSelectedSourceEvidence {
      */
     public static void requireSplit(DatasetSourceHold hold, DataSplit split) {
         var source = hold.source();
-        boolean catalogRequired = "LANCE".equals(source.format()) || "PAIMON".equals(source.format());
+        var format = ConnectorFormat.fromFormatName(source.format());
+        boolean catalogRequired = switch (format) {
+            case LANCE, PAIMON -> true;
+            case ICEBERG -> false;
+        };
         if (!source.id().equals(split.getSourceId()) || split.getSplitId().isBlank()
                 || !split.getUnknownFields().asMap().isEmpty()
                 || !source.snapshot().equals(split.getSourceSnapshot())
-                || !source.format().toLowerCase(Locale.ROOT).equals(split.getConnectorId())
+                || !format.connectorId().equals(split.getConnectorId())
                 || (catalogRequired && !split.hasCatalog())
                 || (split.hasCatalog() && !Sha256Digests.matchesSha256(
                         split.getCatalog().toByteArray(), hold.catalogSha256()))) {
             throw new IllegalStateException("Dataset candidate split differs from exact retained member");
         }
-        if ("PAIMON".equals(source.format())) {
+        if (format == ConnectorFormat.PAIMON) {
             ExactSourceReadContract.require(split);
         }
     }

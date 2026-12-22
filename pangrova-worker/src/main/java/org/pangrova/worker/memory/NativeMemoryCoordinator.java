@@ -32,6 +32,8 @@ public final class NativeMemoryCoordinator implements AllocationListener, Shrink
     private static final String CONSUMER_ID = "native-memory";
 
     private final long maxNativeBytes;
+    private volatile boolean sealed;
+    private volatile boolean releaseUnconfirmed;
     private final AtomicLong reservedBytes = new AtomicLong(0);
     /** Committed plus in-flight requests; protects the local cap during arbitration. */
     private final AtomicLong localBudgetUsed = new AtomicLong(0);
@@ -94,7 +96,13 @@ public final class NativeMemoryCoordinator implements AllocationListener, Shrink
         if (bytes <= 0) {
             return 0;
         }
-        if (!reserveLocalBudget(bytes)) {
+        if (sealed || !reserveLocalBudget(bytes)) {
+            return 0;
+        }
+        // A seal concurrent with the capacity CAS either observes our hold
+        // or wins here before any node/global arbitration is attempted.
+        if (sealed) {
+            localBudgetUsed.addAndGet(-bytes);
             return 0;
         }
         long granted = 0;
@@ -135,27 +143,32 @@ public final class NativeMemoryCoordinator implements AllocationListener, Shrink
         if (bytes <= 0) {
             return;
         }
-        // A-MEM-02: unreserve MUST NOT throw. It is invoked from the native JNI allocation callback;
-        // a propagated exception there makes the C++ layer re-accumulate cross-thread unreserve debt,
-        // which under repeated failure grows unbounded and self-locks memory accounting (native OOM).
-        // The memory has already been physically freed, so accounting is strictly best-effort: on any
-        // error we record the drift and continue rather than propagate to the JNI caller.
+        long released = decrementLocal(bytes);
+        if (released == 0) return;
         try {
-            long released = decrementLocal(bytes);
-            if (released > 0) {
-                localBudgetUsed.addAndGet(-released);
-                try {
-                    arbitrator.releaseReservation(released);
-                } finally {
-                    if (nodePool != null) {
-                        nodePool.free(released);
-                    }
-                }
+            try {
+                arbitrator.releaseReservation(released);
+            } finally {
+                if (nodePool != null) nodePool.free(released);
             }
-        } catch (RuntimeException e) {
-            LOG.warn("event=native_unreserve_drift bytes={} error={} "
-                    + "note=accounting_drift_not_propagated_to_jni", bytes, e.toString());
+        } catch (RuntimeException failure) {
+            // Returning physical memory must not trigger an unbounded JNI retry.
+            // Fence replacement until the original ledger can be reconciled.
+            releaseUnconfirmed = true;
+            LOG.error("event=native_unreserve_drift bytes={} shutdown_blocked=true", released, failure);
+        } finally {
+            localBudgetUsed.addAndGet(-released);
         }
+    }
+
+    @Override
+    public long sealAndGetOutstandingBytes() {
+        sealed = true;
+        long outstanding = localBudgetUsed.get();
+        if (releaseUnconfirmed) {
+            throw new IllegalStateException("Native allocation owner has an unconfirmed release");
+        }
+        return outstanding;
     }
 
     // --- ShrinkableMemoryConsumer implementation ---

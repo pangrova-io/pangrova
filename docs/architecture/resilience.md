@@ -29,23 +29,12 @@ sidebar_label: "Resilience"
 
 ### 2.1 Error Classification
 
-`PangrovaErrorCode` values use the string format `CATEGORY-NNNN` (for example
-`PARSER-0001`, `RESOURCE-0001`, `NATIVE-0001`). `ErrorClassifier` maps the prefix
-before the first hyphen to an `ErrorCategory`; unknown prefixes default to
-`INTERNAL_ERROR`.
-
-| Prefixes | ErrorCategory | Retryable | Max retries |
-|---|---|---|---|
-| `USER`, `VALIDATION`, `TENANT` | `USER_ERROR` | No | 0 |
-| `RESOURCE`, `MEMORY` | `RESOURCE_ERROR` | Yes | 1 |
-| `INTERNAL`, `CONFIG`, unknown | `INTERNAL_ERROR` | No | 0 |
-| `EXTERNAL`, `METADATA`, `NATIVE` | `EXTERNAL_ERROR` | Yes | 3 |
-| `EXCHANGE`, `FLIGHT`, `TRANSPORT` | `EXCHANGE_ERROR` | Yes | 3 |
-| `TIMEOUT` | `TIMEOUT` | Yes | 2 |
-
-Prefixes outside this map (for example `PARSER`, `PLANNER`, `SECURITY`, `AI`) are
-currently classified as `INTERNAL_ERROR`. That is the current `ErrorClassifier`
-behavior, not a claim that every prefix is semantically ideal.
+`PangrovaErrorCode` values use descriptive string codes in the form `CATEGORY-NNNN`.
+The prefix names the owning subsystem (`PARSER`, `PLANNER`, `SECURITY`, `RESOURCE`,
+`NATIVE`, `METADATA`, `EXCHANGE`, `TIMEOUT`, and so on). Retry eligibility is decided by
+the execution path that owns the operation, not by a shared error-classifier object.
+The former process-local classifier and retry-policy prototypes were retired because
+they had no production caller.
 
 ### 2.2 Error-Code Definition
 
@@ -62,7 +51,7 @@ METADATA_TABLE_NOT_FOUND("METADATA-0008", "Table not found"),
 
 `getCode()` returns the string code and `getDescription()` returns the description.
 There is no numeric code field and no `isRetryable()` method on the enum;
-retryability is derived by `ErrorClassifier` from the category prefix.
+retry decisions belong to each execution path.
 
 ### 2.3 Exception Class Hierarchy
 
@@ -105,8 +94,8 @@ Current implementation is not a hundreds-bucket mapper:
   `message`, `retryable`, `failed_component`, and `failed_partition_ids`.
 - `TaskCompletionMonitor` surfaces the code, class, and message to query failure
   handling.
-- `ErrorClassifier` classifies Java `PangrovaErrorCode` prefixes only; it does not
-  map native integer buckets.
+- Native error mapping is driven by the canonical `ExecutionError` fields, not by a
+  Java prefix classifier.
 
 ### 3.4 HTTP Status Mapping
 
@@ -158,76 +147,18 @@ mapping, not a second error-code taxonomy.
 
 ### 4.2 Circuit Breaker Implementation
 
-```java
-/**
- * Circuit breaker
- */
-public class CircuitBreaker {
-
-    private final String name;
-    private final CircuitBreakerConfig config;
-    private final AtomicReference<State> state = new AtomicReference<>(State.CLOSED);
-    private final SlidingWindowCounter failureCounter;
-
-    public enum State { CLOSED, OPEN, HALF_OPEN }
-
-    public <T> T execute(Supplier<T> operation) {
-        if (!allowRequest()) {
-            throw new CircuitBreakerOpenException(name, getTimeUntilRetry());
-        }
-
-        try {
-            T result = operation.get();
-            onSuccess();
-            return result;
-        } catch (Exception e) {
-            onFailure(e);
-            throw e;
-        }
-    }
-
-    private void onSuccess() {
-        if (state.get() == State.HALF_OPEN) {
-            if (state.compareAndSet(State.HALF_OPEN, State.CLOSED)) {
-                failureCounter.reset();
-            }
-        }
-        failureCounter.recordSuccess();
-    }
-
-    private void onFailure(Exception e) {
-        failureCounter.recordFailure();
-
-        if (state.get() == State.HALF_OPEN) {
-            state.compareAndSet(State.HALF_OPEN, State.OPEN);
-            return;
-        }
-
-        //
-        if (state.get() == State.CLOSED) {
-            if (failureCounter.getTotalCalls() < config.getMinimumNumberOfCalls()) {
-                return; // Not enough samples to evaluate failure rate
-            }
-            double failureRate = failureCounter.getFailureRate();
-            if (failureRate >= config.getFailureRateThreshold()) {
-                state.compareAndSet(State.CLOSED, State.OPEN);
-            }
-        }
-    }
-}
-```
+The production breaker is `ResilienceRegistry`, which implements `CircuitBreakerPolicy` with
+Resilience4j state machines and publishes metrics per worker target. Query admission
+acquires one probe per local submission; the terminal owner settles that probe exactly once.
+Worker dispatch failures and timeouts record failures, while admission rejections and
+explicit cancellation release the probe without a health outcome. A separate process-local
+breaker prototype was retired because it had no production caller.
 
 ### 4.3 Circuit Breaker Configuration
 
-```java
-public class CircuitBreakerConfig {
-    private final double failureRateThreshold = 0.5;      // 50% failure rate triggers trip
-    private final int minimumNumberOfCalls = 10;
-    private final Duration waitDurationInOpenState = Duration.ofSeconds(30);
-    private final int permittedNumberOfCallsInHalfOpenState = 3;
-    private final Duration slidingWindowSize = Duration.ofMinutes(1);
-}
-```
+Service policies load through `ResilienceConfigLoader` into `ResiliencePolicyConfig`
+(thresholds, retry, bulkhead, rate limiter, time limiter). The default Coordinator policy
+uses Resilience4j defaults when no service override is configured.
 
 ---
 
@@ -262,168 +193,73 @@ records an RPC timeout.
 
 ![Degradation Strategy](../../website/static/img/diagrams/generated/resilience-08-75fec7bb63.svg)
 
-### 5.2 Degradation Manager
+### 5.2 Degradation Behavior
 
-```java
-/**
- * Degradation manager
- */
-public class DegradationManager {
-
-    private final AtomicReference<DegradationLevel> currentLevel =
-        new AtomicReference<>(DegradationLevel.NONE);
-
-    public enum DegradationLevel {
-        NONE,           // normal
-        LIGHT,          // light degradation: limit large queries
-        MODERATE,       // moderate degradation: limit concurrency, queue
-        SEVERE,         // severe degradation: read-only, reject writes
-        CRITICAL        // critical degradation: allow system queries only
-    }
-
-    @Scheduled(fixedRate = 5000)
-    public void evaluateDegradation() {
-        SystemHealth health = healthChecker.check();
-
-        //
-        DegradationLevel newLevel;
-        if (health.getAvailableWorkerRatio() < 0.1 || health.getMemoryPressure() > 0.95) {
-            newLevel = DegradationLevel.CRITICAL;
-        } else if (health.getAvailableWorkerRatio() < 0.3) {
-            newLevel = DegradationLevel.SEVERE;
-        } else if (health.getMemoryPressure() > 0.9) {
-            newLevel = DegradationLevel.MODERATE;
-        } else if (health.getAvailableWorkerRatio() < 0.7 ||
-                   health.getMemoryPressure() > 0.7) {
-            newLevel = DegradationLevel.LIGHT;
-        } else {
-            newLevel = DegradationLevel.NONE;
-        }
-
-        DegradationLevel oldLevel = currentLevel.getAndSet(newLevel);
-        if (oldLevel != newLevel) {
-            notifyDegradationChange(oldLevel, newLevel);
-        }
-    }
-
-    public void checkQueryAllowed(QueryRequest request) {
-        DegradationLevel level = currentLevel.get();
-
-        switch (level) {
-            case CRITICAL:
-                if (!request.isSystemQuery()) {
-                    throw new DegradationException("Only system queries allowed");
-                }
-                break;
-            case SEVERE:
-                if (request.isWriteQuery()) {
-                    throw new DegradationException("Write queries not allowed");
-                }
-                break;
-            case MODERATE:
-                if (isLargeQuery(request)) {
-                    throw new DegradationException("Large queries not allowed");
-                }
-                break;
-        }
-    }
-}
-```
+Query admission applies live tenant concurrency and memory limits, shared slot reservation,
+and Worker health eligibility. Saturation in the slot store returns HTTP 429 with
+`TENANT-0001`; a draining Coordinator or an open admission breaker returns HTTP 503 with
+`COORDINATOR-0002`. The process-local degradation-manager prototype was retired because it
+had no production caller; degradation is expressed through those admission and placement
+outcomes.
 
 ---
 
 ## 6. Backpressure Control
 
-```java
-/**
- * Backpressure controller
- */
-public class BackpressureController {
+Backpressure is enforced by the owners of the bounded resources rather than a process-local
+controller:
 
-    private final AtomicInteger pendingRequests = new AtomicInteger(0);
-    private final int maxPendingRequests;
-    private final int highWaterMark;
-    private final int lowWaterMark;
+- SQL admission checks tenant concurrency, memory limits, shared slot reservations and the
+  admission breaker. Slot saturation returns HTTP 429 with `TENANT-0001`; a draining
+  Coordinator or open breaker returns HTTP 503 with `COORDINATOR-0002`.
+- Native result transport blocks the producer until the consumer drains, and task
+  cancellation releases the active result owner. The Worker reports the measured consumer
+  wait in the terminal task report.
+- Shuffle buffers are bounded by `ShuffleBufferStore`; spilling to an unlinked local file is
+  not durable cross-Worker storage, and failed producers abort their streams.
 
-    public BackpressureResult checkBackpressure() {
-        int pending = pendingRequests.get();
-
-        if (pending >= maxPendingRequests) {
-            return BackpressureResult.reject("Too many pending requests");
-        }
-
-        if (pending >= highWaterMark) {
-            return BackpressureResult.slowDown(calculateDelay(pending));
-        }
-
-        return BackpressureResult.proceed();
-    }
-
-    private Duration calculateDelay(int pending) {
-        double ratio = (double)(pending - lowWaterMark) / (highWaterMark - lowWaterMark);
-        long delayMs = (long)(ratio * 1000);
-        return Duration.ofMillis(delayMs);
-    }
-}
-```
-
----
+The former in-memory backpressure-controller prototype was retired because it had no
+production caller.
 
 ## 7. Retry Strategy
 
-### 7.1 Retry Configuration
+### 7.1 Retry Ownership
 
-Retry eligibility comes from `ErrorClassifier` categories, not a hard-coded set of
-enum values:
+<!-- behaviour: query.stage-retry-ownership -->
 
-```java
-ErrorClassifier classifier = new ErrorClassifier();
-ErrorCategory category = classifier.classify(error.getErrorCode());
-boolean retryable = classifier.isRetryable(category)
-        && attempt < classifier.maxRetries(category);
+Retries are bounded by the owner of each operation:
 
-RetryPolicy policy = new RetryPolicy(); // 100 ms -> 10 s, x2, +/-50% jitter
-Duration backoff = policy.getBackoff(attempt);
-```
+- Failed query tasks use `coordinator.worker.max-retry`; the query stage owns the retry
+  budget and the launcher requests a slot through `TaskRetryAdmission`.
+- HTTP client retries use `org.pangrova.common.client.session.RetryPolicy`.
+- Metadata OCC contention uses `RetryingCommitWrapper`.
+- Durable write, CDC, and stage paths resume only from their persisted receipts, journals
+  and checkpoints; an uncertain acknowledgement is resolved from the original authority
+  rather than retried blindly.
 
-`RetryPolicy.shouldRetry(category, attempt, idempotent)` also refuses TIMEOUT retries
-for non-idempotent operations. Max retries by category are defined in
-`ErrorClassifier`: USER/INTERNAL 0, RESOURCE 1, TIMEOUT 2, EXTERNAL/EXCHANGE 3.
+An admitted replacement can recover a lost physical task without failing the
+query. The stage preserves its own retry budget and attempt generation; a late
+or unrelated report cannot take ownership of the replacement attempt. An explicit
+control cancellation does not become a retry merely because a task disappeared.
+
+The former process-local error-classifier and backoff-policy prototypes were retired
+because they were not called by production paths.
+
+### 7.1.1 Process Incarnation Ownership
+
+<!-- behaviour: coordination.process-incarnation-ownership -->
+
+A successor that acquires the lock on the same durable process ledger can prove
+that a known predecessor exited. A missing heartbeat or a different ledger is
+not proof of exit. During graceful shutdown, the owner keeps the lock until its
+execution owners have joined; a failed join does not release it.
 
 ### 7.2 Idempotency Design
 
-```java
-/**
- * Idempotency manager
- */
-public class IdempotencyManager {
-
-    private final IdempotencyStore store;
-    private final Duration keyTtl = Duration.ofHours(24);
-
-    public <T> T executeIdempotent(String idempotencyKey, Supplier<T> operation) {
-        Optional<CachedResult<T>> cached = store.get(idempotencyKey);
-        if (cached.isPresent()) {
-            if (cached.get().isSuccess()) {
-                return cached.get().getResult();
-            } else {
-                throw cached.get().getException();
-            }
-        }
-
-        try {
-            T result = operation.get();
-            store.put(idempotencyKey, CachedResult.success(result), keyTtl);
-            return result;
-        } catch (Exception e) {
-            store.put(idempotencyKey, CachedResult.failure(e), keyTtl);
-            throw e;
-        }
-    }
-}
-```
-
-
+Idempotency is owned by the durable authority for each side effect: query admission and
+slots share an execution anchor, writes use their commit journal and receipts, and CDC uses
+its stream journal and watermark store. A process-local key/TTL cache is not a durability
+mechanism, and the former in-memory idempotency-manager prototype was retired.
 
 ### 7.3 Target Shuffle S3 Recovery Path
 
@@ -466,35 +302,10 @@ map `error_code` values to local guidance; the server does not attach suggestion
 
 ## 9. Error Monitoring and Alerting
 
-```java
-/**
- * Error monitor
- */
-public class ErrorMonitor {
-
-    public void recordError(PangrovaException e) {
-        metrics.counter("pangrova.errors.total")
-            .tag("error_code", e.getErrorCode().name())
-            .tag("retryable", String.valueOf(e.isRetryable()))
-            .increment();
-
-        if (shouldAlert(e)) {
-            alertManager.alert(AlertLevel.ERROR, "High error rate detected",
-                Map.of("errorCode", e.getErrorCode().name()));
-        }
-    }
-
-    private boolean shouldAlert(PangrovaException e) {
-        // Alert immediately on internal errors
-        if (new ErrorClassifier().classify(e.getErrorCode())
-                == ErrorClassifier.ErrorCategory.INTERNAL_ERROR) {
-            return true;
-        }
-        // Check error rate
-        return getErrorRate(e.getErrorCode(), Duration.ofMinutes(5)) > 0.1;
-    }
-}
-```
+Error handling emits structured events with the exact `PangrovaErrorCode`, query
+identity, and failing component. Each execution path records its own retry attempts
+and terminal outcome; there is no shared process-local classifier that converts error
+codes into retry decisions.
 
 ---
 
@@ -558,12 +369,8 @@ This section defines the metrics and tracing integration points for the resilien
 | Metric | Source Component | Description |
 |--------|-----------------|-------------|
 
-| `pangrova.errors.total` | ErrorClassifier | Total errors by category and retryable flag |
-| `pangrova.resilience.retries.total` | RetryPolicy | Total retry attempts |
-| `pangrova.resilience.retries.exhausted` | RetryPolicy | Retries exhausted (final failure) |
 | `pangrova.resilience.circuit_breaker.state` | CircuitBreaker | Current state (CLOSED/OPEN/HALF_OPEN) |
 | `pangrova.resilience.circuit_breaker.trips` | CircuitBreaker | Circuit breaker trip count |
-| `pangrova.resilience.degradation.active` | DegradationManager | Active degradation count |
 
 ### 11.2 Tracing Spans
 
@@ -574,338 +381,12 @@ Resilience operations annotate existing spans with error and retry attributes:
 
 ### 11.3 Log Events
 
-- Error classification events with ErrorCategory and error code (INFO)
-- Retry attempt events with attempt number and backoff delay (INFO)
 - Circuit breaker state transitions (WARN)
-- Degradation activation/deactivation events (WARN)
 
 See [14 §7](./observability.md) for structured logging format.
 
 
 
-> **Retry Strategy Cross-Reference**: The retry behavior defined in §7.1 aligns with the error classification in [02 §3.3.5](./query-execution.md). Retryable categories: EXTERNAL_ERROR (max 3 retries), RESOURCE_ERROR (max 1 retry). Non-retryable: INTERNAL_ERROR, USER_ERROR. The `INTERNAL_ERROR` category is never retried because it indicates a bug in the engine — retrying would produce the same failure.
-
-
-> **Circuit Breaker Clarification (§7.2)**: In HALF_OPEN state, the breaker allows up to `half-open-max-calls` (default: 3) probe requests. The breaker transitions to CLOSED only after ALL probe requests succeed. If any probe fails, it transitions back to OPEN. The code example showing single-success closure is simplified — the actual implementation tracks a success counter.
-
-
-> **OPEN→HALF_OPEN Transition**: After entering OPEN state, a timer (`open-state-duration`, default: 60s) schedules the transition to HALF_OPEN. Implementation uses `ScheduledExecutorService.schedule()`. During OPEN state, all requests are immediately rejected with `CIRCUIT_OPEN` error code.
-
-
-> **Exception Propagation (§3.1)**: Native layer exceptions are propagated via JNI as `NativeExecutionException` (see [03 §5.5](./native-execution.md)). The Java TaskRunner catches this exception, extracts the Velox error code, maps it to an Pangrova `ErrorCategory` using the mapping table in §7.3, and reports it via `TaskStatusReport`. The error code mapping is: `kOutOfMemory` → RESOURCE_ERROR, `kIOError` → EXTERNAL_ERROR, `kInvalidArgument` → USER_ERROR, all others → INTERNAL_ERROR.
-
----
-
-
-
-## 12. Stage and task retry
-
-A live query owns a DAG and its task-terminal registrations. Each registered task is
-bound to its Stage instance and attempt generation. The authenticated report receiver
-first validates the issued request and Worker identity. A report may arrive before
-the dispatch response reaches the Coordinator. The DAG buffers the first terminal
-fact and replays it once after the whole cohort is known. Duplicate reports preserve
-the original outcome. Retirement closes admission and clears pending and delivered
-registrations. Listeners run outside the registry and Stage accounting locks.
-
-`Stage` owns the attempt generation and retry budget. Once its task cohort reaches
-FAILED, `RetryStageHandler` classifies the error and applies its Resilience4j
-limit to the Stage's own policy. A retryable source stage can restart as a whole
-while downstream stages remain planned. A Worker-loss replacement for a single
-exchange-free task inherits that logical task's retry budget. A dispatch failure
-refunds an unused reservation and replays the original terminal report if it
-arrived during the swap. A successful retry binds the selected Worker incarnation
-and the new control/input seals before transport entry. An ambiguous transport
-failure keeps the issued identity and cancels it on that Worker until real drain.
-
-The client-facing OUTPUT endpoint pins the issued attempt when the Coordinator
-hands it to the result sink. Once published, a live Flight reader cannot switch
-to a different attempt. Existing DML commit fragments also pin write attempts.
-Each admitted downstream consumer pins its producer generation before binding
-exchange records, including the interval before the consumer starts scheduling.
-DAG terminal signals drive logical query completion. Physical attempts remain
-tracked for drain; a replaced failed task cannot fail a recovered query. A
-non-DAG query still uses the task tracker for completion. Query cancellation
-resolves pending DAG observers before waiting for physical cleanup. Cancellation
-and unclassified stage errors preserve failure.
-
-Query cancellation, stage dispatch and speculative attempts share a Coordinator
-queue for exact-attempt seals. The task timeout sweep retries the queue even
-when its timeout set is empty. An independently received and validated exit
-receipt retires the corresponding retry after request compaction.
-
-Execution deadlines do not expire terminal delivery. After an execution task physically
-drains, the Worker retains its first compact receipt for the terminal ACK retention
-window (525 seconds, measured monotonically), and at least until its execution deadline.
-Seal and callback replay must agree on the exact exit and error classification. Replays
-do not extend retention or grant execution rights. If the bounded admission registry
-is full, it refuses new admissions rather than evicting an unexpired receipt.
-
-An OUTPUT task can report FINISHED before its result memory is released.
-If its query has retired, the Coordinator may already hold the actual Native
-release receipt from a concurrent seal. For that exact read-result attempt,
-the control response `RETIRED_RESULT_NOTICE` lets the Worker stop resending
-the older undrained notification. The subsequent physical-release report still
-requires its own matching `CONTINUE`. The control response performs no output
-publication, write commit, or query state transition.
-
-A replacement consumer would need to reacquire read authority for its exact
-published partitions. Direct tickets and external read grants are bound to the
-original request. Current providers do not advertise consumer replay for a new
-attempt. Both task replacement and whole-stage retry decline affected consumers.
-Moving a single producer also requires replacing its downstream placement record
-and producer authority. These requests fail admission before a second dispatch.
-The current runtime does not cascade retries into previously finished producers.
-
-## 13. Lineage-Based Recovery Mode (OPT-017)
-
-> Implementation status (2026-11-02): the previously unassembled FteStageHandler (retired) /
-> FteAwareTaskFaultHandler (retired) and their in-place upstream recomputation helper have been
-> retired. They did not provide a production recovery path and could report success
-> after the state machine rejected reopening FINISHED output. The active DAG chain uses
-> `RetryStageHandler`; its bounded failed-stage retry is not proof of upstream output
-> regeneration. The lineage/RECOMPUTE design below remains a proposal requiring a new
-> exchange generation, explicit committed-attempt selection and verified resource drain.
-> Do not enable or advertise it from the presence of policy/scheduler model classes.
-
-This section adds a `RECOMPUTE` shuffle recovery mode that skips S3 persistence and relies on re-executing upstream stages on failure. For short queries (< 30s), recomputation is cheaper than S3 upload overhead.
-
-### 13.1 Architecture
-
-![Shuffle Recovery Mode Selection](../../website/static/img/diagrams/generated/resilience-16-050798a329.svg)
-
-**Problem**: All queries pay S3 upload overhead regardless of duration. For a 5-second query, async S3 write adds unnecessary I/O and latency. Without `MEMORY_AND_REMOTE`, there is no recovery for lost shuffle data other than query failure.
-
-### 13.2 Pseudocode
-
-**Recovery Mode Selection**:
-
-```pseudocode
-class ShuffleRecoverySelector:
-    recomputeThreshold = 30s
-    costRatio = 2.0
-
-    function selectMode(query: QueryPlan):
-        if query.estimatedDuration() < recomputeThreshold:
-            return RECOMPUTE
-        if query.estimatedShuffleBytes() > 1GB:
-            return MEMORY_AND_REMOTE
-
-        recomputeCost = sum(query.stages.map(s => s.estimatedDuration))
-        persistCost = query.estimatedShuffleBytes() / S3_WRITE_THROUGHPUT
-        if recomputeCost < persistCost * costRatio:
-            return RECOMPUTE
-        return MEMORY_AND_REMOTE
-```
-
-**Lineage Tracking**:
-
-```pseudocode
-class StageLineageTracker:
-    lineageGraph: Map<StageId, List<StageId>>
-
-    function recordLineage(stage: Stage):
-        lineageGraph.put(stage.stageId, stage.inputStages.map(s => s.stageId))
-
-    function getRecomputeChain(failedStage: StageId):
-        chain = []
-        queue = [failedStage]
-        while queue.nonEmpty:
-            current = queue.removeFirst()
-            if NOT hasValidOutput(current):
-                chain.append(current)
-                queue.addAll(lineageGraph.get(current))
-        return chain.reversed()  // parents first
-```
-
-### 13.3 Trade-offs
-
-| Aspect | External persistence strategy | Recompute strategy (design comparison) |
-|--------|------------------------------|---------------------|
-| Performance | Durable external exchange incurs storage and transport costs | Recompute can avoid external persistence but adds recovery work; no latency reduction is established |
-| Reliability | Durable S3 recovery | RECOMPUTE trades durability for speed; acceptable for short queries |
-| Complexity | Single recovery mode | Medium — mode selection, lineage tracking, stage re-execution |
-| Cost | S3 PUT costs for all shuffle data | Reduced S3 costs for short queries |
-
-### 13.4 Migration Path
-
-| Phase | Scope | Description |
-|-------|-------|-------------|
-| 1 | Lineage Tracking | Coordinator records stage dependency graph. No behavior change. |
-| 2 | RECOMPUTE Mode | Implement `RECOMPUTE` shuffle mode. Short queries auto-select. |
-| 3 | Cost-Based Selection | Cost-based mode selection using CBO estimates. |
-
-> **Cross-reference**: RECOMPUTE mode depends on Stage-Level Retry (§12 OPT-012) for stage re-execution. The lineage graph leverages the existing `StageScheduler` dependency tracking. Shuffle persistence modes are defined in [02 §6](./query-execution.md).
-
-
----
-
-
-
-## 14. Operator-Level Checkpoint (OPT-023)
-
-This section designs operator-level checkpointing for the two most expensive operators (HashBuild and Sort), enabling long-running queries to resume from the last checkpoint instead of re-executing the entire stage.
-
-### 14.1 Architecture
-
-![Operator-Level Checkpoint](../../website/static/img/diagrams/generated/resilience-19-56a488ac1b.svg)
-
-**Problem**: Query checkpoint (§7) captures stage/task state but not operator internal state (hash tables, sort buffers). On failure, the entire stage re-executes from scratch. For a 2-hour ETL query building a 50GB hash table, failure at 1h50m requires rebuilding the hash table from zero.
-
-### 14.2 Pseudocode
-
-**Checkpoint Interface**:
-
-```pseudocode
-interface CheckpointableOperator:
-    function checkpoint(writer: CheckpointWriter): CheckpointHandle
-    function restore(reader: CheckpointReader): void
-    function estimateCheckpointSize(): long
-
-class CheckpointWriter:
-    target: NVMeSSD
-    function writeBuffer(data: bytes): offset
-    function writeMetadata(meta: OperatorCheckpointMeta): void
-```
-
-**HashBuild Checkpoint**:
-
-```pseudocode
-class HashBuildCheckpoint implements CheckpointableOperator:
-    function checkpoint(writer: CheckpointWriter):
-        meta = OperatorCheckpointMeta(
-            operatorType = HASH_BUILD,
-            rowCount = hashTable.rowCount,
-            bucketCount = hashTable.bucketCount,
-            buildComplete = hashTable.isComplete)
-        for partition in hashTable.partitions:
-            writer.writeBuffer(ArrowIPC.serialize(partition.data))
-        writer.writeMetadata(meta)
-
-    function restore(reader: CheckpointReader):
-        meta = reader.readMetadata()
-        hashTable = HashTable(meta.bucketCount)
-        for partition in reader.readBuffers():
-            hashTable.insertBatch(ArrowIPC.deserialize(partition))
-        hashTable.isComplete = meta.buildComplete
-```
-
-**Checkpoint Trigger Policy**:
-
-```pseudocode
-class CheckpointTriggerPolicy:
-    minOperatorSize = 1GB
-    minQueryDuration = 600s     // 10 min
-    checkpointInterval = 300s   // 5 min
-    maxCheckpointSize = 10GB
-
-    function shouldCheckpoint(operator: Operator, query: Query):
-        if query.runningDuration < minQueryDuration: return false
-        if operator.estimateCheckpointSize() < minOperatorSize: return false
-        if operator.estimateCheckpointSize() > maxCheckpointSize: return false
-        if timeSinceLastCheckpoint(operator) < checkpointInterval: return false
-        return true
-```
-
-### 14.3 Trade-offs
-
-| Aspect | Current (No Operator Checkpoint) | With Operator Checkpoint |
-|--------|----------------------------------|--------------------------|
-| Recovery time | Full stage re-execution (hours for large stages) | Resume from last checkpoint; recovery = time since checkpoint |
-| Complexity | Simple — no operator state persistence | HIGH — deep Velox operator internals; serialization of hash tables |
-| Risk | None | Medium — checkpoint consistency; NVMe SSD space consumption |
-| Write overhead | None | ~0.2–1s per 1GB checkpoint to NVMe SSD |
-| Applicability | N/A | Narrow — only benefits queries > 10 min with operators > 1GB state |
-
-### 14.4 Migration Path
-
-| Phase | Scope | Description |
-|-------|-------|-------------|
-| 1 | Checkpoint Interface | Proposed `CheckpointableOperator` interface; no implementation. |
-| 2 | HashBuild Checkpoint | Implement checkpoint/restore for HashBuild. Test with synthetic long-running queries. |
-| 3 | Sort Checkpoint | Implement checkpoint/restore for Sort (external sort with spill files). |
-| 4 | Automatic Trigger | Proposed `CheckpointTriggerPolicy` for long-running queries. |
-
-> **Cross-reference**: Operator checkpoint depends on Stage-Level Retry (§12 OPT-012) for stage re-execution coordination. Spill infrastructure (§6, [06 §6](./resource-management.md)) provides the NVMe SSD write path. This is a forward-looking capability — no mainstream batch engine supports operator-level checkpointing (Flink supports it for streaming only).
-
----
-
-## 15. Durable process incarnation ownership
-
-`ProcessIncarnationStore` supplies a local physical-exit proof for services that
-retain task admission in memory. A persistent directory holds an opaque domain
-UUID and a checksum-chained incarnation ledger. Startup takes an exclusive file
-lock, validates every complete ledger record, and forces the new incarnation to
-disk before exposing its identity. Only a successor holding that same lock can
-recognize recorded predecessor incarnations as retired. A different directory,
-unknown incarnation, expired lease, or missing heartbeat does not establish exit.
-
-The lock is held until the owning service actually joins all physical execution
-owners, or the JVM terminates. `closeAfterDrain` deliberately requires the real
-join callback rather than implementing generic `AutoCloseable`. Failed joins
-retain the lock. Beginning shutdown permanently closes admission of new named
-authorities, even if the join fails; an authority cannot be recreated under the
-same incarnation after losing its in-memory admission state. Drain callbacks can
-still inspect the identity and retired incarnations.
-
-Use a persistent local filesystem supporting exclusive file locks. Keep each
-process domain in its own directory; never copy, replace, or delete that directory
-while it is serving execution ownership. Java documents that file locks are held
-on behalf of the JVM and released on channel closure or JVM termination, so an
-application-level join must precede explicit release. See the
-[JDK 17 FileLock contract](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/nio/channels/FileLock.html).
-The append-before-admission ordering follows the same durability principle as
-[PostgreSQL write-ahead logging](https://www.postgresql.org/docs/16/wal-intro.html).
-These primitives provide proof only when the service binds requests to the exact
-identity and enforces admission and shutdown ownership; they do not by themselves
-complete Worker or Coordinator recovery wiring.
-
-Local checks cover a killed independent JVM, successful and failed joins,
-concurrent shutdown, rejection of late/recreated authorities, unknown identities,
-a torn unpublished startup tail, and corruption of a complete ledger record.
-
-## Appendix: Distributed Correctness PR Checklist
-
-CI enforces this checklist when PRs modify `pangrova-coordination/pangrova-coordination-control/`, `pangrova-worker/`, `pangrova-shuffle/`, or `pangrova-metadata/`.
-
-### 1. Network Partition Behavior
-
-What happens if a network partition occurs? Consider: Coordinator↔Worker, Worker↔Metadata, Worker↔Worker (shuffle). Every operation must have a defined timeout + error code + retry safety statement.
-
-### 2. Dual-Leader Safety
-
-Can concurrent execution on multiple coordinators (split-brain) cause data corruption? All metadata writes must use fencing tokens (monotonic epoch). Stale coordinators must be rejected with `FENCED_OUT`.
-
-Execution ownership uses a globally unique PostgreSQL sequence token, and each replacement of the same execution ID must receive a strictly greater token. `CACHE 1000` allowed pooled backends to return reserved ranges out of order. Migration V78 drains anchor transactions, locks the sequence, and restarts it above both its reserved high watermark and every live anchor, with `CACHE 1 NO CYCLE`. Existing pooled sessions retain their identity and sequence permissions; the transactional storage rewrite discards their unused cached values. Exhaustion aborts the migration instead of wrapping or reusing tokens. PostgreSQL 16 also rewrites storage for a CACHE change; the explicit RESTART establishes the upgrade floor rather than assuming cache settings alone establish it. See [PostgreSQL sequence caching](https://www.postgresql.org/docs/16/sql-createsequence.html) and [the PostgreSQL 16 implementation](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/commands/sequence.c).
-
-Acquiring an execution ID also takes a transaction-scoped advisory lock before inspecting its row or allocating a token. This serializes absent-row acquisition across release and reuse of that ID; row locks alone cannot prevent a delayed low-token INSERT after a newer owner has acquired and released the same ID. Different IDs remain independent apart from harmless hash collisions. The rollout must replace old Coordinator binaries before relying on this absent-row guarantee; the database migration cannot add the advisory-lock protocol to older code. Batch recovery continues to lock existing rows before issuing replacement tokens.
-
-Query execution anchors are renewed in a batch for one exact Coordinator incarnation. Local admission and release may run concurrently, but the bulk renewal holds an exclusive boundary against those cache mutations. A changed batch row count alone is not evidence of lost ownership: the Coordinator checks each locally retained anchor's current fenced token before demoting. A genuinely missing or replaced token still fails closed.
-
-### 3. Crash Recovery
-
-If any node crashes mid-operation, does the system recover to a consistent state? Task state must be persisted to WAL before dispatch. Workers deduplicate by task ID + attempt number. Orphaned files cleaned by background GC.
-
-QueryManager owns failure publication and physical cleanup. QueryDispatcher propagates
-execution failures while retaining the metadata admission needed to record FAILED.
-In particular, once an asynchronous write submission has returned, early dispatcher
-cleanup can claim the drained execution scope and permanently close that admission;
-the original exception then exists only in the background Future while clients keep
-seeing RUNNING. The manager records the failure before its existing terminal cleanup
-path seals issuance, cancels outstanding tasks, verifies exact drain receipts, and
-releases ownership. Typed Pangrova errors retain their stable code in asynchronous
-query status, including authorization failures after a Native commit.
-
-The lifecycle review also checked [Trino's failure transition](https://github.com/trinodb/trino/blob/master/core/trino-main/src/main/java/io/trino/execution/QueryStateMachine.java):
-it retains the original failure before notifying state listeners and protects failure
-publication from cleanup exceptions. Pangrova additionally requires its metadata
-admission to remain open until the terminal transition; its physical cleanup order
-must respect that local invariant rather than copying another engine's call order.
-
-### 4. Slow-Node Tolerance
-
-Can a slow node block the entire operation indefinitely? Worker heartbeat timeout (default 60s) prevents false positives. Circuit breaker on metadata store after 5 consecutive slow responses.
-
-### CI Enforcement
-
-The `distributed-checklist` CI job detects critical module changes, verifies the PR body contains a "Distributed Correctness" section with at least one checked item and explanation.
+> **Retry Strategy Cross-Reference**: Retry budgets are owned by the query stage,
+> the HTTP client, and durable commit/receipt paths as described in §7.1. There is no
+> shared error-category retry table.

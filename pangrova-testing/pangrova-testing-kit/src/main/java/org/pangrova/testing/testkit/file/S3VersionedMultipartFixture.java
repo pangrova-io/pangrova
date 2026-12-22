@@ -5,10 +5,9 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
+import org.pangrova.testing.testkit.security.TestJvmTrustStore;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.TrustManagerFactory;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
@@ -27,6 +26,8 @@ import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedOutputStream;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
 
 /**
  * Isolated, file-backed S3 protocol fixture for actual SDK clients and original multipart receipts.
@@ -83,12 +84,24 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     /** Actual trusted local HTTPS origin. */
     public String endpoint() { return "https://localhost:" + server.getAddress().getPort(); }
 
+    /** Copy the actual fixture public CA for an isolated process using the official Native trust verifier. */
+    public void copyTrustAnchor(Path destination) throws IOException {
+        Files.copy(ca.root(), destination);
+    }
+
     /** Test CA trust only; callers create and own their official SDK clients. */
     public TrustManager[] trustManagers() { return managers.getTrustManagers().clone(); }
 
     /** Isolated JKS store for a test owning the actual provider factory. */
     public void writeTrustStore(Path destination, char[] password) throws Exception {
         TestHttpsEndpoint.writeTrustStore(destination, ca.root(), password);
+    }
+
+    /** Configures only this fixture's CA for the duration of an isolated test or dedicated JVM. */
+    public TestJvmTrustStore trustInIsolatedJvm() throws Exception {
+        Path trust = storage.resolve("provider-client.jks");
+        writeTrustStore(trust, "test-fixture".toCharArray());
+        return TestJvmTrustStore.install(trust, "test-fixture");
     }
 
     /** Ordinary SDK request observations, independent of the protocol method counters. */
@@ -201,6 +214,7 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
                 case "head" -> head(exchange, key, query);
                 case "range" -> range(exchange, key, query);
                 case "abort" -> abort(exchange, key, query);
+                case "delete-version" -> deleteVersion(exchange, key, query);
                 case "probe" -> probe(exchange, key, query);
                 default -> throw new IOException("Unexpected fixture operation");
             }
@@ -235,7 +249,8 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         negotiated.add(headers.getFirst("x-amz-checksum-algorithm") + "/"
                 + headers.getFirst("x-amz-checksum-type"));
         String id = nextId(FIRST_UPLOAD, ++uploadSequence);
-        uploads.put(id, new Upload(key, policy(exchange), new TreeMap<>()));
+        uploads.put(id, new Upload(key, policy(exchange), new TreeMap<>(),
+                "CRC32".equals(headers.getFirst("x-amz-checksum-algorithm"))));
         xml(exchange, 200, "<InitiateMultipartUploadResult><Bucket>" + bucket + "</Bucket><Key>" + key
                 + "</Key><UploadId>" + id + "</UploadId></InitiateMultipartUploadResult>");
     }
@@ -257,13 +272,12 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
             S3UploadWire.read(exchange, output);
         }
         String etag = "\"part-" + number + "\"";
-        upload.parts().put(number, new Part(data, etag));
+        var encoded = Base64.getEncoder().encodeToString(
+                ByteBuffer.allocate(Integer.BYTES).putInt((int) checksum.getValue()).array());
+        upload.parts().put(number, new Part(data, etag, encoded));
         var headers = exchange.getResponseHeaders();
         headers.set("ETag", etag);
-        if (acknowledgeChecksum) {
-            headers.set("x-amz-checksum-crc32", Base64.getEncoder().encodeToString(
-                    ByteBuffer.allocate(Integer.BYTES).putInt((int) checksum.getValue()).array()));
-        }
+        if (acknowledgeChecksum) headers.set("x-amz-checksum-crc32", encoded);
         exchange.sendResponseHeaders(200, -1);
     }
 
@@ -279,7 +293,12 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         try (var output = Files.newOutputStream(file)) {
             for (var part : upload.parts().entrySet()) {
                 position = request.indexOf("<PartNumber>" + part.getKey() + "</PartNumber>", position + 1);
-                if (position < 0 || !request.contains(part.getValue().etag())) {
+                int start = request.lastIndexOf("<Part>", position);
+                int end = request.indexOf("</Part>", position);
+                if (start < 0 || end < position) throw new IOException("Missing ordered part");
+                var entry = request.substring(start, end);
+                if (!entry.contains(part.getValue().etag()) || upload.crc32() && !entry.contains(
+                        "<ChecksumCRC32>" + part.getValue().crc32() + "</ChecksumCRC32>")) {
                     throw new IOException("Expected the complete ordered originally acknowledged fixture parts");
                 }
                 try (var input = Files.newInputStream(part.getValue().file())) {
@@ -332,7 +351,9 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         String range = exchange.getRequestHeaders().getFirst("Range");
         boolean ordinary = ordinaryCurrentRead(key, query);
         if (range == null) {
-            if (!ordinary) throw new IOException("Fixture requires an exact bounded range");
+            if (!ordinary && value(query, "versionId") == null) {
+                throw new IOException("Fixture requires an exact version or enabled ordinary read");
+            }
             exchange.sendResponseHeaders(200, object.size());
             stream(exchange, object, 0, object.size());
             return;
@@ -373,6 +394,20 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     private Stored object(String key, String query) {
         String version = value(query, "versionId");
         return version == null ? current.get(key) : revisions.get(new Revision(key, version));
+    }
+
+    private void deleteVersion(HttpExchange exchange, String key, String query) throws IOException {
+        String version = value(query, "versionId");
+        calls.add("delete-version:" + version);
+        if (!owner.equals(exchange.getRequestHeaders().getFirst("x-amz-expected-bucket-owner"))
+                || !key.startsWith("managed/publications/") || version == null || version.isBlank()) {
+            xml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+            return;
+        }
+        var removed = revisions.remove(new Revision(key, version));
+        if (removed != null) current.remove(key, removed);
+        exchange.getResponseHeaders().set("x-amz-version-id", version);
+        exchange.sendResponseHeaders(204, -1);
     }
 
     private void abort(HttpExchange exchange, String key, String query) throws IOException {
@@ -424,7 +459,7 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         return switch (method) {
             case "HEAD" -> "head";
             case "PUT" -> value(query, "partNumber") == null ? "put" : "part";
-            case "DELETE" -> "abort";
+            case "DELETE" -> value(query, "versionId") == null ? "abort" : "delete-version";
             case "POST" -> query.startsWith("uploads") ? "initiate" : "complete";
             case "GET" -> value(query, "uploadId") == null ? "range" : "probe";
             default -> "";
@@ -446,9 +481,9 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
 
     private record Encryption(String algorithm, String key) {}
 
-    private record Part(Path file, String etag) {}
+    private record Part(Path file, String etag, String crc32) {}
 
-    private record Upload(String key, Encryption policy, Map<Integer, Part> parts) {}
+    private record Upload(String key, Encryption policy, Map<Integer, Part> parts, boolean crc32) {}
 
     private record Revision(String key, String version) {}
 

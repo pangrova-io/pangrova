@@ -38,6 +38,20 @@ class JdbcTableControlStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void registryPageOrdersByStableUuidAcrossSignedBoundary() {
+        var first = managed("z").toBuilder().tableId(UUID.fromString("7fffffff-ffff-ffff-ffff-ffffffffffff")).build();
+        var next = managed("a").toBuilder().tableId(UUID.fromString("80000000-0000-0000-0000-000000000000")).build();
+        store.save(next);
+        store.save(first);
+        assertThat(store.listAfter(Optional.empty(), 1)).extracting(TableControlRecord::tableId)
+                .containsExactly(first.tableId());
+        assertThat(store.listAfter(Optional.of(first.tableId()), 1)).extracting(TableControlRecord::tableId)
+                .containsExactly(next.tableId());
+        assertThat(store.listAfter(Optional.of(next.tableId()), 1)).isEmpty();
+        assertThatThrownBy(() -> store.listAfter(Optional.empty(), 0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void observationHistoryFollowsAcceptedRevisionsDespiteClockRollbackOrTies() {
         var record = managed("orders");
         var first = new TableVersionObservation(record.tableId(), "v1", null, "SYNC", NOW);
@@ -55,6 +69,35 @@ class JdbcTableControlStoreTest extends ContainerTestBase {
         assertThat(store.listVersionObservations(record.tableId(), -1)).isEmpty();
         assertThat(store.listVersionObservations(UUID.randomUUID(), 10)).isEmpty();
         assertThat(store.findById(record.tableId()).orElseThrow().versionToken()).isEqualTo("v3");
+    }
+
+    @Test
+    void staleWriterCannotLowerTheCatalogRevisionWithinOneIncarnation() {
+        var current = managed("monotonic").toBuilder()
+                .catalogIncarnationId("inc-1").catalogRevision(3L).build();
+        store.save(current);
+        // A slower reconciler read revision 1 and tries to bind revision 2 afterwards.
+        var stale = current.toBuilder().catalogRevision(2L)
+                .metadataRevision(current.metadataRevision() + 1).build();
+        assertThatThrownBy(() -> store.save(stale))
+                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
+
+        var reloaded = store.findById(current.tableId()).orElseThrow();
+        assertThat(reloaded.catalogRevision()).isEqualTo(3L);
+        assertThat(reloaded.metadataRevision()).isEqualTo(current.metadataRevision());
+    }
+
+    @Test
+    void registrationNamespaceSurvivesRestartAndCannotBeReboundByNewerRevision() {
+        var record = managed("images").toBuilder().observationTenant("team_a").build();
+        store.save(record);
+        var reopened = new JdbcTableControlStore(dataSource);
+        var current = reopened.findById(record.tableId()).orElseThrow();
+        assertThat(current.observationTenant()).isEqualTo("team_a");
+        var rebound = current.toBuilder().observationTenant("team_b")
+                .metadataRevision(current.metadataRevision() + 1).build();
+        assertThatThrownBy(() -> reopened.save(rebound)).hasMessageContaining("Stale");
+        assertThat(store.findById(record.tableId()).orElseThrow().observationTenant()).isEqualTo("team_a");
     }
 
     @Test
@@ -122,6 +165,45 @@ class JdbcTableControlStoreTest extends ContainerTestBase {
         }
         assertThat(store.findById(owner.tableId())).contains(owner);
         assertThat(store.matchesCurrentReadOwner(owner)).isFalse();
+    }
+
+    @Test
+    void externalAndPhysicalNamesAreMutuallyExclusiveAcrossStoreReopens() throws SQLException {
+        var owner = readOwner();
+        var newcomer = managed("events").toBuilder().catalogIncarnationId(owner.catalogIncarnationId())
+                .catalogRevision(7L).build();
+        try (var connection = dataSource.getConnection(); var sql = connection.createStatement();
+                var external = connection.prepareStatement("""
+                        INSERT INTO external_source_registrations
+                        SELECT name,incarnation_id,'team_a','db',?,?,'oss://bucket/external/table',1,
+                            decode(repeat('00',32),'hex'),decode(repeat('11',32),'hex'),decode('ab','hex'),revision
+                        FROM catalog_definitions WHERE name='cat'
+                        """)) {
+            sql.executeUpdate("""
+                    UPDATE catalog_definitions SET properties='{"external_read_root":"oss://bucket/external"}'
+                    WHERE name='cat'
+                    """);
+            sql.executeUpdate("""
+                    INSERT INTO managed_source_schemas
+                    SELECT name,incarnation_id,'team_a','db' FROM catalog_definitions WHERE name='cat'
+                    """);
+            external.setString(1, "orders");
+            external.setString(2, "prior");
+            assertThatThrownBy(external::executeUpdate).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("conflicting registration");
+            external.setString(1, "events");
+            external.setString(2, "next");
+            assertThat(external.executeUpdate()).isOne();
+            var reopened = new JdbcTableControlStore(dataSource);
+            assertThat(reopened.hasExternalSdkName("cat", "db", "events")).isTrue();
+            assertThatThrownBy(() -> reopened.save(newcomer))
+                    .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
+            assertThat(store.findById(newcomer.tableId())).isEmpty();
+            sql.executeUpdate("DELETE FROM external_source_registrations WHERE registration_id='next'");
+            assertThat(reopened.hasExternalSdkName("cat", "db", "events")).isFalse();
+            store.save(newcomer);
+            assertThat(reopened.find("cat", "db", "events")).contains(newcomer);
+        }
     }
 
     private TableControlRecord readOwner() throws SQLException {

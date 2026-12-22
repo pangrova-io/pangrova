@@ -1,0 +1,64 @@
+syntax = "proto3";
+package pangrova.protocol.v2;
+
+option java_package = "org.pangrova.protocol.v2";
+option java_multiple_files = true;
+
+// Private original official index semantics, independent of Pangrova artifact
+// index types. These values do not confer deployment qualification or authority.
+enum LanceOfficialIndexRowDomain {
+  LANCE_OFFICIAL_INDEX_ROW_DOMAIN_UNSPECIFIED = 0;
+  LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID = 1;
+}
+
+message LanceIvfFlatL2Spec {
+  // Exact original top-level Arrow fixed-size-list F32 width.
+  uint32 dimensions = 1;
+}
+
+enum LanceBm25TokenizerProfile {
+  LANCE_BM25_TOKENIZER_PROFILE_UNSPECIFIED = 0;
+  // Pinned official Lance 15 simple English analyzer at row granularity.
+  // No custom tokenizer, multi-column, phrase, fuzzy or JSON document profile.
+  LANCE_BM25_TOKENIZER_PROFILE_SIMPLE_ENGLISH_15 = 1;
+}
+
+message LanceUtf8Bm25Spec {
+  LanceBm25TokenizerProfile tokenizer_profile = 1;
+}
+
+message LanceOfficialIndexSpec {
+  oneof kind {
+    LanceIvfFlatL2Spec vector = 1;
+    LanceUtf8Bm25Spec text = 2;
+  }
+  LanceOfficialIndexRowDomain row_domain = 3;
+}
+
+message LanceOfficialVectorL2Query {
+  repeated float values = 1;
+  uint32 k = 2;
+}
+
+message LanceOfficialBm25MatchQuery {
+  string text = 1;
+  uint32 limit = 2;
+}
+
+message LanceOfficialIndexQuery {
+  oneof operation {
+    LanceOfficialVectorL2Query vector = 1;
+    LanceOfficialBm25MatchQuery text = 2;
+  }
+}
+
+// Semantics of one independently qualified original retained ReadRel.
+// This enhancement cannot be ignored or replaced by an ordinary scan.
+message LanceOfficialIndexReadIntent {
+  string source_id = 1;
+  optional int32 field_id = 2;
+  string field_name = 3;
+  LanceOfficialIndexSpec spec = 4;
+  LanceOfficialIndexQuery query = 5;
+  repeated string physical_projection = 6;
+}

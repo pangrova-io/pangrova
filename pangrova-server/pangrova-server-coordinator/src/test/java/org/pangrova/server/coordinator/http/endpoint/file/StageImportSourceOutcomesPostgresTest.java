@@ -3,7 +3,7 @@ package org.pangrova.server.coordinator.http.endpoint.file;
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
-import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import jakarta.ws.rs.container.ContainerRequestContext;
@@ -101,6 +101,13 @@ class StageImportSourceOutcomesPostgresTest {
                 assertThat(json).doesNotContain("provider-version", "opaque-tag", "managedBackend",
                         "governedFileUri", "nonce", "credentials", "storage.example");
             }
+            var retirement = JsonMapperFactory.create().createObjectNode()
+                    .put("manifestSha256", "a".repeat(64)).put("sourceSha256", fixture.source.sha256());
+            assertThatThrownBy(() -> resource.retireDisplaced(id, retirement, context(ALICE)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            retirement.put("versionId", "caller-selected");
+            assertThatThrownBy(() -> resource.retireDisplaced(id, retirement, context(ALICE)))
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> resource.describeSources(id, 0, 1, context(BOB)))
                     .isInstanceOf(AccessDeniedException.class);
             fixture.readAllowed.set(false);

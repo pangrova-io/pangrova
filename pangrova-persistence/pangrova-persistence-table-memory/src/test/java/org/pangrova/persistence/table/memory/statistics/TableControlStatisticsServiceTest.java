@@ -165,6 +165,11 @@ class TableControlStatisticsServiceTest {
         delegate.save(record);
         TableControlStore retiring = new TableControlStore() {
             @Override
+            public boolean hasExternalSdkName(String catalog, String schema, String table) {
+                return delegate.hasExternalSdkName(catalog, schema, table);
+            }
+
+            @Override
             public java.util.Optional<TableControlRecord> find(String catalog,
                     String schema, String table) {
                 return delegate.find(catalog, schema, table);
@@ -183,6 +188,11 @@ class TableControlStatisticsServiceTest {
             @Override
             public java.util.List<TableControlRecord> listAll() {
                 return delegate.listAll();
+            }
+
+            @Override
+            public java.util.List<TableControlRecord> listAfter(java.util.Optional<UUID> after, int limit) {
+                return delegate.listAfter(after, limit);
             }
 
             @Override

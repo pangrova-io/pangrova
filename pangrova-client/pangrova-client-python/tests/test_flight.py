@@ -11,7 +11,9 @@ import unittest
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from pangrova import CatalogCollectionLimits, Client, PangrovaError, ProtocolError, QueryError, ResultEndpoint
+from pangrova import (CatalogCollectionLimits, Client, ExtendedColumnDescription, PangrovaError,
+                      ProtocolError, QueryError, ResultEndpoint)
+from pangrova.catalog import ExtendedColumnDescription as CatalogExtendedColumnDescription
 from test_client import CoordinatorFixture, coordinator
 
 
@@ -101,6 +103,20 @@ def streaming_status(fixture, server, failed=False):
 
 
 class FlightTest(unittest.TestCase):
+    def test_retained_exhausted_stream_releases_rpc_and_preserves_arrow_batches(self):
+        with result_server() as server, Client("http://127.0.0.1:1", allow_insecure=True) as client:
+            endpoint = ResultEndpoint("127.0.0.1", server.port, "opaque-ticket", "grpc")
+            stream = client.open_result(endpoint, timeout=5.0)
+            batches = list(stream)
+            self.assertTrue(stream.eof)
+            self.assertIsNone(stream._reader)
+            self.assertIsNone(stream._client)
+            self.assertIsNone(stream._on_close)
+            self.assertEqual(client._streams, set())
+            stream.close()
+            self.assertEqual(list(stream), [])
+        self.assertEqual(pa.Table.from_batches(batches, schema=stream.schema).column(0).to_pylist(), [1, 2, 3])
+
     def test_close_during_pending_flight_admission_cannot_resurrect_reader(self):
         server = DelayedAdmissionFlightFixture()
         client = Client("http://127.0.0.1:1", allow_insecure=True)
@@ -150,6 +166,8 @@ class FlightTest(unittest.TestCase):
                     pending.result(timeout=2)
                 self.assertTrue(server.cancelled.wait(2))
             self.assertFalse(stream.eof)
+            self.assertIsNone(stream._reader)
+            self.assertIsNone(stream._client)
             self.assertEqual(client._streams, set())
             with self.assertRaises(PangrovaError):
                 next(stream)
@@ -389,7 +407,8 @@ class FlightTest(unittest.TestCase):
                 'SHOW PARTITIONS FROM "lake"."raw"."sample_1"': {"partition": ["part"]},
                 'SHOW TABLE CONTROLS FROM "lake"."raw"': {"table_name": ["sample_1"]},
                 'SHOW STREAMS': {"name": ["stream"]},
-                'DESCRIBE STREAM "stream"': {"name": ["stream"]},
+                'DESCRIBE STREAM "stream"': {"stream_name": ["stream"], "target_kind": ["EVENT_TABLE"],
+                                             "event_worker_capacity": ["BACKPRESSURED"]},
                 'SHOW BRANCHES ON "lake"."raw"."sample_1"': {"name": ["main"]},
                 'SHOW TAGS ON "lake"."raw"."sample_1"': {"name": ["stable"]},
             }
@@ -420,7 +439,9 @@ class FlightTest(unittest.TestCase):
                 self.assertEqual(client.list_partitions(table), [{"partition": "part"}])
                 self.assertEqual(client.list_table_controls(ns), [{"table_name": "sample_1"}])
                 self.assertEqual(client.list_streams(), [{"name": "stream"}])
-                self.assertEqual(client.describe_stream("stream"), [{"name": "stream"}])
+                self.assertEqual(client.describe_stream("stream"), [
+                    {"stream_name": "stream", "target_kind": "EVENT_TABLE", "event_worker_capacity": "BACKPRESSURED"}
+                ])
                 self.assertEqual(client.list_branches(table), [{"name": "main"}])
                 self.assertEqual(client.list_tags(table), [{"name": "stable"}])
         self.assertEqual(len(server.tickets), len(expected))
@@ -429,17 +450,22 @@ class FlightTest(unittest.TestCase):
         fixture = CoordinatorFixture()
         with result_server() as server:
             legacy = pa.record_batch({"column_name": ["id", "media"], "data_type": ["BIGINT", "STRUCT"]})
-            extended = pa.record_batch({"column_name": ["id", "media", "reference", "plain"],
-                "data_type": ["BIGINT", "STRUCT", "STRUCT", "STRUCT"],
-                "file_storage": pa.array([None, "MANAGED", "EXTERNAL", None], type=pa.string())})
+            extended = pa.record_batch({"column_name": ["id", "media", "reference", "plain", "label"],
+                "data_type": ["BIGINT", "STRUCT", "STRUCT", "STRUCT", "VARCHAR"],
+                "file_storage": pa.array([None, "MANAGED", "EXTERNAL", None, None], type=pa.string()),
+                "write_default": pa.array(["42", None, None, None, ""], type=pa.string())})
             all_null = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
-                "file_storage": pa.array([None], type=pa.string())})
+                "file_storage": pa.array([None], type=pa.string()),
+                "write_default": pa.array([None], type=pa.string())})
             invalid_mode = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
-                "file_storage": pa.array(["UNKNOWN"], type=pa.string())})
+                "file_storage": pa.array(["UNKNOWN"], type=pa.string()),
+                "write_default": pa.array([None], type=pa.string())})
             invalid_shape = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
-                "file_storage": pa.array(["MANAGED"], type=pa.string())})
+                "file_storage": pa.array(["MANAGED"], type=pa.string()),
+                "write_default": pa.array([None], type=pa.string())})
             invalid_type = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
-                "file_storage": pa.array([None], type=pa.int64())})
+                "file_storage": pa.array([None], type=pa.int64()),
+                "write_default": pa.array([None], type=pa.string())})
             empty_wrong_schema = pa.record_batch({"column_name": pa.array([], type=pa.string()),
                 "data_type": pa.array([], type=pa.string())})
             replies = iter([legacy, extended, all_null, invalid_mode, invalid_shape, invalid_type, empty_wrong_schema])
@@ -471,6 +497,30 @@ class FlightTest(unittest.TestCase):
             # Both invalid schemas and invalid rows fail during streaming,
             # deliberately abandoning their current managed query before EOF.
             self.assertEqual(len(cancelled), 4)
+
+    def test_extended_catalog_description_has_one_public_schema_owner(self):
+        self.assertIs(ExtendedColumnDescription, CatalogExtendedColumnDescription)
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            batch = pa.record_batch({
+                "column_name": ["id", "photo", "source_ref"],
+                "data_type": ["BIGINT", "STRUCT", "STRUCT"],
+                "file_storage": pa.array([None, "MANAGED", "EXTERNAL"], type=pa.string()),
+                "write_default": pa.array(["7", None, None], type=pa.string()),
+            })
+            server.schema, server.batches = batch.schema, [batch]
+            fixture.override = lambda method, path, body: (
+                (200, fixture.receipt(body)) if path == "/v1/query/submit"
+                else (200, streaming_status(fixture, server)))
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                rows = client.describe_table_extended(("lake", "raw"), "images")
+                self.assertEqual(rows, [
+                    {"column_name": "id", "data_type": "BIGINT", "file_storage": None, "write_default": "7"},
+                    {"column_name": "photo", "data_type": "STRUCT", "file_storage": "MANAGED", "write_default": None},
+                    {"column_name": "source_ref", "data_type": "STRUCT", "file_storage": "EXTERNAL",
+                     "write_default": None},
+                ])
+        self.assertEqual(fixture.requests[0][3]["query"], 'DESCRIBE TABLE "lake"."raw"."images" EXTENDED')
 
     def test_catalog_metadata_uses_sql_and_real_flight(self):
         fixture = CoordinatorFixture()

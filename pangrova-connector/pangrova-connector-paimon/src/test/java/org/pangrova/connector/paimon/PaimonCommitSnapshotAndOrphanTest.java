@@ -92,7 +92,7 @@ class PaimonCommitSnapshotAndOrphanTest {
         catalog = CatalogFactory.createCatalog(CatalogContext.create(options));
         catalog.createDatabase(DATABASE, false);
         metadata = new PaimonMetadata(catalog, CATALOG_NAME, new org.pangrova.connector.paimon.PaimonSplitRegistry());
-        pageSinkProvider = new PaimonPageSinkProvider(catalog);
+        pageSinkProvider = new PaimonPageSinkProvider(catalog, warehouse.resolve("io").toString());
     }
 
     /**

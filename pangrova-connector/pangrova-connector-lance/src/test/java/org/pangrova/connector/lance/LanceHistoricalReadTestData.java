@@ -7,6 +7,7 @@ import com.lancedb.lance.schema.ColumnAlteration;
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -20,6 +21,7 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
@@ -193,6 +195,49 @@ final class LanceHistoricalReadTestData {
                 return new SdkPair(before, after, rename);
             }
         }
+    }
+
+    /** Actual Java SDK oracle for normal logical addition, not a pinned Native field allocation proof. */
+    NullablePair sdkNullablePair() throws Exception {
+        var uri = warehouse.resolve("nullable-sdk.lance");
+        var tableId = UUID.randomUUID().toString();
+        try (var allocator = new RootAllocator(64L * 1024 * 1024);
+                var sdk = createSdkDataset(allocator, uri, false)) {
+            var initial = manifests(uri);
+            var before = observe(sdk, uri, tableId, initial.get(0));
+            var base = sdk.getSchema();
+            int lastId = sdk.getLanceSchema().fields().stream().mapToInt(field -> field.getId()).max().orElseThrow();
+            sdk.addColumns(List.of(Field.nullable("quality", new ArrowType.Int(64, true))));
+            var next = manifests(uri).stream().filter(path -> !initial.contains(path)).findFirst().orElseThrow();
+            try (var latest = Dataset.open(allocator, uri.toString(), new ReadOptions.Builder().setVersion(2).build());
+                    var historical = Dataset.open(allocator, uri.toString(), new ReadOptions.Builder().setVersion(1).build())) {
+                var after = observe(latest, uri, tableId, next);
+                var target = latest.getSchema();
+                var added = latest.getLanceSchema().fields().get(2);
+                assertThat(added.getName()).isEqualTo("quality");
+                assertThat(added.getId()).isGreaterThan(lastId);
+                assertThat(historical.getSchema()).isEqualTo(base);
+                assertThat(latest.countRows()).isEqualTo(3);
+                assertRows(historical, "label");
+                assertRows(latest, "label");
+                try (var rows = latest.take(List.of(0L, 1L, 2L), List.of("quality"))) {
+                    assertThat(rows.loadNextBatch()).isTrue();
+                    var root = rows.getVectorSchemaRoot();
+                    assertThat(root.getRowCount()).isEqualTo(3);
+                    assertThat(((BigIntVector) root.getVector("quality")).getNullCount()).isEqualTo(3);
+                    assertThat(rows.loadNextBatch()).isFalse();
+                }
+                // A real SDK schema stream is the logical oracle; we do not assert its digest is the Native fence.
+                return new NullablePair(before, after, added.getId(), schemaObservation(base), schemaObservation(target));
+            }
+        }
+    }
+
+    private static NativeDatasetInputSchema schemaObservation(Schema schema) {
+        var message = schema.serializeAsMessage();
+        byte[] stream = java.util.Arrays.copyOf(message, message.length + 8);
+        java.util.Arrays.fill(stream, message.length, message.length + 4, (byte) 0xff);
+        return new NativeDatasetInputSchema(digest(message), stream);
     }
 
     /** Actual SDK scalar field type/nullability/metadata observations, not a production Native semantic codec. */
@@ -462,6 +507,9 @@ final class LanceHistoricalReadTestData {
     }
 
     record SdkPair(Observed before, Observed after, SourceSchemaEvolutionIntent.RenameColumn rename) { }
+
+    record NullablePair(Observed before, Observed after, int fieldId,
+            NativeDatasetInputSchema base, NativeDatasetInputSchema target) { }
 
     record Authority(JdbcManagedSourceCatalog catalog, JdbcExecutionAnchorStore anchors,
             AtomicReference<ExecutionAnchor> owner) { }

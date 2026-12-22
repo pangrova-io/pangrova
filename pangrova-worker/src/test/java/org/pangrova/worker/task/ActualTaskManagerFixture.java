@@ -48,7 +48,8 @@ public final class ActualTaskManagerFixture implements AutoCloseable {
         this.reports = reports;
         var monitor = Executors.newSingleThreadExecutor(task -> new Thread(task, "actual-jni-task-monitor"));
         context = new TaskManagerContext(reports, executor, memory, transports, monitor);
-        manager = new TaskManager(context, workerId, 0.0, runtime.admissionIncarnation());
+        manager = new TaskManager(context, workerId, runtime.admissionIncarnation(),
+                TaskLifecycleMetrics.disabled());
     }
 
     public TaskManager manager() { return manager; }
@@ -69,7 +70,7 @@ public final class ActualTaskManagerFixture implements AutoCloseable {
         assertThat(manager.transition(info.taskId(), TaskState.INITIALIZING)).isTrue();
         reservation.admitted();
         assertThat(manager.taskAdmissions.knownIdentity(
-                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request))).isTrue();
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request))).isTrue();
         info.beginNativeCreation();
         try {
             info.setExecutorHandle(runtime.createPending(request));

@@ -13,8 +13,11 @@
  */
 package org.pangrova.client.jdbc;
 
+import org.pangrova.client.jdbc.value.JdbcScalarValues;
+import org.pangrova.client.jdbc.value.JdbcTemporalValues;
+
 import org.pangrova.client.jdbc.value.VectorSqlArray;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.exception.TransportException;
 
@@ -62,6 +65,10 @@ public final class PangrovaResultSet implements ResultSet {
     private Map<String, Integer> columnIndexCache;
     private int rowNumber;
     private boolean exhausted;
+    private boolean prefetched;
+    private boolean finished;
+    private boolean transportClosed;
+    private Object[] currentRow;
     private boolean closed;
     private boolean wasNull;
 
@@ -76,19 +83,37 @@ public final class PangrovaResultSet implements ResultSet {
     public boolean next() throws SQLException {
         checkOpen();
         if (exhausted) return false;
-        try {
-            if (cursor.next()) {
-                rowNumber++;
-                return true;
-            }
-            cursor.close();
-            completion.finish();
+        currentRow = null;
+        if (!lookAhead()) {
             exhausted = true;
             return false;
+        }
+        prefetched = false;
+        rowNumber++;
+        return true;
+    }
+
+    private boolean lookAhead() throws SQLException {
+        if (prefetched || finished) return prefetched;
+        try {
+            prefetched = cursor.next();
+            if (!prefetched) {
+                closeTransport();
+                completion.finish();
+                finished = true;
+            }
+            return prefetched;
         } catch (TransportException failure) {
             throw closeAfterFailure(completion.translate(failure));
         } catch (SQLException failure) {
             throw closeAfterFailure(failure);
+        }
+    }
+
+    private void closeTransport() {
+        if (!transportClosed) {
+            transportClosed = true;
+            cursor.close();
         }
     }
 
@@ -99,10 +124,11 @@ public final class PangrovaResultSet implements ResultSet {
         columns = List.of();
         metaData = null;
         columnIndexCache = null;
-        if (exhausted) return;
+        currentRow = null;
+        if (finished) return;
         SQLException failure = null;
         try {
-            cursor.close();
+            closeTransport();
         } catch (TransportException cleanup) {
             failure = completion.translate(cleanup);
         }
@@ -367,7 +393,7 @@ public final class PangrovaResultSet implements ResultSet {
             throw new SQLException("Column index out of range: " + columnIndex);
         }
         try {
-            Object value = cursor.value(columnIndex - 1);
+            Object value = currentRow == null ? cursor.value(columnIndex - 1) : currentRow[columnIndex - 1];
             wasNull = value == null;
             return value;
         } catch (TransportException failure) {
@@ -398,15 +424,47 @@ public final class PangrovaResultSet implements ResultSet {
     @Override public String getCursorName() throws SQLException { throw unsupported(); }
     @Override public Reader getCharacterStream(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public Reader getCharacterStream(String columnLabel) throws SQLException { throw unsupported(); }
-    @Override public boolean isBeforeFirst() throws SQLException { throw unsupported(); }
-    @Override public boolean isAfterLast() { return exhausted && rowNumber > 0; }
-    @Override public boolean isFirst() { return getRow() == 1; }
-    @Override public boolean isLast() throws SQLException { throw unsupported(); }
+    @Override
+    public boolean isBeforeFirst() throws SQLException {
+        checkOpen();
+        return rowNumber == 0 && lookAhead();
+    }
+
+    @Override
+    public boolean isAfterLast() throws SQLException {
+        checkOpen();
+        return exhausted && rowNumber > 0;
+    }
+
+    @Override public boolean isFirst() throws SQLException { return getRow() == 1; }
+
+    @Override
+    public boolean isLast() throws SQLException {
+        checkOpen();
+        if (rowNumber == 0 || exhausted) return false;
+        if (currentRow == null) {
+            // A Flight batch can be released when probing the following row.
+            // Detach just this row, only if the caller requests lookahead.
+            var values = new Object[columns.size()];
+            try {
+                for (int i = 0; i < values.length; i++) values[i] = cursor.value(i);
+            } catch (TransportException failure) {
+                throw closeAfterFailure(completion.translate(failure));
+            }
+            currentRow = values;
+        }
+        return !lookAhead();
+    }
+
     @Override public void beforeFirst() throws SQLException { throw unsupported(); }
     @Override public void afterLast() throws SQLException { throw unsupported(); }
     @Override public boolean first() throws SQLException { throw unsupported(); }
     @Override public boolean last() throws SQLException { throw unsupported(); }
-    @Override public int getRow() { return !closed && !exhausted ? rowNumber : 0; }
+    @Override
+    public int getRow() throws SQLException {
+        checkOpen();
+        return exhausted ? 0 : rowNumber;
+    }
     @Override public boolean absolute(int row) throws SQLException { throw unsupported(); }
     @Override public boolean relative(int rowOffset) throws SQLException { throw unsupported(); }
     @Override public boolean previous() throws SQLException { throw unsupported(); }
@@ -473,7 +531,14 @@ public final class PangrovaResultSet implements ResultSet {
     @Override public Blob getBlob(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public Clob getClob(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public Array getArray(int columnIndex) throws SQLException {
-        return VectorSqlArray.fromValue(getObjectInternal(columnIndex));
+        Object value = getObjectInternal(columnIndex);
+        if (value == null) return null;
+        ColumnDescriptor column = columns.get(columnIndex - 1);
+        if (column.vector().isPresent()) return VectorSqlArray.fromValue(value);
+        if (column.arrayElement().isPresent() && value instanceof List<?> values) {
+            return new ListSqlArray(column.arrayElement().orElseThrow(), values);
+        }
+        throw new SQLFeatureNotSupportedException("JDBC getArray requires an ARRAY or VECTOR column");
     }
     @Override public Object getObject(String columnLabel, Map<String, Class<?>> map) throws SQLException { throw unsupported(); }
     @Override public Ref getRef(String columnLabel) throws SQLException { throw unsupported(); }

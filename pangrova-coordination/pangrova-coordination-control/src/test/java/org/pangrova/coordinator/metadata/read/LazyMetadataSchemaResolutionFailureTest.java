@@ -20,6 +20,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -190,6 +191,16 @@ class LazyMetadataSchemaResolutionFailureTest {
         public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
             throw failure;
         }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw failure;
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            throw failure;
+        }
     }
 
     /** ConnectorMetadata that lists tables but fails on getTableHandle (per-table failure). */
@@ -229,6 +240,19 @@ class LazyMetadataSchemaResolutionFailureTest {
         public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
             return TableStatistics.UNKNOWN;
         }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
+        }
     }
 
     /** ConnectorMetadata where table genuinely doesn't exist (getTableHandle returns null). */
@@ -261,6 +285,19 @@ class LazyMetadataSchemaResolutionFailureTest {
         @Override
         public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
             return TableStatistics.UNKNOWN;
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
     }
 

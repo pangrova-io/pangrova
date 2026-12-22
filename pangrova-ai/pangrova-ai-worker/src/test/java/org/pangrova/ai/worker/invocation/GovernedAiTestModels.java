@@ -2,7 +2,7 @@ package org.pangrova.ai.worker.invocation;
 
 import org.pangrova.ai.api.enums.AiExecutionMode;
 import org.pangrova.ai.api.enums.AiOperation;
-import org.pangrova.ai.worker.governance.observer.AiInvocationObserver;
+import org.pangrova.ai.api.invocation.AiInvocationObserver;
 import org.pangrova.ai.worker.governance.AiInvocationAuthorizer;
 import org.pangrova.ai.api.model.AiModelIdentity;
 import org.pangrova.ai.api.invocation.AiInvocationRequest;
@@ -28,17 +28,27 @@ final class GovernedAiTestModels implements AutoCloseable {
     static final String EMBEDDING_MODEL = "all-minilm:latest";
     static final String INFERENCE_MODEL = "tinyllama:latest";
     private final ConfiguredAiProviderRegistry registry;
+    private final Map<String, String> configuration;
     private final Map<String, AiExecutionContext> contexts = new ConcurrentHashMap<>();
     private final String incarnation = java.util.UUID.randomUUID().toString();
     private static final AiRequestConstraints REQUEST_LIMITS = new AiRequestConstraints(1000, 500, 262144, 1048576);
 
     GovernedAiTestModels(String endpoint) {
+        this(endpoint, false);
+    }
+
+    GovernedAiTestModels(String endpoint, boolean reuse) {
         Map<String, String> config = new LinkedHashMap<>();
         addModel(config, "chat", INFERENCE_MODEL, "inference", endpoint + "/v1/chat/completions");
         addModel(config, "embed", EMBEDDING_MODEL, "embedding", endpoint + "/v1/embeddings");
+        if (reuse) {
+            config.put("models.embed.generated-embedding-reuse", "true");
+            config.put("models.embed.provider-revision-sha256", "a".repeat(64));
+        }
         config.put("models.embed.embedding-dimension", "384");
         config.put("models.embed.query-prefix", "query: ");
         config.put("models.embed.document-prefix", "doc: ");
+        configuration = Map.copyOf(config);
         registry = new ConfiguredAiProviderRegistry(config, SecretResolverRegistry.discover(GovernedAiTestModels.class.getClassLoader()));
     }
 
@@ -64,12 +74,19 @@ final class GovernedAiTestModels implements AutoCloseable {
         config.put(prefix + "max-response-bytes", "1048576");
     }
 
+    Map<String, String> configuration() { return configuration; }
+
     InferenceProvider inference() { return registry.resolveInference("chat"); }
     EmbeddingProvider embedding() { return registry.resolveEmbedding("embed"); }
 
     AiInvocationService service(AiInvocationAuthorizer authorizer, AiInvocationObserver observer) {
+        return service(authorizer, observer, registry::bindingContract);
+    }
+
+    AiInvocationService service(AiInvocationAuthorizer authorizer, AiInvocationObserver observer,
+            org.pangrova.ai.worker.provider.ModelBindingAuthority bindingAuthority) {
         return new AiInvocationService(registry::resolveInference, registry::resolveEmbedding,
-                registry::resolveReranking, authorizer, observer);
+                registry::resolveReranking, authorizer, observer, bindingAuthority, registry.models());
     }
 
     AiExecutionContext context(String taskId) {
@@ -81,6 +98,22 @@ final class GovernedAiTestModels implements AutoCloseable {
             var request = taskRequest(key, operation, calls);
             return AiTestTaskAuthority.register(request);
         });
+    }
+
+    AiExecutionContext registerGenerated(String taskId, String tenant, String principal, String policy, String role,
+            org.pangrova.protocol.v2.OperatorBinding sink) {
+        var request = generatedRequest(taskId, tenant, principal, policy, role, sink);
+        var context = AiTestTaskAuthority.register(request);
+        contexts.put(taskId, context);
+        return context;
+    }
+
+    org.pangrova.protocol.v2.TaskRequest generatedRequest(String taskId, String tenant, String principal,
+            String policy, String role, org.pangrova.protocol.v2.OperatorBinding sink) {
+        var task = taskRequest(taskId, AiOperation.EMBEDDING, 8);
+        return task.toBuilder().setSecurity(task.getSecurity().toBuilder()
+                        .setTenantId(tenant).setPrincipal(principal).setPolicyContextHash(policy).addActiveRoles(role))
+                .removeOperatorBindings(0).addOperatorBindings(sink).build();
     }
 
     private org.pangrova.protocol.v2.TaskRequest taskRequest(
@@ -131,6 +164,8 @@ final class GovernedAiTestModels implements AutoCloseable {
                         org.pangrova.protocol.v2.VersionedRef.newBuilder().setId(binding.modelId())
                                 .setVersion(binding.modelVersion()).setSignatureSha256(
                                         com.google.protobuf.ByteString.copyFrom(binding.modelSignatureSha256())))
+                        .setBindingContractSha256(com.google.protobuf.ByteString
+                                .copyFrom(binding.modelBindingContractSha256()))
                         .setOutputType(output).setRequestLimits(org.pangrova.protocol.v2.ModelRequestLimits.newBuilder()
                                 .setMaxInputTokens(1000).setMaxOutputTokens(500).setMaxRequestBytes(262144).setMaxResponseBytes(1048576)))
                 .setExecutionPolicy(org.pangrova.protocol.v2.ExecutionPolicy.newBuilder().setIdempotencyKey(binding.idempotencyBase()))
@@ -143,7 +178,9 @@ final class GovernedAiTestModels implements AutoCloseable {
     BoundAiInvocation binding(AiOperation operation, String taskId, long calls) {
         String name = operation == AiOperation.EMBEDDING ? "embed" : "chat";
         var model = registry.models().stream().filter(value -> value.name().equals(name)).findFirst().orElseThrow();
-        return new BoundAiInvocation("operator-" + name, name, model.version(), AiModelIdentity.signatureSha256(model),
+        return new BoundAiInvocation("operator-" + name, name, model.version(),
+                AiModelIdentity.signatureSha256(model),
+                registry.bindingContract(name, operation),
                 operation, "query-a:stage-a:" + taskId + ":operator-" + name,
                 REQUEST_LIMITS, 2, calls, 32, 2097152, 8388608, 0,
                 operation == AiOperation.EMBEDDING ? 384 : 0);

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
+import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.coordinator.query.execution.dispatch.shuffle.generation.DurableStageShuffleEvidence;
 import org.pangrova.execution.authority.StageExecutionContext;
@@ -55,6 +56,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 
 /** Current durable control for the shared DAG and leaf engine; replay never compiles SQL or enumerates a connector. */
@@ -69,16 +71,19 @@ public final class DurableStageRuntime {
     /** Runtime dependencies do not become part of the immutable plan or persisted identity. */
     public record Dependencies(GenerationStageExecutionStore stages, WorkerManager workers,
             TaskScheduler scheduler, LongSupplier controlTerm, Duration leaseDuration,
+            BiConsumer<PreparedTask, SubmitTaskRequest> beforeSend,
             BiConsumer<PreparedTask, CompletableFuture<DispatchResult>> dispatched,
             GenerationStageExchangeStore exchanges, ExecutionTraceContextFactory traceContexts,
-            ToIntFunction<WorkerInfo> localPlacementLoad) {
+            ToIntFunction<WorkerInfo> localPlacementLoad, DurableSourceReadPreparation sourceReads) {
         public Dependencies {
             java.util.Objects.requireNonNull(traceContexts, "traceContexts");
             java.util.Objects.requireNonNull(localPlacementLoad, "localPlacementLoad");
+            java.util.Objects.requireNonNull(sourceReads, "sourceReads");
             java.util.Objects.requireNonNull(stages, "stages");
             java.util.Objects.requireNonNull(workers, "workers");
             java.util.Objects.requireNonNull(scheduler, "scheduler");
             java.util.Objects.requireNonNull(controlTerm, "controlTerm");
+            java.util.Objects.requireNonNull(beforeSend, "beforeSend");
             java.util.Objects.requireNonNull(dispatched, "dispatched");
             java.util.Objects.requireNonNull(exchanges, "exchanges");
             if (leaseDuration == null || leaseDuration.isNegative() || leaseDuration.isZero()) {
@@ -88,8 +93,12 @@ public final class DurableStageRuntime {
     }
 
     /** The exact claim, local Worker snapshot and canonical request, returned only after the PG transaction commits. */
-    public record PreparedTask(GenerationLease lease, WorkerInfo worker, SubmitTaskRequest request)
-            implements WindowPartition {}
+    public record PreparedTask(PreparedPartition evidence, WorkerInfo worker, SubmitTaskRequest request)
+            implements WindowPartition {
+        public GenerationLease lease() {
+            return evidence.lease();
+        }
+    }
 
     public sealed interface WindowPartition permits PreparedTask, RestoredTask {}
 
@@ -135,7 +144,7 @@ public final class DurableStageRuntime {
     }
 
     /** Installs the committed layout before the stage's outgoing allocation or Worker claims. */
-    public ShuffleInputLayout freezeInputRanges(Stage stage, StageDAG dag, ShuffleInputLayout proposal) {
+    public ShuffleInputLayout freezeInputRanges(Stage stage, StageDAG dag, Supplier<ShuffleInputLayout> proposal) {
         var frozen = execution.authority().dispatchSpec().stageGraph().requireStage(stage.stageId());
         var output = dag.findDownstreamEdge(stage.stageId());
         if (!frozen.coalescibleHashInputs() || output == null || output.shuffleType() == ShuffleType.BROADCAST) {
@@ -143,16 +152,18 @@ public final class DurableStageRuntime {
         }
         var incoming = dag.incomingEdges(stage.stageId()).stream()
                 .sorted(java.util.Comparator.comparing(StageEdge::exchangeId)).toList();
-        var requested = proposal.consumers().stream().map(consumer -> new InputRange(
-                consumer.partitions().startInclusive(), consumer.partitions().endExclusive(),
-                durableRange(consumer.ranges().get(incoming.get(0).exchangeId())),
-                incoming.size() == 2 ? durableRange(consumer.ranges().get(incoming.get(1).exchangeId())) : null))
-                .toList();
-        var ranges = dependencies.stages().freezeInputRanges(job, execution.authority().executionAnchor(),
-                stage.stageId(), requested);
+        boolean registered = execution.exchanges().stream().anyMatch(evidence ->
+                evidence.registration().exchangeId().equals(output.exchangeId()));
+        var ranges = selectInputRanges(!execution.exchanges().isEmpty(), registered,
+                candidate -> dependencies.stages().freezeInputRanges(job, execution.authority().executionAnchor(),
+                        stage.stageId(), candidate),
+                () -> proposal.get().consumers().stream().map(consumer -> new InputRange(
+                        consumer.partitions().startInclusive(), consumer.partitions().endExclusive(),
+                        durableRange(consumer.ranges().get(incoming.get(0).exchangeId())),
+                        incoming.size() == 2 ? durableRange(consumer.ranges().get(incoming.get(1).exchangeId()))
+                                : null)).toList());
         if (ranges.isEmpty()) return ShuffleInputLayout.DEFAULT;
         physicalCohorts.put(stage.stageId(), ranges.size());
-        if (ranges.equals(requested)) return proposal;
         var receipts = incoming.stream()
                 .map(edge -> dag.findStage(edge.upstreamStageId()).requireShuffleReceipt()).toList();
         var consumers = new ArrayList<ShuffleInputLayout.Consumer>(ranges.size());
@@ -177,6 +188,17 @@ public final class DurableStageRuntime {
                     new PartitionGroup(range.startInclusive(), range.endExclusive(), bytes), selected));
         }
         return new ShuffleInputLayout(frozen.parallelism(), consumers);
+    }
+
+    static List<InputRange> selectInputRanges(boolean replay, boolean registered,
+            Function<List<InputRange>, List<InputRange>> freeze, Supplier<List<InputRange>> proposal) {
+        // An original committed layout was elected before any Worker tasks and survives Coordinator loss.
+        if (replay) {
+            var original = freeze.apply(List.of());
+            if (registered || !original.isEmpty()) return original;
+        }
+        var candidate = proposal.get();
+        return freeze.apply(candidate);
     }
 
     private static BatchRange durableRange(ReadRange range) {
@@ -245,11 +267,29 @@ public final class DurableStageRuntime {
     public StageWindows bindStageWindows(int stage, DurablePartitionRequest.StageRequestPlan plan,
             IntFunction<DurablePartitionRequest.ExchangeAccess> input) {
         var placement = dependencies.scheduler().bindTenant(job.tenantId());
-        return (first, count, now) -> dependencies.stages().<WindowPartition>prepareWindow(
-                new PartitionWindow(job, execution.authority().executionAnchor(), stage, first, count,
-                        dependencies.controlTerm().getAsLong(), dependencies.leaseDuration(), now),
-                (partition, stored) -> new RestoredTask(winner(stage, partition, stored)),
-                taskPreparation(plan, input, now, placement));
+        return (first, count, now) -> {
+            var prepared = dependencies.stages().<WindowPartition>prepareWindow(
+                    new PartitionWindow(job, execution.authority().executionAnchor(), stage, first, count,
+                            dependencies.controlTerm().getAsLong(), dependencies.leaseDuration(), now),
+                    (partition, stored) -> new RestoredTask(winner(stage, partition, stored)),
+                    taskPreparation(plan, input, now, placement));
+            var tasks = prepared.stream().filter(PreparedTask.class::isInstance).map(PreparedTask.class::cast).toList();
+            if (!tasks.isEmpty()) {
+                var hydrated = dependencies.sourceReads().revalidate(tasks.get(0).evidence().job(),
+                        tasks.stream().map(PreparedTask::request).toList()).iterator();
+                // All original window claims committed. Only now consult the retained release policy and
+                // choose actual qualified Workers; no remote lookup is performed inside the claim transaction.
+                var support = new HashMap<WorkerExecutionIdentity, Double>();
+                return prepared.stream().map(partition -> {
+                    if (!(partition instanceof PreparedTask task)) return partition;
+                    var request = hydrated.next();
+                    if (!dependencies.sourceReads().requiresRetainedReader(request)) return task;
+                    var worker = reselectQualifiedWorker(task, request, placement, support);
+                    return (WindowPartition) new PreparedTask(task.evidence(), worker, request);
+                }).toList();
+            }
+            return prepared;
+        };
     }
 
     private Function<PreparedPartition, WindowPartition> taskPreparation(DurablePartitionRequest.StageRequestPlan plan,
@@ -262,17 +302,36 @@ public final class DurableStageRuntime {
             var request = DurablePartitionRequest.prepare(evidence, plan,
                     input.apply(evidence.lease().partitionId()), now, control.traceContext());
             var task = request.taskRequest();
-            if (task.getResourceGrant().getNativeMemoryBytes() != memory) {
+            if (TaskMemoryGrant.totalBytes(task.getResourceGrant()) != memory) {
                 throw new IllegalStateException("Durable partition resource grant differs from its bound stage");
             }
             long work = placementWork(task);
-            var leastLoaded = WorkerPlacementWork.leastLoaded(eligible, task.getOperatorBindingsList(),
+            var qualified = eligible.stream().filter(worker ->
+                    dependencies.sourceReads().nativeIndexWorkerMatches(job.tenantId(), task, worker)).toList();
+            var leastLoaded = WorkerPlacementWork.leastLoaded(qualified, task.getOperatorBindingsList(),
                     work, windowWork, dependencies.localPlacementLoad());
             var worker = placement.selectWorker(memory, leastLoaded).orElseThrow(() -> new IllegalStateException(
                     "No actual Worker satisfies the frozen stage capabilities and admitted resource grant"));
             windowWork.merge(worker.workerExecutionIdentity(), (double) work, Double::sum);
-            return new PreparedTask(evidence.lease(), worker, request);
+            return new PreparedTask(evidence, worker, request);
         };
+    }
+
+    private WorkerInfo reselectQualifiedWorker(PreparedTask task, SubmitTaskRequest request,
+            TaskScheduler placement, Map<WorkerExecutionIdentity, Double> windowWork) {
+        long memory = execution.authority().dispatchSpec().maxMemoryBytes();
+        var support = dependencies.sourceReads().workerSupport(task.evidence().job(), request);
+        var eligible = placement.eligibleWorkersForTenant(memory, dependencies.workers().getActiveWorkers(),
+                job.tenantId()).stream().filter(worker -> support.test(worker.capabilityInventory()))
+                .filter(worker -> dependencies.sourceReads().nativeIndexWorkerMatches(
+                        job.tenantId(), request.taskRequest(), worker)).toList();
+        long work = placementWork(request.taskRequest());
+        var leastLoaded = WorkerPlacementWork.leastLoaded(eligible, request.taskRequest().getOperatorBindingsList(),
+                work, windowWork, dependencies.localPlacementLoad());
+        var worker = placement.selectWorker(memory, leastLoaded).orElseThrow(() -> new IllegalStateException(
+                "No original qualified Native Worker satisfies the committed retained export grant"));
+        windowWork.merge(worker.workerExecutionIdentity(), (double) work, Double::sum);
+        return worker;
     }
 
     private static long placementWork(TaskRequest task) {
@@ -288,7 +347,12 @@ public final class DurableStageRuntime {
         return Math.max(1L, work);
     }
 
-    /** Registers lease renewal and the HTTP acknowledgement only after the exact claim has committed. */
+    /** Registers the exact bound attempt after issuance and before the Worker receives it. */
+    public void registerBeforeSend(PreparedTask task, SubmitTaskRequest bound) {
+        dependencies.beforeSend().accept(task, bound);
+    }
+
+    /** Attaches the HTTP acknowledgement to the registered attempt. */
     public void dispatched(PreparedTask task, CompletableFuture<DispatchResult> acknowledgement) {
         dependencies.dispatched().accept(task, acknowledgement);
     }

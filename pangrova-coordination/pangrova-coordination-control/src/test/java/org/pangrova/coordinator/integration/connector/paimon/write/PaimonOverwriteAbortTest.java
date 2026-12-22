@@ -78,8 +78,8 @@ class PaimonOverwriteAbortTest {
         PaimonSplitRegistry registry = new PaimonSplitRegistry();
         metadata = new PaimonMetadata(catalog, "test", registry);
         metadata.beginQuery(QUERY.authority());
-        splitManager = new PaimonSplitManager(catalog, registry);
-        pageSinkProvider = new PaimonPageSinkProvider(catalog);
+        splitManager = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
+        pageSinkProvider = new PaimonPageSinkProvider(catalog, warehouse.resolve("io").toString());
         pageSourceProvider = new PaimonPageSourceProvider(registry);
     }
 

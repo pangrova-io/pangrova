@@ -22,13 +22,6 @@ public record TaskDuration(
         long inputBytes) {
 
     /**
-     * Backward-compatible constructor without progress/input tracking.
-     */
-    public TaskDuration(String taskId, long durationMs, boolean completed, boolean hasSpeculativeCopy) {
-        this(taskId, durationMs, completed, hasSpeculativeCopy, -1.0, -1L);
-    }
-
-    /**
      * Returns the progress rate (progress per second), or -1.0 if progress is unknown.
      */
     public double progressRatePerSecond() {
