@@ -20,12 +20,11 @@ from pangrova.dataset_client import get_dataset_version_status, get_materialized
 from pangrova.files import FileSpace
 
 from multimodal_corpus import MAX_FILES, read_corpus_report
+from multimodal_shard import COLUMNS, MAX_CAPTION_BYTES
 
 
-_SCHEMA = {
-    "sample_id": "VARCHAR", "media_path": "VARCHAR", "media_version": "VARCHAR", "media_size": "BIGINT",
-    "media_etag": "VARCHAR", "media_sha256": "VARCHAR", "media_type": "VARCHAR",
-}
+_SCHEMA = {column: "BIGINT" if column == "media_size" else "VARCHAR" for column in COLUMNS}
+_MAX_CAPTIONS_INPUT_BYTES = 4 * 1024 * 1024
 _MAX_I64 = (1 << 63) - 1
 
 
@@ -64,11 +63,42 @@ def _sql(client, statement, parameters=()):
     return result
 
 
-def _rows(report, stage, prefix):
-    return {member.relative: (member.relative, member.version.location.path, member.version.version,
-                              member.version.size, member.version.etag, member.sha256,
-                              member.version.content_type)
-            for member in read_corpus_report(report, stage, expected_prefix=prefix)}
+def _caption_pairs(pairs):
+    result = {}
+    for name, caption in pairs:
+        if name in result:
+            raise ValueError("An object cannot have two caption receipts")
+        result[name] = caption
+    return result
+
+
+def _rows(report, stage, prefix, captions_path=None):
+    captions = {}
+    if captions_path is not None:
+        with captions_path.open("rb") as source:
+            payload = source.read(_MAX_CAPTIONS_INPUT_BYTES + 1)
+        if len(payload) > _MAX_CAPTIONS_INPUT_BYTES:
+            raise ValueError("Caption manifest exceeds 4 MiB")
+        captions = json.loads(payload, object_pairs_hook=_caption_pairs)
+        if type(captions) is not dict or any(type(text) is not str or not text.strip()
+                or len(text.encode("utf-8")) > MAX_CAPTION_BYTES for text in captions.values()):
+            raise ValueError("Caption receipts require nonempty bounded strings")
+    rows = {}
+    for member in read_corpus_report(report, stage, expected_prefix=prefix):
+        rows[member.relative] = (member.relative, captions.pop(member.relative, ""), member.version.location.path,
+                                 member.version.version, member.version.size, member.version.etag,
+                                 member.sha256, member.version.content_type)
+    if captions:
+        raise ValueError("Caption receipt refers to a nonmember")
+    return rows
+
+
+def _selected_rows(rows, sample):
+    if sample is None:
+        return rows
+    if (re.fullmatch("[A-Za-z0-9_./-]{1,1024}", sample) is None or sample not in rows or not rows[sample][1]):
+        raise ValueError("The selected captioned sample must be a single approved manifest member")
+    return {sample: rows[sample]}
 
 
 def _read_expected_rows(records, expected):
@@ -129,13 +159,17 @@ def _check_published(factory, table, snapshot, dataset, version, expected, known
             "manifest_sha256": manifest.manifest_sha256, "row_count": len(seen)}
 
 
-def publish(factory, table, snapshot, dataset, version, expected, *, timeout_seconds=180):
+def publish(factory, table, snapshot, dataset, version, expected, *, sample=None, timeout_seconds=180):
     key = (*_qualified(dataset), int(_positive_token(version)))
     if dataset == table:
         raise ValueError("Use distinct index and Dataset names")
+    selected = _selected_rows(expected, sample)
+    select = f"SELECT * FROM {table}"
+    if sample is not None:
+        select += f" WHERE sample_id = '{sample}'"
     with factory() as client:
         verify_snapshot(client, table, snapshot, expected)
-        definition = {"source_snapshots": {table: snapshot}, "source_query": f"SELECT * FROM {table}",
+        definition = {"source_snapshots": {table: snapshot}, "source_query": select,
                       "schema": _SCHEMA, "lineage": [table], "read_strategy": "MATERIALIZED",
                       "retention_until_epoch_ms": int(time.time_ns() // 1_000_000) + 86_400_000}
         literal = "'" + json.dumps(definition).replace("'", "''") + "'"
@@ -149,7 +183,8 @@ def publish(factory, table, snapshot, dataset, version, expected, *, timeout_sec
             if status.state not in ("DEFINED", "PUBLISHING") or time.monotonic() >= deadline:
                 raise RuntimeError("Inspect this original Dataset version before retrying or using a different version")
             time.sleep(min(1, max(0, deadline - time.monotonic())))
-    return _check_published(factory, table, snapshot, dataset, version, expected)
+    record = _check_published(factory, table, snapshot, dataset, version, selected)
+    return record | {"selected_sample": sample}
 
 
 def main():
@@ -163,10 +198,14 @@ def main():
     parser.add_argument("--version")
     parser.add_argument("--snapshot")
     parser.add_argument("--publication", type=Path)
+    parser.add_argument("--captions", type=Path, help="Optional shared JSON map of exact sample IDs to captions")
+    parser.add_argument("--sample", help="Publish or replay only this explicitly captioned sample")
     args = parser.parse_args()
     _qualified(args.table)
-    expected = _rows(args.report, FileSpace("stages", *_qualified(args.stage)), args.prefix)
+    expected = _rows(args.report, FileSpace("stages", *_qualified(args.stage)), args.prefix, args.captions)
     if args.operation == "index":
+        if args.sample is not None:
+            parser.error("index always writes the entire verified report")
         with _connect() as client:
             print(json.dumps(create_index(client, args.table, expected), default=str))
         return
@@ -176,10 +215,11 @@ def main():
     _qualified(args.dataset)
     _positive_token(args.version)
     _positive_token(args.snapshot)
+    selected = _selected_rows(expected, args.sample)
     if args.operation == "publish":
         if args.publication.exists() or args.publication.is_symlink():
             parser.error("publish requires a fresh private --publication path")
-        record = publish(_connect, args.table, args.snapshot, args.dataset, args.version, expected)
+        record = publish(_connect, args.table, args.snapshot, args.dataset, args.version, expected, sample=args.sample)
         descriptor = os.open(args.publication, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
             json.dump(record, output, sort_keys=True)
@@ -190,12 +230,12 @@ def main():
             record = json.loads(saved.read(4097))
         digest = record.get("manifest_sha256")
         if (type(digest) is not str or re.fullmatch("[0-9a-f]{64}", digest) is None
-                or record.get("row_count") != len(expected)
+                or record.get("row_count") != len(selected) or record.get("selected_sample") != args.sample
                 or (record.get("dataset"), record.get("version"), record.get("source"), record.get("snapshot"))
                 != (args.dataset, int(args.version), args.table, args.snapshot)):
             raise ValueError("Saved publication does not match the exact requested replay")
-        _check_published(_connect, args.table, args.snapshot, args.dataset, args.version, expected, digest)
-    print(f"Verified {len(expected)} published descriptors against the exact Iceberg source")
+        _check_published(_connect, args.table, args.snapshot, args.dataset, args.version, selected, digest)
+    print(f"Verified {len(selected)} published descriptors against the exact Iceberg source")
 
 
 if __name__ == "__main__":

@@ -518,6 +518,16 @@ python examples/python/multimodal_publish_index.py publish \
   --version 1 --publication "$CASE-published.json"
 ```
 
+For the image/text case, save an explicit caption map such as
+`{"mug.jpg": "Blue product sample"}`. Pass the same `--captions captions.json`
+to `index`, `publish` and `replay`. Pass `--sample mug.jpg` to `publish`
+and `replay` to select just that captioned member from the already verified
+snapshot. The index and the [existing deterministic TAR shard
+exporter](python-training.md#external-document-and-image-shard-supply)
+share one descriptor column contract. Export the published version, then
+check the TAR receipt, the image bytes and caption against the original
+fixture. Commit the printed cursor only after publishing its verified shard.
+
 For an independent read, use `replay` instead of `publish` with the same arguments.
 A replay checks the saved manifest, exact Iceberg source, two logical ranges,
 and every descriptor. In a separate operation use `multimodal_corpus.py

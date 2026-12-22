@@ -22,8 +22,8 @@ class IndexPublicationTest(unittest.TestCase):
     table = "lake.media.release_files"
     dataset = "lake.media.release_samples"
     rows = {
-        "a": ("a", "corpus/a", "v1", 9, None, "a"*64, "text/plain"),
-        "b": ("b", "corpus/b", "v2", 6, '"etag"', "b"*64, "audio/wav"),
+        "a": ("a", "approved caption", "corpus/a", "v1", 9, None, "a"*64, "text/plain"),
+        "b": ("b", "", "corpus/b", "v2", 6, '"etag"', "b"*64, "audio/wav"),
     }
 
     @classmethod
@@ -52,6 +52,15 @@ class IndexPublicationTest(unittest.TestCase):
             with patch.object(driver, "_sql", return_value=records):
                 with self.assertRaises(ValueError):
                     driver.verify_snapshot(object(), self.table, "42", self.rows)
+
+    def test_selection_requires_the_exact_captioned_member_and_shared_shard_schema(self):
+        with patch.object(driver, "_sql") as sql:
+            self.assertEqual(driver._selected_rows(self.rows, "a"), {"a": self.rows["a"]})
+            self.assertEqual(tuple(driver._SCHEMA), driver.COLUMNS)
+            for invalid in ("b", "unlisted", "a' OR 1=1"):
+                with self.assertRaises(ValueError):
+                    driver._selected_rows(self.rows, invalid)
+            sql.assert_not_called()
 
     def test_publication_freezes_exact_source_and_disjoint_consumer_partitions(self):
         client = object()
