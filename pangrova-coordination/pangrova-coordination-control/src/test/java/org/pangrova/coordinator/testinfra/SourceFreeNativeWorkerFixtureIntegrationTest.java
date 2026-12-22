@@ -111,6 +111,21 @@ class SourceFreeNativeWorkerFixtureIntegrationTest {
     }
 
     @Test
+    void fixedTensorBytesAreNotReinterpretedByNativeBinaryFlight() throws Exception {
+        runNative("fixed-tensor-native-flight", """
+                SELECT X'000000003f800000c020000040500000' AS tensor,
+                       CAST(X'' AS VARBINARY) AS empty_tensor,
+                       CAST(NULL AS VARBINARY) AS missing_tensor
+                """, rows -> {
+                    assertThat(rows).hasSize(1);
+                    assertThat((byte[]) rows.get(0).get(0)).containsExactly(
+                            java.util.HexFormat.of().parseHex("000000003f800000c020000040500000"));
+                    assertThat((byte[]) rows.get(0).get(1)).isEmpty();
+                    assertThat(rows.get(0).get(2)).isNull();
+                });
+    }
+
+    @Test
     void existingNativeSqlReconcilesBoundedTemporalExampleWithoutCrossEpisodeMatch() throws Exception {
         runTemporalCase("temporal-past", false, 10, 90L);
         runTemporalCase("temporal-nearest", true, 10, 104L);

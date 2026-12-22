@@ -51,6 +51,71 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         verifySnapshot(Sources.ICEBERG_JOIN);
     }
 
+    @Test
+    void icebergRetainedTensorValuesReachTheInstalledPythonWheel() throws Exception {
+        verifyFixedTensorSnapshot(false);
+    }
+
+    @Test
+    void lanceRetainedTensorValuesReachTheInstalledPythonWheel() throws Exception {
+        verifyFixedTensorSnapshot(true);
+    }
+
+    private static void verifyFixedTensorSnapshot(boolean lance) throws Exception {
+        String catalog = lance ? "dataset_lance" : "spec_catalog";
+        String source = catalog + ".default.reference_source";
+        try (var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            try {
+                processes.allowCatalog(catalog, "default");
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                if (lance) {
+                    processes.command("CREATE CATALOG dataset_lance WITH ('connector'='lance','warehouse'='"
+                            + processes.warehouse().resolve("lance").toString().replace("'", "''") + "')", FLIGHT);
+                    processes.command("CREATE SCHEMA IF NOT EXISTS dataset_lance.default", FLIGHT);
+                }
+                processes.startSecondWorker();
+                processes.command("CREATE TABLE " + source + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY)",
+                        FLIGHT);
+                processes.command("INSERT INTO " + source
+                        + " VALUES (1, X'000000003f800000c020000040500000', X''),"
+                        + " (2, CAST(NULL AS VARBINARY), CAST(NULL AS VARBINARY)),"
+                        + " (3, X'41100000000000004100000040e00000', X'')", FLIGHT);
+                long snapshot = lance ? metadataScalar(processes, "SELECT visible_version FROM managed_source_heads "
+                        + "WHERE table_id=?", lanceIncarnation(processes))
+                        : scalar(processes, "SELECT snapshot_id FROM " + source + "$refs WHERE name='main'");
+                assertThat(snapshot).isPositive();
+                processes.command("INSERT INTO " + source
+                        + " VALUES (4, X'3f8000003f8000003f8000003f800000', X'')", FLIGHT);
+
+                var definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+                        "source_snapshots", Map.of(source, Long.toString(snapshot)),
+                        "source_query", "SELECT id, tensor, empty_tensor FROM " + source,
+                        "schema", Map.of("id", "BIGINT", "tensor", "VARBINARY", "empty_tensor", "VARBINARY"),
+                        "lineage", List.of(source), "retention_until_epoch_ms",
+                        Instant.now().plus(Duration.ofMinutes(4)).toEpochMilli(), "read_strategy", "SNAPSHOT",
+                        "tensor_columns", Map.of(
+                                "tensor", Map.of("dtype", "float32", "shape", List.of(2, 2),
+                                        "axes", List.of("height", "width"), "byte_order", "big", "unit", "mm"),
+                                "empty_tensor", Map.of("dtype", "uint8", "shape", List.of(0),
+                                        "axes", List.of("points"), "byte_order", "little", "unit", "1"))));
+                processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
+                        + definition.replace("'", "''") + "'", FLIGHT);
+                processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);
+                var metadata = new Api(processes).get(API);
+                assertThat(metadata.path("state").asText()).isEqualTo("PUBLISHED");
+                assertThat(metadata.path("tensorColumns").size()).isEqualTo(2);
+                processes.verifyInstalledFixedTensorClient(metadata.path("manifestSha256").asText(),
+                        catalog, Long.toString(snapshot));
+                processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Tensor Dataset diagnostics at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
     private static void verifySnapshot(Sources sources) throws Exception {
         boolean lance = sources == Sources.LANCE;
         boolean joined = sources == Sources.ICEBERG_JOIN;

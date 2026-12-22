@@ -2087,6 +2087,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         runArrowAcceptance("managed_blob.py", "--managed-blob", evidence, arguments);
     }
 
+    void verifyInstalledFixedTensorClient(String manifest, String catalog, String snapshot) throws Exception {
+        runArrowAcceptance("fixed_tensor.py", "--fixed-tensor", "Fixed tensor manifest=" + manifest + " rows=3",
+                manifest, catalog, snapshot);
+    }
+
     void verifyInstalledHistoryClient(Path python, String name, String definition, String execution, String event,
             String recordDigest, String manifest, String plan, String member) throws Exception {
         verifyInstalledClient(python, "retained_history.py", "History Python dataset=" + name

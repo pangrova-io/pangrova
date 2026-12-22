@@ -1,0 +1,52 @@
+"""Installed-wheel qualification against an independently provisioned retained snapshot."""
+
+import os
+import sys
+
+from pangrova import Client
+from pangrova.dataset_client import get_snapshot_dataset_manifest, iter_dataset_tensor_batches
+
+
+def connect():
+    return Client(os.environ["PANGROVA_URL"], allow_insecure=True,
+                  username=os.environ["PANGROVA_USERNAME"], password=os.environ["PANGROVA_PASSWORD"],
+                  flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
+                  flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
+                  flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"])
+
+
+def verify(manifest_sha, source_catalog, snapshot):
+    with connect() as client:
+        manifest = get_snapshot_dataset_manifest(client, "spec_catalog", "default", "reference_dataset", 1)
+    fmt = "LANCE" if source_catalog == "dataset_lance" else "ICEBERG"
+    if (manifest.manifest_sha256 != manifest_sha
+            or tuple((entry.source_id, entry.format, entry.snapshot) for entry in manifest.source_versions)
+            != ((source_catalog + ".default.reference_source", fmt, snapshot),)):
+        raise AssertionError("Tensor read did not bind the original connector snapshot")
+    layouts = {layout.column: layout for layout in manifest.tensor_columns}
+    if (list(sorted(layouts)) != ["empty_tensor", "tensor"] or layouts["tensor"].unit != "mm"
+            or layouts["tensor"].axes != ("height", "width")):
+        raise AssertionError("Tensor unit or axis order changed")
+    observed = []
+    with iter_dataset_tensor_batches(connect, manifest, timeout=60) as batches:
+        for first, stop, columns in batches:
+            if first is not None or stop is not None:
+                raise AssertionError("Snapshot falsely advertised ordinal ranges")
+            for tensor, empty in zip(columns["tensor"], columns["empty_tensor"], strict=True):
+                if tensor is None:
+                    if empty is not None:
+                        raise AssertionError("SQL NULL became an empty tensor")
+                    observed.append(None)
+                else:
+                    if empty is None or empty.shape != (0,) or tensor.flags.writeable or tensor.shape != (2, 2):
+                        raise AssertionError("Tensor view changed shape, empty extent, or ownership")
+                    observed.append(tuple(tensor.flat))
+    # Row order is unspecified; compare exact data, null count, and absence of the later fourth row.
+    expected = [(0.0, 1.0, -2.5, 3.25), (9.0, 0.0, 8.0, 7.0)]
+    if len(observed) != 3 or observed.count(None) != 1 or sorted(row for row in observed if row is not None) != expected:
+        raise AssertionError("Native Flight tensor values differ from the original SQL fixtures")
+    print(f"Fixed tensor manifest={manifest_sha} rows=3")
+
+
+if __name__ == "__main__":
+    verify(*sys.argv[1:])
