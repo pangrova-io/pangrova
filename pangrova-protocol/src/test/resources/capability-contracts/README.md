@@ -601,3 +601,16 @@ Same length (784269 bytes) and, decoded, exactly three differing fields:
 (`ad2c1e34b81358dba42b41e9fd8c668084e558b08283abbdd351a3de897021fa`) was left
 untouched, as the rebinding rule intends. The Worker inventory differed in real
 content and so was replaced.
+
+### Stable registration order capture (2026-12-22)
+
+The exporter catalogue fixture is the unmodified 784273-byte output with
+SHA-256 `d4607422e3602c2ece090d651e5daf6f09c7ad1efa6aa337fb8abf7841c797c1`.
+Linux ARM [capture 17498203722](https://github.com/pangrova-io/pangrova/actions/runs/50900956651/artifacts/17498203722)
+recorded source `9e7c7b01a0544e6cb28fc69947382d209de3710b`; macOS ARM
+[capture 17515494573](https://github.com/pangrova-io/pangrova/actions/runs/50959160939/artifacts/17515494573)
+recorded source `9ae34e272e1a38646068031ed39460828c29513f`.
+These are separate CI runs. Their merge candidates share the same first parent,
+with identical Native, protocol, dependency and build configuration trees.
+The independent exports are byte-identical. This confirms the fixture update;
+it does not replace the current CI run's platform validation.
