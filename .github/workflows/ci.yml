@@ -877,7 +877,8 @@ jobs:
             linux-native, native-build, java-build, native-sanitizers, production-image,
             production-regression,
             tpch-performance, jmh-benchmarks, python-sdk]
-    if: always()
+    # Do not keep a superseded main push alive to summarize already-canceled jobs.
+    if: ${{ always() && !(cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     steps:
       - name: Require selected checks to succeed
         env:
