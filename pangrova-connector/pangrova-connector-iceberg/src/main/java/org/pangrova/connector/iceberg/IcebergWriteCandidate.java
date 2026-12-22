@@ -13,7 +13,6 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
@@ -35,15 +34,7 @@ public final class IcebergWriteCandidate {
      * Receives the original authority, actual journal winners and their independently verified receipts.
      * A deterministic per-intent candidate address recovers a previously acknowledged stage without another PUT.
      */
-    public static IcebergCatalogPublication.Request prepare(WriteCommitEntry intent,
-            SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Authority authority,
-            String baseUri, Map<String, CatalogObjectMembership.Receipt> admitted,
-            ObjectStoreAccessorProvider owner, Path spool, IcebergReservedFileIO.Limits limits) throws IOException {
-        return prepare(IcebergReservedWritePlan.original(intent), declaration, authority, baseUri, admitted,
-                owner, spool, limits);
-    }
-
-    static IcebergCatalogPublication.Request prepare(IcebergOriginalWriteIntent intent,
+    public static IcebergCatalogPublication.Request prepare(IcebergOriginalWriteIntent intent,
             SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Authority authority,
             String baseUri, Map<String, CatalogObjectMembership.Receipt> admitted,
             ObjectStoreAccessorProvider owner, Path spool, IcebergReservedFileIO.Limits limits) throws IOException {

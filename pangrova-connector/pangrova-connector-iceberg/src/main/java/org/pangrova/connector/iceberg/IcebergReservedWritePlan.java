@@ -10,7 +10,6 @@ import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.common.file.StorageObjectScope;
@@ -67,18 +66,7 @@ public final class IcebergReservedWritePlan {
     }
 
     /** Revalidate the actual original handle, exact storage route and each qualified immutable SDK output. */
-    public static void verify(WriteCommitEntry intent, SourceCatalogDeclaration declaration,
-            CatalogWriteObjectReservation.Plan plan, String objectUri) {
-        verify(IcebergOriginalWriteIntent.of(intent.catalogName(), intent.tableName(), intent.writeMode(),
-                intent.commitContext(), java.util.List.of()), declaration, plan, objectUri);
-    }
-
-    static IcebergOriginalWriteIntent original(WriteCommitEntry intent) {
-        return IcebergOriginalWriteIntent.of(intent.catalogName(), intent.tableName(), intent.writeMode(),
-                intent.commitContext(), intent.fragments());
-    }
-
-    static void verify(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
+    public static void verify(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan, String objectUri) {
         var handle = verifiedHandle(intent, declaration, plan);
         requireTable(intent, plan, handle);

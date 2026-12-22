@@ -23,7 +23,7 @@ import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.testing.testkit.ContainerTestBase;
 
 import java.nio.file.Path;

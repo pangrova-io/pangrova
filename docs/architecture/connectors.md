@@ -37,6 +37,15 @@ without depending on the plugin host. The former partition-discovery cache, conn
 exception translator, split converter and index predicate codec prototypes were retired
 because they had no production caller.
 
+The shared distributed write commit fingerprint also belongs to Connector API's
+`commit` package. The Coordinator creates the durable write intent, and both the
+execution host and the format plugin use the same canonical fingerprint to verify
+the exact target, binding, authority, and output fragments before publication.
+Metastore owns the journal, transaction, and recovery state; plugins receive only
+the existing typed commit context or format-specific immutable evidence. Their
+production classpaths do not contain Metastore artifacts. Tests that exercise a
+real publication can still assemble PostgreSQL-backed fixtures outside the plugin.
+
 The connector API owns the canonical table formats and their provider IDs in
 `ConnectorFormat`. A retained Dataset split must match the exact format recorded
 at enrollment and the corresponding provider ID. For example, a source enrolled

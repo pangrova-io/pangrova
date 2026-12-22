@@ -957,8 +957,8 @@ public class IcebergJdbcPublicationIntegrationTest {
             Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws IOException {
         return fixture.authority().writeIceberg(fixture.owner(), fixture.plan(), baseUri,
                 (intent, declaration, authority, base, admitted) ->
-                    IcebergWriteCandidate.prepare(intent, declaration, authority, base, admitted, stores.get(),
-                            spool, limits()));
+                    IcebergWriteCandidate.prepare(IcebergWriteIntentFixtures.originalIntent(intent),
+                            declaration, authority, base, admitted, stores.get(), spool, limits()));
     }
 
     private static Map<String, CatalogObjectMembership.Receipt> inventory(

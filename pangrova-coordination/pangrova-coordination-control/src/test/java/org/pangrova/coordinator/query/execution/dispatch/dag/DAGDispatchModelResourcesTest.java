@@ -35,7 +35,7 @@ import org.pangrova.protocol.v2.CompletionState;
 import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;

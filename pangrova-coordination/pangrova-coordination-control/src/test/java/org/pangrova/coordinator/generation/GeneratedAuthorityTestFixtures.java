@@ -17,7 +17,7 @@ import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.security.api.identity.UserIdentity;

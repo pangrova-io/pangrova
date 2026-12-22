@@ -13,9 +13,10 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Let a started branch or release validation finish even when a newer run queues.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Only ordinary main pushes share this latest-wins lane. The prior main group
+  # can finish its existing validation during the transition.
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-{1}-latest', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 env:
   MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml

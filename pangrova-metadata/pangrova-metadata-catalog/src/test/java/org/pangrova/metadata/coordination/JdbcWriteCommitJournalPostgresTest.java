@@ -11,7 +11,7 @@ import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -928,7 +928,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
     private static WriteCommitEntry pending(String queryId, long timestampMs, CdcSourceCommitIdentity source, long token) {
         var fragments = List.of(new byte[]{1, 2, 3});
         String fingerprint = WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(
                         queryId,
                         "tenant-a",
                         "iceberg",

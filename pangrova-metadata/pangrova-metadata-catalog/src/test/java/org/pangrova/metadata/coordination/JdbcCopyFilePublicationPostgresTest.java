@@ -13,7 +13,7 @@ import org.pangrova.persistence.file.api.claim.CopyFileClaim;
 import org.pangrova.persistence.file.postgresql.claim.JdbcCopyFileClaimStore;
 import org.pangrova.common.file.CopyFilePublication;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;

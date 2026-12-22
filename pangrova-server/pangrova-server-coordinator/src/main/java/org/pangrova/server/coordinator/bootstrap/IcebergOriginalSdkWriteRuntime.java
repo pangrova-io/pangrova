@@ -42,7 +42,7 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
 import org.pangrova.table.registration.TableRegistrations;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergInitialAuthority;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.protocol.catalog.IcebergInitialCreateContract;

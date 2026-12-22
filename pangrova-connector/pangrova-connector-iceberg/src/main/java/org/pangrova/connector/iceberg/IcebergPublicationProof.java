@@ -21,7 +21,6 @@ import org.pangrova.connector.iceberg.handle.IcebergDeclarationProperties;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
@@ -51,14 +50,7 @@ public final class IcebergPublicationProof {
      * Transfers a dedicated provider to the bounded read view. The host supplies only verified V192 slots
      * (including inherited members of an already accepted parent).
      */
-    public static IcebergCatalogPublication.Evidence verify(WriteCommitEntry intent,
-            SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan,
-            IcebergCatalogPublication.Request request, Map<String, Receipt> admitted,
-            ObjectStoreAccessorProvider owner) throws IOException {
-        return verify(IcebergReservedWritePlan.original(intent), declaration, plan, request, admitted, owner);
-    }
-
-    static IcebergCatalogPublication.Evidence verify(IcebergOriginalWriteIntent intent,
+    public static IcebergCatalogPublication.Evidence verify(IcebergOriginalWriteIntent intent,
             SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan,
             IcebergCatalogPublication.Request request, Map<String, Receipt> admitted,
             ObjectStoreAccessorProvider owner) throws IOException {
