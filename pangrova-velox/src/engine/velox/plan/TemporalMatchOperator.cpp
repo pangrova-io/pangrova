@@ -64,7 +64,8 @@ class TemporalMatchOperator final : public vx::exec::Operator {
   void noMoreInput() override {
     Operator::noMoreInput();
     checkpoint();
-    index_.emplace(std::move(observations_), node_->config().group_keys_size(), node_->config().max_input_rows());
+    index_.emplace(std::move(observations_), node_->config().group_keys_size(),
+                   node_->config().max_input_rows(), [this] { checkpoint(); });
     if (references_.empty()) {
       releaseInput();
     }

@@ -78,6 +78,28 @@ TEST(TemporalObservationIndexTest, MatchesExhaustiveIndependentOracleAcrossSorte
   }
 }
 
+TEST(TemporalObservationIndexTest, HotTimestampKeepsCanonicalWinnerAndChecksCancellationDuringOrdering) {
+  std::vector<TemporalObservation> rows;
+  for (int64_t rank = 8192; rank > 0; --rank) {
+    rows.push_back({{{1}, 5}, rank, 1, static_cast<uint64_t>(rank)});
+  }
+  rows.push_back({{{1}, 9}, 0, 1, 8193});
+  size_t polls = 0;
+  EXPECT_THROW(TemporalObservationIndex(rows, 1, rows.size(), [&] {
+    if (++polls == 3) {
+      throw std::runtime_error("query cancelled");
+    }
+  }), std::runtime_error);
+  EXPECT_EQ(polls, 3);
+  TemporalObservationIndex active(rows, 1, rows.size());
+  EXPECT_EQ(active.find({{1}, 7}, TemporalLookupMode::kNearest, 2), 1);
+  EXPECT_EQ(active.find({{1}, 8}, TemporalLookupMode::kNearest, 1), 8193);
+
+  // A duplicate that is not the canonical winner must still fail closed.
+  rows.push_back({{{1}, 5}, 8192, 1, 9999});
+  EXPECT_THROW(TemporalObservationIndex(rows, 1, rows.size()), std::invalid_argument);
+}
+
 TEST(TemporalObservationIndexTest, RejectsDuplicateStableObservationAndWrongBounds) {
   const std::vector<TemporalObservation> observations{{{{1}, 0}, 2, 3, 4}, {{{1}, 0}, 2, 3, 5}};
   EXPECT_THROW(TemporalObservationIndex(observations, 1, 2), std::invalid_argument);

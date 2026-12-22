@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <stdexcept>
@@ -67,20 +68,41 @@ class TemporalObservationIndex {
   explicit TemporalObservationIndex(
       std::vector<TemporalObservation> observations,
       size_t group_arity,
-      size_t max_observations)
+      size_t max_observations,
+      const std::function<void()>& checkpoint = {})
       : observations_(std::move(observations)), group_arity_(group_arity) {
     if (group_arity_ == 0 || group_arity_ > 8 || max_observations == 0 ||
         observations_.size() > max_observations) {
       throw std::invalid_argument("Invalid bounded temporal observation index");
     }
+    size_t work = 0;
+    const auto checkpointWork = [&] {
+      if (checkpoint && (++work % 4096 == 0)) {
+        checkpoint();
+      }
+    };
     for (const auto& observation : observations_) {
+      checkpointWork();
       requireGroupArity(observation.event);
     }
-    std::sort(observations_.begin(), observations_.end(),
-              [](const auto& a, const auto& b) { return identity(a) < identity(b); });
-    if (std::adjacent_find(observations_.begin(), observations_.end(),
-            [](const auto& a, const auto& b) { return identity(a) == identity(b); }) != observations_.end()) {
+    std::sort(observations_.begin(), observations_.end(), [&](const auto& a, const auto& b) {
+      checkpointWork();
+      return identity(a) < identity(b);
+    });
+    if (std::adjacent_find(observations_.begin(), observations_.end(), [&](const auto& a, const auto& b) {
+          checkpointWork();
+          return identity(a) == identity(b);
+        }) != observations_.end()) {
       throw std::invalid_argument("Ambiguous duplicate temporal observation identity");
+    }
+    // First identity is the canonical winner for a timestamp. Keep successors only
+    // for distinct event keys, after validating even the discarded stable identities.
+    observations_.erase(std::unique(observations_.begin(), observations_.end(), [&](const auto& a, const auto& b) {
+      checkpointWork();
+      return a.event.group == b.event.group && a.event.time_ns == b.event.time_ns;
+    }), observations_.end());
+    if (checkpoint) {
+      checkpoint();
     }
   }
 
@@ -109,11 +131,6 @@ class TemporalObservationIndex {
     const auto* winner = selectTemporalNeighbor(reference.time_ns, before, after, mode, tolerance_ns);
     if (!winner) {
       return std::nullopt;
-    }
-    if (winner->event.time_ns < reference.time_ns) {
-      // The immediately preceding row gives the time; only search for its
-      // minimum explicit (sequence, ID) after it has won the distance comparison.
-      return lowerBound(winner->event, later)->source_row;
     }
     return winner->source_row;
   }
