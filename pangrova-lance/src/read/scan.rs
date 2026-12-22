@@ -1,7 +1,7 @@
 //! Canonical manifest partition metadata and exact single-partition readers.
 use crate::{
     table::managed_reference::{remaining_commit_time, validate},
-    storage::binding::StorageContext,
+    storage::execution_context::StorageContext,
 };
 #[cfg(not(pangrova_sdk_modern_storage))]
 use crate::{canonical_schema_fingerprint, managed};

@@ -12,7 +12,7 @@ use crate::{
     storage::joined_owner::{JoinedExactOwner, JoinedObjectStat, JoinedReadSource, JoinedReadTask, JOINED_RANGE_BYTES},
     table::managed_reference::remaining_commit_time,
     table::snapshot::{ReadMembership, SnapshotReadInput},
-    ffi::reader::runtime, storage::binding::StorageContext,
+    ffi::reader::runtime, storage::execution_context::StorageContext,
 };
 
 const MAX_BACKEND_CALLS: u64 = 8192;

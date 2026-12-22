@@ -23,7 +23,7 @@ use crate::{
         MAX_PARTITION_REQUIREMENTS, MAX_PARTITION_REQUIREMENT_BYTES,
     },
     write::snapshot_change::FrozenSnapshotCandidate,
-    storage::binding::StorageContext,
+    storage::execution_context::StorageContext,
 };
 
 const MAX_ARTIFACT_BYTES: u64 = 8 * 1024 * 1024;

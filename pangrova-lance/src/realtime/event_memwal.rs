@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef,
-    write::managed, storage::binding::StorageContext};
+    write::managed, storage::execution_context::StorageContext};
 
 const EVENT_KEY: &str = "event_id";
 pub(crate) const MAX_EVENTS: usize = 10_000;

@@ -29,7 +29,7 @@ use crate::{
     canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, ScanPartitionDetail},
     table::managed_reference::{validate, MAX_MANIFEST_BYTES},
     read::physical_file::legacy_digest,
-    storage::binding::StorageContext,
+    storage::execution_context::StorageContext,
 };
 
 const IO_BUDGET: u64 = 8 * 1024 * 1024;

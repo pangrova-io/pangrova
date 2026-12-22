@@ -575,7 +575,7 @@ mod tests {
         };
         use crate::write::physical_write_plan::{checksum, PhysicalWritePlan};
         use crate::write::write_identity::hex_digest;
-        use crate::storage::binding::StorageContext;
+        use crate::storage::execution_context::StorageContext;
         use prost::Message;
         use sha2::{Digest, Sha256};
         use std::collections::HashMap;

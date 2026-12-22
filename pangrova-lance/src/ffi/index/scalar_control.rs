@@ -29,7 +29,7 @@ use crate::{
         observe_scalar_candidate, observe_sdk_scalar_candidate, ScalarBuildGrant, ScalarIndexStage,
     },
     blob::retained_source::{digest32, joined_source, manifest_input, RetainedSource},
-    storage::binding::StorageContext,
+    storage::execution_context::StorageContext,
     storage::payload::OwnedPayload,
 };
 

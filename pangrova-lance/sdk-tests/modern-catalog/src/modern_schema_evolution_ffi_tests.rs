@@ -26,7 +26,7 @@ use crate::{
     ffi::storage::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open},
     read::physical_file::legacy_digest,
     read::reader_output::ROW_POSITION,
-    storage::binding::StorageContext,
+    storage::execution_context::StorageContext,
 };
 use arrow_array::{ffi, Array, Int32Array, Int64Array, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};

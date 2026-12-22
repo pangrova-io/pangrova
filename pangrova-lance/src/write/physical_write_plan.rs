@@ -11,7 +11,7 @@ use crate::canonical::pangrova::protocol::v2::{
     checksum::Algorithm as ChecksumAlgorithm, Checksum, FileFormat, PhysicalFileWriteBinding,
     PhysicalColumnStatistics, PhysicalFileReceipt, PhysicalFileWriteFragment, TaskAttemptId,
 };
-use crate::storage::binding::{AtomicCommitStore, StorageContext};
+use crate::storage::execution_context::{AtomicCommitStore, StorageContext};
 use crate::write::physical_write_metrics::WriteMetrics;
 use crate::write::write_identity::hex_digest;
 
