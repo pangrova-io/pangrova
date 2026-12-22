@@ -9,7 +9,7 @@ import org.pangrova.connector.iceberg.write.IcebergPageSinkProvider;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.file.api.claim.CopyFileClaim;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFile;
@@ -599,7 +599,7 @@ class IcebergMetadataAtomicCommitTest {
         String tenantId = SESSION.getProperties().get("tenant_id");
         byte[] binding = IcebergCommitHandleFixtures.binding(handle);
         String fingerprint = WriteCommitFingerprint.compute(
-                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
+                new org.pangrova.connector.api.commit.WriteCommitFingerprint.Intent(
                         executionId,
                         tenantId,
                         CATALOG_NAME,

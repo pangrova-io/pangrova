@@ -51,7 +51,7 @@ import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthorit
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcWriteCommitObjectAuthority;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
@@ -380,11 +380,14 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         var fence = new JdbcExecutionTransactionFence();
         var models = new JdbcCurrentModelAuthority();
         var tables = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
+        JdbcWriteCommitObjectAuthority.SdkPlan verify = (intent, current, plan, uri) ->
+                IcebergReservedWritePlan.verify(IcebergWriteIntentFixtures.planIntent(intent), current, plan, uri);
         var security = stores == null
-                ? new JdbcWriteCommitObjectAuthority.Security(fence, models, tables, IcebergReservedWritePlan::verify)
-                : new JdbcWriteCommitObjectAuthority.Security(fence, models, tables, IcebergReservedWritePlan::verify,
+                ? new JdbcWriteCommitObjectAuthority.Security(fence, models, tables, verify)
+                : new JdbcWriteCommitObjectAuthority.Security(fence, models, tables, verify,
                     (intent, current, original, request, admitted) ->
-                        IcebergPublicationProof.verify(intent, current, original, request, admitted, stores.get()));
+                        IcebergPublicationProof.verify(IcebergWriteIntentFixtures.originalIntent(intent),
+                                current, original, request, admitted, stores.get()));
         return new Planned(owner, metadata, location, tableId, declaration, writeMode, binding, auth,
                 new JdbcWriteCommitObjectAuthority(db, deployment, security));
     }

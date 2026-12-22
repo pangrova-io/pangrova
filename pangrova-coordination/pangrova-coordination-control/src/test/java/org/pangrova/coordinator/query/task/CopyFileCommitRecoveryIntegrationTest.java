@@ -45,7 +45,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.file.api.claim.CopyFileClaim;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.security.api.identity.UserIdentity;
 
