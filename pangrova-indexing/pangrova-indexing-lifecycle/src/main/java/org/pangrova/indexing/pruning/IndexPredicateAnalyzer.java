@@ -78,6 +78,12 @@ public final class IndexPredicateAnalyzer {
         for (IndexDescriptor index : indexes) {
             if (isMultiColumnBTree(index)) {
                 addMultiColumnBTreeHints(index, predicates, seen, hints);
+            } else if (index.indexType() == IndexType.R_TREE) {
+                // R_TREE(x, y) stores numeric points. Only complete, ordered
+                // scalar axes describe a conservative rectangle in that index.
+                IndexSpatialBox.fromOrderedAxes(index.columnNames(), predicates)
+                        .map(box -> new IndexHint(index, box))
+                        .filter(seen::add).ifPresent(hints::add);
             } else {
                 addSingleColumnHints(index, predicates, seen, hints);
             }
