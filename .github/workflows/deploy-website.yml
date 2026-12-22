@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/actions/verify-website/**'
+      - 'README.md'
       - 'website/**'
       - 'docs/**'
       - '.github/workflows/deploy-website.yml'
@@ -12,10 +13,6 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: pages-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: false
 
 jobs:
   build:
@@ -37,7 +34,14 @@ jobs:
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # Keep using the old push group as a transition lock for in-flight deployments.
+    # Manual and push deployments now share the same production lock.
+    concurrency:
+      group: pages-push-refs/heads/main
+      queue: max
+      cancel-in-progress: false
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -46,6 +50,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: build
     steps:
+      - name: Check out current main under the deployment lock
+        uses: actions/checkout@v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check website artifact source is current
+        id: freshness
+        env:
+          BUILD_SHA: ${{ github.sha }}
+        run: bash website/scripts/check-pages-deployment-source.sh "$BUILD_SHA" HEAD >> "$GITHUB_OUTPUT"
       - name: Deploy to GitHub Pages
+        if: steps.freshness.outputs.publish == 'true'
         id: deployment
         uses: actions/deploy-pages@v5
