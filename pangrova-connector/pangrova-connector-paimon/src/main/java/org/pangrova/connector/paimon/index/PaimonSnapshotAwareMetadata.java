@@ -264,7 +264,8 @@ public final class PaimonSnapshotAwareMetadata implements SnapshotAwareMetadata 
         }
     }
 
-    private static Table retainedSnapshotView(FileStoreTable table, String snapshotId) {
+    /** Opens an operation-local SDK view for one snapshot retained by its original ID or a tag. */
+    public static FileStoreTable retainedSnapshotView(FileStoreTable table, String snapshotId) {
         long id = Long.parseLong(snapshotId);
         if (table.snapshotManager().snapshotExists(id)) {
             return table.copy(Map.of("scan.snapshot-id", snapshotId));
