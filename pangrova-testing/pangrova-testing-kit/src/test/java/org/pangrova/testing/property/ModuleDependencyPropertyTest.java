@@ -48,7 +48,7 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void catalogPersistenceConsumesOnlyCanonicalCatalogContractsFromProtocol() {
-        String storage = "pangrova-persistence-catalog-postgresql";
+        String storage = "pangrova-metastore-catalog-postgresql";
         String protocol = "pangrova-protocol";
         var policy = MODEL.policies().get(storage);
         assertThat(policy.friendExports().get(protocol)).containsExactly("org.pangrova.protocol.catalog");
@@ -104,9 +104,11 @@ class ModuleDependencyPropertyTest {
     @Test
     void domainProductionClosuresExcludePersistenceBackends() {
         var backends = new TreeSet<String>();
-        for (String artifact : MODEL.policies().keySet()) {
-            if (artifact.startsWith("pangrova-persistence-") && !artifact.endsWith("-api")
-                    && !artifact.equals("pangrova-persistence-jdbc-support")) {
+        for (Policy policy : MODEL.policies().values()) {
+            String artifact = policy.artifactId();
+            // Migration resources are not a selectable backend, even under the same reactor.
+            if (artifact.startsWith("pangrova-metastore-") && !policy.resourceOnly() && !artifact.endsWith("-api")
+                    && !artifact.equals("pangrova-metastore-jdbc-support")) {
                 backends.add(artifact);
             }
         }
@@ -121,60 +123,73 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void stageImportSelectionUsesWorkflowApiWithoutCouplingFilePersistence() {
-        assertThat(MODEL.pomDependencies("pangrova-persistence-file-api"))
-                .doesNotContainKeys("pangrova-table", "pangrova-persistence-workflow-api",
-                        "pangrova-persistence-workflow-postgresql");
-        Set<String> crossDomain = Set.of("pangrova-table", "pangrova-persistence-workflow-api",
-                "pangrova-persistence-workflow-postgresql");
-        assertProductionClosureExcludes("pangrova-persistence-file-api", crossDomain);
-        assertProductionClosureExcludes("pangrova-persistence-file-postgresql", crossDomain);
-        assertThat(MODEL.pomDependencies("pangrova-persistence-file-postgresql"))
-                .containsEntry("pangrova-persistence-file-api", "compile")
-                .doesNotContainKeys("pangrova-persistence-workflow-api", "pangrova-persistence-workflow-postgresql");
-        assertThat(MODEL.pomDependencies("pangrova-persistence-workflow-api"))
+        assertThat(MODEL.pomDependencies("pangrova-metastore-file-api"))
+                .doesNotContainKeys("pangrova-table", "pangrova-metastore-workflow-api",
+                        "pangrova-metastore-workflow-postgresql");
+        Set<String> crossDomain = Set.of("pangrova-table", "pangrova-metastore-workflow-api",
+                "pangrova-metastore-workflow-postgresql");
+        assertProductionClosureExcludes("pangrova-metastore-file-api", crossDomain);
+        assertProductionClosureExcludes("pangrova-metastore-file-postgresql", crossDomain);
+        assertThat(MODEL.pomDependencies("pangrova-metastore-file-postgresql"))
+                .containsEntry("pangrova-metastore-file-api", "compile")
+                .doesNotContainKeys("pangrova-metastore-workflow-api", "pangrova-metastore-workflow-postgresql");
+        assertThat(MODEL.pomDependencies("pangrova-metastore-workflow-api"))
                 .containsEntry("pangrova-file", "compile")
-                .containsEntry("pangrova-persistence-file-api", "compile")
+                .containsEntry("pangrova-metastore-file-api", "compile")
                 .containsEntry("pangrova-table", "compile");
-        assertThat(MODEL.pomDependencies("pangrova-persistence-workflow-postgresql"))
-                .containsEntry("pangrova-persistence-file-api", "compile")
-                .doesNotContainKeys("pangrova-persistence-file-postgresql", "pangrova-coordination-control",
+        assertThat(MODEL.pomDependencies("pangrova-metastore-workflow-postgresql"))
+                .containsEntry("pangrova-metastore-file-api", "compile")
+                .doesNotContainKeys("pangrova-metastore-file-postgresql", "pangrova-coordination-control",
                         "pangrova-server-coordinator");
         assertThat(MODEL.pomDependencies("pangrova-coordination-control"))
-                .containsEntry("pangrova-persistence-workflow-api", "compile")
-                .containsEntry("pangrova-persistence-workflow-postgresql", "test");
+                .containsEntry("pangrova-metastore-workflow-api", "compile")
+                .containsEntry("pangrova-metastore-workflow-postgresql", "test");
         assertThat(MODEL.imports("pangrova-coordination-control").get("main"))
-                .doesNotContain("pangrova-persistence-workflow-postgresql");
+                .doesNotContain("pangrova-metastore-workflow-postgresql");
     }
 
     @Test
     void metadataCatalogProductionClosureExcludesGenerationAndIndexingFixtureDependencies() {
         String catalog = "pangrova-metadata-catalog";
         Set<String> fixtureDependencies = Set.of("pangrova-security-codec", "pangrova-generation-api",
-                "pangrova-persistence-jdbc-api", "pangrova-persistence-query-api", "pangrova-generation-codec",
-                "pangrova-persistence-jdbc-support", "pangrova-persistence-generation-api", "pangrova-generation-workflow");
+                "pangrova-metastore-jdbc-api", "pangrova-metastore-query-api", "pangrova-generation-codec",
+                "pangrova-metastore-jdbc-support", "pangrova-metastore-generation-api", "pangrova-generation-workflow");
         for (String fixture : fixtureDependencies) {
             assertThat(MODEL.pomDependencies(catalog)).containsEntry(fixture, "test");
         }
         assertThat(MODEL.pomDependencies(catalog)).doesNotContainKey("pangrova-indexing-api")
-                .containsEntry("pangrova-schema-migrations", "runtime");
+                .containsEntry("pangrova-metastore-migrations", "runtime");
         // Query persistence remains reachable through Governance Runtime; it is not a direct catalog contract.
         assertProductionClosureExcludes(catalog, Set.of("pangrova-function-api", "pangrova-generation-api",
                 "pangrova-generation-codec", "pangrova-generation-workflow", "pangrova-indexing-api",
-                "pangrova-persistence-generation-api", "pangrova-persistence-jdbc-api", "pangrova-persistence-jdbc-support",
+                "pangrova-metastore-generation-api", "pangrova-metastore-jdbc-api", "pangrova-metastore-jdbc-support",
                 "pangrova-protocol", "pangrova-security-codec", "pangrova-shuffle-api"));
     }
 
     @Test
     void executionContextProductionClosureExcludesGenerationAndQueryPersistencePorts() {
         assertProductionClosureExcludes("pangrova-execution-context",
-                Set.of("pangrova-persistence-generation-api", "pangrova-persistence-query-api"));
+                Set.of("pangrova-metastore-generation-api", "pangrova-metastore-query-api"));
+    }
+
+    @Test
+    void coreDomainsDoNotChooseInMemoryMetastoreBackends() {
+        Set<String> providers = Set.of("pangrova-metastore-coordination-memory", "pangrova-metastore-query-memory",
+                "pangrova-metastore-security-memory", "pangrova-metastore-streaming-memory",
+                "pangrova-metastore-table-memory");
+        assertThat(MODEL.policies().keySet()).as("Forbidden backends must be real reactor artifacts")
+                .containsAll(providers);
+        for (String core : List.of("pangrova-query", "pangrova-table", "pangrova-indexing-api", "pangrova-file",
+                "pangrova-security-api", "pangrova-security-access")) {
+            assertProductionClosureExcludes(core, providers);
+        }
     }
 
     @Test
     void queryProductionClosureExcludesBackendsAndProcessAssembly() {
-        Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
-                "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
-                "pangrova-persistence-file-postgresql",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
+                "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
+                "pangrova-metastore-file-postgresql",
                 "pangrova-coordination-control", "pangrova-server-coordinator", "pangrova-worker", "pangrova-planner");
         for (String root : List.of("pangrova-query")) {
             assertProductionClosureExcludes(root, forbidden);
@@ -183,10 +198,10 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void tableProductionClosureExcludesBackendsAndProcessAssembly() {
-        Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
-                "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
-                "pangrova-persistence-file-postgresql",
-                "pangrova-persistence-security-postgresql", "pangrova-persistence-security-memory",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
+                "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
+                "pangrova-metastore-file-postgresql",
+                "pangrova-metastore-security-postgresql", "pangrova-metastore-security-memory",
                 "pangrova-testing-kit", "pangrova-coordination-control", "pangrova-server-coordinator",
                 "pangrova-worker", "pangrova-metadata-catalog",
                 "pangrova-planner");
@@ -212,11 +227,11 @@ class ModuleDependencyPropertyTest {
                 .containsEntry("pangrova-batch", "compile");
         assertThat(MODEL.pomDependencies("pangrova-indexing-lifecycle"))
                 .containsEntry("pangrova-types", "compile");
-        Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
-                "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
-                "pangrova-persistence-file-postgresql",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
+                "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
+                "pangrova-metastore-file-postgresql",
                 "pangrova-coordination-control", "pangrova-server-coordinator", "pangrova-worker", "pangrova-planner", "pangrova-indexing-lifecycle", "pangrova-indexing-codec",
-                "pangrova-metadata-catalog", "pangrova-protocol", "pangrova-persistence-generation-api");
+                "pangrova-metadata-catalog", "pangrova-protocol", "pangrova-metastore-generation-api");
         for (String root : List.of("pangrova-indexing-api")) {
             assertProductionClosureExcludes(root, forbidden);
         }
@@ -226,8 +241,8 @@ class ModuleDependencyPropertyTest {
     void indexingImplementationBoundariesExcludeReverseDependencies() {
         Map<String, Set<String>> boundaries = Map.of(
                 "pangrova-indexing-lifecycle", Set.of("pangrova-indexing-strategies-builtin", "pangrova-planner",
-                        "pangrova-generation-workflow", "pangrova-persistence-generation-api",
-                        "pangrova-query", "pangrova-persistence-query-api"),
+                        "pangrova-generation-workflow", "pangrova-metastore-generation-api",
+                        "pangrova-query", "pangrova-metastore-query-api"),
                 "pangrova-planner", Set.of("pangrova-indexing-lifecycle", "pangrova-indexing-strategies-builtin"),
                 "pangrova-indexing-codec", Set.of("pangrova-indexing-lifecycle", "pangrova-indexing-strategies-builtin"),
                 "pangrova-indexing-strategies-builtin", Set.of("pangrova-indexing-lifecycle",
@@ -251,21 +266,21 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void filePersistenceBackendIsSelectedOnlyByAssembly() {
-        for (String root : List.of("pangrova-persistence-file-api", "pangrova-file",
+        for (String root : List.of("pangrova-metastore-file-api", "pangrova-file",
                 "pangrova-coordination-control", "pangrova-worker")) {
             Set<String> forbidden = root.equals("pangrova-worker")
-                    ? Set.of("pangrova-persistence-file-api", "pangrova-persistence-file-postgresql")
-                    : Set.of("pangrova-persistence-file-postgresql");
+                    ? Set.of("pangrova-metastore-file-api", "pangrova-metastore-file-postgresql")
+                    : Set.of("pangrova-metastore-file-postgresql");
             assertProductionClosureExcludes(root, forbidden);
         }
     }
 
     @Test
     void fileProductionClosureExcludesBackendsAndProcessAssembly() {
-        Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
-                "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
-                "pangrova-persistence-file-postgresql",
-                "pangrova-persistence-security-postgresql", "pangrova-persistence-security-memory",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
+                "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
+                "pangrova-metastore-file-postgresql",
+                "pangrova-metastore-security-postgresql", "pangrova-metastore-security-memory",
                 "pangrova-testing-kit", "pangrova-coordination-control", "pangrova-server-coordinator",
                 "pangrova-worker", "pangrova-metadata-catalog",
                 "pangrova-planner");
@@ -276,10 +291,10 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void securityProductionClosureExcludesBackendsAndTestFixtures() {
-        Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
-                "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
-                "pangrova-persistence-file-postgresql",
-                "pangrova-persistence-security-postgresql", "pangrova-persistence-security-memory",
+        Set<String> forbidden = Set.of("pangrova-metastore-generation-postgresql",
+                "pangrova-metastore-table-postgresql", "pangrova-metastore-table-memory",
+                "pangrova-metastore-file-postgresql",
+                "pangrova-metastore-security-postgresql", "pangrova-metastore-security-memory",
                 "pangrova-testing-kit", "pangrova-coordination-control", "pangrova-server-coordinator",
                 "pangrova-worker");
         for (String root : List.of("pangrova-security-api", "pangrova-security-access")) {
@@ -345,10 +360,10 @@ class ModuleDependencyPropertyTest {
                 .map(Map.Entry::getKey).toList())
                 .containsExactlyInAnyOrder("pangrova-ai-api", "pangrova-common");
         assertProductionClosureExcludes("pangrova-ai-config", Set.of("pangrova-ai-control",
-                "pangrova-persistence-ai-postgresql", "pangrova-protocol", "pangrova-ai-worker",
+                "pangrova-metastore-ai-postgresql", "pangrova-protocol", "pangrova-ai-worker",
                 "pangrova-worker", "pangrova-ai-http", "pangrova-ai-openai", "pangrova-ai-qwen"));
 
-        Set<String> stateArtifacts = Set.of("pangrova-ai-control", "pangrova-persistence-ai-postgresql");
+        Set<String> stateArtifacts = Set.of("pangrova-ai-control", "pangrova-metastore-ai-postgresql");
         for (String role : List.of("pangrova-worker", "pangrova-ai-worker", "pangrova-server-worker")) {
             assertProductionClosureExcludes(role, stateArtifacts);
         }

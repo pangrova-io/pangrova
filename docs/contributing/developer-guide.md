@@ -65,6 +65,30 @@ and dependency directories are excluded from the Docker build context and
 can be left in place or moved out of the checkout after stopping the build.
 No migration step deletes local data or shared dependency caches.
 
+For a standalone Lance SDK build, use `./pangrova-lance/bin/build-lance-ffi.sh`
+from the repository root. This produces one sealed archive at
+`pangrova-lance/target/<target>/release/liblance_c_ffi.a`; the pinned Rust
+toolchain, lockfile, Lance C header and SDK fixtures live in `pangrova-lance/`.
+The format-neutral transport crate and its C header are owned by
+`pangrova-filesystem/pangrova-filesystem-native/`. They are built into the same
+archive rather than linked as a second Rust library. CMake imports both headers
+and verifies the archive receipt; Java SPI, JNI and the Velox execution bridge
+retain their existing entry points.
+
+Do not point `LANCE_FFI_PREFIX` at an old archive: the seal includes the source
+layout, both headers and the canonical protocol inputs.
+
+Within `pangrova-lance`, use the C header `include/lance_c_ffi.h` as the external
+entry point and `src/ffi/` for its implementation. Start in `src/table/snapshot.rs`
+for an immutable read session. Its index, maintenance and mutation submodules
+stay attached to the same session so its ownership checks remain private.
+Use `src/read/` for scans and Arrow output, `src/write/` for staging and candidate
+preparation, and `src/blob/` for media contracts and ownership. Format-neutral
+provider transport stays in the independent Native filesystem module; the
+Lance-specific adapters are in `src/storage/`. Production behavior belongs
+under these domains; SDK-only fixtures live in `sdk-tests/` and are admitted by
+the separate qualification module.
+
 Both Maven and Native function-contract generators require Python 3.10+. Ensure
 `python3` on `PATH` selects that interpreter, including test subprocesses. Set
 `-Dpangrova.function-contract.python=/absolute/path/to/python3` for Maven,

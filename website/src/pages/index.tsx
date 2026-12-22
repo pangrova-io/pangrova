@@ -1,5 +1,6 @@
 import React from 'react';
 import clsx from 'clsx';
+import Head from '@docusaurus/Head';
 import Link from '@docusaurus/Link';
 import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 import Layout from '@theme/Layout';
@@ -7,6 +8,10 @@ import CodeBlock from '@theme/CodeBlock';
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 import styles from './index.module.css';
+
+const homeTitle = 'Pangrova | Open Multimodal Data Foundation and Lakehouse SQL';
+const homeDescription =
+  'Open-source distributed SQL for lakehouse analytics and retrieval, with a roadmap for versioned multimodal data and AI training.';
 
 type IconName = 'bolt' | 'database' | 'sparkles' | 'network' | 'shield' | 'pulse';
 
@@ -186,10 +191,8 @@ function Hero() {
           </div>
           <h1 className={styles.heroTitle}>{siteConfig.tagline}</h1>
           <p className={styles.heroSubtitle}>
-            {siteConfig.title} is a distributed SQL engine for lakehouse analytics and AI
-            retrieval. It combines Apache Calcite planning with C++20 / Velox execution,
-            Arrow Flight exchange, and connectors for Apache Iceberg, Apache Paimon, and
-            managed Lance datasets.
+            Manage, store, query, and serve versioned tables, media, and sensor data for analytics
+            and AI training.
           </p>
           <div className={styles.buttons}>
             <Link className="button button--primary button--lg" to="/docs/getting-started/quickstart/">
@@ -212,6 +215,39 @@ function Hero() {
         </div>
       </div>
     </header>
+  );
+}
+
+function CapabilitiesAndVision() {
+  return (
+    <section className={styles.section} aria-label="Capabilities and roadmap">
+      <div className="container">
+        <div className={styles.split}>
+          <div>
+            <h2 className={styles.sectionTitleLeft}>Available today</h2>
+            <p className={styles.sectionLeadLeft}>
+              Pangrova is an open-source distributed SQL engine for Apache Iceberg, Apache Paimon,
+              and managed Lance, with scalar, vector, and full-text retrieval on supported query
+              paths.
+            </p>
+            <p>
+              <Link to="/docs/getting-started/connectors/">Connector capability matrix</Link>
+              {' · '}
+              <Link to="/docs/getting-started/clients/multimodal-pilot/">Multimodal data pilot</Link>
+            </p>
+          </div>
+          <div>
+            <h2 className={styles.sectionTitleLeft}>What we're building</h2>
+            <p className={styles.sectionLeadLeft}>
+              We're building an open foundation where teams can turn the same governed data into
+              analytical insights, reproducible training datasets, and replayable episodes for
+              robotics and autonomous driving.
+            </p>
+            <Link to="/docs/getting-started/roadmap/">Development roadmap</Link>
+          </div>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -443,11 +479,14 @@ function Community() {
 
 export default function Home(): React.JSX.Element {
   return (
-    <Layout
-      title="Distributed SQL for Open Lakehouses"
-      description="Pangrova is an open-source distributed SQL engine for open lakehouses, combining Apache Calcite planning, C++20 / Velox execution, Arrow Flight exchange, and connectors for Apache Iceberg and Apache Paimon.">
+    <Layout description={homeDescription}>
+      <Head>
+        <title>{homeTitle}</title>
+        <meta property="og:title" content={homeTitle} />
+      </Head>
       <Hero />
       <main>
+        <CapabilitiesAndVision />
         <Features />
         <Architecture />
         <QuickStart />

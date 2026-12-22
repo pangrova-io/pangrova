@@ -37,11 +37,11 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-persistence-query-api</artifactId>
+            <artifactId>pangrova-metastore-query-api</artifactId>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-persistence-security-api</artifactId>
+            <artifactId>pangrova-metastore-security-api</artifactId>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>

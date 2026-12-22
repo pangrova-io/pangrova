@@ -17,11 +17,12 @@ for relative in \
     pangrova-velox/CMakeLists.txt pangrova-velox/CMakePresets.json \
     pangrova-velox/jni_exported_symbols.map pangrova-velox/jni_exported_symbols_macos.list \
     pangrova-velox/patch_flight_types.py \
-    pangrova-velox/lance-ffi/src pangrova-velox/lance-ffi/include \
-    pangrova-velox/filesystem-transport/build.rs \
-    pangrova-velox/filesystem-transport/src pangrova-velox/filesystem-transport/Cargo.toml \
-    pangrova-velox/lance-ffi/.cargo pangrova-velox/lance-ffi/build.rs \
-    pangrova-velox/lance-ffi/Cargo.toml \
-    pangrova-velox/lance-ffi/Cargo.lock pangrova-velox/lance-ffi/rust-toolchain.toml; do
+    pangrova-lance/src pangrova-lance/include pangrova-lance/bin \
+    pangrova-filesystem/pangrova-filesystem-native/build.rs \
+    pangrova-filesystem/pangrova-filesystem-native/src pangrova-filesystem/pangrova-filesystem-native/include \
+    pangrova-filesystem/pangrova-filesystem-native/Cargo.toml \
+    pangrova-lance/.cargo pangrova-lance/build.rs \
+    pangrova-lance/Cargo.toml \
+    pangrova-lance/Cargo.lock pangrova-lance/rust-toolchain.toml; do
     diff -rq -x __pycache__ "$expected/$relative" "$native_checkout/$relative"
 done

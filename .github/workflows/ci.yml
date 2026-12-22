@@ -681,13 +681,22 @@ jobs:
               -f 2 -wi 2 -i 3 -t 1 -foe true -jvmArgsAppend '-Xms512m -Xmx512m' \
               -rf json -rff "target/jmh/$2.json"
           }
-          measure "jmh-base/$jar" base
-          measure "$jar" candidate
+          executables="$RUNNER_TEMP/jmh-executables"
+          mkdir -p "$executables"
+          canonicalizer=pangrova-testing/pangrova-testing-benchmark/scripts/canonical-jmh-jar.py
+          sha256sum "jmh-base/$jar" "$jar" > target/jmh/raw-harness-sha256.txt
+          python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"
+          python3 "$canonicalizer" "$jar" "$executables/candidate.jar"
+          (cd "$executables" && sha256sum base.jar candidate.jar) > target/jmh/harness-sha256.txt
+          measure "$executables/base.jar" base
+          measure "$executables/candidate.jar" candidate
 
       - name: Check for regressions (>10% = fail)
         run: |
           bash pangrova-testing/pangrova-testing-benchmark/scripts/jmh-regression-check.sh \
-            target/jmh/candidate.json target/jmh/base.json 0.10
+            target/jmh/candidate.json target/jmh/base.json 0.10 \
+            --harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar" \
+                        "$RUNNER_TEMP/jmh-executables/base.jar"
 
       - name: Upload JMH results
         if: always()

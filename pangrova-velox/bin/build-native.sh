@@ -54,7 +54,7 @@ echo "  VELOX_BUILD_DIR=$VELOX_BUILD_DIR"
 echo "  VELOX_INSTALL_PREFIX=$VELOX_INSTALL_PREFIX"
 
 log "Step 3/6: Build required Lance C FFI"
-"$SCRIPT_DIR/build-lance-ffi.sh"
+"$NATIVE_ROOT/../pangrova-lance/bin/build-lance-ffi.sh"
 
 log "Step 4/6: CMake configure"
 if $CLEAN && [[ -d "$NATIVE_ROOT/build" ]]; then

@@ -8,8 +8,8 @@ const siteBaseUrl = process.env.PANGROVA_SITE_BASE_URL ?? '/pangrova/';
 
 const config: Config = {
   title: 'Pangrova',
-  tagline: 'Distributed SQL for open lakehouses',
-  favicon: 'img/favicon.ico',
+  tagline: 'The Open Multimodal Data Foundation for Analytics and AI',
+  favicon: 'img/pangrova-favicon.ico',
 
   url: siteUrl,
   baseUrl: siteBaseUrl,

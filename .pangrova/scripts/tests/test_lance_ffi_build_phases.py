@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[3] / "pangrova-velox/bin/build-lance-ffi.sh"
+SCRIPT = Path(__file__).resolve().parents[3] / "pangrova-lance/bin/build-lance-ffi.sh"
 TARGET = "x86_64-unknown-linux-gnu"
 TRANSFER_WARNING = "warning: spurious network error (3 tries remaining): transfer too slow"
 
@@ -59,13 +59,13 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.native = self.root / "pangrova-velox"
+        self.native = self.root / "pangrova-lance"
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
         self.script = self.native / "bin/build-lance-ffi.sh"
         self.script.parent.mkdir(parents=True)
         shutil.copyfile(SCRIPT, self.script)
-        self.write(self.native / "lance-ffi/Cargo.toml", "[package]\nname = 'fixture'\n")
+        self.write(self.native / "Cargo.toml", "[package]\nname = 'fixture'\n")
         self.write(self.script.parent / "lance-ffi-provenance.py", PROVENANCE_FIXTURE)
         for name, content in (("cargo", CARGO_FIXTURE), ("rustc", "#!/bin/sh\nexit 0\n")):
             path = self.bin_dir / name

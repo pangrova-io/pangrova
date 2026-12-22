@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -21,10 +23,10 @@ spec.loader.exec_module(scope)
 class LanceCiScopeTest(unittest.TestCase):
     def test_all_original_inputs_and_main_ci_select_the_complete_chain(self):
         for path in (
-                "pangrova-velox/lance-ffi/sdk-tests/modern-catalog/README.md",
+                "pangrova-lance/sdk-tests/modern-catalog/README.md",
                 "pangrova-velox/src/lance/LanceOrdinaryFileStage.h",
                 "pangrova-velox/src/engine/columnar/FixedVectorArrayProjection.h",
-                "pangrova-velox/filesystem-transport/README.md",
+                "pangrova-filesystem/pangrova-filesystem-native/README.md",
                 "pangrova-velox/src/lance/LanceBlobInputReader.cpp",
                 "pangrova-velox/src/lance/LanceBlobInputProjection.h",
                 "pangrova-velox/src/lance/LanceBlobInputSpool.test.cpp",
@@ -34,8 +36,8 @@ class LanceCiScopeTest(unittest.TestCase):
                 "pangrova-velox/src/engine/resource/OrderedTabularChunkWriter.cpp",
                 "pangrova-velox/src/engine/resource/BoundedTabularOutputStream.cpp",
                 "pangrova-velox/src/engine/resource/FileContentIdentity.h",
-                "pangrova-velox/bin/build-lance-ffi.sh",
-                "pangrova-velox/bin/lance-ffi-provenance.py",
+                "pangrova-lance/bin/build-lance-ffi.sh",
+                "pangrova-lance/bin/lance-ffi-provenance.py",
                 "pangrova-protocol/src/main/proto/substrait/plan.proto",
                 "pangrova-protocol/src/main/proto-imports/google/protobuf/any.proto",
                 ".pangrova/scripts/proto-descriptors/README.md",
@@ -58,7 +60,7 @@ class LanceCiScopeTest(unittest.TestCase):
         self.assertFalse(scope.needs_lance_sdk([
             "docs/getting-started/connectors/lance.md",
             "pangrova-velox/README.md",
-            "pangrova-velox/lance-ffi-other/src/lib.rs",
+            "pangrova-lance-other/src/lib.rs",
             "pangrova-velox/src/lance/LanceBlobInputReaderTest.cpp",
             "pangrova-velox/src/lance/LanceBlobInputReader.cpp/child.h",
             "pangrova-velox/src/lance/LanceBlobInputLimits.cpp",
@@ -80,7 +82,7 @@ class LanceCiScopeTest(unittest.TestCase):
             git("init", "-q")
             git("config", "user.name", "Gate Test")
             git("config", "user.email", "gate-test@example.invalid")
-            path = "pangrova-velox/lance-ffi/README.md"
+            path = "pangrova-lance/README.md"
             fixture = Path(work) / path
             fixture.parent.mkdir(parents=True)
             fixture.write_text("fixture\n")
@@ -98,6 +100,26 @@ class LanceCiScopeTest(unittest.TestCase):
                 for gate in ("lance_sdk", "runtime", "native", "python_sdk"):
                     self.assertEqual(outputs[gate], "true", gate)
                 self.assertEqual(len(json.loads(outputs["native_matrix"])), 3)
+
+    def test_linked_probes_can_find_project_headers_from_ci_search_roots(self):
+        workflow = WORKFLOW.read_text()
+        fixture = ROOT / "pangrova-lance/sdk-tests/modern-catalog"
+        compiler = '"${CXX:-c++}"'
+        for probe in ("modern_managed_abi_probe.cc", "modern_write_abi_probe.cc",
+                      "modern_schema_evolution_abi_probe.cc"):
+            with self.subTest(probe=probe):
+                before = workflow.split(f'"$fixture/{probe}"', 1)[0]
+                self.assertLess(len(before), len(workflow), f"missing linked CI probe {probe}")
+                command = shlex.split(before.rsplit(compiler, 1)[1].replace(chr(92) + "\n", " "))
+                roots = [fixture]
+                for index, arg in enumerate(command[:-1]):
+                    if arg == "-I" and not command[index + 1].startswith("$"):
+                        roots.append(ROOT / command[index + 1])
+                includes = re.findall(r'^#include "([^"]+)"', (fixture / probe).read_text(), re.MULTILINE)
+                self.assertIn("lance_c_ffi.h", includes)
+                for name in includes:
+                    self.assertTrue(any((root / name).is_file() for root in roots),
+                                    f"{probe}: CI cannot resolve project header {name}")
 
     def test_only_reusable_call_and_matching_verified_checkout_can_run_the_probes(self):
         workflow = WORKFLOW.read_text()

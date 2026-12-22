@@ -66,7 +66,7 @@ not change them or the optional Indexing activation path.
 Immutable dispatch/dependency/page/split reads are owned by
 `org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries`. They retain the caller's
 connection and do not begin, commit or close its transaction. The canonical historical SQL sequence is now owned by the resource-only
-`pangrova-schema-migrations` artifact, consumed by Metadata as a runtime dependency.
+`pangrova-metastore-migrations` artifact, consumed by Metadata as a runtime dependency.
 Its `db/migration` location, filenames, versions and bytes are unchanged;
 `META-INF/pangrova/schema-migrations.tsv` records their original hashes.
 Server owns generation bootstrap and cross-domain provider composition; Metadata
@@ -135,9 +135,9 @@ private current-authority context implements a read-only view; that view is not 
 authorization credential and is never accepted as a JDBC authorization input.
 
 Generation storage contracts and PostgreSQL implementations now belong to
-`pangrova-persistence-generation-api` and
-`pangrova-persistence-generation-postgresql`; the five same-connection participant
-interfaces belong to `pangrova-persistence-jdbc-api`. Generation Core owns canonical
+`pangrova-metastore-generation-api` and
+`pangrova-metastore-generation-postgresql`; the five same-connection participant
+interfaces belong to `pangrova-metastore-jdbc-api`. Generation Core owns canonical
 encoding, graph construction and publication routing, with no JDBC dependency.
 The private `PostgresCurrentGenerationAuthority` is issued only by fresh provider
 resolution; its read-only `CurrentGenerationAuthority` view belongs to Generation API
@@ -853,7 +853,7 @@ tests and metadata-less modes.
 
 ### 5.1 Canonical PostgreSQL initialization
 
-`pangrova-schema-migrations` is the sole owner of `db/migration` resources and the
+`pangrova-metastore-migrations` is the sole owner of `db/migration` resources and the
 checksum manifest. Server and PostgreSQL tests use that bundle to initialize an empty
 database. Repositories never create parallel schemas. The new project does not need
 historical data conversion, dual writes, or compatibility stores.
@@ -874,8 +874,8 @@ are the executable PostgreSQL specification.
 | Deployment-fenced projection + invalidation + receipt | `MetadataProjectionTransactions` | `PostgresMetadataProjectionTransactions` |
 | Source progress, diagnostics and completion receipts | `MetadataSyncRepository` | `PostgresMetadataSyncRepository` |
 
-The projection transaction contract is owned by `pangrova-persistence-workflow-api`,
-with the PostgreSQL coordinator in `pangrova-persistence-workflow-postgresql`;
+The projection transaction contract is owned by `pangrova-metastore-workflow-api`,
+with the PostgreSQL coordinator in `pangrova-metastore-workflow-postgresql`;
 Catalog Persistence retains the deployment, projection-read, and synchronization
 ports.
 
@@ -1275,20 +1275,20 @@ pangrova-metadata/
   pangrova-metadata-api/       # metadata.api values and provider contracts
   pangrova-metadata-codec/     # shared table metadata encoding
   pangrova-metadata-catalog/      # domain orchestration, caches and remaining adapters
-pangrova-persistence/
-  pangrova-persistence-catalog-api/
+pangrova-metastore/
+  pangrova-metastore-catalog-api/
     .../api/catalog/          # deployment authority
     .../api/projection/       # table and schema projection ports
     .../api/synchronization/  # checkpoints and run receipts
     .../api/dependency/       # dependency graph port
     .../api/invalidation/     # maintenance port
-  pangrova-persistence-catalog-postgresql/
+  pangrova-metastore-catalog-postgresql/
     .../postgresql/catalog/
     .../postgresql/projection/
     .../postgresql/synchronization/
     .../postgresql/invalidation/
     .../postgresql/transaction/ # internal, not consumer-exported
-pangrova-schema-migrations/  # sole canonical initialization resource bundle
+  pangrova-metastore-migrations/  # sole canonical initialization resource bundle
 ```
 
 This is the currently implemented ownership, not a claim that all Metadata adapters,

@@ -21,7 +21,7 @@ startup and re-prepend its directory before configuring Velox, because a shim
 without its Modules directory aborts configuration. CI jobs never install native prerequisites
 ad hoc; they call `.github/actions/setup-native-build`, which installs that contract
 on Ubuntu (build-essential, autotools, rustup with the channel pinned by
-`pangrova-velox/lance-ffi/rust-toolchain.toml`) or reuses the macOS
+`pangrova-lance/rust-toolchain.toml`) or reuses the macOS
 image's tools and an installed Homebrew LLVM 15+ (installing only missing
 formulae without upgrading bottles) and then runs `--check-tools`, so a missing
 tool fails fast with its name. Keep the Velox pin in `dependency-versions.txt`
@@ -81,7 +81,7 @@ when inputs change. Reuse the build directory for incremental compilation.
 
 ```bash
 source "${PANGROVA_HOME:-$HOME/.pangrova}/env.sh"
-./pangrova-velox/bin/build-lance-ffi.sh    # required before every fresh configure; --all for all platforms
+./pangrova-lance/bin/build-lance-ffi.sh    # required before every fresh configure; --all for all platforms
 cmake --preset dev-release -S pangrova-velox
 cmake --build pangrova-velox/build --parallel
 python3 pangrova-velox/bin/run-native-tests.py -- --no-tests=error
