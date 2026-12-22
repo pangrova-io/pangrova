@@ -297,8 +297,8 @@ function Architecture() {
         </div>
         <div className={styles.archFrame}>
           <img
-            src="img/architecture-overview.png"
-            alt="Pangrova architecture: clients, streaming and AI ingestion, Java Coordinator, durable control state, Workers with native execution, Connector SPI, lakehouse storage, and platform services"
+            src="img/architecture-overview.svg"
+            alt="Pangrova architecture: JDBC, REST, CLI and Python clients; the Coordinator, Metastore, native Workers and Arrow Flight; lakehouse storage and external training data consumption. Rust client planned."
             className={styles.archImage}
           />
         </div>

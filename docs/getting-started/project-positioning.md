@@ -1,14 +1,24 @@
 ---
 title: "Project positioning"
-description: "Understand Pangrova's purpose, open lakehouse architecture, product boundary, and current qualification limits."
+description: "Understand Pangrova's open multimodal data foundation vision, current lakehouse SQL capabilities, and product boundary."
 ---
 
 # Project positioning {#project-positioning-value-and-target-customers}
 
-Pangrova is an open-source distributed SQL query engine for open lakehouses.
-It aims to provide a shared data-management and query foundation for relational
-analytics and retrieval without requiring existing tables to be copied into
-a separate proprietary storage format.
+Pangrova is building **The Open Multimodal Data Foundation for Analytics and AI**.
+
+**Available today.** Pangrova is an open-source distributed SQL engine for open
+lakehouses. It supports relational analytics and documented retrieval paths
+over existing tables without requiring migration to a proprietary storage
+format. The [connector capability matrix](connectors/index.md) and
+[multimodal data pilot](clients/multimodal-pilot.md) describe supported paths
+and prerequisites.
+
+**What we're building.** We want teams to manage, store, query, and serve
+versioned tables, media, and sensor data. The goal is to turn the same governed
+data into analytical insights, reproducible training datasets, and replayable
+episodes for robotics and autonomous driving. These end-to-end workflows are
+a direction for the project, not a production support claim.
 
 ## Core Problems
 
