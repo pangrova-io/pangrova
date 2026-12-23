@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import platform
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -29,7 +30,8 @@ def observed_plan(start, digest, profile="24h", tier="initial"):
     hours = {"24h": 24, "72h": 72, "7d-window": 168}[profile]
     return {"contract": "observed-file-campaign-plan-v1", "profile": profile,
             "tier": tier, "build_reference": "a"*40, "cache_observation": "initial",
-            "ordered_manifest_sha256": digest, "start_wall_ns": start,
+            "ordered_manifest_sha256": digest, "window_bytes": 4, "parallelism": 1,
+            "client_platform": f"{platform.system()}-{platform.machine()}", "start_wall_ns": start,
             "stop_wall_ns": start+hours*3600*_NS,
             "maximum_under_target_ns": 10*_NS, "maximum_completion_gap_ns": 10*_NS,
             "minimum_host_fingerprints": 2, "maximum_envelope_overhead_ns": 10*_NS,
@@ -162,8 +164,35 @@ class MultimodalFileCampaignTest(unittest.TestCase):
                                capture_output=True,text=True,timeout=20)
             self.assertNotEqual(bad.returncode,0)
             self.assertFalse(wrong_roster.exists())
+            # All raw sample receipts remain structurally valid in these changes.
+            # The multi-shard observed plan must nevertheless reject unlike settings.
+            plan["ordered_manifest_sha256"] = roster.hexdigest()
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             report = work / entries[1]["report"]
             original = json.loads(report.read_text())
+            for change in ({"parallelism": 2}, {"client_platform": "Other-platform"}):
+                report.write_text(json.dumps(original | change), encoding="utf-8")
+                # Generic diagnostics are still supported, but cannot qualify the
+                # predeclared comparison.
+                diagnostic = work / f"mixed-{next(iter(change))}.json"
+                result = subprocess.run(args + [str(diagnostic)], capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                self.assertEqual(json.loads(diagnostic.read_text())["status"], "observed-file-evidence-only")
+                absent = work / "mixed-must-not-exist.json"
+                result = subprocess.run(args + [str(absent), "--observation-plan", str(plan_path)],
+                                        capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("configuration differs", result.stderr)
+                self.assertFalse(absent.exists())
+            report.write_text(json.dumps(original), encoding="utf-8")
+            # Even intact receipts cannot qualify a different approved window.
+            plan_path.write_text(json.dumps(plan | {"window_bytes": 8}), encoding="utf-8")
+            result = subprocess.run(args + [str(absent), "--observation-plan", str(plan_path)],
+                                    capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("configuration differs", result.stderr)
+            self.assertFalse(absent.exists())
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
             absent = work / "must-not-exist.json"
             for change in ({"build_reference": "b" * 40},
                            {"verified_bytes": original["verified_bytes"] + 1},
@@ -223,7 +252,8 @@ class MultimodalFileCampaignTest(unittest.TestCase):
                            {"maximum_under_target_ns":301*_NS},
                            {"maximum_completion_gap_ns":0},
                            {"minimum_host_fingerprints":1},
-                           {"minimum_distinct_samples":1}):
+                           {"minimum_distinct_samples":1}, {"window_bytes":0},
+                           {"parallelism":129}, {"client_platform":""}):
                 with self.assertRaises(ValueError):
                     validate_plan(plan|change,**kwargs)
         pb=observed_plan(10*_NS,"a"*64,"24h","petabyte")

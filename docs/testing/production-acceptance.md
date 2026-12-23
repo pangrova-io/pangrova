@@ -198,6 +198,9 @@ plan = {
     "build_reference": os.environ["BUILD_SHA"],
     "cache_observation": "initial",
     "ordered_manifest_sha256": os.environ["APPROVED_ROSTER_SHA256"],
+    "window_bytes": 64 * 1024**2,
+    "parallelism": 1,
+    "client_platform": "Linux-x86_64",
     "start_wall_ns": start,
     "stop_wall_ns": start + (24 * 3600 + 10) * ns,
     "minimum_host_fingerprints": 2,
@@ -213,6 +216,13 @@ plan = {
 with Path("/private/approved-observation.json").open("x", encoding="utf-8") as out:
     json.dump(plan, out, sort_keys=True)
 ```
+
+Every shard's actual report must match the separately approved FILE window
+size, per-process parallelism and observed client platform exactly. Set these
+values to the intended benchmark configuration before running it. Use separate
+campaigns for heterogeneous configurations; do not pool their rates or
+latencies. These observed labels still do not attest identical physical hardware,
+actual cache state or the provider's physical byte counts.
 
 The fixed tier targets are not caller-reducible: 1 TB/1M/8,
 10 TB/10M/32, 100 TB/100M/128; decimal byte counts and a minimum number of

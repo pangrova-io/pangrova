@@ -12,7 +12,9 @@ import sqlite3
 import tempfile
 
 from compare_multimodal_file_benchmarks import _verify, _MAX_REPORT_BYTES
-from multimodal_file_read_benchmark import _MAX_MANIFEST_BYTES, _parse_request_items, strict_object
+from multimodal_file_read_benchmark import (
+    _MAX_MANIFEST_BYTES, _MAX_WINDOW_BYTES, _parse_request_items, strict_object,
+)
 
 _TIERS = {"initial": (10**12, 10**6, 8), "expansion": (10**13, 10**7, 32),
           "target": (10**14, 10**8, 128), "petabyte": (10**15, None, None)}
@@ -85,7 +87,8 @@ def _coverage(db):
 def validate_plan(plan, *, tier, build_reference, cache_observation):
     """Require independent predeclared inputs; never certify physical production."""
     fields = {"contract", "profile", "tier", "build_reference", "cache_observation",
-              "ordered_manifest_sha256", "start_wall_ns", "stop_wall_ns",
+              "ordered_manifest_sha256", "window_bytes", "parallelism", "client_platform",
+              "start_wall_ns", "stop_wall_ns",
               "maximum_under_target_ns", "maximum_completion_gap_ns", "minimum_host_fingerprints",
               "maximum_envelope_overhead_ns", "maximum_first_byte_p99_ns",
               "maximum_completion_p99_ns", "maximum_requests_per_sample",
@@ -100,6 +103,11 @@ def validate_plan(plan, *, tier, build_reference, cache_observation):
             or type(plan["ordered_manifest_sha256"]) is not str
             or not re.fullmatch("[0-9a-f]{64}", plan["ordered_manifest_sha256"])):
         raise ValueError("Invalid or mismatched independent observation plan")
+    if (type(plan["window_bytes"]) is not int or not 1 <= plan["window_bytes"] <= _MAX_WINDOW_BYTES
+            or type(plan["parallelism"]) is not int or not 1 <= plan["parallelism"] <= 128
+            or type(plan["client_platform"]) is not str
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", plan["client_platform"])):
+        raise ValueError("Invalid independently approved FILE read configuration")
     integers = ("start_wall_ns", "stop_wall_ns", "maximum_under_target_ns", "maximum_completion_gap_ns",
                 "minimum_host_fingerprints", "maximum_envelope_overhead_ns",
                 "maximum_first_byte_p99_ns", "maximum_completion_p99_ns")
@@ -330,6 +338,9 @@ def aggregate(index, *, build_reference, cache_observation, tier, scratch, obser
                 observation = _observe(report)
                 times = [(None,None)] * len(jobs)
                 if observation_plan is not None:
+                    if any(report[key] != observation_plan[key]
+                           for key in ("window_bytes", "parallelism", "client_platform")):
+                        raise ValueError("FILE report configuration differs from the independent observation plan")
                     times = exact_measurement_times(report, observation)
                     if (observation["started_wall_ns"] < observation_plan["start_wall_ns"]
                             or observation["finished_wall_ns"] > observation_plan["stop_wall_ns"]
