@@ -19,13 +19,17 @@ def connect():
                   flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"])
 
 
-def verify(manifest_sha, source_catalog, snapshot):
+def verify(manifest_sha, source, snapshot):
+    source_format = {
+        "lake.db.docs": "PAIMON",
+        "spec_catalog.default.reference_source": "ICEBERG",
+        "dataset_lance.default.reference_source": "LANCE",
+    }[source]
     with connect() as client:
         manifest = get_snapshot_dataset_manifest(client, "spec_catalog", "default", "reference_dataset", 1)
-    fmt = "LANCE" if source_catalog == "dataset_lance" else "ICEBERG"
     if (manifest.manifest_sha256 != manifest_sha
             or tuple((entry.source_id, entry.format, entry.snapshot) for entry in manifest.source_versions)
-            != ((source_catalog + ".default.reference_source", fmt, snapshot),)):
+            != ((source, source_format, snapshot),)):
         raise AssertionError("Tensor read did not bind the original connector snapshot")
     layouts = {layout.column: layout for layout in manifest.tensor_columns}
     if (list(sorted(layouts)) != ["empty_tensor", "tensor"] or layouts["tensor"].unit != "mm"

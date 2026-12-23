@@ -1,6 +1,5 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
-import org.pangrova.testing.integration.catalog.DatasetProducerConsistencyFixture;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -9,6 +8,11 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
+import org.pangrova.testing.integration.catalog.DatasetProducerConsistencyFixture;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
@@ -79,49 +83,95 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                 processes.command("CREATE TABLE " + source
                         + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))",
                         FLIGHT);
-                processes.command("INSERT INTO " + source
-                        + " VALUES (1, X'000000003f800000c020000040500000', X'', ARRAY[1,4]),"
-                        + " (2, CAST(NULL AS VARBINARY), CAST(NULL AS VARBINARY), CAST(NULL AS ARRAY(INTEGER))),"
-                        + " (3, X'41100000000000004100000040e00000', X'', ARRAY[4,1])", FLIGHT);
+                seedTensorRows(processes, source);
                 long snapshot = lance ? metadataScalar(processes, "SELECT visible_version FROM managed_source_heads "
                         + "WHERE table_id=?", lanceIncarnation(processes))
                         : scalar(processes, "SELECT snapshot_id FROM " + source + "$refs WHERE name='main'");
                 assertThat(snapshot).isPositive();
-                processes.command("INSERT INTO " + source
-                        + " VALUES (4, X'3f8000003f8000003f8000003f800000', X'', ARRAY[2,2])", FLIGHT);
-
-                var definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
-                        "source_snapshots", Map.of(source, Long.toString(snapshot)),
-                        "source_query", "SELECT id, tensor, empty_tensor, tensor AS variable_tensor, tensor_shape FROM "
-                                + source,
-                        "schema", Map.of("id", "BIGINT", "tensor", "VARBINARY", "empty_tensor", "VARBINARY",
-                                "variable_tensor", "VARBINARY", "tensor_shape", "ARRAY(INTEGER)"),
-                        "lineage", List.of(source), "retention_until_epoch_ms",
-                        Instant.now().plus(Duration.ofMinutes(4)).toEpochMilli(), "read_strategy", "SNAPSHOT",
-                        "variable_tensor_columns", Map.of("variable_tensor",
-                                Map.of("shape_column", "tensor_shape", "dtype", "float32",
-                                        "axes", List.of("height", "width"), "byte_order", "big", "unit", "mm")),
-                        "tensor_columns", Map.of(
-                                "tensor", Map.of("dtype", "float32", "shape", List.of(2, 2),
-                                        "axes", List.of("height", "width"), "byte_order", "big", "unit", "mm"),
-                                "empty_tensor", Map.of("dtype", "uint8", "shape", List.of(0),
-                                        "axes", List.of("points"), "byte_order", "little", "unit", "1"))));
-                processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
-                        + definition.replace("'", "''") + "'", FLIGHT);
-                processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);
-                var metadata = new Api(processes).get(API);
-                assertThat(metadata.path("state").asText()).isEqualTo("PUBLISHED");
-                assertThat(metadata.path("tensorColumns").size()).isEqualTo(2);
-                assertThat(metadata.path("variableTensorColumns").size()).isEqualTo(1);
-                processes.verifyInstalledFixedTensorClient(metadata.path("manifestSha256").asText(),
-                        catalog, Long.toString(snapshot));
-                processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
+                publishAndReadTensors(processes, source, snapshot);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Tensor Dataset diagnostics at "
                         + processes.retainDiagnostics()));
                 throw failure;
             }
         }
+    }
+
+    @Test
+    void paimonRetainedTensorValuesReachTheInstalledPythonWheel() throws Exception {
+        String source = "lake.db.docs";
+        try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
+            try {
+                processes.allowCatalog("lake", "db");
+                processes.allowCatalog("spec_catalog", "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
+                processes.command("CREATE SCHEMA IF NOT EXISTS lake.db", FLIGHT);
+                processes.startSecondWorker();
+                processes.command("CREATE TABLE " + source
+                        + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))"
+                        + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')", FLIGHT);
+                seedTensorRows(processes, source);
+                var db = processes.metadataDataSource();
+                var catalog = new PostgresCatalogDeploymentRepository(db)
+                        .getCatalogDescriptor("lake").orElseThrow().sourceDeclaration();
+                var key = new SourceTableKey(ProcessSecurityAuthority.TENANT,
+                        new SchemaTableName("db", "docs"));
+                var serving = new JdbcPaimonServingCatalog(
+                        db, catalog.deployment());
+                long snapshot = serving.select(key, java.util.OptionalLong.empty()).orElseThrow()
+                        .publication().snapshot();
+                assertThat(snapshot).isPositive();
+                publishAndReadTensors(processes, source, snapshot);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Paimon Tensor Dataset diagnostics at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void seedTensorRows(IndependentLocalProcesses processes, String source) throws Exception {
+        processes.command("INSERT INTO " + source
+                + " VALUES (1, X'000000003f800000c020000040500000', X'', ARRAY[1,4]),"
+                + " (2, CAST(NULL AS VARBINARY), CAST(NULL AS VARBINARY), CAST(NULL AS ARRAY(INTEGER))),"
+                + " (3, X'41100000000000004100000040e00000', X'', ARRAY[4,1])", FLIGHT);
+    }
+
+    private static void publishAndReadTensors(IndependentLocalProcesses processes, String source, long snapshot) throws Exception {
+        processes.command("INSERT INTO " + source
+                + " VALUES (4, X'3f8000003f8000003f8000003f800000', X'', ARRAY[2,2])", FLIGHT);
+
+        var definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+                "source_snapshots", Map.of(source, Long.toString(snapshot)),
+                "source_query", "SELECT id, tensor, empty_tensor, tensor AS variable_tensor, tensor_shape FROM "
+                        + source,
+                "schema", Map.of("id", "BIGINT", "tensor", "VARBINARY", "empty_tensor", "VARBINARY",
+                        "variable_tensor", "VARBINARY", "tensor_shape", "ARRAY(INTEGER)"),
+                "lineage", List.of(source), "retention_until_epoch_ms",
+                Instant.now().plus(Duration.ofMinutes(4)).toEpochMilli(), "read_strategy", "SNAPSHOT",
+                "variable_tensor_columns", Map.of("variable_tensor",
+                        Map.of("shape_column", "tensor_shape", "dtype", "float32",
+                                "axes", List.of("height", "width"), "byte_order", "big", "unit", "mm")),
+                "tensor_columns", Map.of(
+                        "tensor", Map.of("dtype", "float32", "shape", List.of(2, 2),
+                                "axes", List.of("height", "width"), "byte_order", "big", "unit", "mm"),
+                        "empty_tensor", Map.of("dtype", "uint8", "shape", List.of(0),
+                                "axes", List.of("points"), "byte_order", "little", "unit", "1"))));
+        processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
+                + definition.replace("'", "''") + "'", FLIGHT);
+        processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);
+        var metadata = new Api(processes).get(API);
+        assertThat(metadata.path("state").asText()).isEqualTo("PUBLISHED");
+        assertThat(metadata.path("tensorColumns").size()).isEqualTo(2);
+        assertThat(metadata.path("variableTensorColumns").size()).isEqualTo(1);
+        processes.verifyInstalledFixedTensorClient(metadata.path("manifestSha256").asText(),
+                source, Long.toString(snapshot));
+        processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
     }
 
     private static void verifySnapshot(Sources sources) throws Exception {
