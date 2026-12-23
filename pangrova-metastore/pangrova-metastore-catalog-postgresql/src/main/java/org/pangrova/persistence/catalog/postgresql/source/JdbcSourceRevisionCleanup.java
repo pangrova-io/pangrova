@@ -49,8 +49,9 @@ final class JdbcSourceRevisionCleanup {
             var original = batch(connection, reservation, replay.orElseThrow());
             // Keep the same immutable cleanup receipt pending if another publisher now holds the path.
             // An existing deletion identifier does not grant permission to bypass the live owner check.
-            return hasLiveSibling(connection, reservation, original.cleanupId()) ? Optional.empty()
-                    : Optional.of(original);
+            return hasLiveSibling(connection, reservation, original.cleanupId())
+                    || JdbcDatasetMediaCleanupProtection.active(connection, scope, original.exactRevisions())
+                    ? Optional.empty() : Optional.of(original);
         }
         var objects = new ArrayList<SourceObjectPage.ObjectReference>();
         var revisions = new ArrayList<ExactObjectRevision>();
@@ -69,6 +70,9 @@ final class JdbcSourceRevisionCleanup {
         }
         if (objects.isEmpty()) return Optional.empty();
         requirePageProofs(connection, reservation, objects);
+        // The original Stage provider's COMPLIANCE hold still guards in-flight publication.
+        // A committed Dataset receipt is an additional veto, not proof that other owners are absent.
+        if (JdbcDatasetMediaCleanupProtection.active(connection, scope, revisions)) return Optional.empty();
         String id = UUID.randomUUID().toString().replace("-", "");
         var batch = newBatch(reservation, id, objects, revisions);
         try (var statement = connection.prepareStatement("INSERT INTO managed_source_cleanup_batches("

@@ -271,6 +271,10 @@ class JdbcSourceRevisionReceiptIntegrationTest {
                 statement.executeUpdate("UPDATE managed_source_prepare_invocations SET state='DRAINED',"
                         + "response_sha256=decode(repeat('ab',32),'hex'),drained_at=clock_timestamp()");
             }
+            if (!historical) {
+                DatasetMediaCleanupAssertions.verifyInitialCleanupRequiresNoMediaHold(
+                        connection, reservation, objects.get(1));
+            }
             var batch = JdbcSourceObjectCleanup.reserve(connection, reservation, true).orElseThrow();
             assertThat(batch.objects()).containsExactly(objects.get(1));
             assertThat(holdReason(connection, sidecar)).contains("EXACT_RECLAIM_ACK_PENDING");
@@ -285,6 +289,7 @@ class JdbcSourceRevisionReceiptIntegrationTest {
                 var competingPublication = connection.setSavepoint();
                 try {
                     verifyCleanupReplayRequiresUnsharedPath(connection, reservation, batch);
+                    DatasetMediaCleanupAssertions.verifyCleanupReplayRequiresNoMediaHold(connection, reservation, batch);
                 } finally {
                     connection.rollback(competingPublication);
                 }
