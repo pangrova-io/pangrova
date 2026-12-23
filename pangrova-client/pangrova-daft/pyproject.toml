@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "pangrova-daft"
+version = "0.1.0.dev0"
+requires-python = ">=3.10"
+dependencies = ["pangrova[arrow]==0.1.0.dev0", "daft==0.7.26"]
+[tool.setuptools.packages.find]
+where = ["src"]
