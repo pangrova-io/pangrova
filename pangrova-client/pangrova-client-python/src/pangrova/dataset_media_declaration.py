@@ -47,7 +47,9 @@ def _canonical_instant(value: object) -> bool:
     if "." in value and value[:-1].endswith("000"):
         return False
     try:
-        datetime.fromisoformat(value)
+        # Java Instant's UTC suffix and nanosecond groups were checked above.
+        # Python 3.10's fromisoformat cannot parse those; only check the calendar here.
+        datetime.fromisoformat(value[:19])
         return True
     except ValueError:
         return False

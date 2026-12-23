@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock
 
 from pangrova.errors import ProtocolError
-from pangrova.dataset_media_declaration import FORMAT, append_media_declaration, build_media_declaration, leaf_sha256, publish_paged_media
+from pangrova.dataset_media_declaration import FORMAT, append_media_declaration, build_media_declaration, canonical_declaration, leaf_sha256, publish_paged_media
 
 
 class DatasetMediaDeclarationTest(unittest.TestCase):
@@ -36,6 +36,31 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
                                      dict(header, rootSha256="0" * 64), 0, declaration, ())
         self.assertEqual(client._request_json.call_count, 1)
 
+
+    def test_java_instant_utc_precision_is_preserved_and_calendar_stays_strict(self):
+        member = {
+            "memberId": "clip-a",
+            "stageId": "58970be2-1392-412c-86a1-3d6d3d961a24",
+            "profileName": "media",
+            "profileIncarnation": "9b4efa82-b028-4acc-872a-2f7a4ad35e8c",
+            "profileRevision": 7,
+            "path": "media.bin",
+            "object": {"provider": "S3", "scopeSha256": "b" * 64, "objectKey": "stage/media.bin",
+                       "versionId": "old", "sizeBytes": 100},
+            "objectSha256": "a" * 64,
+            "offset": 11,
+            "length": 31,
+        }
+        for instant in ("2032-02-29T00:00:00Z", "2032-02-29T00:00:00.123Z",
+                        "2032-02-29T00:00:00.123456Z", "2032-02-29T00:00:00.123456789Z"):
+            with self.subTest(instant=instant):
+                declaration = {"members": [dict(member, stageRevision=instant)]}
+                self.assertIn(instant.encode("ascii"), canonical_declaration(declaration))
+        for instant in ("2031-02-29T00:00:00Z", "2032-02-29T24:00:00Z",
+                        "2032-02-29T00:00:00+00:00", "2032-02-29T00:00:00.12Z",
+                        "2032-02-29T00:00:00.123000Z", "2032-02-29T00:00:00.123456000Z"):
+            with self.subTest(instant=instant), self.assertRaisesRegex(ValueError, "declared Stage member"):
+                canonical_declaration({"members": [dict(member, stageRevision=instant)]})
 
     def test_original_java_utf16_keys_and_control_escaping_keep_the_same_root(self):
         stage = "58970be2-1392-412c-86a1-3d6d3d961a24"
