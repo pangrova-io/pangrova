@@ -30,6 +30,7 @@ import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
@@ -283,7 +284,7 @@ class JdbcSourceRevisionReceiptIntegrationTest {
             if (!historical) {
                 var competingPublication = connection.setSavepoint();
                 try {
-                    verifyCleanupReplayRequiresUnsharedPath(connection, deployment, reservation, batch, objects);
+                    verifyCleanupReplayRequiresUnsharedPath(connection, reservation, batch);
                 } finally {
                     connection.rollback(competingPublication);
                 }
@@ -339,8 +340,7 @@ class JdbcSourceRevisionReceiptIntegrationTest {
     }
 
     private static void verifyCleanupReplayRequiresUnsharedPath(Connection connection,
-            SourceCatalogDeployment deployment, SourcePublicationReservation reservation, SourceCleanupBatch batch,
-            List<SourceObjectPage.ObjectReference> objects) throws Exception {
+            SourcePublicationReservation reservation, SourceCleanupBatch batch) throws Exception {
         String siblingFingerprint = "b".repeat(64);
         // The registrar already excludes another owner of the same logical table. An independent
         // table incarnation may still reference the same literal warehouse path.
@@ -350,15 +350,21 @@ class JdbcSourceRevisionReceiptIntegrationTest {
                 "_pangrova/prepared/" + siblingFingerprint + ".manifest", Optional.empty(), SCOPE,
                 SourcePublicationReservation.WINNER_CHECKSUM_V3);
         insertReservation(connection, sibling);
-        var siblingObjects = java.util.stream.Stream.concat(
-                java.util.stream.Stream.of(new SourceObjectPage.ObjectReference(sibling.manifestRelativePath(), 7,
-                        SourceObjectPurpose.SOURCE)), objects.stream().skip(1)).toList();
-        var candidate = new AcceptedSourceSnapshot(deployment, "tenant", siblingBase.tableId(), 1, ROOT, 1,
-                sibling.manifestRelativePath(), SHA, SHA, 7, "V2", siblingFingerprint, 1, SCOPE);
-        byte[] digest = SourceObjectPage.digest(siblingObjects);
-        var header = new PreparedSourcePublication(candidate, 2, siblingObjects.size(), digest, "");
-        JdbcSourceObjectRegistrar.register(connection, deployment, sibling, header,
-                new SourceObjectPage(0, "", siblingObjects, digest, true));
+        // Model a sibling that reached durable preparation under the earlier unguarded
+        // registrar, before all writers were upgraded. The replay check still protects it.
+        try (var seed = connection.prepareStatement("""
+                INSERT INTO managed_source_objects(fingerprint,relative_path,size_bytes,purpose,s3_version_id,
+                    exact_revision_provider,exact_revision_scope_sha256,exact_revision_key,exact_revision_version,
+                    winner_write_sha256)
+                SELECT ?,relative_path,size_bytes,purpose,s3_version_id,exact_revision_provider,
+                    exact_revision_scope_sha256,exact_revision_key,exact_revision_version,winner_write_sha256
+                FROM managed_source_objects WHERE fingerprint=? AND cleanup_id=?
+                """)) {
+            seed.setString(1, siblingFingerprint);
+            seed.setString(2, reservation.fingerprint());
+            seed.setString(3, batch.cleanupId());
+            assertThat(seed.executeUpdate()).isOne();
+        }
         assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true)).isEmpty();
 
         try (var abort = connection.prepareStatement(
@@ -368,6 +374,170 @@ class JdbcSourceRevisionReceiptIntegrationTest {
         }
         assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true).orElseThrow().cleanupId())
                 .isEqualTo(batch.cleanupId());
+    }
+
+    @Test
+    void cleanupWinningFenceRejectsTheSameAndUnknownVersionButNotAnExactReplacement() throws Exception {
+        exerciseCleanupRegistrationFence(MigratedPostgres.create(), true, true);
+    }
+
+    @Test
+    void cleanupRollbackReleasesItsRegistrationFence() throws Exception {
+        exerciseCleanupRegistrationFence(MigratedPostgres.create(), true, false);
+    }
+
+    @Test
+    void registrationWinningFenceBlocksCleanupUntilTheOwnerRetires() throws Exception {
+        exerciseCleanupRegistrationFence(MigratedPostgres.create(), false, true);
+    }
+
+    @Test
+    void registrationRollbackDoesNotLeaveAnInventedCleanupHold() throws Exception {
+        exerciseCleanupRegistrationFence(MigratedPostgres.create(), false, false);
+    }
+
+    static void exerciseCleanupRegistrationFence(DataSource source, boolean cleanupFirst, boolean commitFirst)
+            throws Exception {
+        var fixture = seedCleanupRegistrationCompetition(source);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var first = source.getConnection(); var second = source.getConnection()) {
+            first.setAutoCommit(false);
+            second.setAutoCommit(false);
+            int contender = second.unwrap(org.postgresql.PGConnection.class).getBackendPID();
+            java.util.concurrent.Future<?> outcome;
+            if (cleanupFirst) {
+                var claim = JdbcSourceObjectCleanup.reserve(first, fixture.retiring(), true).orElseThrow();
+                outcome = executor.submit(() -> {
+                    if (commitFirst) {
+                        assertRegistrationHeld(second, fixture.incoming(), "shared-version");
+                    } else {
+                        registerCompetingSidecar(second, fixture.incoming(), "shared-version");
+                    }
+                    return null;
+                });
+                completeAfterContenderWaits(first, contender, commitFirst);
+                outcome.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                if (commitFirst) {
+                    assertRegistrationHeld(second, fixture.incoming(), "");
+                    assertRegistrationHeld(second, fixture.incoming(), "untyped-version", false);
+                    registerCompetingSidecar(second, fixture.incoming(), "separate-version");
+                    JdbcSourceObjectCleanup.complete(first, fixture.retiring(), claim, Optional.of(syntheticProof(
+                            claim, ExactObjectReclaimObservation.AFTER_DELETE_REQUEST,
+                            ExactObjectAbsenceReason.NO_SUCH_VERSION)));
+                    first.commit();
+                    second.rollback();
+                    assertRegistrationHeld(second, fixture.incoming(), "shared-version");
+                }
+            } else {
+                registerCompetingSidecar(first, fixture.incoming(), "shared-version");
+                outcome = executor.submit(() -> {
+                    var claim = JdbcSourceObjectCleanup.reserve(second, fixture.retiring(), true);
+                    assertThat(claim.isPresent()).isEqualTo(!commitFirst);
+                    return null;
+                });
+                completeAfterContenderWaits(first, contender, commitFirst);
+                outcome.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                if (commitFirst) {
+                    try (var abort = first.prepareStatement(
+                            "UPDATE managed_source_publications SET state='ABORTED' WHERE fingerprint=?")) {
+                        abort.setString(1, fixture.incoming().fingerprint());
+                        assertThat(abort.executeUpdate()).isOne();
+                    }
+                    first.commit();
+                    assertThat(JdbcSourceObjectCleanup.reserve(second, fixture.retiring(), true)).isPresent();
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private record CleanupCompetition(SourcePublicationReservation retiring, SourcePublicationReservation incoming) {}
+
+    private static CleanupCompetition seedCleanupRegistrationCompetition(DataSource source) throws Exception {
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
+        var base = new SourceTableState(key, "table-id", ROOT, 1, 1, 0, 0, SHA, new byte[]{1});
+        var alias = new SourceTableState(key, "recreated-table-id", ROOT, 1, 1, 0, 0, SHA, new byte[]{1});
+        var retiring = competingReservation(base, "retiring", FINGERPRINT, SCOPE);
+        // A different route profile digest cannot bypass a fence for the same literal URI.
+        var incoming = competingReservation(alias, "incoming", "b".repeat(64), "e".repeat(64));
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            provision(connection);
+            insertReservation(connection, retiring);
+            insertReservation(connection, incoming);
+            registerCompetingSidecar(connection, retiring, "shared-version");
+            try (var publish = connection.prepareStatement(
+                    "UPDATE managed_source_publications SET state='ACCEPTED',payload=decode('01','hex')"
+                            + " WHERE fingerprint=?")) {
+                publish.setString(1, retiring.fingerprint());
+                assertThat(publish.executeUpdate()).isOne();
+            }
+            connection.commit();
+        }
+        return new CleanupCompetition(retiring, incoming);
+    }
+
+    private static SourcePublicationReservation competingReservation(SourceTableState base, String execution,
+            String fingerprint, String scope) {
+        return new SourcePublicationReservation(base, execution, fingerprint,
+                "_pangrova/prepared/" + fingerprint + ".manifest", Optional.empty(), scope,
+                SourcePublicationReservation.WINNER_CHECKSUM_V3);
+    }
+
+    private static void registerCompetingSidecar(Connection connection, SourcePublicationReservation reservation,
+            String version) throws SQLException {
+        registerCompetingSidecar(connection, reservation, version, true);
+    }
+
+    private static void registerCompetingSidecar(Connection connection, SourcePublicationReservation reservation,
+            String version, boolean typed) throws SQLException {
+        var deployment = new SourceCatalogDeployment("source-scope", "source-instance", 1);
+        String checksum = "c".repeat(64);
+        var objects = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(), 7,
+                        SourceObjectPurpose.SOURCE),
+                new SourceObjectPage.ObjectReference("_pangrova/staged/transaction-" + checksum + ".pb", 11,
+                        SourceObjectPurpose.WINNER_SIDECAR, version, version.isEmpty() || !typed ? "" : checksum));
+        byte[] digest = SourceObjectPage.digest(objects);
+        var candidate = new AcceptedSourceSnapshot(deployment, "tenant", reservation.base().tableId(), 1, ROOT, 1,
+                reservation.manifestRelativePath(), SHA, SHA, 7, "V2", reservation.fingerprint(), 1,
+                reservation.exactRevisionScopeSha256());
+        var header = new PreparedSourcePublication(candidate, 2, objects.size(), digest, "");
+        JdbcSourceObjectRegistrar.register(connection, deployment, reservation, header,
+                new SourceObjectPage(0, "", objects, digest, true));
+    }
+
+    private static void assertRegistrationHeld(Connection connection, SourcePublicationReservation reservation,
+            String version) throws SQLException {
+        assertRegistrationHeld(connection, reservation, version, true);
+    }
+
+    private static void assertRegistrationHeld(Connection connection, SourcePublicationReservation reservation,
+            String version, boolean typed) throws SQLException {
+        var pending = connection.setSavepoint();
+        try {
+            assertThatThrownBy(() -> registerCompetingSidecar(connection, reservation, version, typed))
+                    .hasMessageContaining("Source object version is held by exact cleanup");
+        } finally {
+            connection.rollback(pending);
+        }
+    }
+
+    private static void completeAfterContenderWaits(Connection first, int contender, boolean commit)
+            throws SQLException {
+        try (var probe = first.prepareStatement("SELECT cardinality(pg_blocking_pids(?))>0")) {
+            probe.setInt(1, contender);
+            org.awaitility.Awaitility.await("registration and cleanup wait on the same location fence")
+                    .pollInSameThread().atMost(java.time.Duration.ofSeconds(5))
+                    .until(() -> {
+                        try (var observed = probe.executeQuery()) {
+                            return observed.next() && observed.getBoolean(1);
+                        }
+                    });
+        } finally {
+            if (commit) first.commit();
+            else first.rollback();
+        }
     }
 
     private static void verifyAbsenceProof(Connection connection, SourcePublicationReservation reservation,

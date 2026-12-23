@@ -34,6 +34,7 @@ final class JdbcSourceRevisionCleanup {
 
     static Optional<SourceCleanupBatch> reserve(Connection connection, SourcePublicationReservation reservation)
             throws SQLException {
+        JdbcSourceCleanupRegistrationFence.lock(connection, reservation);
         var replay = reservedBatch(connection, reservation);
         if (replay.isPresent()) {
             var original = batch(connection, reservation, replay.orElseThrow());
