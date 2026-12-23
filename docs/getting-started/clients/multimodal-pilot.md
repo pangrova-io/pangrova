@@ -423,6 +423,36 @@ run the restore and case verifier again. To publish an index or materialized
 Dataset, use the deployed SQL and Flight procedure below; the loopback case
 tests prove FILE transport and local semantics, not that production step.
 
+### Opt-in: reopen real support manuals and a cited training dialogue
+
+The [Apache Iceberg maintenance and reliability manuals at revision
+`30b38843`](https://github.com/apache/iceberg/tree/30b38843d4daa4f4dbf5bb76c4a645c53bd8f22d/docs/docs)
+are Apache-2.0 documentation. Obtain the two original Markdown files separately;
+the SDK and CI do not fetch or bundle them.
+
+```bash
+mkdir iceberg-originals
+BASE=https://raw.githubusercontent.com/apache/iceberg/30b38843d4daa4f4dbf5bb76c4a645c53bd8f22d/docs/docs
+for file in maintenance.md reliability.md; do
+  curl --fail --location --max-filesize 20000 --output "iceberg-originals/$file" "$BASE/$file"
+done
+python examples/python/multimodal_iceberg_manuals.py prepare --source iceberg-originals \
+  --directory manuals-input --manifest manuals-files.json
+```
+
+Use the same two `multimodal_corpus.py` commands above with a fresh prefix,
+`--source-dir manuals-input --manifest manuals-files.json` for upload, and
+`--restore-to manuals-restored` from a new process. Then run:
+
+```bash
+python examples/python/multimodal_iceberg_manuals.py verify --directory manuals-restored
+```
+
+Verification checks both raw Markdown hashes and regenerates the reference
+dialogue and citations from exact half-open UTF-8 byte ranges. Both documents
+and their dialogue share one training split group. The example does not use
+the documents as a held-out evaluation set or claim retrieval/model quality.
+
 ### Opt-in: restore a real LibriSpeech utterance for NeMo
 
 This example uses one recording from [LibriSpeech dev-clean](https://www.openslr.org/12)

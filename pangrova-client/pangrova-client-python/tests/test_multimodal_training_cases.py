@@ -78,6 +78,19 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
     def test_text_source_and_dialogue(self):
         self.roundtrip("text", {"pretraining_documents": 2, "supervised_dialogues": 1})
 
+    def test_pinned_iceberg_manual_case_refuses_a_different_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            originals = directory / "originals"
+            originals.mkdir()
+            (originals / "maintenance.md").write_bytes(b"x" * 16_078)
+            result = self.invoke("multimodal_iceberg_manuals.py",
+                                 ["prepare", "--source", originals, "--directory", directory / "input",
+                                  "--manifest", directory / "files.json"], expect_success=False)
+            self.assertIn("pinned Apache Iceberg document", result.stderr)
+            self.assertFalse((directory / "input").exists())
+            self.assertFalse((directory / "files.json").exists())
+
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "external image case requires Pillow")
     def test_contrastive_image_and_visual_dialogue(self):
         self.roundtrip("image-text", {"contrastive_pairs": 1, "visual_dialogues": 1})
