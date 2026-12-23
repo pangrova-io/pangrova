@@ -307,7 +307,7 @@ public final class DurableStageRuntime {
             }
             long work = placementWork(task);
             var qualified = eligible.stream().filter(worker ->
-                    dependencies.sourceReads().nativeIndexWorkerMatches(job.tenantId(), task, worker)).toList();
+                    dependencies.sourceReads().artifactOutputWorkerMatches(job.tenantId(), task, worker)).toList();
             var leastLoaded = WorkerPlacementWork.leastLoaded(qualified, task.getOperatorBindingsList(),
                     work, windowWork, dependencies.localPlacementLoad());
             var worker = placement.selectWorker(memory, leastLoaded).orElseThrow(() -> new IllegalStateException(
@@ -323,7 +323,7 @@ public final class DurableStageRuntime {
         var support = dependencies.sourceReads().workerSupport(task.evidence().job(), request);
         var eligible = placement.eligibleWorkersForTenant(memory, dependencies.workers().getActiveWorkers(),
                 job.tenantId()).stream().filter(worker -> support.test(worker.capabilityInventory()))
-                .filter(worker -> dependencies.sourceReads().nativeIndexWorkerMatches(
+                .filter(worker -> dependencies.sourceReads().artifactOutputWorkerMatches(
                         job.tenantId(), request.taskRequest(), worker)).toList();
         long work = placementWork(request.taskRequest());
         var leastLoaded = WorkerPlacementWork.leastLoaded(eligible, request.taskRequest().getOperatorBindingsList(),

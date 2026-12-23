@@ -90,6 +90,12 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         sourceReads.installNativeIndexWorkers(tenant, enrolled);
     }
 
+    /** Independently signed output uses the same original candidate and lease path as all durable work. */
+    public void installGeneratedValuesWorker(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment enrollment) {
+        sourceReads.installGeneratedValuesWorker(enrollment);
+    }
+
     /** Runtime collaborators for durable artifact dispatch. */
     public record Dependencies(
             GenerationJobStore store,
@@ -423,7 +429,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                 prepared.maxMemoryBytes(), workerManager.getActiveWorkers(), lease.tenantId()).stream()
                 .filter(candidate -> unreservedMemory(candidate) >= prepared.maxMemoryBytes())
                 .filter(candidate -> support.test(candidate.capabilityInventory()))
-                .filter(candidate -> sourceReads.nativeIndexWorkerMatches(
+                .filter(candidate -> sourceReads.artifactOutputWorkerMatches(
                         lease.tenantId(), prepared.request().taskRequest(), candidate))
                 .toList();
         WorkerInfo worker = scheduler.selectWorkerWithBindings(

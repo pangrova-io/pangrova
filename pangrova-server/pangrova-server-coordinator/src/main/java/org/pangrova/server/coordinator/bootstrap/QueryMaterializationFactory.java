@@ -72,12 +72,21 @@ final class QueryMaterializationFactory {
                 CoordinatorTableWriteAuthority.create());
     }
 
+    private org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment
+            generatedValuesOutput;
+
+    void configureGeneratedValuesOutput(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment installed) {
+        if (generatedValuesOutput != null) throw new IllegalStateException("Generated values output already set");
+        generatedValuesOutput = java.util.Objects.requireNonNull(installed);
+    }
+
     GeneratedValueMaterializationCoordinator createGeneratedValue(CatalogRegistry catalog) {
         IndexingBootstrap indexing = dependencies.moduleBootstrap() == null
                 ? null : dependencies.moduleBootstrap().getIndexingBootstrap();
         if (catalog == null || dependencies.metadataDataSource() == null
                 || dependencies.artifactBuildStore() == null || indexing == null) {
-            if (dependencies.synchronousGeneratedWrites().isPresent()) {
+            if (generatedValuesOutput != null || dependencies.synchronousGeneratedWrites().isPresent()) {
                 throw new IllegalStateException("Qualified synchronous generated writes require the durable owner");
             }
             LOG.info("event=generated_value_materialization_inactive "
@@ -89,6 +98,7 @@ final class QueryMaterializationFactory {
                 dependencies.artifactBuildStore(), submissions,
                 new SnapshotGenerationSplitPlanner(catalog), workerSelector(),
                 dependencies.config().baseIndexPath(), catalog, new OtelExecutionTraceContextFactory());
+        if (generatedValuesOutput != null) service.installVersionedOutput(generatedValuesOutput);
         var coordinator = new GeneratedValueMaterializationCoordinator(catalog, service,
                 dependencies.metadataDataSource(), new JdbcWriteCommitJournal(
                         dependencies.metadataDataSource()), dependencies.modelAuthority(),

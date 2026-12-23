@@ -147,6 +147,7 @@ public final class CoordinatorBootstrap {
     private CoordinatorRetainedStageFileDeployment retainedStageFileRead;
     private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+    private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
     private HttpBootstrap http;
     private HighAvailabilityBootstrap ha;
     private org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection maintenanceLeaderElection;
@@ -348,6 +349,7 @@ public final class CoordinatorBootstrap {
         query = buildQueryBootstrap();
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
+        if (generatedValuesOutput != null) query.configureGeneratedValuesOutput(generatedValuesOutput);
         query.start(processStore == null ? null : processStore.identity());
         var witnessRole = snapshotGeneratedInputWitnessRole();
         if (witnessRole != null) query.installGeneratedInputWitness(witnessRole);
@@ -1373,6 +1375,17 @@ public final class CoordinatorBootstrap {
         }
         return new org.pangrova.protocol.catalog.LanceOssSelectedReadQualification(
                 acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    /** Independent signed generated storage before any original durable query owner can start. */
+    synchronized void configureGeneratedValuesOutput(CoordinatorGeneratedValuesOutputDeployment installed) {
+        if (generatedValuesOutput != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || !config.indexingEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null || !installed.geometry().root().equals(config.baseIndexPath())) {
+            throw new IllegalStateException("Generated values output requires exact authenticated durable query root");
+        }
+        config.requireAuthenticatedTenancy();
+        generatedValuesOutput = java.util.Objects.requireNonNull(installed);
     }
 
     /** Install the exact writer beside the original producer and durable dispatch owner. */

@@ -99,6 +99,8 @@ public final class PangrovaCoordinatorMain {
             configureLanceOssStableMutation(args, bootstrap, coordinatorArtifact, release.datasets());
             configureLanceOssOverwrite(args, bootstrap,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
+            CoordinatorGeneratedValuesOutputDeployment.load(args, coordinatorArtifact)
+                    .ifPresent(bootstrap::configureGeneratedValuesOutput);
             CoordinatorNativeIndexOutputDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureNativeIndexOutput);

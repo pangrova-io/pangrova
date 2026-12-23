@@ -129,6 +129,15 @@ public final class DurableSourceReadPreparation {
         return List.copyOf(updated);
     }
 
+    private final org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement generatedPlacement =
+            new org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement();
+
+    /** Keep the generated-output placement in the same original dispatch candidate evaluation. */
+    public void installGeneratedValuesWorker(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment enrollment) {
+        generatedPlacement.install(enrollment);
+    }
+
     private final org.pangrova.coordinator.scheduler.placement.NativeIndexWorkerPlacement nativeIndexPlacement =
             new org.pangrova.coordinator.scheduler.placement.NativeIndexWorkerPlacement();
 
@@ -137,9 +146,10 @@ public final class DurableSourceReadPreparation {
         nativeIndexPlacement.install(tenant, enrolled);
     }
 
-    public boolean nativeIndexWorkerMatches(String tenant, org.pangrova.protocol.v2.TaskRequest request,
+    public boolean artifactOutputWorkerMatches(String tenant, org.pangrova.protocol.v2.TaskRequest request,
             org.pangrova.coordinator.worker.WorkerInfo candidate) {
-        return nativeIndexPlacement.matches(tenant, request, candidate);
+        return nativeIndexPlacement.matches(tenant, request, candidate)
+                && generatedPlacement.matches(tenant, request, candidate);
     }
 
     /** Resolve the release proof after the original database claim; actual candidate filtering is purely local. */

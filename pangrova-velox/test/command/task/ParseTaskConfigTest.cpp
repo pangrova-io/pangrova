@@ -3376,7 +3376,7 @@ TEST(ParseTaskConfigTest,
   output->set_generation("9");
   output->set_source_id("catalog.schema.items");
   output->set_source_snapshot("123");
-  output->set_staging_uri("s3://bucket/generated-column-1/9/staging/page-9");
+  output->set_staging_uri("file:///tmp/generated-column-1/9/staging/page-9");
   *output->mutable_format() =
       pangrova::capability::generatedValuesArtifactFormat();
   *output->mutable_row_locator() =
@@ -3397,6 +3397,32 @@ TEST(ParseTaskConfigTest,
   EXPECT_TRUE(build_config.operator_bindings
                   .at("artifact-build-generated-values")
                   .has_output_artifact());
+
+  auto unqualified = build;
+  unqualified.mutable_operator_bindings(1)->mutable_output_artifact()->set_staging_uri(
+      "s3://bucket/generated-column-1/9/staging/page-9");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(unqualified)), std::runtime_error);
+
+  auto remote = build;
+  auto* remote_output = remote.mutable_operator_bindings(1)->mutable_output_artifact();
+  remote_output->set_artifact_id("generated-values-" + std::string(64, '2'));
+  remote_output->set_generation(std::string(64, '1'));
+  const auto remote_root = "s3://bucket/generated/v2/tenants/" +
+      toHex(sha256(remote.security().tenant_id())).substr(0, 32) + "/artifacts/" +
+      remote_output->artifact_id() + "/generation-" + remote_output->generation();
+  remote_output->set_staging_uri(remote_root);
+  auto& authority = *remote_output->mutable_storage_authority();
+  addNativeIndexRoute(remote, authority, remote_root);
+  auto* route = remote.mutable_worker_local_storage_bindings(remote.worker_local_storage_bindings_size() - 1);
+  route->set_warehouse_uri("s3://bucket/generated");
+  EXPECT_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest), std::exception);
+  auto* qualification = route->mutable_qualified_generated_value_output();
+  qualification->set_task_sha256(kIndexAdmissionDigest);
+  qualification->set_scope_sha256(authority.exact_revision_scope_sha256());
+  qualification->set_object_store_write_bytes(remote.resource_grant().object_store_write_bytes());
+  EXPECT_NO_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest));
+  qualification->set_object_store_write_bytes(remote.resource_grant().object_store_write_bytes() + 1);
+  EXPECT_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest), std::exception);
 
   auto overlay = validRequest();
   addFileSplit(overlay);

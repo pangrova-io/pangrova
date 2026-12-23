@@ -42,7 +42,10 @@ public final class NativeGeneratedValueWriteQualification {
     /** Local generations retain their original path; versioned output always requires this owner. */
     public static boolean containsVersionedWrite(TaskRequest request) {
         return request.getOperatorBindingsList().stream().anyMatch(binding -> binding.hasOutputArtifact()
-                && GeneratedValueOutputStorageContract.requiresVersionedOutput(binding.getOutputArtifact()));
+                && "GENERATED_COLUMN_VALUES".equals(binding.getOutputArtifact().getArtifactType())
+                && (GeneratedValueOutputStorageContract.requiresVersionedOutput(binding.getOutputArtifact())
+                    || GeneratedValueOutputStorageContract.requiresVersionedStorageLocation(
+                            binding.getOutputArtifact().getStagingUri())));
     }
 
     /** Inject an independently resolved local role only after checking the current exact task owner. */

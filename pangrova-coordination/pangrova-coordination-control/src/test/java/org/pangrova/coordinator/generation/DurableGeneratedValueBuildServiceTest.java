@@ -136,7 +136,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         var service = new DurableGeneratedValueBuildService(
                 store, submissions, splitPlanner,
                 new InventoryWorkerSelector(worker),
-                "s3://warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
 
         bindCompiler(service);
         String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(writeJournal, authorizationScope());
@@ -192,6 +192,64 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
     }
 
     @Test
+    void remoteGeneratedOutputRequiresIndependentEnrollmentAndPersistsExactOriginalGrant() throws Exception {
+        String root = "s3://warehouse/system";
+        var modelWorker = worker(true);
+        var enrolledWorker = new WorkerInfo(modelWorker.workerId(), modelWorker.host(), modelWorker.httpPort(),
+                modelWorker.transportPort(), modelWorker.resultServerPort(), modelWorker.healthState(),
+                modelWorker.memoryPressure(), modelWorker.cpuUtilization(), modelWorker.inFlightTaskCount(),
+                modelWorker.availableMemoryBytes(), modelWorker.lastHeartbeat(), modelWorker.performanceScore(),
+                modelWorker.resourcePoolId(), modelWorker.protocolVersion(), modelWorker.rackId(),
+                modelWorker.dataLocality(), modelWorker.cacheSummary(), modelWorker.capabilityInventory(), 8443,
+                modelWorker.workerExecutionIdentity());
+        var selector = new InventoryWorkerSelector(enrolledWorker);
+        var catalog = new FixedCatalogRegistry(catalogHandle);
+        var traces = new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory();
+        var unsigned = new DurableGeneratedValueBuildService(store, submissions, splitPlanner, selector,
+                root, catalog, traces);
+        bindCompiler(unsigned);
+        String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(writeJournal, authorizationScope());
+        var write = writeJournal.findByFingerprint(fingerprint).orElseThrow();
+        assertThatThrownBy(() -> unsigned.submitCommitted(write, definitions(), TABLE, SNAPSHOT, session()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("independent signed output");
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, Instant.now())).isEmpty();
+        assertThat(writeJournal.isDeferredWorkAcknowledged(fingerprint)).isFalse();
+
+        // Real persisted graph, fixture-only provider qualification. No SDK object PUT or actual release signature.
+        var configured = new DurableGeneratedValueBuildService(store, submissions, splitPlanner, selector,
+                root, catalog, traces);
+        var storageCatalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                .setCatalogName("generated-output").setConnectorProvider("lance")
+                .setCatalogIncarnationId("original-output").setCatalogRevision(1)
+                .setConfigurationFingerprint(org.pangrova.protocol.v2.Checksum.newBuilder()
+                        .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(new byte[32]))).build();
+        String scope = org.pangrova.common.crypto.Sha256Digests.sha256Hex(TENANT).substring(0, 32);
+        configured.installVersionedOutput(
+                new org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment(
+                        TENANT, enrolledWorker.workerId(), enrolledWorker.workerExecutionIdentity(),
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                                enrolledWorker.capabilityInventory().toByteArray()), 2048,
+                        (artifactId, generation) -> org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder()
+                                .setCatalog(storageCatalog).setRequireS3Version(true)
+                                .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(new byte[32]))
+                                .setRootUri(root + "/v2/tenants/" + scope + "/artifacts/" + artifactId
+                                        + "/generation-" + generation).build()));
+        bindCompiler(configured);
+        var jobs = configured.submitCommitted(write, definitions(), TABLE, SNAPSHOT, session());
+        assertThat(jobs).hasSize(1);
+        var dispatch = store.findDispatchSpec(TENANT, jobs.get(0)).orElseThrow();
+        var sink = OperatorBindingSet.parseFrom(dispatch.stageGraph().requireStage(0).bindingSetBytes())
+                .getBindingsList().stream().filter(OperatorBinding::hasOutputArtifact).findFirst().orElseThrow();
+        assertThat(sink.getOutputArtifact().getStorageAuthority().getRequireS3Version()).isTrue();
+        assertThat(sink.getOutputArtifact().getStorageAuthority().getRootUri())
+                .isEqualTo(sink.getOutputArtifact().getStagingUri());
+        assertThat(sink.getOutputArtifact().getStorageAuthority().getCatalog()).isEqualTo(storageCatalog);
+        assertThat(sink.getResources().getObjectStoreWriteBytes()).isEqualTo(2048);
+        assertThat(writeJournal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
+    }
+
+    @Test
     void oneCommittedWriteSchedulesEachGeneratedColumnWithItsOriginalProjection() throws Exception {
         verifyMultiColumnBuilds(SharedPostgresContainer.migratedDataSource("generated_multicolumn"));
     }
@@ -244,7 +302,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(db, TENANT, "alice", scope);
         var buildService = new DurableGeneratedValueBuildService(jobs,
                 ModelAuthorityFixtures.artifacts().generatedSubmissions(db), new SnapshotGenerationSplitPlanner(registry),
-                new InventoryWorkerSelector(worker(true)), "s3://warehouse/system", registry,
+                new InventoryWorkerSelector(worker(true)), "file:///warehouse/system", registry,
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         buildService.bindSourceCompiler(selectedCompiler((sql, actor) -> {
             var columns = sql.startsWith("SELECT \"title\"") ? List.of("title") : List.of("body");
@@ -502,7 +560,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(db, TENANT, "alice", scope);
         var service = new DurableGeneratedValueBuildService(jobs,
                 ModelAuthorityFixtures.artifacts().generatedSubmissions(db), new SnapshotGenerationSplitPlanner(registry),
-                new InventoryWorkerSelector(worker(true)), "s3://warehouse/system", registry,
+                new InventoryWorkerSelector(worker(true)), "file:///warehouse/system", registry,
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         bindCompiler(service);
         String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(journal, scope);
@@ -620,7 +678,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         var service = new DurableGeneratedValueBuildService(
                 store, submissions, splitPlanner,
                 new InventoryWorkerSelector(worker(false)),
-                "s3://warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
 
         bindCompiler(service);
         String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(writeJournal, authorizationScope());
@@ -637,7 +695,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         var service = new DurableGeneratedValueBuildService(
                 store, submissions, splitPlanner,
                 new InventoryWorkerSelector(worker(true)),
-                "s3://warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var coordinator = new GeneratedValueMaterializationCoordinator(
                 new FixedCatalogRegistry(catalogHandle), service, dataSource, writeJournal,
                         ModelAuthorityFixtures.models(),
@@ -671,7 +729,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
     @Test
     void descriptorFailureRollsBackEveryJobAndAcknowledgementThenAllowsExactRetry() throws Exception {
         var service = new DurableGeneratedValueBuildService(store, submissions, splitPlanner,
-                new InventoryWorkerSelector(worker(true)), "s3://warehouse/system",
+                new InventoryWorkerSelector(worker(true)), "file:///warehouse/system",
                 new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         bindCompiler(service);
         String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(writeJournal, authorizationScope());
@@ -692,7 +750,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
     @Test
     void alreadyAcknowledgedCommitDoesNotRecompileOrReauthorizeAfterRevocation() throws Exception {
         var service = new DurableGeneratedValueBuildService(store, submissions, splitPlanner,
-                new InventoryWorkerSelector(worker(true)), "s3://warehouse/system",
+                new InventoryWorkerSelector(worker(true)), "file:///warehouse/system",
                 new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var coordinator = new GeneratedValueMaterializationCoordinator(
                 new FixedCatalogRegistry(catalogHandle), service, dataSource, writeJournal,
@@ -728,7 +786,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         var selector = new InventoryWorkerSelector(worker(true));
         var service = new DurableGeneratedValueBuildService(
                 store, submissions, splitPlanner, selector,
-                "s3://warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var registry = new FixedCatalogRegistry(catalogHandle);
         var coordinator = new GeneratedValueMaterializationCoordinator(registry, service, dataSource, writeJournal,
                 ModelAuthorityFixtures.models(),
@@ -789,7 +847,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         var service = new DurableGeneratedValueBuildService(
                 store, submissions, splitPlanner,
                 new InventoryWorkerSelector(worker(true)),
-                "s3://warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var coordinator = new GeneratedValueMaterializationCoordinator(
                 new FixedCatalogRegistry(catalogHandle), service, dataSource, writeJournal,
                         ModelAuthorityFixtures.models(),
@@ -811,7 +869,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         var service = new DurableGeneratedValueBuildService(
                 store, submissions, splitPlanner,
                 new InventoryWorkerSelector(worker(true)),
-                "s3://warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var coordinator = new GeneratedValueMaterializationCoordinator(
                 new FixedCatalogRegistry(catalogHandle), service, dataSource, writeJournal,
                         ModelAuthorityFixtures.models(),

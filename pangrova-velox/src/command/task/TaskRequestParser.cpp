@@ -2078,6 +2078,14 @@ void validateArtifactWrite(
   if (isNativeIndexOutput(output) && !isNativeIndexBuild(output, request)) {
     throw std::runtime_error("Native index output requires the original background BUILD task");
   }
+  if (output.artifact_type() == "GENERATED_COLUMN_VALUES" && !output.has_storage_authority()) {
+    const auto& location = output.staging_uri();
+    if (location.starts_with("file:")) {
+      (void)pangrova::split::decodeLocalFileUri(location);
+    } else if (!location.starts_with("/") || location.starts_with("//")) {
+      throw std::runtime_error("Remote generated output requires independently qualified versioned storage");
+    }
+  }
   validateArtifactProvenance(output);
   if (output.artifact_id().empty() || output.artifact_type().empty() ||
       output.generation().empty() || output.source_id().empty() ||

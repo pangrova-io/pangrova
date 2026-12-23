@@ -23,6 +23,7 @@ import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnap
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.protocol.storage.GeneratedValueOutputStorageContract;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.page.GenerationSplit;
@@ -92,6 +93,18 @@ public final class DurableGeneratedValueBuildService {
     private final String baseArtifactUri;
     private final org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs;
     private volatile GeneratedSourceCompiler sourceCompiler;
+    private volatile org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment
+            versionedOutput;
+
+    /** Only the trusted Coordinator host installs an independently signed original output before submission. */
+    public synchronized void installVersionedOutput(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesWorkerPlacement.Enrollment output) {
+        if (sourceCompiler != null || versionedOutput != null) {
+            throw new IllegalStateException("Generated output must be installed once before source compilation");
+        }
+        versionedOutput = Objects.requireNonNull(output);
+    }
+
 
     /** Binds the process-owned SQL compiler after QueryDispatcher initialization. */
     public synchronized void bindSourceCompiler(GeneratedSourceCompiler compiler) {
@@ -335,8 +348,20 @@ public final class DurableGeneratedValueBuildService {
         var identity = new GeneratedValueBuildRequests.Identity(tenantId, sourceId, artifactId, generation,
                 jobId, stagingUri, sourceSnapshot);
         var dependencies = GenerationDependencySet.nativeSourceSnapshot(sourceId, sourceSnapshot, source.proof());
-        var sink = GeneratedValueBuildRequests.sink(plan, GeneratedValueBuildRequests.output(
-                plan, identity, artifactProperties(definition, dimension), dependencies), DEFAULT_SPILL_BYTES);
+        var output = GeneratedValueBuildRequests.output(
+                plan, identity, artifactProperties(definition, dimension), dependencies);
+        var enrolled = versionedOutput;
+        boolean remote = GeneratedValueOutputStorageContract.requiresVersionedStorageLocation(stagingUri);
+        if (remote && enrolled == null) {
+            throw new IllegalStateException("Remote generated values require independent signed output storage");
+        }
+        long writeBytes = DEFAULT_SPILL_BYTES;
+        if (remote) {
+            output = GeneratedValueOutputStorageContract.freezeOriginalTemplate(
+                    tenantId, enrolled.requireAuthority(tenantId, output), output);
+            writeBytes = enrolled.writeBytes();
+        }
+        var sink = GeneratedValueBuildRequests.sink(plan, output, writeBytes);
         ensureExecutableTogether(model, sink, tenantId);
         Instant now = Instant.now();
         var snapshot = new GeneratedValueSnapshotPin.Reservation(tenantId, artifactId, generation, sourceId,
@@ -419,8 +444,15 @@ public final class DurableGeneratedValueBuildService {
     private void ensureExecutableTogether(
             OperatorBinding model, OperatorBinding sink, String tenantId) {
         List<OperatorBinding> bindings = List.of(model, sink);
-        var selected = workerSelector.selectForBindings(
-                tenantId, List.of(), bindings);
+        var enrolled = versionedOutput;
+        boolean remote = GeneratedValueOutputStorageContract.requiresVersionedStorageLocation(baseArtifactUri);
+        if (remote && enrolled == null) {
+            throw new IllegalStateException("Remote generated values require independent signed output storage");
+        }
+        var selected = remote ? workerSelector.selectMatching(tenantId, worker ->
+                enrolled.matchesCandidate(tenantId, worker)
+                        && WorkerCapabilityMatcher.supports(worker.capabilityInventory(), bindings))
+                : workerSelector.selectForBindings(tenantId, List.of(), bindings);
         if (selected == null || !WorkerCapabilityMatcher.supports(selected.capabilityInventory(), bindings)) {
             throw new PangrovaException(
                     PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,

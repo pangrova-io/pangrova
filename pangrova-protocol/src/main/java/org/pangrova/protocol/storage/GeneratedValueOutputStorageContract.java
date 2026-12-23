@@ -28,6 +28,19 @@ public final class GeneratedValueOutputStorageContract {
 
     private GeneratedValueOutputStorageContract() {}
 
+    /** Non-file schemes cannot use the legacy local writer or bypass the independent output role. */
+    public static boolean requiresVersionedStorageLocation(String location) {
+        if (location == null || location.isBlank()) return true;
+        if (location.startsWith("/") && !location.startsWith("//")) return false;
+        try {
+            URI parsed = URI.create(location);
+            return !"file".equals(parsed.getScheme()) || parsed.getRawAuthority() != null
+                    || !java.nio.file.Path.of(parsed).isAbsolute();
+        } catch (IllegalArgumentException invalid) {
+            return true;
+        }
+    }
+
     public static boolean requiresVersionedOutput(ArtifactWriteBinding output) {
         return TYPE.equals(output.getArtifactType()) && output.hasStorageAuthority();
     }

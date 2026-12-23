@@ -174,6 +174,14 @@ final class QueryBootstrap {
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+    private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
+
+    void configureGeneratedValuesOutput(CoordinatorGeneratedValuesOutputDeployment installed) {
+        if (generatedValuesOutput != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Generated values output is already configured");
+        }
+        generatedValuesOutput = java.util.Objects.requireNonNull(installed);
+    }
 
     void configureNativeIndexOutput(CoordinatorNativeIndexOutputDeployment installed) {
         if (nativeIndexOutput != null || artifactBuildDispatcher != null) {
@@ -678,6 +686,9 @@ final class QueryBootstrap {
                         dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
                         paimonSourceAuthority, releasePolicies),
                 java.util.Optional.ofNullable(ossBlobRestRole), java.util.Optional.ofNullable(ossTensorRole));
+        if (generatedValuesOutput != null) {
+            materializationFactory.configureGeneratedValuesOutput(generatedValuesOutput.enrollment());
+        }
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads(
                 this::validateArtifactSnapshot, catalog);
@@ -879,6 +890,9 @@ final class QueryBootstrap {
         if (nativeIndexOutput != null) {
             artifactBuildDispatcher.installNativeIndexWorkers(
                     nativeIndexOutput.geometry().tenant(), nativeIndexOutput.enrolledWriters());
+        }
+        if (generatedValuesOutput != null) {
+            artifactBuildDispatcher.installGeneratedValuesWorker(generatedValuesOutput.enrollment());
         }
         artifactPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
             try {
