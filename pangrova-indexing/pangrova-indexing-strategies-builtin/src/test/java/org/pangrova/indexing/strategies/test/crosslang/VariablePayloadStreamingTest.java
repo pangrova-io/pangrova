@@ -27,6 +27,7 @@ import org.pangrova.indexing.strategies.sparse.serializer.SparseSerializer;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
 import java.util.LinkedHashMap;
@@ -100,16 +101,19 @@ class VariablePayloadStreamingTest {
 
     @Test
     void rtreePreservesCoordinatesAndChildIndices() throws Exception {
-        var nodes = IntStream.range(0, 2000).mapToObj(value -> new RTreeNode(
+        var nodes = new ArrayList<RTreeNode>();
+        nodes.add(new RTreeNode(new BoundingBox(new double[] {0, 1}, new double[] {2001, 2002}),
+                IntStream.rangeClosed(1, 2000).boxed().toList(), false));
+        nodes.addAll(IntStream.range(0, 2000).mapToObj(value -> new RTreeNode(
                 new BoundingBox(new double[] {value, value + 1}, new double[] {value + 2, value + 3}),
-                List.of(value), true)).toList();
-        var data = new RTreeIndexData(nodes, nodes.size());
+                List.of(), true)).toList());
+        var data = new RTreeIndexData(nodes, 2000);
         byte[] expected = SerdeCodec.toBytes(out -> {
-            out.writeInt(nodes.size());
+            out.writeInt(data.leafCount());
             out.writeInt(nodes.size());
             for (var node : nodes) {
                 var box = node.boundingBox();
-                out.writeBoolean(true);
+                out.writeBoolean(node.leaf());
                 out.writeInt(2);
                 for (double minimum : box.minValues()) out.writeDouble(minimum);
                 for (double maximum : box.maxValues()) out.writeDouble(maximum);

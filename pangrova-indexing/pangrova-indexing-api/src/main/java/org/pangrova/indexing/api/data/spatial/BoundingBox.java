@@ -21,12 +21,17 @@ public record BoundingBox(double[] minValues, double[] maxValues) {
         if (minValues == null || maxValues == null) {
             throw new IllegalArgumentException("minValues and maxValues must not be null");
         }
-        if (minValues.length != maxValues.length) {
+        if (minValues.length == 0 || minValues.length != maxValues.length) {
             throw new IllegalArgumentException(
-                    "minValues and maxValues must have the same length");
+                    "minValues and maxValues must have the same positive length");
         }
         minValues = minValues.clone();
         maxValues = maxValues.clone();
+        for (int i = 0; i < minValues.length; i++) {
+            if (!Double.isFinite(minValues[i]) || !Double.isFinite(maxValues[i]) || minValues[i] > maxValues[i]) {
+                throw new IllegalArgumentException("Bounding box requires finite ordered coordinates");
+            }
+        }
     }
 
     /** Returns an owned snapshot of the minimum coordinates. */

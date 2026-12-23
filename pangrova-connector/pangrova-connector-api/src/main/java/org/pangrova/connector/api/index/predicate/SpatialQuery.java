@@ -31,6 +31,10 @@ public record SpatialQuery(
             throw new IllegalArgumentException("column must not be blank");
         }
         Objects.requireNonNull(op, "op must not be null");
+        if (!Double.isFinite(minX) || !Double.isFinite(minY)
+                || !Double.isFinite(maxX) || !Double.isFinite(maxY)) {
+            throw new IllegalArgumentException("Spatial query bounds must be finite");
+        }
         if (minX > maxX) {
             throw new IllegalArgumentException("minX must not exceed maxX");
         }

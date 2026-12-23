@@ -12,7 +12,6 @@ import org.pangrova.indexing.api.data.spatial.BoundingBox;
 import org.pangrova.indexing.api.data.spatial.RTreeIndexData;
 import org.pangrova.indexing.api.data.spatial.RTreeNode;
 import org.pangrova.connector.api.index.predicate.IndexPredicate;
-import org.pangrova.connector.api.enums.SpatialOp;
 import org.pangrova.connector.api.index.predicate.SpatialQuery;
 
 import java.util.ArrayList;
@@ -41,9 +40,15 @@ public final class RTreeStrategyProvider implements IndexStrategyProvider {
         List<double[]> points = new ArrayList<>();
         while (values.hasNext()) {
             List<Comparable<?>> row = values.next();
-            if (row.size() >= 2 && row.get(0) != null && row.get(1) != null) {
+            if (row.size() != 2) {
+                throw new IllegalArgumentException("R-tree requires exactly two coordinate columns");
+            }
+            if (row.get(0) != null && row.get(1) != null) {
                 double x = ((Number) row.get(0)).doubleValue();
                 double y = ((Number) row.get(1)).doubleValue();
+                if (!Double.isFinite(x) || !Double.isFinite(y)) {
+                    throw new IllegalArgumentException("R-tree requires finite coordinates");
+                }
                 points.add(new double[]{x, y});
             }
         }
@@ -63,12 +68,15 @@ public final class RTreeStrategyProvider implements IndexStrategyProvider {
             return IndexEvalResult.SKIP;
         }
 
+        if (rtree.nodes().get(0).boundingBox().dimensions() != 2) {
+            return IndexEvalResult.UNKNOWN;
+        }
         BoundingBox queryBox = new BoundingBox(
                 new double[]{spatial.minX(), spatial.minY()},
                 new double[]{spatial.maxX(), spatial.maxY()});
 
         // Iterative stack-based traversal from root (index 0)
-        return traverseIterative(rtree.nodes(), 0, queryBox, spatial.op())
+        return traverseIterative(rtree.nodes(), 0, queryBox)
                 ? IndexEvalResult.KEEP : IndexEvalResult.SKIP;
     }
 
@@ -85,21 +93,20 @@ public final class RTreeStrategyProvider implements IndexStrategyProvider {
      * (missing rows) for spatial columns large enough to exceed the cap.</p>
      */
     private static boolean traverseIterative(
-            List<RTreeNode> nodes, int rootIndex,
-            BoundingBox queryBox, SpatialOp op) {
-        int nodeCount = nodes.size();
+            List<RTreeNode> nodes, int rootIndex, BoundingBox queryBox) {
         int[] stack = new int[16];
         int top = 0;
         stack[top++] = rootIndex;
 
         while (top > 0) {
             int nodeIndex = stack[--top];
-            if (!isInRange(nodeIndex, nodeCount)) {
-                continue;
-            }
             RTreeNode node = nodes.get(nodeIndex);
             if (node.leaf()) {
-                if (matchesMbr(node.boundingBox(), queryBox, op)) {
+                // A leaf encloses multiple points, not one exact geometry. A
+                // WITHIN match can exist even when the leaf is only partly
+                // covered. All operations conservatively keep intersections;
+                // the original SQL predicate determines the actual match.
+                if (node.boundingBox().mbrIntersects(queryBox)) {
                     return true;
                 }
                 continue;
@@ -119,15 +126,4 @@ public final class RTreeStrategyProvider implements IndexStrategyProvider {
         return false;
     }
 
-    private static boolean isInRange(int index, int count) {
-        return index >= 0 && index < count;
-    }
-
-    private static boolean matchesMbr(BoundingBox nodeBbox, BoundingBox queryBox, SpatialOp op) {
-        return switch (op) {
-            case INTERSECTS -> nodeBbox.mbrIntersects(queryBox);
-            case WITHIN -> queryBox.mbrContains(nodeBbox);
-            case CONTAINS -> nodeBbox.mbrContains(queryBox);
-        };
-    }
 }
