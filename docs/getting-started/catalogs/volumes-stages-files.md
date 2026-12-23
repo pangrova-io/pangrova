@@ -422,11 +422,18 @@ qualification and the indexed Directory Table remain outstanding.
 
 Single-request uploads are capped at 5 GiB. Larger objects use multipart:
 
-1. `multipart/begin` returns an upload id and a recommended 64 MiB part size.
+1. `multipart/begin` returns an upload id and the maximum 64 MiB part size.
 2. Upload each part with a 1-based `partNumber`; the response carries the
    provider ETag.
 3. `multipart/complete` lists every part with its ETag and returns the final
    object metadata.
+
+Each Worker admits up to 16 active multipart parts, of which at most 4 can
+belong to one tenant. It reserves a slot before any provider call and releases
+it when that call has finished, including on failure. Capacity refusal is HTTP
+429; an oversized part is HTTP 413. Different declared and HTTP body lengths
+are rejected before transfer. These limits apply to individual parts, not the
+total object size, and do not change signed-session or uncertain-outcome rules.
 
 LOCAL multipart parts use SHA-256 ETags. Retrying a part replaces it atomically;
 a truncated, oversized, or interrupted request preserves the previous accepted

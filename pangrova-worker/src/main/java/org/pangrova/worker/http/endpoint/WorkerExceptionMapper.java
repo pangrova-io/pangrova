@@ -135,6 +135,7 @@ public final class WorkerExceptionMapper implements ExceptionMapper<Exception> {
             case 412 -> "PRECONDITION_FAILED";
             case 416 -> "RANGE_NOT_SATISFIABLE";
             case 425 -> "CONTROL_EPOCH_AHEAD";
+            case 429 -> "TOO_MANY_REQUESTS";
             case 503 -> "SERVICE_UNAVAILABLE";
             default -> "INTERNAL_ERROR";
         };

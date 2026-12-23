@@ -78,6 +78,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
     private final AuditEventWriter audit;
     private final FileMultipartSessions multipartUploads;
     private final FileEndpointOperations operations = new FileEndpointOperations();
+    private final FileMultipartIngress multipartIngress = new FileMultipartIngress();
 
     /** Creates the endpoint, taking ownership of its factory; descriptors require the cluster secret. */
     public FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret, AuditEventWriter audit) {
@@ -435,9 +436,8 @@ public final class FileSpaceFileResource implements AutoCloseable {
         FileAccessDescriptor checked = verified(descriptor, signature);
         long length = declaredLength != null ? declaredLength
                 : contentLength == null ? -1 : contentLength;
-        if (length < 0) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
-                    "Multipart part must declare its length");
+        if (contentLength != null && declaredLength != null && contentLength.longValue() != length) {
+            throw new IllegalArgumentException("Multipart query length differs from its HTTP content length");
         }
         return uploadPart(checked, uploadId, partNumber, length, body);
     }
@@ -657,7 +657,13 @@ public final class FileSpaceFileResource implements AutoCloseable {
             long length, InputStream body) throws IOException {
         return operations.call(() -> {
             MultipartUpload upload = requireUpload(descriptor, uploadId);
-            return accessor(descriptor).uploadPart(upload, partNumber, body, length);
+            if (length <= 0 || length > MULTIPART_PART_SIZE) {
+                throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
+                        "Multipart part must declare a positive length within the advertised part size");
+            }
+            try (var ignored = multipartIngress.reserve(descriptor.tenantId())) {
+                return accessor(descriptor).uploadPart(upload, partNumber, body, length);
+            }
         });
     }
 
