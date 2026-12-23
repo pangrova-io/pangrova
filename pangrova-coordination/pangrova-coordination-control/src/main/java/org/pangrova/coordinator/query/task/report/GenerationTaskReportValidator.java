@@ -10,6 +10,7 @@ import java.util.Set;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.storage.NativeIndexOutputStorageContract;
+import org.pangrova.protocol.storage.GeneratedValueOutputStorageContract;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.ArtifactObject;
@@ -155,6 +156,10 @@ final class GenerationTaskReportValidator {
             throw invalid("artifact report has no immutable outputs");
         }
         validateOutputTargetScope(target);
+        if (GeneratedValueOutputStorageContract.requiresVersionedOutput(target)) {
+            GeneratedValueOutputStorageContract.requireOriginalReceipts(
+                    tenantId, target, tenantId, target, work.getOutputsList());
+        }
         Set<String> expectedSources = Set.copyOf(
                 target.getExpectedSourceObjectIdsList());
         Set<String> actualSources = new HashSet<>();
@@ -210,12 +215,13 @@ final class GenerationTaskReportValidator {
             // The target comes from the retained original SubmitTaskRequest, not the Worker report.
             NativeIndexOutputStorageContract.requireOriginalReceipt(tenantId, target, tenantId, target, object);
         }
+        boolean versioned = index || GeneratedValueOutputStorageContract.requiresVersionedOutput(target);
         String prefix = target.getStagingUri().endsWith("/")
                 ? target.getStagingUri() : target.getStagingUri() + "/";
         if (!hasValidOutputIdentity(object, prefix)
-                || (object.hasExactRevision() && !ordered && !index)
+                || (object.hasExactRevision() && !ordered && !versioned)
                 || !hasValidOutputContent(object, target)
-                || (!index && !validStorageVersion(object, target))
+                || (!versioned && !validStorageVersion(object, target))
                 || !objectIds.add(object.getObjectId())
                 || !locations.add(object.getOpaqueUri())
                 || !ordinals.add(object.getOrdinal())) {

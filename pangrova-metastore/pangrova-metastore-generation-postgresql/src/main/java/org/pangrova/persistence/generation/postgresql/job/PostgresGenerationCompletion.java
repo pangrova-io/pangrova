@@ -170,6 +170,13 @@ final class PostgresGenerationCompletion {
             evidence = GenerationArtifactReportEvidence.verifyStoredIndexOutput(
                     completion.reportBytes(), completion.reportSha256(), identity, job.artifactId(), job.artifactType(),
                     dispatch.stageGraph().requireStage(page.stageId()).bindingSetBytes());
+        } else if (GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(job.artifactType())) {
+            var dispatch = INPUTS.findStoredDispatch(connection, job.tenantId(), job.jobId()).orElseThrow(() ->
+                    new IllegalStateException("Generated completion requires its original frozen dispatch"))
+                    .dispatchSpec();
+            evidence = GenerationArtifactReportEvidence.verifyStoredGeneratedOutput(
+                    completion.reportBytes(), completion.reportSha256(), identity, job.artifactId(), job.artifactType(),
+                    dispatch.stageGraph().requireStage(page.stageId()).bindingSetBytes());
         } else {
             evidence = GenerationArtifactReportEvidence.verify(
                     completion.reportBytes(), completion.reportSha256(), identity);
