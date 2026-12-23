@@ -151,7 +151,7 @@ Result execute(const substrait::Plan& plan, bool forceSpill=false, uint64_t spil
       core::PlanFragment{node},0,std::move(query),exec::Task::ExecutionMode::kParallel,std::move(consumer),
       0,std::move(spillOptions));
   task->start(2);
-  auto finished=task->taskCompletionFuture();
+  auto finished=task->taskCompletionFuture().via(pangrova::jni::globalExecutor().get());
   finished.wait(std::chrono::seconds(20));
   if(!finished.isReady()){
     auto stopped=task->requestCancel().via(pangrova::jni::globalExecutor().get());
