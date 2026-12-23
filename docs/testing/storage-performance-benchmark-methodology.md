@@ -92,6 +92,68 @@ Actual local JDK 17 measurements:
 
 All ranges returned the expected bytes. Both HEAD and conditional openRange currently hash the entire object. Combined process-requested amplification is approximately 262,145x. The raw baseline is not authorized or version-validated storage and does not provide the same semantics. These three samples do not establish competitive performance.
 
+## Choose a Python FILE seekable window
+
+Use one bounded `FileClient.open_range` when the consumer does not seek.
+For `open_seekable`, start with the 1 MiB default for small random reads or
+repeated reads in one hot region. Try 4 MiB for mostly sequential reads and
+compare 8 MiB only when fewer round trips are worth the extra memory and
+payload. A seekable reader holds one window; each miss still uses the normal
+read grant and exact-version check. This does not change the SDK defaults.
+
+Run this opt-in benchmark on Linux or macOS with the source SDK's Python
+dependencies and `openssl` available. It generates deterministic, non-sparse
+32 MiB PCM WAV data in a private temporary directory and exercises real
+Python SDK requests against the repository's loopback fixtures. The Worker
+connection uses verified HTTPS; the loopback Coordinator fixture uses HTTP.
+It needs no service credentials and runs no cloud requests.
+
+```bash
+sdk=pangrova-client/pangrova-client-python
+git rev-parse HEAD
+PYTHONPATH="$sdk/src:$sdk/tests" python -B "$sdk/acceptance/seekable_window_benchmark.py" \
+  > seekable-window-results.jsonl
+```
+
+Use `--smoke` for one exact-byte contract case, not a performance comparison.
+The full run measures four traces, four window sizes, and four balanced
+repeats per combination in fresh Python processes. Each result includes raw
+per-read latency, logical bytes, granted Worker ranges, response payload
+bytes, and CPU/RSS observations. CPU and RSS include both loopback fixtures;
+they are not separate Worker or SDK measurements. TLS framing, object-store
+traffic and billing bytes are not included in response payload bytes.
+
+| Trace | Logical bytes | Worker ranges at 1 / 2 / 4 / 8 MiB | Worker response MiB at 1 / 2 / 4 / 8 MiB |
+| --- | ---: | ---: | ---: |
+| Sequential | 24 MiB | 24 / 12 / 6 / 3 | 24 / 24 / 24 / 24 |
+| Small random reads | 576 KiB | 36 / 36 / 29 / 26 | 36 / 72 / 116 / 208 |
+| Hot-region repeats | 576 KiB | 9 / 9 / 9 / 9 | 9 / 18 / 36 / 72 |
+| Seeks across WAV boundaries | 3 MiB | 26 / 16 / 8 / 4 | 26 / 32 / 32 / 32 |
+
+These loopback counts illustrate a tradeoff, not a deployment target: the
+8 MiB random window fetches 208 MiB for 576 KiB of useful bytes. Cache hits
+and misses both contribute to application-read latency; don't report pooled
+tails as independent deployed request percentiles.
+
+### Deployment qualification for FILE transfer
+
+| Evidence | What to collect before qualifying a deployment |
+| --- | --- |
+| 1. Transfer sizes | Freeze exact payload and version manifests; include 64 KiB, 256 KiB, 1 MiB, 16 MiB, 64 MiB and qualifying multi-GiB objects. Separate single PUT, multipart, sequential ranges and sparse reads. |
+| 2. Latency and throughput | Record time to first usable byte and to verified completion (P50/P95/P99 with sample counts), plus useful MiB/s. Keep success, timeout and rejection counts separate. |
+| 3. CPU, memory and copies | Record client, Worker and provider-side metrics separately where available: CPU-sec/GiB, process/cgroup peak, pinned or queued bytes, allocation, copy and I/O counters. Do not infer copies from RSS or advertise loopback process RSS as deployed Worker RSS. |
+| 4. Concurrency and backpressure | Compare 1/4/16 concurrent streams inside configured budgets on at least two independent Workers. Include one slow consumer and independently authorized tenants; record fairness, queue time and returned credits. |
+| 5. Failure and recovery | Use existing integration and live acceptance routes; observe interruption, retry/resume, stale grants, owner failover and multipart abort. Confirm resources drain and incomplete writes never become published objects. Do not count failed samples as throughput. |
+| 6. Read/write integrity | Verify completed upload against an independent manifest and reopen the exact version with a fresh client. Verify exact offsets, bytes and EOF for every read. Keep CRC, TLS and per-part receipts enabled. |
+| 7. Security and ownership | Use a dedicated test namespace and authorized principals. Preserve grant expiry, Worker origin, exact-version, tenant and owner checks. Never log credentials, signed grants or reusable URLs. |
+| 8. Reproducibility | Record commit, image/SDK versions, OS/CPU/cgroup, Worker count, region, network, TLS, part/window sizes, cache observations and raw per-run data. Keep baseline/candidate balanced; repeat cold and warm separately without flushing production caches. |
+
+The local tool covers the read-window question only. Use the existing
+[live Python SDK acceptance procedure](../getting-started/clients/python-acceptance.md)
+for the deployed path; run upload, failure recovery and long-duration
+qualification independently. Multi-host read and write results, cloud
+object-store RTT, and sustained P99 are not established by this benchmark.
+
 ## Managed LOCAL generation design and acceptance
 
 **Design only; default strong external LOCAL reads remain unchanged.** Existing FileAccessDescriptor and ObjectLocation do not distinguish provider-managed immutable generations from externally mutable local files. Do not cache strong versions by inode, size or timestamps, or remove opened-channel hashing. A genuinely immutable managed namespace is needed to make a version-checked range O(metadata + range).
