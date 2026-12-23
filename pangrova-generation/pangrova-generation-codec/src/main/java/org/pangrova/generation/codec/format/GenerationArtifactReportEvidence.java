@@ -75,7 +75,8 @@ public final class GenerationArtifactReportEvidence {
         }
         VerifiedReport report = verify(bytes, reportSha256, expected, object -> output(object,
                 java.util.Optional.of(NativeIndexOutputStorageContract.requireReceiptForPage(
-                        frozenOutput, expected.pageId(), expected.fence(), object))));
+                        frozenOutput, expected.pageId(), expected.fence(), object))),
+                work -> GeneratedAnnReportEvidence.requireFrozen(work, frozenOutput));
         if (report.outputs().isEmpty()) {
             throw invalid("Native index report has no original immutable output");
         }

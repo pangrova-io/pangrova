@@ -81,6 +81,46 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   context->max_object_store_write_bytes = static_cast<uint64_t>(
       std::max<int64_t>(0, config_.resource_limit.max_object_store_write_bytes));
   context->report_state = config_.artifact_report_state;
+  for (const auto& [node, binding] : config_.operator_bindings) {
+    (void)node;
+    if (!binding.has_output_artifact()) continue;
+    const auto& output = binding.output_artifact();
+    bool generatedAnn = false;
+    std::string generatedArtifact;
+    std::string generatedGeneration;
+    std::string generatedManifest;
+    std::string manifestArtifact;
+    for (const auto& dependency : output.dependencies()) {
+      const auto& kind = dependency.kind();
+      if (kind.rfind("GENERATED_VECTOR_", 0) != 0) continue;
+      generatedAnn = true;
+      if (kind == "GENERATED_VECTOR_ARTIFACT") {
+        if (!generatedArtifact.empty()) throw std::runtime_error("Generated ANN repeats its original artifact");
+        generatedArtifact = dependency.id();
+        generatedGeneration = dependency.version();
+      } else if (kind == "GENERATED_VECTOR_MANIFEST") {
+        if (!generatedManifest.empty()) throw std::runtime_error("Generated ANN repeats its original manifest");
+        manifestArtifact = dependency.id();
+        generatedManifest = dependency.version();
+      }
+    }
+    if (generatedAnn) {
+      if (context->generated_ann_consumption || output.artifact_type() != "VECTOR_INDEX" ||
+          generatedArtifact.empty() || generatedGeneration.empty() || generatedManifest.empty() ||
+          manifestArtifact != generatedArtifact || output.expected_source_object_ids_size() != 1 ||
+          output.expected_source_object_ids(0).empty()) {
+        throw std::runtime_error("Generated ANN requires one exact source and original generated publication");
+      }
+      context->generated_ann_source_object = output.expected_source_object_ids(0);
+      context->generated_ann_artifact = std::move(generatedArtifact);
+      context->generated_ann_generation = std::move(generatedGeneration);
+      context->generated_ann_manifest = std::move(generatedManifest);
+      // Evidence only retains pipelined rows, not the full ANN build. Bound
+      // its independent read-ahead share to an eighth of admitted memory.
+      context->generated_ann_consumption = std::make_shared<artifact::GeneratedAnnConsumption>(
+          context->max_input_bytes / 8);
+    }
+  }
   context->multipart_journals = config_.multipart_journals;
   context->storage_binding = config_.artifact_output_storage_binding;
   context->index_read_storage_by_node = config_.index_read_storage_by_node;
@@ -204,6 +244,9 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   }
   if (cancelled_.load()) return nullptr;
   auto runnerConfig = makeRunnerConfig(config_, converter, execution->spillPolicy);
+  // One attested source page has one output artifact sink. Never let
+  // unrelated drivers publish competing partial witnesses for that page.
+  if (execution->artifactContext->generated_ann_consumption) runnerConfig.max_drivers = 1;
   runnerConfig.read_budget = execution->artifactContext->read_budget;
   if (std::any_of(config_.splits.begin(), config_.splits.end(),
           [](const auto& split) { return static_cast<bool>(split.selected_lance); })) {

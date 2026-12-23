@@ -403,6 +403,7 @@ void ArtifactBuildOperator::appendVectors(
                           "ArtifactBuild vectors must have one dimension");
     }
     row_positions_.push_back(row_position);
+    const size_t vector_start = vectors_.size();
     for (facebook::velox::vector_size_t index = 0; index < size; ++index) {
       const auto element = offset + index;
       VELOX_USER_CHECK(!elements.isNullAt(element),
@@ -411,6 +412,10 @@ void ArtifactBuildOperator::appendVectors(
       VELOX_USER_CHECK(std::isfinite(value),
                        "ArtifactBuild vector elements must be finite");
       vectors_.push_back(value);
+    }
+    if (config_.task.generated_ann_consumption) {
+      config_.task.generated_ann_consumption->consume(row_position,
+          std::span<const float>(vectors_.data() + vector_start, static_cast<size_t>(size)));
     }
   }
 }
@@ -743,6 +748,10 @@ void ArtifactBuildOperator::buildAndPublish() {
   VELOX_USER_CHECK(!row_positions_.empty(),
                    "ArtifactBuild cannot publish an empty artifact segment");
 
+  std::optional<artifact::GeneratedAnnConsumption::Digest> generatedAnnDigest;
+  if (config_.task.generated_ann_consumption) {
+    generatedAnnDigest = config_.task.generated_ann_consumption->seal(row_positions_.size());
+  }
   const auto started = std::chrono::steady_clock::now();
   const auto scratch_name =
       "artifact-" + toHex(sha256(config_.output.idempotency_key()));
@@ -978,6 +987,15 @@ void ArtifactBuildOperator::buildAndPublish() {
   report.mutable_usage()->set_peak_native_memory_bytes(input_memory_.peakBytes());
   report.mutable_usage()->set_spill_bytes(local_output_bytes);
   report.mutable_usage()->set_object_store_write_bytes(local_output_bytes);
+  if (generatedAnnDigest) {
+    auto* proof = report.mutable_generated_ann_consumption();
+    proof->set_source_object_id(config_.task.generated_ann_source_object);
+    proof->set_input_manifest_sha256(config_.task.generated_ann_manifest);
+    proof->set_input_binding_sha256(config_.task.generated_ann_input_binding);
+    proof->set_consumed_rows_sha256(
+        std::string(reinterpret_cast<const char*>(generatedAnnDigest->data()), generatedAnnDigest->size()));
+    proof->set_consumed_rows(row_positions_.size());
+  }
   auto checksum_input = report.SerializeAsString();
   report.mutable_report_checksum()->set_algorithm(
       protocol::v2::Checksum::ALGORITHM_SHA256);

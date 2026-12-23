@@ -5018,6 +5018,14 @@ file {
     reserved_name: "empty"
   }
   message_type {
+    name: "GeneratedAnnConsumptionProof"
+    field { name: "source_object_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceObjectId" }
+    field { name: "input_manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "inputManifestSha256" }
+    field { name: "input_binding_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inputBindingSha256" }
+    field { name: "consumed_rows_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "consumedRowsSha256" }
+    field { name: "consumed_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "consumedRows" }
+  }
+  message_type {
     name: "ArtifactWorkReport"
     field { name: "job_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "jobId" }
     field { name: "page_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "pageId" }
@@ -5033,6 +5041,7 @@ file {
     field { name: "tabular_arrow_schema_ipc_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularArrowSchemaIpcSha256" }
     field { name: "tabular_arrow_schema_ipc" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularArrowSchemaIpc" }
     field { name: "tabular_output_logical_types_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularOutputLogicalTypesSha256" }
+    field { name: "generated_ann_consumption" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.GeneratedAnnConsumptionProof" json_name: "generatedAnnConsumption" }
   }
   message_type {
     name: "NativeObjectReadStats"

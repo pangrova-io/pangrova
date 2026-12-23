@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "capabilities/artifact/GeneratedAnnConsumption.h"
 #include "capabilities/artifact/ArtifactWorkReportState.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -57,6 +58,12 @@ struct ArtifactBuildTaskContext {
   std::unordered_map<std::string, std::string> generated_read_storage_by_node;
   std::string generated_input_witness_root;
   std::string generated_input_witness_storage;
+  std::shared_ptr<artifact::GeneratedAnnConsumption> generated_ann_consumption;
+  std::string generated_ann_source_object;
+  std::string generated_ann_artifact;
+  std::string generated_ann_generation;
+  std::string generated_ann_manifest;
+  std::string generated_ann_input_binding;
 };
 
 enum class ArtifactBuildKind : uint8_t {

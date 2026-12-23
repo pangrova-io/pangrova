@@ -318,6 +318,19 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   config.max_fill_keys = binding.resources().fill_keys();
   config.deadline_epoch_ms = artifact_build_context_->deadline_epoch_ms;
   config.read_budget = artifact_build_context_->read_budget;
+  if (artifact_build_context_->generated_ann_consumption) {
+    if (bundles.size() != 1 ||
+        bundles.begin()->first != artifact_build_context_->generated_ann_source_object ||
+        artifact_binding.artifact_id() != artifact_build_context_->generated_ann_artifact ||
+        artifact_binding.generation() != artifact_build_context_->generated_ann_generation ||
+        artifact_binding.read_epoch() != artifact_build_context_->generated_ann_manifest) {
+      throw std::runtime_error("Generated ANN overlay differs from its exact frozen publication");
+    }
+    config.ann_consumption = artifact_build_context_->generated_ann_consumption;
+    artifact_build_context_->generated_ann_input_binding = artifact_binding.binding_checksum().digest();
+    config.ann_consumption->configure(bundles.begin()->first, artifact_binding.binding_checksum().digest(),
+        total_rows, dimension);
+  }
   const auto checkpoint = [&] {
     const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
