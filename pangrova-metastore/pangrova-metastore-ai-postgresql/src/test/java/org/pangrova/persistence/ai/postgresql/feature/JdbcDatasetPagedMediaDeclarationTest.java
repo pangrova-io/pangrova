@@ -41,6 +41,7 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 
 import javax.sql.DataSource;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -988,6 +989,32 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
     @Test
     void priorValidatorQualityReceiptRemainsExactAcrossSimilarityUpgrade() throws Exception {
         verifyPriorValidatorSimilarityUpgrade(SharedPostgresContainer.isolatedDataSource("media_similarity_upgrade"));
+    }
+
+    @Test
+    void historicalSingleSourcePagesRemainExactAcrossTimeAndMultiSourceUpgrade() throws Exception {
+        var db = SharedPostgresContainer.isolatedDataSource("media_time_source_upgrade");
+        verifyPriorValidatorSimilarityUpgrade(db);
+        var before = originalValidatorPages(db);
+        assertThat(before).hasSize(2);
+        var upgrade = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("426").load();
+        assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(2);
+        upgrade.validate();
+        assertThat(originalValidatorPages(db)).isEqualTo(before);
+    }
+
+    private static List<String> originalValidatorPages(DataSource db) throws SQLException {
+        var evidence = new ArrayList<String>();
+        try (var connection = db.getConnection(); var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT to_jsonb(p)::text FROM training_dataset_external_media_pages p
+                        WHERE dataset_name='priorvalidator' ORDER BY ordinal
+                        """)) {
+            while (rows.next()) {
+                evidence.add(rows.getString(1));
+            }
+        }
+        return List.copyOf(evidence);
     }
 
     static void verifyPriorValidatorSimilarityUpgrade(DataSource db) throws Exception {

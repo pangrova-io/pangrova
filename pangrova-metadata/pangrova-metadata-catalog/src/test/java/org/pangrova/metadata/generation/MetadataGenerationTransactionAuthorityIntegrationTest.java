@@ -6,9 +6,6 @@ import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.persistence.generation.postgresql.publication.JdbcTabularExportPublicationStore;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
-import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
-import org.pangrova.table.ownership.TableControlService;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
@@ -131,6 +128,44 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                     .isEqualTo(org.pangrova.generation.codec.execution.GenerationStageGraphCodec.sha256(
                             spec.stageGraph()));
             assertThat(calls).hasValue(2);
+            caller.rollback();
+        }
+    }
+
+    @Test
+    void generatedAnnReaderUsesCurrentRawSourcePermissionAndExactTenant() throws Exception {
+        var declaration = new WriteDeclarationSnapshot(SOURCE, "1".repeat(64), "2".repeat(64), true);
+        var read = RAW.permissions().get(0);
+        var declaredModel = new ModelSnapshot("fixture-model", "fixture-incarnation", 1,
+                "fixture-deployment", "3".repeat(64));
+        var originalProducer = new DeferredAuthorizationScope(List.of(read,
+                new DeferredAuthorizationScope.TablePermission(SOURCE, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of(declaredModel))));
+        var authority = new PostgresGenerationTransactionAuthority(new PostgresGenerationQueries(),
+                GenerationAuthorityFixtures.modelAuthority(),
+                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
+                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
+                TableWriteAuthorityFixture.create());
+        // The reader has SELECT but not the producer's INSERT permission. No model measurement is
+        // asserted here: this test exercises only the original live, connection-bound reader authority.
+        try (var caller = dataSource.getConnection()) {
+            caller.setAutoCommit(false);
+            authority.requireGeneratedAnnReader(caller, TENANT, PRINCIPAL, originalProducer, read);
+            assertThatThrownBy(() -> authority.requireGeneratedAnnReader(caller, "wrong-tenant", PRINCIPAL,
+                    originalProducer, read)).isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> authority.requireGeneratedAnnReader(caller, TENANT, "other-principal",
+                    originalProducer, read)).isInstanceOf(AuthorizationDeniedException.class);
+            var foreign = DeferredAuthorizationScope.raw(TARGET, Set.of("value"), TARGET).permissions().get(0);
+            assertThatThrownBy(() -> authority.requireGeneratedAnnReader(caller, TENANT, PRINCIPAL,
+                    originalProducer, foreign)).isInstanceOf(SecurityException.class);
+            caller.rollback();
+        }
+        sql("DELETE FROM security_grants WHERE privilege='SELECT'");
+        try (var caller = dataSource.getConnection()) {
+            caller.setAutoCommit(false);
+            assertThatThrownBy(() -> authority.requireGeneratedAnnReader(caller, TENANT, PRINCIPAL,
+                    originalProducer, read)).isInstanceOf(AuthorizationDeniedException.class);
             caller.rollback();
         }
     }
