@@ -86,6 +86,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real V242 transactions with original SDK acceptance and independently retained connector owners. */
 @Isolated
@@ -161,6 +162,11 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
         assertThat(restarted.sourceHolds(key)).containsExactly(new SourceHoldStatus(hold, TrainingDatasetPinState.PINNED));
         assertThat(retained.restore(proof.reference(), owner)).isEqualTo(proof);
         assertThat(published.sdkRows(db, owner)).containsExactly(7L);
+        var independentOwner = SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(
+                new Key(new TrainingDatasetId("tenant", "lake", "ml", "independent_oss"), 1).toString()));
+        assertThatThrownBy(() -> retained.restore(proof.reference(), independentOwner))
+                .hasMessageContaining("belongs to another publication");
+        retained.pin(proof, independentOwner);
         String manifest = restarted.inspectSnapshotPlanning(key, intent, now, receipt -> {
             assertThat(receipt.members()).containsExactly(new SourceHoldStatus(hold, TrainingDatasetPinState.PINNED));
             assertThat(receipt.version().readManifestSha256()).isEmpty();
@@ -178,6 +184,12 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
         retained.revoke(proof, owner);
         assertThat(recovered.acknowledgeSourceRelease(claim, retention.plusSeconds(2)).state())
                 .isEqualTo(TrainingDatasetState.RETIRED);
+        assertThatThrownBy(() -> retained.restore(proof.reference(), owner))
+                .hasMessageContaining("terminally revoked");
+        assertThatThrownBy(() -> retained.pin(proof, owner)).hasMessageContaining("terminally revoked");
+        assertThat(retained.restore(proof.reference(), independentOwner)).isEqualTo(proof);
+        assertThat(published.sdkRows(db, independentOwner)).containsExactly(7L);
+        retained.revoke(proof, independentOwner);
         assertThat(recovered.sourceHolds(key)).containsExactly(new SourceHoldStatus(hold, TrainingDatasetPinState.RELEASED));
         assertThat(recovered.claimSourceReleases(key, retention.plusSeconds(2))).isEmpty();
     }
