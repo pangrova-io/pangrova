@@ -280,6 +280,14 @@ class JdbcSourceRevisionReceiptIntegrationTest {
             });
             assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true).orElseThrow().cleanupId())
                     .isEqualTo(batch.cleanupId());
+            if (!historical) {
+                var competingPublication = connection.setSavepoint();
+                try {
+                    verifyCleanupReplayRequiresUnsharedPath(connection, deployment, reservation, batch, objects);
+                } finally {
+                    connection.rollback(competingPublication);
+                }
+            }
             var stripped = new SourceCleanupBatch(batch.executionId(), batch.fingerprint(), batch.cleanupId(),
                     batch.datasetUri(), List.of(missing.get(1)), batch.sha256());
             assertThatThrownBy(() -> JdbcSourceObjectCleanup.complete(connection, reservation, stripped))
@@ -328,6 +336,38 @@ class JdbcSourceRevisionReceiptIntegrationTest {
         return SourceCleanupAbsenceProof.of(batch, java.util.stream.IntStream.range(0, batch.objects().size())
                 .mapToObj(index -> new ExactObjectReclaimEvidence(batch.exactRevisions().get(index),
                         batch.objects().get(index).winnerChecksumSha256(), observation, reason)).toList());
+    }
+
+    private static void verifyCleanupReplayRequiresUnsharedPath(Connection connection,
+            SourceCatalogDeployment deployment, SourcePublicationReservation reservation, SourceCleanupBatch batch,
+            List<SourceObjectPage.ObjectReference> objects) throws Exception {
+        String siblingFingerprint = "b".repeat(64);
+        // The registrar already excludes another owner of the same logical table. An independent
+        // table incarnation may still reference the same literal warehouse path.
+        var siblingBase = new SourceTableState(reservation.base().key(), "recreated-table-id", ROOT,
+                1, 1, 0, 0, SHA, new byte[]{1});
+        var sibling = new SourcePublicationReservation(siblingBase, "sibling", siblingFingerprint,
+                "_pangrova/prepared/" + siblingFingerprint + ".manifest", Optional.empty(), SCOPE,
+                SourcePublicationReservation.WINNER_CHECKSUM_V3);
+        insertReservation(connection, sibling);
+        var siblingObjects = java.util.stream.Stream.concat(
+                java.util.stream.Stream.of(new SourceObjectPage.ObjectReference(sibling.manifestRelativePath(), 7,
+                        SourceObjectPurpose.SOURCE)), objects.stream().skip(1)).toList();
+        var candidate = new AcceptedSourceSnapshot(deployment, "tenant", siblingBase.tableId(), 1, ROOT, 1,
+                sibling.manifestRelativePath(), SHA, SHA, 7, "V2", siblingFingerprint, 1, SCOPE);
+        byte[] digest = SourceObjectPage.digest(siblingObjects);
+        var header = new PreparedSourcePublication(candidate, 2, siblingObjects.size(), digest, "");
+        JdbcSourceObjectRegistrar.register(connection, deployment, sibling, header,
+                new SourceObjectPage(0, "", siblingObjects, digest, true));
+        assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true)).isEmpty();
+
+        try (var abort = connection.prepareStatement(
+                "UPDATE managed_source_publications SET state='ABORTED' WHERE fingerprint=?")) {
+            abort.setString(1, siblingFingerprint);
+            assertThat(abort.executeUpdate()).isOne();
+        }
+        assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true).orElseThrow().cleanupId())
+                .isEqualTo(batch.cleanupId());
     }
 
     private static void verifyAbsenceProof(Connection connection, SourcePublicationReservation reservation,
@@ -449,14 +489,16 @@ class JdbcSourceRevisionReceiptIntegrationTest {
                     catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
                     base_version,state,manifest_relative_path,published_version,schema_sha256,intent_owner_id,
                     intent_owner_incarnation,intent_owner_token,exact_revision_scope_sha256,exact_receipt_protocol)
-                VALUES(?,'execution','source-scope','source-instance',1,'tenant','db','records','table-id',
+                VALUES(?,?,'source-scope','source-instance',1,'tenant','db','records',?,
                     's3://bucket/warehouse/table.lance',1,1,0,'PREPARING',?,1,decode(repeat('ab',32),'hex'),
                     'coordinator','process',1,?,?)
                 """)) {
             statement.setString(1, reservation.fingerprint());
-            statement.setString(2, reservation.manifestRelativePath());
-            statement.setString(3, reservation.exactRevisionScopeSha256());
-            statement.setObject(4, reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
+            statement.setString(2, reservation.executionId());
+            statement.setString(3, reservation.base().tableId());
+            statement.setString(4, reservation.manifestRelativePath());
+            statement.setString(5, reservation.exactRevisionScopeSha256());
+            statement.setObject(6, reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
                     ? reservation.receiptProtocol() : null);
             statement.executeUpdate();
         }

@@ -23,25 +23,31 @@ final class JdbcSourceRevisionCleanup {
             + "exact_revision_provider,exact_revision_scope_sha256,exact_revision_key,exact_revision_version,"
             + "winner_write_sha256";
 
+    private static final String LIVE_SIBLING = """
+            SELECT 1 FROM managed_source_objects other JOIN managed_source_publications p
+                ON p.fingerprint=other.fingerprint
+            WHERE other.relative_path=o.relative_path AND p.dataset_uri=?
+                AND p.fingerprint<>o.fingerprint AND p.state<>'ABORTED' AND other.deleted_at IS NULL
+            """;
+
     private JdbcSourceRevisionCleanup() {}
 
     static Optional<SourceCleanupBatch> reserve(Connection connection, SourcePublicationReservation reservation)
             throws SQLException {
-        try (var statement = connection.prepareStatement("SELECT cleanup_id FROM managed_source_cleanup_batches "
-                + "WHERE fingerprint=? AND state='DELETING' ORDER BY cleanup_id LIMIT 1 FOR UPDATE")) {
-            statement.setString(1, reservation.fingerprint());
-            try (var result = statement.executeQuery()) {
-                if (result.next()) return Optional.of(batch(connection, reservation, result.getString(1)));
-            }
+        var replay = reservedBatch(connection, reservation);
+        if (replay.isPresent()) {
+            var original = batch(connection, reservation, replay.orElseThrow());
+            // Keep the same immutable cleanup receipt pending if another publisher now holds the path.
+            // An existing deletion identifier does not grant permission to bypass the live owner check.
+            return hasLiveSibling(connection, reservation, original.cleanupId()) ? Optional.empty()
+                    : Optional.of(original);
         }
         var objects = new ArrayList<SourceObjectPage.ObjectReference>();
         var revisions = new ArrayList<ExactObjectRevision>();
         try (var statement = connection.prepareStatement("SELECT " + RECEIPT_COLUMNS
                 + " FROM managed_source_objects o WHERE o.fingerprint=? AND o.cleanup_id IS NULL"
                 + " AND o.deleted_at IS NULL AND o.purpose='WINNER_SIDECAR' AND o.winner_write_sha256 IS NOT NULL"
-                + " AND NOT EXISTS (SELECT 1 FROM managed_source_objects other JOIN managed_source_publications p"
-                + " ON p.fingerprint=other.fingerprint WHERE other.relative_path=o.relative_path AND p.dataset_uri=?"
-                + " AND p.fingerprint<>o.fingerprint AND p.state<>'ABORTED' AND other.deleted_at IS NULL)"
+                + " AND NOT EXISTS (" + LIVE_SIBLING + ")"
                 + " ORDER BY o.relative_path COLLATE \"C\" LIMIT ? FOR UPDATE OF o")) {
             statement.setString(1, reservation.fingerprint());
             statement.setString(2, reservation.base().datasetUri());
@@ -76,6 +82,32 @@ final class JdbcSourceRevisionCleanup {
             }
         }
         return Optional.of(batch);
+    }
+
+    private static Optional<String> reservedBatch(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        try (var query = connection.prepareStatement("SELECT cleanup_id FROM managed_source_cleanup_batches "
+                + "WHERE fingerprint=? AND state='DELETING' ORDER BY cleanup_id LIMIT 1 FOR UPDATE")) {
+            query.setString(1, reservation.fingerprint());
+            try (var result = query.executeQuery()) {
+                return result.next() ? Optional.of(result.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
+    private static boolean hasLiveSibling(Connection connection, SourcePublicationReservation reservation,
+            String cleanupId) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM managed_source_objects o
+                WHERE o.fingerprint=? AND o.cleanup_id=? AND EXISTS (
+                """ + LIVE_SIBLING + ") LIMIT 1")) {
+            query.setString(1, reservation.fingerprint());
+            query.setString(2, cleanupId);
+            query.setString(3, reservation.base().datasetUri());
+            try (var result = query.executeQuery()) {
+                return result.next();
+            }
+        }
     }
 
     static void complete(Connection connection, SourcePublicationReservation reservation, SourceCleanupBatch expected,
