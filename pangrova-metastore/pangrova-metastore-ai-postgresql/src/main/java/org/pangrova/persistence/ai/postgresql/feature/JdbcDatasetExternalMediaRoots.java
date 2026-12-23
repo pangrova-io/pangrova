@@ -195,19 +195,50 @@ final class JdbcDatasetExternalMediaRoots {
         }
         var source = accepted.id().split("\\.", -1);
         var owner = SnapshotPinTags.requireTrainingDatasetOwnerId(ownerId);
+        // An inherited_membership alone is not an APPEND proof (UPDATE and MERGE also use it).
+        // Only the original complete row inventory for a committed INSERT carries an ancestor forward.
         final String exactEvidence = """
-                SELECT 1 FROM stage_published_exact_file_references r
-                JOIN managed_source_publications p USING(fingerprint)
+                SELECT 1 FROM managed_source_publications p
                 JOIN managed_source_retained_snapshot_pins h
                     ON (h.catalog_name,h.catalog_incarnation,h.tenant_id,h.table_id,h.published_version,h.fingerprint)
                      = (p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.published_version,p.fingerprint)
-                WHERE p.tenant_id=r.tenant_id AND p.tenant_id=?
+                WHERE p.tenant_id=?
                     AND p.catalog_name=? AND p.schema_name=? AND p.table_name=? AND p.table_id=?
                     AND p.published_version=? AND p.dataset_uri=? AND p.state='ACCEPTED'
                     AND h.owner_namespace=? AND h.owner_generation=? AND h.owner_attempt=? AND h.released_at IS NULL
-                    AND (r.table_id,r.snapshot_version)=(p.table_id,p.published_version)
-                    AND r.publication_id=? AND r.provider=? AND r.scope_sha256=?
-                    AND r.object_key=? AND r.version_id=? AND r.content_bytes=? AND r.content_sha256=?
+                    AND EXISTS (
+                        WITH RECURSIVE retained_ancestors(fingerprint, version, depth) AS (
+                            SELECT p.fingerprint,p.published_version,0
+                            UNION ALL
+                            SELECT parent.fingerprint,parent.published_version,a.depth+1
+                            FROM retained_ancestors a
+                            JOIN managed_file_complete_snapshots proof USING(fingerprint)
+                            JOIN managed_file_snapshot_coverage coverage USING(fingerprint)
+                            JOIN managed_source_publications child USING(fingerprint)
+                            JOIN managed_source_publications parent ON parent.fingerprint=proof.parent_fingerprint
+                            WHERE a.depth<256 AND coverage.coverage='COMPLETE'
+                              AND proof.parent_fingerprint=child.inherited_membership
+                              AND parent.state='ACCEPTED' AND child.base_version=a.version-1
+                              AND parent.published_version=child.base_version
+                              AND (parent.catalog_name,parent.catalog_incarnation,parent.tenant_id,
+                                   parent.schema_name,parent.table_name,parent.table_id,parent.generation,
+                                   parent.dataset_uri,parent.exact_revision_scope_sha256)
+                                 =(p.catalog_name,p.catalog_incarnation,p.tenant_id,p.schema_name,p.table_name,
+                                   p.table_id,p.generation,p.dataset_uri,p.exact_revision_scope_sha256)
+                        )
+                        SELECT 1 FROM retained_ancestors a JOIN stage_published_exact_file_references r
+                            ON r.fingerprint=a.fingerprint AND r.snapshot_version=a.version
+                        WHERE r.tenant_id=p.tenant_id AND r.table_id=p.table_id
+                            AND r.publication_id=? AND r.provider=? AND r.scope_sha256=?
+                            AND r.object_key=? AND r.version_id=? AND r.content_bytes=? AND r.content_sha256=?
+                            AND (a.depth=0 OR EXISTS (
+                                SELECT 1 FROM managed_file_snapshot_blob_roots positive
+                                WHERE positive.fingerprint=p.fingerprint
+                                  AND positive.blob_tenant_scope=encode(sha256(convert_to(p.tenant_id,'UTF8')),'hex')
+                                  AND positive.content_sha256=r.content_sha256
+                                  AND positive.content_bytes=r.content_bytes
+                            ))
+                    )
                 LIMIT 1
                 """;
         try (var fence = connection.prepareStatement(exactEvidence + "FOR SHARE OF h,p");

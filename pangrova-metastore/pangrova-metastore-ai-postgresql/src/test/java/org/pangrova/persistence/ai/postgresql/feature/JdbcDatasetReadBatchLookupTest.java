@@ -765,6 +765,12 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                     + "SELECT * FROM stage_published_exact_file_references WITH NO DATA");
             statement.execute("CREATE TABLE custody_fixture.managed_source_publications AS "
                     + "SELECT * FROM managed_source_publications WITH NO DATA");
+            statement.execute("CREATE TABLE custody_fixture.managed_file_snapshot_blob_roots AS "
+                    + "SELECT * FROM managed_file_snapshot_blob_roots WITH NO DATA");
+            statement.execute("CREATE TABLE custody_fixture.managed_file_complete_snapshots AS "
+                    + "SELECT * FROM managed_file_complete_snapshots WITH NO DATA");
+            statement.execute("CREATE TABLE custody_fixture.managed_file_snapshot_coverage AS "
+                    + "SELECT * FROM managed_file_snapshot_coverage WITH NO DATA");
             statement.execute("CREATE TABLE custody_fixture.managed_source_retained_snapshot_pins AS "
                     + "SELECT * FROM managed_source_retained_snapshot_pins WITH NO DATA");
         }
@@ -825,6 +831,7 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         }
         connection.commit();
         verifyManagedCopyRefreshesEvidenceAfterOwnerWait(db, connection, key, lance, ownerId, declaration);
+        verifyInheritedManagedCopy(connection, key, lance, ownerId, declaration);
         var selected = java.util.Set.of(member.memberId());
         var review = new Target("1".repeat(64), "2".repeat(64), member.memberId(),
                 member.offset(), member.length(), "3".repeat(64));
@@ -865,6 +872,65 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         }
         assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
                 connection, key, lance, otherOwner.id(), declaration, selected)).hasMessageContaining("not retained");
+    }
+
+    private static void verifyInheritedManagedCopy(java.sql.Connection connection, Key key,
+            TrainingDatasetLifecycleStore.Source lance, String ownerId,
+            DatasetExternalMediaManifest.Declaration declaration) throws Exception {
+        String version = Long.toString(Long.parseLong(lance.snapshot()) + 1);
+        var descendant = new TrainingDatasetLifecycleStore.Source(lance.id(), version, lance.format(),
+                lance.uuid(), lance.location(), lance.schemaFingerprint());
+        var restore = connection.setSavepoint();
+        try (var statement = connection.createStatement()) {
+            statement.executeUpdate("UPDATE managed_source_publications SET generation=1,"
+                    + "exact_revision_scope_sha256=repeat('a',64)");
+            statement.executeUpdate("""
+                    INSERT INTO managed_source_publications(fingerprint,tenant_id,catalog_name,catalog_incarnation,
+                        schema_name,table_name,table_id,published_version,base_version,dataset_uri,state,generation,
+                        exact_revision_scope_sha256,inherited_membership)
+                    SELECT 'append',tenant_id,catalog_name,catalog_incarnation,schema_name,table_name,table_id,
+                        published_version+1,published_version,dataset_uri,state,generation,
+                        exact_revision_scope_sha256,fingerprint FROM managed_source_publications
+                    """);
+            assertMissingManagedCopy(connection, key, descendant, ownerId, declaration);
+            statement.executeUpdate("""
+                    INSERT INTO managed_source_retained_snapshot_pins(catalog_name,catalog_incarnation,tenant_id,
+                        table_id,published_version,fingerprint,owner_namespace,owner_generation,owner_attempt)
+                    SELECT catalog_name,catalog_incarnation,tenant_id,table_id,published_version+1,
+                        'append',owner_namespace,owner_generation,owner_attempt
+                    FROM managed_source_retained_snapshot_pins
+                    """);
+            // UPDATE / MERGE carry inherited_membership too; the separate committed INSERT proof is mandatory.
+            assertMissingManagedCopy(connection, key, descendant, ownerId, declaration);
+            statement.executeUpdate("INSERT INTO managed_file_complete_snapshots(fingerprint,parent_fingerprint)"
+                    + " VALUES ('append','fixture')");
+            statement.executeUpdate("INSERT INTO managed_file_snapshot_coverage VALUES ('append','UNKNOWN')");
+            assertMissingManagedCopy(connection, key, descendant, ownerId, declaration);
+            statement.executeUpdate("UPDATE managed_file_snapshot_coverage SET coverage='COMPLETE'");
+            assertMissingManagedCopy(connection, key, descendant, ownerId, declaration);
+            statement.executeUpdate("""
+                    INSERT INTO managed_file_snapshot_blob_roots
+                        (fingerprint,blob_tenant_scope,content_sha256,content_bytes)
+                    SELECT 'append',encode(sha256(convert_to(tenant_id,'UTF8')),'hex'),content_sha256,content_bytes
+                    FROM stage_published_exact_file_references
+                    """);
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, descendant, ownerId,
+                    declaration);
+            statement.executeUpdate("UPDATE managed_source_publications SET generation=2 WHERE fingerprint='fixture'");
+            assertMissingManagedCopy(connection, key, descendant, ownerId, declaration);
+            statement.executeUpdate("UPDATE managed_source_publications SET generation=1 WHERE fingerprint='fixture'");
+            statement.executeUpdate("UPDATE stage_published_exact_file_references SET version_id='wrong-version'");
+            assertMissingManagedCopy(connection, key, descendant, ownerId, declaration);
+        } finally {
+            connection.rollback(restore);
+        }
+    }
+
+    private static void assertMissingManagedCopy(java.sql.Connection connection, Key key,
+            TrainingDatasetLifecycleStore.Source lance, String ownerId,
+            DatasetExternalMediaManifest.Declaration declaration) {
+        assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                connection, key, lance, ownerId, declaration)).hasMessageContaining("not retained");
     }
 
     private static void verifyManagedCopyRefreshesEvidenceAfterOwnerWait(DataSource db, java.sql.Connection writer,
