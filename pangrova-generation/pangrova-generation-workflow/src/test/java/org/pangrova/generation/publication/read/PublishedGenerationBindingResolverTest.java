@@ -282,6 +282,57 @@ class PublishedGenerationBindingResolverTest {
     }
 
     @Test
+    void liveTaskWindowRejectsFrozenGeneratedVectorBeforeLoadingPublishedObjects() {
+        var fixture = frozenGeneratedVectorIndex();
+        assertThatThrownBy(() -> new PublishedGenerationBindingResolver(fixture.store()).materializeForTasks(
+                TENANT, List.of(fixture.binding()), List.of(fixture.splits())))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("generated VECTOR input");
+        assertThat(fixture.store().requestedSources).isEmpty();
+        assertThat(fixture.store().dispatchReads).isZero();
+    }
+
+    @Test
+    void preparedTaskWindowRejectsFrozenGeneratedVectorEvenWithExactIndexObjects() {
+        var fixture = frozenGeneratedVectorIndex();
+        var artifact = fixture.binding().getArtifacts(0);
+        var manifest = fixture.store()
+                .findPublishedGeneration(TENANT, "index-1", "7", "snapshot-1").orElseThrow();
+        var prepared = Map.of(PublishedGenerationBindingResolver.publicationRead(artifact),
+                new PublishedInput(manifest, versionedOutputs(SHA), Set.of("object-a")));
+        assertThatThrownBy(() -> PublishedGenerationBindingResolver.materializePrepared(
+                List.of(fixture.binding()), fixture.splits(), prepared))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("generated VECTOR input");
+    }
+
+    private record FrozenGeneratedVectorFixture(StoreStub store, OperatorBinding binding, List<DataSplit> splits) {}
+
+    private static FrozenGeneratedVectorFixture frozenGeneratedVectorIndex() {
+        String source = "catalog.schema.table";
+        var physical = new NativeSourceIdentity("exact-selected-source", "a".repeat(64));
+        var generated = new GenerationDependencySet.GeneratedVectorPublication("generated-1", "b".repeat(64),
+                "c".repeat(64), "embedding", "d".repeat(64), "e".repeat(64), "f".repeat(64), "0".repeat(64));
+        var composite = GenerationDependencySet.nativeGeneratedVectorSourceSnapshot(source, "snapshot-1",
+                new GenerationDependencySet.NativeGeneratedVectorIdentity(physical, generated));
+        var splits = List.of(split("object-a", "snapshot-1"));
+        var ordinary = new StoreStub(versionedOutputs(SHA), false,
+                GenerationDependencySet.nativeSourceSnapshot(source, "snapshot-1", physical));
+        var template = new PublishedGenerationBindingResolver(ordinary).resolveTemplate(intent(), splits)
+                .orElseThrow().binding();
+        // Simulate a complete durable template from before the qualification check was applied.
+        var frozen = template.toBuilder().clearDependencies()
+                .addAllDependencies(composite.dependencies().stream().map(value ->
+                        org.pangrova.protocol.v2.ArtifactDependency.newBuilder().setKind(value.kind())
+                                .setId(value.id()).setVersion(value.version()).build()).toList())
+                .setDependencySetChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(java.util.HexFormat.of().parseHex(composite.sha256()))))
+                .build();
+        return new FrozenGeneratedVectorFixture(new StoreStub(versionedOutputs(SHA), false, composite),
+                OperatorBinding.newBuilder().setPlanNodeId("retrieval-1")
+                        .setCapability(BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef()).addArtifacts(frozen).build(),
+                splits);
+    }
+
+    @Test
     void purePreparedMaterializationUsesOnlyExactReadEvidenceAndIgnoresOtherSourceLegs() {
         StoreStub store = new StoreStub(outputs("object-a"));
         DataSplit requested = split("object-a", "snapshot-1");

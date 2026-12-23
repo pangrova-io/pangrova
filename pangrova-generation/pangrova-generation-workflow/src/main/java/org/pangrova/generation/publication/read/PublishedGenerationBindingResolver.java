@@ -86,8 +86,7 @@ public final class PublishedGenerationBindingResolver {
         }
         // A typed generated VECTOR dependency is not yet proof that the original index Worker read that exact
         // generated-value artifact. Preserve fail-closed consumption until its retained input binding is qualified.
-        if (manifest.dependencySet().nativeGeneratedVectorIdentity(
-                intent.sourceId(), intent.sourceSnapshot()).isPresent()) {
+        if (requiresQualifiedGeneratedVectorInput(manifest)) {
             return Optional.empty();
         }
         GenerationOutputFormat contract = PublishedGenerationBindingValidator.requireFormatContract(
@@ -243,6 +242,7 @@ public final class PublishedGenerationBindingResolver {
         GenerationManifest manifest = store.findPublishedGeneration(
                 tenantId, read.artifactId(), read.generation(), read.sourceSnapshot())
                 .orElseThrow(() -> new IllegalStateException("pinned artifact generation is no longer published"));
+        rejectUnqualifiedGeneratedVectorInput(manifest);
         var originalDispatch = isGenerated(manifest.artifactType())
                 ? Optional.of(store.findDispatchSpec(tenantId, manifest.jobId()).orElseThrow(() ->
                         new IllegalStateException("Generated publication lacks its original durable graph")))
@@ -319,6 +319,17 @@ public final class PublishedGenerationBindingResolver {
         return Set.copyOf(result);
     }
 
+    private static boolean requiresQualifiedGeneratedVectorInput(GenerationManifest manifest) {
+        return manifest.dependencySet().nativeGeneratedVectorIdentity(
+                manifest.sourceId(), manifest.sourceSnapshot()).isPresent();
+    }
+
+    private static void rejectUnqualifiedGeneratedVectorInput(GenerationManifest manifest) {
+        if (requiresQualifiedGeneratedVectorInput(manifest)) {
+            throw new IllegalStateException("Published index lacks an independently qualified generated VECTOR input");
+        }
+    }
+
     private static ArtifactBinding materializePrepared(ArtifactBinding template, List<DataSplit> splits,
             PublishedInput evidence) {
         publicationRead(template);
@@ -327,6 +338,7 @@ public final class PublishedGenerationBindingResolver {
             throw new IllegalStateException("Prepared publication source coverage differs from exact task inputs");
         }
         PublishedGenerationBindingValidator.validateTemplateAgainstManifest(template, evidence.manifest());
+        rejectUnqualifiedGeneratedVectorInput(evidence.manifest());
         List<GenerationOutput> outputs = evidence.outputs();
         PublishedGenerationBindingValidator.validateObjectCoverage(
                 template, sourceObjectIds, outputs);
