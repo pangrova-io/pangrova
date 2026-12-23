@@ -150,7 +150,8 @@ final class QueryMaterializationFactory {
     }
 
     Function<FeatureSourceCompiler, TrainingDatasetStatementService> createTrainingDataset(
-            CatalogRegistry catalog, AuditEventEmitter audit) {
+            CatalogRegistry catalog, AuditEventEmitter audit,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
         if (catalog == null || dependencies.artifactBuildStore() == null || dependencies.metadataDataSource() == null
                 || dependencies.dataCatalogStores() == null || dependencies.accessControl() == null
                 || dependencies.moduleBootstrap() == null
@@ -174,7 +175,11 @@ final class QueryMaterializationFactory {
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
                 new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
-                dependencies.paimonSourceAuthority());
+                dependencies.paimonSourceAuthority(),
+                new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
+                        artifactStores.generatedPublications(database), dependencies.artifactBuildStore(),
+                        sourceValidator),
+                workerSelector());
     }
 
     private java.util.Optional<DatasetExternalMediaProofs> externalMediaProofs(

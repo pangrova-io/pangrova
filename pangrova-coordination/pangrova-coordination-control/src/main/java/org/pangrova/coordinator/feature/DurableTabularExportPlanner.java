@@ -257,10 +257,13 @@ final class DurableTabularExportPlanner {
             validatePublicMaterializedCompilation(compiled);
             RetainedTrainingExportSources.requireExactPublicReaders(feature.tenantId(), members, sourcePlan);
         }
-        boolean generatedExport = generatedExports.isPresent() && feature.kind() == CatalogExportKind.FEATURE_VIEW
+        boolean singleton = feature.kind() == CatalogExportKind.FEATURE_VIEW || (members.size() == 1
+                && members.get(0).authoritative().isEmpty() && !materializedVector && !privateMaterialized);
+        boolean generatedExport = generatedExports.isPresent() && singleton
                 && FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph());
         var splits = generatedExport ? bindGeneratedSourceDeployment(sourcePlan.splits(),
-                featureSource.orElseThrow().deployment()) : sourcePlan.splits();
+                featureSource.map(SnapshotGenerationSplitPlanner.ProtectedSource::deployment)
+                        .orElseGet(() -> members.get(0).deployment())) : sourcePlan.splits();
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
         var allocation = storageScope == null || splits.size() != 1
                 ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
@@ -271,7 +274,8 @@ final class DurableTabularExportPlanner {
                 ? java.util.Optional.of(FeatureExportStageGraph.fixedAllocation(compiled.stageGraph(),
                         splits, generatedExport))
                 : java.util.Optional.<FeatureExportStageGraph.FixedAllocation>empty();
-        var generatedRelational = prepareGeneratedExport(feature, compiled, splits, fixedAllocation);
+        var generatedRelational = prepareGeneratedExport(feature.tenantId(), compiled, splits,
+                fixedAllocation, allocation, generatedExport);
         String allocationDigest = fixedAllocation.map(FeatureExportStageGraph.FixedAllocation::sha256)
                 .orElseGet(() -> allocation.map(TrainingExportPartitionPlanner.Allocation::sha256)
                         .orElse("fixed-topology"));
@@ -379,16 +383,19 @@ final class DurableTabularExportPlanner {
         return Map.copyOf(result);
     }
 
-    private Optional<BoundExecutionPlan> prepareGeneratedExport(ExportDefinition feature, AuthorizedRelation compiled,
-            Map<String, List<GenerationSplit>> splits,
-            Optional<FeatureExportStageGraph.FixedAllocation> allocation) {
+    private Optional<BoundExecutionPlan> prepareGeneratedExport(String tenant, AuthorizedRelation compiled,
+            Map<String, List<GenerationSplit>> splits, Optional<FeatureExportStageGraph.FixedAllocation> fixed,
+            Optional<TrainingExportPartitionPlanner.Allocation> independent, boolean generatedExport) {
         if (!FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph())) return Optional.empty();
         var admission = generatedExports.orElseThrow(() -> validation(
                 "Durable export requires its retained generated-value publication for ASYNC input"));
         var graph = compiled.stageGraph();
-        if (feature.kind() != CatalogExportKind.FEATURE_VIEW || graph.stages().size() != 1
-                || !graph.transfers().isEmpty() || splits.size() != 1 || allocation.isEmpty()
-                || allocation.orElseThrow().pages(graph.stages().get(0).stageId()).stream().anyMatch(List::isEmpty)) {
+        if (!generatedExport || graph.stages().size() != 1 || !graph.transfers().isEmpty() || splits.size() != 1) {
+            throw validation("Generated export requires one complete local source and nonempty stage pages");
+        }
+        var pages = independent.map(TrainingExportPartitionPlanner.Allocation::pages)
+                .orElseGet(() -> fixed.orElseThrow().pages(graph.stages().get(0).stageId()));
+        if (pages.isEmpty() || pages.stream().anyMatch(List::isEmpty)) {
             throw validation("Generated export requires one complete local source and nonempty stage pages");
         }
         var selected = splits.entrySet().iterator().next();
@@ -401,7 +408,7 @@ final class DurableTabularExportPlanner {
             }
         }
         var prepared = FeatureExportStageGraph.prepareQualifiedGeneratedRelational(graph.stages().get(0),
-                feature.tenantId(), Map.of(selected.getKey(), List.copyOf(decoded)), admission.resolver());
+                tenant, Map.of(selected.getKey(), List.copyOf(decoded)), admission.resolver());
         if (prepared.operatorBindings().isEmpty()) {
             throw validation("Generated export has no qualified original publication binding");
         }

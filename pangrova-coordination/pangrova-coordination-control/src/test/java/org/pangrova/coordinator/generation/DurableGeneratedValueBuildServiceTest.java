@@ -290,9 +290,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                     org.pangrova.types.enums.PangrovaType.VARBINARY));
         }
         var connector = new SnapshotConnector(GeneratedColumnMetadataCodec.encode(generated), SNAPSHOT,
-                () -> {}, fields);
-        var handle = new ConnectorCatalogHandle(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "test",
-                CatalogState.ACTIVE, Map.of(), "", Set.of()), connector);
+                () -> {}, fields, vectorFixture ? "ICEBERG" : "fixture", vectorFixture ? "iceberg" : "test");
+        var handle = new ConnectorCatalogHandle(new CatalogDescriptor("lake", CatalogType.CONNECTOR,
+                vectorFixture ? "iceberg" : "test", CatalogState.ACTIVE,
+                vectorFixture ? Map.of("warehouse", "file:///warehouse") : Map.of(), "", Set.of()), connector);
         var registry = new FixedCatalogRegistry(handle);
         var jobs = ModelAuthorityFixtures.artifacts().builds(db);
         var journal = new JdbcWriteCommitJournal(db);

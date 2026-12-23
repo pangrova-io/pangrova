@@ -129,7 +129,7 @@ public final class TrainingDatasetStatementService {
     private final VectorManifestPlanner vectorManifestPlanner;
     private final VectorManifestDescription vectorManifestDescription;
     private final TrainingDatasetRetentionMaintenance retentionMaintenance;
-    private final TrainingDatasetDefinitionValidator validator = new TrainingDatasetDefinitionValidator();
+    private final TrainingDatasetDefinitionValidator validator;
     private final Clock clock;
 
     @FunctionalInterface
@@ -274,11 +274,34 @@ public final class TrainingDatasetStatementService {
                 paimonSourceAuthority, Clock.systemUTC());
     }
 
+    /** Uses the same generated publication owner and exact registered background Worker as Feature export. */
+    public TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
+            GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
+            SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage, CatalogRegistry catalogs,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority,
+            org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver generated,
+            org.pangrova.coordinator.scheduler.placement.WorkerSelector workers) {
+        this(catalog, lifecycle, jobs, access, compiler, splitPlanner, storage, catalogs, secrets,
+                paimonSourceAuthority, Clock.systemUTC(),
+                Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(generated, workers)));
+    }
+
     private TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
             GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
             SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock) {
+        this(catalog, lifecycle, jobs, access, compiler, splitPlanner, storage, catalogs, secrets,
+                paimonSourceAuthority, clock, Optional.empty());
+    }
+
+    private TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
+            GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
+            SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage, CatalogRegistry catalogs,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock,
+            Optional<DurableTabularExportPlanner.GeneratedExportAdmission> generatedExports) {
         Objects.requireNonNull(catalogs);
         this.catalog = Objects.requireNonNull(catalog);
         this.lifecycle = Objects.requireNonNull(lifecycle);
@@ -292,7 +315,8 @@ public final class TrainingDatasetStatementService {
         nativeGeneratedValues = storage.generatedValues().map(metadata ->
                 new DatasetNativeGeneratedValueAuthority(jobs, metadata, splitPlanner));
         planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles(),
-                storage.sourceReadBytesPerComputeTask());
+                storage.sourceReadBytesPerComputeTask(), generatedExports);
+        validator = new TrainingDatasetDefinitionValidator(generatedExports.isPresent());
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,

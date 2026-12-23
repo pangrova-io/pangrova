@@ -95,6 +95,8 @@ public final class GeneratedExportTemplateFixture {
         try {
             verifyPublicPlanner(registry, session, resolver, source, column, tenant, splits.get(0).getSourceSnapshot(),
                     schema, descriptor, stage, plan);
+            verifyDatasetPlanner(db, registry, session, resolver, source, column, tenant,
+                    splits.get(0).getSourceSnapshot(), schema, selected);
         } finally {
             restoreEvolvedSchema.run();
         }
@@ -155,6 +157,145 @@ public final class GeneratedExportTemplateFixture {
         var bindings = result.dispatch().stageGraph().requireStage(0).template().publicationReads();
         assertThat(bindings).hasSize(1);
         assertThat(result.pages()).isNotEmpty();
+    }
+
+    private static void verifyDatasetPlanner(DataSource db,
+            org.pangrova.metadata.catalog.registry.CatalogRegistry registry,
+            org.pangrova.connector.api.session.ConnectorSession session,
+            GeneratedValueGenerationBindingResolver resolver, String source, String generatedColumn, String tenant,
+            String snapshot, io.substrait.proto.NamedStruct schema, ConnectorReadSelection selected) throws Exception {
+        var declaration = selected.declaration().requireExactDeclaration();
+        int generated = declaration.columns().indexOf(generatedColumn);
+        int title = declaration.columns().indexOf("title");
+        var field = io.substrait.proto.Expression.newBuilder().setSelection(
+                io.substrait.proto.Expression.FieldReference.newBuilder().setRootReference(
+                        io.substrait.proto.Expression.FieldReference.RootReference.newBuilder())
+                        .setDirectReference(io.substrait.proto.Expression.ReferenceSegment.newBuilder()
+                                .setStructField(io.substrait.proto.Expression.ReferenceSegment.StructField.newBuilder()
+                                        .setField(generated)))).build();
+        var filter = io.substrait.proto.Expression.newBuilder().setScalarFunction(
+                io.substrait.proto.Expression.ScalarFunction.newBuilder().setFunctionReference(1)
+                        .setOutputType(io.substrait.proto.Type.newBuilder().setBool(
+                                io.substrait.proto.Type.Boolean.newBuilder()
+                                        .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)))
+                        .addArguments(io.substrait.proto.FunctionArgument.newBuilder().setValue(field))).build();
+        var table = QualifiedTableName.resolve(List.of(source.split("\\.")));
+        var read = Rel.newBuilder().setRead(ReadRel.newBuilder().setBaseSchema(schema).setNamedTable(
+                ReadRel.NamedTable.newBuilder().addAllNames(List.of(table.catalog(), table.schema(), table.table())))
+                .setFilter(filter).setCommon(RelCommon.newBuilder().setEmit(
+                        RelCommon.Emit.newBuilder().addOutputMapping(title))));
+        var plan = Plan.newBuilder().addExtensions(io.substrait.proto.SimpleExtensionDeclaration.newBuilder()
+                .setExtensionFunction(io.substrait.proto.SimpleExtensionDeclaration.ExtensionFunction.newBuilder()
+                        .setFunctionAnchor(1).setName("is_not_null:any")))
+                .addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder().setInput(read).addNames("title")))
+                .build();
+        var descriptor = new SplitSourceDescriptor(PlanningRelationAuthority.physical(table),
+                Constraint.EMPTY, List.of("title", generatedColumn), Optional.of(selected));
+        var stage = new AuthorizedStageGraph.SerializedStage(0, 1, "OUTPUT",
+                new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()), List.of(descriptor),
+                List.of("title"), List.of(), List.of(), 0, 0);
+        var graph = new AuthorizedStageGraph(org.pangrova.planner.enums.StageTerminalPurpose.RELATIONAL_EXPORT,
+                List.of(stage), List.of());
+        var masks = new java.util.HashMap<String, Optional<String>>();
+        masks.put("title", Optional.empty());
+        masks.put(generatedColumn, Optional.empty());
+        var policy = new DeferredAuthorizationScope.PolicySnapshot(Optional.empty(), masks);
+        var compiled = new org.pangrova.planner.analysis.AuthorizedRelation(plan.toByteArray(),
+                List.of(descriptor), List.of("title"), List.of("VARCHAR"), "e".repeat(64), true,
+                Map.of(source, schema.toByteArray()), Map.of(source, policy), graph);
+        var now = Instant.now();
+        var deadline = now.plus(Duration.ofHours(1));
+        String raw = "{\"source_snapshots\":{\"" + source + "\":\"" + snapshot
+                + "\"},\"source_query\":\"SELECT title FROM " + source + " WHERE " + generatedColumn
+                + " IS NOT NULL\",\"schema\":{\"title\":\"VARCHAR\"},\"lineage\":[\"" + source
+                + "\"],\"retention_until_epoch_ms\":" + deadline.toEpochMilli()
+                + ",\"read_strategy\":\"MATERIALIZED\"}";
+        var validator = new TrainingDatasetDefinitionValidator(true);
+        var definition = validator.validate(raw);
+        assertThatThrownBy(() -> new TrainingDatasetDefinitionValidator().verifyCompiled(definition, compiled))
+                .hasMessageContaining("not an admitted Native export");
+        var output = validator.verifyCompiled(definition, compiled);
+        var snapshotDefinition = validator.validate(raw.replace("MATERIALIZED", "SNAPSHOT"));
+        assertThatThrownBy(() -> validator.verifyCompiled(snapshotDefinition, compiled))
+                .hasMessageContaining("not an admitted Native export");
+        var deployment = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(registry,
+                table.catalog(), tenant);
+        var physical = selected.schemaIdentity().orElseThrow().tableIdentity();
+        var retained = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(source, snapshot,
+                physical.format(), physical.formatTableUuid(), physical.location(), physical.schemaFingerprint());
+        var hold = new org.pangrova.ai.control.feature.DatasetSourceHold(retained, deployment.fingerprint(),
+                selected.sourceIdentity(), "fixture-dataset-owner");
+        var input = new RetainedTrainingExportSources.Member(hold, session, deployment);
+        var export = new DurableTabularExportPlanner.ExportDefinition(tenant,
+                org.pangrova.ai.control.enums.CatalogExportKind.TRAINING_DATASET, "lake", "sales",
+                "dataset_fixture", 1, source, definition.sha256(), "fixture-dataset");
+        var splitPlanner = new org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner(registry);
+        var ordinary = new DurableTabularExportPlanner(splitPlanner, "file:///warehouse/system", registry);
+        assertThatThrownBy(() -> ordinary.prepareRetained(export, session.getUser(), compiled, List.of(input)))
+                .hasMessageContaining("retained generated-value publication");
+        var qualified = new DurableTabularExportPlanner(splitPlanner, "file:///warehouse/system", registry,
+                name -> Optional.empty(), 0, Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(
+                        resolver, worker(true))));
+        var result = qualified.prepareRetained(export, session.getUser(), compiled, List.of(input));
+        assertThat(result.job().sourceSnapshot()).isEqualTo(snapshot);
+        assertThat(result.dispatch().stageGraph().requireStage(0).template().publicationReads()).hasSize(1);
+        assertThat(result.storageAuthority().getCatalog().getCatalogName()).isEqualTo(table.catalog());
+        assertThat(result.pages()).isNotEmpty();
+        var badHold = new org.pangrova.ai.control.feature.DatasetSourceHold(retained, deployment.fingerprint(),
+                "different-source", hold.owner());
+        assertThatThrownBy(() -> qualified.prepareRetained(export, session.getUser(), compiled,
+                List.of(new RetainedTrainingExportSources.Member(badHold, session, deployment))))
+                .hasMessageContaining("retained source");
+        verifyDatasetLifecycle(db, tenant, source, snapshot, definition, output, plan, hold, result, now);
+    }
+
+    private static void verifyDatasetLifecycle(DataSource db, String tenant, String source, String snapshot,
+            TrainingDatasetDefinitionValidator.Definition definition,
+            TrainingDatasetDefinitionValidator.OutputSchema output, Plan plan,
+            org.pangrova.ai.control.feature.DatasetSourceHold hold,
+            DurableTabularExportPlanner.Prepared prepared, Instant now) throws Exception {
+        var stores = ModelAuthorityFixtures.artifacts();
+        var jobs = stores.builds(db);
+        var lifecycle = org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores.trainingDatasets(
+                db, jobs, stores.authority(),
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
+        var id = new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId(
+                tenant, "lake", "sales", "dataset_fixture");
+        var key = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key(id, 1);
+        var logical = new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion(
+                id, 1, "alice", Map.of(source, snapshot), Map.of(), null, plan.toByteArray(),
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(plan.toByteArray()),
+                org.pangrova.ai.control.enums.FeatureSplitKind.ALL, 0, "{}", definition.schemaJson(),
+                definition.lineageJson(), definition.canonicalJson(), definition.sha256(), now);
+        var durable = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition(
+                key, hold.source(), List.of("title"), output.base64(), output.sha256(),
+                definition.retentionUntil(), hold.owner(), definition.strategy(), hold.catalogSha256());
+        new org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore(db).addGrant(
+                org.pangrova.security.api.policy.PrivilegeGrant.of("artifact_builder", Privilege.ALTER,
+                        "TABLE", "lake", "sales", "dataset_fixture", null));
+        lifecycle.createWithSources(logical, durable, List.of(hold), false, now);
+        var intent = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent(
+                "alice", prepared.dispatch().authorizationScope());
+        lifecycle.reservePublication(key, intent, now);
+        // This connector fixture has metadata-only ownership; the database records the
+        // exact same retained member, not a claim of an actual storage service effect.
+        lifecycle.confirmSourceHold(key, intent, hold, actual -> assertThat(actual).isEqualTo(hold), now);
+        var published = lifecycle.bindExport(key, prepared.request(), prepared.job(), prepared.dispatch(),
+                prepared.pages(), java.util.Base64.getEncoder().encodeToString(
+                        prepared.storageAuthority().toByteArray()), now);
+        assertThat(published.export()).isPresent();
+        try (var owners = new CoordinatorGenerationExecutionFixtures(db)) {
+            var jobKey = new GenerationJobKey(tenant, prepared.job().jobId());
+            var anchor = owners.takeOwnership(tenant, prepared.job().jobId(), "dataset-generated-export", 7);
+            var claim = new PartitionClaim(jobKey, anchor, 0, 0, 0, 7, Duration.ofMinutes(1), Instant.now());
+            var issued = stores.stages(db).preparePartition(claim, evidence -> evidence).orElseThrow();
+            assertThat(issued.publications()).hasSize(1);
+            assertThat(references(db, anchor.executionId())).isOne();
+            assertThat(jobs.cancelJob(tenant, prepared.job().jobId(), "fixture no Worker dispatched", Instant.now()))
+                    .isTrue();
+            owners.ownership("dataset-generated-export").release(jobKey);
+            assertThat(references(db, anchor.executionId())).isZero();
+        }
     }
 
     // Synthetic exact-current capability metadata, deliberately not an actual Native runtime capture.

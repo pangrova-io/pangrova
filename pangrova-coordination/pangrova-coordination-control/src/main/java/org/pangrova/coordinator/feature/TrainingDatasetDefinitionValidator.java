@@ -46,6 +46,16 @@ final class TrainingDatasetDefinitionValidator {
     private static final Set<String> DATASET_FIELDS = Set.of("source_snapshots", "source_query", "schema",
             "lineage", "retention_until_epoch_ms", "read_strategy");
 
+    private final boolean generatedExportConfigured;
+
+    TrainingDatasetDefinitionValidator() {
+        this(false);
+    }
+
+    TrainingDatasetDefinitionValidator(boolean generatedExportConfigured) {
+        this.generatedExportConfigured = generatedExportConfigured;
+    }
+
     record SourceSelector(QualifiedTableName name, String snapshot) {
         long snapshotId() {
             return Long.parseLong(snapshot);
@@ -506,7 +516,10 @@ final class TrainingDatasetDefinitionValidator {
             throw invalid("Dataset requires the exact authenticated source set and unique output names");
         }
         try {
-            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), expected);
+            boolean deferGenerated = generatedExportConfigured
+                    && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED && expected.size() == 1
+                    && relation.stageGraph().stages().size() == 1 && relation.stageGraph().transfers().isEmpty();
+            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), expected, deferGenerated);
             if (definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT && expected.size() == 1
                     && (!relation.splitIndependent() || relation.stageGraph().stages().size() != 1
                         || !relation.stageGraph().transfers().isEmpty())) {

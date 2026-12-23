@@ -714,7 +714,8 @@ final class QueryBootstrap {
         queryExecutionBootstrap = new QueryExecutionBootstrap(config, tracingProvider, accessControl,
                 metadataBootstrap, moduleBootstrap, streamingBootstrap, coordinationService,
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,
-                featureViewService, materializationFactory.createTrainingDataset(catalog, auditEmitter()),
+                featureViewService, materializationFactory.createTrainingDataset(
+                        catalog, auditEmitter(), this::validateArtifactSnapshot),
                 embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
