@@ -37,6 +37,30 @@ class DatasetExternalMediaDerivationTest {
     }
 
     @Test
+    void unchangedWholeObjectDigestCannotQualifyADifferentSelectedOutput() throws Exception {
+        var declaration = declaration();
+        var member = declaration.members().get(0);
+        // The exact whole object and version remain the same; only its visible
+        // byte extent changes. That cannot represent a full derivation output.
+        var recipe = DatasetExternalMediaDerivation.read(recipe(), declaration);
+        recipe.requireCompleteDeclaration(declaration);
+        for (long offset : List.of(0L, 1L)) {
+            for (long length : List.of(0L, 11L)) {
+                var clipped = new DatasetExternalMediaManifest.DeclaredMember(member.memberId(), member.stageId(),
+                        member.stageRevision(), member.profileName(), member.profileIncarnation(), member.profileRevision(),
+                        member.path(), member.object(), member.objectSha256(), offset, length);
+                var changed = new DatasetExternalMediaManifest.Declaration(List.of(clipped));
+                // Recovery of an original historical definition never rewrites its canonical recipe.
+                assertThat(DatasetExternalMediaDerivation.read(recipe(), changed)).isEqualTo(recipe);
+                assertThatThrownBy(() -> recipe.requireCompleteDeclaration(changed)).hasMessageContaining("complete");
+                var proof = new DatasetExternalMediaManifest("a".repeat(64), HORIZON,
+                        List.of(clipped.prove(clipped.object(), clipped.objectSha256(), HORIZON)));
+                assertThatThrownBy(() -> recipe.requireOutput(SCHEMA, proof)).hasMessageContaining("complete");
+            }
+        }
+    }
+
+    @Test
     void renamedMembersAndMutableInputCoordinatesCannotBeAdmitted() throws Exception {
         var original = recipe();
         var changed = original.deepCopy();

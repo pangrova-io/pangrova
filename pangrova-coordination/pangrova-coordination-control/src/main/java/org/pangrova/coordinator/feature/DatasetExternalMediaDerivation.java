@@ -134,7 +134,23 @@ record DatasetExternalMediaDerivation(Input original, Input supersedes, String p
         return java.util.Optional.of(prior);
     }
 
+    /** New derived output declarations must expose exactly the complete output bytes.
+     * Original input members and historical derivation definitions may still be slices.
+     */
+    void requireCompleteDeclaration(DatasetExternalMediaManifest.Declaration declaration) {
+        declaration.members().forEach(member ->
+                requireCompleteOutput(member.offset(), member.length(), member.object().sizeBytes()));
+    }
+
+    private static void requireCompleteOutput(long offset, long length, long objectSize) {
+        if (offset != 0 || length <= 0 || length != objectSize) {
+            throw invalid("Derived media requires complete non-empty output object bytes");
+        }
+    }
+
     void requireOutput(String observedSchema, DatasetExternalMediaManifest proof) {
+        proof.members().forEach(member ->
+                requireCompleteOutput(member.offset(), member.length(), member.object().sizeBytes()));
         var verified = proof.members().stream().collect(Collectors.toUnmodifiableMap(
                 DatasetExternalMediaManifest.Member::memberId, DatasetExternalMediaManifest.Member::objectSha256));
         if (!Sha256Digests.equalSha256(outputSchemaSha256, observedSchema) || !verified.equals(outputMembers)) {

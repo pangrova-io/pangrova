@@ -175,6 +175,7 @@ class TrainingDatasetDefinitionValidatorTest {
         assertThatThrownBy(() -> validator.validate(root.toString())).hasMessageContaining("singleton SNAPSHOT");
         root.put("read_strategy", "SNAPSHOT");
         var original = validator.validate(root.toString());
+        assertThat(validator.validatePublic(root.toString(), false)).isEqualTo(original);
         assertThat(TrainingDatasetDefinitionValidator.externalMedia(original).orElseThrow().members())
                 .extracting(member -> member.memberId()).containsExactly("sample-a", "sample-b");
         var last = roster.remove(1);
@@ -191,7 +192,30 @@ class TrainingDatasetDefinitionValidatorTest {
         assertThat(TrainingDatasetDefinitionValidator.externalMediaDerivation(derived).orElseThrow()
                 .original().dataset()).isEqualTo("reviewed");
         assertThat(validator.validate(derived.canonicalJson())).isEqualTo(derived);
-        ((com.fasterxml.jackson.databind.node.ObjectNode) roster.get(0)).put("length", 21);
+        // The actual public CREATE entry keeps original source slices valid,
+        // but cannot admit a new derivation that exposes only part of its output.
+        var storedSlice = validator.validatePublic(root.toString(), false);
+        assertThat(storedSlice).isEqualTo(derived);
+        assertThatThrownBy(() -> validator.requireNewDerivedOutput(storedSlice)).hasMessageContaining("complete");
+        for (var member : roster) {
+            ((com.fasterxml.jackson.databind.node.ObjectNode) member).put("offset", 0).put("length", 25);
+        }
+        var whole = validator.validatePublic(root.toString(), false);
+        assertThat(TrainingDatasetDefinitionValidator.externalMediaDerivation(whole)).isPresent();
+        validator.requireNewDerivedOutput(whole);
+        // The exact same validator used by the retained public read/replay must
+        // still restore historical slices without a rewritten canonical digest.
+        assertThat(validator.validatePublic(derived.canonicalJson(), false)).isEqualTo(derived);
+        var storedDeclaration = TrainingDatasetDefinitionValidator.externalMedia(storedSlice).orElseThrow();
+        var historicalProof = provedMedia(storedSlice);
+        storedDeclaration.require(historicalProof);
+        assertThat(historicalProof.members()).allSatisfy(member -> {
+            assertThat(member.offset()).isEqualTo(5);
+            assertThat(member.length()).isEqualTo(20);
+        });
+        assertThatThrownBy(() -> TrainingDatasetDefinitionValidator.externalMediaDerivation(storedSlice).orElseThrow()
+                .requireOutput("e".repeat(64), historicalProof)).hasMessageContaining("complete");
+        ((com.fasterxml.jackson.databind.node.ObjectNode) roster.get(0)).put("offset", 5).put("length", 21);
         assertThatThrownBy(() -> validator.validate(root.toString())).hasMessageContaining("external-media");
     }
 

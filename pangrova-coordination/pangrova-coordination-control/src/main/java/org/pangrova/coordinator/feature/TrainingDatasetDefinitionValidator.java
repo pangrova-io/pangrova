@@ -182,6 +182,12 @@ final class TrainingDatasetDefinitionValidator {
         return validate(raw, materializedQualified);
     }
 
+    /** New CREATE admission only; the historical definition reader retains its original canonical extent. */
+    void requireNewDerivedOutput(Definition definition) {
+        externalMediaDerivation(definition).ifPresent(recipe ->
+                recipe.requireCompleteDeclaration(externalMedia(definition).orElseThrow()));
+    }
+
     /** New public multi-source admission requires an explicit producer reference. */
     void requireProducerSourceConsistency(Definition definition) {
         if (definition.sources().size() > 1) {

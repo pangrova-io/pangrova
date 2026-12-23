@@ -524,6 +524,7 @@ public final class TrainingDatasetStatementService {
             throw invalid("External Dataset media is unavailable without its authorized proof role");
         }
         if (externalMedia.isPresent()) {
+            validator.requireNewDerivedOutput(definition);
             DatasetExternalMediaQualityPolicy.requireCanonicalSimilarityEvidence(definition);
             DatasetExternalMediaQualityPolicy.requireValidatorProducer(
                     definition, key.id().tenantId(), principal(session));

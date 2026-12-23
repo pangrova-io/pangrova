@@ -322,7 +322,13 @@ already published original input in the same authenticated tenant by
 catalog/schema/Dataset, version, Dataset manifest SHA-256 and media root
 SHA-256. The recipe also fixes the processing program version/digest,
 parameter digest, optional model digest, output schema digest and the
-complete map of original output member IDs to expected SHA-256.
+complete map of original output member IDs to expected SHA-256. A new
+derived release exposes each entire non-empty output object (offset 0 and
+length equal to its original proved object size); an output digest cannot
+qualify another slice of that object. The public CREATE and independent
+Worker-proof publication checks enforce the same extent. Original input
+members may still be bounded slices; existing historical definitions and
+receipts retain their original canonical identity.
 
 Before publication, Pangrova authorizes the original input independently,
 rejects an output retention horizon beyond the input's, checks the original
