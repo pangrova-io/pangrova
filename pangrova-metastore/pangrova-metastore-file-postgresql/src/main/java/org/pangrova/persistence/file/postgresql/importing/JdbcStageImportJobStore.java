@@ -71,6 +71,11 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
         });
     }
 
+    /** Retires only expired undispatched drafts. No provider operation or physical retirement can be issued. */
+    public int expireUnsealedIntakes(int limit) {
+        return transaction(null, connection -> JdbcStageImportIntake.expire(connection, limit));
+    }
+
     @Override
     public IntakeReceipt intake(Submission submission, IntakePage page, Runnable reauthorize) {
         return transaction(null, connection -> JdbcStageImportIntake.store(connection, submission, page,

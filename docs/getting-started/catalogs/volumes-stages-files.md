@@ -167,7 +167,9 @@ For an explicit large source list, use the same import ID for these requests:
 
 Before sealing, no Worker HEAD, write grant, or import dispatch is made for the draft; a page is an expectation, not
 a provider receipt. This protocol batches logical metadata, not object bytes. Reuse the original ID after a dropped
-connection. For a different source selection, use a new import ID.
+connection. An unsealed intake expires 24 hours after its first accepted page; retries do not extend it.
+Expired pages are discarded without any object-store operation, and the old import ID stays closed. Use a new import
+ID for a different selection or after expiration. A sealed import is not affected by intake expiration.
 
 ## Stage import metadata progress
 

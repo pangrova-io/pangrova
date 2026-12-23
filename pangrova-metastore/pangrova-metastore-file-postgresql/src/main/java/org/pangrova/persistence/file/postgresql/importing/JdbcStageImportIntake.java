@@ -19,6 +19,41 @@ import static org.pangrova.persistence.file.api.importing.StageImportJobStore.MA
 final class JdbcStageImportIntake {
     private JdbcStageImportIntake() {}
 
+    static int expire(Connection connection, int limit) throws SQLException {
+        if (limit < 1 || limit > 32) throw new IllegalArgumentException("Invalid Stage intake expiry batch");
+        var removed = new ArrayList<UUID>(limit);
+        try (var claim = connection.prepareStatement("""
+                WITH expired AS (
+                    SELECT import_id FROM stage_import_jobs
+                    WHERE NOT intake_sealed AND intake_closed_at IS NULL
+                        AND created_at <= clock_timestamp() - interval '24 hours'
+                    ORDER BY created_at,import_id LIMIT ? FOR UPDATE SKIP LOCKED
+                )
+                UPDATE stage_import_jobs job
+                SET intake_closed_at=clock_timestamp(),submission_json=job.submission_json - 'selection'
+                FROM expired WHERE job.import_id=expired.import_id
+                RETURNING job.import_id
+                """)) {
+            claim.setInt(1, limit);
+            try (var rows = claim.executeQuery()) {
+                while (rows.next()) removed.add(rows.getObject(1, UUID.class));
+            }
+        }
+        if (!removed.isEmpty()) {
+            try (var remove = connection.prepareStatement(
+                    "DELETE FROM stage_import_job_intake_pages WHERE import_id=ANY(?)")) {
+                var ids = connection.createArrayOf("uuid", removed.toArray(UUID[]::new));
+                try {
+                    remove.setArray(1, ids);
+                    remove.executeUpdate();
+                } finally {
+                    ids.free();
+                }
+            }
+        }
+        return removed.size();
+    }
+
     static IntakeReceipt store(Connection connection, Submission candidate, IntakePage page, Runnable authorize)
             throws SQLException {
         authorize.run();
@@ -126,6 +161,8 @@ final class JdbcStageImportIntake {
                 SELECT submission_json::text,intake_source_count,intake_selection_sha256,intake_sealed
                 FROM stage_import_jobs
                 WHERE import_id=? AND tenant_id=? AND principal=? AND intake_selection_sha256 IS NOT NULL
+                    AND intake_closed_at IS NULL
+                    AND (intake_sealed OR created_at > clock_timestamp() - interval '24 hours')
                 FOR UPDATE
                 """)) {
             query.setObject(1, id);

@@ -334,6 +334,53 @@ class StageImportSourceOutcomesPostgresTest {
         assertThat(intakeHttp(client, wrong + "/seal-intake", "POST", "", "alice")).isBetween(400, 499);
         assertThat(fixture.jobs.find(UUID.fromString(wrong.substring(base.length())), TENANT, ALICE.principal()))
                 .isEmpty();
+        verifyExpiredHttpIntake(base, fixture, client, id, firstPage);
+    }
+
+    private static void verifyExpiredHttpIntake(String base, Fixture fixture, java.net.http.HttpClient client,
+            UUID sealed, String firstPage) throws Exception {
+        UUID expired = UUID.randomUUID();
+        String endpoint = base + expired;
+        assertThat(intakeHttp(client, endpoint + "/intake/0", "PUT", firstPage, "alice")).isEqualTo(202);
+        try (var connection = fixture.db.getConnection(); var statement = connection.prepareStatement(
+                "UPDATE stage_import_jobs SET created_at=clock_timestamp()-interval '25 hours' WHERE import_id IN (?,?)")) {
+            statement.setObject(1, sealed);
+            statement.setObject(2, expired);
+            assertThat(statement.executeUpdate()).isEqualTo(2);
+        }
+        assertThat(intakeHttp(client, endpoint + "/seal-intake", "POST", "", "alice")).isBetween(400, 499);
+        fixture.tenants.removeUserFromTenant(TENANT, ALICE.principal());
+        try (var concurrent = fixture.db.getConnection(); var lock = concurrent.prepareStatement(
+                "SELECT import_id FROM stage_import_jobs WHERE import_id=? FOR UPDATE")) {
+            concurrent.setAutoCommit(false);
+            lock.setObject(1, expired);
+            try (var rows = lock.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(fixture.jobs.expireUnsealedIntakes(1)).isZero();
+            }
+            concurrent.rollback();
+        }
+        assertThat(fixture.jobs.expireUnsealedIntakes(1)).isOne();
+        assertThat(fixture.jobs.expireUnsealedIntakes(1)).isZero();
+        fixture.tenants.addUserToTenant(TENANT, ALICE.principal(), TenantRole.MEMBER);
+        assertThat(intakeHttp(client, endpoint + "/intake/0", "PUT", firstPage, "alice")).isBetween(400, 499);
+        assertThat(fixture.jobs.find(sealed, TENANT, ALICE.principal())).isPresent();
+        assertThat(fixture.jobs.runnable(StagePublicationMode.GOVERNED_CONTENT, 10)).doesNotContain(expired);
+        try (var connection = fixture.db.getConnection(); var statement = connection.prepareStatement("""
+                SELECT job.intake_closed_at IS NOT NULL,job.submission_json ?? 'selection',
+                    (SELECT count(*) FROM stage_import_job_intake_pages WHERE import_id=job.import_id),
+                    (SELECT count(*) FROM stage_import_job_discovery WHERE import_id=job.import_id)
+                FROM stage_import_jobs job WHERE import_id=?
+                """)) {
+            statement.setObject(1, expired);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getBoolean(1)).isTrue();
+                assertThat(rows.getBoolean(2)).isFalse();
+                assertThat(rows.getInt(3)).isZero();
+                assertThat(rows.getInt(4)).isZero();
+            }
+        }
     }
 
     private static String intakeBody(StageImportJobStore.Submission original, String digest,
