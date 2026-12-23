@@ -77,10 +77,69 @@ class DaftTlsSourceTest(unittest.TestCase):
         with patch(__name__ + "._fixture_connect", side_effect=lambda: rest.client("framework-token")):
             asyncio.run(check_tasks())
             # Real Daft native optimizer/action, no patched input-reader function.
+            # The real original stream overruns the declared exact range;
+            # Daft must not deliver the failing action as a successful result.
+            single = DatasetSource(selection, factory, schema, partitions=1)
+            flight.extra_rows = [0]
+            try:
+                with self.assertRaisesRegex(Exception, "exact requested range|extra rows after the requested range"):
+                    single.read().select("id").to_pydict()
+            finally:
+                flight.extra_rows = []
+            self.assertEqual(single.read().select("id").to_pydict(), {"id": expected[1:]})
             actual = source.read().select("id").to_pydict()
             self.assertEqual(set(actual), {"id"})
             self.assertEqual(sorted(actual["id"]), expected[1:])
         closed = sum(1 for event in rest.events if event[0] == "DELETE"
                      and event[1].startswith("/v1/training-datasets/reads/"))
         self.assertGreater(rest.opened, 0)
+        self.assertEqual(closed, rest.opened)
+
+    def test_original_variable_tensor_schema_preserved_or_explicitly_unqualified(self):
+        from ecosystem_typed_fixture import configure_variable_snapshot
+        path, flight_type, rest_type = _load_fixture()
+        cert, key = path / "tls/localhost-cert.pem", path / "tls/localhost-key.pem"
+        flight = flight_type((cert.read_bytes(), key.read_bytes()))
+        thread = Thread(target=flight.serve)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(flight.shutdown)
+        rest = rest_type(flight, tls=(str(cert), str(key)))
+        self.addCleanup(rest.close)
+        factory = WorkerClientFactory(__name__, "_fixture_connect")
+        for dtype in ("int16", "float32"):
+            with self.subTest(dtype=dtype):
+                selection, schema, expected = configure_variable_snapshot(flight, rest, dtype)
+                before = rest.opened
+                try:
+                    source = DatasetSource(selection, factory, schema, partitions=1)
+                except ValueError as error:
+                    # Daft may normalize Arrow variable-offset/list types.
+                    # Only the explicit exact-schema preflight refusal is a
+                    # permissible unsupported result; never hide other errors.
+                    if str(error) != "Pinned Daft conversion cannot preserve this exact Arrow schema":
+                        raise
+                    self.assertEqual(rest.opened, before)
+                    print(f"Daft exact {dtype} binary/list snapshot: UNQUALIFIED (schema changed before open)")
+                    continue
+
+                async def read_tasks():
+                    tasks = [task async for task in source.get_tasks(Pushdowns(columns=["tensor", "shape"]))]
+                    self.assertEqual(len(tasks), 1)
+                    rows = [part.to_arrow_record_batch() async for part in tasks[0].read()]
+                    return pa.Table.from_batches(rows)
+
+                with patch(__name__ + "._fixture_connect", side_effect=lambda: rest.client("framework-token")):
+                    actual = asyncio.run(read_tasks())
+                    self.assertTrue(actual.schema.equals(schema, check_metadata=True))
+                    self.assertTrue(actual.equals(expected, check_metadata=True))
+                    self.assertEqual(source.read().to_pydict(), expected.to_pydict())
+                    from pangrova.dataset import DatasetReadError
+                    rest.manifest["variableTensorColumns"][0]["byteOrder"] = "little"
+                    with self.assertRaisesRegex(DatasetReadError, "exact original publication"):
+                        asyncio.run(read_tasks())
+                self.assertEqual(rest.opened - before, 2)
+                print(f"Daft exact {dtype} binary/list snapshot: QUALIFIED (actual exact values/metadata)")
+        closed = sum(event[0] == "DELETE" and event[1].startswith("/v1/training-datasets/reads/")
+                     for event in rest.events)
         self.assertEqual(closed, rest.opened)

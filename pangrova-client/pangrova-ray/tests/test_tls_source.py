@@ -136,9 +136,64 @@ class RayTlsSourceTest(unittest.TestCase):
                          "PANGROVA_ECOSYSTEM_TEST_ENDPOINT": f"https://localhost:{self.rest.http.server_port}",
                          "PANGROVA_ECOSYSTEM_TEST_CERT": cert,
                      }})
+            # A real remote execution observes an overlong original Flight
+            # stream. No successful application result or ACK is emitted.
+            failed_plan = RayReadPlan(selection, plan.client_factory, plan.schema, 1, 1024)
+            self.flight.extra_rows = [0]
+            try:
+                with self.assertRaisesRegex(Exception, "exact requested range|extra rows after the requested range"):
+                    read_dataset(failed_plan, concurrency=1).take_all()
+            finally:
+                self.flight.extra_rows = []
+            # Explicit application rebuild of the same exact logical plan;
+            # no invented cursor, retry success or committed partial output.
+            reopened = read_dataset(failed_plan, concurrency=1).take_all()
+            self.assertEqual(sorted((item[ORDINAL], item["id"]) for item in reopened),
+                             [(i, self.flight.rows[i]) for i in range(1, 7)])
             result = read_dataset(plan, concurrency=2).take_all()
             observed = sorted((item[ORDINAL], item["id"]) for item in result)
             self.assertEqual(observed, [(i, self.flight.rows[i]) for i in range(1, 7)])
+        finally:
+            ray.shutdown()
+        self.exact_reads_closed()
+
+    def test_original_variable_tensor_snapshot_exact_arrow_without_ordinals(self):
+        import pyarrow as pa
+        import ray
+        from ecosystem_typed_fixture import configure_variable_snapshot
+        from pangrova.integrations import WorkerClientFactory
+        from pangrova_ray import RayReadPlan, read_dataset
+        test_dir = str(Path(__file__).resolve().parent)
+        cert = str(_fixture_dir() / "tls/localhost-cert.pem")
+        try:
+            ray.init(num_cpus=2, include_dashboard=False, log_to_driver=False,
+                     runtime_env={"env_vars": {
+                         "PYTHONPATH": test_dir,
+                         "PANGROVA_ECOSYSTEM_TEST_ENDPOINT": f"https://localhost:{self.rest.http.server_port}",
+                         "PANGROVA_ECOSYSTEM_TEST_CERT": cert,
+                     }})
+            for dtype in ("int16", "float32"):
+                with self.subTest(dtype=dtype):
+                    selection, schema, expected = configure_variable_snapshot(self.flight, self.rest, dtype)
+                    plan = RayReadPlan(selection, WorkerClientFactory("ecosystem_tls_worker", "connect"),
+                                       schema, 1, 1024)
+                    batches = list(read_dataset(plan, concurrency=1).iter_batches(batch_format="pyarrow"))
+                    actual = pa.concat_tables(batches)
+                    self.assertTrue(actual.schema.equals(schema, check_metadata=True))
+                    self.assertTrue(actual.equals(expected, check_metadata=True))
+                    # Revalidate original logical metadata before opening any
+                    # new read; transport-level byte equality is insufficient.
+                    from pangrova.dataset import DatasetReadError
+                    from pangrova_ray.source import _blocks, _task
+                    before = self.rest.opened
+                    self.rest.manifest["variableTensorColumns"][0]["byteOrder"] = "little"
+                    local = RayReadPlan(selection, WorkerClientFactory(__name__, "_ray_fixture_connect"),
+                                        schema, 1, 1024)
+                    with patch(__name__ + "._ray_fixture_connect",
+                               side_effect=lambda: self.rest.client("framework-token")):
+                        with self.assertRaisesRegex(DatasetReadError, "exact original publication"):
+                            list(_blocks(_task(local, local.shards[0])))
+                    self.assertEqual(self.rest.opened, before)
         finally:
             ray.shutdown()
         self.exact_reads_closed()

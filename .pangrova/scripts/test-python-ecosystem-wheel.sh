@@ -53,6 +53,7 @@ cp -a "$work/$sibling/tests/." "$work/contracts/"
 # Share only the original test fixture, not any SDK implementation source.
 cp "$work/$sdk/tests/stage_output_fixture.py" "$work/contracts/"
 cp "$work/$sdk/tests/ecosystem_tls_worker.py" "$work/contracts/"
+cp "$work/$sdk/tests/ecosystem_typed_fixture.py" "$work/contracts/"
 if [[ "$adapter" == ray ]]; then
     cp "$work/$sibling/acceptance/ray_train_inference.py" "$work/contracts/"
 else

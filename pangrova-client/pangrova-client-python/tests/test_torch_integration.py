@@ -348,6 +348,59 @@ class TorchCrossFrameworkParityTest(unittest.TestCase):
                          event[1].startswith("/v1/training-datasets/reads/") for event in rest.events))
 
 
+class TorchTypedTlsParityTest(unittest.TestCase):
+    def test_original_variable_tensor_tls_null_empty_and_special_float_values(self):
+        import test_dataset_client
+        from ecosystem_typed_fixture import configure_variable_snapshot
+        tls = Path(test_dataset_client.__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        cert, key = tls / "localhost-cert.pem", tls / "localhost-key.pem"
+        flight = FixtureFlight((cert.read_bytes(), key.read_bytes()))
+        thread = Thread(target=flight.serve)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(flight.shutdown)
+        rest = FixtureRest(flight, tls=(str(cert), str(key)))
+        self.addCleanup(rest.close)
+        factory = WorkerClientFactory("ecosystem_tls_worker", "connect")
+        environment = {"PANGROVA_ECOSYSTEM_TEST_ENDPOINT": f"https://localhost:{rest.http.server_port}",
+                       "PANGROVA_ECOSYSTEM_TEST_CERT": str(cert), "RANK": "0", "WORLD_SIZE": "1"}
+        for dtype in ("int16", "float32"):
+            with self.subTest(dtype=dtype), patch.dict(os.environ, environment):
+                selection, _, _ = configure_variable_snapshot(flight, rest, dtype)
+                [draft] = list(PangrovaIterableDataset(selection, factory, columns=("tensor",)))
+                self.assertIsNone(draft["start"])
+                self.assertIsNone(draft["stop"])
+                tensor = draft["columns"]["tensor"]
+                self.assertEqual((tensor["axes"], tensor["unit"], tensor["dtype"]),
+                                 (("height", "width"), "mm", dtype))
+                self.assertEqual(tensor["valid"].tolist(), [True, False, True])
+                first, missing, empty = tensor["values"]
+                self.assertIsNone(missing)
+                self.assertEqual(tuple(empty.shape), (0, 3))
+                if dtype == "int16":
+                    self.assertEqual(first.dtype, torch.int16)
+                    self.assertEqual(first.tolist(), [[12, -5]])
+                else:
+                    self.assertEqual(first.dtype, torch.float32)
+                    self.assertEqual(tuple(first.shape), (1, 3))
+                    self.assertTrue(torch.isnan(first[0, 0]).item())
+                    self.assertTrue(torch.signbit(first[0, 1]).item())
+                    self.assertTrue(torch.isposinf(first[0, 2]).item())
+                    self.assertEqual([v & 0xffffffff for v in first.view(torch.int32).flatten().tolist()],
+                                     [0x7FC00021, 0x80000000, 0x7F800000])
+                from pangrova.dataset import DatasetReadError
+                before = rest.opened
+                rest.manifest["variableTensorColumns"][0]["byteOrder"] = "little"
+                with self.assertRaisesRegex(DatasetReadError, "exact original publication"):
+                    list(PangrovaIterableDataset(selection, factory, columns=("tensor",)))
+                self.assertEqual(rest.opened, before)
+        closed = sum(event[0] == "DELETE" and event[1].startswith("/v1/training-datasets/reads/")
+                     for event in rest.events)
+        self.assertEqual(rest.opened, 2)
+        self.assertEqual(closed, rest.opened)
+
+
 class TorchPhysicalFlightTest(unittest.TestCase):
     def test_physical_verified_draft_keeps_the_original_cursor_uncommitted(self):
         from test_dataset_locator import _Flight, _batch, INITIAL, SCHEMA, WIRE
