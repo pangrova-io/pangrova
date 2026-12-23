@@ -356,6 +356,8 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                     Duration.ofMinutes(1), TENANT).orElseThrow().anchor();
             var resolver = new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
                     publications, jobs, validator::validate);
+            verifyUnsignedDurableTemplate(db, resolver, selectedJob, column, actualSplits, selected,
+                    read.executionId(), catalogWire);
             assertThat(resolver.resolveRetainedTemplate(TENANT, selectedJob.sourceId(), column, SNAPSHOT,
                     actualSplits, selected, read.executionId())).isPresent();
             assertThat(readReferences(db, read.executionId())).isEqualTo(1);
@@ -502,6 +504,28 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThatThrownBy(() -> jobs.resumeOwnedGeneratedValueBuild(target, job.artifactId(), Instant.now()))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("explicitly cancelled");
         assertThat(jobs.findJob(TENANT, jobId).orElseThrow().state()).isEqualTo(GenerationJobState.CANCELLED);
+    }
+
+    private static void verifyUnsignedDurableTemplate(javax.sql.DataSource db,
+            org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver resolver,
+            org.pangrova.generation.api.job.GenerationJob selectedJob, String column,
+            List<org.pangrova.protocol.v2.DataSplit> actualSplits,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String executionId,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalogWire) throws Exception {
+        var durable = resolver.prepareDurableTemplate(TENANT, selectedJob.sourceId(), column, SNAPSHOT,
+                actualSplits, selected).orElseThrow();
+        assertThat(durable.artifact().getArtifactId()).isEqualTo(selectedJob.artifactId());
+        assertThat(durable.artifact().getSplitObjectsCount()).isZero();
+        assertThat(durable.artifact().hasBindingChecksum()).isFalse();
+        assertThat(durable.definitionSnapshot()).isPresent();
+        assertThat(readReferences(db, executionId)).isZero();
+        assertThatThrownBy(() -> resolver.prepareDurableTemplate(TENANT, selectedJob.sourceId(), column,
+                SNAPSHOT, actualSplits.subList(0, 1), selected))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exactly cover");
+        var wrongDeployment = actualSplits.stream().map(split -> split.toBuilder().setCatalog(
+                catalogWire.toBuilder().setCatalogRevision(catalogWire.getCatalogRevision() + 1)).build()).toList();
+        assertThatThrownBy(() -> resolver.prepareDurableTemplate(TENANT, selectedJob.sourceId(), column,
+                SNAPSHOT, wrongDeployment, selected)).isInstanceOf(IllegalStateException.class);
     }
 
     private static void grantGeneratedMaintenance(javax.sql.DataSource db) {

@@ -69,13 +69,33 @@ public final class GeneratedValueGenerationBindingResolver {
         var reference = metadataStore.findGeneration(requireText(tenantId, "tenantId"),
                 sourceId, targetColumn, sourceSnapshot).orElse(null);
         return reference == null ? Optional.empty() : resolve(reference, tenantId, sourceId, targetColumn,
-                sourceSnapshot, splits, Optional.empty(), null, null, Optional.empty());
+                sourceSnapshot, splits, Optional.empty(), null, Optional.empty(),
+                new ResolutionLifetime(null, GenerationSourceCoverage.QUERY_SOURCE_SUBSET));
     }
 
     /** Actual query read route: exact selected physical source and its live durable execution reference. */
     public Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,
             String sourceSnapshot, List<DataSplit> splits,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String executionId) {
+        return resolveSelectedTemplate(tenantId, sourceId, targetColumn, sourceSnapshot, splits,
+                selected, requireText(executionId, "executionId"), GenerationSourceCoverage.QUERY_SOURCE_SUBSET);
+    }
+
+    /**
+     * Prepares the exact original whole-generation unsigned template for a future durable consumer.
+     * This does not create a live execution reference and never authorizes dispatch or byte reads.
+     */
+    public Optional<ResolvedRead> prepareDurableTemplate(String tenantId, String sourceId, String targetColumn,
+            String sourceSnapshot, List<DataSplit> splits,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected) {
+        return resolveSelectedTemplate(tenantId, sourceId, targetColumn, sourceSnapshot, splits,
+                selected, null, GenerationSourceCoverage.COMPLETE_GENERATION);
+    }
+
+    private Optional<ResolvedRead> resolveSelectedTemplate(String tenantId, String sourceId, String targetColumn,
+            String sourceSnapshot, List<DataSplit> splits,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected,
+            String executionId, GenerationSourceCoverage coverage) {
         if (splits.isEmpty() || !splits.get(0).hasCatalog()) {
             throw new IllegalStateException("Generated retained read has no exact source catalog deployment");
         }
@@ -85,7 +105,7 @@ public final class GeneratedValueGenerationBindingResolver {
         var definitions = GeneratedColumnMetadataCodec.decode(actual.properties());
         var declaration = WriteDeclarationSnapshot.capture(table, actual, definitions.toByteArray(),
                 definitions.getDefinitionsCount() != 0);
-        return resolveRetainedTemplate(tenantId, sourceId, targetColumn, sourceSnapshot, splits, () -> {
+        return resolveSelectedTemplate(tenantId, sourceId, targetColumn, sourceSnapshot, splits, () -> {
             var physicalOwner = selected.physicalOwner().orElseThrow(() ->
                     new IllegalStateException("Generated read has no selected physical source owner"));
             var catalog = splits.get(0).getCatalog();
@@ -94,7 +114,7 @@ public final class GeneratedValueGenerationBindingResolver {
             }
             return new SourceProof(new NativeSourceIdentity(selected.sourceIdentity(), physicalOwner.identity()),
                     org.pangrova.common.crypto.Sha256Digests.sha256Hex(catalog.toByteArray()));
-        }, executionId, declaration);
+        }, executionId, declaration, coverage);
     }
 
     record SourceProof(NativeSourceIdentity identity, String deploymentSha256) {}
@@ -103,6 +123,14 @@ public final class GeneratedValueGenerationBindingResolver {
     Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,
             String sourceSnapshot, List<DataSplit> splits,
             Supplier<SourceProof> sourceEvidence, String executionId, WriteDeclarationSnapshot declaration) {
+        return resolveSelectedTemplate(tenantId, sourceId, targetColumn, sourceSnapshot, splits, sourceEvidence,
+                requireText(executionId, "executionId"), declaration, GenerationSourceCoverage.QUERY_SOURCE_SUBSET);
+    }
+
+    private Optional<ResolvedRead> resolveSelectedTemplate(String tenantId, String sourceId, String targetColumn,
+            String sourceSnapshot, List<DataSplit> splits,
+            Supplier<SourceProof> sourceEvidence, String executionId, WriteDeclarationSnapshot declaration,
+            GenerationSourceCoverage coverage) {
         var table = declaration.table();
         if (!declaration.hasGeneratedColumns() || !table.toString().equals(sourceId)) {
             throw new IllegalStateException("Generated read differs from its exact selected declaration");
@@ -119,13 +147,13 @@ public final class GeneratedValueGenerationBindingResolver {
         var expected = org.pangrova.generation.api.dependency.GenerationDependencySet.nativeSourceSnapshot(
                 sourceId, sourceSnapshot, proof.identity());
         return resolve(reference, tenantId, sourceId, targetColumn, sourceSnapshot, splits, Optional.of(expected),
-                proof.deploymentSha256(), executionId, Optional.of(declaration));
+                proof.deploymentSha256(), Optional.of(declaration), new ResolutionLifetime(executionId, coverage));
     }
 
     private Optional<ResolvedRead> resolve(GeneratedValueGenerationReference reference,
             String tenantId, String sourceId, String targetColumn, String sourceSnapshot, List<DataSplit> splits,
             Optional<org.pangrova.generation.api.dependency.GenerationDependencySet> expected,
-            String deploymentSha256, String executionId, Optional<WriteDeclarationSnapshot> declaration) {
+            String deploymentSha256, Optional<WriteDeclarationSnapshot> declaration, ResolutionLifetime lifetime) {
         if (!reference.tenantId().equals(tenantId) || !reference.sourceId().equals(sourceId)
                 || !reference.sourceSnapshot().equals(sourceSnapshot)
                 || !reference.targetColumn().equalsIgnoreCase(targetColumn)) {
@@ -138,7 +166,7 @@ public final class GeneratedValueGenerationBindingResolver {
                                 GenerationOutputTypeIds.GENERATED_COLUMN_VALUES,
                                 reference.generation(), reference.sourceId(),
                                 reference.sourceSnapshot(),
-                                GenerationSourceCoverage.QUERY_SOURCE_SUBSET, expected),
+                                lifetime.coverage(), expected),
                         splits)
                 .orElseThrow(() -> new IllegalStateException(
                         "Published generated values do not exactly cover the query source objects"));
@@ -158,13 +186,35 @@ public final class GeneratedValueGenerationBindingResolver {
                     new IllegalStateException("Generated retained job disappeared"));
             sourceValidator.accept(job);
             var proof = expected.orElseThrow().nativeSourceIdentity(sourceId, sourceSnapshot).orElseThrow();
-            buildStore.retainGeneratedValueSnapshotPinForExecution(tenantId, manifest.jobId(), reference.artifactId(),
-                    reference.generation(), sourceId, sourceSnapshot, deploymentSha256, proof,
-                    requireText(executionId, "executionId"));
+            if (lifetime.executionId() != null) {
+                buildStore.retainGeneratedValueSnapshotPinForExecution(tenantId, manifest.jobId(),
+                        reference.artifactId(), reference.generation(), sourceId, sourceSnapshot,
+                        deploymentSha256, proof, lifetime.executionId());
+            } else {
+                requireDurableSelectedSource(job, proof, deploymentSha256);
+            }
         }
         return Optional.of(new ResolvedRead(resolved.binding(), OperatorResourceRequirement.newBuilder()
                 .setFillKeys(resolved.rowCount()).setObjectStoreReadBytes(resolved.totalBytes()).build(),
                 resolved.definitionSnapshot()));
+    }
+
+    private record ResolutionLifetime(String executionId, GenerationSourceCoverage coverage) {}
+
+    private void requireDurableSelectedSource(org.pangrova.generation.api.job.GenerationJob job,
+            NativeSourceIdentity proof, String deploymentSha256) {
+        var held = buildStore.loadAuthorizedGeneratedValueSnapshotPin(job.tenantId(), job.jobId()).orElseThrow(() ->
+                new IllegalStateException("Durable generated plan lacks its original source hold"));
+        var owner = held.reservation();
+        if (held.state() != org.pangrova.persistence.generation.api.enums.SnapshotPinState.PINNED
+                || !job.jobId().equals(held.jobId()) || !job.tenantId().equals(owner.tenantId())
+                || !job.artifactId().equals(owner.artifactId()) || !job.stagingGeneration().equals(owner.generation())
+                || !job.sourceId().equals(owner.sourceId()) || !job.sourceSnapshot().equals(owner.sourceSnapshot())
+                || !proof.equals(owner.source().proof())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                        deploymentSha256, owner.source().catalogDeploymentSha256())) {
+            throw new IllegalStateException("Durable generated plan differs from its original fixed source hold");
+        }
     }
 
     /** Immutable publication evidence reusable by scans of the same declaration and source snapshot. */
