@@ -3421,6 +3421,10 @@ TEST(ParseTaskConfigTest,
   qualification->set_scope_sha256(authority.exact_revision_scope_sha256());
   qualification->set_object_store_write_bytes(remote.resource_grant().object_store_write_bytes());
   EXPECT_NO_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest));
+  route->add_qualified_generated_values_reads();
+  EXPECT_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest), std::exception);
+  route->clear_qualified_generated_values_reads();
+  EXPECT_NO_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest));
   qualification->set_object_store_write_bytes(remote.resource_grant().object_store_write_bytes() + 1);
   EXPECT_THROW(taskConfigFromRequest(remote, kIndexAdmissionDigest), std::exception);
 

@@ -2430,7 +2430,8 @@ std::string requireGeneratedValueOutput(const proto::TaskRequest& request, const
        provider != proto::ExactObjectRevisionRef::PROVIDER_OSS) ||
       local.has_s3() != (provider == proto::ExactObjectRevisionRef::PROVIDER_S3) ||
       local.has_oss() != (provider == proto::ExactObjectRevisionRef::PROVIDER_OSS) ||
-      !local.qualified_generated_values_reads_size() != 0 || local.has_qualified_generated_value_output() || !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+      local.qualified_generated_values_reads_size() != 0 || !local.has_qualified_generated_value_output() ||
+      !marker.GetReflection()->GetUnknownFields(marker).empty() ||
       plain.SerializeAsString() != unqualified.SerializeAsString() ||
       !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
       !constantTimeEqual(marker.scope_sha256(), authority.exact_revision_scope_sha256()) ||
