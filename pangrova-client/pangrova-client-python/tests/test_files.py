@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
+from ssl import SSLEOFError
 import threading
 import tracemalloc
 import unittest
@@ -106,7 +107,7 @@ class FileFixture:
                             self.wfile.write(b"X-Test-Delay: one\r\n")
                             self.wfile.flush()
                             time.sleep(0.05)
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, SSLEOFError):
                         owner.slow_disconnected.set()
                     return
                 first, last = self.headers["Range"].removeprefix("bytes=").split("-")
@@ -139,7 +140,7 @@ class FileFixture:
                             self.wfile.write(b"x")
                             self.wfile.flush()
                             time.sleep(0.05)
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, SSLEOFError):
                         owner.slow_disconnected.set()
                     return
                 if owner.response_mode == "short":
