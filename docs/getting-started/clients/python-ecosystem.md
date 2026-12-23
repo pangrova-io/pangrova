@@ -22,7 +22,7 @@ server engines or services.
 | `pangrova` | Standard-library client; optional Arrow 20, NumPy tensor and PyTorch extras | No required Ray, Daft, PyTorch, Arrow or GPU package |
 | `pangrova[torch]` | CPU reference pin PyTorch 2.5.1, Arrow 20 | Install the intended official CPU or CUDA wheel in the external application environment |
 | `pangrova-ray` | Independent dependency on the same core wheel, Ray 2.60.1, Arrow 20 | Ray Data / Train owns Ray task and object-store scheduling |
-| `pangrova-daft` | Independent dependency on the same core wheel, Daft 0.7.26, Arrow 20 | Pinned custom DataSource API; exact schema conversion required |
+| `pangrova-daft` | Independent dependency on the same core wheel, Daft 0.7.26, Arrow 20 | Exact schema conversion; optional Daft Ray runner qualification uses its upstream-compatible official Ray 2.59.0, not `pangrova-ray` |
 
 Use an independent virtual environment for each framework; install the core
 and sibling wheel together. No framework dependency is shared implicitly.
@@ -142,6 +142,20 @@ and successful Daft execution are not durable application acknowledgments.
 Unsupported predicate/partition/limit/aggregate and zero-column requests
 fail rather than silently discarding a residual. Unsupported Arrow schema
 conversion fails rather than silently coercing types.
+
+The official Daft 0.7.26 optional distributed runner declares Ray versions
+below 2.60. The existing wheel qualification keeps this separate from the
+standalone Ray adapter's 2.60.1 pin: install official
+`daft[ray]==0.7.26` and `ray[data,client]==2.59.0` only in the Daft runner
+environment. The two Pangrova adapter distributions never depend on each
+other. Run the native optimizer and local Ray-backed fixture separately;
+for an approved existing multi-host cluster use the opt-in
+`pangrova-client/pangrova-daft/acceptance/daft_runtime.py` fixture command
+with `--runner ray --address <approved-cluster>`. The trusted installed
+fixture exports `build()` with an exact bounded materialized selection,
+named worker-local factory, independent expected Arrow table and unique
+original INT64 ID column. This is not a driver-wide corpus materialization,
+credential transport or proof of a multi-host deployment.
 
 ## Application confirmation and output publication
 

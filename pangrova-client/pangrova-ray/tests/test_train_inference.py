@@ -54,7 +54,7 @@ class RayTrainRealTest(unittest.TestCase):
         schema = pa.schema([("feature", pa.float32()), ("label", pa.float32())])
         selection = InputSelection(manifest, "MATERIALIZED", tuple(schema.names),
                                    ReadBudget(8, 1024 * 1024, 8, 2, 30), 0, 8)
-        plan = RayReadPlan(selection, WorkerClientFactory("ray_tls_worker", "connect"), schema, 2, 1024)
+        plan = RayReadPlan(selection, WorkerClientFactory("ecosystem_tls_worker", "connect"), schema, 2, 1024)
         # Independent fixture oracle, explicit constants rather than a dataset read.
         expected = pa.Table.from_arrays([
             pa.array([-2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5], type=pa.float32()),
@@ -69,8 +69,8 @@ class RayTrainRealTest(unittest.TestCase):
                 ray.init(num_cpus=4, include_dashboard=False, log_to_driver=False,
                          runtime_env={"env_vars": {
                              "PYTHONPATH": str(Path(__file__).resolve().parent),
-                             "PANGROVA_RAY_TEST_ENDPOINT": f"https://localhost:{rest.http.server_port}",
-                             "PANGROVA_RAY_TEST_CERT": str(cert),
+                             "PANGROVA_ECOSYSTEM_TEST_ENDPOINT": f"https://localhost:{rest.http.server_port}",
+                             "PANGROVA_ECOSYSTEM_TEST_CERT": str(cert),
                              "OMP_NUM_THREADS": "1",
                          }})
                 wrong_feature = expected.set_column(0, "feature", pa.array([99, -1.5, -1, -0.5, 0, 0.5, 1, 1.5],

@@ -4,7 +4,7 @@ set -euo pipefail
 [[ $# == 1 ]] || { echo 'Usage: test-python-ecosystem-wheel.sh ray|daft' >&2; exit 2; }
 case "$1" in
   ray) framework='ray[data,train]==2.60.1' ;;
-  daft) framework='daft==0.7.26' ;;
+  daft) framework='daft[ray]==0.7.26' ;;
   *) echo 'Unknown ecosystem adapter' >&2; exit 2 ;;
 esac
 adapter="$1"
@@ -31,8 +31,14 @@ plug=("$work/adapter-wheel/"*.whl)
 [[ ${#core[@]} == 1 && -f "${core[0]}" && ${#plug[@]} == 1 && -f "${plug[0]}" ]]
 # Resolve both local project wheels in one invocation; exact published framework
 # and Arrow are independent of any native service. No private or mixed indexes.
+extra_framework=()
+if [[ "$adapter" == daft ]]; then
+    # Resolve exact compatible Ray in the same transaction; never download
+    # an unconstrained version and then downgrade it.
+    extra_framework=('ray[data,client]==2.59.0')
+fi
 run_pip install --index-url "$pypi" --only-binary=:all: \
-    "${core[0]}[arrow]" "${plug[0]}" "$framework" 'pyarrow==20.0.0'
+    "${core[0]}[arrow]" "${plug[0]}" "$framework" 'pyarrow==20.0.0' "${extra_framework[@]}"
 if [[ "$adapter" == ray ]]; then
     # Train qualification is additional application-side CPU test software,
     # never a required core or pangrova-ray runtime dependency.
@@ -41,12 +47,16 @@ if [[ "$adapter" == ray ]]; then
     run_pip install --index-url 'https://download.pytorch.org/whl/cpu' --only-binary=:all: --no-deps 'torch==2.5.1+cpu'
 fi
 run_pip check
+run_pip list --format=freeze
 mkdir "$work/contracts"
 cp -a "$work/$sibling/tests/." "$work/contracts/"
 # Share only the original test fixture, not any SDK implementation source.
 cp "$work/$sdk/tests/stage_output_fixture.py" "$work/contracts/"
+cp "$work/$sdk/tests/ecosystem_tls_worker.py" "$work/contracts/"
 if [[ "$adapter" == ray ]]; then
     cp "$work/$sibling/acceptance/ray_train_inference.py" "$work/contracts/"
+else
+    cp "$work/$sibling/acceptance/daft_runtime.py" "$work/contracts/"
 fi
 if [[ "$adapter" == ray || "$adapter" == daft ]]; then
     # Preserve original protocol fixture without importing source SDK or

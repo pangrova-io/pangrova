@@ -123,7 +123,7 @@ class RayTlsSourceTest(unittest.TestCase):
 
         selection = InputSelection(self.manifest, "MATERIALIZED", ("id",),
                                    ReadBudget(7, 1024 * 1024, 8, 2, 30), 1, 7)
-        plan = RayReadPlan(selection, WorkerClientFactory("ray_tls_worker", "connect"),
+        plan = RayReadPlan(selection, WorkerClientFactory("ecosystem_tls_worker", "connect"),
                            pa.schema([("id", pa.int64())]), 2, 1024)
         # The actual local Ray processes obtain fixture endpoint/certificate
         # from their runtime environment. Only the named factory enters tasks.
@@ -133,8 +133,8 @@ class RayTlsSourceTest(unittest.TestCase):
             ray.init(num_cpus=2, include_dashboard=False, log_to_driver=False,
                      runtime_env={"env_vars": {
                          "PYTHONPATH": test_dir,
-                         "PANGROVA_RAY_TEST_ENDPOINT": f"https://localhost:{self.rest.http.server_port}",
-                         "PANGROVA_RAY_TEST_CERT": cert,
+                         "PANGROVA_ECOSYSTEM_TEST_ENDPOINT": f"https://localhost:{self.rest.http.server_port}",
+                         "PANGROVA_ECOSYSTEM_TEST_CERT": cert,
                      }})
             result = read_dataset(plan, concurrency=2).take_all()
             observed = sorted((item[ORDINAL], item["id"]) for item in result)

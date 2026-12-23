@@ -2,8 +2,10 @@
 import argparse
 import importlib
 import importlib.metadata as metadata
+import os
 from pathlib import Path
 import site
+import subprocess
 import sys
 import unittest
 
@@ -40,6 +42,13 @@ def assert_installed(adapter):
             raise RuntimeError("Ray Train qualification requires installed official CPU Torch 2.5.1")
     else:
         importlib.import_module("daft.io.source")
+        # This is official Ray for Daft's optional runner, not the independent
+        # pangrova-ray distribution. Respect Daft's upstream <2.60 bound.
+        ray = importlib.import_module("ray")
+        if (not any(Path(ray.__file__).resolve().is_relative_to(root) for root in roots)
+                or metadata.version("ray") != "2.59.0"
+                or importlib.util.find_spec("pangrova_ray") is not None):
+            raise RuntimeError("Daft distributed qualification requires its own compatible official Ray 2.59.0")
 
 
 def run(contracts, required):
@@ -99,10 +108,21 @@ def main():
     p.add_argument("adapter", choices=sorted(PINS))
     p.add_argument("contracts", type=Path)
     args = p.parse_args()
+    if args.adapter == "daft":
+        os.environ["DAFT_RUNNER"] = "native"
     assert_installed(args.adapter)
     run(args.contracts.resolve(), REQUIRED[args.adapter])
     if args.adapter == "ray":
         ray_native_boundary()
+    else:
+        import daft
+        if daft.get_or_infer_runner_type() != "native":
+            raise RuntimeError("Daft native optimizer contracts did not use the native runner")
+        # Native optimizer tests have already locked the process's runner.
+        # Execute the real Ray-backed Daft fixture in a fresh installed process.
+        subprocess.run([sys.executable, "-I", str(args.contracts.resolve() / "daft_distributed_fixture.py")],
+                       check=True, timeout=240,
+                       env={name: value for name, value in os.environ.items() if name != "DAFT_RUNNER"})
     # Detect test-side source shadowing, not just initial successful imports.
     assert_installed(args.adapter)
 
