@@ -208,14 +208,21 @@ public record DatasetExternalMediaManifest(String definitionSha256, Instant reta
 
     /** One independently reopened page in the original immutable root; never an access ticket. */
     public record Page(String rootSha256, String definitionSha256, Instant retainThrough, int memberCount,
-            int ordinal, List<Member> members) {
+            int ordinal, List<Member> members, String proofFormat) {
+        public Page(String rootSha256, String definitionSha256, Instant retainThrough, int memberCount,
+                int ordinal, List<Member> members) {
+            this(rootSha256, definitionSha256, retainThrough, memberCount, ordinal, members, null);
+        }
+
         public Page {
             Sha256Digests.requireSha256(rootSha256, "Dataset external-media root");
             Sha256Digests.requireSha256(definitionSha256, "Dataset external-media definition SHA-256");
             Objects.requireNonNull(retainThrough);
             members = List.copyOf(members);
-            if (memberCount <= 0 || memberCount > DatasetMediaPageDeclaration.MAX_MEMBERS
-                    || ordinal < 0 || ordinal >= (memberCount + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS
+            int maximum = proofFormat == null ? MAX_DECLARED_MEMBERS : DatasetMediaPageDeclaration.MAX_MEMBERS;
+            if ((proofFormat != null && !DatasetMediaPagedProof.FORMAT.equals(proofFormat))
+                    || memberCount <= 0 || memberCount > maximum || ordinal < 0
+                    || ordinal >= (memberCount + MAX_PAGE_MEMBERS - 1) / MAX_PAGE_MEMBERS
                     || members.size() != Math.min(MAX_PAGE_MEMBERS, memberCount - ordinal * MAX_PAGE_MEMBERS)) {
                 throw new IllegalArgumentException("Invalid exact external media page");
             }

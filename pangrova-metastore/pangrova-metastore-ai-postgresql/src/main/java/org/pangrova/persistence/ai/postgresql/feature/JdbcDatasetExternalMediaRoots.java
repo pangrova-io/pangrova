@@ -197,22 +197,20 @@ final class JdbcDatasetExternalMediaRoots {
         var page = CanonicalJsonMapper.readExactValueUnchecked(canonicalPage,
                 DatasetExternalMediaManifest.Member[].class);
         return new DatasetExternalMediaManifest.Page(stored.root(), header.definitionSha256(), header.retainThrough(),
-                header.memberCount(), ordinal, List.of(page));
+                header.memberCount(), ordinal, List.of(page),
+                stored.merkle() == null ? null : DatasetMediaPagedProof.FORMAT);
     }
 
     private static void requireProofTreePage(Connection connection, Key key, StoredMediaRoot stored,
             int ordinal, String pageDigest) throws SQLException {
         String current = DatasetMediaPagedProof.leaf(ordinal, pageDigest);
-        if (!Sha256Digests.equalSha256(current, proofNode(connection, key, 0, ordinal))) {
-            throw invalidPages();
-        }
+        if (!Sha256Digests.equalSha256(current, proofNode(connection, key, 0, ordinal))) throw invalidPages();
         int depth = Integer.SIZE - Integer.numberOfLeadingZeros(stored.pageCount() - 1);
         for (int level = 0; level < depth; level++) {
             int position = ordinal >>> level;
             int siblingPosition = position ^ 1;
             String sibling = (siblingPosition << level) >= stored.pageCount()
-                    ? DatasetMediaPagedProof.empty(level)
-                    : proofNode(connection, key, level, siblingPosition);
+                    ? DatasetMediaPagedProof.empty(level) : proofNode(connection, key, level, siblingPosition);
             current = (position & 1) == 0
                     ? DatasetMediaPagedProof.combine(current, sibling)
                     : DatasetMediaPagedProof.combine(sibling, current);

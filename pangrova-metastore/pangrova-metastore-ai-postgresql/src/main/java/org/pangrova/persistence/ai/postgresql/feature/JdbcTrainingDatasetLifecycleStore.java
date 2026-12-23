@@ -114,6 +114,29 @@ public final class JdbcTrainingDatasetLifecycleStore
         }
     }
 
+    @Override
+    public DatasetMediaPageDeclaration.Progress mediaDeclarationProgress(Key key, String principal, Instant now) {
+        return transaction(connection -> {
+            var version = require(connection, key, false);
+            requireUnexpired(version, now);
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            if (!principal.equals(logical.ownerPrincipal())) {
+                throw new IllegalStateException("Paged media progress requires its original Dataset owner");
+            }
+            var header = pagedHeader(connection, key);
+            try (var query = connection.prepareStatement(
+                    "SELECT state,media_declared_pages,media_proved_pages FROM training_dataset_lifecycle"
+                            + WHERE_KEY)) {
+                bindKey(query, key, 1);
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) throw new IllegalStateException("Original media declaration is unavailable");
+                    return new DatasetMediaPageDeclaration.Progress(
+                            header, rows.getInt(2), rows.getInt(3), rows.getString(1));
+                }
+            }
+        });
+    }
+
     private static DatasetMediaPageDeclaration.Header pagedHeader(Connection connection, Key key)
             throws SQLException {
         var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
@@ -1064,6 +1087,31 @@ public final class JdbcTrainingDatasetLifecycleStore
             var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
             var definition = CanonicalJsonMapper.readValueUnchecked(
                     logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            if (DatasetMediaPageDeclaration.isPaged(definition.required("external_media"))) {
+                var header = DatasetMediaPageDeclaration.readHeader(definition.required("external_media"));
+                var pages = new java.util.HashMap<Integer, Set<String>>();
+                for (String member : selectedMembers) {
+                    int ordinal = JdbcDatasetExternalMediaRoots.declarationOrdinal(
+                            connection, key, member).orElseThrow();
+                    pages.computeIfAbsent(ordinal, ignored -> new java.util.HashSet<>()).add(member);
+                }
+                for (var selected : pages.entrySet()) {
+                    var root = JdbcDatasetExternalMediaRoots.findPage(connection, key, selected.getKey()).orElseThrow();
+                    if (!Sha256Digests.equalSha256(root.rootSha256(), mediaRootSha256)
+                            || !Sha256Digests.equalSha256(root.definitionSha256(), logical.definitionSha256())) {
+                        throw new IllegalStateException("Managed paged media differs from its original committed root");
+                    }
+                    var declarationPage = JdbcDatasetExternalMediaRoots.pagedDeclaration(
+                            connection, key, header, selected.getKey()).orElseThrow().declaration();
+                    if (!declarationPage.managedPublications().keySet().containsAll(selected.getValue())) {
+                        throw new IllegalStateException("Managed media lookup differs from its declared page");
+                    }
+                    JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key,
+                            version.definition().source(), version.definition().pinOwner(), declarationPage,
+                            selected.getValue());
+                }
+                return null;
+            }
             var declaration = DatasetExternalMediaManifest.Declaration.readExact(
                     definition.required("external_media").toString());
             var indexes = declaration.managedPublications().keySet();

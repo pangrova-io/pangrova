@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.function.IntFunction;
+import java.util.function.Function;
 
 /** Validates every original member and extent before opening any Worker stream. */
 final class DatasetExternalMediaBatchSelection {
@@ -17,7 +18,7 @@ final class DatasetExternalMediaBatchSelection {
 
     record Member(DatasetExternalMediaManifest.DeclaredMember original,
             DatasetExternalMediaManifest.Member retained, Instant horizon,
-            List<DatasetExternalMediaWindowBatch.Request> windows) {
+            List<DatasetExternalMediaWindowBatch.Request> windows, boolean managed) {
         Member {
             windows = List.copyOf(windows);
         }
@@ -28,11 +29,6 @@ final class DatasetExternalMediaBatchSelection {
     static List<Member> resolve(DatasetExternalMediaManifest.Declaration declaration,
             List<DatasetExternalMediaWindowBatch.SelectedRequest> requests,
             IntFunction<DatasetExternalMediaManifest.Page> loadOriginalPage) {
-        var windowsByMember = new LinkedHashMap<String, List<DatasetExternalMediaWindowBatch.Request>>();
-        for (var selection : DatasetExternalMediaWindowBatch.validatedSelection(requests)) {
-            windowsByMember.computeIfAbsent(selection.memberId(), ignored -> new ArrayList<>())
-                    .add(selection.request());
-        }
         var originals = declaration.members();
         var indexes = new HashMap<String, Integer>();
         for (int index = 0; index < originals.size(); index++) {
@@ -40,18 +36,41 @@ final class DatasetExternalMediaBatchSelection {
         }
         int width = DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
         var pages = new HashMap<Integer, DatasetExternalMediaManifest.Page>();
+        return resolveLocated(requests, memberId -> {
+            var index = indexes.get(memberId);
+            if (index == null) throw unknownMember();
+            var page = pages.computeIfAbsent(index / width, loadOriginalPage::apply);
+            return new Located(originals.get(index), page.members().get(index % width), page.retainThrough(),
+                    declaration.managedPublications().containsKey(memberId));
+        });
+    }
+
+    record Located(DatasetExternalMediaManifest.DeclaredMember original,
+            DatasetExternalMediaManifest.Member retained, Instant horizon, boolean managed) {}
+
+    static List<Member> resolveLocated(List<DatasetExternalMediaWindowBatch.SelectedRequest> requests,
+            Function<String, Located> locate) {
+        var windowsByMember = new LinkedHashMap<String, List<DatasetExternalMediaWindowBatch.Request>>();
+        for (var selection : DatasetExternalMediaWindowBatch.validatedSelection(requests)) {
+            windowsByMember.computeIfAbsent(selection.memberId(), ignored -> new ArrayList<>())
+                    .add(selection.request());
+        }
         var result = new ArrayList<Member>(windowsByMember.size());
         for (var selection : windowsByMember.entrySet()) {
-            var index = indexes.get(selection.getKey());
-            if (index == null) {
-                throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
-                        "Media member is not in this Dataset version");
+            var located = locate.apply(selection.getKey());
+            if (!located.original().memberId().equals(selection.getKey())
+                    || !located.retained().memberId().equals(selection.getKey())) {
+                throw unknownMember();
             }
-            var page = pages.computeIfAbsent(index / width, loadOriginalPage::apply);
-            var retained = page.members().get(index % width);
+            var retained = located.retained();
             DatasetExternalMediaWindowBatch.forMember(selection.getValue(), retained.offset(), retained.length());
-            result.add(new Member(originals.get(index), retained, page.retainThrough(), selection.getValue()));
+            result.add(new Member(located.original(), retained, located.horizon(), selection.getValue(),
+                    located.managed()));
         }
         return List.copyOf(result);
+    }
+    private static PangrovaException unknownMember() {
+        return new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                "Media member is not in this Dataset version");
     }
 }

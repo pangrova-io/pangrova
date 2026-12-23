@@ -15,6 +15,7 @@ import org.pangrova.ai.control.enums.FeatureSplitKind;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
@@ -870,6 +871,9 @@ public final class TrainingDatasetStatementService {
         var input = recipe.original();
         var inputKey = recipe.requireOriginalInput(target);
         var original = externalMediaAuthority(inputKey, session, input.manifestSha256());
+        if (original.paged() != null) {
+            throw invalid("Paged media derivation requires its complete independent cohort contract");
+        }
         if (original.retainThrough().isBefore(outputHorizon)) {
             throw invalid("Derived media retention cannot outlive its exact required original input");
         }
@@ -885,6 +889,9 @@ public final class TrainingDatasetStatementService {
             var witness = recipe.supersedes();
             // A replaced release is ancestry metadata here, not an input whose bytes will be delivered.
             var previous = retainedExternalMediaAuthority(prior, session, witness.manifestSha256(), false);
+            if (previous.paged() != null) {
+                throw invalid("Paged media predecessor requires its complete independent derivation contract");
+            }
             externalMediaPage(prior, previous, 0, witness.mediaRootSha256());
             requireExternalMediaRole().requireCurrentStages(
                     session.userIdentity(), target.id().tenantId(), previous.declaration().members());
@@ -925,15 +932,15 @@ public final class TrainingDatasetStatementService {
         var read = snapshotRead(key, caller, manifestSha256, false, false, deliveringData);
         requireUntransformedExternalMedia(read.relation().requireReadPermissions());
         var definition = validator.validatePublic(read.logical().definitionJson(), false);
-        var declaration = TrainingDatasetDefinitionValidator.externalMedia(definition).orElseThrow(
-                () -> invalid("Dataset has no declared external media"));
+        var declaration = TrainingDatasetDefinitionValidator.externalMedia(definition).orElse(null);
+        var paged = TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).orElse(null);
         var through = read.version().definition().retentionUntil();
         if (!through.isAfter(clock.instant())) {
             throw invalid("Dataset external media proof no longer matches its original version");
         }
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(read.version(), read.members());
         read.validateOwner().accept(hold);
-        return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration);
+        return new ExternalMediaAuthority(read.logical().definitionSha256(), through, declaration, paged);
     }
 
     static void requireUntransformedExternalMedia(
@@ -946,7 +953,30 @@ public final class TrainingDatasetStatementService {
     }
 
     record ExternalMediaAuthority(String definitionSha256, Instant retainThrough,
+            DatasetExternalMediaManifest.Declaration declaration, DatasetMediaPageDeclaration.Header paged) {
+        ExternalMediaAuthority(String definitionSha256, Instant retainThrough,
+                DatasetExternalMediaManifest.Declaration declaration) {
+            this(definitionSha256, retainThrough, declaration, null);
+        }
+
+        ExternalMediaAuthority {
+            if ((declaration == null) == (paged == null)) {
+                throw invalid("Dataset has no single original external media declaration");
+            }
+        }
+    }
+
+    private record OriginalMediaPage(DatasetExternalMediaManifest.Page proof,
             DatasetExternalMediaManifest.Declaration declaration) {}
+
+
+    DatasetMediaPageDeclaration.Progress describeMediaDeclarationProgress(Key key, QuerySession session) {
+        var logical = requireOwner(key, session);
+        var version = requireVersion(key);
+        authorizePublicSources(version, logical, session);
+        requireExternalMediaRole();
+        return lifecycle.mediaDeclarationProgress(key, principal(session), clock.instant());
+    }
 
     DatasetMediaPageDeclaration.Header recordMediaDeclarationPage(Key key, QuerySession session,
             DatasetMediaPageDeclaration.Page page, Runnable requireCurrent) {
@@ -969,32 +999,58 @@ public final class TrainingDatasetStatementService {
     DatasetExternalMediaManifest.Page externalMediaDescription(Key key, QuerySession caller, String manifestSha256,
             int page, String expectedRoot) {
         var authorized = externalMediaAuthority(key, caller, manifestSha256);
-        var selected = externalMediaPage(key, authorized, page, expectedRoot);
-        int start = page * DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
-        var originals = authorized.declaration().members().subList(start, start + selected.members().size());
+        var selected = originalMediaPage(key, authorized, page, expectedRoot);
+        var originals = selected.declaration().members();
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(), originals);
-        requireManagedCustody(key, manifestSha256, selected.rootSha256(), authorized.declaration(), originals);
+        requireManagedCustody(key, manifestSha256, selected.proof().rootSha256(), selected.declaration(), originals);
         if (!authorized.equals(externalMediaAuthority(key, caller, manifestSha256))) {
             throw invalid("Original external media authority changed during page discovery");
         }
-        return selected;
+        return selected.proof();
     }
 
     private DatasetExternalMediaManifest.Page externalMediaPage(Key key, ExternalMediaAuthority authority,
             int ordinal, String expectedRoot) {
+        return originalMediaPage(key, authority, ordinal, expectedRoot).proof();
+    }
+
+    private OriginalMediaPage originalMediaPage(Key key, ExternalMediaAuthority authority,
+            int ordinal, String expectedRoot) {
         int width = DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
-        if (ordinal < 0 || ordinal >= DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS / width
-                || (ordinal != 0 && expectedRoot == null)) {
+        int maxPages = authority.paged() == null
+                ? DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS / width : authority.paged().pageCount();
+        if (ordinal < 0 || ordinal >= maxPages || (ordinal != 0 && expectedRoot == null)) {
             throw invalid("External Dataset media page requires its original root and bounded ordinal");
         }
         var page = lifecycle.externalMediaPage(key, ordinal).orElseThrow(
                 () -> invalid("External Dataset media page is outside its original root"));
-        return requireOriginalExternalMediaPage(authority, page, ordinal, expectedRoot);
+        if (authority.paged() != null) {
+            var original = lifecycle.externalMediaDeclarationPage(key, ordinal).orElseThrow();
+            original.require(authority.paged());
+            if (page.ordinal() != ordinal || page.memberCount() != authority.paged().memberCount()
+                    || !DatasetMediaPagedProof.FORMAT.equals(page.proofFormat())
+                    || !Sha256Digests.equalSha256(authority.definitionSha256(), page.definitionSha256())
+                    || !authority.retainThrough().equals(page.retainThrough())
+                    || (expectedRoot != null && !Sha256Digests.equalSha256(page.rootSha256(), expectedRoot))) {
+                throw invalid("Paged media continuation differs from its original verified root");
+            }
+            original.declaration().require(new DatasetExternalMediaManifest(
+                    authority.definitionSha256(), authority.retainThrough(), page.members()));
+            return new OriginalMediaPage(page, original.declaration());
+        }
+        var legacy = requireOriginalExternalMediaPage(authority, page, ordinal, expectedRoot);
+        int start = ordinal * width;
+        var originals = authority.declaration().members().subList(start, start + page.members().size());
+        var managed = new java.util.HashMap<String, java.util.UUID>();
+        originals.forEach(member -> Optional.ofNullable(
+                authority.declaration().managedPublications().get(member.memberId()))
+                .ifPresent(publication -> managed.put(member.memberId(), publication)));
+        return new OriginalMediaPage(legacy, new DatasetExternalMediaManifest.Declaration(originals, managed));
     }
 
     static DatasetExternalMediaManifest.Page requireOriginalExternalMediaPage(ExternalMediaAuthority authorized,
             DatasetExternalMediaManifest.Page page, int ordinal, String expectedRoot) {
-        if ((ordinal != 0 && expectedRoot == null)
+        if (page.proofFormat() != null || (ordinal != 0 && expectedRoot == null)
                 || (expectedRoot != null && !Sha256Digests.equalSha256(page.rootSha256(), expectedRoot))) {
             throw invalid("External media continuation differs from its original verified root");
         }
@@ -1023,15 +1079,23 @@ public final class TrainingDatasetStatementService {
             String manifestSha256, String mediaRootSha256,
             List<DatasetExternalMediaWindowBatch.SelectedRequest> requests, Runnable requireOwner) {
         var authority = externalMediaAuthority(key, caller, manifestSha256);
-        var selections = DatasetExternalMediaBatchSelection.resolve(authority.declaration(), requests,
-                page -> externalMediaPage(key, authority, page, mediaRootSha256));
+        var loaded = new java.util.HashMap<Integer, OriginalMediaPage>();
+        var selections = authority.paged() == null
+                ? DatasetExternalMediaBatchSelection.resolve(authority.declaration(), requests,
+                        page -> externalMediaPage(key, authority, page, mediaRootSha256))
+                : DatasetExternalMediaBatchSelection.resolveLocated(requests,
+                        member -> locateMember(key, authority, mediaRootSha256, member, loaded));
         var originals = selections.stream().map(DatasetExternalMediaBatchSelection.Member::original).toList();
         Runnable requireCurrent = () -> {
             requireOwner.run();
             if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
                 throw invalid("Original external media authority changed before delivery");
             }
-            requireManagedCustody(key, manifestSha256, mediaRootSha256, authority.declaration(), originals);
+            var managed = selections.stream().filter(DatasetExternalMediaBatchSelection.Member::managed)
+                    .map(item -> item.original().memberId()).collect(java.util.stream.Collectors.toUnmodifiableSet());
+            if (!managed.isEmpty()) {
+                lifecycle.requireExternalMediaCustody(key, manifestSha256, mediaRootSha256, managed, clock.instant());
+            }
         };
         var owner = requireExternalMediaRole();
         var subject = caller.userIdentity();
@@ -1055,6 +1119,30 @@ public final class TrainingDatasetStatementService {
                 .toList();
     }
 
+    private DatasetExternalMediaBatchSelection.Located locateMember(Key key, ExternalMediaAuthority authority,
+            String expectedRoot, String memberId, java.util.Map<Integer, OriginalMediaPage> loaded) {
+        int ordinal;
+        if (authority.paged() == null) {
+            var originals = authority.declaration().members();
+            int index = java.util.stream.IntStream.range(0, originals.size())
+                    .filter(i -> originals.get(i).memberId().equals(memberId)).findFirst()
+                    .orElseThrow(() -> invalid("No original authorized media member"));
+            ordinal = index / DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
+        } else {
+            ordinal = lifecycle.externalMediaDeclarationOrdinal(key, memberId).orElseThrow(
+                    () -> invalid("No original authorized paged media member"));
+        }
+        var original = loaded.computeIfAbsent(ordinal,
+                page -> originalMediaPage(key, authority, page, expectedRoot));
+        var declared = original.declaration().members();
+        int index = java.util.stream.IntStream.range(0, declared.size())
+                .filter(i -> declared.get(i).memberId().equals(memberId)).findFirst()
+                .orElseThrow(() -> invalid("Original media membership lookup differs from its page"));
+        return new DatasetExternalMediaBatchSelection.Located(
+                declared.get(index), original.proof().members().get(index),
+                original.proof().retainThrough(), original.declaration().managedPublications().containsKey(memberId));
+    }
+
     private void requireManagedCustody(Key key, String manifest, String root,
             DatasetExternalMediaManifest.Declaration declaration,
             List<DatasetExternalMediaManifest.DeclaredMember> selected) {
@@ -1072,19 +1160,11 @@ public final class TrainingDatasetStatementService {
             DatasetExternalMediaAnnotation.Command command, Runnable requireJournalOwnership) {
         var target = command.target();
         var authorized = annotationReviewAuthority(key, caller, target.manifestSha256());
-        var declaration = authorized.declaration().members();
-        int index = 0;
-        while (index < declaration.size() && !declaration.get(index).memberId().equals(target.memberId())) {
-            index++;
-        }
-        if (index == declaration.size()) {
-            throw invalid("Annotation must target an authorized original media member");
-        }
-        var page = externalMediaPage(key, authorized, index / DatasetExternalMediaManifest.MAX_PAGE_MEMBERS,
-                target.mediaRootSha256());
-        target.requireMember(page.members().get(index % DatasetExternalMediaManifest.MAX_PAGE_MEMBERS));
+        var member = locateMember(key, authorized, target.mediaRootSha256(), target.memberId(),
+                new java.util.HashMap<>());
+        target.requireMember(member.retained());
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(),
-                List.of(declaration.get(index)));
+                List.of(member.original()));
         if (!authorized.equals(annotationReviewAuthority(key, caller, target.manifestSha256()))) {
             throw invalid("Original annotation review authority changed before recording the decision");
         }
@@ -1117,10 +1197,10 @@ public final class TrainingDatasetStatementService {
                 TrainingDatasetSourceRetention.name(source));
         // Metadata review has no row/byte route and must not impersonate the original owner.
         retention.ownerValidator(original, members).accept(hold);
-        var declaration = TrainingDatasetDefinitionValidator.externalMedia(
-                validator.validatePublic(logical.definitionJson(), false)).orElseThrow(
-                        () -> invalid("Dataset has no declared external media"));
-        return new ExternalMediaAuthority(logical.definitionSha256(), horizon, declaration);
+        var definition = validator.validatePublic(logical.definitionJson(), false);
+        var declaration = TrainingDatasetDefinitionValidator.externalMedia(definition).orElse(null);
+        var paged = TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).orElse(null);
+        return new ExternalMediaAuthority(logical.definitionSha256(), horizon, declaration, paged);
     }
 
     static void authorizeReviewMetadata(AccessControl access, org.pangrova.security.api.identity.UserIdentity reviewer,
@@ -1133,11 +1213,16 @@ public final class TrainingDatasetStatementService {
     Optional<DatasetExternalMediaQualityDecision> externalMediaQualityDescription(Key key, QuerySession caller,
             String manifestSha256, String mediaRootSha256, Runnable requireOwner) {
         var authority = externalMediaAuthority(key, caller, manifestSha256);
-        var selected = externalMediaPage(key, authority, 0, mediaRootSha256);
-        var original = authority.declaration().members();
+        var selectedPage = originalMediaPage(key, authority, 0, mediaRootSha256);
+        var selected = selectedPage.proof();
+        var original = authority.paged() == null ? authority.declaration().members()
+                : selectedPage.declaration().members();
         requireOwner.run();
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(), original);
         var quality = lifecycle.externalMediaQuality(key);
+        if (authority.paged() != null && quality.isPresent()) {
+            throw invalid("Paged media cannot use an inline quality decision");
+        }
         quality.ifPresent(decision -> {
             var logical = requireOwner(key, caller);
             var definition = validator.validatePublic(logical.definitionJson(), false);

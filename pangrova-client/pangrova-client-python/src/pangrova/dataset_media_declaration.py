@@ -3,7 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import struct
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from uuid import UUID
+from datetime import datetime
+from tempfile import TemporaryDirectory
 from re import fullmatch
 from typing import TYPE_CHECKING
 
@@ -22,6 +29,55 @@ def _digest(value: object) -> bool:
     return type(value) is str and fullmatch("[0-9a-f]{64}", value) is not None
 
 
+def _canonical_uuid(value: object) -> bool:
+    try:
+        return type(value) is str and str(UUID(value)) == value
+    except (ValueError, TypeError):
+        return False
+
+
+def _bounded_text(value: object, maximum: int) -> bool:
+    return type(value) is str and bool(value.strip()) and len(value.encode("utf-8")) <= maximum
+
+
+def _canonical_instant(value: object) -> bool:
+    if type(value) is not str or fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                                         r"(?:\.[0-9]{3}(?:[0-9]{3})?(?:[0-9]{3})?)?Z", value) is None:
+        return False
+    if "." in value and value[:-1].endswith("000"):
+        return False
+    try:
+        datetime.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_member(member: dict) -> None:
+    fields = {"memberId", "stageId", "stageRevision", "profileName", "profileIncarnation",
+              "profileRevision", "path", "object", "objectSha256", "offset", "length"}
+    if (type(member) is not dict or set(member) != fields
+            or not _bounded_text(member["memberId"], 128) or not _canonical_uuid(member["stageId"])
+            or not _canonical_instant(member["stageRevision"]) or not _bounded_text(member["profileName"], 255)
+            or not _canonical_uuid(member["profileIncarnation"]) or not _bounded_text(member["path"], 1024)
+            or type(member["profileRevision"]) is not int or not 1 <= member["profileRevision"] < (1 << 63)
+            or not _digest(member["objectSha256"])):
+        raise ValueError("Invalid original declared Stage member")
+    obj = member["object"]
+    if (type(obj) is not dict or set(obj) != {"provider", "scopeSha256", "objectKey", "versionId", "sizeBytes"}
+            or obj["provider"] != "S3" or not _digest(obj["scopeSha256"])
+            or not _bounded_text(obj["objectKey"], 1024) or not _bounded_text(obj["versionId"], 1024)
+            or obj["versionId"] == "null" or any(ord(char) < 32 or char == " " for char in obj["versionId"])
+            or any(char in obj["objectKey"] for char in ("%", "\\", "?", "#", " "))
+            or any(ord(char) < 32 or ord(char) == 127 for char in obj["objectKey"])
+            or any(not part or part in (".", "..") for part in obj["objectKey"].split("/"))
+            or type(obj["sizeBytes"]) is not int
+            or not 0 <= obj["sizeBytes"] < (1 << 63) or type(member["offset"]) is not int
+            or type(member["length"]) is not int or not 0 <= member["offset"] <= obj["sizeBytes"]
+            or not 0 <= member["length"] <= obj["sizeBytes"] - member["offset"]):
+        raise ValueError("Invalid original declared immutable object extent")
+
+
 def canonical_declaration(declaration: dict) -> bytes:
     """Normalize at most eight declared members exactly as the immutable server declaration."""
     if (type(declaration) is not dict or not {"members"} <= set(declaration)
@@ -30,14 +86,27 @@ def canonical_declaration(declaration: dict) -> bytes:
             or not 1 <= len(declaration["members"]) <= _PAGE_MEMBERS):
         raise ValueError("Invalid bounded Dataset media declaration")
     members = declaration["members"]
-    if any(type(member) is not dict or type(member.get("memberId")) is not str
-           or not member["memberId"].strip() for member in members):
-        raise ValueError("Original media member identity is required")
+    for member in members:
+        _validate_member(member)
     members = sorted(members, key=lambda member: member["memberId"].encode("utf-8"))
     ids = {member["memberId"] for member in members}
     managed = declaration.get("managedPublications", {})
-    if len(ids) != len(members) or type(managed) is not dict or not set(managed) <= ids:
+    if (len(ids) != len(members) or type(managed) is not dict or not set(managed) <= ids
+            or any(not _canonical_uuid(value) for value in managed.values())):
         raise ValueError("Invalid original managed publication or duplicate member")
+    targets = set()
+    bytes_to_verify = 0
+    for member in members:
+        if member["memberId"] in managed:
+            continue
+        target = tuple(member[key] for key in ("stageId", "stageRevision", "profileName", "profileIncarnation",
+                                              "profileRevision", "path", "objectSha256")) + tuple(
+            member["object"][key] for key in ("provider", "scopeSha256", "objectKey", "versionId", "sizeBytes"))
+        if target not in targets:
+            bytes_to_verify += member["object"]["sizeBytes"]
+            targets.add(target)
+    if bytes_to_verify > 64 * 1024 * 1024:
+        raise ValueError("Dataset declaration exceeds the original page proof work budget")
     canonical = {"members": members}
     if managed:
         canonical["managedPublications"] = managed
@@ -104,3 +173,125 @@ def append_media_declaration(client: Client, catalog: str, schema: str, name: st
     if result != header:
         raise ProtocolError("Declaration response differs from its original immutable root")
     return result
+
+
+class BuiltMediaDeclaration:
+    """A caller-local, disk-backed preparation, never a server catalog or a retained media grant."""
+
+    def __init__(self, database: sqlite3.Connection, header: dict):
+        self._database = database
+        self._header = dict(header)
+
+    @property
+    def header(self) -> dict:
+        return dict(self._header)
+
+    def pages(self) -> Iterator[tuple[int, dict, tuple[str, ...]]]:
+        count = (self._header["memberCount"] + _PAGE_MEMBERS - 1) // _PAGE_MEMBERS
+        depth = (count - 1).bit_length()
+        for ordinal, wire in self._database.execute("SELECT ordinal,wire FROM pages ORDER BY ordinal"):
+            siblings = []
+            for level in range(depth):
+                sibling = (ordinal >> level) ^ 1
+                if (sibling << level) >= count:
+                    siblings.append(empty_sha256(level))
+                else:
+                    row = self._database.execute("SELECT digest FROM nodes WHERE level=? AND ordinal=?",
+                                                 (level, sibling)).fetchone()
+                    if row is None:
+                        raise ProtocolError("Local prepared declaration tree is incomplete")
+                    siblings.append(row[0])
+            yield ordinal, json.loads(wire), tuple(siblings)
+
+
+@contextmanager
+def build_media_declaration(pages: Iterable[dict], *, scratch_directory: Path | None = None
+                            ) -> Iterator[BuiltMediaDeclaration]:
+    """Prepare arbitrarily many ordered pages with bounded memory and caller-owned temporary metadata."""
+    with TemporaryDirectory(prefix="pangrova-media-declaration-", dir=scratch_directory) as scratch:
+        with closing(sqlite3.connect(Path(scratch) / "declaration.sqlite")) as database:
+            database.execute("CREATE TABLE pages(ordinal INTEGER PRIMARY KEY, wire TEXT NOT NULL)")
+            database.execute("CREATE TABLE nodes(level INTEGER NOT NULL, ordinal INTEGER NOT NULL, digest TEXT NOT NULL,"
+                             "PRIMARY KEY(level,ordinal))")
+            count = 0
+            page_count = 0
+            previous = b""
+            last_width = _PAGE_MEMBERS
+            for declaration in pages:
+                if last_width != _PAGE_MEMBERS:
+                    raise ValueError("Only the terminal declaration page may be short")
+                wire = canonical_declaration(declaration)
+                normalized = json.loads(wire)
+                members = normalized["members"]
+                for member in members:
+                    identity = member["memberId"].encode("utf-8")
+                    if previous >= identity:
+                        raise ValueError("Original declaration pages require globally ordered unique members")
+                    previous = identity
+                last_width = len(members)
+                count += last_width
+                if count > MAX_MEMBERS:
+                    raise ValueError("Original declaration exceeds the admitted member count")
+                leaf = leaf_sha256(page_count, normalized)
+                database.execute("INSERT INTO pages VALUES(?,?)", (page_count, wire.decode("utf-8")))
+                database.execute("INSERT INTO nodes VALUES(0,?,?)", (page_count, leaf))
+                page_count += 1
+                if page_count % 256 == 0:
+                    database.commit()
+            database.commit()
+            if page_count == 0:
+                raise ValueError("Original declaration requires at least one page")
+            level = 0
+            width = page_count
+            while width > 1:
+                for start in range(0, width, 256):
+                    block = database.execute("SELECT ordinal,digest FROM nodes WHERE level=? AND ordinal>=?"
+                                             " ORDER BY ordinal LIMIT 256", (level, start)).fetchall()
+                    if len(block) != min(256, width - start):
+                        raise ProtocolError("Local prepared declaration commitment is incomplete")
+                    for index in range(0, len(block), 2):
+                        ordinal, left = block[index]
+                        right = block[index + 1][1] if index + 1 < len(block) else empty_sha256(level)
+                        database.execute("INSERT INTO nodes VALUES(?,?,?)",
+                                         (level + 1, ordinal // 2, combine(left, right)))
+                    database.commit()
+                width = (width + 1) // 2
+                level += 1
+            root = database.execute("SELECT digest FROM nodes WHERE level=? AND ordinal=0", (level,)).fetchone()
+            if root is None:
+                raise ProtocolError("Local prepared declaration has no commitment root")
+            yield BuiltMediaDeclaration(database, {"format": FORMAT, "memberCount": count, "rootSha256": root[0]})
+
+
+def publish_paged_media(client: Client, catalog: str, schema: str, name: str, version: int,
+                        header: dict, *, timeout: float | None = None) -> dict:
+    """Resume one original verified page per SQL publish call, until its original root is atomically visible."""
+    if (type(header) is not dict or set(header) != {"format", "memberCount", "rootSha256"}
+            or header["format"] != FORMAT or type(header["memberCount"]) is not int
+            or not 1 <= header["memberCount"] <= MAX_MEMBERS or not _digest(header["rootSha256"])):
+        raise ValueError("Invalid original declaration root")
+    pages = (header["memberCount"] + _PAGE_MEMBERS - 1) // _PAGE_MEMBERS
+    deadline = _dataset_deadline(timeout)
+    path = _version_path(catalog, schema, name, version) + "/external-media/declaration"
+    qualified = ".".join('"' + component.replace('"', '""') + '"' for component in (catalog, schema, name))
+    sql = f"PUBLISH TRAINING DATASET {qualified} VERSION {version}"
+    previous = None
+    for _ in range(pages + 2):
+        _, progress = client._request_json("GET", path, timeout=_remaining_timeout(deadline), response_limit=8192)
+        if (type(progress) is not dict or set(progress) != {"header", "declaredPages", "verifiedPages", "state"}
+                or progress["header"] != header or type(progress["declaredPages"]) is not int
+                or type(progress["verifiedPages"]) is not int
+                or not 0 <= progress["verifiedPages"] <= progress["declaredPages"] <= pages
+                or progress["state"] not in ("DEFINED", "PUBLISHING", "PUBLISHED")):
+            raise ProtocolError("Dataset declaration progress differs from its original root")
+        if progress["declaredPages"] != pages:
+            raise ValueError("Complete the original declaration intake before publication")
+        if progress["state"] == "PUBLISHED":
+            if progress["verifiedPages"] != pages:
+                raise ProtocolError("Published media root lacks its complete verified pages")
+            return progress
+        if previous is not None and progress["verifiedPages"] <= previous:
+            raise ProtocolError("Original Dataset media proof did not advance; inspect progress before resuming")
+        previous = progress["verifiedPages"]
+        client.execute_update(sql, timeout=_remaining_timeout(deadline))
+    raise ProtocolError("Original Dataset media publication exceeded its committed page count")

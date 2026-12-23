@@ -644,6 +644,18 @@ public final class TrainingDatasetsResource {
                 });
     }
 
+    /** Inspect the original owner's durable bounded intake and verification progress. */
+    @GET
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/declaration")
+    public void mediaDeclarationProgress(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var caller = session(context);
+        reads.mediaDeclarationProgress(key(caller, catalog, schema, name, version), caller)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
     /** Upload exactly one immutable declaration page; a page is metadata, never a provider access grant. */
     @PUT
     @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/declaration/{ordinal}")

@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 _PAGE_MEMBERS = 8
 _MAX_PAGES = 32
 _MAX_MEMBERS = _PAGE_MEMBERS * _MAX_PAGES
+_PAGED_PROOF_FORMAT = "dataset-proof-external-s3-v2"
+_MAX_PAGED_MEMBERS = 100_000_000
+_MAX_PAGED_PAGES = _MAX_PAGED_MEMBERS // _PAGE_MEMBERS
 _MAX_BYTES = 64 * 1024
 _LONG_MAX = (1 << 63) - 1
 _BATCH_CONTENT_TYPE = "application/vnd.pangrova.dataset-media-windows"
@@ -64,6 +67,16 @@ class ExternalMediaManifest:
 
 
 @dataclass(frozen=True, slots=True)
+class ExternalMediaPageSelection(ExternalMediaManifest):
+    """One bounded authorized page, usable by the same exact window methods, not a full roster."""
+
+    def __post_init__(self) -> None:
+        ExternalMediaManifest.__post_init__(self)
+        if len(self.members) > _PAGE_MEMBERS:
+            raise ValueError("External media page selection exceeds its original page width")
+
+
+@dataclass(frozen=True, slots=True)
 class ExternalMediaPageCheckpoint:
     """Caller-owned progress, not a read grant; resume revalidates the prior boundary on the server."""
 
@@ -71,10 +84,20 @@ class ExternalMediaPageCheckpoint:
     media_root_sha256: str
     next_page: int
     last_member_id: str
+    proof_format: str | None = None
+    member_count: int | None = None
 
     def __post_init__(self) -> None:
+        maximum = _MAX_PAGES
+        if self.proof_format is not None:
+            if (self.proof_format != _PAGED_PROOF_FORMAT or type(self.member_count) is not int
+                    or not 1 <= self.member_count <= _MAX_PAGED_MEMBERS):
+                raise ValueError("Invalid paged external media checkpoint")
+            maximum = (self.member_count + _PAGE_MEMBERS - 1) // _PAGE_MEMBERS
+        elif self.member_count is not None:
+            raise ValueError("Legacy external media checkpoint cannot claim paged proof cardinality")
         if (not _digest(self.manifest_sha256) or not _digest(self.media_root_sha256)
-                or type(self.next_page) is not int or not 1 <= self.next_page < _MAX_PAGES
+                or type(self.next_page) is not int or not 1 <= self.next_page < maximum
                 or not isinstance(self.last_member_id, str) or not self.last_member_id
                 or len(self.last_member_id.encode("utf-8")) > 128):
             raise ValueError("Invalid external media checkpoint")
@@ -93,6 +116,8 @@ def discover_external_media(
     members = []
     root = None
     for root, page in iter_external_media_pages(client, dataset, timeout=timeout):
+        if len(members) + len(page) > _MAX_MEMBERS:
+            raise ValueError("Large retained media requires bounded page selections, not eager roster discovery")
         members.extend(page)
     if root is None:
         raise ProtocolError("Missing authorized external Dataset media manifest")
@@ -114,7 +139,10 @@ def iter_external_media_pages(
     root = None if resume_after is None else resume_after.media_root_sha256
     previous = b""
     boundary = -1 if resume_after is None else resume_after.next_page - 1
-    for page in range(max(0, boundary), _MAX_PAGES):
+    proof_format = None if resume_after is None else resume_after.proof_format
+    member_count = None if resume_after is None else resume_after.member_count
+    format_seen = resume_after is not None
+    for page in range(max(0, boundary), _MAX_PAGED_PAGES):
         _check_expiry(dataset.retention_until)
         parameters = {"manifestSha256": dataset.manifest_sha256, "page": page}
         if root is not None:
@@ -124,8 +152,23 @@ def iter_external_media_pages(
         _remaining_timeout(deadline)
         _check_expiry(dataset.retention_until)
         try:
+            if type(response) is not dict:
+                raise ValueError
+            observed_format = response.get("proofFormat")
+            observed_count = response.get("memberCount")
             fields = {"manifestSha256", "mediaRootSha256", "page", "nextPage", "members"}
-            if (type(response) is not dict or set(response) != fields
+            if observed_format is not None:
+                fields |= {"proofFormat", "memberCount"}
+                if (observed_format != _PAGED_PROOF_FORMAT or type(observed_count) is not int
+                        or not 1 <= observed_count <= _MAX_PAGED_MEMBERS):
+                    raise ValueError
+            elif observed_count is not None:
+                raise ValueError
+            if format_seen and (proof_format != observed_format or member_count != observed_count):
+                raise ValueError
+            proof_format, member_count, format_seen = observed_format, observed_count, True
+            maximum = _MAX_PAGES if member_count is None else (member_count + _PAGE_MEMBERS - 1) // _PAGE_MEMBERS
+            if (set(response) != fields or page >= maximum
                     or response["manifestSha256"] != dataset.manifest_sha256
                     or type(response["page"]) is not int or response["page"] != page
                     or not _digest(response["mediaRootSha256"])
@@ -148,8 +191,12 @@ def iter_external_media_pages(
             if successor is not None and (type(successor) is not int or successor != page + 1
                                             or len(response["members"]) != _PAGE_MEMBERS):
                 raise ValueError
-            if successor is not None and page + 1 == _MAX_PAGES:
+            if successor is not None and page + 1 == maximum:
                 raise ProtocolError("External Dataset media page chain exceeds its bound")
+            if member_count is not None and (
+                    len(members) != min(_PAGE_MEMBERS, member_count - page * _PAGE_MEMBERS)
+                    or (successor is None) != (page + 1 == maximum)):
+                raise ValueError
             if page == boundary:
                 if successor != resume_after.next_page or members[-1].member_id != resume_after.last_member_id:
                     raise ProtocolError("External media checkpoint differs from its authorized prior page")
@@ -160,6 +207,15 @@ def iter_external_media_pages(
         except (ValueError, TypeError) as exc:
             raise ProtocolError("Invalid authorized external Dataset media manifest page") from exc
     raise ProtocolError("External Dataset media page chain exceeds its bound")
+
+
+def iter_external_media_selections(
+    client: Client, dataset: SnapshotDatasetManifest, *, timeout: float | None = None,
+    resume_after: ExternalMediaPageCheckpoint | None = None,
+) -> Iterator[ExternalMediaPageSelection]:
+    """Yield bounded original pages usable directly by exact read_external_media_* calls."""
+    for root, members in iter_external_media_pages(client, dataset, timeout=timeout, resume_after=resume_after):
+        yield ExternalMediaPageSelection(dataset, root, members)
 
 
 def read_external_media_window(

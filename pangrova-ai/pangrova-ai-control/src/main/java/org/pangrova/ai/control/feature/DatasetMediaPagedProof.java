@@ -10,6 +10,7 @@ import java.util.HexFormat;
 /** Separate committed proof tree for the original ordered Dataset declaration; old v1 roots are unchanged. */
 @Internal
 public final class DatasetMediaPagedProof {
+    public static final String FORMAT = "dataset-proof-external-s3-v2";
     private static final byte LEAF_DOMAIN = 3;
     private static final byte BRANCH_DOMAIN = 4;
     private static final byte EMPTY_DOMAIN = 5;

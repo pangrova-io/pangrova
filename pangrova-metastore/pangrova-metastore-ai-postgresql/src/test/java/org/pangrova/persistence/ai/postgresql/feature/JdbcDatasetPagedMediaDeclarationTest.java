@@ -4,6 +4,8 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
+import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
@@ -153,6 +155,10 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             }
         }
         var now = logical.createdAt();
+        assertThat(store.mediaDeclarationProgress(key, "owner", now).declaredPages()).isEqualTo(33);
+        assertThat(store.mediaDeclarationProgress(key, "owner", now).verifiedPages()).isZero();
+        assertThatThrownBy(() -> store.mediaDeclarationProgress(key, "other", now))
+                .hasMessageContaining("original Dataset owner");
         var definition = store.find(key).orElseThrow().definition();
         var scope = new DeferredAuthorizationScope(List.of(new TablePermission(
                 new QualifiedTableName("lake", "raw", "source"), Set.of("label"), Privilege.SELECT,
@@ -210,6 +216,8 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 .isEqualTo(TrainingDatasetState.PUBLISHED);
         assertThat(store.markPagedSnapshotPublished(key, publication, intent, now).state())
                 .isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThat(store.mediaDeclarationProgress(key, "owner", now).verifiedPages()).isEqualTo(33);
+        assertThat(store.mediaDeclarationProgress(key, "owner", now).state()).isEqualTo("PUBLISHED");
         var first = store.externalMediaPage(key, 0).orElseThrow();
         var last = store.externalMediaPage(key, 32).orElseThrow();
         assertThat(first.rootSha256()).isEqualTo(last.rootSha256());
@@ -219,6 +227,31 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         assertThat(store.externalMediaDeclarationOrdinal(key, "sample-000256")).contains(32);
         assertThat(store.externalMediaDeclarationPage(key, 32)).contains(pages.pages().get(32));
         assertThatThrownBy(() -> store.externalMedia(key)).hasMessageContaining("bounded");
+        assertThat(last.proofFormat()).isEqualTo(DatasetMediaPagedProof.FORMAT);
+        assertThatThrownBy(() -> store.requireExternalMediaCustody(key, manifest, last.rootSha256(),
+                Set.of("sample-000256"), now)).hasMessageContaining("Managed media lookup");
+        var target = new DatasetExternalMediaAnnotation.Target(manifest, last.rootSha256(),
+                "sample-000256", 0, 1, "b".repeat(64));
+        var annotation = UUID.randomUUID();
+        var submitted = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), annotation, null,
+                DatasetExternalMediaAnnotation.Action.SUBMIT, target, "a".repeat(64));
+        var accepted = store.appendExternalMediaAnnotation(key, submitted, "annotator", now);
+        var restarted = JdbcDatasetReadBatchLookupTest.store(db);
+        assertThat(restarted.appendExternalMediaAnnotation(key, submitted, "annotator", now)).isEqualTo(accepted);
+        var approved = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), annotation, submitted.eventId(),
+                DatasetExternalMediaAnnotation.Action.APPROVE, target, submitted.annotationSha256());
+        assertThat(restarted.appendExternalMediaAnnotation(key, approved, "reviewer", now).command()).isEqualTo(approved);
+        var wrongRoot = new DatasetExternalMediaAnnotation.Target(manifest, "d".repeat(64),
+                target.memberId(), 0, 1, target.taxonomySha256());
+        assertThatThrownBy(() -> restarted.appendExternalMediaAnnotation(key,
+                new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), UUID.randomUUID(), null,
+                        DatasetExternalMediaAnnotation.Action.SUBMIT, wrongRoot, submitted.annotationSha256()),
+                "annotator", now)).hasMessageContaining("differs from the original release");
+        var withdrawal = new DatasetExternalMediaAnnotation.Command(UUID.randomUUID(), annotation, approved.eventId(),
+                DatasetExternalMediaAnnotation.Action.WITHDRAW, target, submitted.annotationSha256());
+        assertThat(restarted.appendExternalMediaAnnotation(key, withdrawal, "reviewer", now).command())
+                .isEqualTo(withdrawal);
+
         try (var c = db.getConnection(); var q = c.createStatement()) {
             try (var rows = q.executeQuery("""
                     SELECT page_sha256s IS NULL,page_merkle_sha256 IS NOT NULL FROM training_dataset_external_media_roots

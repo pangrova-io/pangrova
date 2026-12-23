@@ -6,6 +6,7 @@ import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
@@ -1038,7 +1039,8 @@ public final class TrainingDatasetReadService {
                             selected.ordinal(), selected.nextPage(), selected.members().stream()
                                     .map(member -> new ExternalMediaMember(member.memberId(), member.offset(),
                                             member.length(), member.objectSha256()))
-                                    .toList());
+                                    .toList(), selected.proofFormat(),
+                            selected.proofFormat() == null ? null : selected.memberCount());
                 });
     }
 
@@ -1049,7 +1051,16 @@ public final class TrainingDatasetReadService {
     public record ExternalMediaMetadata(String manifestSha256, String mediaRootSha256,
             int page, @com.fasterxml.jackson.annotation.JsonInclude(
                     com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS) Integer nextPage,
-            List<ExternalMediaMember> members) {
+            List<ExternalMediaMember> members,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            String proofFormat,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            Integer memberCount) {
+        public ExternalMediaMetadata(String manifestSha256, String mediaRootSha256,
+                int page, Integer nextPage, List<ExternalMediaMember> members) {
+            this(manifestSha256, mediaRootSha256, page, nextPage, members, null, null);
+        }
+
         public ExternalMediaMetadata {
             members = List.copyOf(members);
         }
@@ -1087,9 +1098,17 @@ public final class TrainingDatasetReadService {
                 }));
     }
 
+    /** Owner-only declaration progress; no Worker or media coordinates escape. */
+    public CompletionStage<DatasetMediaPageDeclaration.Progress> mediaDeclarationProgress(
+            Key key, QuerySession caller) {
+        return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA DECLARATION PROGRESS",
+                (id, label, session, operation) -> submitRead.submit(id, label, session, operation::dispatch),
+                (session, state) -> statements.describeMediaDeclarationProgress(key, session));
+    }
+
     /** Append one bounded, authenticated page to the original immutable Dataset declaration. */
-    public CompletionStage<org.pangrova.ai.control.feature.DatasetMediaPageDeclaration.Header> appendMediaDeclaration(
-            Key key, org.pangrova.ai.control.feature.DatasetMediaPageDeclaration.Page page, QuerySession caller) {
+    public CompletionStage<DatasetMediaPageDeclaration.Header> appendMediaDeclaration(
+            Key key, DatasetMediaPageDeclaration.Page page, QuerySession caller) {
         return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA DECLARATION", submitMetadataWrite,
                 (session, state) -> statements.recordMediaDeclarationPage(key, session, page, () -> {
                     if (session.queryAuthority().orElseThrow().isClosed() || !state.hasJournalOwnership()

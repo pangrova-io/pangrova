@@ -558,6 +558,11 @@ public interface TrainingDatasetLifecycleStore {
     /** Publishes a retained logical source identity without creating a physical realization. */
     Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now);
 
+    /** Inspect only the original paged declaration owner's durable admission and proof progress. */
+    default DatasetMediaPageDeclaration.Progress mediaDeclarationProgress(Key key, String principal, Instant now) {
+        throw new UnsupportedOperationException("Paged media declaration progress is unavailable");
+    }
+
     /** Next unverified original declaration; the owner remains PUBLISHING and inaccessible to readers. */
     default Optional<DatasetMediaPageDeclaration.Page> nextPagedMediaProof(Key key, Intent intent, Instant now) {
         throw new UnsupportedOperationException("Paged media proof is unavailable");

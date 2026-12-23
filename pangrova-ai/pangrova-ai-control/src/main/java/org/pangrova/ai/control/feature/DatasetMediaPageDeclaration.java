@@ -48,6 +48,18 @@ public final class DatasetMediaPageDeclaration {
         }
     }
 
+    /** Owner-only durable progress, never a media read capability or proof of unverified bytes. */
+    public record Progress(Header header, int declaredPages, int verifiedPages, String state) {
+        public Progress {
+            if (header == null || declaredPages < 0 || declaredPages > header.pageCount()
+                    || verifiedPages < 0 || verifiedPages > declaredPages
+                    || !List.of("DEFINED", "PUBLISHING", "PUBLISHED").contains(state)
+                    || ("PUBLISHED".equals(state) && verifiedPages != header.pageCount())) {
+                throw new IllegalArgumentException("Invalid original Dataset declaration progress");
+            }
+        }
+    }
+
     /** The submitted immutable page, normalized exactly as its historical inline declaration. */
     public record Page(int ordinal, DatasetExternalMediaManifest.Declaration declaration, List<String> siblings) {
         public Page {

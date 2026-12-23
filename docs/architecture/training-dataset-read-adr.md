@@ -1132,3 +1132,67 @@ two grants `ICEBERG:LANCE` and `LANCE:PAIMON` cannot authorize a three-source re
 For example, if the selected Iceberg and Paimon snapshots each contribute the value `7`, the reader
 receives both occurrences even if their table names and projected columns match. Use the member
 identity and confirmed position to track progress. Deduplicating by the projected value loses data.
+
+### Large, original external-media declarations
+
+The paged declaration format `dataset-media-declarations-v2` keeps declaration
+intake, independent Worker retention verification, proof commitments and
+publication under the **same Dataset version and original retained source
+owner**. Each request carries up to eight members and a bounded Merkle
+membership path. The SQL owner processes one verified page per publication
+call; a version remains `PUBLISHING` until its complete original proof tree
+is atomically sealed. Restart resumes the durable next page rather than
+reopening or substituting earlier source versions.
+
+For an authorized producer, provide globally ordered, exact Stage member
+declarations (the same member objects as the existing inline syntax), then
+prepare the root and upload only bounded metadata pages. The local producer
+stores its temporary commitment nodes on disk and never loads the entire
+member roster into memory.
+
+```python
+import json
+from pangrova.dataset_media_declaration import (
+    build_media_declaration, append_media_declaration, publish_paged_media,
+)
+from pangrova.dataset_client import get_snapshot_dataset_manifest
+from pangrova.dataset_external_media import iter_external_media_selections, read_external_media_window
+
+with build_media_declaration(ordered_declaration_pages, scratch_directory=local_scratch) as prepared:
+    definition["external_media"] = prepared.header
+    payload = json.dumps(definition, ensure_ascii=False).replace("'", "''")
+    client.execute_update(f"CREATE TRAINING DATASET lake.training.media VERSION 1 AS '{payload}'")
+    for ordinal, declaration, siblings in prepared.pages():
+        append_media_declaration(client, "lake", "training", "media", 1,
+                                 prepared.header, ordinal, declaration, siblings)
+    status = publish_paged_media(client, "lake", "training", "media", 1, prepared.header)
+
+manifest = get_snapshot_dataset_manifest(client, "lake", "training", "media", 1)
+for selection in iter_external_media_selections(client, manifest):
+    member = selection.members[0]
+    if member.length:
+        data = read_external_media_window(client, selection, member.member_id,
+                                          offset=member.offset, length=min(member.length, 64 * 1024))
+        # Consume the independently authorized interval here.
+```
+
+The owner-only declaration progress endpoint reports the immutable header,
+declared page count, verified page count and lifecycle state; no provider
+credentials, media bytes or access capabilities are returned. The SDK
+validates those counts and does not silently retry an unchanged proof
+position. Resume with the exact saved header and Dataset version.
+
+Paged publication retains a distinct domain-separated proof root and
+immutable page-tree commitments, while previously published inline v1 roots
+retain their original bytes and response shape. A random page or member
+lookup reads only its original indexed metadata and bounded tree path; raw
+window reads and review actions still reauthorize the original source and
+Stage, and managed copies still require original accepted FILE custody.
+The eager full-roster SDK discovery remains bounded; use the page iterator
+for large media.
+
+The declared maximum is a metadata admission limit, not a measured production
+throughput or storage-scale qualification. A paged quality/derived-output
+cohort is not implicitly approved by page verification: declarations that
+require the inline review or derivation contract must fail closed until the
+corresponding independently verified paged cohort contract is available.
