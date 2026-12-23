@@ -427,6 +427,8 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                     files, stage = FileClient(client, worker_origins=[origin], ca_file=cert), StageClient(client)
                     with self.assertRaisesRegex(ValueError, "frozen application attempt"):
                         store.submit_file_output(initial, files, stage, intent, self.payload + b"x")
+                    with self.assertRaisesRegex(DatasetReadError, "exact durable positive ACK"):
+                        store.submit_file_output(initial, files, stage, intent, None)
                     self.assertIsNone(store.pending_file_output(initial))
                     with Client(endpoint, token="other-fixture-token", ca_file=cert) as other:
                         with self.assertRaisesRegex(ValueError, "one original authenticated client"):
@@ -480,6 +482,8 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                     self.assertEqual(state["stage"], 0)
                     state["lost_ack"] = False
                     with self.assertRaises(FileOutputOutcomeUncertain):
+                        store.submit_file_output(initial, files, stage, intent, None)
+                    with self.assertRaises(FileOutputOutcomeUncertain):
                         store.submit_file_output(initial, files, stage, intent, self.payload)
                     with self.assertRaisesRegex(DatasetReadError, "Changed original durable FILE"):
                         store.submit_file_output(initial, files, stage, replace(intent, transform_sha256="f"*64),
@@ -531,7 +535,14 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                     self.assertEqual(state["put"], 1)
                     self.assertEqual(state["stage"], 0)
                     state["bad_get"] = False
-                    actual, status = LocalCheckpointStore(db).submit_file_output(initial, files, stage, intent, self.payload)
+                    # Restart: restore only the durable original intent and
+                    # ACK, create a fresh authenticated client, no payload.
+                    reopened = LocalCheckpointStore(db)
+                    frozen = reopened.pending_file_output(initial).intent
+                    with Client(endpoint, token="fixture-token", ca_file=cert) as replacement_client:
+                        actual, status = reopened.submit_file_output(
+                            initial, FileClient(replacement_client, worker_origins=[origin], ca_file=cert),
+                            StageClient(replacement_client), frozen, None)
                     self.assertEqual(actual, expected)
                     self.assertEqual(status.state, "PUBLISHED")
                     self.assertEqual(state["put"], 1)
@@ -564,7 +575,7 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                             self.assertEqual(store.pending_file_output(initial), FileOutputAttempt(intent))
                             state["deny_write"] = False
                             with self.assertRaises(FileOutputOutcomeUncertain):
-                                store.submit_file_output(initial, files, stage, intent, self.payload)
+                                store.submit_file_output(initial, files, stage, intent, None)
                             self.assertEqual(state["put"], 0)
                             self.assertEqual(state["stage"], 0)
                         elif mode == "stage_unknown":
@@ -586,7 +597,7 @@ class KnownPositiveFileDriverTest(unittest.TestCase):
                             self.assertEqual(store.pending_file_output(replacement).acknowledged.version, "actual-single-put-v1")
                             state["bad_get"] = False
                             with self.assertRaisesRegex(DatasetReadError, "Drain the previous FILE owner"):
-                                store.submit_file_output(replacement, files, stage, intent, self.payload)
+                                store.submit_file_output(replacement, files, stage, intent, None)
                             self.assertEqual(state["put"], 1)
                             self.assertEqual(state["stage"], 0)
 

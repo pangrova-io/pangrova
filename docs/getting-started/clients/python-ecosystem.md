@@ -285,7 +285,10 @@ Its filename is bound to the exact application output key and content SHA-256.
 It saves an immutable original attempt in the existing checkpoint row before
 the first authorized PUT. An actual ACK is saved before the original HEAD
 and conditional full-byte verification. Only an already saved positive
-ACK can be reverified through the original read route. A verified attempt
+ACK can be reverified through the original read route. The current owner
+can restore its exact intent from `pending_file_output(previous)` and
+pass `payload=None` to the same method after restart; no payload is rebuilt
+and no additional PUT is permitted. A verified attempt
 transitions atomically to the unchanged Stage v1 pending receipt contract;
 an ambiguous Stage result thereafter uses its existing authorized GET-only
 recovery. The existing Stage confirmation callback still owns application

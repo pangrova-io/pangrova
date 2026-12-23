@@ -369,7 +369,7 @@ class LocalCheckpointStore:
             raise DatasetReadError("Stored FILE attempt differs from exact saved evidence")
         return attempt
 
-    def _reserve_file_output(self, previous, intent):
+    def _reserve_file_output(self, previous, intent, *, allow_first=True):
         from ._output import FileOutputAttempt, FileOutputOutcomeUncertain
         fresh = FileOutputAttempt(intent)
         candidate = self._intent_candidate(previous, intent)
@@ -392,6 +392,8 @@ class LocalCheckpointStore:
                 return saved, False
             if candidate != intent.candidate:
                 raise DatasetReadError("Only the current original owner may reserve a fresh FILE output")
+            if not allow_first:
+                raise DatasetReadError("Read-only FILE recovery requires an exact durable positive ACK")
             self._replace_pending(con, identity, row, self._file_attempt_wire(fresh))
         return fresh, True
 
@@ -444,8 +446,11 @@ class LocalCheckpointStore:
         Only a dedicated application output namespace and the same original
         authenticated client may be used. Crash/unknown before ACK persistence
         never authorizes a repeated PUT; a saved known ACK can only be read
-        and verified, never replaced. The external write is not transactional
-        with the application DB. Drain old owners before takeover.
+        and verified, never replaced. Pass payload=None solely to recover a
+        saved actual ACK without reconstructing the original payload. No
+        missing-payload call can reserve or dispatch a new PUT. The external
+        write is not transactional with the application DB. Drain old
+        owners before takeover.
         """
         from io import BytesIO
         from math import isfinite
@@ -459,8 +464,9 @@ class LocalCheckpointStore:
                 or not 0 < verification_timeout <= 600
                 or type(window_bytes) is not int or not 1 <= window_bytes <= 64 * 1024 * 1024):
             raise ValueError("Use one original authenticated client, exact FILE intent and bounded verification")
-        intent.require_payload(payload)
-        attempt, first = self._reserve_file_output(previous, intent)
+        if payload is not None:
+            intent.require_payload(payload)
+        attempt, first = self._reserve_file_output(previous, intent, allow_first=payload is not None)
         if first:
             # Refence after durable reservation before the original PUT.
             if self.pending_file_output(previous) != attempt:
