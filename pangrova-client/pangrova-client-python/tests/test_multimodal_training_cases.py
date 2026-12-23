@@ -122,6 +122,17 @@ class MultimodalTrainingCaseTest(unittest.TestCase):
     def test_video_reopens_exact_half_open_frame_window(self):
         self.roundtrip("video", {"source_frames": 40, "clip_frames": 20, "clip_id": "motion-01"})
 
+    def test_source_pinned_hubble_pair_refuses_same_size_substitute(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            substitute = directory / "hubble_deep_field.jpg"
+            substitute.write_bytes(b"\xff\xd8" + b"0" * (527_940 - 2))
+            result = self.invoke("multimodal_hubble_pair.py",
+                                 ["prepare", "--source", substitute, "--directory", directory / "prepared",
+                                  "--manifest", directory / "files.json"], expect_success=False)
+            self.assertIn("Expected exactly the pinned scikit-image Hubble JPEG", result.stderr)
+            self.assertFalse((directory / "prepared").exists())
+
     def test_published_scan_refuses_lookalike_without_invoking_external_ocr(self):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)

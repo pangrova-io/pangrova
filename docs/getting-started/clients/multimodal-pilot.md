@@ -486,6 +486,34 @@ is generated locally only after verifying those facts; it contains the new
 absolute local WAV path and duration from the sample count. This is a development
 utterance, not a training split. It does not run ASR or measure model accuracy.
 
+### Reopen a published image-caption and visual dialogue pair
+
+Use the [pinned scikit-image XDF JPEG](https://github.com/scikit-image/scikit-image/blob/ee0a7a3ebd9ac8c2602f40e55bc015a3c8a81ae8/src/skimage/data/hubble_deep_field.jpg).
+The [original NASA/ESA image record](https://science.nasa.gov/asset/hubble/hubble-extreme-deep-field-xdf/)
+identifies the field and supplies the source credit. This example preserves the
+527,940-byte scikit-image distribution, not raw telescope observations or an
+assumed byte-identical copy of every NASA download. The source's public-domain
+attribution is in [scikit-image data notes](https://github.com/scikit-image/scikit-image/blob/ee0a7a3ebd9ac8c2602f40e55bc015a3c8a81ae8/src/skimage/data/_fetchers.py).
+
+```bash
+curl --fail --location --max-filesize 527940 --output hubble_deep_field.jpg \
+  https://raw.githubusercontent.com/scikit-image/scikit-image/ee0a7a3ebd9ac8c2602f40e55bc015a3c8a81ae8/src/skimage/data/hubble_deep_field.jpg
+python examples/python/multimodal_hubble_pair.py prepare --source hubble_deep_field.jpg \
+  --directory xdf-input --manifest xdf-files.json
+```
+
+Use the [versioned FILE corpus workflow](#run-a-complete-file-plane-corpus-example)
+with a fresh prefix, then restore into an empty `xdf-restored` directory. With the
+same Pillow build, verify the JPEG, decoded RGB pixels, relative path, caption, and dialogue:
+
+```bash
+python examples/python/multimodal_hubble_pair.py verify --directory xdf-restored
+```
+
+The caption and human-authored example dialogue are paraphrases of publisher
+metadata, not generated predictions or model accuracy measurements. CI does not
+download or republish the image.
+
 ### Verify an actual published OCR scan
 
 The [OCRmyPDF scan fixture](https://github.com/ocrmypdf/OCRmyPDF/blob/aa861978b181dcb65ad4224efe024f132c6dacec/tests/resources/c03-29.pdf)
