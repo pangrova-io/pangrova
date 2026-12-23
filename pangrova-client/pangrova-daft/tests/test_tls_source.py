@@ -1,0 +1,86 @@
+"""Real pinned Daft task conversion on the original TLS REST/Flight fixture."""
+import asyncio
+from hashlib import sha256
+import importlib.util
+import os
+from pathlib import Path
+import struct
+from threading import Thread
+import unittest
+from unittest.mock import patch
+
+import pyarrow as pa
+from daft.io.pushdowns import Pushdowns
+from pangrova.dataset_client import get_materialized_dataset_manifest
+from pangrova.integrations import InputSelection, ReadBudget, WorkerClientFactory
+from pangrova_daft.source import DatasetSource
+
+
+def _load_fixture():
+    path = Path(os.environ["PANGROVA_DAFT_TLS_FIXTURE_DIR"]).resolve()
+    spec = importlib.util.spec_from_file_location(
+        "_pangrova_daft_tls_protocol_fixture", path / "test_dataset_client.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return path, module.FixtureFlight, module.FixtureRest
+
+
+def _fixture_connect():
+    raise AssertionError("Only the current test may bind this trusted local fixture factory")
+
+
+class DaftTlsSourceTest(unittest.TestCase):
+    def test_real_daft_task_replay_and_exact_projected_rows(self):
+        path, flight_type, rest_type = _load_fixture()
+        cert, key = path / "tls/localhost-cert.pem", path / "tls/localhost-key.pem"
+        flight = flight_type((cert.read_bytes(), key.read_bytes()))
+        # Same independent exact source oracle as the Ray TLS regression.
+        expected = [(1 << 53) + 1 + i for i in range(7)]
+        flight.rows = expected
+        thread = Thread(target=flight.serve)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(flight.shutdown)
+        rest = rest_type(flight, tls=(str(cert), str(key)))
+        self.addCleanup(rest.close)
+        rest.manifest.update(columns=["id"], splitRowCounts={"all": 7}, sourceVersions=[
+            {"sourceId": "lake.raw.events", "format": "PAIMON", "snapshot": "8"},
+            {"sourceId": "media.raw.frames", "format": "LANCE", "snapshot": "7"},
+        ])
+        rest.segments = [(0, 4, 48 << 20), (4, 7, 48 << 20)]
+        with rest.client("framework-token") as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        selection = InputSelection(manifest, "MATERIALIZED", ("id",),
+                                   ReadBudget(7, 1024 * 1024, 8, 2, 15), 1, 7)
+        schema = pa.schema([("id", pa.int64())])
+        factory = WorkerClientFactory(__name__, "_fixture_connect")
+        source = DatasetSource(selection, factory, schema, partitions=2)
+
+        async def check_tasks():
+            tasks = [task async for task in source.get_tasks(Pushdowns(columns=["id"]))]
+            self.assertEqual(len(tasks), 2)
+            result = {}
+            for task in (*reversed(tasks), tasks[0]):
+                request = task._shard.request
+                rows = []
+                async for micropartition in task.read():
+                    arrow = micropartition.to_arrow_record_batch()
+                    self.assertTrue(arrow.schema.equals(schema, check_metadata=True))
+                    rows.extend(arrow.column(0).to_pylist())
+                self.assertEqual(rows, expected[request.start:request.stop])
+                result[request.start] = rows
+            ordered = [item for start in sorted(result) for item in result[start]]
+            self.assertEqual(ordered, expected[1:])
+            self.assertEqual(sha256(b"".join(struct.pack("<q", v) for v in ordered)).digest(),
+                             sha256(b"".join(struct.pack("<q", v) for v in expected[1:])).digest())
+
+        with patch(__name__ + "._fixture_connect", side_effect=lambda: rest.client("framework-token")):
+            asyncio.run(check_tasks())
+            # Real Daft native optimizer/action, no patched input-reader function.
+            actual = source.read().select("id").to_pydict()
+            self.assertEqual(set(actual), {"id"})
+            self.assertEqual(sorted(actual["id"]), expected[1:])
+        closed = sum(1 for event in rest.events if event[0] == "DELETE"
+                     and event[1].startswith("/v1/training-datasets/reads/"))
+        self.assertGreater(rest.opened, 0)
+        self.assertEqual(closed, rest.opened)

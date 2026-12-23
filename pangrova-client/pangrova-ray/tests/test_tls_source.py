@@ -114,3 +114,31 @@ class RayTlsSourceTest(unittest.TestCase):
         self.exact_reads_closed()
 
 
+
+    def test_installed_ray_local_workers_read_original_tls_rows(self):
+        import pyarrow as pa
+        import ray
+        from pangrova.integrations import InputSelection, ReadBudget, WorkerClientFactory
+        from pangrova_ray import ORDINAL, RayReadPlan, read_dataset
+
+        selection = InputSelection(self.manifest, "MATERIALIZED", ("id",),
+                                   ReadBudget(7, 1024 * 1024, 8, 2, 30), 1, 7)
+        plan = RayReadPlan(selection, WorkerClientFactory("ray_tls_worker", "connect"),
+                           pa.schema([("id", pa.int64())]), 2, 1024)
+        # The actual local Ray processes obtain fixture endpoint/certificate
+        # from their runtime environment. Only the named factory enters tasks.
+        test_dir = str(Path(__file__).resolve().parent)
+        cert = str(_fixture_dir() / "tls/localhost-cert.pem")
+        try:
+            ray.init(num_cpus=2, include_dashboard=False, log_to_driver=False,
+                     runtime_env={"env_vars": {
+                         "PYTHONPATH": test_dir,
+                         "PANGROVA_RAY_TEST_ENDPOINT": f"https://localhost:{self.rest.http.server_port}",
+                         "PANGROVA_RAY_TEST_CERT": cert,
+                     }})
+            result = read_dataset(plan, concurrency=2).take_all()
+            observed = sorted((item[ORDINAL], item["id"]) for item in result)
+            self.assertEqual(observed, [(i, self.flight.rows[i]) for i in range(1, 7)])
+        finally:
+            ray.shutdown()
+        self.exact_reads_closed()
