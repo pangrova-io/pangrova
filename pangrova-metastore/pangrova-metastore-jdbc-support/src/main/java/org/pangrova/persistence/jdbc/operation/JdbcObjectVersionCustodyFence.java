@@ -113,6 +113,13 @@ public final class JdbcObjectVersionCustodyFence {
                         AND md5(reserved.object_key)=md5(incoming.object_key)
                         AND reserved.object_key=incoming.object_key AND ack.version_id=incoming.version_id
                     UNION ALL
+                    SELECT object.artifact_path FROM scalar_index_object_revisions object
+                    WHERE (object.reclaim_reserved_at IS NOT NULL OR object.released_at IS NOT NULL)
+                        AND object.provider=incoming.provider
+                        AND md5(object.object_key)=md5(incoming.object_key)
+                        AND md5(object.version_id)=md5(incoming.version_id)
+                        AND object.object_key=incoming.object_key AND object.version_id=incoming.version_id
+                    UNION ALL
                     SELECT rtrim(source.dataset_uri,'/') || '/' FROM managed_source_objects object
                     JOIN managed_source_publications source USING(fingerprint)
                     JOIN managed_source_cleanup_batches cleanup

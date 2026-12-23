@@ -7,6 +7,8 @@ import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectReceipt;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectScope;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.ObjectVersion;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -128,6 +130,42 @@ final class JdbcScalarObjectRevisions extends JdbcIndexMetadataStoreBase {
             }
         } catch (SQLException failure) {
             throw new MetastoreException("Could not resolve exact scalar artifact ownership", failure);
+        }
+    }
+
+    void reserveReclaim(ObjectScope scope, String path, ObjectReceipt expected) {
+        try (var c = dataSource().getConnection()) {
+            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            c.setAutoCommit(false);
+            try {
+                lockReclamation(c, scope, path);
+                var receipt = read(c, scope, path, true);
+                if (!receipt.equals(expected)) {
+                    throw new IllegalStateException("Scalar reclamation receipt differs from its original owner");
+                }
+                var revision = receipt.object();
+                String provider = revision.provider().name();
+                String bucket = StorageObjectScope.canonical(provider.toLowerCase(Locale.ROOT), path).getHost();
+                var versions = List.of(new ObjectVersion(provider, revision.objectKey(), revision.versionId()));
+                JdbcObjectVersionCustodyFence.lock(c, versions, true);
+                if (JdbcObjectVersionCustodyFence.activeDatasetMedia(c, provider, bucket, versions)) {
+                    throw new IllegalStateException("Scalar artifact is retained by a Dataset media owner");
+                }
+                try (var mark = c.prepareStatement("UPDATE scalar_index_object_revisions r "
+                        + "SET reclaim_reserved_at=COALESCE(reclaim_reserved_at,clock_timestamp()) WHERE "
+                        + IDENTITY)) {
+                    bindIdentity(mark, 1, scope, path);
+                    if (mark.executeUpdate() != 1) {
+                        throw new IllegalStateException("No current scalar reclamation owner");
+                    }
+                }
+                c.commit();
+            } catch (SQLException | RuntimeException failure) {
+                rollbackAfterFailure(c, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new MetastoreException("Could not reserve exact scalar artifact reclamation", failure);
         }
     }
 

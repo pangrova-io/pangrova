@@ -137,6 +137,11 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
+    public void reserveScalarObjectReclaim(ObjectScope scope, String path, ObjectReceipt receipt) {
+        scalarObjects.reserveReclaim(scope, path, receipt);
+    }
+
+    @Override
     public void beginScalarArtifactWrite(ScalarArtifactIntent intent) {
         scalarArtifactStore.beginWrite(intent);
     }
