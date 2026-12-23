@@ -1602,7 +1602,7 @@ public final class CoordinatorBootstrap {
         return query != null ? query.coordinatorTransportServer() : null;
     }
     public CircuitBreakerPolicy getCircuitBreaker() { return query != null ? query.circuitBreaker() : null; }
-    public org.pangrova.operations.recovery.RecoveryPlaybook getRecoveryPlaybook() {
+    public org.pangrova.server.coordinator.recovery.RecoveryPlaybook getRecoveryPlaybook() {
         return moduleBootstrap != null ? moduleBootstrap.getRecoveryPlaybook() : null;
     }
     static TableStores loadTableStores(ClassLoader loader, DataSource source) {

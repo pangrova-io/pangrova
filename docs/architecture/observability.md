@@ -47,7 +47,6 @@ still pending.
 |---|---|
 | `pangrova-observability-api` | `.api` tracing/metric/logging values and profiling configuration/errors; `.api` providers, task wrapping and profiler contracts |
 | `pangrova-observability-instrumentation` | MDC capture/restore, metric registration scopes and profiling delegation |
-| `pangrova-observability-noop` | Explicit disabled telemetry instruments/providers and `UnavailableProfiler` |
 | `pangrova-observability-sdk` | Existing OpenTelemetry implementation, configuration and transport/native adapters pending their planned split |
 
 The API depends only on Common. Query observations and listener contracts belong to
@@ -802,7 +801,12 @@ observability:
 
 ## 6. Module Structure
 
-![pangrova-observability/](../../website/static/img/diagrams/generated/observability-19-13d5663abd.svg)
+```text
+pangrova-observability/
+├── pangrova-observability-api/              # Contracts and explicit no-op defaults
+├── pangrova-observability-instrumentation/  # Shared instrumentation
+└── pangrova-observability-sdk/              # OpenTelemetry implementations
+```
 
 Provider implementations live in `pangrova-observability-sdk` (for example
 `org.pangrova.observability.sdk.metrics.otel.OtelMetricsProvider` and

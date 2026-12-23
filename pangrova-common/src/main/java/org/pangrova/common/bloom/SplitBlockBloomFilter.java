@@ -1,8 +1,5 @@
 package org.pangrova.common.bloom;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -125,22 +122,24 @@ public final class SplitBlockBloomFilter {
      * Format: [magic:4][version:4][numBlocks:4][insertedCount:4][blocks...]
      */
     public byte[] toByteArray() {
-        try {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream(16 + blocks.length * 4);
-            DataOutputStream dos = new DataOutputStream(baos);
-            dos.writeInt(HEADER_MAGIC);
-            dos.writeInt(VERSION);
-            dos.writeInt(numBlocks);
-            dos.writeInt(insertedCount);
-            for (int word : blocks) {
-                dos.writeInt(word);
-            }
-            dos.flush();
-            return baos.toByteArray();
-        } catch (IOException e) {
-            // ByteArrayOutputStream never throws IOException
-            throw new IllegalStateException("Unexpected serialization error", e);
+        ByteBuffer output = ByteBuffer.allocate(serializedSize(blocks.length))
+                .order(ByteOrder.BIG_ENDIAN);
+        output.putInt(HEADER_MAGIC);
+        output.putInt(VERSION);
+        output.putInt(numBlocks);
+        output.putInt(insertedCount);
+        for (int word : blocks) {
+            output.putInt(word);
         }
+        return output.array();
+    }
+
+    private static int serializedSize(int words) {
+        long bytes = 16L + (long) words * Integer.BYTES;
+        if (bytes > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("SBBF payload exceeds the Java byte-array size limit");
+        }
+        return (int) bytes;
     }
 
     /**

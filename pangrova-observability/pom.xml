@@ -18,7 +18,6 @@
     <modules>
         <module>pangrova-observability-api</module>
         <module>pangrova-observability-instrumentation</module>
-        <module>pangrova-observability-noop</module>
 
         <module>pangrova-observability-sdk</module>
     </modules>

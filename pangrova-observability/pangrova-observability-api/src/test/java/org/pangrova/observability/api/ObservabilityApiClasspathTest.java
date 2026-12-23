@@ -45,12 +45,19 @@ class ObservabilityApiClasspathTest {
                     field.getGenericType();
                 }
             }
+            // The built-in no-op belongs to the API and must work without the SDK or runtime.
+            Class<?> provider = loader.loadClass("org.pangrova.observability.api.tracing.TracingProvider");
+            Class<?> noOp = loader.loadClass("org.pangrova.observability.noop.NoOpTracingProvider");
+            assertThat(noOp.getClassLoader()).isSameAs(loader);
+            assertThat(provider.isInstance(noOp.getDeclaredConstructor().newInstance())).isTrue();
             for (String excluded : List.of("org.pangrova.query.api.enums.QueryState", "org.pangrova.query.api.event.QueryCompletedEvent",
-                    "org.pangrova.connector.api.plugin.Connector", "io.opentelemetry.api.OpenTelemetry", "org.pangrova.query.event.QueryEventDispatcher", "org.pangrova.observability.noop.NoOpTracingProvider",
+                    "org.pangrova.connector.api.plugin.Connector", "io.opentelemetry.api.OpenTelemetry", "org.pangrova.query.event.QueryEventDispatcher",
                     "org.pangrova.worker.function.NativeFunctionCallbacks",
                     "org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap", "org.apache.arrow.vector.VectorSchemaRoot", "com.fasterxml.jackson.databind.ObjectMapper",
                     "org.apache.calcite.rel.type.RelDataType", "org.postgresql.Driver")) {
-                assertThatThrownBy(() -> loader.loadClass(excluded)).isInstanceOf(ClassNotFoundException.class);
+                assertThatThrownBy(() -> loader.loadClass(excluded))
+                        .as("isolated API classpath must exclude %s", excluded)
+                        .isInstanceOf(ClassNotFoundException.class);
             }
         }
     }

@@ -25,16 +25,16 @@ class PangrovaWorkerMainTest {
     void actualWorkerRoleClasspathExcludesCoordinatorOperationalPolicies() throws Exception {
         ClassLoader loader = PangrovaWorkerMain.class.getClassLoader();
         for (String absent : java.util.List.of(
-                "org.pangrova.operations.recovery.RecoveryPlaybook",
-                "org.pangrova.operations.diagnostics.JvmDiagnostics")) {
+                "org.pangrova.server.coordinator.recovery.RecoveryPlaybook",
+                "org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap")) {
             assertThatThrownBy(() -> Class.forName(absent, false, loader))
                     .as("Worker role must not carry Coordinator policy %s", absent)
                     .isInstanceOf(ClassNotFoundException.class);
         }
         String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        assertThat(classpath).isNotBlank().doesNotContain("pangrova-operations");
+        assertThat(classpath).isNotBlank().doesNotContain("pangrova-server-coordinator");
         assertThat(java.util.Collections.list(loader.getResources(
-                "META-INF/maven/org.pangrova/pangrova-operations/pom.properties"))).isEmpty();
+                "META-INF/maven/org.pangrova/pangrova-server-coordinator/pom.properties"))).isEmpty();
     }
 
     @Test

@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Capture time-bound guest resource evidence without choosing benchmark samples."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import subprocess
+import sys
+import time
+
+
+def read(path):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return None
+
+
+def cgroup_path():
+    content = read("/proc/self/cgroup")
+    if content is None:
+        return None
+    relative = next((line.removeprefix("0::/") for line in content.splitlines()
+                     if line.startswith("0::/")), None)
+    if relative is None or ".." in Path(relative).parts:
+        return None
+    return Path("/sys/fs/cgroup").joinpath(relative, "cpu.stat")
+
+
+def cpu_ticks(cpu):
+    stat = read("/proc/stat")
+    if stat is None:
+        return None
+    prefix = f"cpu{cpu} "
+    values = next((line.split()[1:] for line in stat.splitlines()
+                   if line.startswith(prefix)), ())
+    if len(values) < 8:
+        return None
+    try:
+        return [int(v) for v in values[:8]]
+    except ValueError:
+        return None
+
+
+def throttled(path):
+    if path is None:
+        return None
+    stat = read(path)
+    if stat is None:
+        return None
+    for line in stat.splitlines():
+        name, _, value = line.partition(" ")
+        if name == "throttled_usec":
+            return int(value) if value.isdecimal() else None
+    return None
+
+
+class Markers:
+    """JMH prints its unfinished iteration prompt when it begins."""
+    def __init__(self):
+        self.partial = b""
+        self.benchmark = None
+        self.params = None
+        self.stage = None
+
+    def consume(self, block):
+        rows = (self.partial + block).split(b"\n")
+        self.partial = rows.pop()[-8192:]
+        for row in rows:
+            value = row.strip().decode(errors="replace")
+            if value.startswith("# Benchmark: "):
+                self.benchmark = value.removeprefix("# Benchmark: ")
+                self.params = None
+            elif value.startswith("# Parameters: "):
+                self.params = value.removeprefix("# Parameters: ")
+        value = self.partial.strip()
+        if re.fullmatch(rb"# Warmup Iteration\s+\d+:", value):
+            self.stage = "warmup"
+        elif re.fullmatch(rb"Iteration\s+\d+:", value):
+            self.stage = "measurement"
+        else:
+            self.stage = None
+
+
+def capture(args, out):
+    selected = sorted(os.sched_getaffinity(0))
+    if args.cpu not in selected:
+        raise ValueError("selected measurement CPU is not allowed")
+    cgroup = cgroup_path()
+    state = Markers()
+    start = time.monotonic()
+    with args.jar.open("rb") as jar:
+        digest = hashlib.file_digest(jar, "sha256").hexdigest()
+    meta = {"schema": 1, "phase": args.phase, "expected_cpu": args.cpu,
+            "collector_affinity": selected, "jar_sha256": digest,
+            "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
+            "sampling_interval_seconds": 1}
+
+    def snapshot():
+        entry = {"time_ns": time.monotonic_ns(), "benchmark": state.benchmark,
+                 "params": state.params, "stage": state.stage,
+                 "cpu_ticks": cpu_ticks(args.cpu), "throttled_usec": throttled(cgroup)}
+        print(json.dumps({"sample": entry}), file=out, flush=True)
+        return entry
+
+    print(json.dumps({"metadata": meta}), file=out, flush=True)
+    samples = [snapshot()]
+    command = ["taskset", "--cpu-list", str(args.cpu), *args.command]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as child, selectors.DefaultSelector() as sel:
+        sel.register(child.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + 1
+        while sel.get_map():
+            for key, _ in sel.select(max(0, deadline - time.monotonic())):
+                block = os.read(key.fd, 65536)
+                if not block:
+                    sel.unregister(key.fileobj)
+                    continue
+                state.consume(block)
+                sys.stdout.buffer.write(block)
+                sys.stdout.buffer.flush()
+            if time.monotonic() >= deadline:
+                samples.append(snapshot())
+                deadline = time.monotonic() + 1
+        status = child.wait()
+    samples.append(snapshot())
+    availability = {k: sum(s[k] is not None for s in samples)
+                    for k in ("cpu_ticks", "throttled_usec")}
+    if status:
+        quality = "COMMAND_FAILED"
+    elif not all(value == len(samples) for value in availability.values()):
+        quality = "UNQUALIFIED_MISSING_RESOURCE_EVIDENCE"
+    else:
+        # Only evidence collection: a shared runner has no approved resource budget yet.
+        quality = "OBSERVED_NO_CALIBRATED_BUDGET"
+    print(json.dumps({"summary": {"status": status, "quality": quality,
+          "sample_count": len(samples), "available_samples": availability,
+          "elapsed_seconds": time.monotonic() - start}}), file=out, flush=True)
+    return status if status >= 0 else 128 - status
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--phase", required=True, choices=("phase1-base", "phase2-candidate",
+                   "phase3-candidate", "phase4-base"))
+    p.add_argument("--cpu", required=True, type=int)
+    p.add_argument("--jar", required=True, type=Path)
+    p.add_argument("--receipt", required=True, type=Path)
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    args = p.parse_args()
+    if args.command[:1] == ["--"]:
+        args.command.pop(0)
+    if args.command.count("-jar") != 1:
+        p.error("expected exactly one Java JAR argument")
+    argument = args.command.index("-jar") + 1
+    if argument >= len(args.command) or Path(args.command[argument]).resolve() != args.jar.resolve():
+        p.error("benchmark and evidence must refer to the same executable JAR")
+    try:
+        with args.receipt.open("x", encoding="utf-8") as out:
+            return capture(args, out)
+    except (OSError, ValueError) as err:
+        p.exit(2, f"JMH resource evidence: {err}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
