@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -98,8 +99,74 @@ final class IndependentMultiSourceMediaAssertion {
             processes.verifyInstalledMultiSourceMedia(manifest, root, rows);
             processes.restartQueryCoordinator();
             processes.verifyInstalledMultiSourceMedia(manifest, root, rows);
+            verifyPaged(processes, storage, stage, profile, definition, sources, grants, rows);
             storage.requireRetainedMediaTraffic();
         }
+    }
+
+    private static void verifyPaged(IndependentLocalProcesses processes, IndependentStageStorage storage,
+            org.pangrova.file.api.space.FileSpace stage, org.pangrova.file.api.profile.StorageProfileRevision profile,
+            com.fasterxml.jackson.databind.node.ObjectNode inline, List<String> sources, JdbcGrantStore grants,
+            String expectedRows) throws Exception {
+        var mapper = JsonMapperFactory.shared();
+        var name = "spec_catalog.default.paged_multi_external_media";
+        var path = "/v1/training-datasets/spec_catalog/default/paged_multi_external_media/versions/1";
+        var horizon = Instant.now().plus(Duration.ofMinutes(15));
+        var members = new java.util.ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
+        for (int i = 0; i < 9; i++) {
+            String id = "clip-%02d".formatted(i);
+            members.add(IndependentDerivedStageMediaE2ETest.retained(
+                    storage, stage, profile, horizon.plusSeconds(60), id, "original-" + id));
+        }
+        var first = pagedDeclaration(members.subList(0, 8), sources.get(0));
+        var second = pagedDeclaration(members.subList(8, 9), sources.get(1));
+        String a = DatasetMediaPageDeclaration.leafSha256(0, 8, first.canonicalWire());
+        String b = DatasetMediaPageDeclaration.leafSha256(1, 1, second.canonicalWire());
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, 9,
+                DatasetMediaPageDeclaration.combine(a, b));
+        var definition = inline.deepCopy();
+        definition.remove("external_media_sources");
+        definition.put("retention_until_epoch_ms", horizon.toEpochMilli());
+        definition.set("external_media", mapper.valueToTree(header));
+        processes.query("CREATE TRAINING DATASET " + name + " VERSION 1 AS '"
+                + definition.toString().replace("'", "''") + "'", FLIGHT);
+        String declarations = mapper.writeValueAsString(List.of(first.declaration(), second.declaration()));
+        processes.verifyInstalledPagedMultiSourceMedia("publish", mapper.writeValueAsString(header),
+                declarations, expectedRows);
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        String manifest = api.get(path).required("manifestSha256").asText();
+        String root = api.get(path + "/external-media?manifestSha256=" + manifest).required("mediaRootSha256").asText();
+        var third = sources.get(2).split("\\.");
+        var grant = grants.listGrantsForRoles(java.util.Set.of("spec_target_insert")).stream()
+                .filter(value -> value.privilege() == Privilege.SELECT && "TABLE".equals(value.objectType())
+                        && third[0].equals(value.catalog()) && third[1].equals(value.schema())
+                        && third[2].equals(value.table()))
+                .findFirst().orElseThrow();
+        assertThat(grants.revokeGrant(grant.id())).isTrue();
+        int deniedBefore = storage.retainedMediaRequests();
+        try {
+            org.awaitility.Awaitility.await("paged label-only source withdrawal becomes current")
+                    .atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                        assertThat(readerMetadata(processes, path, manifest).statusCode()).isEqualTo(403));
+            assertThat(storage.retainedMediaRequests()).isEqualTo(deniedBefore);
+        } finally {
+            grantSource(grants, sources.get(2));
+        }
+        org.awaitility.Awaitility.await("paged independent source grant is restored")
+                .atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                    assertThat(readerMetadata(processes, path, manifest).statusCode()).isEqualTo(200));
+        processes.verifyInstalledPagedMultiSourceMedia("read", manifest, root, expectedRows);
+        processes.restartQueryCoordinator();
+        processes.verifyInstalledPagedMultiSourceMedia("read", manifest, root, expectedRows);
+    }
+
+    private static DatasetMediaPageDeclaration.Page pagedDeclaration(
+            List<DatasetExternalMediaManifest.DeclaredMember> members, String source) {
+        int ordinal = members.size() == 8 ? 0 : 1;
+        var mapping = members.stream().collect(java.util.stream.Collectors.toMap(
+                DatasetExternalMediaManifest.DeclaredMember::memberId, ignored -> source));
+        return new DatasetMediaPageDeclaration.Page(ordinal,
+                new DatasetExternalMediaManifest.Declaration(members, Map.of(), mapping), List.of());
     }
 
     private static void grantSource(JdbcGrantStore grants, String source) {
@@ -110,9 +177,14 @@ final class IndependentMultiSourceMediaAssertion {
 
     private static java.net.http.HttpResponse<String> readerMetadata(
             IndependentLocalProcesses processes, String manifest) throws Exception {
+        return readerMetadata(processes, API, manifest);
+    }
+
+    private static java.net.http.HttpResponse<String> readerMetadata(
+            IndependentLocalProcesses processes, String path, String manifest) throws Exception {
         var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(
                 "http://127.0.0.1:" + processes.coordinatorPort()
-                        + API + "/external-media?manifestSha256=" + manifest))
+                        + path + "/external-media?manifestSha256=" + manifest))
                 .timeout(Duration.ofSeconds(30))
                 .header("Authorization", processes.insertedFixtureAuthentication().authorizationHeader())
                 .header("Accept", "application/json").GET().build();

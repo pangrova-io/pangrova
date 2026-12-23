@@ -1106,6 +1106,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "Original multi-source media SQL/Flight manifest=" + manifest, manifest, root, expectedRows);
     }
 
+    void verifyInstalledPagedMultiSourceMedia(String mode, String first, String second, String rows) throws Exception {
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python == null || python.isBlank()) throw new IllegalStateException("Installed Python wheel required");
+        verifyInstalledClient(Path.of(python), "paged_multi_source_media.py",
+                "Original paged multi-source media mode=" + mode, mode, first, second, rows);
+    }
+
     void verifyInstalledModelVector(String manifest, String mediaRoot, String witness) throws Exception {
         String python = System.getProperty("pangrova.e2e.dataset.python");
         if (python == null || python.isBlank()) throw new IllegalStateException("Installed Python wheel required");
