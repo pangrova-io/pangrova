@@ -141,7 +141,6 @@ class IntervalOperator final: public UnaryTemporal {
     }
     return std::make_shared<vx::RowVector>(pool(),type,vx::BufferPtr(nullptr),size,std::move(children));
   }
-  void close() override {pending_.reset();current_.reset();UnaryTemporal::close();}
  private:
   CanonicalObservationIntervals generator_;
   vx::RowVectorPtr current_;
@@ -207,7 +206,6 @@ class SweepOperator final: public UnaryTemporal {
     }
     return std::make_shared<vx::RowVector>(pool(),type,vx::BufferPtr(nullptr),size,std::move(children));
   }
-  void close() override {active_.reset();UnaryTemporal::close();}
  private:
   CanonicalIntervalSweep sweep_;
   vx::RowVectorPtr active_;uint64_t ordinal_{0};
