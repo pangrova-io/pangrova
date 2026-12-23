@@ -204,7 +204,8 @@ alongside each supported workflow.
 The following 14 architecture milestones are the parent roadmap. The 12
 protocol packages and 32 ecosystem tasks are assigned to those milestones,
 not additional parallel implementations. The existing eight multimodal groups,
-12 case recipes and production gates remain individually tracked. Stable
+11 mandatory industry case qualifications and 12 existing synthetic compatibility
+recipes remain separately tracked. Stable
 identifiers support issue and PR traceability. **Planned** means not yet
 implemented; **in progress** includes source changes, fixtures or draft PRs
 without final acceptance; **completed** requires the specified evidence.
@@ -382,7 +383,7 @@ Lance is the multimodal-native focus for Blob and retrieval workloads.
 | M24 data supply | Exact FILE/Blob windows, bounded streaming/deadline/retry, multipart thresholds/receipts and performance, source authorization and failure recovery, real full-size and deployed load benchmarks. |
 | M25 quality | Frozen membership, labels/split, actual slice hash and near-duplicate evidence, independent exact ANN recall/coverage, quality report thresholds, producer attestation distinct from authorized validation/model execution. |
 | M26 annotation/derivative/feedback | Original and derived owner, exact transform/source and approval versions, withdrawn ancestry denied through public SQL/Flight and FILE; managed Stage/Lance custody and intact original readability. |
-| Cases (C01–C12) | Each legal original source/explicit simulation is separately recorded, with provenance, exact byte/row/metadata validation, public consumption, recovery and negatives. |
+| Cases (11 required industry cases) | The original C08/C09 capabilities form one required real multi-sensor driving case. C09 is an optional compatibility identifier, not a second production requirement. Each lawful actual source, synthetic compatibility recipe and formal deployment run is separately recorded with provenance, exact byte/row/metadata validation, public consumption, recovery and negatives. |
 | M27 production | Genuine cross-host storage tiers, high-load concurrency, bounded consumption, long-running stability, fault injection, restart, upgrade/rollback and production handoff. |
 
 | Case | Detailed minimum contract |
@@ -394,9 +395,8 @@ Lance is the multimodal-native focus for Blob and retrieval workloads.
 | C05 video | Original version/codec timebase and clip PTS/frame oracle; truncated or misaligned range rejected. |
 | C06 LeRobot | Real episode, sensor/media/action and timestamps/sequence, exact schema, sample and split replay. |
 | C07 ROS2/MCAP | Lawful recorded or explicitly labeled simulated same-source RGB, depth and joints, topic/message/time/CRC proof and exact episode consumption. |
-| C08 KITTI | Lawful original camera/LiDAR frame, calibration, pose/timestamp/labels and stable split; exact synchronized read. |
-| C09 nuScenes | Lawful original tokens, calibration, ego pose/multi-sensor timestamps, membership and reproducible split. |
-| C10 MVTec AD | Lawful original defect image/category/mask, source and exact annotations, train/test leakage rejection. |
+| C08 multi-sensor driving (includes former C09 capabilities) | Lawfully authorized real, synchronized multi-camera/LiDAR samples, source sensor timestamps, calibration/extrinsics, ego pose, labels, membership and reproducible split; exact synchronized read and independently validated projection/coordinate transforms. KITTI and nuScenes remain optional format-compatibility targets, not required datasets. |
+| C10 industrial visual inspection | Lawfully authorized real normal and defect images paired with exact nonempty pixel mask/category, original source/split, shape and pixel integrity, and train/test leakage rejection. MVTec AD remains optional format compatibility; a lawful equivalent such as VisA may qualify. |
 | C11 EuroSAT | Two original Forest/River 13-band TIFFs; CRS and independent 16×16 spectral windows, wrong band/CRS/replacement/truncation rejected. |
 | C12 DICOM | Authorized anonymous/non-personal physical CT phantom, exact pixels/series/geometry, privacy and license admission. |
 
@@ -404,7 +404,12 @@ Synthetic corpus tests, lawful actual source cases, and formal deployment
 cases are distinct evidence tiers. A candidate PR does not establish a
 released feature. Track current qualification in the existing matrices and
 actual PR test results. Never use restricted or privacy-uncertain datasets
-or unrelated substitutes as completed original cases.
+or unrelated substitutes as completed cases. The mandatory industry-case
+set is C01–C08 and C10–C12 (11). C09 is retained as an optional
+compatibility identifier; none of the existing 12 synthetic case/offline
+regression selectors is removed. Additional sources qualify only after
+license/privacy admission and actual original-byte/semantic replay, not
+merely by changing the required case name.
 
 ### File transfer, Native performance and engineering
 

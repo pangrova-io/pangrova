@@ -372,7 +372,9 @@ audio, and install Pillow in the external application for image/text. For OCR us
 Pillow 10.1 or newer, Poppler and Tesseract with English language data.
 For video, install FFmpeg with its built-in MPEG-4 encoder. Install tifffile
 and NumPy for satellite, and pydicom 3 and NumPy for DICOM. The synthetic
-fixtures do not require or qualify MVTec AD, EuroSAT or clinical data.
+fixtures do not require or qualify MVTec AD, EuroSAT or clinical data. All
+12 existing synthetic recipes remain compatibility regressions; the real-source
+industry acceptance scope is 11 cases, as defined below.
 For `ros2-mcap`, use the external `mcap-ros2-support` package. The driving
 cases use Pillow and, for KITTI matrix projection, NumPy. They are generated
 locally and do not assert real-dataset licensing or data coverage. The LeRobot
@@ -645,9 +647,62 @@ review, not permission to expand actual data admission here.
 
 For an admitted phantom object, retain exact byte and pixel digests, source
 version/citation/license and technical image checks, then run the same FILE
-upload and two independent TLS restores. KITTI, nuScenes and MVTec AD original
-corpora require verifiable commercial-use permission or a lawfully supplied
-authorized original sample. Synthetic cases do not certify these corpora.
+upload and two independent TLS restores.
+
+### Required industry cases and source eligibility
+
+The mandatory industry set is 11 cases: seven existing independently qualified
+real-source cases (text/SFT, image/text, OCR, audio, video, LeRobot and EuroSAT),
+and four remaining cases (ROS 2/MCAP, multi-sensor driving, industrial visual
+inspection and nonhuman DICOM). This scope revision preserves all 12 synthetic
+compatibility recipes, including separate KITTI and nuScenes tests; it does not
+claim that twelve real cases or any full production deployment have qualified.
+At the scope revision, real-source evidence is 7/11 and formal production
+acceptance is 0/11. Track new evidence independently by case and exact revision.
+
+- Driving combines the former KITTI and nuScenes real-source requirements:
+  verify at least two calibrated cameras, LiDAR, source timestamps,
+  ego pose/calibration and labelled sample membership from one lawful real
+  recording; check projection/coordinate transforms and exclusions for
+  incompatible/behind-camera points, retain original drive-level split and
+  independently reopen bytes. An eligible candidate is the
+  [A2D2 publisher](https://a2d2-dataset.github.io/) and its
+  [registered per-file archive](https://registry.opendata.aws/aev-a2d2/):
+  six cameras and five LiDAR units, synchronized/registered, publisher-described
+  face/plate blurring, CC BY-ND 4.0. Use only exact original individual files,
+  reference the publisher CHECKSUMS.txt, keep derived validation private and
+  do not distribute adaptations under the repository's Apache license.
+  [PandaSet](https://github.com/scaleapi/pandaset-devkit) is another candidate
+  only after object provenance, data terms and privacy are confirmed.
+  [ZOD](https://zod.zenseact.com/) has a commercial-use BY-SA license and
+  publisher-described anonymization, but its access terms and the selected
+  recording must support every required sensor before it can qualify.
+- Visual inspection requires a real normal training image, a real defect test
+  image, and its original matched pixel mask. Preserve the original
+  [VisA publisher's](https://github.com/amazon-science/spot-diff) split and
+  unique object/sample paths. The source dataset is explicitly CC BY 4.0
+  in the [AWS registry](https://registry.opendata.aws/visa/). Verify source
+  archive identity, the image/mask association and shape, independent decoded
+  pixels, a nonempty anomaly mask and train/test separation; a missing test
+  mask or training exposure of the test pair is a failure. Select original
+  source members, do not infer mask annotations from pixels and do not
+  publish media or mask adaptations into the Apache-licensed repository.
+
+These are candidate sources, not acceptance evidence. For either case use
+the versioned FILE corpus example with an explicit source path/format manifest,
+one fresh isolated Stage prefix, upload once and restore in two independent
+processes to two previously nonexistent directories. Check the original
+source digest separately from the saved FILE report, then rerun the independent
+semantic validation on both restored copies. Keep licensing/attribution with
+the source and derived evidence. Source access and any privacy or license
+uncertainty block admission. Do not place source media, restricted material
+or personal identifiers in this repository or in logs.
+
+KITTI, nuScenes and MVTec AD remain optional format-compatibility datasets
+when individually authorized; their original corpora require verifiable
+commercial-use permission or a lawfully supplied authorized original
+sample. Synthetic case results cannot certify these corpora or the revised
+real-industry case. The logical production gate remains independent.
 
 ### Opt-in: reopen real SO-101 episode boundaries offline
 

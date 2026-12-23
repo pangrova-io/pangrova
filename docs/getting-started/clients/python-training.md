@@ -743,7 +743,7 @@ commands separately when available. With a projected lidar image, zero depth
 means no return. Select the nearest measured pixel to the principal point
 before deriving the four-component RGB and depth feature.
 
-For example, the [KITTI raw data](https://www.cvlibs.net/datasets/kitti/raw_data.php)
+For optional format compatibility, the [KITTI raw data](https://www.cvlibs.net/datasets/kitti/raw_data.php)
 sequence `2011_09_26_drive_0005_sync` pairs rectified `image_02` frames with
 Velodyne returns, OXTS measurements and tracklet labels. Use the calibration
 for the recording date. Transform forward points to rectified camera
@@ -753,7 +753,11 @@ out-of-frame and unrepresentable returns. Keep the original sensor timestamps
 at nanosecond precision and the time zone used for conversion. Record OXTS
 forward velocity and angular velocity about the up axis as the measured
 motion. Associate each frame with the set of active tracklet classes.
-Obtain the data directly from KITTI under its terms.
+Obtain the data directly from KITTI only with authorization for the intended
+use. KITTI is not a mandatory production training-data source; the
+[required multi-sensor driving case](multimodal-pilot.md#required-industry-cases-and-source-eligibility)
+can use a lawfully authorized real equivalent with the same sensor, time,
+calibration, pose, projection and split guarantees.
 
 Create an empty Lance table with `frame_id BIGINT, embedding VECTOR(4)`
 dedicated to this Dataset version. Use a unique frame ID across all cameras.
