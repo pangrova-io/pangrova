@@ -174,6 +174,16 @@ final class QueryBootstrap {
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+    private org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment
+            generatedValuesRead;
+
+    void configureGeneratedValuesRead(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment installed) {
+        if (generatedValuesRead != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Generated value reader already installed");
+        }
+        generatedValuesRead = java.util.Objects.requireNonNull(installed);
+    }
     private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
 
     void configureGeneratedValuesOutput(CoordinatorGeneratedValuesOutputDeployment installed) {
@@ -894,6 +904,7 @@ final class QueryBootstrap {
         if (generatedValuesOutput != null) {
             artifactBuildDispatcher.installGeneratedValuesWorker(generatedValuesOutput.enrollment());
         }
+        if (generatedValuesRead != null) artifactBuildDispatcher.installGeneratedValuesReader(generatedValuesRead);
         artifactPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
             try {
                 artifactBuildDispatcher.pollOnce();

@@ -62,6 +62,7 @@ public final class PangrovaWorkerMain {
             var nativeIndexWrite = WorkerNativeIndexOutputDeployment.load(args, config.workerId());
             var generatedValuesWrite = WorkerGeneratedValuesOutputDeployment.load(args, config.workerId());
             var nativeIndexRead = WorkerNativeIndexReadDeployment.load(args, config.workerId());
+            var generatedValuesRead = WorkerGeneratedValuesReadDeployment.load(args, config.workerId());
             var generatedInputWitness = WorkerGeneratedInputWitnessDeployment.load(args, config.workerId());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
@@ -111,6 +112,7 @@ public final class PangrovaWorkerMain {
                 nativeIndexWrite.ifPresent(bootstrap::installQualifiedNativeIndexWrite);
                 generatedValuesWrite.ifPresent(bootstrap::installQualifiedGeneratedValuesWrite);
                 nativeIndexRead.ifPresent(bootstrap::installQualifiedNativeIndexRead);
+                generatedValuesRead.ifPresent(bootstrap::installQualifiedGeneratedValuesRead);
                 generatedInputWitness.ifPresent(bootstrap::installQualifiedGeneratedInputWitness);
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();

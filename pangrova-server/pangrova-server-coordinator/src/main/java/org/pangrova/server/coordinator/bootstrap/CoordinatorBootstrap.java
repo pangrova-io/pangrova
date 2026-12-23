@@ -147,6 +147,7 @@ public final class CoordinatorBootstrap {
     private CoordinatorRetainedStageFileDeployment retainedStageFileRead;
     private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+    private CoordinatorGeneratedValuesReadDeployment generatedValuesRead;
     private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
     private HttpBootstrap http;
     private HighAvailabilityBootstrap ha;
@@ -351,6 +352,8 @@ public final class CoordinatorBootstrap {
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
         var generatedOutput = snapshotGeneratedValuesOutput();
         if (generatedOutput != null) query.configureGeneratedValuesOutput(generatedOutput);
+        var generatedRead = snapshotGeneratedValuesRead();
+        if (generatedRead != null) query.configureGeneratedValuesRead(generatedRead.enrollment());
         query.start(processStore == null ? null : processStore.identity());
         var witnessRole = snapshotGeneratedInputWitnessRole();
         if (witnessRole != null) query.installGeneratedInputWitness(witnessRole);
@@ -1378,6 +1381,10 @@ public final class CoordinatorBootstrap {
                 acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
+    private synchronized CoordinatorGeneratedValuesReadDeployment snapshotGeneratedValuesRead() {
+        return generatedValuesRead;
+    }
+
     private synchronized CoordinatorGeneratedValuesOutputDeployment snapshotGeneratedValuesOutput() {
         return generatedValuesOutput;
     }
@@ -1404,6 +1411,18 @@ public final class CoordinatorBootstrap {
         }
         config.requireAuthenticatedTenancy();
         nativeIndexOutput = java.util.Objects.requireNonNull(installed);
+    }
+
+    /** Independent generated ordinary reader for both original query and durable artifact dispatch. */
+    synchronized void configureGeneratedValuesRead(CoordinatorGeneratedValuesReadDeployment installed) {
+        if (generatedValuesRead != null || !lifecycle.canConfigureStartup() || !config.role().isQuery()
+                || !config.metadataEnabled() || !config.tenantEnabled() || config.shuffleTlsConfig() == null) {
+            throw new IllegalArgumentException("Generated values read requires authenticated query startup");
+        }
+        config.requireAuthenticatedTenancy();
+        var candidate = java.util.Objects.requireNonNull(installed);
+        nativeReadReceiptPorts.bindPrivateGeneratedValuesRead(candidate.enrollment());
+        generatedValuesRead = candidate;
     }
 
     /** Bind exact Native index serving before the scheduler can admit live work. */

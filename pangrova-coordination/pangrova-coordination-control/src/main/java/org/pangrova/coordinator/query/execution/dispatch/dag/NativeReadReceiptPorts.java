@@ -109,6 +109,19 @@ public final class NativeReadReceiptPorts {
     }
 
     private volatile NativeIndexPlacement nativeIndexRead;
+    private final org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement generatedReads =
+            new org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement();
+
+    /** Same ordinary placement port, independently signed generated overlay readers only. */
+    public void bindPrivateGeneratedValuesRead(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment enrollment) {
+        generatedReads.install(enrollment);
+    }
+
+    boolean supportsGeneratedValuesRead(String tenant,
+            java.util.List<org.pangrova.protocol.v2.OperatorBinding> bindings, WorkerInfo worker) {
+        return generatedReads.matches(tenant, bindings, worker);
+    }
 
     public synchronized void bindPrivateNativeIndexRead(NativeIndexPlacement placement) {
         if (nativeIndexRead != null) throw new IllegalStateException("Native index read placement already installed");

@@ -96,6 +96,12 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         sourceReads.installGeneratedValuesWorker(enrollment);
     }
 
+    /** Enroll the independent generated read Worker in the existing candidate and lease path. */
+    public void installGeneratedValuesReader(
+            org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment enrollment) {
+        sourceReads.installGeneratedValuesReader(enrollment);
+    }
+
     /** Runtime collaborators for durable artifact dispatch. */
     public record Dependencies(
             GenerationJobStore store,

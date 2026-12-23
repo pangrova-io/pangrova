@@ -164,6 +164,15 @@ public final class WorkerTaskBootstrap {
             ordinaryFileOwner.installNativeIndexWrite(new org.pangrova.worker.catalog.NativeIndexWriteQualification(
                     tm.currentAdmissionOwner(), enrollment.originalOutput()));
         });
+        refs.generatedValuesRead().ifPresent(enrollment -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered generated values reader");
+            }
+            enrollment.requireRegistered(config.workerId(), refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installGeneratedValuesRead(
+                    new org.pangrova.worker.catalog.NativeGeneratedValuesReadQualification(
+                            tm.currentAdmissionOwner(), enrollment.originalRead()));
+        });
         refs.nativeIndexRead().ifPresent(enrollment -> {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No original registered Native index read owner");

@@ -104,6 +104,8 @@ public final class PangrovaCoordinatorMain {
             CoordinatorNativeIndexOutputDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureNativeIndexOutput);
+            CoordinatorGeneratedValuesReadDeployment.load(args, coordinatorArtifact)
+                    .ifPresent(bootstrap::configureGeneratedValuesRead);
             CoordinatorNativeIndexReadDeployment.load(args,
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureNativeIndexRead);

@@ -48,6 +48,11 @@ public final class NativeGeneratedValuesReadQualification {
     /** Append the independent role after the source owner; credential routes cannot be shared. */
     public TaskRequest appendTo(TaskRequest original, TaskRequest prepared) {
         requireCurrent(original);
+        var withoutLocal = prepared.toBuilder().clearWorkerLocalStorageBindings().clearWorkerLocalCopyInput()
+                .clearWorkerLocalRetainedFile().clearWorkerLocalGeneratedInputWitnessRead().build();
+        if (!withoutLocal.equals(original)) {
+            throw new SecurityException("Generated read cannot append to a different original task");
+        }
         var bindings = new LinkedHashMap<CatalogExecutionBinding, ObjectStoreExecutionBinding>();
         for (var operator : original.getOperatorBindingsList()) {
             if (operator.getArtifactsList().stream().noneMatch(ArtifactBinding::hasOriginalGeneratedValuesStorage)) {

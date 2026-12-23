@@ -190,6 +190,37 @@ class WorkerCapabilityMatcherTest {
         assertThat(WorkerCapabilityMatcher.supports(worker.capabilityInventory(), List.of(compatible))).isTrue();
     }
 
+    @Test
+    void generatedBackgroundPlacementNeedsAdvertisedExactCapabilityAndActualPinnedPartitionCapacity() {
+        var format = BuiltInCapabilityCatalog.generatedValuesArtifactFormat();
+        var required = BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef();
+        var descriptor = capability("fixture", format).toBuilder()
+                .setRef(required.toBuilder().setImplementationBuildId("fixture")).build();
+        var inventory = CapabilityInventory.newBuilder().addCapabilities(descriptor)
+                .setImmutableArtifactCacheCapacityBytes(150).build();
+        var artifact = org.pangrova.protocol.v2.ArtifactBinding.newBuilder().setFormat(format);
+        var template = OperatorBinding.newBuilder().setPlanNodeId("overlay").setCapability(required)
+                .addArtifacts(artifact).build();
+        assertThat(WorkerCapabilityMatcher.supports(inventory, List.of(template))).isTrue();
+        var first = org.pangrova.protocol.v2.ArtifactObject.newBuilder().setOpaqueUri("file:///tmp/values")
+                .setSizeBytes(100).build();
+        var second = first.toBuilder().setOpaqueUri("file:///tmp/positions").setSizeBytes(100).build();
+        var materialized = template.toBuilder().setArtifacts(0, artifact.addSplitObjects(first).addSplitObjects(second))
+                .build();
+        assertThat(WorkerCapabilityMatcher.supports(inventory, List.of(materialized))).isFalse();
+        var exact = inventory.toBuilder().setImmutableArtifactCacheCapacityBytes(200).build();
+        assertThat(WorkerCapabilityMatcher.supports(exact, List.of(materialized))).isTrue();
+        assertThat(WorkerCapabilityMatcher.supports(exact, List.of(materialized,
+                materialized.toBuilder().setPlanNodeId("same-cache-object").build()))).isTrue();
+        var another = materialized.toBuilder().setArtifacts(0, artifact.clearSplitObjects()
+                .addSplitObjects(first.toBuilder().setOpaqueUri("file:///tmp/other-values"))).build();
+        assertThat(WorkerCapabilityMatcher.supports(exact, List.of(materialized, another))).isFalse();
+        var old = exact.toBuilder().clearCapabilities().addCapabilities(descriptor.toBuilder()
+                .setRef(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef().toBuilder()
+                        .setImplementationBuildId("fixture"))).build();
+        assertThat(WorkerCapabilityMatcher.supports(old, List.of(template))).isFalse();
+    }
+
     private static CapabilityDescriptor capability(
             String buildId, ArtifactFormatRef format) {
         return CapabilityDescriptor.newBuilder()

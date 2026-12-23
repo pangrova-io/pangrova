@@ -699,16 +699,19 @@ final class LeafStageDispatcher {
 
     private Optional<java.util.function.Predicate<WorkerInfo>> nativeIndexPlacement(
             LeafDispatch input, List<OperatorBinding> bindings) {
-        if (bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
-                .noneMatch(org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage)) {
-            return Optional.empty();
-        }
+        boolean index = bindings.stream().flatMap(binding -> binding.getArtifactsList().stream())
+                .anyMatch(org.pangrova.protocol.v2.ArtifactBinding::hasOriginalIndexStorage);
+        boolean generated = bindings.stream().anyMatch(
+                org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement::requiresRole);
+        if (!index && !generated) return Optional.empty();
         if (input.writeConfig() != null || input.indexReadWorker().isPresent()
                 || input.synchronousInsert().isPresent()) {
-            throw new IllegalArgumentException("Native index retrieval cannot borrow another task's placement");
+            throw new IllegalArgumentException("Versioned artifact retrieval cannot borrow another task's placement");
         }
         return Optional.of(worker ->
-                retainedReadPlacement.supportsNativeIndexRead(input.session().tenantId(), bindings, worker));
+                (!index || retainedReadPlacement.supportsNativeIndexRead(input.session().tenantId(), bindings, worker))
+                && (!generated || retainedReadPlacement.supportsGeneratedValuesRead(
+                        input.session().tenantId(), bindings, worker)));
     }
 
     private Optional<java.util.function.Predicate<WorkerInfo>> originalOssReplacement(LeafDispatch input) {

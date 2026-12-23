@@ -177,6 +177,13 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, Optional.empty(), Set.of(role)).get(role);
     }
 
+    /** Verify the independent ordinary generated-value reader against the actual packaged role artifacts. */
+    public static VerifiedRole verifiedGeneratedValuesRead(Path key, Path manifest, Path coordinator,
+            Optional<Path> runningWorker) throws IOException, GeneralSecurityException {
+        var role = TrustedReleaseRole.GENERATED_VALUES_VERSIONED_READ;
+        return verify(key, manifest, coordinator, runningWorker, Set.of(role)).get(role);
+    }
+
     /** Verify the independent generated-value writer against both packaged role artifacts. */
     public static VerifiedRole verifiedGeneratedValuesOutput(Path key, Path manifest, Path coordinator,
             Optional<Path> runningWorker) throws IOException, GeneralSecurityException {

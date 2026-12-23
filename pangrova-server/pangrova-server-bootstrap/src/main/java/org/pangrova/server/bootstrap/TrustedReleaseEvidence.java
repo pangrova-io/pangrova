@@ -101,6 +101,7 @@ public final class TrustedReleaseEvidence {
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
                 case NATIVE_INDEX_VERSIONED_OUTPUT, NATIVE_INDEX_VERSIONED_READ, NATIVE_INDEX_EXACT_RETIREMENT,
                         GENERATED_INPUT_WITNESS_LOCAL_READ, GENERATED_VALUES_VERSIONED_OUTPUT,
+                        GENERATED_VALUES_VERSIONED_READ,
                         OFFICIAL_INDEX_RETAINED_CREATE_PAIR, OFFICIAL_SCALAR_INDEX_BUILD,
                         OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_SCALAR_INDEX_SELECTED_READ -> 1;
                 case PAIMON_OSS_LOGICAL_READ, PAIMON_SNAPSHOT_HISTORY, PAIMON_ORIGINAL_SDK_WRITE,
@@ -131,6 +132,10 @@ public final class TrustedReleaseEvidence {
             if (role == TrustedReleaseRole.OFFICIAL_INDEX_RETAINED_CREATE_PAIR
                     && cohorts.stream().anyMatch(cohort -> !OfficialIndexJointRelease.validCohort(cohort))) {
                 throw new IllegalArgumentException("Expected the exact joint retained official CREATE cohort");
+            }
+            if (role == TrustedReleaseRole.GENERATED_VALUES_VERSIONED_READ && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("GENERATED_VALUES:VERSIONED_READ_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Generated values read requires independent exact storage proof");
             }
             if (role == TrustedReleaseRole.GENERATED_VALUES_VERSIONED_OUTPUT && cohorts.stream()
                     .anyMatch(cohort -> !cohort.matches("GENERATED_VALUES:VERSIONED_OUTPUT_V1:[0-9a-f]{64}"))) {
@@ -406,6 +411,16 @@ public final class TrustedReleaseEvidence {
             String scope = acceptance.cohorts().iterator().next().substring("FILE:FROZEN_NATIVE_CHILD_V1:".length());
             requireDigest(scope);
             return scope;
+        }
+
+        /** Independent ordinary generated-value reader; does not authorize its writer or private input proof. */
+        public void requireGeneratedValuesRead(String configurationSha256) {
+            requireDigest(configurationSha256);
+            if (acceptance.role() != TrustedReleaseRole.GENERATED_VALUES_VERSIONED_READ
+                    || !acceptance.cohorts().equals(Set.of(
+                            "GENERATED_VALUES:VERSIONED_READ_V1:" + configurationSha256))) {
+                throw new IllegalArgumentException("Generated values read lacks independent storage qualification");
+            }
         }
 
         /** Only an independent versioned generated-value writer can authorize this frozen storage configuration. */

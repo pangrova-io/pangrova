@@ -285,6 +285,18 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Independent original generated reader role; no index or write authorization. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedGeneratedValuesRead(WorkerComponentRefs.GeneratedValuesReadEnrollment enrollment) {
+        lifecycle.beginConfiguration();
+        try {
+            requireNativeIndexHost();
+            refs.installGeneratedValuesRead(enrollment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Separate trusted read enrollment; it does not accept a writer's release evidence. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedNativeIndexRead(WorkerComponentRefs.NativeIndexReadEnrollment enrollment) {

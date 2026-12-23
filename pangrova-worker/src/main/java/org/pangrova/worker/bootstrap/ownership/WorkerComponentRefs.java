@@ -402,6 +402,33 @@ public final class WorkerComponentRefs {
         }
     }
 
+    private java.util.Optional<GeneratedValuesReadEnrollment> generatedValuesRead = java.util.Optional.empty();
+
+    public java.util.Optional<GeneratedValuesReadEnrollment> generatedValuesRead() {
+        return generatedValuesRead;
+    }
+
+    /** Only verified independent reader enrollment can install this role before admission. */
+    public void installGeneratedValuesRead(GeneratedValuesReadEnrollment enrollment) {
+        if (generatedValuesRead.isPresent()) {
+            throw new IllegalStateException("Generated values reader already configured");
+        }
+        generatedValuesRead = java.util.Optional.of(enrollment);
+    }
+
+    public record GeneratedValuesReadEnrollment(String workerId, String inventorySha256,
+            org.pangrova.worker.catalog.NativeGeneratedValuesReadQualification.OriginalReadResolver originalRead) {
+        public GeneratedValuesReadEnrollment {
+            if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing Worker identity");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(inventorySha256, "registered Native inventory");
+            java.util.Objects.requireNonNull(originalRead);
+        }
+
+        public void requireRegistered(String process, String encoded) {
+            requireRegisteredArtifactRole(workerId, inventorySha256, process, encoded);
+        }
+    }
+
     private java.util.Optional<NativeIndexWriteEnrollment> nativeIndexWrite = java.util.Optional.empty();
 
     public java.util.Optional<NativeIndexWriteEnrollment> nativeIndexWrite() {
