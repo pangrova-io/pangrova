@@ -1,5 +1,6 @@
 """Read the original authorized Dataset bytes through Daft's public source API."""
 from contextlib import aclosing
+from dataclasses import replace
 from importlib.metadata import version
 
 import pyarrow as pa
@@ -9,6 +10,7 @@ from pangrova.integrations._input import InputSelection, InputShard, WorkerClien
 from pangrova.integrations._reader import open_shard_batches
 
 from ._bridge import pull_batches
+from ._projection import projected_columns, require_supported_pushdowns
 
 _DAFT_VERSION = "0.7.26"
 
@@ -37,7 +39,7 @@ def _schema(expected):
 
 
 class DatasetTask(DataSourceTask):
-    def __init__(self, factory, shard, arrow_schema):
+    def __init__(self, factory, shard, arrow_schema, output_schema=None):
         if not isinstance(factory, WorkerClientFactory) or not isinstance(shard, InputShard):
             raise ValueError("Worker-local factory and exact logical shard required")
         if tuple(arrow_schema.names) != shard.selection.projection:
@@ -46,17 +48,30 @@ class DatasetTask(DataSourceTask):
         self._factory = factory
         self._shard = shard
         self._arrow_schema = arrow_schema
+        self._output_schema = arrow_schema if output_schema is None else output_schema
+        if tuple(self._output_schema.names) != projected_columns(
+                tuple(arrow_schema.names), self._output_schema.names):
+            raise ValueError("Output projection does not follow the source schema order")
+        expected_output = pa.schema([arrow_schema.field(n) for n in self._output_schema.names],
+                                    metadata=arrow_schema.metadata)
+        if not self._output_schema.equals(expected_output, check_metadata=True):
+            raise ValueError("Projected Arrow schema differs from the original fields")
 
     @property
     def schema(self):
-        return _schema(self._arrow_schema)
+        return _schema(self._output_schema)
 
     async def read(self):
         # Validate before opening source; worker independently validates version.
         self.schema
         async with aclosing(pull_batches(lambda: open_shard_batches(self._factory, self._shard))) as reader:
             async for _, _, batch in reader:
-                yield _convert(batch, self._arrow_schema)
+                if not isinstance(batch, pa.RecordBatch) or not batch.schema.equals(
+                        self._arrow_schema, check_metadata=True):
+                    raise ValueError("Arrow input differs from the exact authorized schema")
+                if self._output_schema != self._arrow_schema:
+                    batch = batch.select(self._output_schema.names)
+                yield _convert(batch, self._output_schema)
 
 
 class DatasetSource(DataSource):
@@ -86,17 +101,24 @@ class DatasetSource(DataSource):
         return _schema(self._arrow_schema)
 
     async def get_tasks(self, pushdowns):
-        # Stable pinned Daft Pushdowns fields. Do not silently drop a filter,
-        # limit or projection if the optimizer expects us to materialize it.
-        if any(getattr(pushdowns, key) is not None for key in
-               ("filters", "partition_filters", "limit", "aggregation")):
-            raise NotImplementedError("Dataset predicate/limit/aggregate pushdown not qualified")
-        if pushdowns.columns is not None and tuple(pushdowns.columns) != self._selection.projection:
-            raise NotImplementedError("Dataset projection pushdown not qualified")
+        require_supported_pushdowns(pushdowns)
+        columns = projected_columns(self._selection.projection, pushdowns.columns)
+        output = pa.schema([self._arrow_schema.field(n) for n in columns],
+                           metadata=self._arrow_schema.metadata)
+        _schema(output)
+        selection = self._selection
+        input_schema = self._arrow_schema
+        if selection.mode == "MATERIALIZED" and columns != selection.projection:
+            # The original core range request supports an explicitly legal
+            # subset. New selection digest binds projection; ordinals unchanged.
+            selection = replace(selection, projection=columns)
+            input_schema = output
+        # A SNAPSHOT must still request the original authorized projection.
+        # The task projects locally from the verified Arrow batch.
         for index in range(self._partitions):
-            shard = self._selection.shard(index, self._partitions)
+            shard = selection.shard(index, self._partitions)
             if shard is not None:
-                yield DatasetTask(self._factory, shard, self._arrow_schema)
+                yield DatasetTask(self._factory, shard, input_schema, output)
 
 
 def read_dataset(selection, factory, arrow_schema, *, partitions=1):
