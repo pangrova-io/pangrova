@@ -1263,6 +1263,66 @@ silently creating a new Dataset to hide the unresolved action.
 The local driver tests verify SDK calls and negative cases, not a deployed
 Iceberg/Native/Flight installation.
 
+## Qualify the same real case through retained Dataset media
+
+The preceding index example deliberately creates a descriptor-only ordered
+MATERIALIZED Dataset. When the original industry-case objects must remain
+replayable under the Dataset's protection, use the independently qualified
+retained **SNAPSHOT** path rather than reopening their current FILE locations.
+
+This opt-in command requires a separately deployed qualified Coordinator and
+Workers, an exact committed Iceberg descriptor snapshot from the existing
+`multimodal_publish_index.py index` command, the original case FILE receipt, and
+an independently supplied authorized Stage/profile declaration. The declaration
+is a JSON list of the original external-media member objects documented in the
+[Dataset retention contract](../../architecture/training-dataset-read-adr.md#large-original-external-media-declarations).
+Use each existing report-relative sample ID as its `memberId` (at most 128 UTF-8
+bytes); the original Stage path, immutable S3 version, whole-object digest,
+length, Stage/profile revisions and scope must match. This tool never infers
+internal revisions or provider scope from a public FILE receipt. Use the same
+optional caption map as the earlier index. Do not use an unversioned or
+unretained provider object to fabricate a declaration.
+
+```bash
+python examples/python/multimodal_retained_case.py publish \
+  --table lake.media.case_index --stage lake.media.landing \
+  --prefix "$PREFIX" --report "$CASE-report.json" \
+  --declarations "$CASE-original-members.json" \
+  --dataset lake.media.retained_case --snapshot "$ICEBERG_SNAPSHOT" \
+  --version 1 --retention-until-epoch-ms "$RETAIN_UNTIL" \
+  --publication "$CASE-retained.json"
+```
+
+The original owner verifies each bounded declaration page, seals the complete
+root and protects the exact source snapshot. The driver then verifies unordered
+Flight descriptors against the independent FILE report (no omitted or repeated
+rows) and streams every original media member through its own protected
+Dataset window API, with at most 64 KiB per read and an independent whole-object
+SHA-256 comparison. It does not return source locators, fabricate a proof or
+request unversioned current-object bytes. The default total verification budget
+is 64 MiB; explicitly set `--max-media-bytes` if needed, up to 512 MiB.
+
+In a separate process, run the exact same command with `replay` instead of
+`publish`. It must match the saved immutable declaration, snapshot manifest,
+media root, row count and byte count. If the publication or response was
+interrupted before recording a successful receipt, inspect the original Dataset
+version, then use the same arguments with `resume` and the original version
+number. Only an original DEFINED version may replay exact declaration pages;
+PUBLISHING or PUBLISHED versions use the same original SDK publication
+progress. A failed, retired or different version is explicitly rejected. No
+replacement Dataset or automatic fallback is created.
+
+This is a common retained-source qualification path for the 11 approved
+industry cases. Separately run each source-specific independent decoder and
+verify the original publisher license before publication; the driver does not
+certify those facts. Record the deployed exact revision, source/decoder result
+and both independent receipts. Local contract tests verify paged requests,
+snapshot Flight result shape and media-window integrity; they do not demonstrate
+a cloud deployment, cancellation/withdrawal, production-scale capacity or all
+11 real source acquisitions. Retire the Dataset using the existing lifecycle
+only after its retention and independent consumers permit it; the tool does
+not delete the caller's objects.
+
 ## Measure verified FILE range delivery
 
 Use a privately prepared JSON list of approved intervals. Each item contains
