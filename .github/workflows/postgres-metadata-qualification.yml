@@ -1,0 +1,51 @@
+name: Independent PostgreSQL metadata qualification
+
+on:
+  pull_request:
+    paths:
+      - 'pangrova-metastore/**'
+      - 'pangrova-metadata/**'
+      - 'pangrova-ai/**'
+      - 'pangrova-testing/pangrova-testing-kit/**'
+      - 'pangrova-security/**'
+      - 'pangrova-protocol/**'
+      - '**/pom.xml'
+      - '.github/workflows/postgres-metadata-qualification.yml'
+      - '.pangrova/scripts/qualify-postgres-metadata.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postgres-metadata-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  postgres-metadata:
+    name: PostgreSQL 16.16 metadata and original authority
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+      - name: Run original independent metadata tests
+        run: python3 .pangrova/scripts/qualify-postgres-metadata.py "${{ github.event.pull_request.head.sha }}"
+      - name: Retain exact selected JUnit results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: postgres-metadata-qualification
+          path: |
+            pangrova-metastore/pangrova-metastore-ai-postgresql/target/surefire-reports/TEST-*.xml
+            pangrova-metadata/pangrova-metadata-catalog/target/surefire-reports/TEST-*.xml
+          if-no-files-found: error
+          retention-days: 3
