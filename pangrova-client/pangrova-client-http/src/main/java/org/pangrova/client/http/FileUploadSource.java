@@ -7,12 +7,15 @@ import org.pangrova.common.crypto.Sha256Digests;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.net.http.HttpRequest;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -22,6 +25,7 @@ import java.util.function.Consumer;
 /** One owned, exact-length source; a publisher cannot reopen it for another mutation attempt. */
 final class FileUploadSource implements AutoCloseable {
     static final long MAX_SINGLE_PUT_BYTES = 5L * 1024 * 1024 * 1024;
+    private static final int MAX_WIRE_CHUNK_BYTES = 64 * 1024;
     private final SeekableByteChannel source;
     private final long totalSize;
     private final long start;
@@ -66,10 +70,11 @@ final class FileUploadSource implements AutoCloseable {
     HttpRequest.BodyPublisher publisher() {
         if (!lifetime.isOpen()) throw new IllegalStateException("FILE upload source is closed");
         if (size == 0) return HttpRequest.BodyPublishers.noBody();
-        var body = HttpRequest.BodyPublishers.ofInputStream(() -> {
-            // A null supplier result is the JDK publisher's documented inability to reopen a source.
-            if (!subscribed.compareAndSet(false, true) || !lifetime.isOpen()) return null;
-            return new ExactInput();
+        var body = HttpRequest.BodyPublishers.ofByteArrays(() -> {
+            if (!subscribed.compareAndSet(false, true) || !lifetime.isOpen()) {
+                throw new IllegalStateException("FILE upload cannot reopen an exact source");
+            }
+            return new UploadChunkIterator();
         });
         return HttpRequest.BodyPublishers.fromPublisher(body, size);
     }
@@ -131,6 +136,31 @@ final class FileUploadSource implements AutoCloseable {
             release.accept(this);
         } finally {
             closing.set(false);
+        }
+    }
+
+    /** Generates chunks on demand; a chunk remains owned by the publisher once returned. */
+    private final class UploadChunkIterator implements Iterator<byte[]> {
+        private final ExactInput input = new ExactInput();
+
+        @Override
+        public boolean hasNext() {
+            return remaining.get() != 0;
+        }
+
+        @Override
+        public byte[] next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            int length = (int) Math.min(remaining.get(), Math.min(chunkBytes, MAX_WIRE_CHUNK_BYTES));
+            var bytes = new byte[length];
+            try {
+                if (input.readNBytes(bytes, 0, length) != length) {
+                    throw new IOException("FILE upload source terminated early");
+                }
+            } catch (IOException failed) {
+                throw new UncheckedIOException(failed);
+            }
+            return bytes;
         }
     }
 
