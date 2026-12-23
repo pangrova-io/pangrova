@@ -357,6 +357,29 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void typedMaterializedQualificationNeverBorrowsOrdinaryEvidenceOrAnotherInventory() {
+        String artifact = "1".repeat(64);
+        var formats = Set.of(Set.of(org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG));
+        var typed = new DatasetPhysicalServingPolicy.Qualification(artifact, "2".repeat(64), "3".repeat(64), formats);
+        var old = new DatasetPhysicalServingPolicy.Qualification(artifact, "4".repeat(64), "5".repeat(64), formats);
+        var one = List.of(new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "ICEBERG", "7"));
+        var absent = DatasetPhysicalServingPolicy.unavailable().withQualifiedSingletonTerminalExport(artifact, old);
+        assertThat(absent.typedMaterializedEnabled()).isFalse();
+        assertThat(absent.typedMaterializedInventory(one)).isEmpty();
+        var policy = absent.withQualifiedTypedMaterialized(artifact, typed);
+        assertThat(policy.typedMaterializedInventory(one)).contains(typed.nativeInventorySha256());
+        assertThat(policy.terminalExportInventory(one)).contains(old.nativeInventorySha256());
+        assertThat(policy.publicMaterializedInventory(one)).isEmpty();
+        assertThat(policy.typedMaterializedInventory(List.of(one.get(0), one.get(0)))).isEmpty();
+        assertThat(policy.typedMaterializedInventory(List.of(
+                new TrainingDatasetStatementService.SourceVersion("lake.db.docs", "LANCE", "7")))).isEmpty();
+        assertThatThrownBy(() -> absent.withQualifiedTypedMaterialized(artifact, old))
+                .hasMessageContaining("independent release");
+        assertThatThrownBy(() -> absent.withQualifiedTypedMaterialized("6".repeat(64), typed))
+                .hasMessageContaining("same-release");
+    }
+
+    @Test
     void publicMaterializedReleaseUsesIndependentComputeTerminalAndReadEvidence() {
         var sources = List.of(new TrainingDatasetStatementService.SourceVersion("lake.raw.events", "PAIMON", "4"),
                 new TrainingDatasetStatementService.SourceVersion("media.raw.events", "LANCE", "7"));

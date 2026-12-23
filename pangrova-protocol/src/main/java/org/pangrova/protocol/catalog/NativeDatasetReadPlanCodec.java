@@ -211,6 +211,10 @@ public final class NativeDatasetReadPlanCodec {
      * an explicit occurrence ID.
      */
     public static PhysicalProjection physicalProjection(Plan plan) {
+        return physicalProjection(plan, Map.of());
+    }
+
+    private static PhysicalProjection physicalProjection(Plan plan, Map<String, OperatorBinding> generated) {
         SubstraitProtocolVersion.validate(plan);
         if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {
             throw new IllegalArgumentException("Exact retained read requires a single final plan root");
@@ -228,14 +232,15 @@ public final class NativeDatasetReadPlanCodec {
                 addRead(sources, relation.getRead());
                 continue;
             }
-            var inputs = ordinaryInputs(relation);
+            var inputs = relation.hasExtensionSingle() && !generated.isEmpty()
+                    ? generatedInput(relation, generated) : ordinaryInputs(relation);
             if (inputs.size() > MAX_STAGE_RELATIONS - visited - pending.size()) {
                 throw new IllegalArgumentException("Retained read stage exceeds its pending input bound");
             }
             inputs.forEach(pending::push);
         }
-        if (sources.isEmpty()) {
-            throw new IllegalArgumentException("Retained read requires an ordinary physical scan");
+        if (!generated.isEmpty() || sources.isEmpty()) {
+            throw new IllegalArgumentException("Retained read requires its complete bound physical scan");
         }
         return new PhysicalProjection(sources);
     }
@@ -246,7 +251,7 @@ public final class NativeDatasetReadPlanCodec {
      */
     public static PhysicalProjection physicalExportProjection(Plan plan, List<OperatorBinding> bindings) {
         SubstraitProtocolVersion.validate(plan);
-        if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot() || bindings.size() != 1) {
+        if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {
             throw new IllegalArgumentException("Exact retained export requires one bound terminal sink");
         }
         var root = plan.getRelations(0).getRoot();
@@ -254,14 +259,36 @@ public final class NativeDatasetReadPlanCodec {
             throw new IllegalArgumentException("Exact retained export requires the original tabular sink");
         }
         var sink = root.getInput().getExtensionSingle();
-        var binding = bindings.get(0);
+        var outputs = bindings.stream().filter(OperatorBinding::hasOutputArtifact).toList();
+        if (outputs.size() != 1) {
+            throw new IllegalArgumentException("Exact retained export requires one bound terminal sink");
+        }
+        var binding = outputs.get(0);
+        var generated = new HashMap<String, OperatorBinding>();
+        boolean typed = binding.getCapability().equals(BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef());
+        for (var candidate : bindings) {
+            if (candidate.equals(binding)) continue;
+            if (!typed || !candidate.getCapability().equals(
+                    BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef())
+                    || candidate.getPlanNodeId().isBlank() || candidate.getPlanNodeId().equals(binding.getPlanNodeId())
+                    || candidate.hasModel() || candidate.hasOutputArtifact() || candidate.getArtifactsCount() != 1
+                    || candidate.getResources().getObjectStoreWriteBytes() != 0
+                    || !"GENERATED_COLUMN_VALUES".equals(candidate.getArtifacts(0).getArtifactType())
+                    || !candidate.getArtifacts(0).getFormat().equals(
+                            BuiltInCapabilityCatalog.generatedValuesArtifactFormat())
+                    || !candidate.getArtifacts(0).getRowLocator().equals(
+                            BuiltInCapabilityCatalog.physicalRowLocatorContract())
+                    || generated.putIfAbsent(candidate.getPlanNodeId(), candidate) != null) {
+                throw new IllegalArgumentException("Exact retained typed export has an unrelated generated input");
+            }
+        }
         try {
             var detail = sink.getDetail().unpack(RelationDetailEnvelope.class);
             requireExportSink(detail, binding);
             // The actual stage bytes and sink remain immutable. Only the projection walk
             // traverses its input, with the original relation kinds and source bounds.
             var input = plan.getRelations(0).toBuilder().setRoot(root.toBuilder().setInput(sink.getInput()));
-            return physicalProjection(plan.toBuilder().setRelations(0, input).build());
+            return physicalProjection(plan.toBuilder().setRelations(0, input).build(), generated);
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed retained export sink", malformed);
         }
@@ -356,12 +383,17 @@ public final class NativeDatasetReadPlanCodec {
 
     private static void requireExportSink(RelationDetailEnvelope detail, OperatorBinding binding) {
         var build = detail.getArtifactBuild();
-        var capability = BuiltInCapabilityCatalog.tabularExportPlanRef();
+        var capability = binding.getCapability();
+        org.pangrova.protocol.type.TabularVectorSchemaContract.requireSinkRole(binding);
+        if (!capability.equals(BuiltInCapabilityCatalog.tabularExportPlanRef())
+                && !capability.equals(BuiltInCapabilityCatalog.tabularExportTypedVectorPlanRef())) {
+            throw new IllegalArgumentException("Exact retained export has an unsupported terminal role");
+        }
         var output = binding.getOutputArtifact();
         if (detail.getSchemaVersion() != 1 || !detail.hasArtifactBuild()
                 || !build.getPlanNodeId().equals(binding.getPlanNodeId())
                 || !build.getInvocation().getCapability().equals(capability)
-                || !binding.getCapability().equals(capability) || !binding.hasOutputArtifact()
+                || !binding.hasOutputArtifact()
                 || !output.hasTabularOutputSchema()
                 || !output.getFormat().equals(BuiltInCapabilityCatalog.tabularExportFormat())
                 || output.getExecutionKind() != ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT
@@ -422,6 +454,36 @@ public final class NativeDatasetReadPlanCodec {
         if (rowPosition || physical.isEmpty()) physical.add("$pangrova$row_position");
         requireProjection(physical);
         return List.copyOf(physical);
+    }
+
+    private static List<Rel> generatedInput(Rel relation, Map<String, OperatorBinding> generated) {
+        try {
+            var extension = relation.getExtensionSingle();
+            var detail = extension.getDetail().unpack(RelationDetailEnvelope.class);
+            var function = detail.getTableFunction();
+            var binding = generated.remove(function.getPlanNodeId());
+            if (detail.getSchemaVersion() != 1 || !detail.hasTableFunction() || binding == null
+                    || !function.getInvocation().getCapability().equals(binding.getCapability())
+                    || extension.getCommon().hasEmit()
+                    || !function.getInvocation().getArgumentsList().stream()
+                            .map(argument -> argument.getName()).toList()
+                            .equals(List.of("source_object_id", "row_position"))) {
+                throw new IllegalArgumentException("Exact retained typed export has an unbound generated input");
+            }
+            var fields = SubstraitRelationLayout.topLevelNames(function.getOutputSchema());
+            for (int i = 0; i < 2; i++) {
+                var name = i == 0 ? "$pangrova$source_object_id" : "$pangrova$row_position";
+                int ordinal = fields.indexOf(name);
+                if (ordinal < 0 || fields.lastIndexOf(name) != ordinal
+                        || !function.getInvocation().getArguments(i).getExpression()
+                                .equals(SubstraitRelationLayout.rootFieldReference(ordinal))) {
+                    throw new IllegalArgumentException("Generated input differs from its original physical locators");
+                }
+            }
+            return List.of(extension.getInput());
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed retained generated input", malformed);
+        }
     }
 
     private static List<Rel> ordinaryInputs(Rel relation) {

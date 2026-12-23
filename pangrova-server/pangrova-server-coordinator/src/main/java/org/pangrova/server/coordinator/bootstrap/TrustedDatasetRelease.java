@@ -40,7 +40,8 @@ public record TrustedDatasetRelease(
         Optional<TrustedReleaseEvidence.VerifiedRole> singletonTerminalExport,
         Optional<TrustedReleaseEvidence.VerifiedRole> publicS3BlobRead,
         Optional<TrustedReleaseEvidence.VerifiedRole> publicOssBlobRead,
-        Optional<TrustedReleaseEvidence.VerifiedRole> publicOssBlobFlight) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> publicOssBlobFlight,
+        Optional<TrustedReleaseEvidence.VerifiedRole> typedMaterialized) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(physicalSingleton);
@@ -48,6 +49,7 @@ public record TrustedDatasetRelease(
         Objects.requireNonNull(publicS3BlobRead);
         Objects.requireNonNull(publicOssBlobRead);
         Objects.requireNonNull(publicOssBlobFlight);
+        Objects.requireNonNull(typedMaterialized);
         // Carry signed evidence in the boot result; policy() still grants only the installed S3 transport.
         var ossBlobRoles = new java.util.EnumMap<TrustedReleaseRole, TrustedReleaseEvidence.VerifiedRole>(
                 TrustedReleaseRole.class);
@@ -95,7 +97,8 @@ public record TrustedDatasetRelease(
         this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition,
                 paimonOssLogicalRead, retainedOssBlob, scalarPublication, scalarRead, searchPublication, searchRead,
                 paimonSnapshotHistory, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.empty());
     }
 
     Optional<org.pangrova.protocol.catalog.IcebergEqualityReadQualification> icebergEqualityPolicy(
@@ -217,7 +220,7 @@ public record TrustedDatasetRelease(
             Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance) {
         Objects.requireNonNull(synchronousAcceptance);
         var proofs = List.of(physicalVector, physicalSingleton, singletonTerminalExport, terminalExport,
-                        computeExport, publicMaterialized, publicS3BlobRead)
+                        computeExport, publicMaterialized, publicS3BlobRead, typedMaterialized)
                 .stream()
                 .flatMap(Optional::stream).toList();
         if (proofs.isEmpty()) return Optional.empty();
@@ -251,6 +254,10 @@ public record TrustedDatasetRelease(
         if (publicS3BlobRead.isPresent()) {
             policy = policy.withQualifiedPublicS3BlobRead(artifact, qualification(publicS3BlobRead.orElseThrow(),
                     TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ));
+        }
+        if (typedMaterialized.isPresent()) {
+            policy = policy.withQualifiedTypedMaterialized(artifact, qualification(typedMaterialized.orElseThrow(),
+                    TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED));
         }
         return Optional.of(policy);
     }

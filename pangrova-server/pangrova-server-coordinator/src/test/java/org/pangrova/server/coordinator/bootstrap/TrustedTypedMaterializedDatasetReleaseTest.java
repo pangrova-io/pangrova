@@ -1,0 +1,73 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Tests signature and exact installed artifact binding using explicitly synthetic positive evidence. */
+class TrustedTypedMaterializedDatasetReleaseTest {
+    @Test
+    void independentlySignedTypedMaterializedRoleLoadsWithoutBorrowingScalarOrSnapshotProof(@TempDir Path root)
+            throws Exception {
+        var release = new TrustedReleaseEvidence.Release("f".repeat(40), "typed-fixture",
+                "linux-x86_64", "9", "1");
+        var coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator");
+        var worker = Files.writeString(root.resolve("worker"), "fixture worker");
+        var library = Files.writeString(root.resolve("native"), "fixture native");
+        var inventory = Files.writeString(root.resolve("inventory"), "fixture inventory");
+        var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
+                digest(library), digest(inventory));
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var key = Files.write(root.resolve("key.der"), keys.getPublic().getEncoded());
+        var typed = TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED;
+        var ordinary = TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT;
+        Path manifest = null;
+        for (var role : List.of(typed, ordinary)) {
+            var report = Files.writeString(root.resolve(role.name()), "fixture positive " + role.name());
+            var accepted = new TrustedReleaseEvidence.Acceptance(role, release, artifacts,
+                    "fixture-" + role.name(), digest(report), Set.of("ICEBERG"));
+            var sign = Signature.getInstance("Ed25519");
+            sign.initSign(keys.getPrivate());
+            sign.update(accepted.canonicalPayload());
+            var proof = Map.of("acceptance", accepted, "signature", Base64.getEncoder().encodeToString(sign.sign()),
+                    "report", report.toString());
+            var path = Files.write(root.resolve(role.name() + ".json"), JsonMapperFactory.create().writeValueAsBytes(
+                    Map.of("version", 1, "release", release, "workerArtifact", worker.toString(),
+                            "nativeLibrary", library.toString(), "registeredWorkerInventory", inventory.toString(),
+                            "proofs", List.of(proof))));
+            var datasets = DatasetReleaseDeployment.verify(key, path, coordinator);
+            assertThat(datasets.typedMaterialized().isPresent()).isEqualTo(role == typed);
+            assertThat(datasets.singletonTerminalExport().isPresent()).isEqualTo(role == ordinary);
+            assertThat(datasets.publicMaterialized()).isEmpty();
+            assertThat(datasets.physicalSingleton()).isEmpty();
+            assertThat(datasets.policy(Optional.empty())).isPresent();
+            if (role == typed) manifest = path;
+        }
+        assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(typed, release, artifacts, "typed",
+                "a".repeat(64), Set.of("ICEBERG:LANCE"))).hasMessageContaining("canonical S3 singleton");
+        Files.writeString(inventory, "changed registered Worker bytes");
+        final Path signed = manifest;
+        assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, signed, coordinator))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+    }
+
+    private static String digest(Path path) throws java.io.IOException {
+        return Sha256Digests.sha256Hex(Files.readAllBytes(path));
+    }
+}

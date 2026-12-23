@@ -136,6 +136,8 @@ proto::CapabilityInventory runtimeCapabilityInventory(const facebook::velox::exe
         pangrova::capability::generatedValuesOverlayDescriptor();
     *inventory_v2->add_capabilities() =
         pangrova::capability::generatedValuesBackgroundOverlayDescriptor();
+    // Native implementation readiness is not independent public Dataset release acceptance.
+    *inventory_v2->add_capabilities() = pangrova::capability::typedTabularExportDescriptor();
     inventory_v2->set_immutable_artifact_cache_capacity_bytes(tenant_capacity);
   }
   inventory_v2->add_supported_relation_type_urls(

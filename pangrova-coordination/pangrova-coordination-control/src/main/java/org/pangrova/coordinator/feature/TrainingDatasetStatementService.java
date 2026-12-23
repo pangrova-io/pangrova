@@ -582,7 +582,7 @@ public final class TrainingDatasetStatementService {
                 ? validator.validateMaterializedQualification(statement.definitionJson())
                 : mode == DatasetCreationMode.PUBLIC
                         ? validator.validatePublic(statement.definitionJson(),
-                                servingPolicy.publicMaterializedEnabled())
+                                servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled())
                         : validator.validate(statement.definitionJson());
         if (mode == DatasetCreationMode.PUBLIC) {
             validator.requireProducerSourceConsistency(definition);
@@ -602,7 +602,7 @@ public final class TrainingDatasetStatementService {
             DatasetExternalMediaQualityPolicy.requireValidatorProducer(
                     definition, key.id().tenantId(), principal(session));
         }
-        if (externalMedia.isPresent() || pagedMedia
+        if (externalMedia.isPresent() || pagedMedia || typedMaterialized(definition.schemaJson(), definition.strategy())
                 || (mode == DatasetCreationMode.PUBLIC && definition.sources().size() > 1
                 && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED)) {
             return withPublicMaterializedOwner(session, checkOwner ->
@@ -647,6 +647,9 @@ public final class TrainingDatasetStatementService {
         originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
+        if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
+            requireTypedCompilation(compiled, contexts.size());
+        }
         requireNativeGeneratedReceipt(key, session, definition, compiled, contexts, checkOwner);
         var members = originalOss.map(original -> List.of(original.member()))
                 .orElseGet(() -> enrollMembers(definition.strategy(), compiled, contexts, versionOwner, checkOwner));
@@ -655,6 +658,9 @@ public final class TrainingDatasetStatementService {
             requirePublicMaterializedSources(members.stream().map(DatasetSourceHold::source).toList());
             planner.validatePublicMaterializedCompilation(compiled);
             planner.validatePublicMaterializedDestination(id.catalogName(), id.tenantId());
+        }
+        if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
+            requireTypedMaterializedSources(members.stream().map(DatasetSourceHold::source).toList());
         }
         var primary = members.get(0);
         var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
@@ -787,6 +793,7 @@ public final class TrainingDatasetStatementService {
         Version version = requireVersion(key);
         var stored = authorizePublicSources(version, candidate, session);
         if (version.definition().publicMaterializedVector(stored.size())
+                || typedMaterialized(candidate.schemaJson(), version.definition().strategy())
                 || isPublicOssBlobPublication(version, stored) || document.has("external_media")) {
             return withPublicMaterializedOwner(session, checkOwner ->
                     publishVersion(key, candidate, version, stored, session, checkOwner));
@@ -1680,7 +1687,9 @@ public final class TrainingDatasetStatementService {
         var prepared = planner.prepareRetained(
                 publication.exportDefinition(), principal, publication.relation(), inputs,
                 version.definition().retainedMaterializedVector(statuses.size()),
-                version.definition().privateMaterializedVector(statuses.size()));
+                version.definition().privateMaterializedVector(statuses.size()),
+                typedMaterialized(logical.schemaJson(), version.definition().strategy())
+                        ? Optional.of(requireTypedMaterializedSources(sources(statuses))) : Optional.empty());
         statuses.forEach(member -> {
             checkOwner.run();
             retention.validate(version, member, statuses.size());
@@ -2046,7 +2055,7 @@ public final class TrainingDatasetStatementService {
                 ? validator.validateMaterializedQualification(candidate.definitionJson())
                 : validator.validatePublic(candidate.definitionJson(),
                         version.definition().publicMaterializedVector(stored.size())
-                                && servingPolicy.publicMaterializedEnabled());
+                                && servingPolicy.publicMaterializedEnabled(), servingPolicy.typedMaterializedEnabled());
         requirePersistedDefinition(candidate, version, definition);
         var selectedSession = sourceSession(session, definition);
         var contexts = definition.sources().stream()
@@ -2078,6 +2087,10 @@ public final class TrainingDatasetStatementService {
         originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
         checkOwner.run();
         var output = validator.verifyCompiled(definition, compiled);
+        if (typedMaterialized(definition.schemaJson(), definition.strategy())) {
+            requireTypedCompilation(compiled, contexts.size());
+            requireTypedMaterializedSources(sources(stored));
+        }
         if (!output.sha256().equals(version.definition().outputSchemaSha256())
                 || !compiled.outputNames().equals(version.definition().columns())
                 || !Sha256Digests.matchesSha256(compiled.planBytes(), candidate.normalizedPlanSha256())) {
@@ -2288,6 +2301,12 @@ public final class TrainingDatasetStatementService {
         var members = authorizeSource(version, candidate, session);
         authorizeTarget(key, session);
         boolean qualifiedCandidate = version.definition().privateMaterializedVector(members.size());
+        if (typedMaterialized(candidate.schemaJson(), version.definition().strategy())) {
+            requireTypedMaterializedSources(sources(members));
+            if (admission != MaterializedReadAdmission.ORDINARY) {
+                throw invalid("Typed materialized Dataset requires its original public release");
+            }
+        }
         if (version.definition().publicMaterializedVector(members.size())) {
             if (admission != MaterializedReadAdmission.ORDINARY) {
                 throw invalid("Public materialized Dataset does not use a private qualification lease");
@@ -2360,7 +2379,8 @@ public final class TrainingDatasetStatementService {
         }
         jobs.loadAuthorizedDispatchSpec(job.tenantId(), job.jobId());
         storageAuthority.requireCurrent(version);
-        validateRetainedSource(version);
+        var retained = validateRetainedSource(version);
+        if (typedJob(job)) requireTypedMaterializedSources(sources(retained));
         return version;
     }
 
@@ -2377,6 +2397,17 @@ public final class TrainingDatasetStatementService {
     }
 
     private Optional<String> retainedExportInventory(GenerationJob job, boolean compute) {
+        boolean typed = typedJob(job);
+        if (typed) {
+            if (compute) return Optional.empty();
+            var version = requireExportVersion(job);
+            var storage = storageAuthority.requireCurrent(version);
+            if (!storage.getRequireS3Version() || storage.getExactRevisionScopeSha256().size() != 32) {
+                return Optional.empty();
+            }
+            return Optional.of(requireTypedMaterializedSources(sources(lifecycle.sourceHolds(
+                    version.definition().key()))));
+        }
         if (!(compute ? servingPolicy.computeExportEnabled() : servingPolicy.terminalExportEnabled())
                 || !job.artifactId().startsWith("training-dataset/")) {
             return Optional.empty();
@@ -2564,6 +2595,9 @@ public final class TrainingDatasetStatementService {
                 .isPresent() ? org.pangrova.ai.control.feature.DatasetTabularLogicalSchema.require(version.definition(),
                         requireOwner(key, session).schemaJson(), snapshots, manifest.dependencySet()) : List
                         .<org.pangrova.protocol.v2.ResultColumnLogicalType>of();
+        if (!typed.isEmpty()) {
+            inventory = Optional.of(requireTypedMaterializedSources(sources(lifecycle.sourceHolds(key))));
+        }
         return new PublishedPage(version, manifest, page, snapshots, inventory, typed);
     }
 
@@ -2603,6 +2637,7 @@ public final class TrainingDatasetStatementService {
         var job = jobs.findJob(key.id().tenantId(), export.jobId()).orElseThrow();
         if (job.state() == GenerationJobState.PUBLISHED) {
             var retained = validateRetainedSource(version);
+            if (typedJob(job)) requireTypedMaterializedSources(sources(retained));
             if (version.definition().publicMaterializedVector(retained.size())) {
                 // Automatic reconciliation must still use the independently accepted release.
                 // An unavailable release leaves the existing publication retry obligation intact.
@@ -3064,12 +3099,44 @@ public final class TrainingDatasetStatementService {
         if (version.definition().privateSingletonQualification()) {
             throw invalid("Private singleton Dataset qualification has no public publication or read route");
         }
+        if (typedMaterialized(logical.schemaJson(), version.definition().strategy())) {
+            requireTypedMaterializedSources(sources(members));
+        }
         if (version.definition().publicMaterializedVector(members.size())) {
             requirePublicMaterializedSources(sources(members));
         } else if (members.size() > 1 && !version.definition().publicSnapshotVector()) {
             throw invalid("Multi-source Dataset reads are not yet qualified for this private definition");
         }
         return members;
+    }
+
+    private static boolean typedMaterialized(String schemaJson, TrainingDatasetReadStrategy strategy) {
+        if (strategy != TrainingDatasetReadStrategy.MATERIALIZED) return false;
+        var schema = CanonicalJsonMapper.readValueUnchecked(schemaJson, com.fasterxml.jackson.databind.JsonNode.class);
+        for (var value : schema) {
+            if (value.isTextual() && TrainingDatasetVectorProjection.declared(value.textValue())) return true;
+        }
+        return false;
+    }
+
+    private static boolean typedJob(GenerationJob job) {
+        return job.dependencySet().tabularInputs().flatMap(inputs -> inputs.logicalTypesSha256()).isPresent();
+    }
+
+    private static void requireTypedCompilation(AuthorizedRelation compiled, int sourceCount) {
+        if (sourceCount != 1 || !FeatureExportStageGraph.consumesGeneratedInputs(compiled.stageGraph())) {
+            throw invalid("Typed Dataset requires its original singleton generated input");
+        }
+        DurableTabularExportPlanner.typedOutputColumns(compiled,
+                DurableTabularExportPlanner.trainingOutputSchema(compiled), true);
+    }
+
+    private String requireTypedMaterializedSources(List<Source> sources) {
+        if (sources.size() != 1 || !"s3".equals(java.net.URI.create(sources.get(0).location()).getScheme())) {
+            throw invalid("Typed materialized Dataset requires its independently qualified exact S3 source");
+        }
+        return servingPolicy.typedMaterializedInventory(sources.stream().map(SourceVersion::from).toList())
+                .orElseThrow(() -> invalid("Typed materialized Dataset requires its independently qualified release"));
     }
 
     private static List<Source> sources(List<SourceHoldStatus> members) {

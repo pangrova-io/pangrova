@@ -252,11 +252,14 @@ public final class GeneratedValuesOverlayPlanBinder {
                     .setNullability(Type.Nullability.NULLABILITY_REQUIRED)));
             emitted.addOutputMapping(fields + 1);
         }
-        Rel relation = Rel.newBuilder().setRead(read.toBuilder().setBaseSchema(extended)
-                .clearFilter().clearBestEffortFilter()
-                .setCommon(read.getCommon().toBuilder().setEmit(emitted))).build();
         NamedStruct currentSchema = SubstraitRelationLayout.projectSchema(
                 extended.build(), emitted.getOutputMappingList());
+        // The original generated value is virtual, not a physical connector field.
+        // Selected retained readers cannot prune a locator-bearing ReadRel by emit;
+        // freeze the actual physical columns rather than asking them to read the virtual target.
+        Rel relation = Rel.newBuilder().setRead(read.toBuilder().setBaseSchema(currentSchema)
+                .clearFilter().clearBestEffortFilter()
+                .setCommon(read.getCommon().toBuilder().clearEmit())).build();
 
         return new ReadLayout(original, targets, kept, relation, currentSchema, kept.size(),
                 nativeVectorBuild ? kept.indexOf(0) : kept.size() + 1);

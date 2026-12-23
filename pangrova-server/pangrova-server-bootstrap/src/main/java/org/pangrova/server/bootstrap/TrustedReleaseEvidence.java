@@ -87,7 +87,7 @@ public final class TrustedReleaseEvidence {
                 case SYNCHRONOUS_GENERATED_WRITE -> MAX_FORMATS;
                 case DATASET_PHYSICAL_VECTOR, DATASET_PHYSICAL_SINGLETON, DATASET_SINGLETON_TERMINAL_EXPORT,
                         DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
-                        DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
+                        DATASET_PUBLIC_MATERIALIZED, DATASET_PUBLIC_TYPED_MATERIALIZED -> MAX_DATASET_COHORTS;
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_READ, DATASET_PUBLIC_LANCE_S3_BLOB_FLIGHT,
                         DATASET_PUBLIC_LANCE_OSS_BLOB_READ, DATASET_PUBLIC_LANCE_OSS_BLOB_FLIGHT,
@@ -217,7 +217,8 @@ public final class TrustedReleaseEvidence {
                 throw new IllegalArgumentException("Expected independent retained Iceberg mixed READ cohorts");
             }
             if ((role == TrustedReleaseRole.DATASET_PHYSICAL_SINGLETON
-                    || role == TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT) && cohorts.stream()
+                    || role == TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT
+                    || role == TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED) && cohorts.stream()
                     .anyMatch(cohort -> !Set.of("ICEBERG", "PAIMON", "LANCE").contains(cohort))) {
                 throw new IllegalArgumentException("Expected independent canonical S3 singleton cohorts");
             }

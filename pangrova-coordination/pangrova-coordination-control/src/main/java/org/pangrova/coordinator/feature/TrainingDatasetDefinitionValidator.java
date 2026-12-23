@@ -190,7 +190,12 @@ final class TrainingDatasetDefinitionValidator {
 
     /** The ordinary public materialized syntax remains absent until the deployment release owner qualifies it. */
     Definition validatePublic(String raw, boolean materializedQualified) {
-        return validate(raw, materializedQualified);
+        return validatePublic(raw, materializedQualified, false);
+    }
+
+    /** A separate trusted deployment role is required even when ordinary materialized is qualified. */
+    Definition validatePublic(String raw, boolean materializedQualified, boolean typedQualified) {
+        return validate(raw, materializedQualified, typedQualified && generatedExportConfigured);
     }
 
     /** New CREATE admission only; the historical definition reader retains its original canonical extent. */
@@ -213,6 +218,10 @@ final class TrainingDatasetDefinitionValidator {
     }
 
     private Definition validate(String raw, boolean materializedQualification) {
+        return validate(raw, materializedQualification, false);
+    }
+
+    private Definition validate(String raw, boolean materializedQualification, boolean typedQualified) {
         if (raw == null || raw.isBlank() || raw.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
             throw invalid("Training Dataset definition must be non-empty and at most 1 MiB");
         }
@@ -304,6 +313,7 @@ final class TrainingDatasetDefinitionValidator {
             }
             String query = text(root, "source_query");
             requireSchema(root.path("schema"), strategy == TrainingDatasetReadStrategy.SNAPSHOT
+                    && selected.size() == 1, typedQualified && strategy == TrainingDatasetReadStrategy.MATERIALIZED
                     && selected.size() == 1);
             if (tensors || variableTensors) {
                 if (strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
@@ -453,7 +463,7 @@ final class TrainingDatasetDefinitionValidator {
         return List.copyOf(selected);
     }
 
-    private static void requireSchema(JsonNode schema, boolean allowBlobRow) {
+    private static void requireSchema(JsonNode schema, boolean allowBlobRow, boolean typedQualified) {
         if (!schema.isObject() || schema.isEmpty()) {
             throw invalid("Dataset schema must be nonempty");
         }
@@ -463,8 +473,8 @@ final class TrainingDatasetDefinitionValidator {
             }
             String declared = field.getValue().textValue();
             if (TrainingDatasetVectorProjection.declared(declared)) {
-                if (!allowBlobRow) {
-                    throw invalid("VECTOR requires its original singleton SNAPSHOT Dataset");
+                if (!allowBlobRow && !typedQualified) {
+                    throw invalid("VECTOR requires its original singleton SNAPSHOT Dataset or qualified typed release");
                 }
                 try {
                     TrainingDatasetVectorProjection.verifyDeclaration(declared);

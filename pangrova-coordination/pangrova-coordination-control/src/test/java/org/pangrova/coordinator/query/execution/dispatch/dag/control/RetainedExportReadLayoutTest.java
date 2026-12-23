@@ -160,6 +160,31 @@ class RetainedExportReadLayoutTest {
                 .setDeadlineEpochMs(NOW.plusSeconds(10).toEpochMilli()).addSplits(split).build());
     }
 
+    @Test
+    void typedExportRequiresExactSignedInventoryEvenForOrdinaryLocalSplits() {
+        var inventory = org.pangrova.protocol.v2.CapabilityInventory.newBuilder()
+                .setNativeEngineVersion("actual-test-worker").build();
+        String sha = org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray());
+        var preparation = new DurableSourceReadPreparation(ignored -> {}, Clock.fixed(NOW, ZoneOffset.UTC),
+                (job, candidates) -> List.of(), job -> java.util.Optional.of(sha));
+        var typed = new GenerationJob("tenant", "job", "training-dataset/test", GenerationOutputTypeIds.TABULAR_EXPORT,
+                "generation", SOURCE, "1", GenerationExecutionKind.EXPORT,
+                GenerationDependencySet.sourceSnapshotsWithTypedOutputSchema(
+                        java.util.Map.of(SOURCE, "1"), "a".repeat(64), "c".repeat(64)),
+                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://bucket/exports", "format", 1, 0,
+                "b".repeat(64), "writer", "", "job", 2, 0, GenerationJobState.RUNNING, 0, NOW, NOW, NOW);
+        var request = request(split(1));
+        assertThat(preparation.requiresRetainedReader(request)).isFalse();
+        assertThat(preparation.workerSupport(typed, request).test(inventory)).isTrue();
+        assertThat(preparation.workerSupport(typed, request).test(inventory.toBuilder()
+                .setNativeEngineVersion("different").build())).isFalse();
+        var unavailable = new DurableSourceReadPreparation(ignored -> {}, Clock.fixed(NOW, ZoneOffset.UTC),
+                (job, candidates) -> List.of());
+        assertThatThrownBy(() -> unavailable.workerSupport(typed, request))
+                .hasMessageContaining("same-release Native owner");
+        assertThat(unavailable.workerSupport(job(), request).test(inventory)).isTrue();
+    }
+
     private static GenerationJob job() {
         return new GenerationJob("tenant", "job", "training-dataset/test", GenerationOutputTypeIds.TABULAR_EXPORT,
                 "generation", SOURCE, "1", GenerationExecutionKind.EXPORT,

@@ -165,8 +165,10 @@ public final class DurableSourceReadPreparation {
     /** Resolve the release proof after the original database claim; actual candidate filtering is purely local. */
     public java.util.function.Predicate<CapabilityInventory> workerSupport(GenerationJob job,
             SubmitTaskRequest request) {
-        if (!GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())
-                || job.dependencySet().tabularInputs().isEmpty() || !requiresRetainedReader(request)) {
+        if (!GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())) return inventory -> true;
+        var tabular = job.dependencySet().tabularInputs();
+        boolean typed = tabular.flatMap(inputs -> inputs.logicalTypesSha256()).isPresent();
+        if (tabular.isEmpty() || (!typed && !requiresRetainedReader(request))) {
             return inventory -> true;
         }
         var digest = retainedInventory(job, request.taskRequest().getTaskKind())

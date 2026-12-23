@@ -97,6 +97,7 @@ final class DatasetReleaseDeployment {
                 Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_SINGLETON_TERMINAL_EXPORT)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PUBLIC_LANCE_S3_BLOB_READ)),
                 VerifiedDatasetDeployment.ossPublicBlob(roles, false),
-                VerifiedDatasetDeployment.ossPublicBlob(roles, true));
+                VerifiedDatasetDeployment.ossPublicBlob(roles, true),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PUBLIC_TYPED_MATERIALIZED)));
     }
 }

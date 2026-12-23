@@ -259,7 +259,7 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
       dispatchCommand(buildGetCapabilitiesCommand())));
-  ASSERT_EQ(inventory.capabilities_size(), 16);
+  ASSERT_EQ(inventory.capabilities_size(), 17);
   const auto& descriptor = inventory.capabilities(0);
   EXPECT_EQ(
       descriptor.ref().capability_id(),
@@ -397,6 +397,15 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   EXPECT_EQ(background.supported_artifact_formats(0).major_version(), 3);
   EXPECT_EQ(toHex(background.ref().signature_sha256()),
       "b4c7b1d67f0c378ccedd641db9ce162458ea65ce838bddd1b71e6501e042228a");
+  const auto& typed = inventory.capabilities(16);
+  EXPECT_TRUE(pangrova::capability::isTypedTabularExport(typed.ref()));
+  EXPECT_FALSE(pangrova::capability::isTabularExport(typed.ref()));
+  EXPECT_EQ(typed.kind(), proto::CAPABILITY_KIND_BACKGROUND_SINK);
+  ASSERT_EQ(typed.supported_artifact_formats_size(), 1);
+  EXPECT_EQ(typed.supported_artifact_formats(0).SerializeAsString(),
+      pangrova::capability::tabularExportFormat().SerializeAsString());
+  EXPECT_EQ(toHex(typed.ref().signature_sha256()),
+      "435d2bd8c98d24930d6353d0dea4abbba10aa4288f814b1f4b7d93d9673bca77");
   pangrova::resource::ImmutableArtifactCache::instance().shutdown();
   pangrova::resource::ParsedArtifactCache::instance().shutdown();
 }
@@ -417,7 +426,8 @@ TEST_F(NativeCommandGetCapabilitiesTest, OmitsParsedArtifactRetrievalWhenCachesA
       inventory.capabilities().begin(), inventory.capabilities().end(),
       [](const proto::CapabilityDescriptor& descriptor) {
         return isParsedArtifactRetrieval(descriptor) ||
-            pangrova::capability::isAnyGeneratedValuesOverlay(descriptor.ref());
+            pangrova::capability::isAnyGeneratedValuesOverlay(descriptor.ref()) ||
+            pangrova::capability::isTypedTabularExport(descriptor.ref());
       }));
 }
 

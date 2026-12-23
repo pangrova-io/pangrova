@@ -111,8 +111,8 @@ class VectorGenerationPlanBuilderTest {
                         .getDirectReference().getStructField().getField()).containsExactly(1, 0);
         var physical = overlay.getInput().getRead();
         assertThat(physical.getBaseSchema().getNamesList()).containsExactly(
-                BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN, "embedding", "$pangrova$source_object_id");
-        assertThat(physical.getCommon().getEmit().getOutputMappingList()).containsExactly(0, 2);
+                BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN, "$pangrova$source_object_id");
+        assertThat(physical.getCommon().hasEmit()).isFalse();
         assertThat(result.operatorBindings()).containsExactly(binding);
         var originalSink = original.getRelations(0).getRoot().getInput().getExtensionSingle();
         var swappedRead = originalSink.getInput().getRead().toBuilder()

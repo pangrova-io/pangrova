@@ -227,5 +227,6 @@ bool isTypedTabularExport(const pangrova::protocol::v2::CapabilityRef& capabilit
 bool isAnyTabularExport(const pangrova::protocol::v2::CapabilityRef& capability);
 pangrova::protocol::v2::ArtifactFormatRef tabularExportFormat();
 pangrova::protocol::v2::CapabilityDescriptor tabularExportDescriptor();
+pangrova::protocol::v2::CapabilityDescriptor typedTabularExportDescriptor();
 
 }  // namespace pangrova::capability

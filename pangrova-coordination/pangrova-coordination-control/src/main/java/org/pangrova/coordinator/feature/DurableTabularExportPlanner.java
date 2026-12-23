@@ -194,7 +194,7 @@ final class DurableTabularExportPlanner {
         var compiled = compile.apply(selected.read());
         ProtectedSourceSchemaVerifier.verifySelected(source, selected.read(), compiled);
         return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of(),
-                Optional.of(selected), false, false);
+                Optional.of(selected), false, false, Optional.empty());
     }
 
     /** Restricted training path: callers must validate every retained owner before and after preparation. */
@@ -211,6 +211,13 @@ final class DurableTabularExportPlanner {
     Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
             List<RetainedTrainingExportSources.Member> members, boolean materializedVector,
             boolean privateMaterialized) {
+        return prepareRetained(feature, requestedBy, compiled, members, materializedVector, privateMaterialized,
+                Optional.empty());
+    }
+
+    Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
+            List<RetainedTrainingExportSources.Member> members, boolean materializedVector,
+            boolean privateMaterialized, Optional<String> typedInventory) {
         if (feature.kind() != CatalogExportKind.TRAINING_DATASET || members.isEmpty()
                 || (materializedVector && members.size() < 2) || (privateMaterialized && !materializedVector)
                 || members.size() > DatasetSourceHold.MAX_SOURCES) {
@@ -223,13 +230,13 @@ final class DurableTabularExportPlanner {
             throw validation("Training export primary differs from its canonical source vector");
         }
         return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members,
-                Optional.empty(), materializedVector, privateMaterialized);
+                Optional.empty(), materializedVector, privateMaterialized, typedInventory);
     }
 
     private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
             String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members,
             Optional<SnapshotGenerationSplitPlanner.ProtectedSource> featureSource,
-            boolean materializedVector, boolean privateMaterialized) {
+            boolean materializedVector, boolean privateMaterialized, Optional<String> typedInventory) {
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
         requireText(sourceSnapshot, "sourceSnapshot");
@@ -302,6 +309,9 @@ final class DurableTabularExportPlanner {
         var physicalSchema = storageScope == null ? null : trainingOutputSchema(compiled);
         var logicalTypes = physicalSchema == null ? List.<org.pangrova.protocol.v2.ResultColumnLogicalType>of()
                 : typedOutputColumns(compiled, physicalSchema, singleton && generatedRelational.isPresent());
+        if (logicalTypes.isEmpty() != typedInventory.isEmpty()) {
+            throw validation("Typed Dataset requires its independently accepted Native inventory");
+        }
         var logicalDigest = physicalSchema == null ? "" : HexFormat.of().formatHex(
                 org.pangrova.protocol.type.TabularVectorSchemaContract.commitment(physicalSchema, logicalTypes)
                         .toByteArray());
@@ -323,6 +333,10 @@ final class DurableTabularExportPlanner {
                     || storage.getRequireS3Version() != storageScope.getRequireS3Version()
                     || storage.getExactRevisionProvider() != storageScope.getExactRevisionProvider()) {
                 throw validation("Training Dataset storage deployment changed during export preparation");
+            }
+            if (!logicalTypes.isEmpty() && (!storage.getRequireS3Version()
+                    || storage.getExactRevisionScopeSha256().size() != 32)) {
+                throw validation("Typed Dataset requires its independently qualified exact S3 output storage");
             }
             declaredProfile = TrainingDatasetStorageAuthority.requireDeclaredProfile(
                     storage, destination.descriptor(), profiles);
@@ -349,7 +363,8 @@ final class DurableTabularExportPlanner {
                     .setObjectStoreWriteBytes(TabularOutputCohortContract.MAX_PAGE_WRITE_BYTES));
         }
         OperatorBinding sink = sinkBuilder.build();
-        generatedRelational.ifPresent(generated -> requireGeneratedWorker(feature.tenantId(), generated, sink));
+        generatedRelational.ifPresent(generated ->
+                requireGeneratedWorker(feature.tenantId(), generated, sink, typedInventory));
         var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), splits, sink,
                 MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget, generatedRelational);
         List<GenerationPage> pages = prepared.pages();
@@ -420,7 +435,8 @@ final class DurableTabularExportPlanner {
         return Optional.of(prepared);
     }
 
-    private void requireGeneratedWorker(String tenant, BoundExecutionPlan generated, OperatorBinding sink) {
+    private void requireGeneratedWorker(String tenant, BoundExecutionPlan generated, OperatorBinding sink,
+            Optional<String> typedInventory) {
         var bindings = new java.util.ArrayList<>(generated.operatorBindings());
         if (bindings.stream().anyMatch(binding -> !binding.getCapability().equals(
                 BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef()))) {
@@ -435,6 +451,8 @@ final class DurableTabularExportPlanner {
         java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> admissible = worker ->
                 worker != null && worker.workerExecutionIdentity() != null && requiredBytes > 0
                         && worker.capabilityInventory().getImmutableArtifactCacheCapacityBytes() >= requiredBytes
+                        && typedInventory.map(digest -> Sha256Digests.matchesSha256(
+                                worker.capabilityInventory().toByteArray(), digest)).orElse(true)
                         && WorkerCapabilityMatcher.supports(worker.capabilityInventory(), bindings);
         var selected = generatedExports.orElseThrow().workers().selectMatching(tenant, admissible);
         if (!admissible.test(selected)) {

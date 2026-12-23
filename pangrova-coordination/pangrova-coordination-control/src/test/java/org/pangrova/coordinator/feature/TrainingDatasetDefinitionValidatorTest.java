@@ -839,6 +839,22 @@ class TrainingDatasetDefinitionValidatorTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void onlyIndependentTypedRoleAndGeneratedOwnerAdmitPublicMaterializedVector() {
+        String fixture = DEFINITION.replace("id,label", "payload")
+                .replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "\"payload\":\"VECTOR(3)\"");
+        var configured = new TrainingDatasetDefinitionValidator(true);
+        assertThat(configured.validatePublic(fixture, false, true).strategy())
+                .isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.MATERIALIZED);
+        assertThatThrownBy(() -> configured.validatePublic(fixture, true, false))
+                .hasMessageContaining("singleton SNAPSHOT");
+        assertThatThrownBy(() -> new TrainingDatasetDefinitionValidator(false).validatePublic(fixture, true, true))
+                .hasMessageContaining("singleton SNAPSHOT");
+        assertThatThrownBy(() -> configured.validatePublic(fixture.replace("VECTOR(3)", "VECTOR(0)"), false, true))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        assertThatThrownBy(() -> configured.validate(fixture)).hasMessageContaining("singleton SNAPSHOT");
+    }
+
     private static io.substrait.proto.NamedStruct vectorSchema(io.substrait.proto.Type physicalType) {
         return io.substrait.proto.NamedStruct.newBuilder().addNames("payload")
                 .setStruct(io.substrait.proto.Type.Struct.newBuilder()

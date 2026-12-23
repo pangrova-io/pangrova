@@ -293,7 +293,8 @@ public final class PangrovaCoordinatorMain {
                 release.datasets().singletonTerminalExport(),
                 release.datasets().terminalExport(),
                 release.datasets().computeExport(),
-                release.datasets().publicMaterialized(), release.retainedHistory(),
+                release.datasets().publicMaterialized(), release.datasets().typedMaterialized(),
+                release.retainedHistory(),
                 release.realtimeEvents().initializeS3(), release.realtimeEvents().initializeOss(),
                 release.realtimeEvents().publishS3()).flatMap(java.util.Optional::stream).forEach(other -> {
                     if (!accepted.release().equals(other.acceptance().release())
@@ -318,7 +319,8 @@ public final class PangrovaCoordinatorMain {
                 datasets.physicalVector(), datasets.physicalSingleton(), datasets.publicS3BlobRead(),
                 datasets.singletonTerminalExport(),
                 datasets.terminalExport(),
-                datasets.computeExport(), datasets.publicMaterialized(), datasets.paimonOssLogicalRead(),
+                datasets.computeExport(), datasets.publicMaterialized(), datasets.typedMaterialized(),
+                datasets.paimonOssLogicalRead(),
                 datasets.externalPaimonRead(), datasets.externalLanceRead(), datasets.retainedOssBlob(),
                 datasets.scalarPublication().map(pair -> pair.producer()),
                 datasets.scalarRead(), datasets.searchPublication().map(pair -> pair.producer()), datasets.searchRead(),
@@ -340,7 +342,8 @@ public final class PangrovaCoordinatorMain {
         java.util.stream.Stream.of(synchronous, datasets.physicalVector(), datasets.physicalSingleton(),
                 datasets.publicS3BlobRead(),
                 datasets.singletonTerminalExport(), datasets.terminalExport(),
-                datasets.computeExport(), datasets.publicMaterialized()).flatMap(java.util.Optional::stream)
+                datasets.computeExport(), datasets.publicMaterialized(), datasets.typedMaterialized())
+                .flatMap(java.util.Optional::stream)
                 .forEach(other -> {
                     String coordinator = history.observedArtifacts().coordinatorSha256();
                     if (!history.acceptance().release().equals(other.acceptance().release())

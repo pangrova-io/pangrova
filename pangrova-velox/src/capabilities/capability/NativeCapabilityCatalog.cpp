@@ -1031,4 +1031,13 @@ pangrova::protocol::v2::CapabilityDescriptor tabularExportDescriptor() {
   return descriptor;
 }
 
+pangrova::protocol::v2::CapabilityDescriptor typedTabularExportDescriptor() {
+  auto descriptor = tabularExportDescriptor();
+  auto* ref = descriptor.mutable_ref();
+  ref->set_capability_id(kTabularTypedVectorId);
+  ref->set_semantic_version(kTabularTypedVectorVersion);
+  ref->set_signature_sha256(std::string(kTabularTypedVectorSignature, 32));
+  return descriptor;
+}
+
 }  // namespace pangrova::capability
