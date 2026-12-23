@@ -154,6 +154,14 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
         return response;
     }
 
+    /** Rechecks the original internal signed window deadline for bytes recovered by the same owner. */
+    public void requireCurrentRetentionWindowGrant(FileAccessGrant grant) {
+        if (!"retention_window".equals(Objects.requireNonNull(grant).operation())) {
+            throw new IllegalArgumentException("An original Stage retention window grant is required");
+        }
+        requireRetainedGrantLive(grant);
+    }
+
     private long requireRetainedGrantLive(FileAccessGrant grant) {
         long now = clock.getAsLong();
         if (now >= grant.expiresAtEpochMillis()) throw retentionFailed();

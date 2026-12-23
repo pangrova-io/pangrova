@@ -21,14 +21,22 @@ public final class DatasetExternalMediaProofs {
     private final FileSpaceAccessService fileAccess;
     private final BiFunction<FileAccessGrant, StageObjectRetention.Challenge, StageObjectRetention.Proof> retain;
     private final StageRetentionWindowReader readWindow;
-    private final DatasetMediaRangeCache rangeCache = new DatasetMediaRangeCache();
+    private final java.util.function.Consumer<FileAccessGrant> requireCurrentWindowGrant;
+    private final DatasetMediaRangeCache rangeCache;
 
     /** Binds authorization and both narrow operations to the original Worker file client. */
     public DatasetExternalMediaProofs(FileSpaceAccessService fileAccess, WorkerFileClient workers) {
+        this(fileAccess, workers, new DatasetMediaRangeCache());
+    }
+
+    DatasetExternalMediaProofs(FileSpaceAccessService fileAccess, WorkerFileClient workers,
+            DatasetMediaRangeCache rangeCache) {
+        this.rangeCache = Objects.requireNonNull(rangeCache);
         this.fileAccess = Objects.requireNonNull(fileAccess);
         var worker = Objects.requireNonNull(workers);
         this.retain = worker::requireRetention;
         this.readWindow = worker::readRetentionWindow;
+        this.requireCurrentWindowGrant = worker::requireCurrentRetentionWindowGrant;
     }
 
     StageObjectRetention.JoinedWindow read(UserIdentity subject, String tenant,
@@ -58,10 +66,17 @@ public final class DatasetExternalMediaProofs {
                 : new DatasetMediaRangeCache.Key(identity, stage, retained.memberId(), challenge, window);
         var cached = cacheKey == null ? null : rangeCache.get(cacheKey);
         var proof = cached == null ? readWindow.read(grant, challenge, window) : cached.require(challenge, window);
+        requireCurrentWindowGrant.accept(grant);
         fileAccess.requireCurrentRetentionStage(subject, tenant, stage);
         requireCurrent.run();
+        requireCurrentWindowGrant.accept(grant);
         if (cacheKey != null && cached == null) {
-            rangeCache.put(cacheKey, proof);
+            // A backing write may outlive the original grant or current Stage/Dataset authority.
+            // Recheck before indexing and returning bytes; failed admission discards only this replica.
+            rangeCache.put(cacheKey, proof, () -> requireCurrentWindowGrant.accept(grant), () -> {
+                fileAccess.requireCurrentRetentionStage(subject, tenant, stage);
+                requireCurrent.run();
+            });
         }
         return proof;
     }
@@ -71,6 +86,11 @@ public final class DatasetExternalMediaProofs {
             Instant horizon, Instant ownerDeadline, List<DatasetExternalMediaWindowBatch.Request> requests,
             Runnable requireCurrent,
             DatasetMediaRangeCache.Identity identity) {
+        if (identity != null && (!tenant.equals(identity.tenant())
+                || !subject.principal().equals(identity.principal()))) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "External media cache identity differs from the original authorization subject");
+        }
         var groups = DatasetExternalMediaWindowBatch.forMember(requests, retained.offset(), retained.length());
         var parts = new HashMap<String, DatasetExternalMediaWindowBatch.Part>();
         for (var group : groups) {
