@@ -146,7 +146,8 @@ public final class GovernedBlobStore implements AutoCloseable {
         long effectiveLimit = effectiveLimit(scope.context(), reference.size());
         try {
             if (exchange != null) exchange.requireActive();
-            var raw = storage.open(new BlobObjectId(scope.token(), reference.checksum(), reference.size()));
+            var object = new BlobObjectId(scope.token(), reference.checksum(), reference.size());
+            var raw = exchange == null ? storage.open(object) : storage.open(object, exchange::bindOpeningAbort);
             if (exchange != null) exchange.attach(raw);
             return new VerifyingInputStream(raw, reference, effectiveLimit,
                     exchange);

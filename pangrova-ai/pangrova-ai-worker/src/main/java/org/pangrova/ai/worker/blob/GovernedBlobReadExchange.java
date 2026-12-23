@@ -14,11 +14,13 @@ final class GovernedBlobReadExchange implements ClientExchange {
     private final CountDownLatch cancellationFinished = new CountDownLatch(1);
     private volatile boolean cancelled;
     private ExactObjectReadStream exactResponse;
+    private Runnable openingAbort;
     private IOException cancellationFailure;
 
     void attach(InputStream response) throws IOException {
         synchronized (this) {
             if (!cancelled) {
+                openingAbort = null;
                 if (response instanceof ExactObjectReadStream exact) exactResponse = exact;
                 return;
             }
@@ -26,6 +28,19 @@ final class GovernedBlobReadExchange implements ClientExchange {
         // The synchronous storage open may only return after cancellation was requested.
         response.close();
         requireActive();
+    }
+
+    void bindOpeningAbort(Runnable abort) {
+        synchronized (this) {
+            if (!cancelled) {
+                if (openingAbort != null) {
+                    throw new IllegalStateException("A governed FILE read already owns its opening request");
+                }
+                openingAbort = abort;
+                return;
+            }
+        }
+        abort.run();
     }
 
     boolean cancelled() {
@@ -39,13 +54,19 @@ final class GovernedBlobReadExchange implements ClientExchange {
     @Override
     public void cancel() {
         ExactObjectReadStream response;
+        Runnable pending;
         synchronized (this) {
             if (cancelled) return;
             cancelled = true;
             response = exactResponse;
+            pending = openingAbort;
         }
         try {
-            if (response != null) response.close();
+            if (response != null) {
+                response.close();
+            } else if (pending != null) {
+                pending.run();
+            }
         } catch (IOException | RuntimeException failure) {
             synchronized (this) {
                 cancellationFailure = new IOException("Could not close the governed FILE provider response", failure);

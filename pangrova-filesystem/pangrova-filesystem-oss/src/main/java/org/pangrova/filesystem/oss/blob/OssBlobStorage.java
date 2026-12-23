@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 import javax.net.ssl.SSLContext;
 
 import com.aliyun.sdk.service.oss2.OSSClient;
@@ -103,10 +104,15 @@ public final class OssBlobStorage implements BlobStorage {
 
     @Override
     public InputStream open(BlobObjectId object) throws IOException {
+        return open(object, ignored -> {});
+    }
+
+    @Override
+    public InputStream open(BlobObjectId object, Consumer<Runnable> openingAbort) throws IOException {
         Objects.requireNonNull(object, "object");
         try {
-            var result = client.getObject(GetObjectRequest.newBuilder()
-                    .bucket(settings.bucket()).key(key(object)).build(), ONCE);
+            var result = OssSdkClients.withOpeningReadAbort(openingAbort, () -> client.getObject(
+                    GetObjectRequest.newBuilder().bucket(settings.bucket()).key(key(object)).build(), ONCE));
             try {
                 verify(object, result.contentLength(), result.metadata(), result.serverSideEncryption(),
                         result.serverSideEncryptionKeyId(), result.versionId());
