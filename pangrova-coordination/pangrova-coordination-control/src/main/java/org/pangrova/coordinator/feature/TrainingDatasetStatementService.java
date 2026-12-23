@@ -678,8 +678,11 @@ public final class TrainingDatasetStatementService {
                 if (!lifecycle.externalMediaQuality(key).equals(observed)) {
                     throw invalid("Original Dataset external-media quality decision no longer matches its publication");
                 }
-                var originals = TrainingDatasetDefinitionValidator.externalMedia(definition).orElseThrow().members();
+                var declaration = TrainingDatasetDefinitionValidator.externalMedia(definition).orElseThrow();
+                var originals = declaration.members();
                 mediaRole.requireCurrentStages(session.userIdentity(), key.id().tenantId(), originals);
+                requireManagedCustody(key, version.readManifestSha256().orElseThrow(), root.sha256(),
+                        declaration, originals);
                 checkOwner.run();
             }
             return version;
@@ -837,7 +840,7 @@ public final class TrainingDatasetStatementService {
         int start = page * DatasetExternalMediaManifest.MAX_PAGE_MEMBERS;
         var originals = authorized.declaration().members().subList(start, start + selected.members().size());
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(), originals);
-        requireManagedCustody(key, manifestSha256, selected.rootSha256(), authorized, originals);
+        requireManagedCustody(key, manifestSha256, selected.rootSha256(), authorized.declaration(), originals);
         if (!authorized.equals(externalMediaAuthority(key, caller, manifestSha256))) {
             throw invalid("Original external media authority changed during page discovery");
         }
@@ -895,7 +898,7 @@ public final class TrainingDatasetStatementService {
             if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
                 throw invalid("Original external media authority changed before delivery");
             }
-            requireManagedCustody(key, manifestSha256, mediaRootSha256, authority, originals);
+            requireManagedCustody(key, manifestSha256, mediaRootSha256, authority.declaration(), originals);
         };
         var owner = requireExternalMediaRole();
         var subject = caller.userIdentity();
@@ -919,9 +922,10 @@ public final class TrainingDatasetStatementService {
                 .toList();
     }
 
-    private void requireManagedCustody(Key key, String manifest, String root, ExternalMediaAuthority authority,
+    private void requireManagedCustody(Key key, String manifest, String root,
+            DatasetExternalMediaManifest.Declaration declaration,
             List<DatasetExternalMediaManifest.DeclaredMember> selected) {
-        var managed = authority.declaration().managedPublications().keySet();
+        var managed = declaration.managedPublications().keySet();
         if (!managed.isEmpty()) {
             var members = selected.stream().map(DatasetExternalMediaManifest.DeclaredMember::memberId)
                     .filter(managed::contains).collect(java.util.stream.Collectors.toUnmodifiableSet());
