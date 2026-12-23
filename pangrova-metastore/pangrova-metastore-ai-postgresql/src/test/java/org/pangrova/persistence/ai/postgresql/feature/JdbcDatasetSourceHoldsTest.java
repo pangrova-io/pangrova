@@ -122,10 +122,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         var first = new Source("cat.raw.a", "4", "ICEBERG", "uuid-a", "s3://bucket/a", "schema-a");
         var second = new Source("cat.raw.b", "7", "LANCE", "uuid-b", "s3://bucket/b", "schema-b");
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "multi_media"), 1);
-        var base = definition(key, first);
-        var definition = new Definition(key, first, base.columns(), base.outputSchemaBase64(),
-                base.outputSchemaSha256(), base.retentionUntil(), base.pinOwner(),
-                TrainingDatasetReadStrategy.SNAPSHOT, SHA, false, true);
+        var definition = mediaDefinition(key, first);
         var a = new DatasetSourceHold(first, SHA, "manifest-a", definition.pinOwner());
         var b = secondary(definition, second);
         var old = catalog(key, first, second);
@@ -150,7 +147,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 List.of(a, b), false, NOW)).hasMessageContaining("ordinary inline SNAPSHOT");
         assertThat(owner.find(key)).isEmpty();
         document.put("read_strategy", "SNAPSHOT");
-        document.put("source_query", "SELECT a.id AS label FROM cat.raw.a a JOIN cat.raw.b b ON a.id=b.id");
+        document.put("source_query", "SELECT id AS label FROM cat.raw.a UNION ALL SELECT id FROM cat.raw.b");
         document.putArray("lineage").add(first.id()).add(second.id());
         association.put("sample-1", "absent.raw.source");
         assertThatThrownBy(() -> owner.createWithSources(mediaLogical(old, document), definition,
@@ -307,10 +304,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
     private static EnrolledPagedMedia enrollPagedMedia(JdbcTrainingDatasetLifecycleStore store, String name,
             Source first, Source second, DatasetMediaPageDeclaration.Header header) {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", name), 1);
-        var base = definition(key, first);
-        var definition = new Definition(key, first, base.columns(), base.outputSchemaBase64(),
-                base.outputSchemaSha256(), base.retentionUntil(), base.pinOwner(),
-                TrainingDatasetReadStrategy.SNAPSHOT, SHA, false, true);
+        var definition = mediaDefinition(key, first);
         var a = new DatasetSourceHold(first, SHA, "manifest-a", definition.pinOwner());
         var b = secondary(definition, second);
         var old = catalog(key, first, second);
@@ -319,7 +313,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 org.pangrova.common.json.CanonicalJsonMapper.readValueUnchecked(
                         old.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
         document.put("read_strategy", "SNAPSHOT");
-        document.put("source_query", "SELECT a.id AS label FROM cat.raw.a a JOIN cat.raw.b b ON a.id=b.id");
+        document.put("source_query", "SELECT id AS label FROM cat.raw.a UNION ALL SELECT id FROM cat.raw.b");
         document.putArray("lineage").add(first.id()).add(second.id());
         document.set("external_media", mapper.valueToTree(header));
         document.set("source_consistency", org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence.reference(
@@ -354,11 +348,38 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         }
     }
 
+    private static NamedStruct mediaSchema(String name) {
+        return NamedStruct.newBuilder().addNames(name).setStruct(Type.Struct.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED).addTypes(Type.newBuilder()
+                        .setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)))).build();
+    }
+
+    private static Definition mediaDefinition(Key key, Source first) {
+        var base = definition(key, first);
+        var id = key.id();
+        String ownerDigest = Sha256Digests.sha256Hex(
+                org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(
+                        List.of(id.tenantId(), id.catalogName(), id.schemaName(), id.datasetName(), key.version())));
+        byte[] schema = mediaSchema("label").toByteArray();
+        return new Definition(key, first, List.of("label"),
+                java.util.Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
+                base.retentionUntil(), SnapshotPinOwner.forTrainingDataset(ownerDigest).id(),
+                TrainingDatasetReadStrategy.SNAPSHOT, SHA, false, true);
+    }
+
     private static TrainingDatasetVersion mediaLogical(TrainingDatasetVersion old,
             com.fasterxml.jackson.databind.JsonNode document) {
         String json = org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(document);
+        var set = SetRel.newBuilder().setOp(SetRel.SetOp.SET_OP_UNION_ALL);
+        for (var source : old.sourceSnapshots().keySet().stream().sorted().toList()) {
+            set.addInputs(Rel.newBuilder().setRead(ReadRel.newBuilder().setNamedTable(
+                    ReadRel.NamedTable.newBuilder().addAllNames(List.of(source.split("\\."))))
+                    .setBaseSchema(mediaSchema("id"))));
+        }
+        byte[] plan = Plan.newBuilder().addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder()
+                .setInput(Rel.newBuilder().setSet(set)).addNames("label"))).build().toByteArray();
         return new TrainingDatasetVersion(old.id(), old.version(), old.ownerPrincipal(), old.sourceSnapshots(),
-                old.featureVersions(), old.labelColumn(), old.normalizedPlan(), old.normalizedPlanSha256(),
+                old.featureVersions(), old.labelColumn(), plan, Sha256Digests.sha256Hex(plan),
                 old.splitKind(), old.splitSeed(), old.splitSpecJson(), old.schemaJson(), old.lineageJson(),
                 json, Sha256Digests.sha256Hex(json), NOW);
     }
