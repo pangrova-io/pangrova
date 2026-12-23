@@ -84,12 +84,14 @@ struct Result {
   struct Value {std::string reference; OptionalLong observation; std::optional<std::string> payload; bool operator==(const Value&) const=default;};
   std::map<int64_t,Value> rows;
   uint64_t emitted{0};
+  uint64_t largestBatchRows{0};
   uint64_t spillBytes{0};
   std::string error;
 };
 
 // Asynchronous real SDK Task, using the same callback shape as GenerateSeriesDeterminismTest.
-Result execute(const substrait::Plan& plan, bool forceSpill=false, uint64_t spillLimit=64ULL<<20) {
+Result execute(const substrait::Plan& plan, bool forceSpill=false, uint64_t spillLimit=64ULL<<20,
+    uint32_t preferredRows=1, uint64_t preferredBytes=10ULL<<20) {
   static std::atomic<uint64_t> next{0};
   const auto registry=exec::FunctionRegistrySnapshot::capture();
   VeloxPlanConverter converter(registry);
@@ -102,6 +104,7 @@ Result execute(const substrait::Plan& plan, bool forceSpill=false, uint64_t spil
     DecodedVector ids(*batch->childAt(2)), left(*batch->childAt(3)), match(*batch->childAt(7)), payload(*batch->childAt(8));
     std::lock_guard guard(*lock);
     result->emitted+=batch->size();
+    result->largestBatchRows=std::max<uint64_t>(result->largestBatchRows,batch->size());
     for(vector_size_t i=0;i<batch->size();++i) {
       auto id=ids.valueAt<int64_t>(i);
       Result::Value row{left.valueAt<StringView>(i).str(),
@@ -112,7 +115,9 @@ Result execute(const substrait::Plan& plan, bool forceSpill=false, uint64_t spil
     return exec::BlockingReason::kNotBlocked;
   };
   std::unordered_map<std::string,std::string> settings{
-      {"require_function_registry_snapshot","true"},{"preferred_output_batch_rows","1"}};
+      {"require_function_registry_snapshot","true"},
+      {core::QueryConfig::kPreferredOutputBatchRows,std::to_string(preferredRows)},
+      {core::QueryConfig::kPreferredOutputBatchBytes,std::to_string(preferredBytes)}};
   std::optional<exec::TestScopedSpillInjection> injection;
   std::string scratch;
   auto removeScratch=folly::makeGuard([&] {
@@ -195,6 +200,32 @@ TEST(TemporalNativeSweepExecutionTest, RepeatedWidePayloadRemainsExactAndMissing
   auto excess=execute(temporalPlan(refs,obs,65536,64*1024));
   EXPECT_NE(excess.error.find("input byte limit exceeded"),std::string::npos);
   EXPECT_EQ(excess.emitted,0);
+}
+TEST(TemporalNativeSweepExecutionTest, PreferredOutputBytesBoundRepeatedWideWinner) {
+  pangrova::test::testMemoryManager();
+  constexpr uint64_t mib=1ULL<<20;
+  const std::string wide(mib,'W');
+  std::vector<Reference> refs;
+  for(int64_t i=0;i<12;++i)refs.push_back({1,10,i,"reference"});
+  const std::vector<Observation> obs{{1,10,0,9,wide}};
+  const auto plan=temporalPlan(refs,obs,65536,64ULL<<20);
+  const auto baseline=execute(plan,false,64ULL<<20,256,64*mib);
+  ASSERT_TRUE(baseline.error.empty())<<baseline.error;
+  ASSERT_EQ(baseline.emitted,refs.size());
+  const auto bounded=execute(plan,false,64ULL<<20,256,4*mib);
+  ASSERT_TRUE(bounded.error.empty())<<bounded.error;
+  EXPECT_EQ(bounded.rows,baseline.rows);
+  EXPECT_EQ(bounded.emitted,baseline.emitted);
+  EXPECT_LE(bounded.largestBatchRows,3); // 4 wide rows exceed 4 MiB including references
+  const auto oversized=execute(plan,false,64ULL<<20,256,mib/2);
+  ASSERT_TRUE(oversized.error.empty())<<oversized.error;
+  EXPECT_EQ(oversized.rows,baseline.rows);
+  EXPECT_EQ(oversized.emitted,baseline.emitted);
+  EXPECT_EQ(oversized.largestBatchRows,1); // admitted row wider than target still makes progress
+  for(const auto& ref:refs) {
+    EXPECT_EQ(bounded.rows.at(ref.id).observation,9);
+    EXPECT_EQ(bounded.rows.at(ref.id).payload,wide);
+  }
 }
 TEST(TemporalNativeSweepExecutionTest, ForcedSdkSpillPreservesHotGroupAndLateFailurePublishesNothing) {
   pangrova::test::testMemoryManager();

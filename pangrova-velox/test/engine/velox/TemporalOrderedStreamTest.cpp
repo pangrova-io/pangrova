@@ -52,6 +52,15 @@ TEST(TemporalOrderedStreamTest, BoundedHotGroupAcrossPagesAndRejectsLateInterval
   TemporalObservation row{{{7},1},0,0,0};bad.add(row,[](auto){});
   EXPECT_THROW(bad.add(row,[](auto){}),std::invalid_argument);
 }
+TEST(TemporalOrderedStreamTest, PreferredOutputBytesBatchWideRowsWithoutUnsignedUnderflow) {
+  constexpr uint64_t mib=1ULL<<20;
+  EXPECT_FALSE(temporalBatchWouldExceed(0,5*mib,4*mib,false)); // one admitted oversized row
+  EXPECT_TRUE(temporalBatchWouldExceed(5*mib,1,4*mib,true)); // never subtract past target
+  EXPECT_TRUE(temporalBatchWouldExceed(4*mib,1,4*mib,true));
+  EXPECT_FALSE(temporalBatchWouldExceed(3*mib,mib,4*mib,true));
+  EXPECT_TRUE(temporalBatchWouldExceed(3*mib,mib+1,4*mib,true));
+  EXPECT_TRUE(temporalBatchWouldExceed(std::numeric_limits<uint64_t>::max(),1,4*mib,true));
+}
 TEST(TemporalOrderedStreamTest, V1BudgetCountsBothSidesBeforePublication) {
   using B=TemporalInputBudget;
   B budget(65536,64ull*1024*1024);

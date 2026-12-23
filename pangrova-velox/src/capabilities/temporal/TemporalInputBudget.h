@@ -6,6 +6,11 @@
 #include <stdexcept>
 
 namespace pangrova::temporal::detail {
+/** The preferred batch target is soft for one already admitted row only. */
+inline bool temporalBatchWouldExceed(uint64_t used, uint64_t charge, uint64_t target, bool hasRows) {
+  return hasRows && (used >= target || charge > target - used);
+}
+
 /** Stage-global V1 admission. Keep original physical and correlation byte accounting.
  * A single bridge owns an instance per Task/split-group, not per pipeline.
  * Callers must stop on any rejected admission and must not publish before ready(). */

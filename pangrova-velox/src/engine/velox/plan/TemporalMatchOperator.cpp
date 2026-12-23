@@ -38,6 +38,10 @@ class UnaryTemporal : public vx::exec::Operator {
   void check() const {if(operatorCtx_->task()->isCancelled()) throw std::runtime_error("TemporalMatch task cancelled");}
   void advance(){if(++pos==batch->size()){decoded_.clear();batch.reset();pos=0;}}
   uint64_t bytes(const vx::RowVectorPtr& r) const {return std::max(r->estimateFlatSize(),r->retainedSize());}
+  uint64_t outputByteTarget() const {
+    return std::min<uint64_t>(node->config().max_input_bytes(),
+        operatorCtx_->task()->queryCtx()->queryConfig().preferredOutputBatchBytes());
+  }
   std::shared_ptr<TemporalBudgetBridge> bridge() const {
     VELOX_USER_CHECK_EQ(operatorCtx_->driverCtx()->splitGroupId,vx::exec::kUngroupedGroupId, "TemporalMatch requires ungrouped worker execution");
     auto value=operatorCtx_->task()->getCustomJoinBridge(operatorCtx_->driverCtx()->splitGroupId,node->bridgeId());
@@ -95,11 +99,12 @@ class IntervalOperator final: public UnaryTemporal {
     using Entry=std::pair<ObservationInterval,vx::RowVectorPtr>;
     std::vector<Entry> output;
     uint64_t used=0;
+    const auto batchTarget=outputByteTarget();
     const auto limit=std::max<size_t>(1,std::min<size_t>(outputBatchRows(),256));
     auto accept=[&](Entry entry){
       auto charge=bytes(entry.second);
-      if(!output.empty()&&charge>node->config().max_input_bytes()-used){pending_.emplace(std::move(entry));return;}
       VELOX_USER_CHECK_LE(charge,node->config().max_input_bytes(),"Temporal interval row exceeds input limit");
+      if(temporalBatchWouldExceed(used,charge,batchTarget,!output.empty())){pending_.emplace(std::move(entry));return;}
       used+=charge;output.emplace_back(std::move(entry));
     };
     if(pending_){auto entry=std::move(*pending_);pending_.reset();accept(std::move(entry));}
@@ -162,6 +167,7 @@ class SweepOperator final: public UnaryTemporal {
     const auto limit=std::max<size_t>(1,std::min<size_t>(outputBatchRows(),256));
     std::vector<std::pair<vx::RowVectorPtr,vx::RowVectorPtr>> output;
     uint64_t used=0;
+    const auto batchTarget=outputByteTarget();
     while(batch&&output.size()<limit){
       if(pos%128==0)check();
       auto& side=decoder(width);VELOX_CHECK(!side.isNullAt(pos));
@@ -184,7 +190,7 @@ class SweepOperator final: public UnaryTemporal {
           auto obs=match?active_:nullptr;
           const auto charge=bytes(ref)+(obs?bytes(obs):0);
           VELOX_USER_CHECK_LE(charge,node->config().max_input_bytes(),"Temporal output row exceeds input limit");
-          if(!output.empty()&&charge>node->config().max_input_bytes()-used)break;
+          if(temporalBatchWouldExceed(used,charge,batchTarget,!output.empty()))break;
           used+=charge;
           output.emplace_back(std::move(ref),std::move(obs));
         }
