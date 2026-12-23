@@ -96,4 +96,43 @@ public final class GenerationSourceAllocation {
         }
     }
 
+    /** Extracts the one catalog deployment from the actual original frozen relational splits. */
+    public String generatedInputDeployment(String source,
+            List<List<GenerationSplit>> partitionSplits) {
+        String deployment = null;
+        for (var partition : partitionSplits) {
+            List<DataSplit> splits = decode(partition, List.of(source), true);
+            for (var split : splits) {
+                if (!split.hasCatalog()) {
+                    throw new IllegalStateException("Generated input lacks its exact catalog deployment");
+                }
+                String actual = org.pangrova.common.crypto.Sha256Digests.sha256Hex(split.getCatalog().toByteArray());
+                if (deployment != null && !deployment.equals(actual)) {
+                    throw new IllegalStateException("Generated input spans different catalog deployments");
+                }
+                deployment = actual;
+            }
+        }
+        if (deployment == null) {
+            throw new IllegalStateException("Generated input lacks its original source coverage");
+        }
+        return deployment;
+    }
+
+    /** The already-fenced current catalog decoration is the only permitted historical split difference. */
+    public static boolean sameGeneratedPhysicalSplit(GenerationSplit actual, GenerationSplit original) {
+        if (original == null) return false;
+        try {
+            var selected = org.pangrova.protocol.v2.DataSplit.parseFrom(actual.canonicalSplitBytes());
+            var published = org.pangrova.protocol.v2.DataSplit.parseFrom(original.canonicalSplitBytes());
+            return selected.hasCatalog() && (!published.hasCatalog()
+                    || published.getCatalog().equals(selected.getCatalog()))
+                    && selected.toBuilder().clearCatalog().build().equals(published.toBuilder().clearCatalog().build())
+                    && org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(selected)
+                            .equals(org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(published));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Durable generated publication has malformed canonical split", malformed);
+        }
+    }
+
 }

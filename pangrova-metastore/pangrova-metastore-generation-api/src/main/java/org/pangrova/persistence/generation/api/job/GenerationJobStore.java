@@ -108,6 +108,41 @@ public interface GenerationJobStore {
             String tenantId, String artifactId, String generation,
             String sourceSnapshot, String executionId);
 
+    /** Selects and retains the exact two original owners for a bounded live generated ANN read. */
+    default GeneratedAnnRead retainGeneratedAnnRead(GenerationManifest index,
+            org.pangrova.execution.api.ownership.ExecutionAnchor query, String principal,
+            java.util.Map<String, GeneratedAnnQuerySource> sources,
+            GeneratedAnnModelCheck modelCheck) {
+        throw new UnsupportedOperationException("Generated ANN query transaction is unavailable");
+    }
+
+    /** Wire-stable physical selection and independently bound catalog deployment of the current query. */
+    record GeneratedAnnQuerySource(String splitId, String catalogDeploymentSha256) {
+        public GeneratedAnnQuerySource {
+            if (splitId == null || splitId.isBlank()) throw new IllegalArgumentException("Missing generated ANN split");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(catalogDeploymentSha256,
+                    "generated ANN query catalog deployment");
+        }
+    }
+
+    /** Issued only after revalidating both publishers, exact page receipts and pins on one owned transaction. */
+    record GeneratedAnnRead(GenerationManifest manifest, org.pangrova.execution.api.ownership.ExecutionAnchor anchor,
+            java.util.Set<String> sourceObjects, List<GenerationOutput> outputs) {
+        public GeneratedAnnRead {
+            java.util.Objects.requireNonNull(manifest);
+            java.util.Objects.requireNonNull(anchor);
+            sourceObjects = java.util.Set.copyOf(sourceObjects);
+            outputs = List.copyOf(outputs);
+        }
+    }
+
+    /** Deployment verifier consumes facts read from the original publisher; it cannot invent a query identity. */
+    @FunctionalInterface
+    interface GeneratedAnnModelCheck {
+        void require(GenerationManifest index, GenerationDispatchSpec indexDispatch,
+                GenerationDispatchSpec inputDispatch, String catalogDeployment);
+    }
+
     /** Immutable memory demand selected with the runnable job, before any attempt is claimed. */
     record RunnableJob(GenerationJobKey key, long maxMemoryBytes) {}
 

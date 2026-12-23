@@ -2,6 +2,7 @@ package org.pangrova.generation.codec.format;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.api.dependency.GenerationDependency;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.GeneratedVectorPublication;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
@@ -26,6 +27,25 @@ public final class GeneratedAnnReportEvidence {
                         new GenerationDependency(value.getKind(), value.getId(), value.getVersion())).toList())
                 .nativeGeneratedVectorIdentity(output.getSourceId(), output.getSourceSnapshot())
                 .map(GenerationDependencySet.NativeGeneratedVectorIdentity::publication);
+    }
+
+    /** Confirms live source identity with the original generated and index split in the existing wire codec. */
+    public static void requireQuerySplit(byte[] indexedBytes, byte[] generatedBytes, String deployment,
+            String requestedDeployment, String requestedSplit) {
+        try {
+            var stored = org.pangrova.protocol.v2.DataSplit.parseFrom(indexedBytes);
+            var original = org.pangrova.protocol.v2.DataSplit.parseFrom(generatedBytes);
+            if (!stored.hasCatalog()
+                    || !Sha256Digests.equalSha256(deployment, requestedDeployment)
+                    || !Sha256Digests.matchesSha256(stored.getCatalog().toByteArray(), deployment)
+                    || !stored.toBuilder().clearCatalog().build().equals(original.toBuilder().clearCatalog().build())
+                    || !org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(stored)
+                            .equals(requestedSplit)) {
+                throw new IllegalStateException("Generated ANN query differs from its original physical split");
+            }
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Generated ANN original physical split is malformed", malformed);
+        }
     }
 
     /** An original index report is replayed only under its frozen job and exact immutable provider receipts. */
@@ -55,4 +75,25 @@ public final class GeneratedAnnReportEvidence {
             throw new IllegalArgumentException("Generated ANN report lacks exact complete consumed rows");
         }
     }
+    /** Verifies the actual single frozen embedding binding of the original generated publisher. */
+    public static boolean usesOriginalModel(GenerationDispatchSpec original,
+            String modelName, String deploymentVersion, String modelSignature) {
+        if (original.stageGraph().stages().size() != 1) return false;
+        try {
+            var stage = original.stageGraph().requireStage(0);
+            var invoked = org.pangrova.protocol.v2.OperatorBindingSet.parseFrom(stage.bindingSetBytes())
+                    .getBindingsList().stream().filter(org.pangrova.protocol.v2.OperatorBinding::hasModel).toList();
+            if (invoked.size() != 1) return false;
+            var binding = invoked.get(0);
+            var ref = binding.getModel().getModel();
+            return org.pangrova.protocol.capability.CapabilityIdentities.matches(binding.getCapability(),
+                    org.pangrova.protocol.capability.BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
+                    && modelName.equals(ref.getId()) && deploymentVersion.equals(ref.getVersion())
+                    && Sha256Digests.equalSha256(modelSignature,
+                            java.util.HexFormat.of().formatHex(ref.getSignatureSha256().toByteArray()));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Generated ANN producer has malformed frozen bindings", malformed);
+        }
+    }
+
 }

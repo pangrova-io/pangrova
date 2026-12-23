@@ -9,6 +9,7 @@ import org.pangrova.persistence.generation.postgresql.execution.PostgresGenerati
 import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority;
 import org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore;
 import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.page.GenerationLease;
@@ -50,6 +51,7 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
 
     private final GenerationTransactionAuthority transactionAuthority;
     private final GenerationExecutionTransactionFence executionFence;
+    private final org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence queryFence;
     private final GenerationPublicationCandidates publicationCandidates;
 
     /** Uses explicitly assembled current authority and execution fencing on each store transaction. */
@@ -57,7 +59,15 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
             DataSource dataSource, GenerationTransactionAuthority transactionAuthority,
             GenerationExecutionTransactionFence executionFence,
             GenerationPublicationCandidates publicationCandidates) {
+        this(dataSource, transactionAuthority, executionFence, publicationCandidates, null);
+    }
+
+    /** Original query ownership is supplied by the production Query transaction fence. */
+    public PostgresGenerationJobStore(DataSource dataSource, GenerationTransactionAuthority transactionAuthority,
+            GenerationExecutionTransactionFence executionFence, GenerationPublicationCandidates publicationCandidates,
+            org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence queryFence) {
         super(dataSource);
+        this.queryFence = queryFence;
         this.transactionAuthority = java.util.Objects.requireNonNull(transactionAuthority, "transactionAuthority");
         this.executionFence = java.util.Objects.requireNonNull(executionFence, "executionFence");
         this.publicationCandidates = Objects.requireNonNull(publicationCandidates, "publicationCandidates");
@@ -466,6 +476,16 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
                 }
             }
         });
+    }
+
+    @Override
+    public GeneratedAnnRead retainGeneratedAnnRead(GenerationManifest index,
+            org.pangrova.execution.api.ownership.ExecutionAnchor query, String principal,
+            java.util.Map<String, GeneratedAnnQuerySource> sources,
+            GeneratedAnnModelCheck modelCheck) {
+        return inTransaction("retain exact generated ANN query window", connection ->
+                PostgresGeneratedAnnQueryRead.retain(connection, transactionAuthority, queryFence,
+                        index, query, principal, sources, modelCheck));
     }
 
     @Override

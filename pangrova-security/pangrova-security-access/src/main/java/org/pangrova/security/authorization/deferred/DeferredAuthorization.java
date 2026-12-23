@@ -48,6 +48,20 @@ public final class DeferredAuthorization {
         return roles;
     }
 
+    /** Re-checks a single raw SELECT without granting or requiring a write permission. */
+    public Set<String> requireRawSelect(Connection connection, String principal, TablePermission permission,
+            PolicyObserver observer) throws SQLException {
+        if (principal == null || principal.isBlank() || permission.privilege() != Privilege.SELECT
+                || permission.readMode() != AuthorizedReadMode.RAW_READ || permission.columns().isEmpty()) {
+            throw new AuthorizationDeniedException("Raw artifact reads require an exact authenticated SELECT");
+        }
+        publicationLock.lockPublication(connection);
+        Set<String> roles = currentRoles.requireCurrentRoles(connection, principal);
+        requirePermission(currentGrants.readRoleGrants(connection, roles), permission);
+        requireCurrentPolicy(connection, principal, roles, permission, observer);
+        return roles;
+    }
+
     private static void requirePermission(List<PrivilegeGrant> grants, TablePermission permission) {
         var table = permission.table();
         var matching = grants.stream().filter(grant -> grant.privilege().implies(permission.privilege())).toList();

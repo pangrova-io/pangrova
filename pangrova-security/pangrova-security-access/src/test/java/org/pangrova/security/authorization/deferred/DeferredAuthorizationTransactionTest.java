@@ -62,6 +62,23 @@ class DeferredAuthorizationTransactionTest {
     }
 
     @Test
+    void rawReadRequiresOnlySelectButNeverBypassesCurrentRowOrColumnPolicy() throws Exception {
+        var connection = borrowedConnection();
+        var authorization = new DeferredAuthorization(c -> assertThat(c).isSameAs(connection),
+                (c, p) -> ROLES,
+                (c, r) -> grants().stream().filter(grant -> grant.privilege() == Privilege.SELECT).toList());
+        var permission = SCOPE.permissions().get(0);
+        assertThat(authorization.requireRawSelect(connection, "alice", permission,
+                (c, p, r, scope) -> PolicySnapshot.empty())).isEqualTo(ROLES);
+        assertThatThrownBy(() -> authorization.requireRawSelect(connection, "alice", permission,
+                (c, p, r, scope) -> new PolicySnapshot(Optional.of("true"), Map.of())))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("row or column");
+        assertThatThrownBy(() -> authorization.requireRawSelect(connection, "alice", permission,
+                (c, p, r, scope) -> new PolicySnapshot(Optional.empty(), Map.of("email", Optional.of("NULL")))))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("row or column");
+    }
+
+    @Test
     void lockFailureDoesNotReadStaleAuthorityOrReplaceTheFailure() {
         var failure = new SQLException("publication lock unavailable");
         var authorization = new DeferredAuthorization(c -> { throw failure; },
@@ -82,7 +99,9 @@ class DeferredAuthorizationTransactionTest {
 
     @Test
     void absentAuthenticatedSubjectStopsBeforeAcquiringLock() {
-        var authorization = new DeferredAuthorization(c -> { throw new AssertionError("lock acquired"); },
+        var authorization = new DeferredAuthorization(c -> {
+            throw new AssertionError("lock acquired");
+        },
                 (c, p) -> ROLES, (c, r) -> grants());
         assertThatThrownBy(() -> authorization.requireCurrent(borrowedConnection(), " ", SCOPE,
                 (c, p, r, permission) -> PolicySnapshot.empty()))

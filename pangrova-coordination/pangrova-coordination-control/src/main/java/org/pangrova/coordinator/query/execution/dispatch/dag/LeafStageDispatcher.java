@@ -186,7 +186,7 @@ final class LeafStageDispatcher {
         for (int first = 0; first < prepared.taskCount();) {
             int last = first + Math.min(QueryStateJournal.MAX_TASK_ISSUANCE_BATCH, prepared.taskCount() - first);
             var taskBindings = prepared.hasArtifacts()
-                    ? materializeArtifactBindings(input.session().tenantId(), templates,
+                    ? materializeArtifactBindings(input.execution(), templates,
                             prepared.partitionedSplits().subList(first, last))
                     : java.util.Collections.nCopies(last - first, templates);
             dispatchPreparedWindow(input, prepared, dispatches, first, last, taskBindings, allowCapacityDeferral);
@@ -896,11 +896,15 @@ final class LeafStageDispatcher {
     }
 
     private List<List<OperatorBinding>> materializeArtifactBindings(
-            String tenantId, List<OperatorBinding> bindings, List<List<DataSplit>> taskSplits) {
+            StageExecutionContext execution, List<OperatorBinding> bindings, List<List<DataSplit>> taskSplits) {
         if (artifactBindingResolver == null) {
             throw new IllegalStateException("artifact retrieval plan has no durable metadata resolver");
         }
-        return artifactBindingResolver.materializeForTasks(tenantId, bindings, taskSplits).stream()
+        var anchor = execution instanceof StageExecutionContext.Live live
+                ? live.queryAnchor().map(value -> new PublishedGenerationBindingResolver.LiveRead(
+                        value, live.principal()))
+                : Optional.<PublishedGenerationBindingResolver.LiveRead>empty();
+        return artifactBindingResolver.materializeForTasks(execution.tenantId(), anchor, bindings, taskSplits).stream()
                 .map(GenerationPartitionResources::bind).toList();
     }
 

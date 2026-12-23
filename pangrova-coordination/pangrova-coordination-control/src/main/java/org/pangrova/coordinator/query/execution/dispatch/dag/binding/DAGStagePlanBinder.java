@@ -8,6 +8,7 @@ import org.pangrova.planner.api.result.ResultColumnModel;
 import org.pangrova.coordinator.generation.read.GeneratedValueReadResolver;
 import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.ResolvedRetrievalGeneration;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.execution.stage.QueryExecutionScope;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RetrievalGenerationResolver;
@@ -84,7 +85,12 @@ public final class DAGStagePlanBinder {
                 compiled.retrievalTopKHints(), compiled.aiInvocationHints());
         Map<String, ResolvedRetrievalGeneration> artifacts =
                 queryContext == null ? Map.of() : retrievalArtifactResolver.resolve(readable,
-                        queryContext.retrievalArtifacts(), queryContext.retrievalMerge(), splits);
+                        queryContext.retrievalArtifacts(), queryContext.retrievalMerge(), splits,
+                        queryContext.execution() instanceof StageExecutionContext.Live live
+                                ? live.queryAnchor().map(anchor ->
+                                        new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver
+                                                .LiveRead(anchor, live.principal()))
+                                : java.util.Optional.empty());
         BoundExecutionPlan retrievalPlan = bindRetrieval(
                 readable, input.session().queryId(), plan.stageId(), outputStage,
                 splits.isEmpty(), queryContext, artifacts);

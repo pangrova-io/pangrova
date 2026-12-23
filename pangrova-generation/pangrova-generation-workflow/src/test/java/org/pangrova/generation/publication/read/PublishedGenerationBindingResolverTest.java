@@ -304,6 +304,42 @@ class PublishedGenerationBindingResolverTest {
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("generated VECTOR input");
     }
 
+    @Test
+    void exactTransactionEvidenceAdmitsOnlyTheSameGeneratedAnnQueryOwnerAtAllThreeEntrypoints() {
+        var fixture = frozenGeneratedVectorIndex();
+        var store = fixture.store();
+        var resolver = new PublishedGenerationBindingResolver(store);
+        var now = java.time.Instant.parse("2026-01-01T00:00:00Z");
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                "query-1", "coordinator", "incarnation", 7, now, now.plusSeconds(20));
+        var foreign = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                "query-1", "coordinator", "other", 8, now, now.plusSeconds(20));
+        var scope = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
+        var selected = fixture.splits().stream().map(split -> split.toBuilder().setCatalog(
+                org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")).build())
+                .toList();
+        var manifest = store.findPublishedGeneration(TENANT, "index-1", "7", "snapshot-1").orElseThrow();
+        var identity = manifest.dependencySet().nativeGeneratedVectorIdentity(
+                manifest.sourceId(), manifest.sourceSnapshot()).orElseThrow();
+        resolver.installGeneratedAnnRead((index, indexGraph, sourceGraph, catalog) -> {});
+        store.generatedQuery = anchor;
+        assertThat(resolver.resolveGeneratedAnn(intent(), selected, scope, identity.source(), "embedding"))
+                .isPresent();
+        assertThat(resolver.resolveGeneratedAnn(intent(), selected, scope, identity.source(), "other"))
+                .isEmpty();
+        var outputs = resolver.materializeForTasks(TENANT, Optional.of(scope),
+                List.of(fixture.binding()), List.of(selected));
+        assertThat(outputs.get(0).get(0).getArtifacts(0).getSplitObjectsCount()).isEqualTo(3);
+        var issued = store.lastGeneratedRead;
+        var prepared = Map.of(PublishedGenerationBindingResolver.publicationRead(fixture.binding().getArtifacts(0)),
+                new PublishedInput(manifest, issued.outputs(), issued.sourceObjects(), Optional.empty(),
+                        Optional.of(issued)));
+        assertThat(PublishedGenerationBindingResolver.materializePrepared(List.of(fixture.binding()),
+                selected, prepared, Optional.of(anchor))).isEqualTo(outputs.get(0));
+        assertThatThrownBy(() -> PublishedGenerationBindingResolver.materializePrepared(List.of(fixture.binding()),
+                selected, prepared, Optional.of(foreign))).hasMessageContaining("fenced query window");
+    }
+
     private record FrozenGeneratedVectorFixture(StoreStub store, OperatorBinding binding, List<DataSplit> splits) {}
 
     private static FrozenGeneratedVectorFixture frozenGeneratedVectorIndex() {
@@ -442,6 +478,21 @@ class PublishedGenerationBindingResolverTest {
         private final boolean bm25;
         private final GenerationDependencySet dependencies;
         private int rangeReads;
+        private org.pangrova.execution.api.ownership.ExecutionAnchor generatedQuery;
+        private GeneratedAnnRead lastGeneratedRead;
+
+        @Override
+        public GeneratedAnnRead retainGeneratedAnnRead(GenerationManifest index,
+                org.pangrova.execution.api.ownership.ExecutionAnchor owner, String principal,
+                Map<String, GeneratedAnnQuerySource> sources, GeneratedAnnModelCheck modelCheck) {
+            if (!owner.equals(generatedQuery) || !"owner".equals(principal)
+                    || !sources.keySet().equals(Set.of("object-a"))) {
+                throw new IllegalStateException("wrong test query scope");
+            }
+            lastGeneratedRead = new GeneratedAnnRead(index, owner, sources.keySet(), outputs);
+            return lastGeneratedRead;
+        }
+
         private int dispatchReads;
         private ArtifactStorageAuthority originalStorage = indexStorage();
         private org.pangrova.generation.api.enums.GenerationExecutionKind executionKind =

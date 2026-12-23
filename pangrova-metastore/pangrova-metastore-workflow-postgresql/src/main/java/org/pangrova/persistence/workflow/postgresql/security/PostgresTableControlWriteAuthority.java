@@ -44,6 +44,12 @@ public final class PostgresTableControlWriteAuthority implements TableControlWri
         return authorization.requireCurrent(connection, principal, scope, this::observe);
     }
 
+    @Override
+    public void requireRawSelect(Connection connection, String principal, TablePermission permission)
+            throws SQLException {
+        authorization.requireRawSelect(connection, principal, permission, this::observe);
+    }
+
     private PolicySnapshot observe(Connection connection, String principal, Set<String> roles,
             TablePermission permission) throws SQLException {
         var table = permission.table();

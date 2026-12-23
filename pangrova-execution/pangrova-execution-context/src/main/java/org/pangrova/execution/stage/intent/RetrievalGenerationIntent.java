@@ -24,7 +24,15 @@ public record RetrievalGenerationIntent(
         NativeSourceIdentity sourceProof,
         CapabilityRef capability,
         List<NamedValue> invocationOptions,
-        int candidateLimit) {
+        int candidateLimit,
+        java.util.Optional<String> generatedVectorColumn) {
+
+    public RetrievalGenerationIntent(String tenantId, String planSourceKey, String artifactId, String artifactType,
+            String generation, String sourceId, String sourceSnapshot, NativeSourceIdentity sourceProof,
+            CapabilityRef capability, List<NamedValue> invocationOptions, int candidateLimit) {
+        this(tenantId, planSourceKey, artifactId, artifactType, generation, sourceId, sourceSnapshot,
+                sourceProof, capability, invocationOptions, candidateLimit, java.util.Optional.empty());
+    }
 
     public RetrievalGenerationIntent {
         requireText(tenantId, "tenantId");
@@ -48,6 +56,12 @@ public record RetrievalGenerationIntent(
                                 .MAX_CANDIDATE_ROWS) {
             throw new IllegalArgumentException("candidateLimit is outside the bounded range");
         }
+        java.util.Objects.requireNonNull(generatedVectorColumn).ifPresent(column -> {
+            requireText(column, "generated ANN target column");
+            if (!"VECTOR_INDEX".equals(artifactType) || !planSourceKey.equals("VECTOR:" + column)) {
+                throw new IllegalArgumentException("Generated ANN intent differs from its exact target");
+            }
+        });
         invocationOptions = List.copyOf(invocationOptions);
         java.util.HashSet<String> names = new java.util.HashSet<>();
         if (invocationOptions.stream().anyMatch(option -> option.getName().isBlank()

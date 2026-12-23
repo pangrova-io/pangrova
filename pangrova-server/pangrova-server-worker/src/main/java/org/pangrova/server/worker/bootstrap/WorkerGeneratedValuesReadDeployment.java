@@ -61,7 +61,8 @@ final class WorkerGeneratedValuesReadDeployment {
         }
         return new OriginalRead(config.tenant(), authority, config.maximumReadBytes(),
                 () -> NativeGeneratedValuesReadQualification.readOnlyBinding(
-                        config.tenant(), config.catalog(), config.root(), config.profile(credentials.get())));
+                        config.tenant(), config.catalog(), config.root(),
+                        config.location(credentials.get()).profile()));
     }
 
     private static IllegalArgumentException mismatch() {

@@ -186,11 +186,18 @@ public interface GenerationStageExecutionStore {
 
     /** Immutable publication evidence already read on the claim connection, not a second pool borrow. */
     record PublishedInput(GenerationManifest manifest, List<GenerationOutput> outputs,
-            Set<String> sourceObjectIds, Optional<GenerationDispatchSpec> originalDispatch) {
+            Set<String> sourceObjectIds, Optional<GenerationDispatchSpec> originalDispatch,
+            Optional<org.pangrova.persistence.generation.api.job.GenerationJobStore.GeneratedAnnRead> generatedAnn) {
         public PublishedInput {
             outputs = List.copyOf(outputs);
             sourceObjectIds = Set.copyOf(sourceObjectIds);
             originalDispatch = Objects.requireNonNull(originalDispatch);
+            generatedAnn = Objects.requireNonNull(generatedAnn);
+        }
+
+        public PublishedInput(GenerationManifest manifest, List<GenerationOutput> outputs,
+                Set<String> sourceObjectIds, Optional<GenerationDispatchSpec> originalDispatch) {
+            this(manifest, outputs, sourceObjectIds, originalDispatch, Optional.empty());
         }
 
         /** Existing non-generated evidence carries no additional writer graph. */

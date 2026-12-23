@@ -85,10 +85,11 @@ class GeneratedInputWitnessDispatchOwnerTest {
             throw new AssertionError("No placement");
         }, () -> transport, new DispatchCanceller(transport, tracker), tracker, ignored -> {}, role, Clock.systemUTC());
         var detail = GeneratedInputWitnessReadContract.detail("original", artifact());
-        var template = org.pangrova.protocol.CanonicalTaskRequestTestFixture.builder("task", "child",
+        var template = org.pangrova.coordinator.CanonicalTaskRequestTestFixture.builder("task", "child", 0, 0,
                 org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ,
                 GeneratedInputWitnessReadContract.plan(detail).toByteArray());
-        var task = template.setResourceGrant(template.getResourceGrant().toBuilder()
+        var task = template.setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
+                .setGrantId("task:grant").setCpuSlots(2).setNativeMemoryBytes(1_048_576)
                 .setObjectStoreReadBytes(detail.getObjectReadBytes()).setFillKeys(detail.getRowCount())
                 .setShuffleBufferBytes(1024))
                 .setExecutionOptions(org.pangrova.protocol.v2.TaskExecutionOptions.newBuilder().setDirectResultOutput(true))

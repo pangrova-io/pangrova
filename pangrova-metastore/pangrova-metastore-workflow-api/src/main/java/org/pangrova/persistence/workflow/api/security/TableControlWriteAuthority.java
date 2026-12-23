@@ -19,4 +19,10 @@ public interface TableControlWriteAuthority {
     /** Returns the same direct roles used to validate this scope. */
     Set<String> requireCurrent(Connection connection, String principal, DeferredAuthorizationScope scope)
             throws SQLException;
+
+    /** Same metadata owner, current raw SELECT only; providers without this scope fail closed. */
+    default void requireRawSelect(Connection connection, String principal,
+            DeferredAuthorizationScope.TablePermission permission) throws SQLException {
+        throw new UnsupportedOperationException("Current raw SELECT ownership is unavailable");
+    }
 }

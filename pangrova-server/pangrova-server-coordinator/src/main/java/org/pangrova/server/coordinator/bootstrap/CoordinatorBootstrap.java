@@ -148,6 +148,7 @@ public final class CoordinatorBootstrap {
     private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
     private volatile CoordinatorGeneratedAnnModelDeployment generatedAnnModel;
+    private volatile CoordinatorNativeIndexReadDeployment generatedAnnIndexReader;
     private CoordinatorGeneratedValuesReadDeployment generatedValuesRead;
     private CoordinatorGeneratedValuesOutputDeployment generatedValuesOutput;
     private HttpBootstrap http;
@@ -351,6 +352,7 @@ public final class CoordinatorBootstrap {
         query = buildQueryBootstrap();
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
+        if (generatedAnnModel != null) query.configureGeneratedAnnRead(this::requireGeneratedAnnQueryModel);
         var generatedOutput = snapshotGeneratedValuesOutput();
         if (generatedOutput != null) query.configureGeneratedValuesOutput(generatedOutput);
         var generatedRead = snapshotGeneratedValuesRead();
@@ -1410,6 +1412,45 @@ public final class CoordinatorBootstrap {
     }
 
     /** Install the exact writer beside the original producer and durable dispatch owner. */
+    private void requireGeneratedAnnQueryModel(org.pangrova.generation.api.publication.GenerationManifest index,
+            org.pangrova.generation.api.job.GenerationDispatchSpec indexDispatch,
+            org.pangrova.generation.api.job.GenerationDispatchSpec inputDispatch, String deployment) {
+        var reader = generatedAnnIndexReader;
+        var writer = nativeIndexOutput;
+        var workers = getWorkerManager();
+        if (reader == null || writer == null || workers == null || !reader.geometry().tenant().equals(index.tenantId())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(reader.proof().observedArtifacts()
+                        .inventorySha256(), writer.proof().observedArtifacts().inventorySha256())
+                || workers.getActiveWorkers().stream().noneMatch(worker -> reader.workerId().equals(worker.workerId())
+                        && reader.executionIdentity().equals(worker.workerExecutionIdentity())
+                        && worker.copyTaskTlsPort() > 0
+                        && org.pangrova.common.crypto.Sha256Digests.matchesSha256(
+                                worker.capabilityInventory().toByteArray(),
+                                reader.proof().observedArtifacts().inventorySha256()))) {
+            throw new IllegalStateException("Generated ANN query needs its original independent Native index reader");
+        }
+        var identity = index.dependencySet().nativeGeneratedVectorIdentity(index.sourceId(), index.sourceSnapshot())
+                .orElseThrow();
+        var input = identity.publication();
+        var table = inputDispatch.authorizationScope().definitionSnapshot().orElseThrow().declaration().table();
+        var graph = indexDispatch.stageGraph();
+        var models = graph.modelSnapshots();
+        var outputs = org.pangrova.generation.execution.template.GenerationStageTemplateCodec
+                .read(graph.requireStage(0), models).operatorBindings().stream()
+                .filter(org.pangrova.protocol.v2.OperatorBinding::hasOutputArtifact).toList();
+        if (models.size() != 1 || outputs.size() != 1) {
+            throw new IllegalStateException("Generated ANN query has no exact original model or Native build");
+        }
+        var measured = measureGeneratedAnnModel(
+                new org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.Measurement(
+                        index.tenantId(), table.catalog(), deployment, index.sourceId(), index.sourceSnapshot(),
+                        input.targetColumn(), input.artifactId(), input.generation(), input.manifestSha256(),
+                        models.get(0)), outputs.get(0).getCapability());
+        if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(input.modelArtifactSha256(), measured)) {
+            throw new IllegalStateException("Generated ANN query model changed after original publication");
+        }
+    }
+
     synchronized void configureGeneratedAnnModel(CoordinatorGeneratedAnnModelDeployment installed) {
         if (generatedAnnModel != null || !lifecycle.canConfigureStartup()) {
             throw new IllegalStateException("Generated ANN measurement must be installed before startup");
@@ -1469,6 +1510,7 @@ public final class CoordinatorBootstrap {
         }
         config.requireAuthenticatedTenancy();
         nativeReadReceiptPorts.bindPrivateNativeIndexRead(installed);
+        generatedAnnIndexReader = installed;
     }
 
     /** Configure the single exact index retirement path before the maintenance scheduler can start. */

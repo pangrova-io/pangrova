@@ -174,6 +174,16 @@ final class QueryBootstrap {
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
+    private org.pangrova.persistence.generation.api.job.GenerationJobStore.GeneratedAnnModelCheck generatedAnnRead;
+
+    void configureGeneratedAnnRead(
+            org.pangrova.persistence.generation.api.job.GenerationJobStore.GeneratedAnnModelCheck check) {
+        if (generatedAnnRead != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Generated ANN read must be configured by its original Coordinator");
+        }
+        generatedAnnRead = java.util.Objects.requireNonNull(check);
+    }
+
     private org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment
             generatedValuesRead;
 
@@ -705,6 +715,9 @@ final class QueryBootstrap {
         var publishedReads = artifactBuildStore == null ? null
                 : new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
                         artifactBuildStore);
+        if (publishedReads != null && generatedAnnRead != null) {
+            publishedReads.installGeneratedAnnRead(generatedAnnRead);
+        }
         org.pangrova.semantic.api.version.SemanticViewStore semanticViewStore =
                 metadataDataSource == null ? null
                         : new org.pangrova.persistence.semantic.postgresql.JdbcSemanticViewStore(

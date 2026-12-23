@@ -2,7 +2,7 @@ package org.pangrova.server.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.security.api.secret.SecretReference;
@@ -81,8 +81,8 @@ public record GeneratedValuesReadConfiguration(String workerId, String tenant, S
     }
 
     /** Credentials resolved by the independently signed Worker only, never by the Coordinator. */
-    public StorageProfile profile(Map<String, String> credentials) {
-        return geometry().location(root, credentials).profile();
+    public ObjectLocation location(Map<String, String> credentials) {
+        return geometry().location(root, credentials);
     }
 
     private GeneratedValuesStorageGeometry geometry() {

@@ -4,7 +4,6 @@ import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQu
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.protocol.v2.DataSplit;
 
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput;
 
@@ -12,6 +11,7 @@ import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.identity.GenerationJobKey;
+import org.pangrova.generation.codec.format.GeneratedAnnReportEvidence;
 import org.pangrova.generation.codec.execution.GenerationSourceAllocation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.api.output.GenerationOutput;
@@ -159,7 +159,8 @@ final class PostgresGenerationPublishedInputs {
         if (!originalTarget.equals(expected.publication().targetColumn())) {
             throw new IllegalStateException("Generated ANN target differs from its original published target");
         }
-        String deployment = generatedInputDeployment(consumer, manifest.sourceId(), partitionSplits);
+        String deployment = GenerationSourceAllocation.of(consumer)
+                .generatedInputDeployment(manifest.sourceId(), partitionSplits);
         PostgresSnapshotPinLedger.requireBoundIndexForRead(connection, consumer, dispatch);
         GeneratedValueSnapshotPinLedger.retainForExecution(connection, manifest.tenantId(), manifest.jobId(),
                 manifest.artifactId(), manifest.generation(), manifest.sourceId(), manifest.sourceSnapshot(),
@@ -227,28 +228,9 @@ final class PostgresGenerationPublishedInputs {
                 ? model.deploymentVersion().substring("sha256:".length()) : model.deploymentVersion();
         if (!Sha256Digests.equalSha256(expected.modelArtifactSha256(), deployment)
                 || !Sha256Digests.equalSha256(expected.modelSignatureSha256(), model.signature())
-                || !usesOriginalModel(original, model)) {
+                || !GeneratedAnnReportEvidence.usesOriginalModel(original, model.logicalName(),
+                        model.deploymentVersion(), model.signature())) {
             throw new IllegalStateException("Generated ANN model identity differs from its original publisher");
-        }
-    }
-
-    private static boolean usesOriginalModel(GenerationDispatchSpec original,
-            org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot model) {
-        if (original.stageGraph().stages().size() != 1) return false;
-        try {
-            var stage = original.stageGraph().requireStage(0);
-            var invoked = org.pangrova.protocol.v2.OperatorBindingSet.parseFrom(stage.bindingSetBytes())
-                    .getBindingsList().stream().filter(org.pangrova.protocol.v2.OperatorBinding::hasModel).toList();
-            if (invoked.size() != 1) return false;
-            var binding = invoked.get(0);
-            var ref = binding.getModel().getModel();
-            return org.pangrova.protocol.capability.CapabilityIdentities.matches(binding.getCapability(),
-                    org.pangrova.protocol.capability.BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
-                    && model.logicalName().equals(ref.getId()) && model.deploymentVersion().equals(ref.getVersion())
-                    && Sha256Digests.equalSha256(model.signature(),
-                            java.util.HexFormat.of().formatHex(ref.getSignatureSha256().toByteArray()));
-        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-            throw new IllegalStateException("Generated ANN producer has malformed frozen bindings", malformed);
         }
     }
 
@@ -265,47 +247,8 @@ final class PostgresGenerationPublishedInputs {
                 || !new GenerationJobKey(consumer.tenantId(), consumer.jobId()).executionId().equals(executionId)) {
             throw new IllegalStateException("Generated stage read lacks its exact retained export consumer");
         }
-        String deployment = generatedInputDeployment(consumer, manifest.sourceId(), partitionSplits);
+        String deployment = allocation.generatedInputDeployment(manifest.sourceId(), partitionSplits);
         GeneratedValueSnapshotPinLedger.retainForDurableExport(connection, manifest, dispatch, deployment, executionId);
-    }
-
-    private static String generatedInputDeployment(GenerationJob consumer, String source,
-            List<List<GenerationSplit>> partitionSplits) {
-        var allocation = GenerationSourceAllocation.of(consumer);
-        String deployment = null;
-        for (var partition : partitionSplits) {
-            List<DataSplit> splits = allocation.decode(partition, List.of(source), true);
-            for (var split : splits) {
-                if (!split.hasCatalog()) {
-                    throw new IllegalStateException("Generated input lacks its exact catalog deployment");
-                }
-                String actual = Sha256Digests.sha256Hex(split.getCatalog().toByteArray());
-                if (deployment != null && !deployment.equals(actual)) {
-                    throw new IllegalStateException("Generated input spans different catalog deployments");
-                }
-                deployment = actual;
-            }
-        }
-        if (deployment == null) {
-            throw new IllegalStateException("Generated input lacks its original source coverage");
-        }
-        return deployment;
-    }
-
-    /** The already-fenced current catalog decoration is the only permitted historical split difference. */
-    private static boolean sameGeneratedPhysicalSplit(GenerationSplit actual, GenerationSplit original) {
-        if (original == null) return false;
-        try {
-            var selected = org.pangrova.protocol.v2.DataSplit.parseFrom(actual.canonicalSplitBytes());
-            var published = org.pangrova.protocol.v2.DataSplit.parseFrom(original.canonicalSplitBytes());
-            return selected.hasCatalog() && (!published.hasCatalog()
-                    || published.getCatalog().equals(selected.getCatalog()))
-                    && selected.toBuilder().clearCatalog().build().equals(published.toBuilder().clearCatalog().build())
-                    && org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(selected)
-                            .equals(org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(published));
-        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-            throw new IllegalStateException("Durable generated publication has malformed canonical split", malformed);
-        }
     }
 
     private static void loadPublicationWindow(Connection connection, String tenantId, GenerationManifest manifest,
@@ -343,7 +286,8 @@ final class PostgresGenerationPublishedInputs {
                 if (!covered.add(split.dataObjectId())) {
                     throw new IllegalStateException("Durable publication inputs repeat a physical source object");
                 }
-                boolean exact = generated ? sameGeneratedPhysicalSplit(split, generatedSplits.get(split.dataObjectId()))
+                boolean exact = generated ? GenerationSourceAllocation.sameGeneratedPhysicalSplit(
+                        split, generatedSplits.get(split.dataObjectId()))
                         : split.splitSha256().equalsIgnoreCase(checksums.get(split.dataObjectId()));
                 if (!exact) {
                     throw new IllegalStateException(

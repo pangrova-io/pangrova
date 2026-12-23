@@ -33,8 +33,9 @@ public final class PostgresGenerationStores {
     private final GenerationTransactionAuthority authority;
     private final GenerationTransactionInputs inputs;
 
+    private static final JdbcExecutionTransactionFence QUERY_FENCE = new JdbcExecutionTransactionFence();
     private static final GenerationExecutionTransactionFence EXECUTION_FENCE =
-            new PostgresGenerationExecutionFence(new JdbcExecutionTransactionFence());
+            new PostgresGenerationExecutionFence(QUERY_FENCE);
 
     private static final DeferredTenantAuthority TENANT_AUTHORITY = new PostgresDeferredTenantAuthority();
     private static final GenerationPublicationCandidates PUBLICATION_CANDIDATES =
@@ -58,7 +59,7 @@ public final class PostgresGenerationStores {
 
     public PostgresGenerationJobStore builds(DataSource dataSource) {
         return new PostgresGenerationJobStore(
-                dataSource, authority, EXECUTION_FENCE, PUBLICATION_CANDIDATES);
+                dataSource, authority, EXECUTION_FENCE, PUBLICATION_CANDIDATES, QUERY_FENCE);
     }
 
     public GenerationStageExecutionStore stages(DataSource dataSource) {

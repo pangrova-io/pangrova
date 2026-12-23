@@ -148,7 +148,7 @@ artifacts:
     moduleName: org.pangrova.generation.workflow
     packageRoots: [org.pangrova.generation.execution, org.pangrova.generation.submission, org.pangrova.generation.publication, org.pangrova.generation.publication.read]
     exports: [org.pangrova.generation.execution, org.pangrova.generation.submission, org.pangrova.generation.publication, org.pangrova.generation.publication.read]
-    allowedImports: [pangrova-common, pangrova-metastore-generation-api, pangrova-generation-codec, pangrova-protocol, pangrova-security-api, pangrova-generation-api]
+    allowedImports: [pangrova-common, pangrova-execution-api, pangrova-metastore-generation-api, pangrova-generation-codec, pangrova-protocol, pangrova-security-api, pangrova-generation-api]
     forbiddenImports: [pangrova-metastore-generation-postgresql, pangrova-security-access, pangrova-metadata-catalog, pangrova-query, pangrova-ai-control, pangrova-metastore-ai-postgresql, pangrova-indexing-lifecycle, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metastore-file-postgresql]
     providers: {}
 

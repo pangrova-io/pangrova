@@ -67,6 +67,12 @@ public final class RetrievalIntentCollector {
             }
             var identity = selectedSourceProof(
                     selectedSources, node.tableName(), node.indexSnapshot(), node.vectorColumn());
+            boolean generatedColumn = identity.isEmpty();
+            if (generatedColumn) {
+                // The selected declaration, not a client option, identifies this ASYNC overlay.
+                identity = selectedSourceProof(selectedSources, node.tableName(), node.indexSnapshot(),
+                        node.vectorColumn(), true);
+            }
             if (identity.isEmpty()) return; // The original exact SQL plan remains admissible.
             int candidateLimit = vectorCandidateLimit(vectorSearch, rerankerPlan, node);
             String sourceKey = "VECTOR:" + node.vectorColumn();
@@ -80,7 +86,7 @@ public final class RetrievalIntentCollector {
                     vectorInvocationOptions(
                             node.queryVector(), retrievalCapability,
                             node.searchBudget(), node.metric()),
-                    candidateLimit));
+                    candidateLimit, generatedColumn ? Optional.of(node.vectorColumn()) : Optional.empty()));
         });
         rerankerPlan.ifPresent(plan -> plan.sources().stream()
                 .filter(org.pangrova.planner.rerank.RerankerPlanNode.FullTextSource.class::isInstance)
@@ -112,6 +118,11 @@ public final class RetrievalIntentCollector {
 
     private static Optional<NativeSourceIdentity> selectedSourceProof(List<SplitSourceDescriptor> sources,
             String table, String snapshot, String column) {
+        return selectedSourceProof(sources, table, snapshot, column, false);
+    }
+
+    private static Optional<NativeSourceIdentity> selectedSourceProof(List<SplitSourceDescriptor> sources,
+            String table, String snapshot, String column, boolean generated) {
         // Compare the already-resolved physical authority; never interpret a metadata
         // relation display name as a physical source or look up a newer catalog.
         var matching = sources.stream()
@@ -129,10 +140,21 @@ public final class RetrievalIntentCollector {
                                 base.schema(), base.table()))
                         && selected.schemaIdentity().isPresent()
                         && selected.handle().incrementalRange().isEmpty()
-                        && org.pangrova.coordinator.indexing.PhysicalIndexColumnAuthority.supports(
-                                selected, List.of(column)))
+                        && (generated ? generatedAnnColumn(selected, column)
+                                : org.pangrova.coordinator.indexing.PhysicalIndexColumnAuthority.supports(
+                                        selected, List.of(column))))
                 .flatMap(selected -> selected.physicalOwner().map(owner ->
                         new NativeSourceIdentity(selected.sourceIdentity(), owner.identity())));
+    }
+
+    private static boolean generatedAnnColumn(
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String column) {
+        return org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec
+                .decode(selected.declaration().requireExactDeclaration().properties()).getDefinitionsList().stream()
+                .anyMatch(definition -> column.equals(definition.getTargetColumn())
+                        && definition.getExecutionMode() == org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC
+                        && org.pangrova.protocol.capability.CapabilityIdentities.matches(definition.getCapability(),
+                                BuiltInCapabilityCatalog.aiEmbeddingPlanRef()));
     }
 
     /** Builds the global Native merge contract for a hybrid retrieval plan. */

@@ -801,7 +801,8 @@ final class QuerySchedulingEngine {
         }
         var dagQueryContext = new QueryExecutionScope(
                 new org.pangrova.execution.authority.StageExecutionContext.Live(session, materialization,
-                        originalSdkPlan(sm, session, writeConfig)),
+                        originalSdkPlan(sm, session, writeConfig),
+                        session.userIdentity() == null ? Optional.empty() : Optional.ofNullable(sm.journalGrant())),
                 ctx.snapshotOverrides(), ctx.originalSql(),
                 ctx.preOptColumnNames(), writeConfig,
                 artifactIntents,
