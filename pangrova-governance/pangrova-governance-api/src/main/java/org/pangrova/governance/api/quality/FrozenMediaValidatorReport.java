@@ -1,4 +1,4 @@
-package org.pangrova.governance.runtime.quality;
+package org.pangrova.governance.api.quality;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;

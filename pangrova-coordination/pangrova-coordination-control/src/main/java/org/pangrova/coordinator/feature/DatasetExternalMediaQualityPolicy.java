@@ -7,7 +7,7 @@ import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate;
-import org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport;
+import org.pangrova.governance.api.quality.FrozenMediaValidatorReport;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.AllowedUse;
 import org.pangrova.governance.runtime.quality.FrozenMediaQualityGate.Assignment;
@@ -78,6 +78,15 @@ final class DatasetExternalMediaQualityPolicy {
 
     static void requireValidatorProducer(TrainingDatasetDefinitionValidator.Definition definition,
             String tenant, String principal) {
+        TrainingDatasetDefinitionValidator.pagedMediaQuality(definition).ifPresent(header -> {
+            if (header.validatorPlan() != null) {
+                try {
+                    header.validatorPlan().requireProducer(tenant, principal);
+                } catch (IllegalArgumentException malformed) {
+                    throw invalid(malformed.getMessage());
+                }
+            }
+        });
         validatorReport(definition).ifPresent(report -> {
             try {
                 report.requireProducer(tenant, principal);

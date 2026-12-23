@@ -1275,10 +1275,32 @@ and an exact replay cannot change any group, split or sibling. The SDK prepares
 both commitments using the same bounded disk-backed builder. These records
 contain metadata only and do not declare any passing quality decision.
 
-**Intake-only stage:** global slice digest/duplicate/overlap checks, independent
-validator/cohort evidence and the complete current publication receipt are not
-provided by assignment declarations. This version explicitly denies transition
-to PUBLISHING/PUBLISHED for a paged quality policy; old inline quality and ordinary
-paged media paths are unchanged. A later qualified global verifier must replace
-that gate with actual complete original-owner evidence, never with a claimed
-pass supplied by a caller.
+Declarations do not qualify publication. The original Worker independently
+hashes each retained byte slice; the original Dataset owner stores only exact
+digest/interval/assignment metadata, rejects duplicate slices and cross-split
+groups, and scans at most 128 immutable rows per step for cross-split overlaps
+using a durable keyset cursor. The same original root transaction requires the
+complete verified scan, split minima and currently valid Stage authority before
+sealing `dataset-media-exact-v2`. Published quality reads use the original
+authorization revision and subject, returning bounded metadata-only recheck
+progress (HTTP 202) until every original Stage page has been reauthorized;
+nothing changes the frozen proof or retransfers business bytes.
+
+An assignment can additionally commit up to 16 overlapping typed DOCUMENT,
+EPISODE, DRIVE or REVIEWED_NEAR_DUPLICATE cohort memberships. Every cohort
+requires at least two independently proved members with the same split, kind
+and immutable review digest. A typed reviewed near-duplicate group is not an
+ANN calculation; its producer-supplied digest is a review identity only.
+
+An optional frozen producer-attested validator plan commits the authenticated
+original producer, validator artifact and explicit member/aggregate/coverage
+thresholds. Each exact assignment commits one observation; the original
+retained slice digest must agree with independently observed bytes. The
+original owner evaluates each member and weighted totals, with distinct
+coverage capped at the requested minimum (at most 256 per dimension). The
+policy commitment binds the validator plan and observation Merkle root. The
+producer attests media validity, source permission, label consistency and
+other observations; this receipt does not imply that Pangrova independently
+executed an industry decoder, model or ANN, nor does it prove production
+scale/throughput. Old inline and already published non-validator commitments
+preserve their original bytes and retain their prior evidence semantics.

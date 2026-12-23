@@ -1,9 +1,9 @@
-package org.pangrova.governance.runtime.quality;
+package org.pangrova.governance.api.quality;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Observation;
-import org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Thresholds;
-import org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Violation;
+import org.pangrova.governance.api.quality.FrozenMediaValidatorReport.Observation;
+import org.pangrova.governance.api.quality.FrozenMediaValidatorReport.Thresholds;
+import org.pangrova.governance.api.quality.FrozenMediaValidatorReport.Violation;
 
 import java.util.List;
 import java.util.Set;

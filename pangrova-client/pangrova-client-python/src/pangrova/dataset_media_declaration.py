@@ -166,18 +166,59 @@ def empty_sha256(level: int) -> str:
     return digest
 
 
+_VALIDATOR_THRESHOLDS = {
+    "minimumMemberRequiredPpm", "minimumRequiredPpm", "maximumMemberMissingSensorPpm",
+    "maximumMissingSensorPpm", "maximumClockDeviationNanos", "minimumCategories", "minimumSources",
+    "minimumRegions", "minimumScenes",
+}
+_VALIDATOR_OBSERVATIONS = {
+    "memberId", "sliceSha256", "mediaValid", "sourceAllowed", "labelConsistent", "requiredFields",
+    "presentFields", "expectedSensors", "missingSensors", "clockDeviationNanos",
+    "category", "source", "region", "scene",
+}
+
+
+def _validate_validator_plan(plan: dict) -> None:
+    if (type(plan) is not dict or set(plan) != {"producerIdentitySha256", "validatorArtifactSha256", "thresholds"}
+            or not _digest(plan["producerIdentitySha256"]) or not _digest(plan["validatorArtifactSha256"])
+            or type(plan["thresholds"]) is not dict or set(plan["thresholds"]) != _VALIDATOR_THRESHOLDS):
+        raise ValueError("Invalid original producer-attested validator plan")
+    for key, value in plan["thresholds"].items():
+        maximum = 1_000_000 if key.endswith("Ppm") else (2**63 - 1 if key == "maximumClockDeviationNanos" else 256)
+        if type(value) is not int or not 0 <= value <= maximum:
+            raise ValueError("Invalid bounded original validator thresholds")
+
+
+def _validate_validator_observation(observation: dict, member_id: str) -> None:
+    if (type(observation) is not dict or set(observation) != _VALIDATOR_OBSERVATIONS
+            or observation["memberId"] != member_id or not _digest(observation["sliceSha256"])
+            or any(type(observation[key]) is not bool for key in ("mediaValid", "sourceAllowed", "labelConsistent"))
+            or any(type(observation[key]) is not int for key in ("requiredFields", "presentFields",
+                                                               "expectedSensors", "missingSensors", "clockDeviationNanos"))
+            or not 1 <= observation["requiredFields"] <= 1_000_000
+            or not 0 <= observation["presentFields"] <= observation["requiredFields"]
+            or not 0 <= observation["expectedSensors"] <= 1_000_000
+            or not 0 <= observation["missingSensors"] <= observation["expectedSensors"]
+            or not 0 <= observation["clockDeviationNanos"] <= 2**63 - 1
+            or any(type(observation[key]) is not str or not fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}",
+                    observation[key]) for key in ("category", "source", "region", "scene"))):
+        raise ValueError("Invalid bounded original validator observation")
+
+
 def canonical_quality_declaration(value: dict) -> bytes:
     """Canonical bounded assignments for the exact original media page."""
     if (type(value) is not dict or set(value) != {"assignments"} or type(value["assignments"]) is not list
             or not 1 <= len(value["assignments"]) <= _PAGE_MEMBERS):
         raise ValueError("Invalid bounded original quality assignment page")
     assignments = value["assignments"]
-    if any(type(item) is not dict or set(item) not in ({"memberId", "groupId", "split"}, {"memberId", "groupId", "split", "cohorts"})
+    if any(type(item) is not dict or not {"memberId", "groupId", "split"} <= set(item) <= {"memberId", "groupId", "split", "cohorts", "validatorObservation"}
            or not _bounded_text(item["memberId"], 128) or not _bounded_text(item["groupId"], 128)
            or item["split"] not in ("TRAIN", "VALIDATION", "TEST") for item in assignments):
         raise ValueError("Invalid frozen original media quality assignment")
     canonical = []
     for item in assignments:
+        if "validatorObservation" in item:
+            _validate_validator_observation(item["validatorObservation"], item["memberId"])
         if "cohorts" not in item:
             canonical.append(item)
             continue
@@ -220,8 +261,9 @@ def quality_empty_sha256(level: int) -> str:
 
 
 def _validate_quality_header(header: dict) -> None:
-    if (type(header) is not dict or set(header) != {"format", "revision", "allowedUses", "minimumCounts",
-                                                    "memberCount", "rootSha256"}
+    if (type(header) is not dict or not {"format", "revision", "allowedUses", "minimumCounts",
+            "memberCount", "rootSha256"} <= set(header) <= {"format", "revision", "allowedUses", "minimumCounts",
+            "memberCount", "rootSha256", "validatorPlan"}
             or header["format"] != QUALITY_FORMAT or not _bounded_text(header["revision"], 128)
             or type(header["memberCount"]) is not int or not 1 <= header["memberCount"] <= MAX_MEMBERS
             or not _digest(header["rootSha256"]) or type(header["allowedUses"]) is not list
@@ -234,6 +276,8 @@ def _validate_quality_header(header: dict) -> None:
                    for split, count in header["minimumCounts"].items())
             or sum(header["minimumCounts"].values()) > header["memberCount"]):
         raise ValueError("Invalid immutable paged quality policy")
+    if "validatorPlan" in header:
+        _validate_validator_plan(header["validatorPlan"])
 
 
 def _quality_request(header, ordinal, declaration, siblings, media_header, media_declaration):
@@ -243,6 +287,8 @@ def _quality_request(header, ordinal, declaration, siblings, media_header, media
     wire = canonical_quality_declaration(declaration)
     assignments = json.loads(wire)["assignments"]
     media = json.loads(canonical_declaration(media_declaration))["members"]
+    if any(("validatorObservation" in item) != ("validatorPlan" in header) for item in assignments):
+        raise ValueError("Original validator plan must cover every declared member")
     if [item["memberId"] for item in assignments] != [item["memberId"] for item in media]:
         raise ValueError("Paged quality must cover its exact original media page")
     pages = (header["memberCount"] + _PAGE_MEMBERS - 1) // _PAGE_MEMBERS
@@ -400,15 +446,24 @@ def build_media_declaration(pages: Iterable[dict], *, scratch_directory: Path | 
 
 @contextmanager
 def build_quality_declaration(pages: Iterable[dict], *, revision: str, allowed_uses: list[str],
-                              minimum_counts: dict[str, int], scratch_directory: Path | None = None
+                              minimum_counts: dict[str, int], scratch_directory: Path | None = None,
+                              validator_plan: dict | None = None
                               ) -> Iterator[BuiltMediaDeclaration]:
     """Prepare the immutable original quality assignment commitment, not a passing quality decision."""
     def make_header(count, root):
         header = {"format": QUALITY_FORMAT, "revision": revision, "allowedUses": sorted(allowed_uses),
                   "minimumCounts": dict(minimum_counts), "memberCount": count, "rootSha256": root}
+        if validator_plan is not None:
+            header["validatorPlan"] = validator_plan
         _validate_quality_header(header)
         return header
-    with _build_declaration(pages, "assignments", canonical_quality_declaration, quality_leaf_sha256,
+    def observed_pages():
+        for page in pages:
+            if any(("validatorObservation" in item) != (validator_plan is not None)
+                   for item in json.loads(canonical_quality_declaration(page))["assignments"]):
+                raise ValueError("Original validator plan must cover every declared member")
+            yield page
+    with _build_declaration(observed_pages(), "assignments", canonical_quality_declaration, quality_leaf_sha256,
                             quality_combine, quality_empty_sha256, make_header, scratch_directory) as prepared:
         yield prepared
 

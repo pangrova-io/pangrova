@@ -389,8 +389,8 @@ artifacts:
     moduleName: org.pangrova.ai.control
     packageRoots: [org.pangrova.ai.control]
     exports: [org.pangrova.ai.control]
-    allowedImports: [pangrova-protocol, pangrova-common, pangrova-ai-api, pangrova-security-api, pangrova-generation-api]
-    forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metastore-ai-postgresql]
+    allowedImports: [pangrova-protocol, pangrova-common, pangrova-ai-api, pangrova-security-api, pangrova-generation-api, pangrova-governance-api]
+    forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metastore-ai-postgresql, pangrova-governance-runtime]
     providers: {}
 
   pangrova-metastore-ai-postgresql:

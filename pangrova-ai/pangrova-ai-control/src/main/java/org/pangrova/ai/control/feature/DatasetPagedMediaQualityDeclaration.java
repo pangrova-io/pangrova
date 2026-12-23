@@ -5,6 +5,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.common.text.Utf8Order;
+import org.pangrova.governance.api.quality.FrozenMediaValidatorReport;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -26,7 +27,14 @@ public final class DatasetPagedMediaQualityDeclaration {
     private DatasetPagedMediaQualityDeclaration() {}
 
     public record Header(String format, String revision, List<String> allowedUses, Map<String, Integer> minimumCounts,
-            int memberCount, String rootSha256) {
+            int memberCount, String rootSha256,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            ValidatorPlan validatorPlan) {
+        public Header(String format, String revision, List<String> allowedUses, Map<String, Integer> minimumCounts,
+                int memberCount, String rootSha256) {
+            this(format, revision, allowedUses, minimumCounts, memberCount, rootSha256, null);
+        }
+
         public Header {
             requireIdentifier(revision);
             allowedUses = List.copyOf(allowedUses).stream().sorted().toList();
@@ -67,6 +75,25 @@ public final class DatasetPagedMediaQualityDeclaration {
     private static final int MAX_COHORTS_PER_MEMBER = 16;
     private static final Set<String> COHORT_KINDS = Set.of("DOCUMENT", "EPISODE", "DRIVE", "REVIEWED_NEAR_DUPLICATE");
 
+    /** Immutable producer-attested validation plan. The original assignment Merkle root commits every observation. */
+    public record ValidatorPlan(String producerIdentitySha256, String validatorArtifactSha256,
+            FrozenMediaValidatorReport.Thresholds thresholds) {
+        public ValidatorPlan {
+            if (!Sha256Digests.isSha256Hex(producerIdentitySha256)
+                    || !Sha256Digests.isSha256Hex(validatorArtifactSha256) || thresholds == null) {
+                throw new IllegalArgumentException("Invalid immutable producer-attested paged validator plan");
+            }
+        }
+
+        /** Qualifies the same authenticated original Dataset owner as the inline producer report. */
+        public void requireProducer(String tenant, String principal) {
+            if (!Sha256Digests.equalSha256(producerIdentitySha256,
+                    FrozenMediaValidatorReport.producerIdentity(tenant, principal))) {
+                throw new IllegalArgumentException("Paged validator requires the original authenticated producer");
+            }
+        }
+    }
+
     /** Producer-attested cohort identity; review digest is not a computed ANN result. */
     public record Cohort(String id, String kind, String evidenceSha256) {
         public Cohort {
@@ -79,9 +106,15 @@ public final class DatasetPagedMediaQualityDeclaration {
 
     public record Assignment(String memberId, String groupId, String split,
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
-            List<Cohort> cohorts) {
+            List<Cohort> cohorts,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            FrozenMediaValidatorReport.Observation validatorObservation) {
         public Assignment(String memberId, String groupId, String split) {
-            this(memberId, groupId, split, List.of());
+            this(memberId, groupId, split, List.of(), null);
+        }
+
+        public Assignment(String memberId, String groupId, String split, List<Cohort> cohorts) {
+            this(memberId, groupId, split, cohorts, null);
         }
 
         @Override public List<Cohort> cohorts() { return List.copyOf(cohorts); }
@@ -89,6 +122,9 @@ public final class DatasetPagedMediaQualityDeclaration {
         public Assignment {
             requireIdentifier(memberId);
             requireIdentifier(groupId);
+            if (validatorObservation != null && !memberId.equals(validatorObservation.memberId())) {
+                throw new IllegalArgumentException("Validator observation differs from its original member");
+            }
             cohorts = List.copyOf(cohorts).stream()
                     .sorted((left, right) -> Utf8Order.compareUnsigned(left.id(), right.id())).toList();
             if (cohorts.size() > MAX_COHORTS_PER_MEMBER
@@ -140,6 +176,10 @@ public final class DatasetPagedMediaQualityDeclaration {
                             media.declaration().members().stream()
                                     .map(DatasetExternalMediaManifest.DeclaredMember::memberId).toList())) {
                 throw new IllegalArgumentException("Paged quality must cover its exact original media page");
+            }
+            if (assignments.stream().anyMatch(assignment ->
+                    (assignment.validatorObservation() != null) != (header.validatorPlan() != null))) {
+                throw new IllegalArgumentException("Validator plan must cover every original declared member");
             }
             String leaf = leafSha256(ordinal, assignments.size(), canonicalWire());
             String current = leaf;
@@ -221,6 +261,18 @@ public final class DatasetPagedMediaQualityDeclaration {
             Sha256Digests.updateUtf8Frame(digest, split);
             Sha256Digests.updateUtf8Frame(digest, Integer.toString(count));
         });
+        if (header.validatorPlan() != null) {
+            var plan = header.validatorPlan();
+            Sha256Digests.updateUtf8Frame(digest, "producer-attested-validator-v1");
+            Sha256Digests.updateUtf8Frame(digest, plan.producerIdentitySha256());
+            Sha256Digests.updateUtf8Frame(digest, plan.validatorArtifactSha256());
+            var t = plan.thresholds();
+            for (long value : new long[] {t.minimumMemberRequiredPpm(), t.minimumRequiredPpm(),
+                    t.maximumMemberMissingSensorPpm(), t.maximumMissingSensorPpm(), t.maximumClockDeviationNanos(),
+                    t.minimumCategories(), t.minimumSources(), t.minimumRegions(), t.minimumScenes()}) {
+                Sha256Digests.updateUtf8Frame(digest, Long.toString(value));
+            }
+        }
         return HexFormat.of().formatHex(digest.digest());
     }
 
@@ -231,7 +283,13 @@ public final class DatasetPagedMediaQualityDeclaration {
     /** Decode an exact original quality header and bind the complete media cardinality. */
     public static Header readHeader(JsonNode node, DatasetMediaPageDeclaration.Header media) {
         if (!isPaged(node)) throw new IllegalArgumentException("Original paged quality header is required");
-        var header = CanonicalJsonMapper.readExactValueUnchecked(node.toString(), Header.class);
+        var normalized = (com.fasterxml.jackson.databind.node.ObjectNode) node.deepCopy();
+        if (!normalized.has("validatorPlan")) {
+            normalized.putNull("validatorPlan");
+        } else if (!normalized.path("validatorPlan").isObject()) {
+            throw new IllegalArgumentException("Invalid original paged validator plan");
+        }
+        var header = CanonicalJsonMapper.readExactValueUnchecked(normalized.toString(), Header.class);
         if (header.memberCount() != media.memberCount()) {
             throw new IllegalArgumentException("Paged quality cardinality differs from its immutable media root");
         }
@@ -251,6 +309,11 @@ public final class DatasetPagedMediaQualityDeclaration {
         for (var value : decoded.path("assignments")) {
             if (!(value instanceof com.fasterxml.jackson.databind.node.ObjectNode assignment)) {
                 throw new IllegalArgumentException("Invalid original paged quality assignment");
+            }
+            if (!assignment.has("validatorObservation")) {
+                assignment.putNull("validatorObservation");
+            } else if (!assignment.path("validatorObservation").isObject()) {
+                throw new IllegalArgumentException("Invalid original paged validator observation");
             }
             if (!assignment.has("cohorts")) {
                 assignment.putArray("cohorts");

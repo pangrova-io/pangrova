@@ -6,6 +6,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
+import org.pangrova.governance.api.quality.FrozenMediaValidatorReport;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
@@ -702,6 +703,11 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
 
     private static CommittedQuality qualityPages(CommittedPages media, boolean splitGroup, boolean overlap,
             String cohortMode) {
+        return qualityPages(media, splitGroup, overlap, cohortMode, "NONE");
+    }
+
+    private static CommittedQuality qualityPages(CommittedPages media, boolean splitGroup, boolean overlap,
+            String cohortMode, String validatorMode) {
         var assignments = media.pages().stream().map(page -> page.declaration().members().stream()
                 .map(member -> {
                     boolean first = member.memberId().equals("sample-000000");
@@ -718,7 +724,8 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                     }
                     return new DatasetPagedMediaQualityDeclaration.Assignment(member.memberId(),
                             splitGroup && (first || last) ? "shared-cohort" : "cohort-" + member.memberId(),
-                            (splitGroup || overlap || "LEAK".equals(cohortMode)) && last ? "TEST" : "TRAIN", cohorts);
+                            (splitGroup || overlap || "LEAK".equals(cohortMode)) && last ? "TEST" : "TRAIN", cohorts,
+                            validatorObservation(member, validatorMode, last));
                 }).toList()).toList();
         int depth = media.header().depth();
         int width = 1 << depth;
@@ -749,7 +756,32 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         }
         return new CommittedQuality(new DatasetPagedMediaQualityDeclaration.Header(
                 DatasetPagedMediaQualityDeclaration.FORMAT, "quality-v2", List.of("TRAINING"), Map.of("TRAIN", 1),
-                media.header().memberCount(), nodes.get(depth).get(0)), pages);
+                media.header().memberCount(), nodes.get(depth).get(0), validatorPlan(validatorMode)), pages);
+    }
+
+    private static DatasetPagedMediaQualityDeclaration.ValidatorPlan validatorPlan(String mode) {
+        if (mode.equals("NONE")) return null;
+        return new DatasetPagedMediaQualityDeclaration.ValidatorPlan(
+                mode.equals("WRONG_PRODUCER") ? "a".repeat(64)
+                        : FrozenMediaValidatorReport.producerIdentity("tenant-a", "owner"),
+                "b".repeat(64), new FrozenMediaValidatorReport.Thresholds(
+                        800_000, 900_000, 500_000, 250_000, 5, 2, 2, 2, 2));
+    }
+
+    private static FrozenMediaValidatorReport.Observation validatorObservation(
+            DatasetExternalMediaManifest.DeclaredMember member, String mode, boolean last) {
+        if (mode.equals("NONE")) return null;
+        byte[] bytes = fixtureBytes(false, Math.toIntExact(member.object().sizeBytes()));
+        var slice = java.util.Arrays.copyOfRange(bytes, Math.toIntExact(member.offset()),
+                Math.toIntExact(member.offset() + member.length()));
+        boolean foreign = last && mode.equals("WRONG_DIGEST");
+        boolean categoryB = last && !mode.equals("COVERAGE");
+        String suffix = categoryB ? "b" : "a";
+        return new FrozenMediaValidatorReport.Observation(member.memberId(),
+                foreign ? "0".repeat(64) : Sha256Digests.sha256Hex(slice),
+                !(last && mode.equals("MEMBER_INVALID")), true, true, 10,
+                mode.equals("AGGREGATE") ? 8 : 10, 2, 0, last && mode.equals("CLOCK") ? 6 : 5,
+                "category-" + suffix, "source-" + suffix, "region-" + suffix, "scene-" + suffix);
     }
 
     @Test
@@ -856,6 +888,102 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         store.markPagedSnapshotPublished(large.key(), large.publication(), large.intent(), largeChecked, large.now());
         verifyPagedQualityLeak(db, store, "qualitycopy", true, false, "DUPLICATE_SLICE_CONTENT");
         verifyPagedQualityLeak(db, store, "qualitygroup", false, true, "CROSS_SPLIT_GROUP");
+    }
+
+    @Test
+    void priorCohortQualityReceiptRemainsExactAcrossValidatorUpgrade() throws Exception {
+        verifyPriorCohortValidatorUpgrade(SharedPostgresContainer.isolatedDataSource("media_validator_upgrade"));
+    }
+
+    static void verifyPriorCohortValidatorUpgrade(DataSource db) throws Exception {
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("422").load().migrate();
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var input = prepareQualityProof(store, "priorcohort", 9, false, false, false, "PASS");
+        for (int ordinal = 0; ordinal < 2; ordinal++) {
+            var observed = proveQualityMediaPage(store, input, ordinal);
+            store.recordPagedQualityProof(input.key(), input.intent(), observed.authority(), ordinal,
+                    qualityFixtureSlices(observed.page().retained()), input.now());
+        }
+        var checked = store.beginPagedMediaAuthority(input.key(), input.intent(), "d".repeat(64), input.now());
+        assertThat(store.advancePagedQualityScan(input.key(), input.intent(), checked, input.now())).isTrue();
+        store.markPagedSnapshotPublished(input.key(), input.publication(), input.intent(), checked, input.now());
+        var receipt = store.externalMediaQuality(input.key()).orElseThrow();
+        var original = store.externalMediaPage(input.key(), 1).orElseThrow();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("423").load().migrate();
+        assertThat(store.externalMediaQuality(input.key())).contains(receipt);
+        assertThat(store.externalMediaPage(input.key(), 1)).contains(original);
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            q.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('validator_upgrade_current_authority')");
+        }
+        var current = store.beginPublishedQualityAuthority(input.key(), receipt.proofRootSha256(), "owner",
+                "d".repeat(64), input.now());
+        for (int ordinal = 0; ordinal < 2; ordinal++) {
+            current = store.recordPublishedQualityAuthority(input.key(), receipt.proofRootSha256(), "owner",
+                    current, ordinal, input.now());
+        }
+        assertThat(current.checkedPages()).isEqualTo(2);
+        assertThat(store.externalMediaQuality(input.key())).contains(receipt);
+    }
+
+    @Test
+    void producerAttestedPagedValidatorBindsActualSlicesAndGlobalThresholds() throws Exception {
+        verifyProducerAttestedPagedValidator(SharedPostgresContainer.migratedDataSource("media_quality_validator"));
+    }
+
+    static void verifyProducerAttestedPagedValidator(DataSource db) throws Exception {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        for (String mode : List.of("PASS", "WRONG_PRODUCER", "WRONG_DIGEST", "MEMBER_INVALID", "CLOCK",
+                "AGGREGATE", "COVERAGE")) {
+            String name = "validator" + mode.toLowerCase(Locale.ROOT).replace("_", "");
+            var input = prepareQualityProof(store, name, 9, false, false, false, "NONE", mode);
+            var first = proveQualityMediaPage(store, input, 0);
+            var firstSlices = qualityFixtureSlices(first.page().retained());
+            if (mode.equals("WRONG_PRODUCER")) {
+                assertThatThrownBy(() -> store.recordPagedQualityProof(input.key(), input.intent(),
+                        first.authority(), 0, firstSlices, input.now())).hasStackTraceContaining("validator plan");
+                continue;
+            }
+            store.recordPagedQualityProof(input.key(), input.intent(), first.authority(), 0, firstSlices, input.now());
+            var second = proveQualityMediaPage(store, input, 1);
+            var lastSlices = qualityFixtureSlices(second.page().retained());
+            if (List.of("WRONG_DIGEST", "MEMBER_INVALID", "CLOCK").contains(mode)) {
+                assertThatThrownBy(() -> store.recordPagedQualityProof(input.key(), input.intent(),
+                        second.authority(), 1, lastSlices, input.now())).hasStackTraceContaining("validator blocked");
+                assertThat(store.mediaDeclarationProgress(input.key(), "owner", input.now()).qualityProofPages())
+                        .isOne();
+                continue;
+            }
+            store.recordPagedQualityProof(input.key(), input.intent(), second.authority(), 1, lastSlices, input.now());
+            assertThat(store.advancePagedQualityScan(input.key(), input.intent(), second.authority(), input.now()))
+                    .isTrue();
+            if (!mode.equals("PASS")) {
+                assertThatThrownBy(() -> store.markPagedSnapshotPublished(input.key(), input.publication(),
+                        input.intent(), second.authority(), input.now()))
+                        .hasStackTraceContaining("validator blocked original aggregate");
+                continue;
+            }
+            store.markPagedSnapshotPublished(input.key(), input.publication(), input.intent(),
+                    second.authority(), input.now());
+            var receipt = store.externalMediaQuality(input.key()).orElseThrow();
+            var definition = CanonicalJsonMapper.readValueUnchecked(
+                    input.logical().definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            var media = DatasetMediaPageDeclaration.readHeader(definition.get("external_media"));
+            var policy = DatasetPagedMediaQualityDeclaration.readHeader(definition.get("external_media_quality"), media);
+            assertThat(receipt.policySha256()).isEqualTo(DatasetPagedMediaQualityDeclaration.policySha256(policy));
+            try (var c = db.getConnection(); var q = c.createStatement(); var rows = q.executeQuery("""
+                    SELECT media_validator_members,media_validator_required,media_validator_categories
+                    FROM training_dataset_lifecycle WHERE dataset_name='validatorpass'
+                    """)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(9);
+                assertThat(rows.getLong(2)).isEqualTo(90);
+                assertThat(rows.getInt(3)).isEqualTo(2);
+                assertThatThrownBy(() -> q.executeUpdate("""
+                        UPDATE training_dataset_lifecycle SET media_validator_members=10
+                        WHERE dataset_name='validatorpass'
+                        """)).hasMessageContaining("derives only from verified page receipts");
+            }
+        }
     }
 
     @Test
@@ -1016,9 +1144,14 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
 
     private static QualityInput prepareQualityProof(JdbcTrainingDatasetLifecycleStore store, String name, int count,
             boolean copiedSlice, boolean splitGroup, boolean overlap, String cohortMode) {
+        return prepareQualityProof(store, name, count, copiedSlice, splitGroup, overlap, cohortMode, "NONE");
+    }
+
+    private static QualityInput prepareQualityProof(JdbcTrainingDatasetLifecycleStore store, String name, int count,
+            boolean copiedSlice, boolean splitGroup, boolean overlap, String cohortMode, String validatorMode) {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", name), 1);
         var media = pages(count, false, true, copiedSlice, overlap);
-        var quality = qualityPages(media, splitGroup, overlap, cohortMode);
+        var quality = qualityPages(media, splitGroup, overlap, cohortMode, validatorMode);
         var logical = enroll(store, key, media.header(), quality.header());
         var now = logical.createdAt();
         for (var page : media.pages()) {

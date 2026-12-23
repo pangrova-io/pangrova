@@ -379,9 +379,9 @@ class TrainingDatasetDefinitionValidatorTest {
         policy.putArray("allowedUses").add("TRAINING");
         policy.putObject("minimumCounts").put("TRAIN", 1);
         policy.putArray("assignments").addObject().put("memberId", "image").put("groupId", "original").put("split", "TRAIN");
-        var producer = org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.producerIdentity(
+        var producer = org.pangrova.governance.api.quality.FrozenMediaValidatorReport.producerIdentity(
                 "fixture-tenant", "fixture-owner");
-        var thresholds = new org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Thresholds(
+        var thresholds = new org.pangrova.governance.api.quality.FrozenMediaValidatorReport.Thresholds(
                 1_000_000, 1_000_000, 0, 0, 0, 1, 1, 0, 0);
         var member = validationObservation(digest, decodesImage(image), true, true);
         var report = externalReport(producer, thresholds, member);
@@ -433,20 +433,20 @@ class TrainingDatasetDefinitionValidatorTest {
                 }))).hasMessageContaining("verified retained slice bytes");
     }
 
-    private static org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Observation
+    private static org.pangrova.governance.api.quality.FrozenMediaValidatorReport.Observation
             validationObservation(String digest, boolean valid, boolean allowed, boolean consistent) {
-        return new org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Observation(
+        return new org.pangrova.governance.api.quality.FrozenMediaValidatorReport.Observation(
                 "image", digest, valid, allowed, consistent, 2, 2, 0, 0, 0,
                 "image", "fixture", "NOT_APPLICABLE", "NOT_APPLICABLE");
     }
 
-    private static org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport externalReport(String producer,
-            org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Thresholds thresholds,
-            org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.Observation member) {
+    private static org.pangrova.governance.api.quality.FrozenMediaValidatorReport externalReport(String producer,
+            org.pangrova.governance.api.quality.FrozenMediaValidatorReport.Thresholds thresholds,
+            org.pangrova.governance.api.quality.FrozenMediaValidatorReport.Observation member) {
         var validatorDigest = Sha256Digests.sha256Hex("ImageIO fixture");
         var members = List.of(member);
-        return new org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport(producer, validatorDigest,
-                org.pangrova.governance.runtime.quality.FrozenMediaValidatorReport.fingerprint(
+        return new org.pangrova.governance.api.quality.FrozenMediaValidatorReport(producer, validatorDigest,
+                org.pangrova.governance.api.quality.FrozenMediaValidatorReport.fingerprint(
                         producer, validatorDigest, thresholds, members), thresholds, members);
     }
 

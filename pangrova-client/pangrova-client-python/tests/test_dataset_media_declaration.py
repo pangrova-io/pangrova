@@ -207,6 +207,33 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
                                          quality_siblings=wrong_siblings)
             self.assertEqual(client._request_json.call_count, 3)
 
+    def test_producer_validator_page_plan_binds_exact_observations(self):
+        from pangrova.dataset_media_declaration import canonical_quality_declaration, build_quality_declaration
+        plan = {"producerIdentitySha256": "a" * 64, "validatorArtifactSha256": "b" * 64,
+                "thresholds": {"minimumMemberRequiredPpm": 800000, "minimumRequiredPpm": 900000,
+                               "maximumMemberMissingSensorPpm": 500000, "maximumMissingSensorPpm": 250000,
+                               "maximumClockDeviationNanos": 5, "minimumCategories": 1, "minimumSources": 1,
+                               "minimumRegions": 1, "minimumScenes": 1}}
+        observation = {"memberId": "member", "sliceSha256": "c" * 64, "mediaValid": True,
+                       "sourceAllowed": True, "labelConsistent": True, "requiredFields": 10, "presentFields": 9,
+                       "expectedSensors": 2, "missingSensors": 0, "clockDeviationNanos": 1,
+                       "category": "a", "source": "s", "region": "r", "scene": "s"}
+        page = {"assignments": [{"memberId": "member", "groupId": "group", "split": "TRAIN",
+                                 "validatorObservation": observation}]}
+        with build_quality_declaration([page], revision="quality", allowed_uses=["TRAINING"],
+                                       minimum_counts={"TRAIN": 1}, validator_plan=plan) as built:
+            self.assertEqual(built.header["validatorPlan"], plan)
+            self.assertEqual(built.header["memberCount"], 1)
+        with self.assertRaises(ValueError):
+            with build_quality_declaration([page], revision="quality", allowed_uses=["TRAINING"],
+                                           minimum_counts={"TRAIN": 1}):
+                pass
+        for changed in ({**observation, "memberId": "other"}, {**observation, "presentFields": True},
+                        {**observation, "sliceSha256": "BAD"}):
+            with self.assertRaises(ValueError):
+                canonical_quality_declaration({"assignments": [{**page["assignments"][0],
+                                                                  "validatorObservation": changed}]})
+
     def test_original_overlapping_cohort_commitment_is_bounded_and_order_independent(self):
         from pangrova.dataset_media_declaration import canonical_quality_declaration
         document = {"id": "document", "kind": "DOCUMENT", "evidenceSha256": "a" * 64}
