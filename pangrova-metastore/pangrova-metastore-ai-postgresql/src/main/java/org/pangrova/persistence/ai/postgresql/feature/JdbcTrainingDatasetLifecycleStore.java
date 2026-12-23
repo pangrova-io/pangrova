@@ -133,14 +133,15 @@ public final class JdbcTrainingDatasetLifecycleStore
                             .get("external_media_quality"));
             try (var query = connection.prepareStatement(
                     "SELECT state,media_declared_pages,media_proved_pages,media_authority_generation,"
-                            + "media_authority_checked_pages,media_quality_proved_pages FROM training_dataset_lifecycle"
+                            + "media_authority_checked_pages,media_quality_proved_pages,media_quality_scanned_members "
+                            + "FROM training_dataset_lifecycle"
                             + WHERE_KEY)) {
                 bindKey(query, key, 1);
                 try (var rows = query.executeQuery()) {
                     if (!rows.next()) throw new IllegalStateException("Original media declaration is unavailable");
                     return new DatasetMediaPageDeclaration.Progress(
                             header, rows.getInt(2), rows.getInt(3), rows.getString(1), rows.getLong(4), rows.getInt(5),
-                            rows.getInt(6), qualityRequired);
+                            rows.getInt(6), qualityRequired, rows.getInt(7));
                 }
             }
         });
@@ -237,6 +238,55 @@ public final class JdbcTrainingDatasetLifecycleStore
             JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
                     version.definition().pinOwner(), page.declaration().declaration());
             return JdbcDatasetPagedMediaQualityProof.record(connection, key, checkedAuthority, page, verifiedSlices);
+        });
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.AuthorityCheck beginPublishedQualityAuthority(
+            Key key, String root, String principal, String subject, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            requirePublishedQualityOwner(connection, key, root, principal, now);
+            return JdbcDatasetPagedMediaAuthorization.begin(connection, key, subject);
+        });
+    }
+
+    @Override
+    public DatasetMediaPageDeclaration.AuthorityCheck recordPublishedQualityAuthority(Key key, String root,
+            String principal, DatasetMediaPageDeclaration.AuthorityCheck expected, int ordinal, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            var version = requirePublishedQualityOwner(connection, key, root, principal, now);
+            var page = qualityProofPage(connection, key, version, ordinal);
+            JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),
+                    version.definition().pinOwner(), page.declaration().declaration());
+            return JdbcDatasetPagedMediaAuthorization.record(connection, key, expected, ordinal);
+        });
+    }
+
+    private Version requirePublishedQualityOwner(Connection connection, Key key, String root,
+            String principal, Instant now) throws SQLException {
+        var version = require(connection, key, true);
+        requireUnexpired(version, now);
+        var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+        if (!principal.equals(logical.ownerPrincipal()) || version.state() != TrainingDatasetState.PUBLISHED
+                || version.pinState() != TrainingDatasetPinState.PINNED
+                || JdbcDatasetExternalMediaRoots.quality(connection, key).filter(
+                        receipt -> receipt.algorithm().equals(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V2)
+                            && receipt.proofRootSha256().equals(root)).isEmpty()) {
+            throw new IllegalStateException("Published paged quality requires its original retained owner");
+        }
+        return version;
+    }
+
+    @Override
+    public boolean advancePagedQualityScan(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, Instant now) {
+        return transaction(connection -> {
+            JdbcDatasetPagedMediaAuthorization.lock(connection);
+            requirePagedProofOwner(connection, key, intent, now);
+            JdbcDatasetPagedMediaAuthorization.requireSeal(connection, key, currentAuthority);
+            return JdbcDatasetPagedMediaQualityProof.advanceScan(connection, key);
         });
     }
 
@@ -1294,7 +1344,8 @@ public final class JdbcTrainingDatasetLifecycleStore
                 JdbcDatasetMediaApprovalChain.lockRows(connection, key);
                 requireOriginalDerivedMediaCustody(connection, key, definition, now);
             }
-            if ((expectedQuality != null) != quality.isPresent() || (quality.isPresent() && media.isEmpty())) {
+            if (!paged && ((expectedQuality != null) != quality.isPresent()
+                    || (quality.isPresent() && media.isEmpty()))) {
                 throw new IllegalStateException(
                         "Declared Dataset media quality requires its passing publication decision");
             }

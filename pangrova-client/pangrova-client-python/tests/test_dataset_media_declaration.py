@@ -94,10 +94,10 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         header = {"format": FORMAT, "memberCount": 17, "rootSha256": "a" * 64}
         client = Mock()
         client._request_json.side_effect = [
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 0, "state": "DEFINED", "authorityGeneration": 0, "authorityCheckedPages": 0, "qualityProofPages": 0, "qualityRequired": False}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 1, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 1, "qualityProofPages": 0, "qualityRequired": False}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 2, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 2, "qualityProofPages": 0, "qualityRequired": False}),
-            (200, {"header": header, "declaredPages": 3, "verifiedPages": 3, "state": "PUBLISHED", "authorityGeneration": 1, "authorityCheckedPages": 3, "qualityProofPages": 0, "qualityRequired": False}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 0, "state": "DEFINED", "authorityGeneration": 0, "authorityCheckedPages": 0, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 1, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 1, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 2, "state": "PUBLISHING", "authorityGeneration": 1, "authorityCheckedPages": 2, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}),
+            (200, {"header": header, "declaredPages": 3, "verifiedPages": 3, "state": "PUBLISHED", "authorityGeneration": 1, "authorityCheckedPages": 3, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}),
         ]
         result = publish_paged_media(client, "lake", "ml", "large", 1, header)
         self.assertEqual(result["verifiedPages"], 3)
@@ -111,7 +111,7 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         client = Mock()
         def progress(verified, generation, checked, state="PUBLISHING"):
             return 200, {"header": header, "declaredPages": 2, "verifiedPages": verified, "state": state,
-                         "authorityGeneration": generation, "authorityCheckedPages": checked, "qualityProofPages": 0, "qualityRequired": False}
+                         "authorityGeneration": generation, "authorityCheckedPages": checked, "qualityProofPages": 0, "qualityRequired": False, "qualityScannedMembers": 0}
         client._request_json.side_effect = [progress(1, 1, 1), progress(1, 2, 0), progress(1, 2, 1),
                                             progress(2, 2, 2, "PUBLISHED")]
         self.assertEqual(publish_paged_media(client, "lake", "ml", "large", 1, header)["authorityCheckedPages"], 2)
@@ -128,7 +128,7 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
         def progress(quality, state="PUBLISHING"):
             return 200, {"header": header, "declaredPages": 2, "verifiedPages": 2, "state": state,
                          "authorityGeneration": 1, "authorityCheckedPages": 2,
-                         "qualityProofPages": quality, "qualityRequired": True}
+                         "qualityProofPages": quality, "qualityRequired": True, "qualityScannedMembers": header["memberCount"] if state == "PUBLISHED" else 0}
         client._request_json.side_effect = [progress(0), progress(1), progress(2, "PUBLISHED")]
         self.assertEqual(publish_paged_media(client, "lake", "ml", "quality", 1, header)["qualityProofPages"], 2)
         self.assertEqual(client.execute_update.call_count, 2)

@@ -610,6 +610,23 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Paged quality verification is unavailable");
     }
 
+    /** Current read-only qualification of the original published media root. */
+    default DatasetMediaPageDeclaration.AuthorityCheck beginPublishedQualityAuthority(
+            Key key, String root, String principal, String subject, Instant now) {
+        throw new UnsupportedOperationException("Published paged quality authorization is unavailable");
+    }
+
+    default DatasetMediaPageDeclaration.AuthorityCheck recordPublishedQualityAuthority(Key key, String root,
+            String principal, DatasetMediaPageDeclaration.AuthorityCheck expected, int ordinal, Instant now) {
+        throw new UnsupportedOperationException("Published paged quality authorization is unavailable");
+    }
+
+    /** Advances at most 128 immutable retained slices in the original global quality scan. */
+    default boolean advancePagedQualityScan(Key key, Intent intent,
+            DatasetMediaPageDeclaration.AuthorityCheck currentAuthority, Instant now) {
+        throw new UnsupportedOperationException("Paged quality scan is unavailable");
+    }
+
     /** Atomically makes the complete original proof tree visible under the original snapshot owner. */
     default Version markPagedSnapshotPublished(Key key, SnapshotPublication publication, Intent intent,
             DatasetMediaPageDeclaration.AuthorityCheck expected, Instant now) {

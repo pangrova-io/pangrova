@@ -29,7 +29,7 @@ final class JdbcDatasetPagedMediaAuthorization {
             try (var update = connection.prepareStatement("""
                     UPDATE training_dataset_lifecycle SET media_authority_revision=?,media_authority_subject_sha256=?,
                         media_authority_generation=media_authority_generation+1,media_authority_checked_pages=0
-                    """ + WHERE_KEY + " AND state='PUBLISHING'")) {
+                    """ + WHERE_KEY + " AND state IN ('PUBLISHING','PUBLISHED')")) {
                 update.setLong(1, revision);
                 update.setString(2, subject);
                 bindKey(update, key, 3);

@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import test_dataset_external_media
 from pangrova.dataset_external_media import (
-    ExternalMediaPageCheckpoint, discover_external_media, iter_external_media_pages,
+    ExternalMediaPageCheckpoint, discover_external_media, get_external_media_quality, iter_external_media_pages,
     iter_external_media_selections, read_external_media_window,
 )
 from pangrova.errors import ProtocolError
@@ -67,3 +67,24 @@ class DatasetPagedMediaReadTest(unittest.TestCase):
         self.client._request_json.side_effect = premature
         with self.assertRaises(ProtocolError):
             next(iter_external_media_pages(self.client, self.dataset))
+
+    def test_original_quality_reauth_reads_bounded_progress_and_complete_cardinality(self):
+        selected = next(iter_external_media_selections(self.client, self.dataset))
+        self.assertEqual(selected.member_count, 257)
+        self.assertEqual(len(selected.members), 8)
+        receipt = {"algorithm": "dataset-media-exact-v2", "definitionSha256": "d" * 64,
+                   "proofRootSha256": self.root, "policySha256": "e" * 64,
+                   "allowedUses": ["TRAINING"], "splitCounts": {"TRAIN": 257},
+                   "sliceDigestsSha256": "f" * 64}
+        pending = {"manifestSha256": self.dataset.manifest_sha256, "authorizationGeneration": 2,
+                   "authorizationCheckedPages": 1, "totalPages": 33}
+        self.client._request_json.side_effect = [(202, pending), (202, {**pending, "authorizationCheckedPages": 2}),
+                (200, {"manifestSha256": self.dataset.manifest_sha256, "decision": receipt})]
+        self.assertEqual(get_external_media_quality(self.client, selected).split_counts, (("TRAIN", 257),))
+        self.client._request_json.side_effect = [(202, pending), (202, pending)]
+        with self.assertRaisesRegex(ProtocolError, "did not advance"):
+            get_external_media_quality(self.client, selected)
+        self.client._request_json.side_effect = [(200, {"manifestSha256": self.dataset.manifest_sha256,
+                "decision": {**receipt, "splitCounts": {"TRAIN": 8}}})]
+        with self.assertRaises(ProtocolError):
+            get_external_media_quality(self.client, selected)

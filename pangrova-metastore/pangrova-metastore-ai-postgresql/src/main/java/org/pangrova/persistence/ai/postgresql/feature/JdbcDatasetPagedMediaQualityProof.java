@@ -81,6 +81,18 @@ final class JdbcDatasetPagedMediaQualityProof {
         return current.pages();
     }
 
+    static boolean advanceScan(Connection connection, Key key) throws SQLException {
+        try (var update = connection.prepareStatement("""
+                UPDATE training_dataset_lifecycle
+                SET media_quality_scanned_members=media_quality_scanned_members+1
+                """ + WHERE_KEY + " AND NOT media_quality_scan_complete RETURNING media_quality_scan_complete")) {
+            bindKey(update, key, 1);
+            try (var rows = update.executeQuery()) {
+                return !rows.next() || rows.getBoolean(1);
+            }
+        }
+    }
+
     private static void requireReplay(Connection connection, Key key, int ordinal, String digest,
             Map<String, String> values)
             throws SQLException {

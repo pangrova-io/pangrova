@@ -180,6 +180,23 @@ public final class DatasetPagedMediaQualityDeclaration {
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    /** Same length-framed original immutable policy identity in Java and PostgreSQL. */
+    public static String policySha256(Header header) {
+        var digest = Sha256Digests.sha256();
+        Sha256Digests.updateUtf8Frame(digest, "dataset-paged-quality-policy-v2");
+        Sha256Digests.updateUtf8Frame(digest, header.revision());
+        Sha256Digests.updateUtf8Frame(digest, Integer.toString(header.memberCount()));
+        Sha256Digests.updateUtf8Frame(digest, header.rootSha256());
+        Sha256Digests.updateUtf8Frame(digest, Integer.toString(header.allowedUses().size()));
+        header.allowedUses().forEach(use -> Sha256Digests.updateUtf8Frame(digest, use));
+        Sha256Digests.updateUtf8Frame(digest, Integer.toString(header.minimumCounts().size()));
+        new java.util.TreeMap<>(header.minimumCounts()).forEach((split, count) -> {
+            Sha256Digests.updateUtf8Frame(digest, split);
+            Sha256Digests.updateUtf8Frame(digest, Integer.toString(count));
+        });
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
     public static boolean isPaged(JsonNode node) {
         return node != null && node.isObject() && FORMAT.equals(node.path("format").asText());
     }

@@ -27,11 +27,12 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
                 similarityEvidence, null);
     }
     public static final String EXACT_MEDIA_V1 = "dataset-media-exact-v1";
+    public static final String EXACT_MEDIA_V2 = "dataset-media-exact-v2";
     private static final Set<String> USES = Set.of("TRAINING", "EVALUATION");
     private static final Set<String> SPLITS = Set.of("TRAIN", "VALIDATION", "TEST");
 
     public DatasetExternalMediaQualityDecision {
-        if (!EXACT_MEDIA_V1.equals(algorithm)) {
+        if (!EXACT_MEDIA_V1.equals(algorithm) && !EXACT_MEDIA_V2.equals(algorithm)) {
             throw new IllegalArgumentException("Unknown external Dataset media quality algorithm");
         }
         Sha256Digests.requireSha256(definitionSha256, "quality definition identity");
@@ -43,7 +44,11 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
         allowedUses = List.copyOf(allowedUses).stream().distinct().sorted().toList();
         splitCounts = Map.copyOf(splitCounts);
         boolean outOfRange = splitCounts.values().stream()
-                .anyMatch(count -> count < 1 || count > DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS);
+                .anyMatch(count -> count < 1 || count > (EXACT_MEDIA_V2.equals(algorithm)
+                        ? DatasetMediaPageDeclaration.MAX_MEMBERS : DatasetExternalMediaManifest.MAX_DECLARED_MEMBERS));
+        if (EXACT_MEDIA_V2.equals(algorithm) && (sliceDigestsSha256 == null || similarityEvidence != null)) {
+            throw new IllegalArgumentException("Incomplete original paged quality receipt");
+        }
         if (allowedUses.isEmpty() || !USES.containsAll(allowedUses) || splitCounts.isEmpty()
                 || !SPLITS.containsAll(splitCounts.keySet()) || outOfRange) {
             throw new IllegalArgumentException("Invalid external Dataset media quality evidence");
@@ -96,6 +101,19 @@ public record DatasetExternalMediaQualityDecision(String algorithm, String defin
     public void requirePolicy(JsonNode document) {
         var allowed = new java.util.TreeSet<String>();
         document.path("allowedUses").forEach(element -> allowed.add(element.textValue()));
+        if (EXACT_MEDIA_V2.equals(algorithm)) {
+            if (!allowed.equals(Set.copyOf(allowedUses))
+                    || splitCounts.values().stream().mapToInt(Integer::intValue).sum()
+                            != document.path("memberCount").intValue()) {
+                throw new IllegalStateException("Original paged quality receipt differs from its policy");
+            }
+            document.path("minimumCounts").fields().forEachRemaining(entry -> {
+                if (splitCounts.getOrDefault(entry.getKey(), 0) < entry.getValue().intValue()) {
+                    throw new IllegalStateException("Original paged quality receipt has insufficient members");
+                }
+            });
+            return;
+        }
         var counts = new java.util.HashMap<String, Integer>();
         for (var assignment : document.path("assignments")) {
             counts.merge(assignment.path("split").asText(), 1, Integer::sum);

@@ -1119,7 +1119,11 @@ public final class TrainingDatasetReadService {
     }
 
     /** Returns a metadata-only original passing receipt under the current retained Dataset read admission. */
-    public CompletionStage<Optional<DatasetExternalMediaQualityDecision>> externalMediaQuality(
+    public record QualityAccess(Optional<DatasetExternalMediaQualityDecision> decision,
+            long generation, int checkedPages, int totalPages) {}
+
+    /** Reads an original quality receipt, or advances one bounded metadata-only authority page. */
+    public CompletionStage<QualityAccess> externalMediaQuality(
             Key key, String manifestSha256, String mediaRootSha256, QuerySession caller) {
         requireSnapshotIdentity(key, manifestSha256, caller);
         org.pangrova.common.crypto.Sha256Digests.requireSha256(mediaRootSha256, "external media root");

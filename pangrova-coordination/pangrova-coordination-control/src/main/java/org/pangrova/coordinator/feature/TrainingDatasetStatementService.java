@@ -927,7 +927,9 @@ public final class TrainingDatasetStatementService {
             }
         }
         requireOwner.run();
-        if (quality) throw invalid("Paged quality slices require their complete independent global validation");
+        if (quality && !lifecycle.advancePagedQualityScan(key, intent, witness, clock.instant())) {
+            return requireVersion(key);
+        }
         return lifecycle.markPagedSnapshotPublished(key, publication, intent, witness, clock.instant());
     }
 
@@ -1301,9 +1303,12 @@ public final class TrainingDatasetStatementService {
         authorization.requireUnfilteredMetadata(source.catalog(), source.schema(), source.table());
     }
 
-    Optional<DatasetExternalMediaQualityDecision> externalMediaQualityDescription(Key key, QuerySession caller,
+    TrainingDatasetReadService.QualityAccess externalMediaQualityDescription(Key key, QuerySession caller,
             String manifestSha256, String mediaRootSha256, Runnable requireOwner) {
         var authority = externalMediaAuthority(key, caller, manifestSha256);
+        if (authority.paged() != null) {
+            return pagedQualityDescription(key, caller, manifestSha256, mediaRootSha256, requireOwner, authority);
+        }
         var selectedPage = originalMediaPage(key, authority, 0, mediaRootSha256);
         var selected = selectedPage.proof();
         var original = authority.paged() == null ? authority.declaration().members()
@@ -1311,9 +1316,6 @@ public final class TrainingDatasetStatementService {
         requireOwner.run();
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(), original);
         var quality = lifecycle.externalMediaQuality(key);
-        if (authority.paged() != null && quality.isPresent()) {
-            throw invalid("Paged media cannot use an inline quality decision");
-        }
         quality.ifPresent(decision -> {
             var logical = requireOwner(key, caller);
             var definition = validator.validatePublic(logical.definitionJson(), false);
@@ -1326,7 +1328,53 @@ public final class TrainingDatasetStatementService {
             throw invalid("Original Dataset quality receipt is no longer available");
         }
         requireExternalMediaRole().requireCurrentStages(caller.userIdentity(), key.id().tenantId(), original);
-        return quality;
+        return new TrainingDatasetReadService.QualityAccess(quality, 0, 0, 0);
+    }
+
+
+    private TrainingDatasetReadService.QualityAccess pagedQualityDescription(Key key, QuerySession caller,
+            String manifestSha256, String root, Runnable requireRead, ExternalMediaAuthority authority) {
+        var stored = lifecycle.externalMediaQuality(key);
+        if (stored.isEmpty()) {
+            return new TrainingDatasetReadService.QualityAccess(Optional.empty(), 0, 0, 0);
+        }
+        var logical = requireOwner(key, caller);
+        var definition = CanonicalJsonMapper.readValueUnchecked(
+                logical.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        var policy = org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration.readHeader(
+                definition.get("external_media_quality"), authority.paged());
+        var decision = stored.orElseThrow();
+        if (!DatasetExternalMediaQualityDecision.EXACT_MEDIA_V2.equals(decision.algorithm())) {
+            throw invalid("Paged media requires its original independently verified quality receipt");
+        }
+        decision.require(authority.definitionSha256(), root,
+                org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration.policySha256(policy),
+                authority.paged().memberCount());
+        decision.requirePolicy(definition.get("external_media_quality"));
+        var subject = caller.userIdentity();
+        requireRead.run();
+        var checked = lifecycle.beginPublishedQualityAuthority(key, root, principal(caller),
+                mediaAuthoritySubject(subject), clock.instant());
+        if (checked.checkedPages() < checked.provedPages()) {
+            int ordinal = checked.checkedPages();
+            var page = originalMediaPage(key, authority, ordinal, root);
+            var originals = page.declaration().members();
+            requireExternalMediaRole().requireCurrentStages(subject, key.id().tenantId(), originals);
+            requireManagedCustody(key, manifestSha256, root, page.declaration(), originals);
+            requireRead.run();
+            checked = lifecycle.recordPublishedQualityAuthority(key, root, principal(caller), checked, ordinal,
+                    clock.instant());
+        }
+        requireRead.run();
+        if (!authority.equals(externalMediaAuthority(key, caller, manifestSha256))) {
+            throw invalid("Original Dataset quality receipt is no longer available");
+        }
+        // Recheck original revision/subject as the last metadata operation. Mutation causes a reset, never a grant.
+        checked = lifecycle.beginPublishedQualityAuthority(key, root, principal(caller),
+                mediaAuthoritySubject(subject), clock.instant());
+        return new TrainingDatasetReadService.QualityAccess(
+                checked.checkedPages() == authority.paged().pageCount() ? stored : Optional.empty(),
+                checked.generation(), checked.checkedPages(), authority.paged().pageCount());
     }
 
     private DatasetExternalMediaProofs requireExternalMediaRole() {

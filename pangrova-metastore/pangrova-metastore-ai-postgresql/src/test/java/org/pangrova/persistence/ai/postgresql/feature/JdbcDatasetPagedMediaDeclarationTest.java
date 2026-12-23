@@ -4,6 +4,7 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
@@ -132,7 +133,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         for (var page : pages.pages()) {
             store.appendMediaDeclarationPage(key, logical.definitionSha256(), "owner", page, logical.createdAt());
         }
-        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("418").load().migrate();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("419").load().migrate();
         verifyPagedProof(db, true);
     }
 
@@ -369,7 +370,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
             c.commit();
         }
         var original = store.externalMediaPage(historical, 0).orElseThrow();
-        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("418").load().migrate();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("419").load().migrate();
         assertThat(store.externalMediaPage(historical, 0)).contains(original);
         assertThat(store.mediaDeclarationProgress(historical, "owner", history.now()).authorityGeneration()).isZero();
         try (var c = db.getConnection()) {
@@ -691,13 +692,17 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
     }
 
     private static CommittedQuality qualityPages(CommittedPages media, boolean splitGroup) {
+        return qualityPages(media, splitGroup, false);
+    }
+
+    private static CommittedQuality qualityPages(CommittedPages media, boolean splitGroup, boolean overlap) {
         var assignments = media.pages().stream().map(page -> page.declaration().members().stream()
                 .map(member -> {
                     boolean first = member.memberId().equals("sample-000000");
                     boolean last = member.memberId().equals("sample-000008");
                     return new DatasetPagedMediaQualityDeclaration.Assignment(member.memberId(),
                             splitGroup && (first || last) ? "shared-cohort" : "cohort-" + member.memberId(),
-                            splitGroup && last ? "TEST" : "TRAIN");
+                            (splitGroup || overlap) && last ? "TEST" : "TRAIN");
                 }).toList()).toList();
         int depth = media.header().depth();
         int width = 1 << depth;
@@ -772,8 +777,67 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         var authority = store.beginPagedMediaAuthority(good.key(), good.intent(), "d".repeat(64), good.now());
         assertThatThrownBy(() -> store.markPagedSnapshotPublished(
                 good.key(), good.publication(), good.intent(), authority, good.now()))
-                .hasMessageContaining("passing publication decision");
+                .hasStackTraceContaining("Original quality receipt requires complete current global proof");
         assertThat(store.externalMedia(good.key())).isEmpty();
+        assertThat(store.advancePagedQualityScan(good.key(), good.intent(), authority, good.now())).isTrue();
+        assertThat(store.mediaDeclarationProgress(good.key(), "owner", good.now()).qualityScannedMembers())
+                .isEqualTo(17);
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            assertThatThrownBy(() -> q.executeUpdate("""
+                    UPDATE training_dataset_lifecycle SET media_quality_scan_member='forged'
+                    WHERE dataset_name='qualitygood'
+                    """)).hasMessageContaining("cursor cannot be manufactured");
+            q.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('quality_before_seal_changed')");
+        }
+        assertThatThrownBy(() -> store.markPagedSnapshotPublished(good.key(), good.publication(),
+                good.intent(), authority, good.now())).hasMessageContaining("authorization changed");
+        var sealAuthority = store.beginPagedMediaAuthority(good.key(), good.intent(), "d".repeat(64), good.now());
+        for (int ordinal = 0; ordinal < 3; ordinal++) {
+            sealAuthority = store.recordPagedMediaAuthority(good.key(), good.intent(), sealAuthority, ordinal, good.now());
+        }
+        store.markPagedSnapshotPublished(good.key(), good.publication(), good.intent(), sealAuthority, good.now());
+        var passing = store.externalMediaQuality(good.key()).orElseThrow();
+        assertThat(passing.algorithm()).isEqualTo(DatasetExternalMediaQualityDecision.EXACT_MEDIA_V2);
+        var document = CanonicalJsonMapper.readValueUnchecked(
+                good.logical().definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        var header = DatasetMediaPageDeclaration.readHeader(document.get("external_media"));
+        var policy = DatasetPagedMediaQualityDeclaration.readHeader(document.get("external_media_quality"), header);
+        assertThat(passing.policySha256()).isEqualTo(DatasetPagedMediaQualityDeclaration.policySha256(policy));
+        try (var c = db.getConnection(); var q = c.createStatement()) {
+            q.executeUpdate("INSERT INTO pangrova_roles(role_name) VALUES('quality_read_authority_changed')");
+        }
+        var recheck = store.beginPublishedQualityAuthority(good.key(), passing.proofRootSha256(), "owner",
+                "d".repeat(64), good.now());
+        assertThat(recheck.checkedPages()).isZero();
+        for (int ordinal = 0; ordinal < 3; ordinal++) {
+            recheck = store.recordPublishedQualityAuthority(good.key(), passing.proofRootSha256(),
+                    "owner", recheck, ordinal, good.now());
+        }
+        assertThat(recheck.checkedPages()).isEqualTo(3);
+        assertThat(store.externalMediaQuality(good.key())).contains(passing);
+        var overlap = prepareQualityProof(store, "qualityoverlap", 9, false, false, true);
+        for (int ordinal = 0; ordinal < 2; ordinal++) {
+            var observed = proveQualityMediaPage(store, overlap, ordinal);
+            store.recordPagedQualityProof(overlap.key(), overlap.intent(), observed.authority(), ordinal,
+                    qualityFixtureSlices(observed.page().retained()), overlap.now());
+        }
+        var checked = store.beginPagedMediaAuthority(overlap.key(), overlap.intent(), "d".repeat(64), overlap.now());
+        assertThatThrownBy(() -> store.advancePagedQualityScan(overlap.key(), overlap.intent(), checked, overlap.now()))
+                .hasStackTraceContaining("CROSS_SPLIT_OVERLAP");
+        var large = prepareQualityProof(store, "qualitylarge", 129, false, false);
+        for (int ordinal = 0; ordinal < 17; ordinal++) {
+            var observed = proveQualityMediaPage(store, large, ordinal);
+            store.recordPagedQualityProof(large.key(), large.intent(), observed.authority(), ordinal,
+                    qualityFixtureSlices(observed.page().retained()), large.now());
+        }
+        var largeChecked = store.beginPagedMediaAuthority(large.key(), large.intent(), "d".repeat(64), large.now());
+        assertThat(store.advancePagedQualityScan(large.key(), large.intent(), largeChecked, large.now())).isFalse();
+        assertThat(store.mediaDeclarationProgress(large.key(), "owner", large.now()).qualityScannedMembers())
+                .isEqualTo(128);
+        assertThat(store.advancePagedQualityScan(large.key(), large.intent(), largeChecked, large.now())).isTrue();
+        assertThat(store.mediaDeclarationProgress(large.key(), "owner", large.now()).qualityScannedMembers())
+                .isEqualTo(129);
+        store.markPagedSnapshotPublished(large.key(), large.publication(), large.intent(), largeChecked, large.now());
         verifyPagedQualityLeak(db, store, "qualitycopy", true, false, "DUPLICATE_SLICE_CONTENT");
         verifyPagedQualityLeak(db, store, "qualitygroup", false, true, "CROSS_SPLIT_GROUP");
     }
@@ -840,9 +904,14 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
 
     private static QualityInput prepareQualityProof(JdbcTrainingDatasetLifecycleStore store, String name, int count,
             boolean copiedSlice, boolean splitGroup) {
+        return prepareQualityProof(store, name, count, copiedSlice, splitGroup, false);
+    }
+
+    private static QualityInput prepareQualityProof(JdbcTrainingDatasetLifecycleStore store, String name, int count,
+            boolean copiedSlice, boolean splitGroup, boolean overlap) {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", name), 1);
-        var media = pages(count, false, true, copiedSlice);
-        var quality = qualityPages(media, splitGroup);
+        var media = pages(count, false, true, copiedSlice, overlap);
+        var quality = qualityPages(media, splitGroup, overlap);
         var logical = enroll(store, key, media.header(), quality.header());
         var now = logical.createdAt();
         for (var page : media.pages()) {
@@ -886,7 +955,7 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
         var result = new java.util.HashMap<String, String>();
         for (var member : root.members()) {
             boolean other = "stage/other.bin".equals(member.object().objectKey());
-            byte[] bytes = fixtureBytes(other);
+            byte[] bytes = fixtureBytes(other, Math.toIntExact(member.object().sizeBytes()));
             assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(member.objectSha256());
             var selected = java.util.Arrays.copyOfRange(bytes, Math.toIntExact(member.offset()),
                     Math.toIntExact(member.offset() + member.length()));
@@ -937,27 +1006,37 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
     }
 
     private static byte[] fixtureBytes(boolean other) {
-        byte[] bytes = new byte[100];
+        return fixtureBytes(other, 100);
+    }
+
+    private static byte[] fixtureBytes(boolean other, int size) {
+        byte[] bytes = new byte[size];
         for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) i;
         if (other) bytes[1] = 101;
         return bytes;
     }
 
     private static CommittedPages pages(int count, boolean duplicate, boolean distinctSlices, boolean copiedSlice) {
+        return pages(count, duplicate, distinctSlices, copiedSlice, false);
+    }
+
+    private static CommittedPages pages(int count, boolean duplicate, boolean distinctSlices, boolean copiedSlice,
+            boolean overlap) {
         var declarations = new ArrayList<DatasetExternalMediaManifest.Declaration>();
         var members = new ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
         var stage = UUID.fromString("58970be2-1392-412c-86a1-3d6d3d961a24");
         var profile = UUID.fromString("9b4efa82-b028-4acc-872a-2f7a4ad35e8c");
-        var object = new ExactObjectRevision(StorageType.S3, "c".repeat(64), "stage/media.bin", "old", 100);
+        int size = Math.max(count, 100);
+        var object = new ExactObjectRevision(StorageType.S3, "c".repeat(64), "stage/media.bin", "old", size);
         var revision = Instant.parse("2026-01-01T00:00:00Z");
         for (int i = 0; i < count; i++) {
             var member = String.format(Locale.ROOT, "sample-%06d", duplicate && i == 8 ? 7 : i);
             boolean other = copiedSlice && i == 8;
             var selected = other ? new ExactObjectRevision(StorageType.S3, "c".repeat(64),
-                    "stage/other.bin", "different", 100) : object;
-            String digest = distinctSlices ? Sha256Digests.sha256Hex(fixtureBytes(other)) : "a".repeat(64);
+                    "stage/other.bin", "different", size) : object;
+            String digest = distinctSlices ? Sha256Digests.sha256Hex(fixtureBytes(other, size)) : "a".repeat(64);
             members.add(new DatasetExternalMediaManifest.DeclaredMember(member, stage, revision, "media", profile,
-                    1, other ? "other.bin" : "media.bin", selected, digest, distinctSlices && !other ? i : 0, 1));
+                    1, other ? "other.bin" : "media.bin", selected, digest, overlap && i == 8 ? 7 : distinctSlices && !other ? i : 0, overlap && i == 8 ? 2 : 1));
             if (members.size() == 8 || i == count - 1) {
                 declarations.add(new DatasetExternalMediaManifest.Declaration(members));
                 members.clear();

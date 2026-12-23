@@ -50,11 +50,15 @@ public final class DatasetMediaPageDeclaration {
 
     /** Owner-only durable progress, never a media read capability or proof of unverified bytes. */
     public record Progress(Header header, int declaredPages, int verifiedPages, String state,
-            long authorityGeneration, int authorityCheckedPages, int qualityProofPages, boolean qualityRequired) {
+            long authorityGeneration, int authorityCheckedPages, int qualityProofPages, boolean qualityRequired,
+            int qualityScannedMembers) {
         public Progress {
             if (header == null || declaredPages < 0 || declaredPages > header.pageCount()
                     || verifiedPages < 0 || verifiedPages > declaredPages
-                    || !validAuthorityProgress(authorityGeneration, authorityCheckedPages, verifiedPages, state)
+                    || !validAuthorityProgress(authorityGeneration, authorityCheckedPages, verifiedPages)
+                    || qualityScannedMembers < 0 || qualityScannedMembers > header.memberCount()
+                    || (!qualityRequired && qualityScannedMembers != 0)
+                    || (qualityRequired && "PUBLISHED".equals(state) && qualityScannedMembers != header.memberCount())
                     || !validQualityProgress(qualityRequired, qualityProofPages, verifiedPages, state)
                     || !List.of("DEFINED", "PUBLISHING", "PUBLISHED").contains(state)
                     || ("PUBLISHED".equals(state) && verifiedPages != header.pageCount())) {
@@ -63,10 +67,9 @@ public final class DatasetMediaPageDeclaration {
         }
     }
 
-    private static boolean validAuthorityProgress(long generation, int checked, int proved, String state) {
+    private static boolean validAuthorityProgress(long generation, int checked, int proved) {
         return generation >= 0 && checked >= 0 && checked <= proved
-                && (generation != 0 || checked == 0)
-                && (!"PUBLISHED".equals(state) || generation == 0 || checked == proved);
+                && (generation != 0 || checked == 0);
     }
 
     private static boolean validQualityProgress(boolean required, int qualityPages, int proved, String state) {

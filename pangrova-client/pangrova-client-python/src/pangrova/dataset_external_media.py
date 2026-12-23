@@ -57,10 +57,15 @@ class ExternalMediaManifest:
     dataset: SnapshotDatasetManifest
     media_root_sha256: str
     members: tuple[ExternalMediaMember, ...]
+    proof_format: str | None = None
+    member_count: int | None = None
 
     def __post_init__(self) -> None:
         if (not isinstance(self.dataset, SnapshotDatasetManifest) or not _digest(self.media_root_sha256)
                 or not 1 <= len(self.members) <= _MAX_MEMBERS
+                or (self.proof_format is not None and (self.proof_format != _PAGED_PROOF_FORMAT
+                    or type(self.member_count) is not int or not len(self.members) <= self.member_count <= _MAX_PAGED_MEMBERS))
+                or (self.proof_format is None and self.member_count is not None)
                 or any(not isinstance(member, ExternalMediaMember) for member in self.members)
                 or len({member.member_id for member in self.members}) != len(self.members)):
             raise ValueError("Invalid retained Dataset external media manifest")
@@ -115,19 +120,19 @@ def discover_external_media(
     """Discover the complete bounded original roster; no manifest escapes after a failed page."""
     members = []
     root = None
-    for root, page in iter_external_media_pages(client, dataset, timeout=timeout):
+    for root, page, proof_format, member_count in _iter_external_media_pages(client, dataset, timeout=timeout):
         if len(members) + len(page) > _MAX_MEMBERS:
             raise ValueError("Large retained media requires bounded page selections, not eager roster discovery")
         members.extend(page)
     if root is None:
         raise ProtocolError("Missing authorized external Dataset media manifest")
-    return ExternalMediaManifest(dataset, root, tuple(members))
+    return ExternalMediaManifest(dataset, root, tuple(members), proof_format, member_count)
 
 
-def iter_external_media_pages(
+def _iter_external_media_pages(
     client: Client, dataset: SnapshotDatasetManifest, *, timeout: float | None = None,
     resume_after: ExternalMediaPageCheckpoint | None = None,
-) -> Iterator[tuple[str, tuple[ExternalMediaMember, ...]]]:
+) -> Iterator[tuple[str, tuple[ExternalMediaMember, ...], str | None, int | None]]:
     """Yield root and one validated page at a time; normal exhaustion confirms the complete roster."""
     path = _path(dataset)
     deadline = _dataset_deadline(timeout)
@@ -201,7 +206,7 @@ def iter_external_media_pages(
                 if successor != resume_after.next_page or members[-1].member_id != resume_after.last_member_id:
                     raise ProtocolError("External media checkpoint differs from its authorized prior page")
                 continue
-            yield root, tuple(members)
+            yield root, tuple(members), proof_format, member_count
             if successor is None:
                 return
         except (ValueError, TypeError) as exc:
@@ -209,13 +214,24 @@ def iter_external_media_pages(
     raise ProtocolError("External Dataset media page chain exceeds its bound")
 
 
+def iter_external_media_pages(
+    client: Client, dataset: SnapshotDatasetManifest, *, timeout: float | None = None,
+    resume_after: ExternalMediaPageCheckpoint | None = None,
+) -> Iterator[tuple[str, tuple[ExternalMediaMember, ...]]]:
+    """Yield one original validated page at a time."""
+    for root, members, _, _ in _iter_external_media_pages(
+            client, dataset, timeout=timeout, resume_after=resume_after):
+        yield root, members
+
+
 def iter_external_media_selections(
     client: Client, dataset: SnapshotDatasetManifest, *, timeout: float | None = None,
     resume_after: ExternalMediaPageCheckpoint | None = None,
 ) -> Iterator[ExternalMediaPageSelection]:
     """Yield bounded original pages usable directly by exact read_external_media_* calls."""
-    for root, members in iter_external_media_pages(client, dataset, timeout=timeout, resume_after=resume_after):
-        yield ExternalMediaPageSelection(dataset, root, members)
+    for root, members, proof_format, member_count in _iter_external_media_pages(
+            client, dataset, timeout=timeout, resume_after=resume_after):
+        yield ExternalMediaPageSelection(dataset, root, members, proof_format, member_count)
 
 
 def read_external_media_window(
@@ -416,8 +432,26 @@ def get_external_media_quality(
     deadline = _dataset_deadline(timeout)
     _check_expiry(dataset.retention_until)
     query = urlencode({"manifestSha256": dataset.manifest_sha256, "mediaRootSha256": manifest.media_root_sha256})
-    _, response = client._request_json("GET", _path(dataset) + "/quality?" + query,
-                                       timeout=_remaining_timeout(deadline), response_limit=4096)
+    page_count = 1 if manifest.member_count is None else (manifest.member_count + _PAGE_MEMBERS - 1) // _PAGE_MEMBERS
+    previous = None
+    for _ in range(2 * page_count + 1):
+        status, response = client._request_json("GET", _path(dataset) + "/quality?" + query,
+                timeout=_remaining_timeout(deadline), response_limit=4096, accepted=(200, 202))
+        if status == 200:
+            break
+        if (manifest.proof_format != _PAGED_PROOF_FORMAT or type(response) is not dict
+                or set(response) != {"manifestSha256", "authorizationGeneration", "authorizationCheckedPages", "totalPages"}
+                or response["manifestSha256"] != dataset.manifest_sha256 or response["totalPages"] != page_count
+                or type(response["authorizationGeneration"]) is not int or response["authorizationGeneration"] < 1
+                or type(response["authorizationCheckedPages"]) is not int
+                or not 0 <= response["authorizationCheckedPages"] < page_count):
+            raise ProtocolError("Invalid original quality authorization progress")
+        current = (response["authorizationGeneration"], response["authorizationCheckedPages"])
+        if previous is not None and current <= previous:
+            raise ProtocolError("Original quality authorization did not advance")
+        previous = current
+    else:
+        raise ProtocolError("Original quality authorization exceeded bounded progress")
     _remaining_timeout(deadline)
     _check_expiry(dataset.retention_until)
     try:
@@ -427,7 +461,10 @@ def get_external_media_quality(
         decision = response["decision"]
         fields = {"algorithm", "definitionSha256", "proofRootSha256", "policySha256", "allowedUses", "splitCounts"}
         if (type(decision) is not dict or set(decision) - {"similarityEvidence", "sliceDigestsSha256"} != fields
-                or decision["algorithm"] != "dataset-media-exact-v1"
+                or decision["algorithm"] != ("dataset-media-exact-v2" if manifest.proof_format == _PAGED_PROOF_FORMAT
+                    else "dataset-media-exact-v1")
+                or (manifest.proof_format == _PAGED_PROOF_FORMAT and ("sliceDigestsSha256" not in decision
+                    or "similarityEvidence" in decision))
                 or not _digest(decision["definitionSha256"]) or not _digest(decision["policySha256"])
                 or ("sliceDigestsSha256" in decision and not _digest(decision["sliceDigestsSha256"]))
                 or decision["proofRootSha256"] != manifest.media_root_sha256):
@@ -437,8 +474,9 @@ def get_external_media_quality(
                 or any(type(item) is not str or item not in {"TRAINING", "EVALUATION"} for item in uses)
                 or uses != sorted(set(uses)) or type(counts) is not dict or not counts
                 or not set(counts) <= {"TRAIN", "VALIDATION", "TEST"}
-                or any(type(count) is not int or not 1 <= count <= _MAX_MEMBERS for count in counts.values())
-                or sum(counts.values()) != len(manifest.members)):
+                or any(type(count) is not int or not 1 <= count <= (_MAX_PAGED_MEMBERS if manifest.proof_format else _MAX_MEMBERS)
+                       for count in counts.values())
+                or sum(counts.values()) != (manifest.member_count if manifest.proof_format else len(manifest.members))):
             raise ValueError
         review = _similarity_review(decision["similarityEvidence"]) if "similarityEvidence" in decision else None
         if review is not None and review.source_binding_sha256 is not None and "sliceDigestsSha256" not in decision:

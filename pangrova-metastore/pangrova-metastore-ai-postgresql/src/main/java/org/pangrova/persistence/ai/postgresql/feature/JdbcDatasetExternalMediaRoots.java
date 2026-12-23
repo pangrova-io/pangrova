@@ -332,16 +332,44 @@ final class JdbcDatasetExternalMediaRoots {
             return;
         }
         var header = new MediaProofHeader(definitionSha256, retainThrough, declaration.memberCount());
+        var quality = originalPagedQualityReceipt(connection, key, definitionSha256, root);
         try (var insert = connection.prepareStatement("INSERT INTO " + ROOTS
                 + "(tenant_id,catalog_name,schema_name,dataset_name,version,definition_sha256,root_sha256,"
-                + "proof_metadata,recorded_at,page_merkle_sha256) VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?)")) {
+                + "proof_metadata,recorded_at,page_merkle_sha256,quality_decision) "
+                + "VALUES(?,?,?,?,?,?,?,CAST(? AS jsonb),?,?,CAST(? AS jsonb))")) {
             int i = bindKey(insert, key, 1);
             insert.setString(i++, definitionSha256);
             insert.setString(i++, root);
             insert.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(header));
             setInstant(insert, i++, now);
-            insert.setString(i, tree);
+            insert.setString(i++, tree);
+            insert.setString(i, quality);
             one(insert, "seal original complete Dataset media proof tree");
+        }
+    }
+
+    private static String originalPagedQualityReceipt(Connection connection, Key key,
+            String definitionHash, String rootHash) throws SQLException {
+        var definition = CanonicalJsonMapper.readValueUnchecked(
+                JdbcDatasetDefinitions.requireLogical(connection, key).definitionJson(),
+                com.fasterxml.jackson.databind.JsonNode.class);
+        if (!org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration.isPaged(
+                definition.get("external_media_quality"))) {
+            return null;
+        }
+        try (var query = connection.prepareStatement("""
+                SELECT original_paged_quality_decision(v.definition_json->'external_media_quality',l,?,?)::text
+                FROM training_dataset_versions v JOIN training_dataset_lifecycle l
+                    USING(tenant_id,catalog_name,schema_name,dataset_name,version)
+                WHERE (v.tenant_id,v.catalog_name,v.schema_name,v.dataset_name,v.version)=(?,?,?,?,?)
+                """)) {
+            query.setString(1, definitionHash);
+            query.setString(2, rootHash);
+            bindKey(query, key, 3);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Original paged quality owner is unavailable");
+                return rows.getString(1);
+            }
         }
     }
 

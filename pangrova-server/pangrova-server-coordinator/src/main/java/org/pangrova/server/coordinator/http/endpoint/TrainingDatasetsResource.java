@@ -864,7 +864,14 @@ public final class TrainingDatasetsResource {
                     if (failure != null) {
                         resumeFailure(response, failure);
                     } else {
-                        response.resume(externalMediaQualityResponse(manifestSha256, result));
+                        if (result.decision().isEmpty() && result.totalPages() > 0) {
+                            response.resume(noStore(Response.status(Response.Status.ACCEPTED).entity(java.util.Map.of(
+                                    "manifestSha256", manifestSha256, "authorizationGeneration", result.generation(),
+                                    "authorizationCheckedPages", result.checkedPages(),
+                                    "totalPages", result.totalPages()))).build());
+                        } else {
+                            response.resume(externalMediaQualityResponse(manifestSha256, result.decision()));
+                        }
                     }
                 });
     }
