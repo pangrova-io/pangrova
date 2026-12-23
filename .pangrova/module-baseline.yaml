@@ -2304,6 +2304,7 @@ artifacts:
         - pangrova-connector-api
         - pangrova-generation-api
         - pangrova-metastore-jdbc-api
+        - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-postgresql
         - pangrova-protocol
