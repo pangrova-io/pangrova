@@ -228,7 +228,7 @@ public final class GeneratedExportTemplateFixture {
         var input = new RetainedTrainingExportSources.Member(hold, session, deployment);
         var export = new DurableTabularExportPlanner.ExportDefinition(tenant,
                 org.pangrova.ai.control.enums.CatalogExportKind.TRAINING_DATASET, "lake", "sales",
-                "dataset_fixture", 1, source, definition.sha256(), "fixture-dataset");
+                "dataset_fixture", 1, source, definition.sha256(), "training-dataset/" + "f".repeat(64));
         var splitPlanner = new org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner(registry);
         var ordinary = new DurableTabularExportPlanner(splitPlanner, "file:///warehouse/system", registry);
         assertThatThrownBy(() -> ordinary.prepareRetained(export, session.getUser(), compiled, List.of(input)))
