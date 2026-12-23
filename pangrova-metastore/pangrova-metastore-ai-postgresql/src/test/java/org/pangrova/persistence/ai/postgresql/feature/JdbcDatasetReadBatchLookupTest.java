@@ -738,30 +738,33 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 captured.uuid(), "s3://warehouse/accepted", captured.schemaFingerprint());
         var owner = SnapshotPinOwner.forTrainingDataset("f".repeat(64)).id();
         try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
             assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
                     connection, key, lance, owner, declaration))
                     .hasMessageContaining("not retained by the original accepted FILE snapshot");
-            verifyManagedCopyPinJoin(connection, key, lance, owner, claimedPublication, declaration);
+            verifyManagedCopyPinJoin(db, connection, key, lance, owner, claimedPublication, declaration);
         }
     }
 
     /** Isolated metadata fixture for the positive SQL predicate, not a synthetic production custody grant. */
-    private static void verifyManagedCopyPinJoin(java.sql.Connection connection, Key key,
+    private static void verifyManagedCopyPinJoin(DataSource db, java.sql.Connection connection, Key key,
             TrainingDatasetLifecycleStore.Source lance, String ownerId, java.util.UUID publication,
             DatasetExternalMediaManifest.Declaration declaration) throws Exception {
         try (var statement = connection.createStatement()) {
-            statement.execute("CREATE TEMP TABLE stage_published_exact_file_references AS "
+            statement.execute("CREATE SCHEMA custody_fixture");
+            statement.execute("CREATE TABLE custody_fixture.stage_published_exact_file_references AS "
                     + "SELECT * FROM stage_published_exact_file_references WITH NO DATA");
-            statement.execute("CREATE TEMP TABLE managed_source_publications AS "
+            statement.execute("CREATE TABLE custody_fixture.managed_source_publications AS "
                     + "SELECT * FROM managed_source_publications WITH NO DATA");
-            statement.execute("CREATE TEMP TABLE managed_source_retained_snapshot_pins AS "
+            statement.execute("CREATE TABLE custody_fixture.managed_source_retained_snapshot_pins AS "
                     + "SELECT * FROM managed_source_retained_snapshot_pins WITH NO DATA");
         }
+        connection.setSchema("custody_fixture");
         var member = declaration.members().get(0);
         try (var insert = connection.prepareStatement("""
                 INSERT INTO stage_published_exact_file_references(tenant_id,fingerprint,publication_id,provider,
-                    scope_sha256,object_key,version_id,content_bytes,content_sha256)
-                VALUES(?,'fixture',?,'S3',?,?,?,?,?)
+                    scope_sha256,object_key,version_id,content_bytes,content_sha256,table_id,snapshot_version)
+                VALUES(?,'fixture',?,'S3',?,?,?,?,?,?,?)
                 """)) {
             insert.setString(1, key.id().tenantId());
             insert.setObject(2, publication);
@@ -770,6 +773,8 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
             insert.setString(5, member.object().versionId());
             insert.setLong(6, member.object().sizeBytes());
             insert.setString(7, member.objectSha256());
+            insert.setString(8, lance.uuid());
+            insert.setLong(9, Long.parseLong(lance.snapshot()));
             insert.executeUpdate();
         }
         try (var insert = connection.prepareStatement("""
@@ -809,6 +814,8 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
             insert.setString(3, otherOwner.attemptId());
             insert.executeUpdate();
         }
+        connection.commit();
+        verifyManagedCopyRefreshesEvidenceAfterOwnerWait(db, connection, key, lance, ownerId, declaration);
         var selected = java.util.Set.of(member.memberId());
         JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, lance, ownerId, declaration);
         JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
@@ -818,6 +825,12 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
             assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
                     connection, key, lance, ownerId, declaration)).hasMessageContaining("not retained");
             statement.executeUpdate("UPDATE stage_published_exact_file_references SET version_id='exact-v1'");
+            statement.executeUpdate("UPDATE stage_published_exact_file_references "
+                    + "SET snapshot_version=snapshot_version+1");
+            assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                    connection, key, lance, ownerId, declaration)).hasMessageContaining("not retained");
+            statement.executeUpdate("UPDATE stage_published_exact_file_references "
+                    + "SET snapshot_version=snapshot_version-1");
         }
         try (var release = connection.prepareStatement(
                 "UPDATE managed_source_retained_snapshot_pins SET released_at=clock_timestamp() WHERE owner_namespace=?")) {
@@ -835,6 +848,52 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         }
         assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
                 connection, key, lance, otherOwner.id(), declaration, selected)).hasMessageContaining("not retained");
+    }
+
+    private static void verifyManagedCopyRefreshesEvidenceAfterOwnerWait(DataSource db, java.sql.Connection writer,
+            Key key, TrainingDatasetLifecycleStore.Source lance, String ownerId,
+            DatasetExternalMediaManifest.Declaration declaration) throws Exception {
+        var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var reader = db.getConnection(); var update = writer.createStatement()) {
+            reader.setSchema("custody_fixture");
+            reader.setAutoCommit(false);
+            int backend;
+            try (var query = reader.createStatement(); var rows = query.executeQuery("SELECT pg_backend_pid()")) {
+                assertThat(rows.next()).isTrue();
+                backend = rows.getInt(1);
+            }
+            // A pure fence wait does not alter the locked row. Only the independently joined exact
+            // evidence changes; a stale statement snapshot would still see the previous object version.
+            try (var locked = update.executeQuery("SELECT 1 FROM managed_source_publications FOR UPDATE")) {
+                assertThat(locked.next()).isTrue();
+            }
+            update.executeUpdate("UPDATE stage_published_exact_file_references SET version_id='new-after-lock'");
+            var result = pool.submit(() -> {
+                assertThatThrownBy(() -> JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(
+                        reader, key, lance, ownerId, declaration)).hasMessageContaining("not retained");
+                return null;
+            });
+            try (var probe = writer.prepareStatement("SELECT cardinality(pg_blocking_pids(?)) > 0")) {
+                probe.setInt(1, backend);
+                var deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+                boolean blocked = false;
+                while (!blocked && System.nanoTime() < deadline) {
+                    try (var rows = probe.executeQuery()) {
+                        blocked = rows.next() && rows.getBoolean(1);
+                    }
+                    if (!blocked) Thread.sleep(10);
+                }
+                assertThat(blocked).as("consumer reaches the original publication fence").isTrue();
+            } finally {
+                writer.commit();
+            }
+            result.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            reader.rollback();
+            update.executeUpdate("UPDATE stage_published_exact_file_references SET version_id='exact-v1'");
+            writer.commit();
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     static void verify(DataSource db) {

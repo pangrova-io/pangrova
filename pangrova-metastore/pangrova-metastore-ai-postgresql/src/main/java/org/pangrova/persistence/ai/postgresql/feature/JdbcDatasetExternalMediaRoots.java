@@ -189,9 +189,13 @@ final class JdbcDatasetExternalMediaRoots {
         if (!"LANCE".equals(accepted.format())) {
             throw new IllegalStateException("Managed Dataset copy lacks an original accepted FILE snapshot");
         }
+        if (connection.getAutoCommit()
+                || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+            throw new IllegalStateException("Managed Dataset copy requires a READ COMMITTED custody transaction");
+        }
         var source = accepted.id().split("\\.", -1);
         var owner = SnapshotPinTags.requireTrainingDatasetOwnerId(ownerId);
-        try (var query = connection.prepareStatement("""
+        var exactEvidence = """
                 SELECT 1 FROM stage_published_exact_file_references r
                 JOIN managed_source_publications p USING(fingerprint)
                 JOIN managed_source_retained_snapshot_pins h
@@ -201,38 +205,57 @@ final class JdbcDatasetExternalMediaRoots {
                     AND p.catalog_name=? AND p.schema_name=? AND p.table_name=? AND p.table_id=?
                     AND p.published_version=? AND p.dataset_uri=? AND p.state='ACCEPTED'
                     AND h.owner_namespace=? AND h.owner_generation=? AND h.owner_attempt=? AND h.released_at IS NULL
+                    AND (r.table_id,r.snapshot_version)=(p.table_id,p.published_version)
                     AND r.publication_id=? AND r.provider=? AND r.scope_sha256=?
                     AND r.object_key=? AND r.version_id=? AND r.content_bytes=? AND r.content_sha256=?
-                LIMIT 1 FOR SHARE OF h,p
-                """)) {
+                LIMIT 1
+                """;
+        try (var fence = connection.prepareStatement(exactEvidence + "FOR SHARE OF h,p");
+                var evidence = connection.prepareStatement(exactEvidence)) {
             for (var member : declaration.members()) {
                 var copy = publications.get(member.memberId());
                 if (copy == null || !selected.contains(member.memberId())) continue;
                 var revision = member.object();
-                int parameter = 1;
-                query.setString(parameter++, key.id().tenantId());
-                query.setString(parameter++, source[0]);
-                query.setString(parameter++, source[1]);
-                query.setString(parameter++, source[2]);
-                query.setString(parameter++, accepted.uuid());
-                query.setLong(parameter++, Long.parseLong(accepted.snapshot()));
-                query.setString(parameter++, accepted.location());
-                query.setString(parameter++, owner.indexId());
-                query.setInt(parameter++, owner.generation());
-                query.setString(parameter++, owner.attemptId());
-                query.setObject(parameter++, copy);
-                query.setString(parameter++, revision.provider().name());
-                query.setString(parameter++, revision.scopeSha256());
-                query.setString(parameter++, revision.objectKey());
-                query.setString(parameter++, revision.versionId());
-                query.setLong(parameter++, revision.sizeBytes());
-                query.setString(parameter, member.objectSha256());
-                try (var rows = query.executeQuery()) {
-                    if (!rows.next()) {
-                        throw new IllegalStateException(
-                                "Managed Dataset copy is not retained by the original accepted FILE snapshot");
-                    }
-                }
+                bindManagedCopy(fence, key, accepted, source, owner, member, copy);
+                requireManagedCopy(fence);
+                // Under READ COMMITTED, the lock-taking statement can have started before its wait
+                // for a concurrent owner. Check the exact projection in a fresh statement while
+                // the original publication and retained owner are still locked in this transaction.
+                bindManagedCopy(evidence, key, accepted, source, owner, member, copy);
+                requireManagedCopy(evidence);
+            }
+        }
+    }
+
+    private static void bindManagedCopy(java.sql.PreparedStatement query, Key key, Source accepted, String[] source,
+            SnapshotPinTags.TrainingDatasetOwner owner, DatasetExternalMediaManifest.DeclaredMember member,
+            java.util.UUID publication) throws SQLException {
+        var revision = member.object();
+        int parameter = 1;
+        query.setString(parameter++, key.id().tenantId());
+        query.setString(parameter++, source[0]);
+        query.setString(parameter++, source[1]);
+        query.setString(parameter++, source[2]);
+        query.setString(parameter++, accepted.uuid());
+        query.setLong(parameter++, Long.parseLong(accepted.snapshot()));
+        query.setString(parameter++, accepted.location());
+        query.setString(parameter++, owner.indexId());
+        query.setInt(parameter++, owner.generation());
+        query.setString(parameter++, owner.attemptId());
+        query.setObject(parameter++, publication);
+        query.setString(parameter++, revision.provider().name());
+        query.setString(parameter++, revision.scopeSha256());
+        query.setString(parameter++, revision.objectKey());
+        query.setString(parameter++, revision.versionId());
+        query.setLong(parameter++, revision.sizeBytes());
+        query.setString(parameter, member.objectSha256());
+    }
+
+    private static void requireManagedCopy(java.sql.PreparedStatement query) throws SQLException {
+        try (var rows = query.executeQuery()) {
+            if (!rows.next()) {
+                throw new IllegalStateException(
+                        "Managed Dataset copy is not retained by the original accepted FILE snapshot");
             }
         }
     }
