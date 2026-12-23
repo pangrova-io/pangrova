@@ -90,7 +90,7 @@ TEST(TemporalObservationIndexTest, HotTimestampKeepsCanonicalWinnerAndChecksCanc
       throw std::runtime_error("query cancelled");
     }
   }), std::runtime_error);
-  EXPECT_EQ(polls, 3);
+  EXPECT_EQ(polls, size_t{3});
   TemporalObservationIndex active(rows, 1, rows.size());
   EXPECT_EQ(active.find({{1}, 7}, TemporalLookupMode::kNearest, 2), 1);
   EXPECT_EQ(active.find({{1}, 8}, TemporalLookupMode::kNearest, 1), 8193);
@@ -98,6 +98,26 @@ TEST(TemporalObservationIndexTest, HotTimestampKeepsCanonicalWinnerAndChecksCanc
   // A duplicate that is not the canonical winner must still fail closed.
   rows.push_back({{{1}, 5}, 8192, 1, 9999});
   EXPECT_THROW(TemporalObservationIndex(rows, 1, rows.size()), std::invalid_argument);
+}
+
+TEST(TemporalObservationIndexTest, CanonicalSortedRunRetainsWinnersAndRejectsCrossPageLoserDuplicates) {
+  detail::CanonicalObservationRun run(2);
+  const std::vector<TemporalObservation> first_page{
+      {{{1, 8}, 5}, 1, 2, 8},
+      {{{1, 8}, 5}, 1, 9, 9},
+      {{{1, 8}, 5}, 2, 1, 10}};
+  EXPECT_TRUE(run.retain(first_page[0]));
+  EXPECT_FALSE(run.retain(first_page[1]));
+  EXPECT_FALSE(run.retain(first_page[2]));
+  // One duplicate starts a subsequent physical page; it must not be silently ignored as a loser.
+  EXPECT_THROW((void) run.retain({{{1, 8}, 5}, 2, 1, 11}), std::invalid_argument);
+  EXPECT_TRUE(run.retain({{{1, 8}, 6}, -1, 0, 12}));
+  EXPECT_TRUE(run.retain({{{1, 9}, 0}, -1, 0, 13}));
+  EXPECT_TRUE(run.retain({{{2, 0}, std::numeric_limits<int64_t>::min()}, 0, 0, 14}));
+  EXPECT_THROW((void) run.retain({{{1, 9}, 7}, 0, 0, 15}), std::invalid_argument);
+  EXPECT_THROW((void) run.retain({{{2, 0}, std::numeric_limits<int64_t>::min()}, -1, 0, 16}),
+               std::invalid_argument);
+  EXPECT_THROW((void) run.retain({{{2}, 9}, 0, 0, 17}), std::invalid_argument);
 }
 
 TEST(TemporalObservationIndexTest, RejectsDuplicateStableObservationAndWrongBounds) {

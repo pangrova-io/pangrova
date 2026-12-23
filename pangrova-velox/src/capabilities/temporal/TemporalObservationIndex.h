@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -62,6 +63,62 @@ inline const TemporalObservation* selectTemporalNeighbor(
   return before;
 }
 
+namespace detail {
+
+/** Validate and compact a canonical sorted observation run without holding its earlier rows. */
+class CanonicalObservationRun {
+ public:
+  explicit CanonicalObservationRun(size_t group_arity) : group_arity_(group_arity) {
+    if (group_arity_ == 0 || group_arity_ > previous_group_.size()) {
+      throw std::invalid_argument("Temporal partition key arity mismatch");
+    }
+  }
+
+  [[nodiscard]] bool retain(const TemporalObservation& row) {
+    if (row.event.group.size() != group_arity_) {
+      throw std::invalid_argument("Temporal partition key arity mismatch");
+    }
+    const auto previous_end = previous_group_.begin() + group_arity_;
+    const auto new_group = !seen_ ||
+        !std::equal(row.event.group.begin(), row.event.group.end(), previous_group_.begin());
+    if (seen_ && new_group &&
+        std::lexicographical_compare(row.event.group.begin(), row.event.group.end(), previous_group_.begin(),
+                                     previous_end)) {
+      throw std::invalid_argument("Temporal observation groups are not ordered");
+    }
+    const auto same_time = !new_group && row.event.time_ns == previous_time_;
+    if (!new_group && row.event.time_ns < previous_time_) {
+      throw std::invalid_argument("Temporal observation identities are not ordered");
+    }
+    if (same_time) {
+      const auto identity = std::tie(row.sequence, row.id);
+      const auto previous = std::tie(previous_sequence_, previous_id_);
+      if (identity == previous) {
+        throw std::invalid_argument("Ambiguous duplicate temporal observation identity");
+      }
+      if (identity < previous) {
+        throw std::invalid_argument("Temporal observation identities are not ordered");
+      }
+    }
+    if (new_group) std::copy(row.event.group.begin(), row.event.group.end(), previous_group_.begin());
+    previous_time_ = row.event.time_ns;
+    previous_sequence_ = row.sequence;
+    previous_id_ = row.id;
+    seen_ = true;
+    return !same_time;
+  }
+
+ private:
+  const size_t group_arity_;
+  std::array<int64_t, 8> previous_group_{};
+  int64_t previous_time_{0};
+  int64_t previous_sequence_{0};
+  int64_t previous_id_{0};
+  bool seen_{false};
+};
+
+} // namespace detail
+
 /** Bounded, deterministic observation lookup for the executable Native temporal relation. */
 class TemporalObservationIndex {
  public:
@@ -89,18 +146,18 @@ class TemporalObservationIndex {
       checkpointWork();
       return identity(a) < identity(b);
     });
-    if (std::adjacent_find(observations_.begin(), observations_.end(), [&](const auto& a, const auto& b) {
-          checkpointWork();
-          return identity(a) == identity(b);
-        }) != observations_.end()) {
-      throw std::invalid_argument("Ambiguous duplicate temporal observation identity");
-    }
-    // First identity is the canonical winner for a timestamp. Keep successors only
-    // for distinct event keys, after validating even the discarded stable identities.
-    observations_.erase(std::unique(observations_.begin(), observations_.end(), [&](const auto& a, const auto& b) {
+    // Retain the first stable identity for each timestamp and still validate discarded identities.
+    // The same finite-state run validator works across page boundaries without retaining loser rows.
+    detail::CanonicalObservationRun run(group_arity_);
+    size_t retained = 0;
+    for (size_t read = 0; read < observations_.size(); ++read) {
       checkpointWork();
-      return a.event.group == b.event.group && a.event.time_ns == b.event.time_ns;
-    }), observations_.end());
+      if (run.retain(observations_[read])) {
+        if (retained != read) observations_[retained] = std::move(observations_[read]);
+        ++retained;
+      }
+    }
+    observations_.resize(retained);
     if (checkpoint) {
       checkpoint();
     }
