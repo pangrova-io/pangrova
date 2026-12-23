@@ -571,6 +571,84 @@ and compares the 60 independently decoded window frames by hash against the
 full original decode. The case publishes a clip reference, not a re-encoded
 video, a general variable-frame-rate claim, or an action model evaluation.
 
+### Opt-in: qualify an exact bounded real ROS 2 source window
+
+The [Team SOBITS publisher](https://huggingface.co/datasets/team-sobits/sobit_home_real-pnp_tea_trash-104ep_raw)
+releases native robot captures under Apache-2.0. The qualifier fixes one source
+revision, object size, and publisher-declared LFS digest. It does not download
+the entire 4.34 GB source. Access requires an approved network; no upstream
+data are downloaded by CI.
+
+```bash
+python examples/python/qualify_ros2_mcap.py --inspect-summary
+# Set START_NS and END_NS explicitly inside the observed summary time extent.
+python examples/python/qualify_ros2_mcap.py --start-ns "$START_NS" --end-ns "$END_NS" \
+  --output-directory /private/ros2-source
+```
+
+The summary-only result chooses no sample. Selection allows at most a 500 ms
+source log-time window; the utility requires exact HTTP 206 responses, matching
+content ranges, bounded bytes, a valid summary and individual chunk CRCs,
+original RGB and metric-depth CDR with joint telemetry, and alignment on the
+original ROS header clock. Its two outputs are a derived bounded MCAP
+selection and the acquisition observations, not the original complete bag.
+Source range hashes, declared upstream LFS digest (not recomputed), derived
+file digest, CDR, schemas and original timestamps are distinct evidence.
+
+Prepare a separate manifest containing only
+`[{"path":"capture.mcap","mimeType":"application/x-mcap"},{"path":"capture.json","mimeType":"application/json"}]`.
+Use the same governed `multimodal_corpus.py` upload command above with the new
+source directory and isolated Stage prefix. Preserve the pre-upload
+`capture.json` in that private source directory. Reopen twice from the same
+acknowledged report in separate fresh installed SDK/TLS processes using
+`--restore-to /private/restore-A` and `--restore-to /private/restore-B`.
+Verify each restored object and its original observation contract:
+
+```bash
+python examples/python/qualify_ros2_mcap.py --verify-directory /private/restore-A \
+  --expected-report /private/ros2-source/capture.json
+python examples/python/qualify_ros2_mcap.py --verify-directory /private/restore-B \
+  --expected-report /private/ros2-source/capture.json
+```
+
+Keep publisher attribution and license notice. The real source is still
+unqualified until access, exact decoded observations and both independent
+governed restores pass. The synthetic loopback and TLS tests exercise the
+same bounded validation and restore shape, not the upstream source, whole
+episode integrity, camera geometric calibration, physical clock
+synchronization, full-packet replay or model quality.
+
+### Real DICOM and restricted corpus prerequisites
+
+For an actual nonhuman CT phantom, the
+[CC-RADIOMICS-PHANTOM-3 collection](https://www.cancerimagingarchive.net/collection/cc-radiomics-phantom-3/)
+is a candidate, not an accepted sample. Use the official
+[IDC query interface](https://github.com/ImagingDataCommons/IDC-Docs/blob/prod/api/querying-with-sql.md)
+to inspect `GET /v3/version`, `GET /v3/tables/index` and the exact collection
+metadata before making a bounded read-only `POST /v3/sql` query. Select only
+technical fields: collection, modality, series storage URL, series technical
+UID, source DOI, license and size. Cross-check the
+[series-level license](https://github.com/ImagingDataCommons/IDC-Docs/blob/prod/data/licensing.md)
+and original publisher. The storage bucket is not a license declaration.
+Never request clinical or identity fields. A bounded anonymous listing of the
+verified series prefix (maximum four objects) can identify a small object;
+no object download is permitted until the publisher evidence and existing
+strict nonhuman/no-identity admission gate are satisfied. Keep nonempty,
+nested, private, and burned-in identifying data out; do not allow dummy
+identifiers as an exception. Do not weaken the existing gate.
+
+The Type 2 name/ID attributes may be zero length under
+[DICOM PS3.3](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.html)
+and [PS3.5](https://dicom.nema.org/medical/dicom/2023c/output/chtml/part05/sect_7.4.3.html).
+Whether to support those valid empty attributes is a separate compatibility
+review, not permission to expand actual data admission here.
+
+For an admitted phantom object, retain exact byte and pixel digests, source
+version/citation/license and technical image checks, then run the same FILE
+upload and two independent TLS restores. KITTI, nuScenes and MVTec AD original
+corpora require verifiable commercial-use permission or a lawfully supplied
+authorized original sample. Synthetic cases do not certify these corpora.
+
 ### Opt-in: reopen real SO-101 episode boundaries offline
 
 The synthetic `lerobot` case above does not need third-party downloads. For an
@@ -956,6 +1034,35 @@ A deployment qualification must measure those independently, along with bounded
 memory, restart, revocation and production-scale storage behavior. The local
 TLS fixture verifies an actual range crossing 4 GiB and rejects bad integrity;
 it is not a 100 GiB transfer or a production performance report.
+
+### Observe a multi-shard FILE campaign
+
+The same benchmark report includes a process observation; it does not attest
+a physical host. Retain each unmodified bounded manifest and report in a private
+directory and create an ordered JSONL index there, one row per shard such as
+`{"manifest":"shard-001.json","report":"shard-001-initial.json"}`.
+Use distinct sample IDs, one build revision and the same observation label.
+
+```bash
+python pangrova-client/pangrova-client-python/acceptance/multimodal_file_campaign.py \
+  --index /private/campaign-initial.jsonl --build-reference "$BUILD_SHA" \
+  --cache-observation initial --tier initial --report /private/new-campaign.json
+```
+
+The available tier labels are `initial`, `expansion`, `target` and
+`petabyte`. They describe the plan, not measured capacity. Repeated ranges
+count once for covered logical bytes; partial coverage does not count a whole
+version. The aggregator rejects conflicting version metadata, exact-range
+digests, replayed process observations and duplicate sample IDs. Its SQLite
+ledger uses bounded shard inputs; disk space grows with the number of
+distinct samples and intervals. Provision and observe it independently.
+
+The separate-process fault fixture interrupts a live local TLS read, verifies
+no partial success receipt, restarts an independent fixture and requires the
+original exact version to reopen. This is local recovery evidence, not
+production failover. Neither it nor the campaign replaces the independent
+backend, SQL/Flight, memory/CPU, physical scale, soak, shadow and rollback
+qualification in production acceptance.
 
 ## Submit a managed Stage import
 

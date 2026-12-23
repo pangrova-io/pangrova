@@ -142,6 +142,33 @@ processes on multiple hosts, measured dataset scale and objective cache state
 must be qualified independently. This does not certify SQL/Flight, provider
 parity, 24/72-hour soak, fault recovery, rollback or production readiness.
 
+## Multi-shard FILE campaign and local recovery
+
+The matched benchmark remains the per-shard verifier. Record each unmodified
+manifest/report pair in a private JSONL index (relative paths only) and use
+the observed campaign aggregator:
+
+```bash
+python3 pangrova-client/pangrova-client-python/acceptance/multimodal_file_campaign.py \
+  --index /private/campaign-initial.jsonl --build-reference "$BUILD_SHA" \
+  --cache-observation initial --tier initial --report /private/new-campaign.json
+```
+
+Observe the original 1 TB / one million / eight-reader, 10 TB / ten million /
+32-reader and 100 TB / 100 million / 128-reader targets separately; PB is a
+distinct observation. The output is only `observed-file-evidence-only`.
+Distinct covered logical bytes and process observations are not attested
+physical capacity, distinct physical hosts or synchronized clocks. Compare
+cold/repeated cohorts separately and retain original evidence.
+
+The permanent Python contract gate requires the campaign, separate-process
+fault recovery and bounded ROS2 range fixture suites; their local TLS
+successes are neither production-scale observations nor a production
+recovery certificate. The real deployment acceptance driver
+`pangrova-client/pangrova-client-python/acceptance/run_multimodal.sh` remains
+an independent same-source qualification. It is not automatically called
+by this reporting utility or by the synthetic SDK contract suite.
+
 ## Independent-process feature evidence
 
 For a local role package, run the relevant client scenarios and record their

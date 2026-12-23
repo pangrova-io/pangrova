@@ -13,6 +13,7 @@ import re
 from statistics import quantiles
 from threading import Event
 import time
+import uuid
 
 from pangrova import Client
 from pangrova.files import FileClient, FileRangeCheckpoint, FileVersion
@@ -37,7 +38,10 @@ def _parse_requests(path):
         raw = source.read(_MAX_MANIFEST_BYTES + 1)
     if len(raw) > _MAX_MANIFEST_BYTES:
         raise ValueError("Benchmark manifest exceeds 8 MiB")
-    items = json.loads(raw, object_pairs_hook=strict_object)
+    return _parse_request_items(json.loads(raw, object_pairs_hook=strict_object))
+
+
+def _parse_request_items(items):
     if type(items) is not list or not 1 <= len(items) <= _MAX_JOBS:
         raise ValueError("Benchmark requires 1 to 4096 approved exact byte intervals")
     samples = {}
@@ -176,8 +180,18 @@ def main():
                     ca_file=os.getenv("PANGROVA_REST_CA")) as client:
             yield FileClient(client, worker_origins=args.worker_origin, ca_file=os.getenv("PANGROVA_FILE_CA"))
 
+    # Observations, not physical-host attestation. Never export raw machine ID.
+    machine = Path("/etc/machine-id")
+    host_material = machine.read_bytes().strip() if machine.is_file() else platform.node().encode("utf-8")
+    host = hashlib.sha256(host_material).hexdigest()
+    identity = uuid.uuid4().hex
+    started = time.time_ns()
     result = measure(jobs, factory, parallelism=args.parallelism, window_bytes=args.window_bytes,
                      cache_label=args.cache_observation, reference=args.build_reference)
+    result["process_observation"] = {
+        "run_id": identity, "host_sha256": host, "pid": os.getpid(),
+        "started_wall_ns": started, "finished_wall_ns": time.time_ns(),
+    }
     fd = os.open(args.report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as output:
         json.dump(result, output, sort_keys=True)
