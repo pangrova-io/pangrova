@@ -185,6 +185,13 @@ left, right = read_external_media_windows(
 
 The API permits at most 32 intervals, 64 KiB per interval or coalesced Worker
 read, and 256 KiB of returned bytes (overlapping requests count separately).
+The single and batched HTTP routes share per-Coordinator in-flight response
+limits: 2 MiB per authenticated tenant and 16 MiB total, charging requested
+payload bytes plus 1 KiB per interval. Admission counts pending Worker
+operations and bodies still being delivered, independent of the media cache.
+Requests over budget receive HTTP 429 with `Retry-After: 1`. A charge is
+released only after the read has settled and HTTP delivery has completed or
+disconnected. These are logical response-byte limits, not JVM heap estimates.
 For up to 32 intervals across independently authorized members of this same
 frozen Dataset root, pass ordered `(member_id, ExternalMediaWindowRequest)`
 pairs to `read_external_media_members`. Request IDs are unique across the

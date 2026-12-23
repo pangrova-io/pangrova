@@ -66,6 +66,7 @@ public final class TrainingDatasetsResource {
     private final ExecutionTraceContextFactory traces;
     private final Clock clock;
     private final boolean physicalQualificationEnabled;
+    private final DatasetMediaResponseBudget mediaResponses;
 
     private final Optional<MergeReceipts> mergeReceipts;
     private final HistoryDirectory historySources;
@@ -77,22 +78,23 @@ public final class TrainingDatasetsResource {
             HistoryDirectory historySources,
             java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress) {
         this(reads, tenants, traces, clock, physicalQualificationEnabled, historySources, historyProgress,
-                Optional.empty());
+                Optional.empty(), new DatasetMediaResponseBudget());
     }
 
     /** Attach the existing authenticated query routing owner when installing the HTTP resources. */
     public TrainingDatasetsResource withQueryReceipts(java.util.function.Supplier<QueryOwnerEndpoint> owner,
             QueryPeerRouting peers) {
         return new TrainingDatasetsResource(reads, tenants, traces, clock, physicalQualificationEnabled,
-                historySources, historyProgress, Optional.of(new MergeReceipts(owner, peers)));
+                historySources, historyProgress, Optional.of(new MergeReceipts(owner, peers)), mediaResponses);
     }
 
     private TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
             HistoryDirectory historySources,
             java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress,
-            Optional<MergeReceipts> mergeReceipts) {
+            Optional<MergeReceipts> mergeReceipts, DatasetMediaResponseBudget mediaResponses) {
         this.mergeReceipts = mergeReceipts;
+        this.mediaResponses = mediaResponses;
         this.historyProgress = java.util.Objects.requireNonNull(historyProgress);
         this.historySources = java.util.Objects.requireNonNull(historySources);
         this.physicalQualificationEnabled = physicalQualificationEnabled;
@@ -655,9 +657,10 @@ public final class TrainingDatasetsResource {
         requireExternalMedia();
         var selected = parseExternalMediaWindow(request);
         var caller = session(context);
-        reads.readExternalMedia(key(caller, catalog, schema, name, version), selected.manifestSha256(),
-                selected.mediaRootSha256(), selected.memberId(), selected.window(), caller)
-                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+        mediaResponses.submit(caller.tenantId(), selected.window().length(), 1, response,
+                () -> reads.readExternalMedia(key(caller, catalog, schema, name, version), selected.manifestSha256(),
+                        selected.mediaRootSha256(), selected.memberId(), selected.window(), caller),
+                result -> noStore(Response.ok(result)).build());
     }
 
     /** Coalesces only overlapping or adjacent original ranges of the same protected Dataset member. */
@@ -670,23 +673,20 @@ public final class TrainingDatasetsResource {
         requireExternalMedia();
         var selected = parseExternalMediaWindows(request);
         var caller = session(context);
-        reads.readExternalMediaWindows(key(caller, catalog, schema, name, version), selected.manifestSha256(),
-                selected.mediaRootSha256(), selected.windows(), caller)
-                .whenComplete((result, failure) -> resumeExternalMediaWindows(response, result, failure));
+        int bytes = selected.windows().stream().mapToInt(window -> window.request().window().length()).sum();
+        mediaResponses.submit(caller.tenantId(), bytes, selected.windows().size(), response,
+                () -> reads.readExternalMediaWindows(key(caller, catalog, schema, name, version),
+                        selected.manifestSha256(), selected.mediaRootSha256(), selected.windows(), caller),
+                TrainingDatasetsResource::encodeExternalMediaWindows);
     }
 
-    private static void resumeExternalMediaWindows(AsyncResponse response,
-            TrainingDatasetReadService.ExternalMediaWindows result, Throwable failure) {
-        if (failure != null) {
-            resumeFailure(response, failure);
-            return;
-        }
+    private static Response encodeExternalMediaWindows(TrainingDatasetReadService.ExternalMediaWindows result) {
         try {
             var envelope = DatasetMediaWindowEnvelope.create(result);
-            response.resume(noStore(Response.ok(envelope.output(), DatasetMediaWindowEnvelope.MEDIA_TYPE))
-                    .header("Content-Length", envelope.length()).build());
-        } catch (java.io.IOException | IllegalArgumentException failureToEncode) {
-            resumeFailure(response, failureToEncode);
+            return noStore(Response.ok(envelope.output(), DatasetMediaWindowEnvelope.MEDIA_TYPE))
+                    .header("Content-Length", envelope.length()).build();
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
         }
     }
 
