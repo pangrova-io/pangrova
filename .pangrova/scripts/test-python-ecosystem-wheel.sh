@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Separate from Native/PG/core SDK CI, never measures production availability.
+set -euo pipefail
+[[ $# == 1 ]] || { echo 'Usage: test-python-ecosystem-wheel.sh ray|daft' >&2; exit 2; }
+case "$1" in
+  ray) framework='ray[data]==2.56.0' ;;
+  daft) framework='daft==0.7.26' ;;
+  *) echo 'Unknown ecosystem adapter' >&2; exit 2 ;;
+esac
+adapter="$1"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+sdk='pangrova-client/pangrova-client-python'
+sibling="pangrova-client/pangrova-$adapter"
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+python="${PYTHON:-python3}"
+# Use the verified Git checkout, not ignored local build/egg-info artifacts.
+git -C "$root" archive HEAD "$sdk" "$sibling" | tar -xf - -C "$work"
+"$python" -m venv "$work/env"
+env_python="$work/env/bin/python"
+pypi=https://pypi.org/simple
+run_pip() {
+    PIP_CONFIG_FILE=/dev/null "$env_python" -m pip --isolated "$@"
+}
+run_pip install --index-url "$pypi" --only-binary=:all: 'pip==26.3'
+mkdir "$work/core-wheel" "$work/adapter-wheel"
+run_pip wheel --index-url "$pypi" --no-deps --wheel-dir "$work/core-wheel" "$work/$sdk"
+run_pip wheel --index-url "$pypi" --no-deps --wheel-dir "$work/adapter-wheel" "$work/$sibling"
+core=("$work/core-wheel/"*.whl)
+plug=("$work/adapter-wheel/"*.whl)
+[[ ${#core[@]} == 1 && -f "${core[0]}" && ${#plug[@]} == 1 && -f "${plug[0]}" ]]
+# Resolve both local project wheels in one invocation; exact published framework
+# and Arrow are independent of any native service. No private or mixed indexes.
+run_pip install --index-url "$pypi" --only-binary=:all: \
+    "${core[0]}[arrow]" "${plug[0]}" "$framework" 'pyarrow==20.0.0'
+run_pip check
+mkdir "$work/contracts"
+cp -a "$work/$sibling/tests/." "$work/contracts/"
+# Do not leave any adapter source tree beside the actual executed tests.
+cd "$work"
+PANGROVA_INSTALLED_WHEEL_TEST=1 "$env_python" -I \
+    "$root/.pangrova/scripts/run_python_ecosystem_contracts.py" "$adapter" "$work/contracts"

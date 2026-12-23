@@ -1,0 +1,106 @@
+"""Run actual installed sibling contracts; fail missing suites, errors or skips."""
+import argparse
+import importlib
+import importlib.metadata as metadata
+from pathlib import Path
+import site
+import sys
+import unittest
+
+PINS = {"ray": "2.56.0", "daft": "0.7.26"}
+REQUIRED = {
+    "ray": {"test_source.py", "test_physical_source.py", "test_inference.py"},
+    "daft": {"test_bridge.py", "test_projection.py", "test_daft_contract.py"},
+}
+
+
+def assert_installed(adapter):
+    assert sys.flags.isolated and sys.prefix != sys.base_prefix
+    roots = tuple(Path(p).resolve() for p in site.getsitepackages())
+    for module_name, distribution, pin in (
+        ("pangrova", "pangrova", "0.1.0.dev0"),
+        ("pangrova_" + adapter, "pangrova-" + adapter, "0.1.0.dev0"),
+        (adapter, adapter, PINS[adapter]),
+        ("pyarrow", "pyarrow", "20.0.0"),
+    ):
+        module = importlib.import_module(module_name)
+        origin = Path(module.__file__).resolve()
+        if not any(origin.is_relative_to(root) for root in roots):
+            raise RuntimeError(f"{module_name} not imported from installed venv: {origin}")
+        if metadata.version(distribution) != pin:
+            raise RuntimeError(f"{distribution} differs from its qualified version")
+        print(f"{distribution} {pin} installed from {origin}")
+    # Force actual framework's public data interface import, not merely metadata.
+    if adapter == "ray":
+        importlib.import_module("ray.data")
+    else:
+        importlib.import_module("daft.io.source")
+
+
+def run(contracts, required):
+    present = {path.name for path in contracts.glob("test_*.py")}
+    if not required <= present:
+        raise SystemExit(f"Missing required ecosystem suites: {sorted(required - present)}")
+    for name in sorted(required):
+        loader = unittest.TestLoader()
+        suite = loader.discover(str(contracts), pattern=name)
+        if loader.errors or not suite.countTestCases():
+            raise SystemExit(f"Required ecosystem suite did not load: {name}")
+    loader = unittest.TestLoader()
+    suite = loader.discover(str(contracts), pattern="test_*.py")
+    if loader.errors or not suite.countTestCases():
+        raise SystemExit("Failed to discover ecosystem contracts")
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not result.wasSuccessful() or result.skipped or result.expectedFailures:
+        raise SystemExit("Installed ecosystem contracts failed, skipped or were unqualified")
+
+
+def ray_native_boundary():
+    """Real optional Ray API binding; no server, network data or fake ACK."""
+    import pyarrow as pa
+    import ray
+    from ray.data.datasource import ReadTask
+    from pangrova.dataset import DatasetSourceVersion, MaterializedDatasetManifest
+    from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+    from pangrova_ray.source import RayReadPlan, datasource, read_dataset
+
+    schema = pa.schema([pa.field("sample", pa.int64())])
+    factory = WorkerClientFactory("qualification_only_worker", "connect")
+    budget = ReadBudget(10, 4096, 4, 2, 10)
+
+    def plan(rows):
+        manifest = MaterializedDatasetManifest(
+            "c", "s", "d", 1, "a" * 64, "b" * 64, "1", ("sample",),
+            rows, 4102444800000, (DatasetSourceVersion("c.s.src", "lance", "1"),))
+        selection = InputSelection(manifest, "MATERIALIZED", ("sample",), budget, 0, rows)
+        return RayReadPlan(selection, factory, schema, 1, 1024)
+
+    source = datasource(plan(2))
+    tasks = source.get_read_tasks(1)
+    if len(tasks) != 1 or not isinstance(tasks[0], ReadTask):
+        raise RuntimeError("Real Ray datasource binding failed")
+    # Run the real typed-empty public adapter branch on a fresh local Ray
+    # runtime; no worker factory call, fake records or live server.
+    try:
+        ray.init(num_cpus=2, include_dashboard=False, log_to_driver=False)
+        if read_dataset(plan(0)).take_all() != []:
+            raise RuntimeError("Typed-empty Ray Dataset returned unexpected rows")
+    finally:
+        ray.shutdown()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("adapter", choices=sorted(PINS))
+    p.add_argument("contracts", type=Path)
+    args = p.parse_args()
+    assert_installed(args.adapter)
+    run(args.contracts.resolve(), REQUIRED[args.adapter])
+    if args.adapter == "ray":
+        ray_native_boundary()
+    # Detect test-side source shadowing, not just initial successful imports.
+    assert_installed(args.adapter)
+
+
+if __name__ == "__main__":
+    main()

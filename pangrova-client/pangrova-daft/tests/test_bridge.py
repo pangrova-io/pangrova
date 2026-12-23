@@ -1,13 +1,17 @@
 import asyncio
 from contextlib import aclosing, contextmanager
 import importlib.util
+import os
 from pathlib import Path
 import threading
 import unittest
 
-spec = importlib.util.spec_from_file_location("bridge", Path(__file__).parents[1] / "src/pangrova_daft/_bridge.py")
-bridge = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bridge)
+if os.environ.get("PANGROVA_INSTALLED_WHEEL_TEST") == "1":
+    from pangrova_daft import _bridge as bridge
+else:
+    spec = importlib.util.spec_from_file_location("bridge", Path(__file__).parents[1] / "src/pangrova_daft/_bridge.py")
+    bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge)
 
 
 class AsyncBridgeTests(unittest.IsolatedAsyncioTestCase):

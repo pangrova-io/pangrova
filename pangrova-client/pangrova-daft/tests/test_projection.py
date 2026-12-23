@@ -1,12 +1,16 @@
 import importlib.util
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
-spec = importlib.util.spec_from_file_location(
-    "projection", Path(__file__).parents[1] / "src/pangrova_daft/_projection.py")
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
+if os.environ.get("PANGROVA_INSTALLED_WHEEL_TEST") == "1":
+    from pangrova_daft import _projection as mod
+else:
+    spec = importlib.util.spec_from_file_location(
+        "projection", Path(__file__).parents[1] / "src/pangrova_daft/_projection.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
 
 
 class ProjectionContract(unittest.TestCase):
