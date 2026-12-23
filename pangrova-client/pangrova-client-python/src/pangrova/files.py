@@ -463,8 +463,19 @@ class FileClient:
         try:
             response = self._opener.open(req, timeout=self._remaining(grant))
         except HTTPError as exc:
-            exc.close()
-            raise RequestError(exc.code, None, "FILE Worker rejected authorized operation") from None
+            code = None
+            try:
+                if exc.code == 429 and resource == "multipart/part" and method == "PUT":
+                    detail = RestTransport._decode(_read_bounded(exc, 1024, "FILE Worker admission"))
+                    if (set(detail) == {"error_code", "error_type", "message"}
+                            and detail["error_code"] == "FILE-0008" and detail["error_type"] == "USER_ERROR"
+                            and type(detail["message"]) is str):
+                        code = "FILE-0008"
+            except (ProtocolError, HTTPException, OSError):
+                pass  # Absence of complete Worker admission evidence remains ambiguous.
+            finally:
+                exc.close()
+            raise RequestError(exc.code, code, "FILE Worker rejected authorized operation") from None
         except (URLError, HTTPException, OSError) as exc:
             raise ConnectionError("FILE Worker request could not complete") from None
         primary = None
@@ -854,6 +865,18 @@ class FileClient:
             accepted = replace(receipt, parts=receipt.parts + (part,))
             persist(accepted)
             return accepted
+        except RequestError as exc:
+            if exc.status == 429 and exc.code == "FILE-0008":
+                try:
+                    source.seek(receipt.accepted_bytes)
+                    if source.tell() != receipt.accepted_bytes:
+                        raise ValueError("Could not return the upload source to its acknowledged offset")
+                    persist(receipt)
+                except Exception as restore:
+                    raise MultipartOutcomeUncertain("Prior receipt could not be restored after admission refusal",
+                                                    attempted) from restore
+                raise MultipartPartNotAdmitted(receipt) from None
+            raise MultipartOutcomeUncertain("Multipart part acknowledgement is uncertain", attempted) from exc
         except Exception as exc:
             # A provider write may have happened; do not blindly repeat it.
             raise MultipartOutcomeUncertain("Multipart part acknowledgement is uncertain", attempted) from exc
@@ -1290,6 +1313,14 @@ class MultipartReceipt:
         return cls(FileLocation(**location), value["uploadId"], value["totalBytes"], value["partSize"],
                    value["expiresAtEpochMillis"], value["contentType"], tuple(parts),
                    value["completionAttempted"], value["partAttempted"], manifest)
+
+
+class MultipartPartNotAdmitted(PangrovaError):
+    """The authorized Worker refused the part before provider I/O; the prior receipt can resume."""
+
+    def __init__(self, receipt: MultipartReceipt):
+        super().__init__("Worker did not admit the multipart part")
+        self.receipt = receipt
 
 
 class MultipartOutcomeUncertain(PangrovaError):

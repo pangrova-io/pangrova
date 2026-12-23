@@ -1,6 +1,7 @@
 package org.pangrova.client.http;
 
 import org.pangrova.client.http.exception.MultipartOutcomeUncertain;
+import org.pangrova.client.http.exception.MultipartPartNotAdmitted;
 import org.pangrova.client.http.file.MultipartLimits;
 import org.pangrova.client.http.file.MultipartPart;
 import org.pangrova.client.http.file.MultipartReceipt;
@@ -102,6 +103,62 @@ class FileMultipartClientTest {
             assertThat(history).extracting(MultipartReceipt::partAttempted)
                     .containsExactly(null, null, 1, null, 2, null, null);
             assertThat(history.get(history.size() - 1).completionAttempted()).isTrue();
+        }
+    }
+
+    @Test
+    void onlyTypedWorkerAdmissionRefusalRestoresDurableProgressBeforeExplicitRetry(@TempDir Path directory)
+            throws Exception {
+        var source = Files.write(directory.resolve("limited.bin"), CONTENT);
+        var durable = directory.resolve("receipt.json");
+        MultipartReceiptWriter save = receipt -> Files.writeString(durable, receipt.toJson());
+        var mutation = new CopyOnWriteArrayList<Integer>();
+        var refusal = new java.util.concurrent.atomic.AtomicReference<>("FILE-0008");
+        try (var fixture = new Fixture(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.endsWith("/begin")) {
+                begin(exchange, PART_SIZE);
+            } else {
+                String raw = exchange.getRequestURI().getRawQuery();
+                int number = raw.contains("partNumber=1&") ? 1 : 2;
+                String code = refusal.getAndSet(null);
+                if (number == 2 && code != null) {
+                    json(exchange, 429, Map.of("error_code", code, "error_type", "USER_ERROR", "message", "busy"));
+                } else {
+                    assertThat(exchange.getRequestBody().readAllBytes()).isEqualTo(
+                            number == 1 ? "abcd".getBytes(StandardCharsets.US_ASCII)
+                                    : "efgh".getBytes(StandardCharsets.US_ASCII));
+                    mutation.add(number);
+                    json(exchange, 200, Map.of("partNumber", number, "etag", "part-" + number, "size", PART_SIZE));
+                }
+            }
+        }, ignored -> {})) {
+            var config = fixture.config(2, Duration.ofSeconds(5));
+            MultipartReceipt acknowledged;
+            try (var rest = fixture.rest(); var file = rest.files(config)) {
+                var bound = file.bindUploadSource(file.beginUpload(LOCATION, CONTENT.length, MIME), source, save);
+                acknowledged = file.uploadNextPart(bound, source, save);
+                refusal.set("FILE-0008");
+                assertThatThrownBy(() -> file.uploadNextPart(acknowledged, source, save))
+                        .isInstanceOfSatisfying(MultipartPartNotAdmitted.class,
+                                result -> assertThat(result.receipt()).isEqualTo(acknowledged));
+                assertThat(MultipartReceipt.fromJson(Files.readString(durable))).isEqualTo(acknowledged);
+                assertThat(mutation).containsExactly(1);
+            }
+            try (var rest = fixture.rest(); var file = rest.files(config)) {
+                var restored = MultipartReceipt.fromJson(Files.readString(durable));
+                assertThat(file.uploadNextPart(restored, source, save).acceptedBytes()).isEqualTo(CONTENT.length);
+                assertThat(mutation).containsExactly(1, 2);
+
+                var distinct = file.bindUploadSource(file.beginUpload(LOCATION, CONTENT.length, MIME), source, save);
+                var firstOfDistinct = file.uploadNextPart(distinct, source, save);
+                refusal.set("UNRELATED_THROTTLE");
+                assertThatThrownBy(() -> file.uploadNextPart(firstOfDistinct, source, save))
+                        .isInstanceOfSatisfying(MultipartOutcomeUncertain.class,
+                                result -> assertThat(result.receipt().partAttempted()).isEqualTo(2));
+                assertThat(MultipartReceipt.fromJson(Files.readString(durable)).partAttempted()).isEqualTo(2);
+                assertThat(mutation).containsExactly(1, 2, 1);
+            }
         }
     }
 

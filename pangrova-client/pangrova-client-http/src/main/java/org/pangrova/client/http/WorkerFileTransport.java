@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.exception.MultipartPartNotAdmitted;
 import org.pangrova.client.http.file.FileVersion;
 import org.pangrova.client.http.file.FileLocation;
 import org.pangrova.client.http.file.MultipartLimits;
@@ -179,6 +180,10 @@ final class WorkerFileTransport implements AutoCloseable {
         requireOpen();
         var response = BoundedHttpExchange.bytes(client, request, FileWire.METADATA_BYTES,
                 grant.remaining(config.timeout()), source::bind, HttpExchangePurpose.FILE);
+        if (response.statusCode() == HttpStatusCodes.TOO_MANY_REQUESTS
+                && FileWire.multipartPartNotAdmitted(response.body())) {
+            throw new MultipartPartNotAdmitted(receipt);
+        }
         FileWire.requireStatus(response.statusCode(), HttpStatusCodes.OK);
         grant.remaining(config.timeout());
         requireOpen();

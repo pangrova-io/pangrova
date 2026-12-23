@@ -394,6 +394,7 @@ class MultipartFixture:
         self.completion_calls = 0
         self.abort_calls = 0
         self.fail_part = False
+        self.part_admission_error = None
         self.fail_complete = False
 
     @contextmanager
@@ -444,6 +445,11 @@ class MultipartFixture:
                         return
                     length -= len(part)
                     digest.update(part)
+                if owner.part_admission_error is not None:
+                    code = owner.part_admission_error
+                    owner.part_admission_error = None
+                    self.send_json({"error_code": code, "error_type": "USER_ERROR", "message": "busy"}, 429)
+                    return
                 owner.part_sizes.append(size)
                 owner.part_digests.append(digest.hexdigest())
                 number = int(query["partNumber"][0])
@@ -483,6 +489,48 @@ class MultipartFixture:
 
 class MultipartClientTest(unittest.TestCase):
     location = FileClientTest.location
+
+    def test_only_the_worker_pre_provider_rejection_restores_the_original_receipt(self):
+        import io
+        from pangrova.files import MultipartOutcomeUncertain, MultipartPartNotAdmitted, MultipartReceipt
+
+        fixture = MultipartFixture(part_size=4)
+        with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True, chunk_bytes=2)
+                source = io.BytesIO(b"abcdefgh")
+                durable = []
+                receipt = files.begin_upload(self.location, total_bytes=8, content_type="image/png")
+                receipt = files.bind_upload_source(receipt, source, durable.append)
+                first = files.upload_next_part(receipt, source, durable.append)
+                fixture.part_admission_error = "FILE-0008"
+                with self.assertRaises(MultipartPartNotAdmitted) as blocked:
+                    files.upload_next_part(first, source, durable.append)
+                self.assertEqual(blocked.exception.receipt, first)
+                self.assertEqual(durable[-1], first)
+                self.assertEqual(source.tell(), 4)
+                self.assertEqual(fixture.part_sizes, [4])
+            # The resumed client has only the persisted receipt and a freshly reopened source.
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True, chunk_bytes=2)
+                resumed = MultipartReceipt.from_dict(durable[-1].to_dict())
+                source = io.BytesIO(b"abcdefgh")
+                source.seek(resumed.accepted_bytes)
+                final = files.upload_next_part(resumed, source, durable.append)
+                self.assertEqual(fixture.part_sizes, [4, 4])
+                self.assertEqual(files.complete_upload(final, durable.append).size, 8)
+
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True, chunk_bytes=2)
+                source = io.BytesIO(b"abcdefgh")
+                distinct = files.begin_upload(self.location, total_bytes=8, content_type="image/png")
+                distinct = files.bind_upload_source(distinct, source, durable.append)
+                first_of_distinct = files.upload_next_part(distinct, source, durable.append)
+                fixture.part_admission_error = "UNRELATED_THROTTLE"
+                with self.assertRaises(MultipartOutcomeUncertain) as lost:
+                    files.upload_next_part(first_of_distinct, source, durable.append)
+                self.assertEqual(lost.exception.receipt.part_attempted, 2)
+                self.assertEqual(durable[-1], lost.exception.receipt)
 
     def test_large_multipart_stream_uses_fresh_grants_and_exact_durable_receipts(self):
         import tempfile

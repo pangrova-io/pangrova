@@ -167,9 +167,13 @@ class FileSpaceMultipartProviderHttpTest {
             try {
                 assertThat(barrier.entered.await(10, TimeUnit.SECONDS)).isTrue();
                 assertThat(oss.partWrites).hasValue(max);
-                assertThat(CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), max + 1,
+                var refused = CLIENT.send(partRequest(worker.url(), grant, session.uploadId(), max + 1,
                         1, HttpRequest.BodyPublishers.ofByteArray(new byte[]{9})),
-                        HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(429);
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(refused.statusCode()).isEqualTo(429);
+                var detail = mapper.readTree(refused.body());
+                assertThat(detail.path("error_code").textValue()).isEqualTo("FILE-0008");
+                assertThat(detail.path("error_type").textValue()).isEqualTo("USER_ERROR");
                 assertThat(oss.partWrites).hasValue(max);
             } finally {
                 barrier.release.countDown();

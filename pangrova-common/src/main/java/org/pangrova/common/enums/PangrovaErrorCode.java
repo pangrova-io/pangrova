@@ -118,6 +118,7 @@ public enum PangrovaErrorCode {
     FILE_STORAGE_UNAVAILABLE("FILE-0005", "Object storage is unavailable"),
     FILE_STORAGE_NOT_CONFIGURED("FILE-0006", "Object storage is not configured for this space"),
     FILE_LIMIT_EXCEEDED("FILE-0007", "File operation exceeds a configured limit"),
+    FILE_MULTIPART_PART_NOT_ADMITTED("FILE-0008", "Worker multipart part capacity is exhausted"),
 
     RUNTIME_TASK_FAILED("RUNTIME-0001", "Task execution failed"),
     RUNTIME_STAGE_FAILED("RUNTIME-0002", "Stage execution failed"),

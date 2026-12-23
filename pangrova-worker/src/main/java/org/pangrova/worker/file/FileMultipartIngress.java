@@ -1,6 +1,7 @@
 package org.pangrova.worker.file;
 
-import jakarta.ws.rs.ClientErrorException;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -10,14 +11,14 @@ final class FileMultipartIngress {
     // Use at most one quarter of the 64-thread Worker HTTP pool for multipart upload parts.
     static final int MAX_WORKER_PARTS = 16;
     static final int MAX_TENANT_PARTS = 4;
-    private static final int TOO_MANY_REQUESTS = 429;
     private int total;
     private final Map<String, Integer> byTenant = new HashMap<>();
 
     synchronized PartReservation reserve(String tenant) {
         int count = byTenant.getOrDefault(tenant, 0);
         if (total >= MAX_WORKER_PARTS || count >= MAX_TENANT_PARTS) {
-            throw new ClientErrorException("Worker multipart part capacity is exhausted", TOO_MANY_REQUESTS);
+            var error = PangrovaErrorCode.FILE_MULTIPART_PART_NOT_ADMITTED;
+            throw new PangrovaException(error, error.getDescription());
         }
         byTenant.put(tenant, count + 1);
         total++;

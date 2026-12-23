@@ -433,7 +433,11 @@ belong to one tenant. It reserves a slot before any provider call and releases
 it when that call has finished, including on failure. Capacity refusal is HTTP
 429; an oversized part is HTTP 413. Different declared and HTTP body lengths
 are rejected before transfer. These limits apply to individual parts, not the
-total object size, and do not change signed-session or uncertain-outcome rules.
+total object size. The SDKs restore the previous durable part receipt only for
+the authorized Worker's explicit `FILE-0008` pre-provider refusal. The caller
+may retry the same part with a fresh grant and the same receipt. A generic 429,
+connection failure, or missing or malformed refusal remains an uncertain
+outcome; neither SDK automatically retries it.
 
 LOCAL multipart parts use SHA-256 ETags. Retrying a part replaces it atomically;
 a truncated, oversized, or interrupted request preserves the previous accepted

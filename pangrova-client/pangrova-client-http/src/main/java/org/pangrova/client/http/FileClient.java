@@ -1,6 +1,7 @@
 package org.pangrova.client.http;
 
 import org.pangrova.client.http.exception.MultipartOutcomeUncertain;
+import org.pangrova.client.http.exception.MultipartPartNotAdmitted;
 import org.pangrova.client.http.file.FileRangeCheckpoint;
 import org.pangrova.client.http.file.FileVersion;
 import org.pangrova.client.http.file.FileSpace;
@@ -207,6 +208,15 @@ public final class FileClient implements AutoCloseable {
                 var accepted = receipt.acknowledge(part);
                 writer.write(accepted);
                 return accepted;
+            } catch (MultipartPartNotAdmitted refused) {
+                try {
+                    writer.write(receipt);
+                } catch (IOException | RuntimeException persistence) {
+                    throw new MultipartOutcomeUncertain(
+                            "Multipart part was not admitted but the prior receipt could not be restored",
+                            attempted, persistence);
+                }
+                throw refused;
             } catch (IOException | RuntimeException inconclusive) {
                 throw new MultipartOutcomeUncertain("Multipart part acknowledgement is uncertain", attempted,
                         inconclusive);
