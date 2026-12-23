@@ -82,9 +82,16 @@ class WorkerFileClientTest {
         server.stop(0);
     }
 
-    private static void delayResponse(long millis) {
-        var delay = java.time.Duration.ofMillis(millis);
-        org.awaitility.Awaitility.await().pollDelay(delay).atMost(delay.plusSeconds(5)).until(() -> true);
+    private static void delayResponse(long millis) throws IOException {
+        var elapsed = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CompletableFuture.delayedExecutor(millis, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .execute(elapsed::countDown);
+        try {
+            assertThat(elapsed.await(millis + 5000, java.util.concurrent.TimeUnit.MILLISECONDS)).isTrue();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Delayed HTTP fixture interrupted", interrupted);
+        }
     }
 
     @Test

@@ -1,11 +1,13 @@
 package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.file.api.access.StageObjectRetention.Window;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
 import java.util.List;
@@ -56,5 +58,21 @@ public final class DatasetSnapshotReadAssertions {
             assertThat(part.part().length()).isEqualTo(length);
         });
         return parts.get(0).part().data();
+    }
+
+    /** Exercises the owning module's retained media delivery with the real owner deadline and range cache. */
+    public static byte[] retainedMediaWindow(DatasetExternalMediaProofs access, UserIdentity user, String tenant,
+            DatasetExternalMediaManifest.DeclaredMember declared, DatasetExternalMediaManifest.Member admitted,
+            Instant horizon, Instant ownerDeadline, Window window, Runnable requireCurrent,
+            String manifest, String root) {
+        var identity = new DatasetMediaRangeCache.Identity(tenant, user.principal(), manifest, root);
+        var request = new DatasetExternalMediaWindowBatch.Request("frame", window);
+        var parts = access.readBatch(user, tenant, declared, admitted, horizon, ownerDeadline,
+                List.of(request), requireCurrent, identity);
+        assertThat(parts).singleElement().satisfies(part -> {
+            assertThat(part.offset()).isEqualTo(window.offset());
+            assertThat(part.length()).isEqualTo(window.length());
+        });
+        return parts.get(0).data();
     }
 }

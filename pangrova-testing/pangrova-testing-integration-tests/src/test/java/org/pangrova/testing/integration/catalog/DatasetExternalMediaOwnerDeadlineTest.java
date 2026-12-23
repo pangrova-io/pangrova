@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.feature;
+package org.pangrova.testing.integration.catalog;
 
 import com.sun.net.httpserver.HttpServer;
 import org.eclipse.jetty.servlet.ServletContextHandler;
@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.coordinator.feature.DatasetExternalMediaProofs;
+import org.pangrova.coordinator.feature.DatasetSnapshotReadAssertions;
 import org.pangrova.coordinator.file.FileAuthorityTestFixture;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -155,10 +157,9 @@ class DatasetExternalMediaOwnerDeadlineTest {
                 var client = new WorkerFileClient(
                         HttpClient.newBuilder().proxy(ProxySelector.of(null)).build(), SECRET);
                 var access = new DatasetExternalMediaProofs(fileAccess, client);
-                var identity = new DatasetMediaRangeCache.Identity(TENANT, USER.principal(),
-                        "a".repeat(64), "b".repeat(64));
-                var request = new DatasetExternalMediaWindowBatch.Request("frame",
-                        new StageObjectRetention.Window(0, 3));
+                var window = new StageObjectRetention.Window(0, 3);
+                String manifest = "a".repeat(64);
+                String root = "b".repeat(64);
                 var anchor = ownerStore.tryAcquireQuery(UUID.randomUUID().toString(), "coordinator",
                         "incarnation", Duration.ofSeconds(12), TENANT).orElseThrow().anchor();
                 owner.set(anchor);
@@ -168,8 +169,8 @@ class DatasetExternalMediaOwnerDeadlineTest {
                         throw new IllegalStateException("Original journal owner retired");
                     }
                 };
-                assertThatThrownBy(() -> access.readBatch(USER, TENANT, declared, admitted, HORIZON, anchor.expiresAt(),
-                        List.of(request), requireCurrent, identity)).isInstanceOf(RuntimeException.class);
+                assertThatThrownBy(() -> DatasetSnapshotReadAssertions.retainedMediaWindow(access, USER, TENANT,
+                        declared, admitted, HORIZON, anchor.expiresAt(), window, requireCurrent, manifest, root)).isInstanceOf(RuntimeException.class);
                 assertThat(providerFinished.await(5, TimeUnit.SECONDS)).isTrue();
                 assertThat(providerReads).hasValue(1);
                 assertThat(lateProviderWrites).hasValue(1);
@@ -184,16 +185,16 @@ class DatasetExternalMediaOwnerDeadlineTest {
                 var fresh = ownerStore.tryAcquireQuery(UUID.randomUUID().toString(), "coordinator",
                         "incarnation", Duration.ofSeconds(15), TENANT).orElseThrow().anchor();
                 Runnable requireFresh = () -> assertThat(ownerStore.current(fresh.executionId())).isPresent();
-                assertThat(access.readBatch(USER, TENANT, declared, admitted, HORIZON, fresh.expiresAt(),
-                        List.of(request), requireFresh, identity)).singleElement()
-                        .satisfies(part -> assertThat(part.data()).isEqualTo(PAYLOAD));
+                assertThat(DatasetSnapshotReadAssertions.retainedMediaWindow(access, USER, TENANT,
+                        declared, admitted, HORIZON, fresh.expiresAt(), window, requireFresh, manifest, root))
+                        .isEqualTo(PAYLOAD);
                 assertThat(providerReads).hasValue(2);
-                assertThat(access.readBatch(USER, TENANT, declared, admitted, HORIZON, fresh.expiresAt(),
-                        List.of(request), requireFresh, identity)).singleElement()
-                        .satisfies(part -> assertThat(part.data()).isEqualTo(PAYLOAD));
+                assertThat(DatasetSnapshotReadAssertions.retainedMediaWindow(access, USER, TENANT,
+                        declared, admitted, HORIZON, fresh.expiresAt(), window, requireFresh, manifest, root))
+                        .isEqualTo(PAYLOAD);
                 assertThat(providerReads).hasValue(2);
-                assertThatThrownBy(() -> access.readBatch(USER, TENANT, declared, admitted, HORIZON,
-                        anchor.expiresAt(), List.of(request), requireCurrent, identity))
+                assertThatThrownBy(() -> DatasetSnapshotReadAssertions.retainedMediaWindow(access, USER, TENANT,
+                        declared, admitted, HORIZON, anchor.expiresAt(), window, requireCurrent, manifest, root))
                         .isInstanceOf(RuntimeException.class);
                 assertThat(providerReads).hasValue(2);
             } finally {
