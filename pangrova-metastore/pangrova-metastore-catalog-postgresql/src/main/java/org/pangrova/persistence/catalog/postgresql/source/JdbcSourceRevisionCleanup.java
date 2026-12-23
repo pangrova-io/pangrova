@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -40,6 +41,13 @@ final class JdbcSourceRevisionCleanup {
 
     private JdbcSourceRevisionCleanup() {}
 
+    private static void lockExactVersions(Connection connection, List<ExactObjectRevision> revisions)
+            throws SQLException {
+        JdbcObjectVersionCustodyFence.lock(connection, revisions.stream().map(revision ->
+                new JdbcObjectVersionCustodyFence.ObjectVersion(
+                        revision.provider().name(), revision.objectKey(), revision.versionId())).toList(), true);
+    }
+
     static Optional<SourceCleanupBatch> reserve(Connection connection, SourcePublicationReservation reservation)
             throws SQLException {
         JdbcSourceCleanupRegistrationFence.lock(connection, reservation);
@@ -47,6 +55,7 @@ final class JdbcSourceRevisionCleanup {
         var replay = reservedBatch(connection, reservation);
         if (replay.isPresent()) {
             var original = batch(connection, reservation, replay.orElseThrow());
+            lockExactVersions(connection, original.exactRevisions());
             // Keep the same immutable cleanup receipt pending if another publisher now holds the path.
             // An existing deletion identifier does not grant permission to bypass the live owner check.
             return hasLiveSibling(connection, reservation, original.cleanupId())
@@ -72,6 +81,7 @@ final class JdbcSourceRevisionCleanup {
         requirePageProofs(connection, reservation, objects);
         // The original Stage provider's COMPLIANCE hold still guards in-flight publication.
         // A committed Dataset receipt is an additional veto, not proof that other owners are absent.
+        lockExactVersions(connection, revisions);
         if (JdbcDatasetMediaCleanupProtection.active(connection, scope, revisions)) return Optional.empty();
         String id = UUID.randomUUID().toString().replace("-", "");
         var batch = newBatch(reservation, id, objects, revisions);

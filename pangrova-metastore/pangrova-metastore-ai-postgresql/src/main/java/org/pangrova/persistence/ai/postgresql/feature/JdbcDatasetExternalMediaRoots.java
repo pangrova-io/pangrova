@@ -10,6 +10,7 @@ import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.common.text.Utf8Order;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -294,6 +295,14 @@ final class JdbcDatasetExternalMediaRoots {
             Optional<DatasetExternalMediaQualityDecision> quality, Optional<DerivationReceipt> derivation, Instant now)
             throws SQLException {
         var members = manifest.members();
+        JdbcObjectVersionCustodyFence.requireAvailable(connection, members.stream()
+                .map(member -> {
+                    var version = member.object();
+                    return new JdbcObjectVersionCustodyFence.VersionPin(member.profileIncarnation(),
+                            member.profileRevision(), new JdbcObjectVersionCustodyFence.ObjectVersion(
+                                    version.provider().name(), version.objectKey(), version.versionId()));
+                })
+                .toList());
         var pages = preparePageCommitments(connection, members);
         var header = new MediaProofHeader(manifest.definitionSha256(), manifest.retainThrough(),
                 manifest.members().size());

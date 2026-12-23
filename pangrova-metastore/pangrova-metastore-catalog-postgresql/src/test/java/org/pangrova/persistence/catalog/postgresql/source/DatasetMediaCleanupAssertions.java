@@ -4,6 +4,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -67,6 +68,11 @@ final class DatasetMediaCleanupAssertions {
 
     private static void addDatasetMediaOwner(Connection connection, String dataset,
             ExactObjectRevision revision, String bucket) throws SQLException {
+        addDatasetMediaOwner(connection, dataset, revision, bucket, false);
+    }
+
+    static void addDatasetMediaOwner(Connection connection, String dataset,
+            ExactObjectRevision revision, String bucket, boolean checkCustody) throws SQLException {
         var incarnation = UUID.randomUUID();
         if (bucket != null) {
             try (var profile = connection.prepareStatement("""
@@ -79,6 +85,12 @@ final class DatasetMediaCleanupAssertions {
                 profile.setString(3, bucket);
                 profile.executeUpdate();
             }
+        }
+        if (checkCustody) {
+            var identity = new JdbcObjectVersionCustodyFence.ObjectVersion(
+                    revision.provider().name(), revision.objectKey(), revision.versionId());
+            JdbcObjectVersionCustodyFence.requireAvailable(connection,
+                    List.of(new JdbcObjectVersionCustodyFence.VersionPin(incarnation, 1, identity)));
         }
         try (var version = connection.prepareStatement("""
                 INSERT INTO training_dataset_versions

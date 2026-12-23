@@ -532,9 +532,9 @@ class JdbcSourceRevisionReceiptIntegrationTest {
                 new SourceObjectPage(0, "", objects, digest, true));
     }
 
-    private record CleanupCompetition(SourcePublicationReservation retiring, SourcePublicationReservation incoming) {}
+    record CleanupCompetition(SourcePublicationReservation retiring, SourcePublicationReservation incoming) {}
 
-    private static CleanupCompetition seedCleanupRegistrationCompetition(DataSource source) throws Exception {
+    static CleanupCompetition seedCleanupRegistrationCompetition(DataSource source) throws Exception {
         return seedCleanupRegistrationCompetition(source, ROOT);
     }
 
@@ -608,7 +608,7 @@ class JdbcSourceRevisionReceiptIntegrationTest {
         }
     }
 
-    private static void completeAfterContenderWaits(Connection first, int contender, boolean commit)
+    static void completeAfterContenderWaits(Connection first, int contender, boolean commit)
             throws SQLException {
         try (var probe = first.prepareStatement("SELECT cardinality(pg_blocking_pids(?))>0")) {
             probe.setInt(1, contender);

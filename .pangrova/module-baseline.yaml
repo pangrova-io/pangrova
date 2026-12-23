@@ -2374,6 +2374,7 @@ artifacts:
         - pangrova-filesystem-s3
         - pangrova-metadata-api
         - pangrova-metastore-jdbc-api
+        - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-api
         - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-postgresql
