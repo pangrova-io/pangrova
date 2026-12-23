@@ -3,6 +3,7 @@
 #include "engine/velox/plan/CanonicalOrdinalIdentity.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
 #include "engine/velox/plan/CandidateContractValidation.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
 
 #include <algorithm>
 #include <charconv>
@@ -76,7 +77,9 @@ VeloxPlanConverter::convertArtifactBuild(
   const bool is_generated_values =
       pangrova::capability::isGeneratedValuesArtifactBuild(
           detail.invocation().capability());
-  const bool is_tabular_export = pangrova::capability::isTabularExport(
+  const bool typed_tabular_export = pangrova::capability::isTypedTabularExport(
+      detail.invocation().capability());
+  const bool is_tabular_export = pangrova::capability::isAnyTabularExport(
       detail.invocation().capability());
   const bool is_vector = is_diskann || is_hnsw || is_ivf_pq;
   if (detail.plan_node_id().empty() || detail.report_schema_version() != 2 ||
@@ -108,6 +111,15 @@ VeloxPlanConverter::convertArtifactBuild(
         "VeloxPlanConverter: artifact output binding policy mismatch");
   }
   const auto& output = binding.output_artifact();
+  if (typed_tabular_export != (output.tabular_output_logical_types_size() != 0) ||
+      (typed_tabular_export && (output.tabular_output_cohort() != TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 ||
+                              !output.has_tabular_output_schema()))) {
+    throw std::runtime_error("VeloxPlanConverter: exact typed tabular role differs from its output schema");
+  }
+  if (typed_tabular_export) {
+    (void)pangrova::capability::tabularVectorSchemaCommitment(
+        output.tabular_output_schema(), output.tabular_output_logical_types());
+  }
   if (output.tabular_output_cohort() != TABULAR_OUTPUT_COHORT_UNSPECIFIED &&
       (output.tabular_output_cohort() != TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 ||
        !is_tabular_export || !output.has_storage_authority() ||
@@ -217,12 +229,23 @@ VeloxPlanConverter::convertArtifactBuild(
       if (fields.empty() || expected->names() != actual->names() ||
           !expected->equivalent(*actual) ||
           frozen.struct_().SerializeAsString() != input_schema.struct_().SerializeAsString() ||
-          frozen.struct_().nullability() != substrait::Type::NULLABILITY_REQUIRED ||
-          std::any_of(fields.begin(), fields.end(), [](const auto& field) {
-            return !field.descendants.empty() || field.type.has_list() || field.type.has_map() ||
-                field.type.has_struct_();
-          })) {
+          frozen.struct_().nullability() != substrait::Type::NULLABILITY_REQUIRED) {
         throw std::runtime_error("VeloxPlanConverter: frozen tabular schema differs from sink input");
+      }
+      std::unordered_set<uint32_t> typed_ordinals;
+      for (const auto& column : output.tabular_output_logical_types()) {
+        typed_ordinals.insert(column.column_index());
+      }
+      for (size_t ordinal = 0; ordinal < fields.size(); ++ordinal) {
+        const auto& field = fields[ordinal];
+        if (typed_ordinals.contains(static_cast<uint32_t>(ordinal))) {
+          if (!field.type.has_list()) {
+            throw std::runtime_error("VeloxPlanConverter: typed VECTOR requires its exact physical list");
+          }
+        } else if (!field.descendants.empty() || field.type.has_list() || field.type.has_map() ||
+                   field.type.has_struct_()) {
+          throw std::runtime_error("VeloxPlanConverter: unsupported nested tabular output");
+        }
       }
     }
   }

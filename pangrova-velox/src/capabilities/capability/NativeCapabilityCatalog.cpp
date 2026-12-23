@@ -161,6 +161,9 @@ constexpr char kGeneratedValuesBackgroundOverlaySignature[] =
     "\x58\xEA\x65\xCE\x83\x8B\xDD\xD1"
     "\xB7\x1E\x65\x01\xE0\x42\x22\x8A";
 
+constexpr char kTabularTypedVectorSignature[] =
+    "\x43\x5d\x2b\xd8\xc9\x8d\x24\x93\x0d\x63\x53\xd0\xde\xa4\xab\xbb"
+    "\xa1\x0a\xa4\x28\x8f\x81\x4b\x1f\x4b\x7d\x93\xd9\x67\x3b\xca\x77";
 constexpr char kTabularExportSignature[] =
     "\x21\x4E\xFE\x8E\x4A\xAB\x98\xCD"
     "\x87\x51\x9A\x90\x1E\x84\x07\xF3"
@@ -988,6 +991,15 @@ bool isTabularExport(
   return matchesCapability(
       capability, kTabularExportId, kTabularExportVersion,
       tabularExportSignature(), kExactTopKRetrievalBuildId);
+}
+
+bool isTypedTabularExport(const pangrova::protocol::v2::CapabilityRef& capability) {
+  return matchesCapability(capability, kTabularTypedVectorId, kTabularTypedVectorVersion,
+      std::string(kTabularTypedVectorSignature, 32), kExactTopKRetrievalBuildId);
+}
+
+bool isAnyTabularExport(const pangrova::protocol::v2::CapabilityRef& capability) {
+  return isTabularExport(capability) || isTypedTabularExport(capability);
 }
 
 pangrova::protocol::v2::ArtifactFormatRef tabularExportFormat() {

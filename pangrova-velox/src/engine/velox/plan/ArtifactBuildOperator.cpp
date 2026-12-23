@@ -8,6 +8,9 @@
 #include <optional>
 #include <mutex>
 #include <arrow/type.h>
+#include <arrow/record_batch.h>
+#include "engine/columnar/StorageLogicalTypeContract.h"
+#include "engine/result/FlightResultServer.h"
 
 #include <algorithm>
 #include <array>
@@ -162,6 +165,7 @@ ArtifactBuildOperator::ArtifactBuildOperator(
 ArtifactBuildOperator::~ArtifactBuildOperator() {
   export_writer_.reset();
   export_cohort_writer_.reset();
+  export_logical_wire_schema_.reset();
   export_cohort_pool_.reset();
   if (!export_scratch_path_.empty()) {
     std::error_code ignored;
@@ -229,7 +233,16 @@ void ArtifactBuildOperator::addInput(facebook::velox::RowVectorPtr input) {
     if (orderedCohort()) {
       VELOX_USER_CHECK(!taskStopped(), "Tabular export cohort cancelled");
       velox::validateArrowExportTypes(input);
-      export_cohort_writer_->append(velox::exportArrowRecordBatch(input, operatorCtx_->pool()));
+      auto batch = velox::exportArrowRecordBatch(input, operatorCtx_->pool());
+      if (export_logical_wire_schema_) {
+        // Validate every actual row through the canonical field/nullability
+        // contract before writing any immutable bytes for this batch.
+        auto typed = velox::bindCanonicalArrowSchema(batch, export_logical_wire_schema_);
+        for (const auto& column : config_.output.tabular_output_logical_types()) {
+          capability::validateVectorResultArray(column.logical_type(), *typed->column(column.column_index()));
+        }
+      }
+      export_cohort_writer_->append(batch);
     } else {
       export_writer_->write(input);
     }
@@ -473,6 +486,8 @@ void ArtifactBuildOperator::openExportWriter() {
   export_scratch_path_ = scratch;
   auto max_bytes = std::min(config_.task.max_spill_bytes,
       config_.task.max_object_store_write_bytes);
+  VELOX_USER_CHECK(orderedCohort() || config_.output.tabular_output_logical_types_size() == 0,
+      "Typed VECTOR export requires its original ordered cohort");
   if (orderedCohort()) {
     VELOX_USER_CHECK(config_.output.has_storage_authority() && !config_.task.storage_binding.empty(),
         "Tabular cohort requires exact scoped Worker storage");
@@ -487,6 +502,15 @@ void ArtifactBuildOperator::openExportWriter() {
     const auto actual = artifact::tabularExportPhysicalSchema(export_input_type_, operatorCtx_->pool());
     VELOX_USER_CHECK(frozen->Equals(*actual, true),
         "Tabular export Arrow schema differs from frozen output schema");
+    export_logical_types_sha256_ = capability::tabularVectorSchemaCommitment(
+        config_.output.tabular_output_schema(), config_.output.tabular_output_logical_types());
+    if (!export_logical_types_sha256_.empty()) {
+      export_logical_wire_schema_ = canonicalArrowSchema(config_.output.tabular_output_schema(), operatorCtx_->pool());
+      for (const auto& column : config_.output.tabular_output_logical_types()) {
+        capability::validateVectorResultField(column.logical_type(),
+            *export_logical_wire_schema_->field(column.column_index()));
+      }
+    }
     const auto fields = schema::fields(config_.output.tabular_output_schema());
     std::vector<int> required;
     for (size_t column = 0; column < fields.size(); ++column) {
@@ -612,10 +636,25 @@ void ArtifactBuildOperator::buildAndPublish() {
       // of the logical Substrait declaration or an unqualified input IPC schema.
       const auto& declared = config_.output.tabular_output_schema();
       auto wire_schema = canonicalArrowSchema(declared, operatorCtx_->pool());
+      if (!export_logical_types_sha256_.empty()) {
+        // The representative receipt is the same schema that actual Flight
+        // returns; immutable physical chunks retain the original wire layout.
+        std::vector<result::ResultColumnVectorDimension> types;
+        for (const auto& column : config_.output.tabular_output_logical_types()) {
+          types.push_back({column.column_index(),
+              capability::requireStorageVectorDimension(column.logical_type()), column.logical_type()});
+        }
+        auto typed = result::detail::withResultColumnTypes(wire_schema, types);
+        VELOX_USER_CHECK(typed.ok(), "Cannot freeze the typed Arrow schema: {}", typed.status().ToString());
+        wire_schema = *typed;
+      }
       auto ipc = resource::tabularSchemaStream(wire_schema, export_cohort_pool_.get());
       VELOX_USER_CHECK(ipc.ok(), "Cannot freeze the ordered output Arrow schema: {}", ipc.status().ToString());
       const std::string_view bytes(reinterpret_cast<const char*>((*ipc)->data()), (*ipc)->size());
       report.set_tabular_output_schema_sha256(capability::functionContractDigest(declared));
+      if (!export_logical_types_sha256_.empty()) {
+        report.set_tabular_output_logical_types_sha256(export_logical_types_sha256_);
+      }
       report.set_tabular_arrow_schema_ipc_sha256(sha256(bytes));
       if (config_.output.include_tabular_arrow_schema_ipc()) {
         report.set_tabular_arrow_schema_ipc(bytes.data(), bytes.size());
@@ -694,6 +733,7 @@ void ArtifactBuildOperator::buildAndPublish() {
     published_ = true;
     export_writer_.reset();
     export_cohort_writer_.reset();
+    export_logical_wire_schema_.reset();
     export_cohort_pool_.reset();
     std::error_code ignored;
     std::filesystem::remove_all(export_scratch_path_, ignored);

@@ -25,6 +25,8 @@
 #include "velox/core/PlanNode.h"
 #include "velox/exec/Operator.h"
 
+namespace arrow { class Schema; }
+
 namespace pangrova::artifact {
 class ImmutableArtifactObject;
 class TabularExportWriter;
@@ -167,6 +169,8 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   std::filesystem::path export_scratch_path_;
   std::unique_ptr<pangrova::artifact::TabularExportWriter> export_writer_;
   std::shared_ptr<memory::ColumnarMemoryPool> export_cohort_pool_;
+  std::shared_ptr<arrow::Schema> export_logical_wire_schema_;
+  std::string export_logical_types_sha256_;
   std::unique_ptr<pangrova::resource::OrderedTabularChunkWriter> export_cohort_writer_;
   bool published_{false};
 };

@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <iomanip>
+#include <sstream>
 
 #include <arrow/type.h>
 #include <arrow/extension/uuid.h>
@@ -40,6 +42,50 @@ protocol::v2::LogicalType vectorType() {
   element->set_name("element_type");
   element->set_string_value("FLOAT64");
   return logical;
+}
+
+TEST(StorageLogicalTypeContractTest, TypedTabularCommitmentMatchesCanonicalJavaAndRejectsAlteredOrdinals) {
+  auto first = vectorType();
+  first.set_canonical_sql("VECTOR(3)");
+  first.mutable_substrait_type()->mutable_list()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  first.mutable_substrait_type()->mutable_list()->mutable_type()->mutable_fp32()
+      ->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  first.mutable_constraints(1)->set_string_value("FLOAT32");
+  auto second = vectorType();
+  second.set_canonical_sql("VECTOR(4,DOUBLE)");
+  second.mutable_constraints(0)->set_integer_value(4);
+  substrait::NamedStruct schema;
+  schema.add_names("id");
+  schema.add_names("a");
+  schema.add_names("b");
+  auto* structure = schema.mutable_struct_();
+  structure->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  structure->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  *structure->add_types() = first.substrait_type();
+  *structure->add_types() = second.substrait_type();
+  google::protobuf::RepeatedPtrField<protocol::v2::ResultColumnLogicalType> types;
+  auto* a = types.Add();
+  a->set_column_index(1);
+  *a->mutable_logical_type() = first;
+  auto* b = types.Add();
+  b->set_column_index(2);
+  *b->mutable_logical_type() = second;
+  const auto digest = tabularVectorSchemaCommitment(schema, types);
+  std::ostringstream encoded;
+  for (unsigned char byte : digest) {
+    encoded << std::hex << std::setfill('0') << std::setw(2) << static_cast<unsigned>(byte);
+  }
+  EXPECT_EQ(encoded.str(), "58019d021968a8aead59587f5fb45e1cd80eedc7efdb7140bad4e82432f70c25");
+  types.Mutable(0)->mutable_logical_type()->mutable_constraints(0)->set_integer_value(5);
+  EXPECT_THROW(tabularVectorSchemaCommitment(schema, types), std::invalid_argument);
+  *types.Mutable(0)->mutable_logical_type() = first;
+  types.Mutable(0)->mutable_logical_type()->mutable_constraints()->SwapElements(0, 1);
+  EXPECT_THROW(tabularVectorSchemaCommitment(schema, types), std::invalid_argument);
+  *types.Mutable(0)->mutable_logical_type() = first;
+  types.Mutable(1)->set_column_index(1);
+  EXPECT_THROW(tabularVectorSchemaCommitment(schema, types), std::invalid_argument);
+  types.Clear();
+  EXPECT_TRUE(tabularVectorSchemaCommitment(schema, types).empty());
 }
 
 TEST(StorageLogicalTypeContractTest, ExactDoubleVectorSchemaAndEveryNullabilityAreRequired) {

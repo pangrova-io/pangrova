@@ -1,9 +1,13 @@
 #include "capabilities/artifact/TrainingReadOperator.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
+#include "engine/velox/serde/CanonicalArrowSchema.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <limits>
+#include <iterator>
+#include <arrow/record_batch.h>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -53,6 +57,8 @@ void validate(const protocol::v2::TrainingReadDetail& read,
       read.range_stop() <= read.split_row_count() && read.object_ranges_size() > 0 &&
       read.object_ranges_size() <= 4096 && context.read_budget && context.deadline_epoch_ms > 0 &&
       context.max_batch_bytes > 0 && context.max_object_bytes > 0);
+  require(read.source_logical_types_sha256() == capability::tabularVectorSchemaCommitment(
+      read.source_schema(), read.source_logical_types()));
   std::unordered_map<std::string, velox::schema::Field> source;
   for (auto field : velox::schema::fields(read.source_schema())) {
     auto name = field.name;
@@ -147,6 +153,12 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
         release();
         return nullptr;
       }
+      if (logical_schema_) {
+        auto typed = velox::bindCanonicalArrowSchema(*result, logical_schema_);
+        for (const auto& column : projected_logical_types_) {
+          capability::validateVectorResultArray(column.logical_type(), *typed->column(column.column_index()));
+        }
+      }
       // The verified reader may return a slice of an immutable IPC batch.
       // Velox's Arrow importer requires zero-based layouts, including nested
       // children. Reuse the task-owned layout bridge before transferring it.
@@ -202,6 +214,24 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
       leases_.push_back(std::move(materialized));
     }
     const auto fields = velox::schema::fields(detail.source_schema());
+    if (!detail.source_logical_types().empty()) {
+      for (const auto& column : detail.source_logical_types()) {
+        const auto& name = fields.at(column.column_index()).name;
+        const auto& projection = detail.projection();
+        const auto selected = std::find(projection.begin(), projection.end(), name);
+        if (selected != projection.end()) {
+          auto projected = column;
+          projected.set_column_index(static_cast<uint32_t>(std::distance(projection.begin(), selected)));
+          projected_logical_types_.push_back(std::move(projected));
+        }
+      }
+      if (!projected_logical_types_.empty()) {
+        logical_schema_ = velox::canonicalArrowSchema(detail.output_schema(), operatorCtx_->pool());
+        for (const auto& column : projected_logical_types_) {
+          capability::validateVectorResultField(column.logical_type(), *logical_schema_->field(column.column_index()));
+        }
+      }
+    }
     std::vector<int> required;
     for (size_t column = 0; column < fields.size(); ++column) {
       if (!velox::schema::nullable(fields[column].type)) {
@@ -220,6 +250,8 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
   void release() {
     reader_.reset();
     leases_.clear();
+    logical_schema_.reset();
+    projected_logical_types_.clear();
     pool_.reset();
   }
 
@@ -227,6 +259,8 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
   std::vector<resource::MaterializedArtifact> leases_;
   std::shared_ptr<memory::ColumnarMemoryPool> pool_;
   std::unique_ptr<resource::VerifiedTabularRangeReader> reader_;
+  std::shared_ptr<arrow::Schema> logical_schema_;
+  std::vector<protocol::v2::ResultColumnLogicalType> projected_logical_types_;
   bool finished_{false};
 };
 

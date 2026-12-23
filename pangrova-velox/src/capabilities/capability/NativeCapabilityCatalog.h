@@ -104,6 +104,8 @@ inline constexpr std::string_view kGeneratedValuesBackgroundOverlayVersion = "1.
 inline constexpr std::string_view kTabularExportId =
     "pangrova.artifact.export.tabular";
 inline constexpr std::string_view kTabularExportVersion = "1.0.0";
+inline constexpr std::string_view kTabularTypedVectorId = "pangrova.tabular-export.typed-vector";
+inline constexpr std::string_view kTabularTypedVectorVersion = "1.0.0";
 inline constexpr std::string_view kTabularExportFormatId =
     "pangrova.tabular-export.arrow-stream";
 inline constexpr uint32_t kTabularExportFormatMajor = 1;
@@ -221,6 +223,8 @@ std::string tabularExportSignature();
 std::string tabularExportFormatSignature();
 bool isTabularExport(
     const pangrova::protocol::v2::CapabilityRef& capability);
+bool isTypedTabularExport(const pangrova::protocol::v2::CapabilityRef& capability);
+bool isAnyTabularExport(const pangrova::protocol::v2::CapabilityRef& capability);
 pangrova::protocol::v2::ArtifactFormatRef tabularExportFormat();
 pangrova::protocol::v2::CapabilityDescriptor tabularExportDescriptor();
 

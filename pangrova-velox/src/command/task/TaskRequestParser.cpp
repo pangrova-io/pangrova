@@ -1899,7 +1899,7 @@ bool isSupportedNativeCapability(
         pangrova::capability::isIvfPqArtifactBuild(capability) ||
         pangrova::capability::isBm25ArtifactBuild(capability) ||
         pangrova::capability::isGeneratedValuesArtifactBuild(capability) ||
-        pangrova::capability::isTabularExport(capability) ||
+        pangrova::capability::isAnyTabularExport(capability) ||
         pangrova::capability::isAiEmbedding(capability);
   }
   return pangrova::capability::isExactTopKRetrieval(capability) ||
@@ -2033,13 +2033,23 @@ void validateArtifact(
 std::unordered_map<std::string, std::string> requireOrderedTabularSources(
     const proto::ArtifactWriteBinding& output) {
   constexpr int kMaxOrderedTabularSources = 16;
-  const int sources = output.dependencies_size() - 1;
+  const bool typed = output.tabular_output_logical_types_size() != 0;
+  const int sources = output.dependencies_size() - (typed ? 2 : 1);
   if (sources < 1 || sources > kMaxOrderedTabularSources) {
     throw std::runtime_error("Frozen tabular output requires a bounded exact source vector");
   }
   const auto serialized = output.tabular_output_schema().SerializeAsString();
   const auto digest = hex(sha256(serialized.data(), serialized.size()));
-  const auto& schema = output.dependencies(sources);
+  if (typed) {
+    const auto logical = pangrova::capability::tabularVectorSchemaCommitment(
+        output.tabular_output_schema(), output.tabular_output_logical_types());
+    const auto& dependency = output.dependencies(sources);
+    if (dependency.kind() != "TABULAR_OUTPUT_LOGICAL_TYPES" ||
+        dependency.id() != "vector-ordinals-v1" || dependency.version() != hex(logical)) {
+      throw std::runtime_error("Frozen tabular VECTOR does not match its exact logical dependency");
+    }
+  }
+  const auto& schema = output.dependencies(sources + (typed ? 1 : 0));
   if (schema.kind() != "TABULAR_OUTPUT_SCHEMA" ||
       schema.id() != "named-struct-v1" || schema.version() != digest) {
     throw std::runtime_error("Frozen tabular output schema is not bound to exact dependency provenance");
@@ -2639,8 +2649,14 @@ void validateOperatorBindings(
         throw std::runtime_error(
             "Output artifact binding is only valid for a background artifact task");
       }
-      validateArtifactWrite(
-          binding.output_artifact(), policy, request.attempt(), request);
+      const auto& target = binding.output_artifact();
+      const bool typed = target.tabular_output_logical_types_size() != 0;
+      if (typed != pangrova::capability::isTypedTabularExport(binding.capability()) ||
+          (typed && (target.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 ||
+                     !target.has_tabular_output_schema()))) {
+        throw std::runtime_error("Typed tabular output requires its exact Native vector role");
+      }
+      validateArtifactWrite(target, policy, request.attempt(), request);
       if (isNativeIndexBuild(binding.output_artifact(), request)) {
         config.artifact_output_storage_binding = requireNativeIndexOutput(request, binding, originalAdmissionDigest);
       } else if (isVersionedGeneratedOutput(binding.output_artifact())) {
