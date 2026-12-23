@@ -2,6 +2,11 @@
 from dataclasses import replace
 from threading import Thread
 import os
+import json
+from pathlib import Path
+import subprocess
+import socket
+import sys
 import pickle
 import unittest
 from unittest.mock import patch
@@ -216,6 +221,48 @@ class TorchFlightTest(unittest.TestCase):
                              - selection.shard(1, 2).request.start)
 
 
+    def test_real_torchrun_ddp_exact_source_and_synchronous_optimizer(self):
+        self.flight.rows = [2**53 + i + 1 for i in range(8)]
+        self.rest.manifest.update(splitRowCounts={"all": 8})
+        self.rest.segments = [(0, 8, 1024)]
+        # Runtime workers must get credentials from their own local factory.
+        # The child script is this file; fixture imports do not spawn a suite.
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("PANGROVA_") and k not in {
+                   "RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE",
+                   "MASTER_ADDR", "MASTER_PORT", "TORCHELASTIC_RUN_ID"}}
+        env.update(PANGROVA_TORCH_TEST_URL=self.env["PANGROVA_TORCH_TEST_URL"],
+                   GLOO_SOCKET_IFNAME="lo", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+                   PYTHONNOUSERSITE="1")
+        # Static single-host rendezvous explicitly stays on loopback. Dynamic
+        # rendezvous may advertise a container hostname instead of loopback.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        result = subprocess.run([sys.executable, "-B", "-m", "torch.distributed.run",
+                                 "--rdzv-backend=static", "--master-addr=127.0.0.1",
+                                 f"--master-port={port}", "--nproc-per-node=2",
+                                 str(Path(__file__).resolve())],
+                                env=env, capture_output=True, text=True, timeout=100)
+        self.assertEqual(result.returncode, 0, result.stdout + "\n" + result.stderr)
+        reports = [json.loads(line.removeprefix("PANGROVA_DDP_RESULT="))
+                   for line in result.stdout.splitlines() if line.startswith("PANGROVA_DDP_RESULT=")]
+        self.assertEqual(len(reports), 1, result.stdout)
+        report = reports[0]
+        self.assertEqual(report["steps_per_rank"], [2, 2])
+        self.assertEqual(report["ids"], [self.flight.rows[0:2] + self.flight.rows[4:6],
+                                         self.flight.rows[2:4] + self.flight.rows[6:8]])
+        self.assertEqual(report["source_versions"], self.rest.manifest["sourceVersions"])
+        self.assertTrue(report["model_and_momentum_match_reference"])
+        self.assertEqual(4, self.flight.calls)
+        opened = sorted((event[2]["start"], event[2]["stop"]) for event in self.rest.events
+                        if event[:2] == ("POST", "/v1/training-datasets/open-range"))
+        self.assertEqual(opened, [(0, 2), (2, 4), (4, 6), (6, 8)])
+        self.assertEqual(4, sum(event[0] == "DELETE" for event in self.rest.events))
+        self.assertTrue(self.rest.authorizations)
+        self.assertTrue(all(value == "Bearer fixture-token" for _, value in self.rest.authorizations))
+
+
 class TorchPhysicalFlightTest(unittest.TestCase):
     def test_physical_verified_draft_keeps_the_original_cursor_uncommitted(self):
         from test_dataset_locator import _Flight, _batch, INITIAL, SCHEMA, WIRE
@@ -260,3 +307,69 @@ class TorchPhysicalFlightTest(unittest.TestCase):
             self.assertEqual(draft["batches"][0]["body"]["values"], ("row-7",))
             self.assertEqual(shards[0].start.confirmed_position, -1)
             self.assertEqual(rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
+
+def _ddp_fixture_worker():
+    """Real CPU process group and installed or source SDK; never a fallback."""
+    from datetime import timedelta
+    torch.set_num_threads(1)
+    torch.distributed.init_process_group("gloo", timeout=timedelta(seconds=40))
+    try:
+        rank = torch.distributed.get_rank()
+        world = torch.distributed.get_world_size()
+        assert world == 2
+        factory = WorkerClientFactory("test_torch_integration", "fixture_client")
+        with factory() as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        selection = InputSelection(manifest, "MATERIALIZED", ("id",), ReadBudget(8, 4096, 4, 2, 30), 0, 8)
+        model = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+        with torch.no_grad():
+            model.weight.fill_(0.25)
+        ddp = torch.nn.parallel.DistributedDataParallel(model)
+        optimizer = torch.optim.SGD(ddp.parameters(), lr=0.01, momentum=0.75)
+        ids, steps = [], 0
+        dataset = PangrovaIterableDataset(selection, factory, shard_count=4)
+        for draft in torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=0):
+            batch = draft["columns"]["id"]
+            assert batch["valid"].all() and batch["values"].dtype == torch.int64
+            ids.extend(batch["values"].tolist())
+            # Do exact integer normalization before converting to float.
+            values = (batch["values"] - 2**53).double().reshape(-1, 1)
+            optimizer.zero_grad()
+            (ddp(values) - 2 * values).square().mean().backward()
+            optimizer.step()
+            steps += 1
+        # Every rank's original samples and fixed number of steps must reconcile.
+        # This is trusted test-only communication, not a production state ledger.
+        outputs = [None] * world
+        state = [model.weight.item(), optimizer.state[model.weight]["momentum_buffer"].item()]
+        source = [{"sourceId": source.source_id, "format": source.format, "snapshot": source.snapshot}
+                  for source in manifest.source_versions]
+        torch.distributed.all_gather_object(outputs, (ids, steps, state, source))
+        if rank == 0:
+            # DDP averages equal-size per-rank batch gradients. Independent
+            # single-process oracle uses each exact global batch once.
+            reference = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+            with torch.no_grad():
+                reference.weight.fill_(0.25)
+            ref_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01, momentum=0.75)
+            for values in (torch.arange(1, 5), torch.arange(5, 9)):
+                values = values.double().reshape(-1, 1)
+                ref_optimizer.zero_grad()
+                (reference(values) - 2 * values).square().mean().backward()
+                ref_optimizer.step()
+            expected = torch.tensor([reference.weight.item(),
+                                     ref_optimizer.state[reference.weight]["momentum_buffer"].item()],
+                                    dtype=torch.float64)
+            for output in outputs:
+                assert output[3] == source
+                torch.testing.assert_close(torch.tensor(output[2], dtype=torch.float64), expected,
+                                           rtol=1e-13, atol=1e-13)
+            print("PANGROVA_DDP_RESULT=" + json.dumps({"ids": [x[0] for x in outputs],
+                  "steps_per_rank": [x[1] for x in outputs], "source_versions": source,
+                  "model_and_momentum_match_reference": True}), flush=True)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+if __name__ == "__main__":
+    _ddp_fixture_worker()
