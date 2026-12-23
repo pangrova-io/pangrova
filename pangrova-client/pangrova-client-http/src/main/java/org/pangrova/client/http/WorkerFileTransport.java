@@ -284,10 +284,13 @@ final class WorkerFileTransport implements AutoCloseable {
             HttpResponse<InputStream> response) {
         if (version.size() == 0) {
             FileWire.requireStatus(response.statusCode(), HttpStatusCodes.OK);
+            if (!response.headers().allValues("Content-Range").isEmpty()) throw FileWire.invalid();
         } else {
             FileWire.requireStatus(response.statusCode(), HTTP_PARTIAL_CONTENT);
             requireHeader(response, "Content-Range", "bytes " + start + "-" + (stop - 1) + "/" + version.size());
         }
+        // Exact FILE reads use a fixed length, never competing transfer framing.
+        if (!response.headers().allValues("Transfer-Encoding").isEmpty()) throw FileWire.invalid();
         requireHeader(response, "Content-Length", Long.toString(expected));
         List<String> encodings = response.headers().allValues("Content-Encoding");
         if (!encodings.isEmpty() && !encodings.equals(List.of("identity"))) throw FileWire.invalid();
