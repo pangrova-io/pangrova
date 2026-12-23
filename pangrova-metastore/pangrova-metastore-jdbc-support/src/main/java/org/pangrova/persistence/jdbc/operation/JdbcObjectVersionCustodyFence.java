@@ -102,6 +102,16 @@ public final class JdbcObjectVersionCustodyFence {
                         AND COALESCE(object.exact_revision_key,
                             substring(object.opaque_uri from '^[a-z]+://[^/]+/(.*)$'))=incoming.object_key
                         AND COALESCE(object.exact_revision_version,object.s3_version_id)=incoming.version_id
+                    UNION ALL
+                    SELECT lower(reserved.provider)||'://' || witness.displaced_reclaim_bucket || '/'
+                    FROM stage_import_exact_publication_reservations reserved
+                    JOIN stage_import_exact_publication_acks ack USING(publication_id)
+                    JOIN stage_import_exact_joined_selections witness
+                        ON witness.candidate_publication_id=reserved.publication_id
+                    WHERE witness.displaced_reclaim_reserved_at IS NOT NULL
+                        AND reserved.provider=incoming.provider
+                        AND md5(reserved.object_key)=md5(incoming.object_key)
+                        AND reserved.object_key=incoming.object_key AND ack.version_id=incoming.version_id
                 ) retired ON TRUE
                 LEFT JOIN storage_profile_revisions original
                     ON original.incarnation_id=incoming.incarnation

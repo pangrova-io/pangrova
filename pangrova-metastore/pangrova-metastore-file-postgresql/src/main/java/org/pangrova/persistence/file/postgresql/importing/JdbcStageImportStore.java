@@ -142,10 +142,22 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public Optional<DisplacedVersion> inspectDisplacedVersion(UUID importId, String manifestSha256, UUID candidate,
             UserIdentity actor, ExecutionAnchor owner) {
+        return displacedVersion(importId, manifestSha256, candidate, actor, owner, Optional.empty());
+    }
+
+    @Override
+    public boolean reserveDisplacedVersion(UUID importId, String manifestSha256, DisplacedVersion original,
+            UserIdentity actor, ExecutionAnchor owner) {
+        return displacedVersion(importId, manifestSha256, original.candidate(), actor, owner, Optional.of(original))
+                .isPresent();
+    }
+
+    private Optional<DisplacedVersion> displacedVersion(UUID importId, String manifestSha256, UUID candidate,
+            UserIdentity actor, ExecutionAnchor owner, Optional<DisplacedVersion> reserve) {
         Objects.requireNonNull(candidate);
         if (exactDestination.isEmpty()) return Optional.empty();
         return transaction(owner, connection -> {
-            // Use the same parent/manifest order as cancel or settle. This only reads custody; it cannot delete.
+            // Use the same parent/manifest order as cancel or settle, then exact physical custody.
             lockPublicJob(connection, importId);
             StageImportManifest manifest;
             try (var select = connection.prepareStatement("""
@@ -162,16 +174,18 @@ public final class JdbcStageImportStore implements StageImportStore {
                     || !Sha256Digests.equalSha256(manifestSha256, manifest.sha256())) throw denied();
             requireIdentity(connection, manifest, actor, owner);
             var destination = exactDestination.orElseThrow();
-            return JdbcStageDisplacedObjectEvidence.find(connection, manifest.tenantId(), importId, candidate)
-                    .map(evidence -> {
-                        String exactPath = destination.requireRevisionPath(destination.profile().type(),
-                                evidence.revision());
-                        String tenantScope = Sha256Digests.sha256Hex(manifest.tenantId());
-                        if (!exactPath.equals(StageExactPublication.publicationPath(candidate, tenantScope))) {
-                            throw denied();
-                        }
-                        return evidence;
-                    });
+            var found = JdbcStageDisplacedObjectEvidence.find(connection, manifest.tenantId(), importId, candidate);
+            if (found.isEmpty()) return Optional.empty();
+            var evidence = found.orElseThrow();
+            String exactPath = destination.requireRevisionPath(destination.profile().type(), evidence.revision());
+            String tenantScope = Sha256Digests.sha256Hex(manifest.tenantId());
+            if (!exactPath.equals(StageExactPublication.publicationPath(candidate, tenantScope))) throw denied();
+            if (reserve.isPresent() && (!reserve.orElseThrow().equals(evidence)
+                    || !JdbcStageDisplacedObjectEvidence.reserve(connection, evidence,
+                            destination.profile().bucket()))) {
+                return Optional.empty();
+            }
+            return found;
         });
     }
 
