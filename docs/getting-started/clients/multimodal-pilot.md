@@ -804,6 +804,66 @@ reported as removed are references to inspect, not delete orders. This
 planner does not authenticate reviews, grant access, run derivations or
 publish a release.
 
+## Qualify producer-declared RGB-D normalization before media consumption
+
+The existing RGB-D observation projection retains its pre-aligned timestamp
+contract. For an explicit normalization qualification, publish the same
+observation columns plus the scalar `PROVENANCE_COLUMNS` from
+`examples/python/rgbd_normalization.py`. Choose `NORMALIZED_OBSERVATION_COLUMNS`
+from `rgbd_observations.py`; do not drop these fields when qualifying a row.
+The additional columns are strings except signed 64-bit `raw_time_ns` and
+`clock_offset_ns`. The existing `timestamp_ns` is the aligned event time.
+`normalization_sha256` identifies the independently pinned producer manifest.
+
+The manifest is a bounded JSON object with exactly `contract` (value
+`rgbd-producer-normalization-v1`), `clocks` and `calibrations`:
+
+- Every clock mapping declares `episode_id`, `camera_id`, `capture_version`,
+  `raw_clock`, `clock_segment`, `clock_correction_version`, `aligned_clock`,
+  `raw_start_ns`, `raw_stop_ns` and `clock_offset_ns`. Each declared reset
+  segment has a separate identity, even when raw timestamps repeat.
+  `timestamp_ns = raw_time_ns + clock_offset_ns` must hold exactly in signed
+  64-bit arithmetic, with a nonnegative aligned result and the raw timestamp
+  inside the half-open mapping interval.
+- Every calibration mapping declares the same episode/camera/capture scope and
+  aligned clock, `calibration_version`, `sensor_frame`, `sensor_unit`,
+  `sensor_axes`, `coordinate_frame`, `coordinate_unit`, `axes`,
+  `pose_version`, `transform_version`, `calibration_start_ns`,
+  `calibration_stop_ns`, `transform_start_ns`, `transform_stop_ns`,
+  `width`, `height` and four integer `intrinsics_mpx` values in
+  `fx, fy, cx, cy` order. Both validity intervals are half-open in aligned
+  nanoseconds. Source and target axes are explicit comma-separated directions
+  (for example `right,down,forward` and `right,forward,up`); their units
+  are declared (`m`, `cm`, `mm` or `deg`). Neither is inferred or converted.
+
+Store the manifest immutably alongside its independent digest and original
+capture revision. A correction, calibration or pose change is represented by a
+new mapping version and a new pinned manifest; old timestamps are not silently
+rewritten. Read the declared projection through the existing SDK:
+
+```python
+from pathlib import Path
+from pangrova.dataset import DatasetRangeRequest
+from rgbd_normalization import NormalizationManifest
+from rgbd_observations import NORMALIZED_OBSERVATION_COLUMNS, observations
+
+# trusted_sha256 is supplied independently by the producer's retained evidence.
+normalization = NormalizationManifest.from_path(Path("clock-frame.json"), trusted_sha256)
+request = DatasetRangeRequest(manifest, 0, manifest.row_count, NORMALIZED_OBSERVATION_COLUMNS)
+with observations(client_factory, files, space, request, normalization=normalization) as rows:
+    for ordinal, sample in rows:
+        print(ordinal, sample.normalization.raw_time_ns, sample.frame.timestamp_ns)
+```
+
+A wrong recording, clock segment, offset, expired calibration, wrong frame,
+missing field or incompatible mapping fails before that row's media request.
+The returned observation retains the fixed raw timestamp, mapping and
+calibration evidence. This opt-in check validates the producer's declared
+mathematical and identity contract; it does not independently measure a
+physical clock, solve calibration, apply a coordinate transform, authenticate a
+producer, or grant access. Legacy readers of explicitly pre-aligned projections
+do not qualify this extra evidence and must not be counted as doing so.
+
 ## Compare temporal alignment with an independent oracle
 
 For an opt-in qualification, export the immutable reference and observation
