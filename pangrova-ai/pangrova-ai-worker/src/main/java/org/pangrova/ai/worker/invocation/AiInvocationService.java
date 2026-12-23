@@ -518,7 +518,7 @@ public final class AiInvocationService {
             if (part instanceof org.pangrova.ai.api.invocation.ContentPart.FileRef file) {
                 result = Math.addExact(result, file.reference().size());
             } else if (part instanceof org.pangrova.ai.api.invocation.ContentPart.InlineImage image) {
-                result = Math.addExact(result, image.data().length);
+                result = Math.addExact(result, image.byteSize());
             }
         }
         return result;

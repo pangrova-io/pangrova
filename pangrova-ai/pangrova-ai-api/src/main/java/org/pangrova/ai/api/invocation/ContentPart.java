@@ -57,6 +57,15 @@ public sealed interface ContentPart permits ContentPart.Text, ContentPart.FileRe
             data = Arrays.copyOf(data, data.length); // defensive copy
         }
 
+        /**
+         * Returns the number of inline payload bytes without copying the payload.
+         *
+         * @return payload size in bytes
+         */
+        public int byteSize() {
+            return data.length;
+        }
+
         @Override
         public byte[] data() {
             return Arrays.copyOf(data, data.length); // defensive copy on access
