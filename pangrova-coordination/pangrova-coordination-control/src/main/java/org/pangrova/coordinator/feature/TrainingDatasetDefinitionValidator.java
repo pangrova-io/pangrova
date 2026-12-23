@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetSourceConsistencyEvidence;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
@@ -78,7 +79,8 @@ final class TrainingDatasetDefinitionValidator {
 
     RealtimeHistoryDefinition enrollRealtimeHistory(String raw, DatasetRealtimeHistorySelector selector) {
         var parsed = validate(raw);
-        if (parsed.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || externalMedia(parsed).isPresent()
+        if (parsed.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || externalMedia(parsed).isPresent() || pagedExternalMedia(parsed).isPresent()
                 || !parsed.sourceSnapshots().equals(Map.of(selector.sourceId(),
                         Long.toString(selector.base().version())))) {
             throw invalid("Retained history requires its one original immutable source");
@@ -115,7 +117,8 @@ final class TrainingDatasetDefinitionValidator {
     /** A server-authored binding in the existing immutable definition; never accepted in public input. */
     Definition enrollDeclaredPartition(Definition base, String declarationSha256) {
         if (base.sources().size() != 1 || base.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
-                || externalMedia(base).isPresent() || !Sha256Digests.isSha256Hex(declarationSha256)) {
+                || externalMedia(base).isPresent() || pagedExternalMedia(base).isPresent()
+                || !Sha256Digests.isSha256Hex(declarationSha256)) {
             throw invalid("Declared partitions require one original immutable source");
         }
         try {
@@ -231,7 +234,14 @@ final class TrainingDatasetDefinitionValidator {
             if (externalMedia && (selected.size() != 1 || strategy != TrainingDatasetReadStrategy.SNAPSHOT)) {
                 throw invalid("External media requires the original singleton SNAPSHOT Dataset cohort");
             }
-            if (externalMedia) {
+            if (externalMedia && DatasetMediaPageDeclaration.isPaged(root.get(EXTERNAL_MEDIA))) {
+                if (mediaQuality || mediaDerivation) {
+                    throw invalid("Paged media review and derivation require their complete independent admission");
+                }
+                var header = DatasetMediaPageDeclaration.readHeader(root.get(EXTERNAL_MEDIA));
+                ((com.fasterxml.jackson.databind.node.ObjectNode) root).set(EXTERNAL_MEDIA,
+                        STRICT.readTree(CanonicalJsonMapper.writeValueAsString(header)));
+            } else if (externalMedia) {
                 var declaration = readExternalMedia(root.get(EXTERNAL_MEDIA));
                 var mutable = (com.fasterxml.jackson.databind.node.ObjectNode) root;
                 mutable.set(EXTERNAL_MEDIA, STRICT.readTree(CanonicalJsonMapper.writeValueAsString(declaration)));
@@ -297,9 +307,19 @@ final class TrainingDatasetDefinitionValidator {
             externalMedia(Definition definition) {
         try {
             return java.util.Optional.ofNullable(STRICT.readTree(definition.canonicalJson()).get(EXTERNAL_MEDIA))
+                    .filter(node -> !DatasetMediaPageDeclaration.isPaged(node))
                     .map(TrainingDatasetDefinitionValidator::readExternalMedia);
         } catch (JsonProcessingException failure) {
             throw invalid("Invalid immutable external-media definition");
+        }
+    }
+
+    static java.util.Optional<DatasetMediaPageDeclaration.Header> pagedExternalMedia(Definition definition) {
+        try {
+            return java.util.Optional.ofNullable(STRICT.readTree(definition.canonicalJson()).get(EXTERNAL_MEDIA))
+                    .filter(DatasetMediaPageDeclaration::isPaged).map(DatasetMediaPageDeclaration::readHeader);
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable paged external-media definition");
         }
     }
 

@@ -3,6 +3,7 @@ package org.pangrova.persistence.ai.postgresql.feature;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
@@ -301,12 +302,16 @@ final class JdbcDatasetExternalMediaRoots {
         var document = CanonicalJsonMapper.readValueUnchecked(definitionJson, JsonNode.class);
         var declared = document.get("external_media");
         if (declared == null) return;
-        var declaration = DatasetExternalMediaManifest.Declaration.readExact(declared.toString());
         try (var marker = connection.prepareStatement("UPDATE training_dataset_lifecycle "
                 + "SET external_media_intake_required=true" + WHERE_KEY + " AND state='DEFINED'")) {
             bindKey(marker, key, 1);
             one(marker, "enroll original immutable media declaration pages");
         }
+        if (DatasetMediaPageDeclaration.isPaged(declared)) {
+            DatasetMediaPageDeclaration.readHeader(declared);
+            return;
+        }
+        var declaration = DatasetExternalMediaManifest.Declaration.readExact(declared.toString());
         try (var insert = connection.prepareStatement("INSERT INTO " + PAGES
                 + " (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,declaration,declaration_sha256)"
                 + " SELECT ?,?,?,?,?,?,payload,encode(sha256(convert_to(payload::text,'UTF8')),'hex')"
@@ -323,6 +328,46 @@ final class JdbcDatasetExternalMediaRoots {
                         new DatasetExternalMediaManifest.Declaration(page, managed)));
                 one(insert, "record exact immutable Dataset media declaration page");
             }
+        }
+    }
+
+    static void appendPagedDeclaration(Connection connection, Key key, DatasetMediaPageDeclaration.Header header,
+            DatasetMediaPageDeclaration.Page page) throws SQLException {
+        String leaf = page.require(header);
+        String wire = page.canonicalWire();
+        try (var query = connection.prepareStatement("SELECT declaration_wire,declaration_leaf_sha256,declared_siblings"
+                + " FROM " + PAGES + WHERE_KEY + " AND ordinal=?")) {
+            query.setInt(bindKey(query, key, 1), page.ordinal());
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    var encoded = rows.getArray(3);
+                    try {
+                        if (!wire.equals(rows.getString(1)) || !Sha256Digests.equalSha256(leaf, rows.getString(2))
+                                || encoded == null || !page.siblings().equals(List.of((String[]) encoded.getArray()))) {
+                            throw new IllegalStateException("Original media declaration page cannot change on replay");
+                        }
+                        return;
+                    } finally {
+                        if (encoded != null) encoded.free();
+                    }
+                }
+            }
+        }
+        var siblings = connection.createArrayOf("text", page.siblings().toArray(String[]::new));
+        try (var insert = connection.prepareStatement("INSERT INTO " + PAGES
+                + " (tenant_id,catalog_name,schema_name,dataset_name,version,ordinal,declaration,declaration_sha256,"
+                + " declaration_wire,declaration_leaf_sha256,declared_siblings)"
+                + " SELECT ?,?,?,?,?,?,payload,encode(sha256(convert_to(payload::text,'UTF8')),'hex'),?,?,?"
+                + " FROM (VALUES (CAST(? AS jsonb))) AS page(payload)")) {
+            int i = bindKey(insert, key, 1);
+            insert.setInt(i++, page.ordinal());
+            insert.setString(i++, wire);
+            insert.setString(i++, leaf);
+            insert.setArray(i++, siblings);
+            insert.setString(i, wire);
+            one(insert, "append original paged media declaration");
+        } finally {
+            siblings.free();
         }
     }
 

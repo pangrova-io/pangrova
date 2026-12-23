@@ -1087,6 +1087,18 @@ public final class TrainingDatasetReadService {
                 }));
     }
 
+    /** Append one bounded, authenticated page to the original immutable Dataset declaration. */
+    public CompletionStage<org.pangrova.ai.control.feature.DatasetMediaPageDeclaration.Header> appendMediaDeclaration(
+            Key key, org.pangrova.ai.control.feature.DatasetMediaPageDeclaration.Page page, QuerySession caller) {
+        return runAdmittedDatasetOperation(caller, "DATASET EXTERNAL MEDIA DECLARATION", submitMetadataWrite,
+                (session, state) -> statements.recordMediaDeclarationPage(key, session, page, () -> {
+                    if (session.queryAuthority().orElseThrow().isClosed() || !state.hasJournalOwnership()
+                            || !state.journalGrant().expiresAt().isAfter(clock.instant())) {
+                        throw new IllegalStateException("Media declaration execution has retired");
+                    }
+                }));
+    }
+
     /** Returns a metadata-only original passing receipt under the current retained Dataset read admission. */
     public CompletionStage<Optional<DatasetExternalMediaQualityDecision>> externalMediaQuality(
             Key key, String manifestSha256, String mediaRootSha256, QuerySession caller) {

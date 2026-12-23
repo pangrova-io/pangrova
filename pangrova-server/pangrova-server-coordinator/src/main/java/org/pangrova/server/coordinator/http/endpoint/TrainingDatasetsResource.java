@@ -7,6 +7,7 @@ import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
+import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
@@ -20,6 +21,8 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -639,6 +642,43 @@ public final class TrainingDatasetsResource {
                                         caller.userIdentity().principal()));
                     }
                 });
+    }
+
+    /** Upload exactly one immutable declaration page; a page is metadata, never a provider access grant. */
+    @PUT
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/external-media/declaration/{ordinal}")
+    public void appendMediaDeclaration(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, @PathParam("ordinal") int ordinal,
+            JsonNode request, @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requireExternalMedia();
+        var page = parseMediaDeclaration(ordinal, request);
+        var caller = session(context);
+        reads.appendMediaDeclaration(key(caller, catalog, schema, name, version), page, caller)
+                .whenComplete((result, failure) -> {
+                    if (failure != null) {
+                        resumeFailure(response, failure);
+                    } else {
+                        response.resume(noStore(Response.ok(result)).build());
+                    }
+                });
+    }
+
+    static DatasetMediaPageDeclaration.Page parseMediaDeclaration(int ordinal, JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 2
+                || !request.path("declaration").isObject()
+                || !request.path("declaration").path("members").isArray()
+                || request.path("declaration").path("members").size() > DatasetExternalMediaManifest.MAX_PAGE_MEMBERS
+                || !request.path("siblings").isArray()
+                || request.path("siblings").size() > DatasetMediaPageDeclaration.MAX_PROOF_DEPTH) {
+            throw new IllegalArgumentException("Invalid bounded Dataset media declaration page request");
+        }
+        var siblings = new java.util.ArrayList<String>();
+        request.path("siblings").forEach(item -> {
+            if (!item.isTextual()) throw new IllegalArgumentException("Invalid declaration sibling digest");
+            siblings.add(item.textValue());
+        });
+        var declaration = DatasetExternalMediaManifest.Declaration.readExact(request.path("declaration").toString());
+        return new DatasetMediaPageDeclaration.Page(ordinal, declaration, siblings);
     }
 
     /** Discover authorized external Dataset members without storage coordinates or a bearer capability. */

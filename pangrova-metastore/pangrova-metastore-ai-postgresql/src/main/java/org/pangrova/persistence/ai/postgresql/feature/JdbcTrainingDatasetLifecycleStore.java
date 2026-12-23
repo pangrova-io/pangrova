@@ -15,6 +15,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetDefinitionJson;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
@@ -111,6 +112,25 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             throw possibleRace;
         }
+    }
+
+    @Override
+    public void appendMediaDeclarationPage(Key key, String definitionSha256, String principal,
+            DatasetMediaPageDeclaration.Page page, Instant now) {
+        transaction(connection -> {
+            var version = require(connection, key, true);
+            requireUnexpired(version, now);
+            var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
+            if (version.state() != TrainingDatasetState.DEFINED || !principal.equals(logical.ownerPrincipal())
+                    || !Sha256Digests.equalSha256(definitionSha256, logical.definitionSha256())) {
+                throw new IllegalStateException("Dataset declaration intake requires its original unsealed owner");
+            }
+            var definition = CanonicalJsonMapper.readValueUnchecked(logical.definitionJson(),
+                    com.fasterxml.jackson.databind.JsonNode.class);
+            var header = DatasetMediaPageDeclaration.readHeader(definition.get("external_media"));
+            JdbcDatasetExternalMediaRoots.appendPagedDeclaration(connection, key, header, page);
+            return null;
+        });
     }
 
     @Override

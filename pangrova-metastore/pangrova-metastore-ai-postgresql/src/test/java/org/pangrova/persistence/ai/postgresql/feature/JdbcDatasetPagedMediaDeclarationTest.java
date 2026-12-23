@@ -1,0 +1,175 @@
+package org.pangrova.persistence.ai.postgresql.feature;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
+
+import javax.sql.DataSource;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
+    @Test
+    void boundedLargeOriginalDeclarationIsDurableAndCannotPublishWithoutProof() throws Exception {
+        verifyPagedIntake(SharedPostgresContainer.migratedDataSource("media_paged_intake"));
+    }
+
+    static void verifyPagedIntake(DataSource db) throws Exception {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "large"), 1);
+        var pages = pages(257, false);
+        var original = enroll(store, key, pages.header());
+        var now = original.createdAt();
+        var first = pages.pages().get(0);
+        assertThatThrownBy(() -> store.appendMediaDeclarationPage(key, original.definitionSha256(), "wrong", first, now))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> store.appendMediaDeclarationPage(key, "0".repeat(64), "owner", first, now))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> store.appendMediaDeclarationPage(
+                key, original.definitionSha256(), "owner", pages.pages().get(1), now))
+                .hasStackTraceContaining("globally ordered");
+        var changed = new DatasetMediaPageDeclaration.Page(0, first.declaration(),
+                first.siblings().stream().map(ignored -> "0".repeat(64)).toList());
+        assertThatThrownBy(() -> store.appendMediaDeclarationPage(key, original.definitionSha256(), "owner", changed, now))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var page : pages.pages()) {
+            store.appendMediaDeclarationPage(key, original.definitionSha256(), "owner", page, now);
+            store.appendMediaDeclarationPage(key, original.definitionSha256(), "owner", page, now);
+        }
+        assertThat(store.externalMediaPage(key, 0)).isEmpty();
+        assertThat(store.externalMedia(key)).isEmpty();
+        try (var c = db.getConnection(); var query = c.createStatement()) {
+            try (var counts = query.executeQuery("""
+                    SELECT l.media_declared_pages,count(p.ordinal),count(p.members),
+                        sum(jsonb_array_length(p.declaration->'members'))
+                    FROM training_dataset_lifecycle l JOIN training_dataset_external_media_pages p
+                        USING (tenant_id,catalog_name,schema_name,dataset_name,version)
+                    WHERE l.dataset_name='large' GROUP BY l.media_declared_pages
+                    """)) {
+                counts.next();
+                assertThat(counts.getInt(1)).isEqualTo(33);
+                assertThat(counts.getInt(2)).isEqualTo(33);
+                assertThat(counts.getInt(3)).isZero();
+                assertThat(counts.getInt(4)).isEqualTo(257);
+            }
+            assertThatThrownBy(() -> query.executeUpdate("""
+                    UPDATE training_dataset_lifecycle SET media_declared_pages=34 WHERE dataset_name='large'
+                    """)).hasMessageContaining("only advanced");
+            assertThatThrownBy(() -> query.executeUpdate("""
+                    UPDATE training_dataset_external_media_pages SET declaration_leaf_sha256=repeat('0',64)
+                    WHERE dataset_name='large' AND ordinal=32
+                    """)).hasMessageContaining("page is immutable");
+        }
+
+        var duplicateKey = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "duplicate"), 1);
+        var duplicatePages = pages(9, true);
+        var duplicate = enroll(store, duplicateKey, duplicatePages.header());
+        store.appendMediaDeclarationPage(duplicateKey, duplicate.definitionSha256(), "owner",
+                duplicatePages.pages().get(0), now);
+        assertThatThrownBy(() -> store.appendMediaDeclarationPage(duplicateKey, duplicate.definitionSha256(),
+                "owner", duplicatePages.pages().get(1), now)).hasStackTraceContaining("globally ordered");
+        try (var c = db.getConnection(); var statement = c.createStatement()) {
+            assertThatThrownBy(() -> statement.executeUpdate("""
+                    UPDATE training_dataset_lifecycle SET state='PUBLISHING' WHERE dataset_name='duplicate'
+                    """)).hasStackTraceContaining("complete original paged declaration");
+        }
+    }
+
+    private static TrainingDatasetVersion enroll(JdbcTrainingDatasetLifecycleStore store, Key key,
+            DatasetMediaPageDeclaration.Header header) {
+        var source = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
+        var original = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
+        var document = (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readValueUnchecked(
+                original.definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+        document.put("read_strategy", "SNAPSHOT");
+        document.set("external_media", CanonicalJsonMapper.readValueUnchecked(
+                CanonicalJsonMapper.writeValueAsStringUnchecked(header), com.fasterxml.jackson.databind.JsonNode.class));
+        String json = CanonicalJsonMapper.writeValueAsStringUnchecked(document);
+        var logical = new TrainingDatasetVersion(original.id(), original.version(), original.ownerPrincipal(),
+                original.sourceSnapshots(), original.featureVersions(), original.labelColumn(),
+                original.normalizedPlan(), original.normalizedPlanSha256(), original.splitKind(), original.splitSeed(),
+                original.splitSpecJson(), original.schemaJson(), original.lineageJson(), json,
+                Sha256Digests.sha256Hex(json), original.createdAt());
+        var definition = new Definition(key, source.source(), source.columns(), source.outputSchemaBase64(),
+                source.outputSchemaSha256(), source.retentionUntil(),
+                SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(key.id().datasetName())).id(),
+                TrainingDatasetReadStrategy.SNAPSHOT, source.sourceCatalogSha256());
+        var hold = new DatasetSourceHold(definition.source(), definition.sourceCatalogSha256(),
+                "batch-selection", definition.pinOwner());
+        store.createWithSources(logical, definition, List.of(hold), false, original.createdAt());
+        return logical;
+    }
+
+    private record CommittedPages(DatasetMediaPageDeclaration.Header header,
+            List<DatasetMediaPageDeclaration.Page> pages) {}
+
+    private static CommittedPages pages(int count, boolean duplicate) {
+        var declarations = new ArrayList<DatasetExternalMediaManifest.Declaration>();
+        var members = new ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
+        var stage = UUID.fromString("58970be2-1392-412c-86a1-3d6d3d961a24");
+        var profile = UUID.fromString("9b4efa82-b028-4acc-872a-2f7a4ad35e8c");
+        var object = new ExactObjectRevision(StorageType.S3, "c".repeat(64), "stage/media.bin", "old", 100);
+        var revision = Instant.parse("2026-01-01T00:00:00Z");
+        for (int i = 0; i < count; i++) {
+            var member = String.format(Locale.ROOT, "sample-%06d", duplicate && i == 8 ? 7 : i);
+            members.add(new DatasetExternalMediaManifest.DeclaredMember(member, stage, revision, "media", profile,
+                    1, "media.bin", object, "a".repeat(64), 0, 1));
+            if (members.size() == 8 || i == count - 1) {
+                declarations.add(new DatasetExternalMediaManifest.Declaration(members));
+                members.clear();
+            }
+        }
+        int depth = Integer.SIZE - Integer.numberOfLeadingZeros(declarations.size() - 1);
+        int width = 1 << depth;
+        var nodes = new ArrayList<List<String>>();
+        var leaves = new ArrayList<String>();
+        for (int i = 0; i < width; i++) {
+            if (i < declarations.size()) {
+                var skeleton = new DatasetMediaPageDeclaration.Page(i, declarations.get(i), List.of());
+                leaves.add(DatasetMediaPageDeclaration.leafSha256(i, skeleton.declaration().members().size(),
+                        skeleton.canonicalWire()));
+            } else {
+                leaves.add(DatasetMediaPageDeclaration.emptySha256(0));
+            }
+        }
+        nodes.add(leaves);
+        for (int level = 0; level < depth; level++) {
+            var child = nodes.get(level);
+            var parent = new ArrayList<String>();
+            for (int i = 0; i < child.size(); i += 2) {
+                parent.add(DatasetMediaPageDeclaration.combine(child.get(i), child.get(i + 1)));
+            }
+            nodes.add(parent);
+        }
+        var header = new DatasetMediaPageDeclaration.Header(DatasetMediaPageDeclaration.FORMAT, count,
+                nodes.get(depth).get(0));
+        var result = new ArrayList<DatasetMediaPageDeclaration.Page>();
+        for (int i = 0; i < declarations.size(); i++) {
+            var siblings = new ArrayList<String>();
+            for (int level = 0; level < depth; level++) siblings.add(nodes.get(level).get((i >> level) ^ 1));
+            var page = new DatasetMediaPageDeclaration.Page(i, declarations.get(i), siblings);
+            page.require(header);
+            result.add(page);
+        }
+        return new CommittedPages(header, result);
+    }
+}

@@ -558,6 +558,12 @@ public interface TrainingDatasetLifecycleStore {
     /** Publishes a retained logical source identity without creating a physical realization. */
     Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now);
 
+    /** Persist one exact, bounded declaration page of the original Dataset version. */
+    default void appendMediaDeclarationPage(Key key, String definitionSha256, String principal,
+            DatasetMediaPageDeclaration.Page page, Instant now) {
+        throw new UnsupportedOperationException("Paged media declaration intake is unavailable");
+    }
+
     /** Freezes the trusted media proof root and existing SNAPSHOT publication in one original owner transaction. */
     Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
             DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality, Instant now);

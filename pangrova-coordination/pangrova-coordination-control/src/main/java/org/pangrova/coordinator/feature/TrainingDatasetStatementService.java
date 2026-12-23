@@ -14,6 +14,7 @@ import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
 import org.pangrova.ai.control.feature.DatasetExternalMediaManifest;
+import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
@@ -516,7 +517,9 @@ public final class TrainingDatasetStatementService {
             validator.requireProducerSourceConsistency(definition);
         }
         var externalMedia = TrainingDatasetDefinitionValidator.externalMedia(definition);
-        if (externalMedia.isPresent() && (mode != DatasetCreationMode.PUBLIC || externalMediaProofs.isEmpty())) {
+        boolean pagedMedia = TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).isPresent();
+        if ((externalMedia.isPresent() || pagedMedia)
+                && (mode != DatasetCreationMode.PUBLIC || externalMediaProofs.isEmpty())) {
             throw invalid("External Dataset media is unavailable without its authorized proof role");
         }
         if (externalMedia.isPresent()) {
@@ -524,7 +527,8 @@ public final class TrainingDatasetStatementService {
             DatasetExternalMediaQualityPolicy.requireValidatorProducer(
                     definition, key.id().tenantId(), principal(session));
         }
-        if (externalMedia.isPresent() || (mode == DatasetCreationMode.PUBLIC && definition.sources().size() > 1
+        if (externalMedia.isPresent() || pagedMedia
+                || (mode == DatasetCreationMode.PUBLIC && definition.sources().size() > 1
                 && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED)) {
             return withPublicMaterializedOwner(session, checkOwner ->
                     enrollDefinition(statement, session, mode, key, definition, checkOwner));
@@ -561,7 +565,8 @@ public final class TrainingDatasetStatementService {
                 : Optional.<TrainingDatasetSourceRetention.DeclaredPartitionContext>empty();
         var compiled = originalOss.map(original -> compileDeclaredPartition(definition, sourceSession, original))
                 .orElseGet(() -> compileSelected(definition.query(), sourceSession, contexts, mode));
-        if (originalOss.isPresent() && TrainingDatasetDefinitionValidator.externalMedia(definition).isPresent()) {
+        if (originalOss.isPresent() && (TrainingDatasetDefinitionValidator.externalMedia(definition).isPresent()
+                || TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).isPresent())) {
             throw invalid("The retained Blob publication is separate from the external Stage proof cohort");
         }
         originalOss.ifPresent(original -> requirePublicOssProjection(definition, compiled, original));
@@ -700,6 +705,12 @@ public final class TrainingDatasetStatementService {
         var candidate = requireOwner(key, session);
         Version version = requireVersion(key);
         var stored = authorizePublicSources(version, candidate, session);
+        // A paged declaration must never silently pass through the ordinary snapshot publication path.
+        var media = CanonicalJsonMapper.readValueUnchecked(candidate.definitionJson(),
+                com.fasterxml.jackson.databind.JsonNode.class).get("external_media");
+        if (DatasetMediaPageDeclaration.isPaged(media)) {
+            throw invalid("Paged external media requires its original complete verified page publication");
+        }
         if (version.definition().publicMaterializedVector(stored.size())
                 || isPublicOssBlobPublication(version, stored) || hasExternalMedia(candidate)) {
             return withPublicMaterializedOwner(session, checkOwner ->
@@ -907,6 +918,24 @@ public final class TrainingDatasetStatementService {
 
     record ExternalMediaAuthority(String definitionSha256, Instant retainThrough,
             DatasetExternalMediaManifest.Declaration declaration) {}
+
+    DatasetMediaPageDeclaration.Header recordMediaDeclarationPage(Key key, QuerySession session,
+            DatasetMediaPageDeclaration.Page page, Runnable requireCurrent) {
+        var logical = requireOwner(key, session);
+        var version = requireVersion(key);
+        authorizePublicSources(version, logical, session);
+        var definition = validator.validatePublic(logical.definitionJson(), false);
+        var header = TrainingDatasetDefinitionValidator.pagedExternalMedia(definition).orElseThrow(
+                () -> invalid("Dataset version has no original paged media declaration"));
+        page.require(header);
+        requireCurrent.run();
+        requireExternalMediaRole().requireCurrentStages(session.userIdentity(), key.id().tenantId(),
+                page.declaration().members());
+        requireCurrent.run();
+        lifecycle.appendMediaDeclarationPage(
+                key, logical.definitionSha256(), principal(session), page, clock.instant());
+        return header;
+    }
 
     DatasetExternalMediaManifest.Page externalMediaDescription(Key key, QuerySession caller, String manifestSha256,
             int page, String expectedRoot) {
