@@ -370,8 +370,9 @@ After staging outputs through the original authorized write workflow, use
 `publish_verified_outputs` with the prepared Dataset definition. Set
 `parametersSha256` to the execution's pinned candidate digest, which includes
 the source and job identities. The helper checks the complete qualified output
-roster before issuing the original CREATE / PUBLISH SQL with stable request
-identities. The Coordinator still independently verifies source authority,
+roster, including its full object sizes and extents, before issuing the original
+CREATE / PUBLISH SQL with stable request identities. A hash that matches the
+object is insufficient if the member exposes only part of the verified output. The Coordinator still independently verifies source authority,
 approved annotation receipts, output schema and Worker proofs. On an ambiguous
 reply, inspect the same version before making a new submission. This example is
 bounded to 64 MiB of measured work per run and is not a production-scale result.

@@ -246,8 +246,10 @@ class DerivationExecutionTest(unittest.TestCase):
                                       prior_outputs=original.receipts)
         full, _ = self.compute(self.source_versions(camera={"calibration": "camera-c2"}), full=True)
         roster = {row.job: row.output_sha256 for row in incremental.receipts}
-        staged = {"external_media": {"members": [{"memberId": name, "objectSha256": digest}
-                                                  for name, digest in roster.items()]},
+        staged = {"external_media": {"members": [
+            {"memberId": row.job, "objectSha256": row.output_sha256,
+             "object": {"sizeBytes": len(row.payload)}, "offset": 0, "length": len(row.payload)}
+            for row in incremental.receipts]},
                   "external_media_derivation": {"outputMembers": roster, "programSha256": "7" * 64,
                                                 "parametersSha256": incremental.candidate_sha256, "outputSchemaSha256": "9" * 64,
                                                 "programVersion": "proof ' v1"}}
@@ -261,6 +263,22 @@ class DerivationExecutionTest(unittest.TestCase):
             corrupted["external_media"]["members"][0]["objectSha256"] = "0" * 64
             with self.assertRaisesRegex(ValueError, "staged output roster"):
                 publish_verified_outputs(client, "lake.training.samples", 3, corrupted, incremental, full)
+            for change in ("offset", "partial", "wrong-size", "boolean-offset"):
+                with self.subTest(change=change):
+                    clipped = json.loads(json.dumps(staged))
+                    member = clipped["external_media"]["members"][0]
+                    self.assertGreater(member["length"], 0)
+                    if change == "offset":
+                        member["offset"] = 1
+                        member["length"] -= 1
+                    elif change == "partial":
+                        member["length"] -= 1
+                    elif change == "wrong-size":
+                        member["object"]["sizeBytes"] += 1
+                    else:
+                        member["offset"] = False
+                    with self.assertRaisesRegex(ValueError, "complete qualified output bytes"):
+                        publish_verified_outputs(client, "lake.training.samples", 3, clipped, incremental, full)
             stale = json.loads(json.dumps(staged))
             stale["external_media_derivation"]["parametersSha256"] = "0" * 64
             with self.assertRaisesRegex(ValueError, "DAG parameters"):

@@ -313,6 +313,15 @@ def publish_verified_outputs(client, qualified_name, version, definition, increm
                    or type(member.get("objectSha256")) is not str for member in members)
             or {member["memberId"]: member["objectSha256"] for member in members} != expected):
         raise ValueError("Prepared staged output roster differs from the independently qualified execution")
+    lengths = {row.job: len(row.payload) for row in accepted.receipts}
+    for member in members:
+        size = lengths[member["memberId"]]
+        revision = member.get("object")
+        # Equality of the object hash alone does not bind the bytes exposed by a media member.
+        if (type(revision) is not dict or type(revision.get("sizeBytes")) is not int
+                or revision["sizeBytes"] != size or type(member.get("offset")) is not int or member["offset"] != 0
+                or type(member.get("length")) is not int or member["length"] != size):
+            raise ValueError("Staged member must expose exactly the complete qualified output bytes")
     if (recipe.get("parametersSha256") != accepted.candidate_sha256
             or any(not _sha256(recipe.get(field)) for field in ("programSha256", "outputSchemaSha256"))):
         raise ValueError("Prepared recipe differs from the exact program, DAG parameters or schema evidence")
