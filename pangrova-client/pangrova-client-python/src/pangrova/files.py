@@ -489,8 +489,11 @@ class FileClient:
                 raise RequestError(response.status, code, "FILE Worker rejected authorized operation")
             try:
                 yield response
-            except (ConnectionError, HTTPException, OSError):
+            except (ConnectionError, HTTPException, OSError, ProtocolError):
                 if bounded_write:
+                    # A watchdog shutdown may surface as a short TLS body, not a socket
+                    # exception. Classify it by the original write deadline, preserving
+                    # any genuine protocol error before that deadline.
                     self._remaining(grant, range_deadline)
                 raise
             if bounded_write:

@@ -69,7 +69,8 @@ class FileFixture:
                                    "etag": "put-tag", "contentType": "application/octet-stream",
                                    "lastModified": "2026-11-30T00:00:00Z"}).encode()
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(len(data)
+                    + (5 if owner.response_mode == "truncated-put-ack" else 0)))
                 self.end_headers()
                 if owner.response_mode == "slow-put-ack":
                     import time
@@ -281,6 +282,27 @@ class FileClientTest(unittest.TestCase):
                 observation = files.stat(self.location)
                 self.assertEqual(observation.version, fixture.version)
                 self.assertEqual([request[0] for request in fixture.requests], ["PUT", "POST"])
+
+    def test_single_put_truncated_ack_before_deadline_is_not_timeout_or_replayed(self):
+        import io
+        from pathlib import Path
+
+        tls_root = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        tls = str(tls_root / "localhost-cert.pem"), str(tls_root / "localhost-key.pem")
+        fixture = FileFixture(3)
+        fixture.response_mode = "truncated-put-ack"
+        with fixture.worker(tls) as origin:
+            coord = fixture.coord(origin)
+            with coordinator(coord, tls) as url, Client(url, ca_file=tls[0]) as client:
+                files = FileClient(client, worker_origins=[origin], ca_file=tls[0], timeout=5)
+                with self.assertRaisesRegex(ProtocolError, "Truncated FILE Worker response"):
+                    files.put_file(self.location, io.BytesIO(b"abc"), size=3)
+                self.assertEqual([request[0] for request in fixture.requests], ["PUT"])
+                self.assertFalse(files._worker_http._range_deadlines)
+                self.assertIsNone(files._worker_http._idle)
+                fixture.response_mode = "normal"
+                self.assertEqual(files.stat(self.location).version, fixture.version)
 
     def test_single_put_absolute_timeout_cuts_slow_connected_send(self):
         import io
