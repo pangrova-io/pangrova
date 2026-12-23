@@ -127,6 +127,8 @@ public final class BuiltInCapabilityCatalog {
             "396997d51c3a824e49bd93b12cad2711a114b94ff8a52ab957829f4aab081698");
     private static final byte[] GENERATED_VALUES_OVERLAY_SIGNATURE = signature(
             "7f20074806bf6748fdaa727eb53ddefec467ee72784dcd92c46d0830c037f8f0");
+    private static final byte[] GENERATED_VALUES_BACKGROUND_OVERLAY_SIGNATURE = signature(
+            "b4c7b1d67f0c378ccedd641db9ce162458ea65ce838bddd1b71e6501e042228a");
     private static final byte[] TABULAR_EXPORT_SIGNATURE = signature(
             "214efe8e4aab98cd87519a901e8407f3bf4eb64bf8527a86458dd5556002a262");
     private static final byte[] TABULAR_EXPORT_FORMAT_SIGNATURE = signature(
@@ -394,6 +396,13 @@ public final class BuiltInCapabilityCatalog {
                 BuiltInCapabilityIdentifiers.GENERATED_VALUES_OVERLAY_ID,
                 BuiltInCapabilityIdentifiers.GENERATED_VALUES_OVERLAY_VERSION,
                 GENERATED_VALUES_OVERLAY_SIGNATURE);
+    }
+
+    /** Separate exact capability for embedding the same overlay in durable background source stages. */
+    public static CapabilityRef generatedValuesBackgroundOverlayPlanRef() {
+        return capabilityRef(BuiltInCapabilityIdentifiers.GENERATED_VALUES_BACKGROUND_OVERLAY_ID,
+                BuiltInCapabilityIdentifiers.GENERATED_VALUES_BACKGROUND_OVERLAY_VERSION,
+                GENERATED_VALUES_BACKGROUND_OVERLAY_SIGNATURE);
     }
 
     /** Historical cache readiness only; new generated overlays still require the current capability. */

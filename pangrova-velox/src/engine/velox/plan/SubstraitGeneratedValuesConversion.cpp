@@ -55,7 +55,7 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   if (!input || !input_type || detail.plan_node_id().empty() ||
       detail.invocation().arguments_size() != 2 ||
       detail.invocation().options_size() != 0 || !detail.has_output_schema() ||
-      !pangrova::capability::isGeneratedValuesOverlay(
+      !pangrova::capability::isAnyGeneratedValuesOverlay(
           detail.invocation().capability())) {
     throw std::runtime_error(
         "VeloxPlanConverter: invalid generated-values overlay relation");
@@ -135,6 +135,9 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
       pangrova::capability::generatedValuesArtifactFormat();
   const auto historical_format = pangrova::capability::historicalGeneratedValuesArtifactFormat();
   const bool witnessed = artifact_binding.format().SerializeAsString() == expected_format.SerializeAsString();
+  if (pangrova::capability::isGeneratedValuesBackgroundOverlay(detail.invocation().capability()) && !witnessed) {
+    throw std::runtime_error("Background generated overlay requires its exact current original v3 artifact");
+  }
   const uint32_t segment_version = witnessed ? artifact::GeneratedValueSegment::kInputWitnessSchemaVersion
       : artifact::GeneratedValueSegment::kSchemaVersion;
   const auto expected_locator =
@@ -332,15 +335,28 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
     ordered_sources.push_back(source_id);
   }
   std::sort(ordered_sources.begin(), ordered_sources.end());
+  std::string read_storage;
+  std::string read_authority;
+  if (artifact_binding.has_original_generated_values_storage()) {
+    const auto route = artifact_build_context_->generated_read_storage_by_node.find(detail.plan_node_id());
+    if (route == artifact_build_context_->generated_read_storage_by_node.end() || route->second.empty()
+        || !artifact_build_context_->read_budget) {
+      throw std::runtime_error("Generated values overlay needs its independently qualified exact remote reader");
+    }
+    read_storage = route->second;
+    read_authority = artifact_binding.original_generated_values_storage().SerializeAsString();
+  }
   auto* scratchOwner = preparation_scratch_owner_ ? &preparation_scratch_owner_() : nullptr;
   for (const auto& source_id : ordered_sources) {
     checkpoint();
     const auto& bundle = bundles.at(source_id);
     auto values_object = resource::ImmutableArtifactCache::instance().materialize(
-        *bundle.values, remaining_read_bytes, artifact_build_context_->read_budget, {}, {}, {}, scratchOwner);
+        *bundle.values, remaining_read_bytes, artifact_build_context_->read_budget,
+        read_storage, read_authority, {}, scratchOwner);
     remaining_read_bytes -= bundle.values->size_bytes();
     auto locator_object = resource::ImmutableArtifactCache::instance().materialize(
-        *bundle.locators, remaining_read_bytes, artifact_build_context_->read_budget, {}, {}, {}, scratchOwner);
+        *bundle.locators, remaining_read_bytes, artifact_build_context_->read_budget,
+        read_storage, read_authority, {}, scratchOwner);
     remaining_read_bytes -= bundle.locators->size_bytes();
     // Preserve the original complete canonical payload validation, but
     // discard its bounded scratch before sharing the immutable source plan.

@@ -259,7 +259,7 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
       dispatchCommand(buildGetCapabilitiesCommand())));
-  ASSERT_EQ(inventory.capabilities_size(), 15);
+  ASSERT_EQ(inventory.capabilities_size(), 16);
   const auto& descriptor = inventory.capabilities(0);
   EXPECT_EQ(
       descriptor.ref().capability_id(),
@@ -388,6 +388,15 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   EXPECT_EQ(
       toHex(overlay.ref().signature_sha256()),
       "7f20074806bf6748fdaa727eb53ddefec467ee72784dcd92c46d0830c037f8f0");
+  const auto& background = inventory.capabilities(15);
+  EXPECT_TRUE(pangrova::capability::isGeneratedValuesBackgroundOverlay(background.ref()));
+  EXPECT_FALSE(pangrova::capability::isGeneratedValuesOverlay(background.ref()));
+  EXPECT_EQ(background.ref().semantic_version(), "1.0.0");
+  EXPECT_EQ(background.kind(), proto::CAPABILITY_KIND_MATERIALIZER);
+  ASSERT_EQ(background.supported_artifact_formats_size(), 1);
+  EXPECT_EQ(background.supported_artifact_formats(0).major_version(), 3);
+  EXPECT_EQ(toHex(background.ref().signature_sha256()),
+      "b4c7b1d67f0c378ccedd641db9ce162458ea65ce838bddd1b71e6501e042228a");
   pangrova::resource::ImmutableArtifactCache::instance().shutdown();
   pangrova::resource::ParsedArtifactCache::instance().shutdown();
 }
@@ -408,7 +417,7 @@ TEST_F(NativeCommandGetCapabilitiesTest, OmitsParsedArtifactRetrievalWhenCachesA
       inventory.capabilities().begin(), inventory.capabilities().end(),
       [](const proto::CapabilityDescriptor& descriptor) {
         return isParsedArtifactRetrieval(descriptor) ||
-            pangrova::capability::isGeneratedValuesOverlay(descriptor.ref());
+            pangrova::capability::isAnyGeneratedValuesOverlay(descriptor.ref());
       }));
 }
 
@@ -428,6 +437,11 @@ TEST_F(NativeCommandGetCapabilitiesTest,
       inventory.capabilities().begin(), inventory.capabilities().end(),
       [](const proto::CapabilityDescriptor& descriptor) {
         return pangrova::capability::isGeneratedValuesOverlay(descriptor.ref());
+      }));
+  EXPECT_TRUE(std::any_of(
+      inventory.capabilities().begin(), inventory.capabilities().end(),
+      [](const proto::CapabilityDescriptor& descriptor) {
+        return pangrova::capability::isGeneratedValuesBackgroundOverlay(descriptor.ref());
       }));
   EXPECT_TRUE(std::none_of(
       inventory.capabilities().begin(), inventory.capabilities().end(),

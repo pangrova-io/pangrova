@@ -3454,6 +3454,14 @@ file {
     field { name: "qualified_external_lance_read" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedExternalLanceRead" json_name: "qualifiedExternalLanceRead" }
     field { name: "qualified_managed_oss_parquet_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedManagedOssParquetRead" json_name: "qualifiedManagedOssParquetRead" }
     field { name: "qualified_generated_value_output" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedGeneratedValueOutput" json_name: "qualifiedGeneratedValueOutput" }
+    field { name: "qualified_generated_values_reads" number: 22 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedGeneratedValuesRead" json_name: "qualifiedGeneratedValuesReads" }
+  }
+  message_type {
+    name: "QualifiedGeneratedValuesRead"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "task_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "scope_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "exact_object_read_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "exactObjectReadBytes" }
   }
   message_type {
     name: "QualifiedManagedOssParquetRead"

@@ -336,11 +336,20 @@ message ObjectStoreExecutionBinding {
   // Worker-local only, from the independently enrolled original generated-value output role.
   // Never grants Native index, source data or ordinary write permissions.
   QualifiedGeneratedValueOutput qualified_generated_value_output = 21;
+  // Independently signed, Worker-local generated-value ordinary overlay reads only.
+  repeated QualifiedGeneratedValuesRead qualified_generated_values_reads = 22;
 }
 
 // Original managed Iceberg or append-only Paimon file admission. The data
 // scope and catalog encryption settings let Native independently verify
 // the source and the separately scoped index artifacts before any GET.
+message QualifiedGeneratedValuesRead {
+  string plan_node_id = 1;
+  bytes task_sha256 = 2;
+  bytes scope_sha256 = 3;
+  uint64 exact_object_read_bytes = 4;
+}
+
 message QualifiedManagedOssParquetRead {
   bytes task_sha256 = 1;
   bytes scope_sha256 = 2;

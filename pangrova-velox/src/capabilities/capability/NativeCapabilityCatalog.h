@@ -99,6 +99,8 @@ inline constexpr uint64_t kGeneratedValuesArtifactMaxRows = 1'000'000;
 inline constexpr std::string_view kGeneratedValuesOverlayId =
     "pangrova.generated-values.overlay";
 inline constexpr std::string_view kGeneratedValuesOverlayVersion = "3.0.0";
+inline constexpr std::string_view kGeneratedValuesBackgroundOverlayId = "pangrova.generated-values.background-overlay";
+inline constexpr std::string_view kGeneratedValuesBackgroundOverlayVersion = "1.0.0";
 inline constexpr std::string_view kTabularExportId =
     "pangrova.artifact.export.tabular";
 inline constexpr std::string_view kTabularExportVersion = "1.0.0";
@@ -211,6 +213,9 @@ std::string generatedValuesOverlaySignature();
 bool isGeneratedValuesOverlay(
     const pangrova::protocol::v2::CapabilityRef& capability);
 pangrova::protocol::v2::CapabilityDescriptor generatedValuesOverlayDescriptor();
+bool isGeneratedValuesBackgroundOverlay(const pangrova::protocol::v2::CapabilityRef& capability);
+bool isAnyGeneratedValuesOverlay(const pangrova::protocol::v2::CapabilityRef& capability);
+pangrova::protocol::v2::CapabilityDescriptor generatedValuesBackgroundOverlayDescriptor();
 
 std::string tabularExportSignature();
 std::string tabularExportFormatSignature();

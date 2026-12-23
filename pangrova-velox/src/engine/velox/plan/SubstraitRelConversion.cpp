@@ -270,7 +270,7 @@ VeloxPlanConverter::convertExtensionSingleRel(
           relation_output_schemas_.at(&ext_rel.input()));
     }
     if (envelope.has_table_function() &&
-        pangrova::capability::isGeneratedValuesOverlay(
+        pangrova::capability::isAnyGeneratedValuesOverlay(
             envelope.table_function().invocation().capability())) {
       return convertGeneratedValuesOverlay(
           envelope.table_function(), input, input_type);

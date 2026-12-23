@@ -155,6 +155,12 @@ constexpr char kGeneratedValuesOverlaySignature[] =
     "\xC4\x67\xEE\x72\x78\x4D\xCD\x92"
     "\xC4\x6D\x08\x30\xC0\x37\xF8\xF0";
 
+constexpr char kGeneratedValuesBackgroundOverlaySignature[] =
+    "\xB4\xC7\xB1\xD6\x7F\x0C\x37\x8C"
+    "\xCE\xDD\x64\x1D\xB9\xCE\x16\x24"
+    "\x58\xEA\x65\xCE\x83\x8B\xDD\xD1"
+    "\xB7\x1E\x65\x01\xE0\x42\x22\x8A";
+
 constexpr char kTabularExportSignature[] =
     "\x21\x4E\xFE\x8E\x4A\xAB\x98\xCD"
     "\x87\x51\x9A\x90\x1E\x84\x07\xF3"
@@ -944,6 +950,28 @@ pangrova::protocol::v2::CapabilityDescriptor generatedValuesOverlayDescriptor() 
   descriptor.mutable_limits()->set_max_output_bytes(2ULL * 1024 * 1024 * 1024);
   *descriptor.add_supported_artifact_formats() = generatedValuesArtifactFormat();
   *descriptor.add_supported_artifact_formats() = historicalGeneratedValuesArtifactFormat();
+  return descriptor;
+}
+
+bool isGeneratedValuesBackgroundOverlay(const pangrova::protocol::v2::CapabilityRef& capability) {
+  return matchesCapability(capability, kGeneratedValuesBackgroundOverlayId, kGeneratedValuesBackgroundOverlayVersion,
+      std::string(kGeneratedValuesBackgroundOverlaySignature, 32), kExactTopKRetrievalBuildId);
+}
+
+bool isAnyGeneratedValuesOverlay(const pangrova::protocol::v2::CapabilityRef& capability) {
+  return isGeneratedValuesOverlay(capability) || isGeneratedValuesBackgroundOverlay(capability);
+}
+
+pangrova::protocol::v2::CapabilityDescriptor generatedValuesBackgroundOverlayDescriptor() {
+  auto descriptor = generatedValuesOverlayDescriptor();
+  auto* ref = descriptor.mutable_ref();
+  ref->set_capability_id(kGeneratedValuesBackgroundOverlayId);
+  ref->set_semantic_version(kGeneratedValuesBackgroundOverlayVersion);
+  ref->set_signature_sha256(std::string(kGeneratedValuesBackgroundOverlaySignature, 32));
+  descriptor.clear_execution_modes();
+  descriptor.add_execution_modes(pangrova::protocol::v2::EXECUTION_MODE_BATCH);
+  descriptor.clear_supported_artifact_formats();
+  *descriptor.add_supported_artifact_formats() = generatedValuesArtifactFormat();
   return descriptor;
 }
 

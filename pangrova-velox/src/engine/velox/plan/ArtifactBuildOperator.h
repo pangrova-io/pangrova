@@ -52,6 +52,7 @@ struct ArtifactBuildTaskContext {
   std::shared_ptr<const resource::NativeMultipartJournalFactory> multipart_journals;
   std::string tenant_id;
   std::unordered_map<std::string, std::string> index_read_storage_by_node;
+  std::unordered_map<std::string, std::string> generated_read_storage_by_node;
   std::string generated_input_witness_root;
 };
 

@@ -196,6 +196,7 @@ struct TaskExecutorConfig {
   std::string artifact_output_storage_binding;
   // A read route is installed only after the current query's Worker admission.
   std::unordered_map<std::string, std::string> index_read_storage_by_node;
+  std::unordered_map<std::string, std::string> generated_read_storage_by_node;
   std::string training_read_storage_binding;
   // Populated only for the separately admitted single retained Blob producer.
   std::string retained_blob_read_storage_binding;

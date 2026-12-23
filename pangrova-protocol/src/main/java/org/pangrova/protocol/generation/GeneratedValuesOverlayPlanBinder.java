@@ -45,7 +45,9 @@ public final class GeneratedValuesOverlayPlanBinder {
             if (readOrdinal < 0 || table.size() != 3
                     || table.stream().anyMatch(String::isBlank) || targetColumn.isBlank()
                     || binding.getPlanNodeId().isBlank() || binding.getArtifactsCount() != 1
-                    || !binding.getCapability().equals(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())) {
+                    || (!binding.getCapability().equals(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef())
+                        && !binding.getCapability().equals(
+                                BuiltInCapabilityCatalog.generatedValuesBackgroundOverlayPlanRef()))) {
                 throw new IllegalArgumentException("Generated overlay requires an exact read and template");
             }
         }

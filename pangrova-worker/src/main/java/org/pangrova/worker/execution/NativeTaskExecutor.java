@@ -56,6 +56,17 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private volatile org.pangrova.worker.catalog.NativeIndexWriteQualification nativeIndexWrite;
     private volatile org.pangrova.worker.catalog.NativeGeneratedValueWriteQualification generatedValueWrite;
+    private volatile java.util.function.BiFunction<TaskRequest, TaskRequest, TaskRequest>
+            prepareGeneratedValuesRead;
+
+    /** Independent signed generated value reader; only trusted Worker startup can install it once. */
+    public synchronized void installGeneratedValuesRead(
+            org.pangrova.worker.catalog.NativeGeneratedValuesReadQualification qualification) {
+        if (prepareGeneratedValuesRead != null) {
+            throw new IllegalStateException("Generated values reader already installed");
+        }
+        prepareGeneratedValuesRead = java.util.Objects.requireNonNull(qualification)::appendTo;
+    }
 
     /** Installs the separately signed generated value storage writer, never an index role. */
     @org.pangrova.common.api.annotation.Internal
@@ -321,6 +332,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     }
 
     private TaskRequest prepareLocalStorage(ValidatedTaskSubmission admission) {
+        var original = admission.submission().taskRequest();
+        if (!org.pangrova.worker.catalog.NativeGeneratedValuesReadQualification.containsGeneratedRead(original)) {
+            return prepareOriginalLocalStorage(admission);
+        }
+        var prepare = java.util.Optional.ofNullable(prepareGeneratedValuesRead).orElseThrow(() ->
+                new IllegalStateException("No independently qualified generated values reader"));
+        return prepare.apply(original, prepareOriginalLocalStorage(admission));
+    }
+
+    private TaskRequest prepareOriginalLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.source.ExactSourceReadContract::isManagedOssParquetRead)) {

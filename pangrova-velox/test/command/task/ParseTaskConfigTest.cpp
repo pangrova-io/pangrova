@@ -3452,6 +3452,60 @@ TEST(ParseTaskConfigTest,
           .at("generated-values-overlay-1")
           .capability()));
 
+  auto background = build;
+  auto* background_read = background.add_operator_bindings();
+  *background_read = *overlay_binding;
+  background_read->mutable_execution_policy()->set_idempotency_key("job-9:page-9:generated-overlay");
+  auto* background_artifact = background_read->mutable_artifacts(0);
+  for (auto& object : *background_artifact->mutable_split_objects()) {
+    object.set_opaque_uri("file:///tmp/generated/" + object.object_id());
+  }
+  signArtifact(background_artifact);
+  background.mutable_resource_grant()->set_fill_keys(10);
+  background.mutable_resource_grant()->set_object_store_read_bytes(128 * 1024 * 1024);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(background)), std::runtime_error);
+  *background_read->mutable_capability() = pangrova::capability::generatedValuesBackgroundOverlayDescriptor().ref();
+  EXPECT_NO_THROW(parseTaskConfig(serializeRaw(background)));
+
+  auto remote_read = overlay;
+  auto* read_binding = remote_read.mutable_operator_bindings(0);
+  auto* read_artifact = read_binding->mutable_artifacts(0);
+  read_artifact->set_artifact_id("generated-values-" + std::string(64, '2'));
+  read_artifact->set_generation(std::string(64, '1'));
+  const auto read_root = "s3://bucket/generated/v2/tenants/" +
+      toHex(sha256(remote_read.security().tenant_id())).substr(0, 32) + "/artifacts/" +
+      read_artifact->artifact_id() + "/generation-" + read_artifact->generation();
+  auto& read_authority = *read_artifact->mutable_original_generated_values_storage();
+  addNativeIndexRoute(remote_read, read_authority, read_root);
+  auto* read_route = remote_read.mutable_worker_local_storage_bindings(remote_read.worker_local_storage_bindings_size() - 1);
+  read_route->set_warehouse_uri("s3://bucket/generated");
+  uint64_t read_bytes = 0;
+  for (auto& object : *read_artifact->mutable_split_objects()) {
+    const std::string key = read_root + "/attempt-" + std::string(64, '3') + "/" +
+        object.object_role() + "-" + toHex(object.checksum().digest()) + ".bin";
+    object.set_opaque_uri(key);
+    object.set_s3_version_id("original-generated-version");
+    auto* exact = object.mutable_exact_revision();
+    exact->set_provider(proto::ExactObjectRevisionRef::PROVIDER_S3);
+    exact->set_scope_sha256(read_authority.exact_revision_scope_sha256());
+    exact->set_version_id(object.s3_version_id());
+    exact->set_object_key(key.substr(std::string("s3://bucket/").size()));
+    exact->set_size_bytes(object.size_bytes());
+    read_bytes += object.size_bytes();
+  }
+  signArtifact(read_artifact);
+  read_binding->mutable_resources()->set_object_store_read_bytes(read_bytes);
+  remote_read.mutable_resource_grant()->set_object_store_read_bytes(read_bytes);
+  EXPECT_THROW(taskConfigFromRequest(remote_read, kIndexAdmissionDigest), std::exception);
+  auto* read_marker = read_route->add_qualified_generated_values_reads();
+  read_marker->set_plan_node_id(read_binding->plan_node_id());
+  read_marker->set_task_sha256(kIndexAdmissionDigest);
+  read_marker->set_scope_sha256(read_authority.exact_revision_scope_sha256());
+  read_marker->set_exact_object_read_bytes(read_bytes);
+  EXPECT_NO_THROW(taskConfigFromRequest(remote_read, kIndexAdmissionDigest));
+  read_marker->set_exact_object_read_bytes(read_bytes + 1);
+  EXPECT_THROW(taskConfigFromRequest(remote_read, kIndexAdmissionDigest), std::exception);
+
   auto snapshot_mismatch = overlay;
   auto* artifact = snapshot_mismatch.mutable_operator_bindings(0)
                        ->mutable_artifacts(0);

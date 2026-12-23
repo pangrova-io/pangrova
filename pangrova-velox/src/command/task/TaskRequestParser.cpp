@@ -954,7 +954,7 @@ void requireExternalPaimonRead(const proto::TaskRequest& request, std::string_vi
       local.has_qualified_lance_scalar_read() || local.has_qualified_lance_official_index_read() ||
       local.has_qualified_lance_realtime_history_read() || local.has_qualified_lance_oss_selected_read() ||
       local.has_qualified_iceberg_equality_read() || local.has_qualified_paimon_oss_logical_read() ||
-      local.has_qualified_generated_value_output() || local.has_qualified_native_index_output() || local.qualified_native_index_reads_size() != 0 ||
+      local.qualified_generated_values_reads_size() != 0 || local.has_qualified_generated_value_output() || local.has_qualified_native_index_output() || local.qualified_native_index_reads_size() != 0 ||
       local.has_qualified_lance_retained_blob_result() || !marker.GetReflection()->GetUnknownFields(marker).empty() ||
       !constantTimeEqual(marker.task_sha256(), std::string(originalDigest))) {
     throw std::invalid_argument("External Paimon Worker role is missing or not bound to this original task");
@@ -1914,12 +1914,12 @@ bool isSupportedNativeCapability(
       pangrova::capability::isAiTextGeneration(capability) ||
       pangrova::capability::isAiMultimodalGeneration(capability) ||
       pangrova::capability::isAiEmbedding(capability) ||
-      pangrova::capability::isGeneratedValuesOverlay(capability);
+      pangrova::capability::isAnyGeneratedValuesOverlay(capability);
 }
 
 void validateArtifact(
     const proto::ArtifactBinding& artifact,
-    const proto::TaskRequest& request) {
+    const proto::TaskRequest& request, bool generated_overlay) {
   validateArtifactProvenance(artifact);
   if (artifact.artifact_id().empty() || artifact.artifact_type().empty() ||
       artifact.generation().empty() || artifact.source_id().empty() ||
@@ -1999,6 +1999,7 @@ void validateArtifact(
   }
   std::unordered_set<std::string> split_sources;
   for (const auto& split : request.splits()) {
+    if (generated_overlay && split.source_id() != artifact.source_id()) continue;
     if (split.source_id() != artifact.source_id() ||
         split.source_snapshot() != artifact.source_snapshot()) {
       throw std::runtime_error(
@@ -2006,7 +2007,7 @@ void validateArtifact(
     }
     split_sources.emplace(split.data_object_id());
   }
-  if (isArtifactTask(request.task_kind())) {
+  if (isArtifactTask(request.task_kind()) && !generated_overlay) {
     if (!split_sources.empty() || !artifact_sources.empty() || work_units.empty()) {
       throw std::runtime_error(
           "Artifact reduction input must contain only work-unit objects");
@@ -2224,7 +2225,7 @@ std::string requireNativeIndexRead(const proto::TaskRequest& request, const prot
   if (local.has_s3() != (provider == proto::ExactObjectRevisionRef::PROVIDER_S3) ||
       local.has_oss() != (provider == proto::ExactObjectRevisionRef::PROVIDER_OSS) ||
       (!local.has_s3() && !local.has_oss()) || local.has_ordinary_oss_write_policy() ||
-      local.has_qualified_generated_value_output() || local.has_qualified_native_index_output() || local.has_qualified_lance_oss_blob_read() ||
+      local.qualified_generated_values_reads_size() != 0 || local.has_qualified_generated_value_output() || local.has_qualified_native_index_output() || local.has_qualified_lance_oss_blob_read() ||
       local.has_qualified_lance_oss_blob_write() || local.has_qualified_lance_oss_selected_read() ||
       local.has_qualified_lance_scalar_read() || local.has_qualified_lance_official_index_read() ||
       local.has_qualified_lance_realtime_history_read() || local.has_qualified_paimon_oss_logical_read() ||
@@ -2244,6 +2245,100 @@ std::string requireNativeIndexRead(const proto::TaskRequest& request, const prot
   }
   if (!admitted) {
     throw std::invalid_argument("Published index read has no independently admitted Worker-local owner");
+  }
+  return local.SerializeAsString();
+}
+
+std::string requireGeneratedValuesRead(const proto::TaskRequest& request, const proto::OperatorBinding& binding,
+    const proto::ArtifactBinding& artifact, std::string_view originalAdmissionDigest) {
+  const auto& authority = artifact.original_generated_values_storage();
+  const auto budget = binding.resources().object_store_read_bytes();
+  const auto kind = request.task_kind();
+  if ((kind != proto::TASK_KIND_READ && kind != proto::TASK_KIND_SHUFFLE_READ &&
+       kind != proto::TASK_KIND_SHUFFLE_WRITE && kind != proto::TASK_KIND_BACKGROUND_BUILD &&
+       kind != proto::TASK_KIND_BACKGROUND_EXPORT) || request.execution_options().has_write() ||
+      binding.has_model() || binding.has_output_artifact() || binding.artifacts_size() != 1 ||
+      binding.resources().object_store_write_bytes() != 0 || budget == 0 ||
+      budget > request.resource_grant().object_store_read_bytes() || artifact.has_original_index_storage() ||
+      artifact.artifact_type() != "GENERATED_COLUMN_VALUES" || artifact.format().SerializeAsString() !=
+          pangrova::capability::generatedValuesArtifactFormat().SerializeAsString() ||
+      artifact.row_locator().SerializeAsString() != pangrova::capability::physicalRowLocatorContract().SerializeAsString() ||
+      !pangrova::capability::isAnyGeneratedValuesOverlay(binding.capability()) || originalAdmissionDigest.size() != 32 ||
+      std::any_of(request.splits().begin(), request.splits().end(), [&](const auto& split) {
+        return split.has_catalog() && split.catalog().SerializeAsString() == authority.catalog().SerializeAsString();
+      })) {
+    throw std::invalid_argument("Generated values read requires its independent ordinary overlay scope");
+  }
+  const auto provider = pangrova::resource::qualifiedArtifactProvider(authority);
+  const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+      authority.catalog(), request.security().tenant_id(), authority.root_uri());
+  auto unqualified = local;
+  unqualified.clear_qualified_generated_values_reads();
+  proto::ObjectStoreExecutionBinding plain;
+  *plain.mutable_catalog() = local.catalog();
+  plain.set_warehouse_uri(local.warehouse_uri());
+  plain.set_tenant_id(local.tenant_id());
+  if (local.has_s3()) *plain.mutable_s3() = local.s3();
+  if (local.has_oss()) *plain.mutable_oss() = local.oss();
+  if ((provider != proto::ExactObjectRevisionRef::PROVIDER_S3 && provider != proto::ExactObjectRevisionRef::PROVIDER_OSS) ||
+      local.has_s3() != (provider == proto::ExactObjectRevisionRef::PROVIDER_S3) ||
+      local.has_oss() != (provider == proto::ExactObjectRevisionRef::PROVIDER_OSS) ||
+      plain.SerializeAsString() != unqualified.SerializeAsString()) {
+    throw std::invalid_argument("Generated values read cannot borrow an unrelated Worker-local role");
+  }
+  const proto::QualifiedGeneratedValuesRead* marker = nullptr;
+  for (const auto& candidate : local.qualified_generated_values_reads()) {
+    if (candidate.plan_node_id() != binding.plan_node_id()) continue;
+    if (marker || !candidate.GetReflection()->GetUnknownFields(candidate).empty() ||
+        !constantTimeEqual(candidate.task_sha256(), std::string(originalAdmissionDigest)) ||
+        !constantTimeEqual(candidate.scope_sha256(), authority.exact_revision_scope_sha256()) ||
+        candidate.exact_object_read_bytes() != budget) {
+      throw std::invalid_argument("Generated values read marker differs from its original task and scope");
+    }
+    marker = &candidate;
+  }
+  if (!marker) throw std::invalid_argument("Generated values read needs its independently admitted Worker role");
+  std::unordered_map<std::string, std::pair<const proto::ArtifactObject*, const proto::ArtifactObject*>> pairs;
+  uint64_t total_bytes = 0;
+  for (const auto& object : artifact.split_objects()) {
+    if (!object.has_exact_revision()) {
+      throw std::invalid_argument("Generated values read lacks its original typed revision");
+    }
+    pangrova::resource::requireQualifiedArtifactRevision(authority, object);
+    const auto prefix = authority.root_uri() + "/attempt-";
+    const auto suffix = "/" + object.object_role() + "-" + hex(object.checksum().digest()) + ".bin";
+    const auto& uri = object.opaque_uri();
+    if (!uri.starts_with(prefix) || !uri.ends_with(suffix) ||
+        uri.size() != prefix.size() + 64 + suffix.size() ||
+        uri.substr(prefix.size(), 64).find_first_not_of("0123456789abcdef") != std::string::npos ||
+        object.scope() != proto::ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT || object.source_object_id().empty() ||
+        object.row_count() == 0 || object.size_bytes() == 0 || object.size_bytes() > budget - total_bytes ||
+        !object.encryption_key_ref().empty() || object.size_bytes() > (64ULL << 20)) {
+      throw std::invalid_argument("Generated values read differs from its exact member extent");
+    }
+    total_bytes += object.size_bytes();
+    auto& pair = pairs[object.source_object_id()];
+    auto*& member = object.ordinal() == 0 ? pair.first : pair.second;
+    if (member || !((object.ordinal() == 0 && object.object_role() == "GENERATED_VALUES") ||
+                    (object.ordinal() == 1 && object.object_role() == "ROW_LOCATORS"))) {
+      throw std::invalid_argument("Generated values read must use its original physical pair");
+    }
+    member = &object;
+  }
+  uint64_t total_rows = 0;
+  for (const auto& [source, pair] : pairs) {
+    (void)source;
+    if (!pair.first || !pair.second || pair.first->row_count() != pair.second->row_count() ||
+        pair.first->opaque_uri().substr(0, pair.first->opaque_uri().rfind('/')) !=
+            pair.second->opaque_uri().substr(0, pair.second->opaque_uri().rfind('/')) ||
+        pair.first->row_count() > binding.resources().fill_keys() - total_rows) {
+      throw std::invalid_argument("Generated read source pair differs from its original attempt and rows");
+    }
+    total_rows += pair.first->row_count();
+  }
+  if (total_rows == 0 || total_rows != binding.resources().fill_keys() ||
+      total_rows > request.resource_grant().fill_keys() || total_bytes != budget) {
+    throw std::invalid_argument("Generated values read differs from its exact original per-task extent");
   }
   return local.SerializeAsString();
 }
@@ -2269,7 +2364,7 @@ std::string requireNativeIndexOutput(
   const bool oss = !authority.require_s3_version() &&
       authority.exact_revision_provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS;
   if ((!s3 && !oss) || local.has_s3() != s3 || local.has_oss() != oss || !local.has_qualified_native_index_output() ||
-      local.has_qualified_generated_value_output() || !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+      local.qualified_generated_values_reads_size() != 0 || local.has_qualified_generated_value_output() || !marker.GetReflection()->GetUnknownFields(marker).empty() ||
       local.has_ordinary_oss_write_policy() || local.has_qualified_lance_oss_blob_read() ||
       local.has_qualified_lance_oss_blob_write() || local.has_qualified_lance_oss_selected_read() ||
       local.has_qualified_lance_scalar_read() || local.has_qualified_lance_official_index_read() ||
@@ -2335,7 +2430,7 @@ std::string requireGeneratedValueOutput(const proto::TaskRequest& request, const
        provider != proto::ExactObjectRevisionRef::PROVIDER_OSS) ||
       local.has_s3() != (provider == proto::ExactObjectRevisionRef::PROVIDER_S3) ||
       local.has_oss() != (provider == proto::ExactObjectRevisionRef::PROVIDER_OSS) ||
-      !local.has_qualified_generated_value_output() || !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+      !local.qualified_generated_values_reads_size() != 0 || local.has_qualified_generated_value_output() || !marker.GetReflection()->GetUnknownFields(marker).empty() ||
       plain.SerializeAsString() != unqualified.SerializeAsString() ||
       !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
       !constantTimeEqual(marker.scope_sha256(), authority.exact_revision_scope_sha256()) ||
@@ -2442,7 +2537,7 @@ void validateOperatorBindings(
       }
     }
     const bool exact_materializer =
-        pangrova::capability::isGeneratedValuesOverlay(binding.capability());
+        pangrova::capability::isAnyGeneratedValuesOverlay(binding.capability());
     const bool workload_policy_valid = background_artifact
         ? !policy.has_approximation() && !policy.idempotency_key().empty()
         : ai_invocation
@@ -2502,9 +2597,33 @@ void validateOperatorBindings(
     add_bounded(requested_object_store_write_bytes,
                 resources.object_store_write_bytes(), "object_store_write_bytes");
     for (const auto& artifact : binding.artifacts()) {
-      validateArtifact(artifact, request);
-      if (artifact.has_original_generated_values_storage()) {
-        throw std::invalid_argument("Versioned generated values require independent exact remote read qualification");
+      const bool generated_overlay = artifact.artifact_type() == "GENERATED_COLUMN_VALUES" &&
+          pangrova::capability::isAnyGeneratedValuesOverlay(binding.capability());
+      if (generated_overlay && isArtifactTask(request.task_kind()) &&
+          !pangrova::capability::isGeneratedValuesBackgroundOverlay(binding.capability())) {
+        throw std::runtime_error("Background generated overlay requires its independently advertised capability");
+      }
+      if (generated_overlay && pangrova::capability::isGeneratedValuesBackgroundOverlay(binding.capability())) {
+        if (artifact.format().SerializeAsString() !=
+            pangrova::capability::generatedValuesArtifactFormat().SerializeAsString()) {
+          throw std::runtime_error("Background generated overlay requires the current v3 publication");
+        }
+        if (!artifact.has_original_generated_values_storage()) {
+          for (const auto& object : artifact.split_objects()) {
+            const auto& uri = object.opaque_uri();
+            if (uri.starts_with("file:")) {
+              (void)pangrova::split::decodeLocalFileUri(uri);
+            } else if (!uri.starts_with("/") || uri.starts_with("//")) {
+              throw std::runtime_error("Background generated overlay cannot read legacy unversioned remote objects");
+            }
+          }
+        }
+      }
+      validateArtifact(artifact, request, generated_overlay);
+      if (artifact.has_original_generated_values_storage() &&
+          !config.generated_read_storage_by_node.emplace(binding.plan_node_id(),
+              requireGeneratedValuesRead(request, binding, artifact, originalAdmissionDigest)).second) {
+        throw std::invalid_argument("Published generated read has duplicate Worker routes");
       }
       if (artifact.has_original_index_storage() &&
           !config.index_read_storage_by_node.emplace(binding.plan_node_id(),
@@ -2571,6 +2690,13 @@ void validateOperatorBindings(
   }
   if (read_roles != config.index_read_storage_by_node.size()) {
     throw std::invalid_argument("Native index read requires matching Worker-local qualifications");
+  }
+  size_t generated_read_roles = 0;
+  for (const auto& storage : request.worker_local_storage_bindings()) {
+    generated_read_roles += static_cast<size_t>(storage.qualified_generated_values_reads_size());
+  }
+  if (generated_read_roles != config.generated_read_storage_by_node.size()) {
+    throw std::invalid_argument("Generated value read requires matching independent Worker qualification");
   }
   const auto generated_roles = std::count_if(request.worker_local_storage_bindings().begin(),
       request.worker_local_storage_bindings().end(), [](const auto& storage) {
