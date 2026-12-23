@@ -201,6 +201,7 @@ public final class CanonicalTaskRequests {
         if (request.hasLanceOssTensorSnapshot()) {
             LanceOssSelectedPartitionContract.requireTensorStage(request);
         }
+        org.pangrova.protocol.substrait.TemporalResourceAdmission.requireTask(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
         if (request.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)) {

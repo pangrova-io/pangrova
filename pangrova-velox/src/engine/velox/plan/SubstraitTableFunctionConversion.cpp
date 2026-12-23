@@ -19,9 +19,17 @@ VeloxPlanConverter::convertExtensionMultiRel(
     const substrait::ExtensionMultiRel& relation,
     const std::vector<split::SplitConfig>& splits) {
   protocol::v2::RelationDetailEnvelope envelope;
-  if (!relation.detail().UnpackTo(&envelope) || envelope.schema_version() != 1 ||
+  if (!relation.detail().UnpackTo(&envelope) || (envelope.schema_version() != 1 && envelope.schema_version() != 2) ||
       !envelope.has_temporal_match() || relation.inputs_size() != 2 || relation.common().has_emit()) {
     throw std::runtime_error("Unsupported multi-input Native extension relation");
+  }
+  if (envelope.schema_version() == 2) {
+    if (temporal_v2_consumed_ || !temporal_task_resources_) {
+      throw std::invalid_argument("ASOF V2 must be bound by its original Native task, not an ungranted converter");
+    }
+    temporal_task_resources_->require(envelope.temporal_match().max_input_rows(),
+        envelope.temporal_match().max_input_bytes());
+    temporal_v2_consumed_ = true;
   }
   // The canonical shape visitor has checked this typed relation and its input
   // ordinals before conversion. Preserve both sides' exact physical values.

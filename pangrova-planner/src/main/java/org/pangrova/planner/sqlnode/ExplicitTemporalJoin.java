@@ -35,5 +35,6 @@ public final class ExplicitTemporalJoin extends SqlAsofJoin {
         return name.parts().get(1);
     }
 
-    public record Arguments(String sequence, String observationId, long toleranceNs, boolean nearest) {}
+    public record Arguments(String sequence, String observationId, long toleranceNs, boolean nearest,
+            java.util.Optional<org.pangrova.parser.api.ast.JoinClause.TemporalInputBudget> resourceBudget) {}
 }

@@ -231,7 +231,7 @@ public final class AstToSqlNodeConverter {
             var arguments = new ExplicitTemporalJoin.Arguments(
                     ExplicitTemporalJoin.observationColumn(temporal.observationSequence(), alias),
                     ExplicitTemporalJoin.observationColumn(temporal.observationId(), alias),
-                    temporal.toleranceNs(), temporal.nearest());
+                    temporal.toleranceNs(), temporal.nearest(), temporal.resourceBudget());
             return new ExplicitTemporalJoin(POS, left, right, condition, convertExpression(temporal.matchTime()),
                     join.joinType() == SqlJoinType.LEFT, arguments);
         }

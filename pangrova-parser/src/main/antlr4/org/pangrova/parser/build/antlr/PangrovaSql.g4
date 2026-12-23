@@ -250,7 +250,7 @@ joinTail
     | LEFT? ASOF JOIN tableRef MATCH_CONDITION LPAREN matchTime=expression RPAREN
       ON groupKeys=expression TOLERANCE_NS tolerance=INTEGER_LITERAL
       TIE_BREAK BY LPAREN tieSequence=qualifiedName COMMA tieId=qualifiedName RPAREN
-      (MODE NEAREST)?                                                                 #temporalJoinTail
+      (MODE NEAREST)? (RESOURCE_BUDGET LPAREN budgetRows=INTEGER_LITERAL COMMA budgetBytes=INTEGER_LITERAL RPAREN)? #temporalJoinTail
     ;
 
 joinCondition
@@ -1351,6 +1351,7 @@ JOIN        : J O I N;
 ASOF        : A S O F;
 MATCH_CONDITION : M A T C H '_' C O N D I T I O N;
 TOLERANCE_NS : T O L E R A N C E '_' N S;
+RESOURCE_BUDGET : R E S O U R C E '_' B U D G E T;
 TIE_BREAK   : T I E '_' B R E A K;
 NEAREST     : N E A R E S T;
 INNER       : I N N E R;

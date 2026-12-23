@@ -73,9 +73,13 @@ public final class TemporalMatchPlanning {
         var right = original.getRight().getRowType();
         int sequence = requireColumn(right, contract.sequence());
         int observation = requireColumn(right, contract.observationId());
-        var hint = RelHint.builder(ExplicitTemporalJoin.PLANNER_HINT)
-                .hintOptions(List.of(Integer.toString(sequence), Integer.toString(observation),
-                        Long.toString(contract.toleranceNs()), Boolean.toString(contract.nearest()))).build();
+        var options = new ArrayList<>(List.of(Integer.toString(sequence), Integer.toString(observation),
+                Long.toString(contract.toleranceNs()), Boolean.toString(contract.nearest())));
+        contract.resourceBudget().ifPresent(budget -> {
+            options.add(Long.toString(budget.rows()));
+            options.add(Long.toString(budget.bytes()));
+        });
+        var hint = RelHint.builder(ExplicitTemporalJoin.PLANNER_HINT).hintOptions(options).build();
         var hints = new ArrayList<>(original.getHints());
         hints.add(hint);
         return replace(root, original, original.withHints(hints));

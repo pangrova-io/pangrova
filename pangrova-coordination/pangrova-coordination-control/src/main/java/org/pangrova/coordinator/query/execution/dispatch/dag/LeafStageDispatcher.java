@@ -141,6 +141,13 @@ final class LeafStageDispatcher {
 
     java.util.function.Supplier<List<DAGDispatchEngine.PartitionDispatch>> prepareLeafDispatch(
             LeafDispatch input, DurablePartitionRequest.StageRequestPlan durablePlan, boolean allowCapacityDeferral) {
+        var temporal = org.pangrova.protocol.substrait.TemporalResourceAdmission.sections(
+                parseTemporalPlan(input.boundPlan().planBytes()));
+        if (!temporal.isEmpty()) {
+            var edge = input.dag().findDownstreamEdge(input.plan().stageId());
+            org.pangrova.protocol.substrait.TemporalResourceAdmission.requirePublication(
+                    remoteShuffle, localShuffle, edge != null && edge.requireComplete());
+        }
         if (input.planEpoch() <= 0) {
             throw new IllegalArgumentException("planEpoch must be positive");
         }
@@ -155,6 +162,14 @@ final class LeafStageDispatcher {
         }
         PreparedDispatch prepared = prepareDispatch(input);
         return () -> dispatchPrepared(input, prepared, allowCapacityDeferral);
+    }
+
+    private static io.substrait.proto.Plan parseTemporalPlan(byte[] bytes) {
+        try {
+            return org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(bytes);
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed canonical stage plan", malformed);
+        }
     }
 
     private List<DAGDispatchEngine.PartitionDispatch> dispatchPrepared(

@@ -29,9 +29,21 @@ public record JoinClause(
 
     /** Explicit temporal arguments; the ON expression still owns partition equality. */
     public record TemporalMatch(Expression matchTime, Identifier observationSequence, Identifier observationId,
-            long toleranceNs, boolean nearest) {
+            long toleranceNs, boolean nearest, Optional<TemporalInputBudget> resourceBudget) {
+        public TemporalMatch(Expression matchTime, Identifier observationSequence, Identifier observationId,
+                long toleranceNs, boolean nearest) {
+            this(matchTime, observationSequence, observationId, toleranceNs, nearest, Optional.empty());
+        }
         public TemporalMatch {
+            resourceBudget = java.util.Objects.requireNonNull(resourceBudget);
             if (toleranceNs < 0) throw new IllegalArgumentException("ASOF tolerance must be nonnegative");
+        }
+    }
+
+    /** Explicit V2 scanned input limits, independent of subsequently admitted task resources. */
+    public record TemporalInputBudget(long rows, long bytes) {
+        public TemporalInputBudget {
+            if (rows <= 0 || bytes <= 0) throw new IllegalArgumentException("ASOF resource budget must be positive");
         }
     }
 

@@ -87,6 +87,21 @@ public final class SubstraitRelationLayout {
         return new LayoutTree(layouts);
     }
 
+    /** Read-only structural traversal without evaluating expression or result schemas. */
+    public static List<Rel> relations(Rel root) {
+        var seen = java.util.Collections.newSetFromMap(new IdentityHashMap<Rel, Boolean>());
+        var pending = new java.util.ArrayDeque<Rel>();
+        var result = new ArrayList<Rel>();
+        pending.push(Objects.requireNonNull(root, "root"));
+        while (!pending.isEmpty()) {
+            var current = pending.pop();
+            if (!seen.add(current) || current.getAllFields().isEmpty()) continue;
+            result.add(current);
+            children(payload(current)).forEach(pending::push);
+        }
+        return List.copyOf(result);
+    }
+
     /**
      * Replaces exact indexed relation instances without modifying other canonical fields.
      * @param root canonical fragment root

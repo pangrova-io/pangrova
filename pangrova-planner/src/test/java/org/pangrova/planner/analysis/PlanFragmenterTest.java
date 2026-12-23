@@ -81,11 +81,12 @@ class PlanFragmenterTest {
                         .add("obs_id", SqlTypeName.BIGINT).build();
             }
         });
-        var plan = new PangrovaPlanner(schema).plan("""
+        String asofSql = """
                 SELECT r.event_ns, o.obs_id FROM frames r LEFT ASOF JOIN observations o
                 MATCH_CONDITION (r.event_ns >= o.event_ns) ON o.capture = r.capture AND r.episode = o.episode
                 TOLERANCE_NS 5 TIE_BREAK BY (o.seq, o.obs_id) MODE NEAREST
-                """).plan();
+                """;
+        var plan = new PangrovaPlanner(schema).plan(asofSql).plan();
         var fragmented = PlanFragmenter.fragment(plan, 1);
         var transfers = fragmented.transfers();
         assertThat(transfers).hasSize(2).allSatisfy(transfer ->
@@ -119,6 +120,20 @@ class PlanFragmenterTest {
                     assertThat(terminal.upstreamStageId()).isEqualTo(partitionOwner);
                     assertThat(terminal.partitionCount()).isOne();
                 });
+        // V2 must force one existing publication boundary even for a singleton
+        // temporal stage. The parallel case still has both original compatible groups.
+        var v2 = new PangrovaPlanner(schema).plan(asofSql + " RESOURCE_BUDGET (70000, 83886080)").plan();
+        var serialV2 = PlanFragmenter.fragment(v2, 1);
+        assertThat(serialV2.transfers()).hasSize(3).allSatisfy(transfer -> {
+            assertThat(transfer.shuffleType()).isEqualTo(ShuffleType.SINGLETON);
+            assertThat(transfer.requireComplete()).isTrue();
+        });
+        var distributedV2 = PlanFragmenter.fragment(v2, 8);
+        assertThat(distributedV2.transfers()).hasSize(3);
+        assertThat(distributedV2.transfers().stream().filter(transfer -> transfer.shuffleType() == ShuffleType.HASH))
+                .hasSize(2).allSatisfy(transfer -> assertThat(transfer.requireComplete()).isTrue());
+        assertThat(distributedV2.transfers().stream().filter(transfer -> transfer.shuffleType() == ShuffleType.SINGLETON))
+                .singleElement().satisfies(transfer -> assertThat(transfer.requireComplete()).isTrue());
     }
 
     @Test

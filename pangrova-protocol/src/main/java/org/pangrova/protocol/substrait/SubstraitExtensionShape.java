@@ -23,7 +23,10 @@ final class SubstraitExtensionShape {
         } catch (InvalidProtocolBufferException e) {
             throw new IllegalArgumentException("Relation requires the canonical typed detail envelope", e);
         }
-        if (envelope.getSchemaVersion() != 1) throw new IllegalArgumentException("Unknown relation envelope version");
+        boolean temporalV2 = envelope.getSchemaVersion() == 2 && envelope.hasTemporalMatch();
+        if (envelope.getSchemaVersion() != 1 && !temporalV2) {
+            throw new IllegalArgumentException("Unknown relation envelope version");
+        }
         NamedStruct schema = switch (envelope.getDetailCase()) {
             case RETRIEVAL_SOURCE -> envelope.getRetrievalSource().getOutputContract().getSchema();
             case RETRIEVAL_MERGE -> envelope.getRetrievalMerge().getOutputContract().getSchema();
@@ -41,7 +44,8 @@ final class SubstraitExtensionShape {
                 // and private Dataset lease independently qualify the route.
                 yield TrainingReadContract.validateQualifiedCandidate(envelope.getTrainingRead());
             }
-            case TEMPORAL_MATCH -> TemporalMatchContract.describe(relation, inputs, envelope.getTemporalMatch());
+            case TEMPORAL_MATCH -> TemporalMatchContract.describe(
+                    relation, inputs, envelope.getTemporalMatch(), temporalV2);
             case ARTIFACT_BUILD -> SubstraitRelationShapes.concatenate(List.of());
             case ENFORCE_SINGLE_ROW -> enforceSingleRow(
                     relation, inputs, envelope.getEnforceSingleRow().getInputOrdinal());

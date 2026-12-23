@@ -39,6 +39,23 @@ class TemporalMatchSqlProtocolTest {
     }
 
     @Test
+    void explicitResourceBudgetKeepsV1AndV2DistinctInAuthorizedWirePlan() throws Exception {
+        var compiler = new SqlCompiler();
+        var ordinary = Plan.parseFrom(compiler.compile(QUERY));
+        var v2 = Plan.parseFrom(compiler.compile(QUERY + " RESOURCE_BUDGET (70000, 83886080)"));
+        assertThat(org.pangrova.protocol.substrait.TemporalResourceAdmission.sections(ordinary)).isEmpty();
+        assertThat(org.pangrova.protocol.substrait.TemporalResourceAdmission.sections(v2)).singleElement()
+                .satisfies(detail -> {
+                    assertThat(detail.getMaxInputRows()).isEqualTo(70_000);
+                    assertThat(detail.getMaxInputBytes()).isEqualTo(80L << 20);
+                });
+        assertThatThrownBy(() -> compiler.compile(QUERY + " RESOURCE_BUDGET (0, 1)"))
+                .hasMessageContaining("resource budget");
+        assertThatThrownBy(() -> compiler.compile(QUERY + " RESOURCE_BUDGET (9223372036854775808, 1)"))
+                .hasMessageContaining("BIGINT");
+    }
+
+    @Test
     void wrongMatchDirectionAndCrossInputTieIdsFailClosed() {
         var compiler = new SqlCompiler();
         assertThatThrownBy(() -> compiler.compile(QUERY.replace(">= o.obs_ns", "<= o.obs_ns")))

@@ -339,7 +339,14 @@ final class PlanFragmenter {
                 }
             }
             if (node instanceof LogicalAsofJoin join) {
-                return materializeTemporalInputs(join);
+                var temporal = materializeTemporalInputs(join);
+                boolean v2 = join.getHints().stream().anyMatch(hint -> hint.hintName.equals(
+                        org.pangrova.planner.sqlnode.ExplicitTemporalJoin.PLANNER_HINT)
+                        && hint.listOptions.size() == 6);
+                // A V2 relation never publishes a direct result from a match task, even if
+                // the partition count is one. The existing external Shuffle generation
+                // seals every successful producer before its downstream may run.
+                return v2 ? enforceDistribution(temporal, PangrovaDistribution.SINGLETON) : temporal;
             }
             if (!supportsBroadcastExchange && node instanceof PangrovaBroadcastJoin join) {
                 var build = exchangeBoundary(join.getRight());

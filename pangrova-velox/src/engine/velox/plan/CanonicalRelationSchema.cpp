@@ -113,7 +113,7 @@ NamedStruct set(const substrait::SetRel& relation, const std::vector<NamedStruct
 }
 
 NamedStruct temporalMatch(const substrait::Rel& relation, const std::vector<NamedStruct>& inputs,
-    const protocol::v2::TemporalMatchDetail& match) {
+    const protocol::v2::TemporalMatchDetail& match, bool v2) {
   if (!relation.has_extension_multi() || inputs.size() != 2 || relation.extension_multi().common().has_emit()) {
     throw std::invalid_argument("Temporal match requires exactly two direct inputs");
   }
@@ -122,8 +122,10 @@ NamedStruct temporalMatch(const substrait::Rel& relation, const std::vector<Name
       !match.has_reference_time_ordinal() || !match.has_observation_time_ordinal() ||
       !match.has_observation_sequence_ordinal() || !match.has_observation_id_ordinal() ||
       !match.has_tolerance_ns() || match.tolerance_ns() > (uint64_t{1} << 63) - 1 ||
-      match.max_input_rows() == 0 || match.max_input_rows() > 65536 ||
-      match.max_input_bytes() == 0 || match.max_input_bytes() > 64 * 1024 * 1024 ||
+      match.max_input_rows() == 0 || match.max_input_rows() > (uint64_t{1} << 63) - 1 ||
+      (!v2 && match.max_input_rows() > 65536) ||
+      match.max_input_bytes() == 0 || match.max_input_bytes() > (uint64_t{1} << 63) - 1 ||
+      (!v2 && match.max_input_bytes() > 64 * 1024 * 1024) ||
       (match.mode() != protocol::v2::TEMPORAL_MATCH_MODE_AT_OR_BEFORE &&
           match.mode() != protocol::v2::TEMPORAL_MATCH_MODE_NEAREST)) {
     throw std::invalid_argument("Temporal match requires explicit bounded matching parameters");
@@ -161,7 +163,8 @@ NamedStruct extension(const substrait::Rel& relation, const std::vector<NamedStr
   const auto& detail = relation.has_extension_leaf() ? relation.extension_leaf().detail()
       : relation.has_extension_single() ? relation.extension_single().detail() : relation.extension_multi().detail();
   protocol::v2::RelationDetailEnvelope envelope;
-  if (!detail.UnpackTo(&envelope) || envelope.schema_version() != 1) {
+  if (!detail.UnpackTo(&envelope) || (envelope.schema_version() != 1 &&
+      !(envelope.schema_version() == 2 && envelope.has_temporal_match()))) {
     throw std::invalid_argument("Relation requires its canonical typed output envelope");
   }
   NamedStruct result;
@@ -174,7 +177,7 @@ NamedStruct extension(const substrait::Rel& relation, const std::vector<NamedStr
     case protocol::v2::RelationDetailEnvelope::kExchangeInput: result = envelope.exchange_input().output_schema(); break;
     case protocol::v2::RelationDetailEnvelope::kTableFunction: result = envelope.table_function().output_schema(); break;
     case protocol::v2::RelationDetailEnvelope::kTemporalMatch:
-      return temporalMatch(relation, inputs, envelope.temporal_match());
+      return temporalMatch(relation, inputs, envelope.temporal_match(), envelope.schema_version() == 2);
     case protocol::v2::RelationDetailEnvelope::kArtifactBuild: return named({});
     case protocol::v2::RelationDetailEnvelope::kTrainingRead:
       if (!relation.has_extension_leaf() || !inputs.empty() ||

@@ -153,6 +153,18 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   }
   velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog,
       std::move(candidate_grant), scratchOwner, std::move(retained_blob_context));
+  // The real effective Worker-local spill policy is narrower than the issued
+  // grant when this node disables spill or supplies a smaller cap.
+  converter.bindTemporalTaskResources(temporal::TemporalTaskResources{
+      static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_memory_bytes)),
+      execution->spillPolicy.enabled ? static_cast<uint64_t>(
+          std::max<int64_t>(0, execution->spillPolicy.max_bytes)) : uint64_t{0},
+      !config_.is_result_task && config_.shuffle_execution.has_value()
+          && config_.shuffle_egress && config_.write_config.target_table.empty()
+          && (config_.task_type == protocol::v2::TASK_KIND_READ
+              || config_.task_type == protocol::v2::TASK_KIND_SHUFFLE_WRITE)
+          && config_.shuffle_persistence_mode ==
+              protocol::v2::SHUFFLE_PERSISTENCE_MODE_MEMORY_AND_REMOTE});
   std::shared_ptr<velox::TrainingReadTaskContext> training_context;
   if (config_.training_read_admitted) {
     training_context = std::make_shared<velox::TrainingReadTaskContext>(

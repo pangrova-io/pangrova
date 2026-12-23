@@ -819,9 +819,19 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
                     } catch (NumberFormatException overflow) {
                         throw new IllegalArgumentException("ASOF tolerance must fit a nonnegative BIGINT", overflow);
                     }
+                    Optional<JoinClause.TemporalInputBudget> resourceBudget = Optional.empty();
+                    if (temporal.budgetRows != null) {
+                        try {
+                            resourceBudget = Optional.of(new JoinClause.TemporalInputBudget(
+                                    Long.parseLong(temporal.budgetRows.getText()),
+                                    Long.parseLong(temporal.budgetBytes.getText())));
+                        } catch (NumberFormatException overflow) {
+                            throw new IllegalArgumentException("ASOF resource budgets must fit positive BIGINT", overflow);
+                        }
+                    }
                     var contract = new JoinClause.TemporalMatch((Expression) visit(temporal.matchTime),
                             visitQualifiedName(temporal.tieSequence), visitQualifiedName(temporal.tieId),
-                            tolerance, temporal.NEAREST() != null);
+                            tolerance, temporal.NEAREST() != null, resourceBudget);
                     joins.add(new JoinClause(temporal.LEFT() == null ? SqlJoinType.INNER : SqlJoinType.LEFT,
                             (TableRef) visit(temporal.tableRef()), Optional.of((Expression) visit(temporal.groupKeys)),
                             List.of(), Optional.of(contract)));

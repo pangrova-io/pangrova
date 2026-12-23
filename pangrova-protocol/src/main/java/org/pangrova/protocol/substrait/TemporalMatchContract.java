@@ -18,7 +18,7 @@ public final class TemporalMatchContract {
 
     private TemporalMatchContract() {}
 
-    static NamedStruct describe(Rel relation, List<NamedStruct> inputs, TemporalMatchDetail detail) {
+    static NamedStruct describe(Rel relation, List<NamedStruct> inputs, TemporalMatchDetail detail, boolean v2) {
         if (!relation.hasExtensionMulti() || inputs.size() != 2 || relation.getExtensionMulti().getCommon().hasEmit()) {
             throw invalid("exactly two direct inputs are required");
         }
@@ -27,8 +27,8 @@ public final class TemporalMatchContract {
                 || !detail.hasReferenceTimeOrdinal() || !detail.hasObservationTimeOrdinal()
                 || !detail.hasObservationSequenceOrdinal() || !detail.hasObservationIdOrdinal()
                 || !detail.hasToleranceNs() || detail.getToleranceNs() < 0
-                || detail.getMaxInputRows() <= 0 || detail.getMaxInputRows() > MAX_INPUT_ROWS
-                || detail.getMaxInputBytes() <= 0 || detail.getMaxInputBytes() > MAX_INPUT_BYTES
+                || detail.getMaxInputRows() <= 0 || (!v2 && detail.getMaxInputRows() > MAX_INPUT_ROWS)
+                || detail.getMaxInputBytes() <= 0 || (!v2 && detail.getMaxInputBytes() > MAX_INPUT_BYTES)
                 || (detail.getMode() != TemporalMatchMode.TEMPORAL_MATCH_MODE_AT_OR_BEFORE
                     && detail.getMode() != TemporalMatchMode.TEMPORAL_MATCH_MODE_NEAREST)) {
             throw invalid("explicit bounded matching parameters are required");

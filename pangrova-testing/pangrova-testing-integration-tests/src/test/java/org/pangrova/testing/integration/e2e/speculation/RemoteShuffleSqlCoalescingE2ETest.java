@@ -85,6 +85,224 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void temporalV2RequiresEveryOriginalMatchProducerAndSupportsAHotGroupBeyondV1() throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                var protocol = ResultProtocol.GRPC_TLS;
+                String frames = "spec_catalog.default.temporal_v2_frames";
+                String observations = "spec_catalog.default.temporal_v2_observations";
+                processes.command("CREATE TABLE " + frames + " (episode BIGINT, event_ns BIGINT, id BIGINT)", protocol);
+                processes.command("CREATE TABLE " + observations
+                        + " (episode BIGINT, event_ns BIGINT, seq BIGINT, obs_id BIGINT)", protocol);
+                for (int group = 1; group <= 4; group++) {
+                    long id = group * 100L;
+                    processes.command("INSERT INTO " + frames + " VALUES (" + group + ",10," + id
+                            + "),(" + group + ",20," + (id + 1) + "),(" + group + ",100," + (id + 2) + ")", protocol);
+                    processes.command("INSERT INTO " + observations + " VALUES (" + group + ",8,0," + id
+                            + "),(" + group + ",12,0," + (id + 1) + "),(" + group + ",22,0," + (id + 2) + ")", protocol);
+                }
+                processes.startSecondWorker();
+                String match = " FROM " + frames + " r LEFT ASOF JOIN " + observations + " o"
+                        + " MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode = o.episode"
+                        + " TOLERANCE_NS 5 TIE_BREAK BY (o.seq, o.obs_id) MODE NEAREST"
+                        + " RESOURCE_BUDGET (100000, 83886080)";
+                String query = "SELECT r.id, COALESCE(o.obs_id,-1) AS matched" + match;
+                verifyCompleteTemporalPublication(processes, protocol, query);
+
+                // 70,000 references in ONE exact group exceed the V1 task row cap:
+                // horizontal hashing cannot split the group and must not hide the bound.
+                processes.command("INSERT INTO " + frames
+                        + " SELECT CAST(77 AS BIGINT), n, n + 100000 FROM GENERATE_SERIES(1,70000) AS s(n)", protocol);
+                processes.command("INSERT INTO " + observations + " VALUES (77,1,0,7701)", protocol);
+                String hot = "SELECT COUNT(*) AS n, SUM(CASE WHEN o.obs_id=7701 THEN 1 ELSE 0 END) AS matches"
+                        + " FROM (SELECT * FROM " + frames + " WHERE episode=77) r LEFT ASOF JOIN"
+                        + " (SELECT * FROM " + observations + " WHERE episode=77) o"
+                        + " MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode = o.episode"
+                        + " TOLERANCE_NS 80000 TIE_BREAK BY (o.seq, o.obs_id)";
+                var v1 = processes.executeSql(hot, protocol);
+                assertThat(v1.exitCode()).isNotZero();
+                var v2 = processes.query(hot + " RESOURCE_BUDGET (100000, 100663296)", protocol);
+                assertThat(resultRows(v2.output())).containsExactly(List.of("70000", "70000"));
+                Awaitility.await("hot group releases the original external publication").atMost(Duration.ofSeconds(60))
+                        .untilAsserted(() -> assertThat(processes.status(v2.queryId()).drained()).isTrue());
+
+                // A duplicate in an unrelated group must fail even if all preceding
+                // reference rows were matchable. The final OUTPUT is never issued.
+                processes.command("INSERT INTO " + observations + " VALUES (99,100,0,9901),(99,100,0,9901)", protocol);
+                var seen = processes.reports().deliveries().stream().map(delivery -> delivery.report().queryId())
+                        .collect(Collectors.toSet());
+                var failed = processes.executeSql(query, protocol);
+                assertThat(failed.exitCode()).isNotZero();
+                var failedQuery = new java.util.concurrent.atomic.AtomicReference<String>();
+                Awaitility.await("actual failed match producer").atMost(Duration.ofSeconds(60))
+                        .untilAsserted(() -> {
+                            var candidates = processes.reports().deliveries().stream()
+                                    .map(delivery -> delivery.report()).filter(report -> !seen.contains(report.queryId()))
+                                    .filter(report -> report.stageId() == 1 && "FAILED".equals(report.state()))
+                                    .map(report -> report.queryId()).distinct().toList();
+                            assertThat(candidates).hasSize(1);
+                            failedQuery.set(candidates.get(0));
+                        });
+                var failedStatus = processes.status(failedQuery.get());
+                assertThat(failedStatus.resultEndpoint()).isNull();
+                assertThat(failedStatus.error()).isNotNull();
+                assertThat(failedStatus.error().message()).contains("duplicate temporal observation identity");
+                assertThat(processes.reports().deliveries().stream().map(delivery -> delivery.report())
+                        .filter(report -> report.queryId().equals(failedQuery.get())))
+                        .noneMatch(report -> report.stageId() == 0);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Temporal V2 remote diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyCompleteTemporalPublication(IndependentLocalProcesses processes,
+            ResultProtocol protocol, String query) throws Exception {
+        var previous = processes.reports().deliveries().stream()
+                .map(delivery -> delivery.report().queryId()).collect(Collectors.toSet());
+        record Held(String queryId, String worker, String taskId) {}
+
+        var captured = new CompletableFuture<Held>();
+        // The V2 planner constructs OUTPUT stage 0 from the explicit complete
+        // boundary at the temporal relation; its match producer is stage 1.
+        // Hold one exact successful report, never a synthetic result or timeout.
+        try (var held = processes.reports().holdReports(report -> {
+            if (report.stageId() != 1 || !"FINISHED".equals(report.state())
+                    || previous.contains(report.queryId())) {
+                return false;
+            }
+            captured.complete(new Held(report.queryId(), report.workerId(), report.taskId()));
+            return captured.join().taskId().equals(report.taskId());
+        })) {
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("temporal-v2-publication");
+            try {
+                var future = executor.submit(() -> processes.query(query, protocol));
+                Awaitility.await("another actual match Worker has completed").atMost(Duration.ofSeconds(90))
+                        .untilAsserted(() -> {
+                            if (future.isDone()) future.get();
+                            assertThat(captured.isDone()).isTrue();
+                            var witness = captured.get();
+                            assertThat(processes.reports().deliveries()).anySatisfy(delivery -> {
+                                var report = delivery.report();
+                                assertThat(report.queryId()).isEqualTo(witness.queryId());
+                                assertThat(report.stageId()).isEqualTo(1);
+                                assertThat(report.workerId()).isNotEqualTo(witness.worker());
+                                assertThat(report.state()).isEqualTo("FINISHED");
+                                assertThat(delivery.response().get()).isNotNull();
+                                assertThat(delivery.response().get().statusCode()).isEqualTo(200);
+                            });
+                        });
+                var witness = captured.get();
+                assertThat(processes.status(witness.queryId()).resultEndpoint()).isNull();
+                assertThat(OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(),
+                        witness.queryId())).noneMatch(task -> task.stageId() == 0);
+                held.close();
+                var result = future.get(90, TimeUnit.SECONDS);
+                assertThat(result.queryId()).isEqualTo(witness.queryId());
+                var expected = new java.util.ArrayList<List<String>>();
+                for (int group = 1; group <= 4; group++) {
+                    long id = group * 100L;
+                    expected.add(List.of(Long.toString(id), Long.toString(id)));
+                    expected.add(List.of(Long.toString(id + 1), Long.toString(id + 2)));
+                    expected.add(List.of(Long.toString(id + 2), "-1"));
+                }
+                assertThat(resultRows(result.output())).containsExactlyInAnyOrderElementsOf(expected);
+                Awaitility.await("original publication drains").atMost(Duration.ofSeconds(30))
+                        .untilAsserted(() -> {
+                            assertThat(processes.status(result.queryId()).drained()).isTrue();
+                            assertThat(releasedWorkers(processes, result.queryId()))
+                                    .contains("local-worker-1", "local-worker-2");
+                            assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
+                        });
+            } finally {
+                held.close();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(35, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void temporalV2CoordinatorLossCannotPublishAnUncommittedMatchCohort() throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                var protocol = ResultProtocol.GRPC_TLS;
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                String frames = "spec_catalog.default.temporal_fault_frames";
+                String observations = "spec_catalog.default.temporal_fault_observations";
+                processes.command("CREATE TABLE " + frames + " (episode BIGINT, event_ns BIGINT, id BIGINT)", protocol);
+                processes.command("CREATE TABLE " + observations
+                        + " (episode BIGINT, event_ns BIGINT, seq BIGINT, obs_id BIGINT)", protocol);
+                for (int group = 1; group <= 4; group++) {
+                    processes.command("INSERT INTO " + frames + " VALUES (" + group + ",10," + group + ")", protocol);
+                    processes.command("INSERT INTO " + observations + " VALUES (" + group + ",8,0," + group + ")", protocol);
+                }
+                processes.startSecondWorker();
+                String sql = "SELECT r.id, o.obs_id FROM " + frames + " r LEFT ASOF JOIN " + observations + " o"
+                        + " MATCH_CONDITION (r.event_ns >= o.event_ns) ON r.episode = o.episode"
+                        + " TOLERANCE_NS 5 TIE_BREAK BY (o.seq, o.obs_id)"
+                        + " RESOURCE_BUDGET (100000, 83886080)";
+                var previous = processes.reports().deliveries().stream()
+                        .map(delivery -> delivery.report().queryId()).collect(Collectors.toSet());
+                var witness = new CompletableFuture<String>();
+                try (var hold = processes.reports().holdReports(report -> {
+                    if (report.stageId() != 1 || !"FINISHED".equals(report.state())
+                            || previous.contains(report.queryId())) return false;
+                    witness.complete(report.taskId());
+                    // Retransmission must not escape the held original attempt.
+                    return witness.join().equals(report.taskId());
+                })) {
+                    String queryId = processes.submit(sql);
+                    Awaitility.await("original match task has finished but not been admitted")
+                            .atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+                                assertThat(witness.isDone()).isTrue();
+                                assertThat(processes.reports().deliveries()).anyMatch(delivery ->
+                                        queryId.equals(delivery.report().queryId())
+                                                && witness.join().equals(delivery.report().taskId())
+                                                && delivery.response().get() == null);
+                            });
+                    var original = OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(), queryId);
+                    assertThat(original).anyMatch(task -> task.stageId() == 1 && task.taskId().equals(witness.join()));
+                    assertThat(original).noneMatch(task -> task.stageId() == 0);
+                    assertThat(processes.status(queryId).resultEndpoint()).isNull();
+                    // The real owner crashes while the publication remains incomplete. Preserve
+                    // the original Worker installations, journal, object store and Shuffle service.
+                    processes.restartStageCoordinatorKeepingWorkers(() -> {
+                        assertThat(OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(), queryId))
+                                .noneMatch(task -> task.stageId() == 0);
+                    });
+                    hold.close();
+                    Awaitility.await("original query retires without a partial result")
+                            .atMost(Duration.ofSeconds(90)).untilAsserted(() -> {
+                                var originalStatus = processes.status(queryId);
+                                assertThat(originalStatus.state()).isEqualTo("FAILED");
+                                assertThat(originalStatus.resultEndpoint()).isNull();
+                                assertThat(originalStatus.drained()).isTrue();
+                                assertThat(OriginalStageIssuanceBarrier.committedTasks(processes.metadataDataSource(), queryId))
+                                        .noneMatch(task -> task.stageId() == 0);
+                                assertThat(processes.activeTenantReservations()).isZero();
+                                assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
+                            });
+                    var fresh = processes.query(sql, protocol);
+                    assertThat(fresh.queryId()).isNotEqualTo(queryId);
+                    assertThat(resultRows(fresh.output())).containsExactlyInAnyOrder(
+                            List.of("1", "1"), List.of("2", "2"), List.of("3", "3"), List.of("4", "4"));
+                }
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Temporal V2 crash diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void fullHashJoinCoalescesBothInputsWithoutLosingDuplicatesOrUnmatchedRows() throws Exception {
         try (var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {

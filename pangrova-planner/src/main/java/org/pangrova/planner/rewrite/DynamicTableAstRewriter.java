@@ -211,7 +211,7 @@ public final class DynamicTableAstRewriter {
                                 rewriteExpression(contract.matchTime(), cteNames, mapping),
                                 (Identifier) rewriteExpression(contract.observationSequence(), cteNames, mapping),
                                 (Identifier) rewriteExpression(contract.observationId(), cteNames, mapping),
-                                contract.toleranceNs(), contract.nearest())))).toList(),
+                                contract.toleranceNs(), contract.nearest(), contract.resourceBudget())))).toList(),
                 rewriteOptional(query.where(), cteNames, mapping),
                 query.groupBy().stream().map(item -> rewriteGroupBy(item, cteNames, mapping)).toList(),
                 rewriteOptional(query.having(), cteNames, mapping),

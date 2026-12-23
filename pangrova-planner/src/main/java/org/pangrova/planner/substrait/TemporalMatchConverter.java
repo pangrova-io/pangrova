@@ -44,9 +44,10 @@ final class TemporalMatchConverter {
                 .setMaxInputBytes(TemporalMatchContract.MAX_INPUT_BYTES);
         var bindings = join.getHints().stream()
                 .filter(hint -> hint.hintName.equals(ExplicitTemporalJoin.PLANNER_HINT)).toList();
-        if (bindings.size() != 1 || bindings.get(0).listOptions.size() != 4) {
+        if (bindings.size() != 1 || !List.of(4, 6).contains(bindings.get(0).listOptions.size())) {
             throw invalid("requires the anchored original temporal syntax binding");
         }
+        boolean v2 = bindings.get(0).listOptions.size() == 6;
         bindArguments(bindings.get(0).listOptions, detail);
         for (var conjunct : RelOptUtil.conjunctions(join.getCondition())) {
             if (!(conjunct instanceof RexCall call) || call.getKind() != SqlKind.EQUALS
@@ -64,10 +65,11 @@ final class TemporalMatchConverter {
                     .setReferenceOrdinal(referenceOrdinal(a, leftWidth))
                     .setObservationOrdinal(observationOrdinal(b, leftWidth)));
         }
-        return ExtensionMulti.from(new TemporalMatchEnvelope(detail.build(), output), reference, observations).build();
+        return ExtensionMulti.from(new TemporalMatchEnvelope(detail.build(), output, v2 ? 2 : 1),
+                reference, observations).build();
     }
 
-    private record TemporalMatchEnvelope(TemporalMatchDetail detail, Type.Struct output)
+    private record TemporalMatchEnvelope(TemporalMatchDetail detail, Type.Struct output, int version)
             implements Extension.MultiRelDetail {
         @Override
         public Type.Struct deriveRecordType(List<Rel> inputs) {
@@ -77,7 +79,8 @@ final class TemporalMatchConverter {
 
         @Override
         public Any toProto(RelProtoConverter converter) {
-            return Any.pack(RelationDetailEnvelope.newBuilder().setSchemaVersion(1).setTemporalMatch(detail).build());
+            return Any.pack(RelationDetailEnvelope.newBuilder().setSchemaVersion(version)
+                    .setTemporalMatch(detail).build());
         }
     }
 
@@ -89,6 +92,12 @@ final class TemporalMatchConverter {
                     .setToleranceNs(Long.parseLong(args.get(2)))
                     .setMode(Boolean.parseBoolean(args.get(3)) ? TemporalMatchMode.TEMPORAL_MATCH_MODE_NEAREST
                             : TemporalMatchMode.TEMPORAL_MATCH_MODE_AT_OR_BEFORE);
+            if (args.size() == 6) {
+                long rows = Long.parseLong(args.get(4));
+                long bytes = Long.parseLong(args.get(5));
+                if (rows <= 0 || bytes <= 0) throw invalid("resource budget must be positive");
+                detail.setMaxInputRows(rows).setMaxInputBytes(bytes);
+            }
         } catch (NumberFormatException malformed) {
             throw invalid("invalid anchored temporal binding");
         }
