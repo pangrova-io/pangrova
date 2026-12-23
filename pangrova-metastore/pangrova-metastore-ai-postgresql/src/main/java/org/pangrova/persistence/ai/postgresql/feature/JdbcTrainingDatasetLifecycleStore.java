@@ -938,7 +938,7 @@ public final class JdbcTrainingDatasetLifecycleStore
                         "Managed media proof requires its original pending snapshot publication");
             }
             var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
-            if (!logical.definitionSha256().equals(definitionSha256)) {
+            if (!Sha256Digests.equalSha256(logical.definitionSha256(), definitionSha256)) {
                 throw new IllegalStateException("Managed media proof differs from the frozen definition");
             }
             var definition = CanonicalJsonMapper.readValueUnchecked(
@@ -962,7 +962,8 @@ public final class JdbcTrainingDatasetLifecycleStore
             requireUnexpired(version, now);
             if (version.state() != TrainingDatasetState.PUBLISHED
                     || version.pinState() != TrainingDatasetPinState.PINNED
-                    || version.readManifestSha256().filter(manifestSha256::equals).isEmpty()) {
+                    || version.readManifestSha256()
+                            .filter(digest -> Sha256Digests.equalSha256(digest, manifestSha256)).isEmpty()) {
                 throw new IllegalStateException("Managed media read lost its exact retained Dataset version");
             }
             var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
@@ -976,8 +977,8 @@ public final class JdbcTrainingDatasetLifecycleStore
                         "Managed media selection differs from the original Dataset declaration");
             }
             var root = JdbcDatasetExternalMediaRoots.findPage(connection, key, 0).orElseThrow();
-            if (!root.rootSha256().equals(mediaRootSha256)
-                    || !root.definitionSha256().equals(logical.definitionSha256())) {
+            if (!Sha256Digests.equalSha256(root.rootSha256(), mediaRootSha256)
+                    || !Sha256Digests.equalSha256(root.definitionSha256(), logical.definitionSha256())) {
                 throw new IllegalStateException("Managed media proof differs from the original committed root");
             }
             JdbcDatasetExternalMediaRoots.requireOriginalManagedCopies(connection, key, version.definition().source(),

@@ -195,7 +195,7 @@ final class JdbcDatasetExternalMediaRoots {
         }
         var source = accepted.id().split("\\.", -1);
         var owner = SnapshotPinTags.requireTrainingDatasetOwnerId(ownerId);
-        var exactEvidence = """
+        final String exactEvidence = """
                 SELECT 1 FROM stage_published_exact_file_references r
                 JOIN managed_source_publications p USING(fingerprint)
                 JOIN managed_source_retained_snapshot_pins h
@@ -215,7 +215,6 @@ final class JdbcDatasetExternalMediaRoots {
             for (var member : declaration.members()) {
                 var copy = publications.get(member.memberId());
                 if (copy == null || !selected.contains(member.memberId())) continue;
-                var revision = member.object();
                 bindManagedCopy(fence, key, accepted, source, owner, member, copy);
                 requireManagedCopy(fence);
                 // Under READ COMMITTED, the lock-taking statement can have started before its wait
