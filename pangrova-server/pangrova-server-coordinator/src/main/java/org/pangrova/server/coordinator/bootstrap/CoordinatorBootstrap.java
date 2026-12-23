@@ -349,7 +349,8 @@ public final class CoordinatorBootstrap {
         query = buildQueryBootstrap();
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
-        if (generatedValuesOutput != null) query.configureGeneratedValuesOutput(generatedValuesOutput);
+        var generatedOutput = snapshotGeneratedValuesOutput();
+        if (generatedOutput != null) query.configureGeneratedValuesOutput(generatedOutput);
         query.start(processStore == null ? null : processStore.identity());
         var witnessRole = snapshotGeneratedInputWitnessRole();
         if (witnessRole != null) query.installGeneratedInputWitness(witnessRole);
@@ -1375,6 +1376,10 @@ public final class CoordinatorBootstrap {
         }
         return new org.pangrova.protocol.catalog.LanceOssSelectedReadQualification(
                 acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
+    }
+
+    private synchronized CoordinatorGeneratedValuesOutputDeployment snapshotGeneratedValuesOutput() {
+        return generatedValuesOutput;
     }
 
     /** Independent signed generated storage before any original durable query owner can start. */
