@@ -192,6 +192,14 @@ public final class DatasetPagedMediaQualityDeclaration {
                     (assignment.validatorObservation() != null) != (header.validatorPlan() != null))) {
                 throw new IllegalArgumentException("Validator plan must cover every original declared member");
             }
+            if (header.validatorPlan() != null) {
+                var thresholds = header.validatorPlan().thresholds();
+                assignments.forEach(assignment -> {
+                    var observation = assignment.validatorObservation();
+                    observation.requireTimeShape(thresholds);
+                    if (thresholds.timeCoverage() != null) thresholds.timeCoverage().bucket(observation.eventTime());
+                });
+            }
             String leaf = leafSha256(ordinal, assignments.size(), canonicalWire());
             String current = leaf;
             for (int level = 0; level < siblings.size(); level++) {
@@ -274,7 +282,8 @@ public final class DatasetPagedMediaQualityDeclaration {
         });
         if (header.validatorPlan() != null) {
             var plan = header.validatorPlan();
-            Sha256Digests.updateUtf8Frame(digest, "producer-attested-validator-v1");
+            Sha256Digests.updateUtf8Frame(digest, plan.thresholds().timeCoverage() == null
+                    ? "producer-attested-validator-v1" : "producer-attested-validator-time-v2");
             Sha256Digests.updateUtf8Frame(digest, plan.producerIdentitySha256());
             Sha256Digests.updateUtf8Frame(digest, plan.validatorArtifactSha256());
             var t = plan.thresholds();
@@ -282,6 +291,13 @@ public final class DatasetPagedMediaQualityDeclaration {
                     t.maximumMemberMissingSensorPpm(), t.maximumMissingSensorPpm(), t.maximumClockDeviationNanos(),
                     t.minimumCategories(), t.minimumSources(), t.minimumRegions(), t.minimumScenes()}) {
                 Sha256Digests.updateUtf8Frame(digest, Long.toString(value));
+            }
+            if (t.timeCoverage() != null) {
+                var time = t.timeCoverage();
+                for (long value : new long[] {time.windowStartEpochMillis(), time.windowEndEpochMillis(),
+                        time.bucketMillis(), time.minimumBuckets()}) {
+                    Sha256Digests.updateUtf8Frame(digest, Long.toString(value));
+                }
             }
         }
         if (header.similarityEvidence() != null) header.similarityEvidence().framePagedPolicy(digest);
@@ -300,6 +316,8 @@ public final class DatasetPagedMediaQualityDeclaration {
             normalized.putNull("validatorPlan");
         } else if (!normalized.path("validatorPlan").isObject()) {
             throw new IllegalArgumentException("Invalid original paged validator plan");
+        } else {
+            normalizeOptionalObject(normalized.path("validatorPlan").path("thresholds"), "timeCoverage");
         }
         if (!normalized.has("similarityEvidence")) {
             normalized.putNull("similarityEvidence");
@@ -332,6 +350,8 @@ public final class DatasetPagedMediaQualityDeclaration {
                 assignment.putNull("validatorObservation");
             } else if (!assignment.path("validatorObservation").isObject()) {
                 throw new IllegalArgumentException("Invalid original paged validator observation");
+            } else {
+                normalizeOptionalObject(assignment.path("validatorObservation"), "eventTime");
             }
             if (!assignment.has("cohorts")) {
                 assignment.putArray("cohorts");
@@ -341,6 +361,18 @@ public final class DatasetPagedMediaQualityDeclaration {
             }
         }
         return CanonicalJsonMapper.readExactValueUnchecked(decoded.toString(), Page.class);
+    }
+
+    /** Strict decoding retains absent optional v1 metadata without accepting explicitly null v2 evidence. */
+    public static void normalizeOptionalObject(JsonNode value, String field) {
+        if (!(value instanceof com.fasterxml.jackson.databind.node.ObjectNode object)) {
+            throw new IllegalArgumentException("Invalid original validator metadata");
+        }
+        if (!object.has(field)) {
+            object.putNull(field);
+        } else if (!object.path(field).isObject()) {
+            throw new IllegalArgumentException("Invalid original optional validator evidence");
+        }
     }
 
     /** Domain-separated canonical quality leaf, never an original media proof leaf. */

@@ -795,7 +795,9 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 mode.equals("WRONG_PRODUCER") ? "a".repeat(64)
                         : FrozenMediaValidatorReport.producerIdentity("tenant-a", "owner"),
                 "b".repeat(64), new FrozenMediaValidatorReport.Thresholds(
-                        800_000, 900_000, 500_000, 250_000, 5, 2, 2, 2, 2));
+                        800_000, 900_000, 500_000, 250_000, 5, 2, 2, 2, 2,
+                        mode.startsWith("TIME_") ? new FrozenMediaValidatorReport.TimeCoverage(1000, 4000, 1000, 2)
+                                : null));
     }
 
     private static FrozenMediaValidatorReport.Observation validatorObservation(
@@ -811,7 +813,9 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                 foreign ? "0".repeat(64) : Sha256Digests.sha256Hex(slice),
                 !(last && mode.equals("MEMBER_INVALID")), true, true, 10,
                 mode.equals("AGGREGATE") ? 8 : 10, 2, 0, last && mode.equals("CLOCK") ? 6 : 5,
-                "category-" + suffix, "source-" + suffix, "region-" + suffix, "scene-" + suffix);
+                "category-" + suffix, "source-" + suffix, "region-" + suffix, "scene-" + suffix,
+                mode.startsWith("TIME_") ? new FrozenMediaValidatorReport.EventTime(
+                        last && mode.equals("TIME_PASS") ? 2000 : 1000, Sha256Digests.sha256Hex(slice)) : null);
     }
 
     @Test
@@ -1099,6 +1103,61 @@ class JdbcDatasetPagedMediaDeclarationTest extends ContainerTestBase {
                         WHERE dataset_name='validatorpass'
                         """)).hasMessageContaining("derives only from verified page receipts");
             }
+        }
+    }
+
+    @Test
+    void pagedEventTimeCoverageRequiresDistinctOriginalBucketsAcrossPages() throws Exception {
+        verifyPagedEventTimeCoverage(SharedPostgresContainer.migratedDataSource("media_quality_time"));
+    }
+
+    static void verifyPagedEventTimeCoverage(DataSource db) throws Exception {
+        var store = JdbcDatasetReadBatchLookupTest.store(db);
+        for (String mode : List.of("TIME_PASS", "TIME_COLLAPSE")) {
+            String name = mode.toLowerCase(Locale.ROOT).replace("_", "");
+            var input = prepareQualityProof(store, name, 9, false, false, false, "NONE", mode);
+            var first = proveQualityMediaPage(store, input, 0);
+            var firstSlices = qualityFixtureSlices(first.page().retained());
+            assertThat(store.recordPagedQualityProof(input.key(), input.intent(), first.authority(),
+                    0, firstSlices, input.now())).isOne();
+            assertThat(store.recordPagedQualityProof(input.key(), input.intent(), first.authority(),
+                    0, firstSlices, input.now())).isOne();
+            var second = proveQualityMediaPage(store, input, 1);
+            assertThat(store.recordPagedQualityProof(input.key(), input.intent(), second.authority(), 1,
+                    qualityFixtureSlices(second.page().retained()), input.now())).isEqualTo(2);
+            assertThat(store.advancePagedQualityScan(input.key(), input.intent(), second.authority(), input.now()))
+                    .isTrue();
+            if (mode.equals("TIME_COLLAPSE")) {
+                assertThatThrownBy(() -> store.markPagedSnapshotPublished(input.key(), input.publication(),
+                        input.intent(), second.authority(), input.now()))
+                        .hasStackTraceContaining("aggregate UTC time coverage");
+                continue;
+            }
+            store.markPagedSnapshotPublished(input.key(), input.publication(), input.intent(),
+                    second.authority(), input.now());
+            var receipt = store.externalMediaQuality(input.key()).orElseThrow();
+            var definition = CanonicalJsonMapper.readValueUnchecked(
+                    input.logical().definitionJson(), com.fasterxml.jackson.databind.JsonNode.class);
+            var media = DatasetMediaPageDeclaration.readHeader(definition.get("external_media"));
+            var policy = DatasetPagedMediaQualityDeclaration.readHeader(definition.get("external_media_quality"), media);
+            assertThat(receipt.policySha256()).isEqualTo(DatasetPagedMediaQualityDeclaration.policySha256(policy));
+        }
+        try (var c = db.getConnection(); var q = c.createStatement(); var rows = q.executeQuery("""
+                SELECT dataset_name,count(*) FROM training_dataset_paged_validator_coverage
+                WHERE kind='time' AND dataset_name IN ('timepass','timecollapse')
+                GROUP BY dataset_name ORDER BY dataset_name
+                """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo("timecollapse");
+            assertThat(rows.getInt(2)).isOne();
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo("timepass");
+            assertThat(rows.getInt(2)).isEqualTo(2);
+            assertThat(rows.next()).isFalse();
+            assertThatThrownBy(() -> q.executeUpdate("""
+                    UPDATE training_dataset_paged_validator_coverage SET value='99'
+                    WHERE kind='time' AND dataset_name='timecollapse'
+                    """)).hasMessageContaining("only from exact original page receipts");
         }
     }
 

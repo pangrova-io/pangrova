@@ -56,6 +56,37 @@ class FrozenMediaValidatorReportTest {
                 Violation.CATEGORY_COVERAGE, Violation.REGION_COVERAGE, Violation.SCENE_COVERAGE);
     }
 
+    @Test
+    void frozenTimeHorizonBindsActualSliceAndDistinctUtcBuckets() {
+        var time = new FrozenMediaValidatorReport.TimeCoverage(1000, 4000, 1000, 2);
+        var thresholds = new Thresholds(800_000, 900_000, 500_000, 250_000, 5, 2, 2, 2, 2, time);
+        var one = new Observation("样本一", "1".repeat(64), true, true, true,
+                10, 8, 2, 1, 5, "cat-a", "src-a", "region-a", "scene-a",
+                new FrozenMediaValidatorReport.EventTime(1000, "1".repeat(64)));
+        var two = eventTwo(2000);
+        var good = report(thresholds, List.of(one, two));
+        assertThat(good.violations()).isEmpty();
+        assertThat(good.reportSha256()).isEqualTo("c2c60aafea53ac4d550f48822dfb9712a4118c6247a8abf64fe00ceea668aab8");
+        assertThat(report(thresholds, List.of(two, one)).reportSha256()).isEqualTo(good.reportSha256());
+        assertThat(report(thresholds, List.of(one, eventTwo(1999))).violations()).contains(Violation.TIME_COVERAGE);
+        assertThat(report(thresholds, List.of(one, eventTwo(4000))).violations())
+                .contains(Violation.EVENT_TIME_OUTSIDE_WINDOW, Violation.TIME_COVERAGE);
+        var missing = new Observation("sample-b", "2".repeat(64), true, true, true,
+                10, 10, 2, 0, 4, "cat-b", "src-b", "region-b", "scene-b");
+        assertThatThrownBy(() -> report(thresholds, List.of(one, missing))).hasMessageContaining("event observation");
+        assertThatThrownBy(() -> new Observation("sample-b", "2".repeat(64), true, true, true,
+                10, 10, 2, 0, 4, "cat-b", "src-b", "region-b", "scene-b",
+                new FrozenMediaValidatorReport.EventTime(2000, "1".repeat(64)))).hasMessageContaining("exact original slice");
+        assertThatThrownBy(() -> new FrozenMediaValidatorReport.TimeCoverage(1000, 4000, 1000, 4))
+                .hasMessageContaining("coverage horizon");
+    }
+
+    private static Observation eventTwo(long time) {
+        return new Observation("sample-b", "2".repeat(64), true, true, true,
+                10, 10, 2, 0, 4, "cat-b", "src-b", "region-b", "scene-b",
+                new FrozenMediaValidatorReport.EventTime(time, "2".repeat(64)));
+    }
+
     private static FrozenMediaValidatorReport report(Thresholds thresholds, List<Observation> members) {
         return new FrozenMediaValidatorReport(PRODUCER, VALIDATOR,
                 FrozenMediaValidatorReport.fingerprint(PRODUCER, VALIDATOR, thresholds, members), thresholds, members);

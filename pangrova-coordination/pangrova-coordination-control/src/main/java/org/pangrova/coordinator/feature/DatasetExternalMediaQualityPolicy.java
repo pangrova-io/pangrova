@@ -69,8 +69,15 @@ final class DatasetExternalMediaQualityPolicy {
             return Optional.empty();
         }
         try {
+            var normalized = value.deepCopy();
+            org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration.normalizeOptionalObject(
+                    normalized.path("thresholds"), "timeCoverage");
+            for (var observation : normalized.path("members")) {
+                org.pangrova.ai.control.feature.DatasetPagedMediaQualityDeclaration.normalizeOptionalObject(
+                        observation, "eventTime");
+            }
             return Optional.of(CanonicalJsonMapper.readExactValueUnchecked(
-                    value.toString(), FrozenMediaValidatorReport.class));
+                    normalized.toString(), FrozenMediaValidatorReport.class));
         } catch (IllegalArgumentException malformed) {
             throw invalid("Invalid producer-attested media validation report: require bounded fields and exact digest");
         }

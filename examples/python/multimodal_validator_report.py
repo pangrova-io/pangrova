@@ -1,7 +1,8 @@
 """Seal external validator observations for the original frozen Dataset quality policy.
 
-The observations are producer-attested. This command does not decode media, run
-a model, independently verify labels or source licenses, or authorize release.
+The observations, including UTC event time extracted from an exact slice, are
+producer-attested. This command does not decode media, independently verify its
+clock, run a model, independently verify labels or source licenses, or authorize release.
 The original Dataset owner still supplies the report under its own identity.
 """
 
@@ -62,6 +63,27 @@ def producer_identity(tenant, principal):
     return digest.hexdigest()
 
 
+_TIME_FIELDS = ("windowStartEpochMillis", "windowEndEpochMillis", "bucketMillis", "minimumBuckets")
+_MIN_EVENT_MILLIS = -62_135_596_800_000
+_MAX_EVENT_MILLIS = 253_402_300_799_999
+
+
+def _epoch_millis(value):
+    return type(value) is int and _MIN_EVENT_MILLIS <= value <= _MAX_EVENT_MILLIS
+
+
+def _time_coverage(rule):
+    if (type(rule) is not dict or set(rule) != set(_TIME_FIELDS)
+            or not _epoch_millis(rule["windowStartEpochMillis"])
+            or not _epoch_millis(rule["windowEndEpochMillis"])
+            or type(rule["bucketMillis"]) is not int or type(rule["minimumBuckets"]) is not int):
+        raise ValueError("Invalid original UTC time coverage horizon")
+    duration = rule["windowEndEpochMillis"] - rule["windowStartEpochMillis"]
+    if (not 1 <= rule["bucketMillis"] <= duration
+            or not 1 <= rule["minimumBuckets"] <= min(256, 1 + (duration - 1) // rule["bucketMillis"])):
+        raise ValueError("Invalid original UTC time coverage bounds")
+
+
 def build_report(spec):
     """Create the deterministic report digest; the server evaluates the policy."""
     if type(spec) is not dict or set(spec) != {
@@ -71,14 +93,18 @@ def build_report(spec):
     producer, validator = spec["producerIdentitySha256"], spec["validatorArtifactSha256"]
     thresholds, members = spec["thresholds"], spec["members"]
     if (not _digest(producer) or not _digest(validator) or type(thresholds) is not dict
-            or set(thresholds) != set(_THRESHOLDS) or type(members) is not list
+            or not set(_THRESHOLDS) <= set(thresholds) <= set(_THRESHOLDS) | {"timeCoverage"}
+            or type(members) is not list
             or not 1 <= len(members) <= 256):
         raise ValueError("Invalid bounded producer-attested media validation report")
     for key, maximum in zip(_THRESHOLDS, (1_000_000,) * 4 + (2**63-1,) + (256,) * 4):
         if not _integer(thresholds[key], maximum):
             raise ValueError("Invalid external validation threshold")
+    time = thresholds.get("timeCoverage")
+    if "timeCoverage" in thresholds:
+        _time_coverage(time)
     for row in members:
-        if (type(row) is not dict or set(row) != set(_FIELDS)
+        if (type(row) is not dict or not set(_FIELDS) <= set(row) <= set(_FIELDS) | {"eventTime"}
                 or not _identifier(row["memberId"])
                 or not all(_opaque_identifier(row[key]) for key in ("category", "source", "region", "scene"))
                 or not _digest(row["sliceSha256"])
@@ -88,16 +114,31 @@ def build_report(spec):
                 or row["missingSensors"] > row["expectedSensors"]
                 or not _integer(row["clockDeviationNanos"], 2**63-1)):
             raise ValueError("Invalid bounded external media validation observation")
+        if ("eventTime" in row) != (time is not None):
+            raise ValueError("Frozen time coverage requires every original event observation")
+        if time is not None:
+            event = row["eventTime"]
+            if (type(event) is not dict or set(event) != {"epochMillis", "evidenceSliceSha256"}
+                    or not _epoch_millis(event["epochMillis"])
+                    or event["evidenceSliceSha256"] != row["sliceSha256"]):
+                raise ValueError("Invalid original event time evidence")
     ordered = sorted(members, key=lambda row: row["memberId"].encode("utf-8"))
     if len({row["memberId"] for row in ordered}) != len(ordered):
         raise ValueError("Duplicate original media observations")
     digest = hashlib.sha256()
-    for value in ("dataset-media-validator-report-v1", producer, validator,
-                  *(thresholds[key] for key in _THRESHOLDS), len(ordered)):
+    domain = "dataset-media-validator-report-time-v2" if time is not None else "dataset-media-validator-report-v1"
+    for value in (domain, producer, validator, *(thresholds[key] for key in _THRESHOLDS)):
         _frame(digest, value)
+    if time is not None:
+        for key in _TIME_FIELDS:
+            _frame(digest, time[key])
+    _frame(digest, len(ordered))
     for row in ordered:
         for key in _FIELDS:
             _frame(digest, row[key])
+        if time is not None:
+            _frame(digest, row["eventTime"]["epochMillis"])
+            _frame(digest, row["eventTime"]["evidenceSliceSha256"])
     return {**spec, "members": ordered, "reportSha256": digest.hexdigest()}
 
 

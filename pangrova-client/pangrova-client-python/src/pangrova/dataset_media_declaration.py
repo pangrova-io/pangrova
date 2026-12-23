@@ -178,19 +178,55 @@ _VALIDATOR_OBSERVATIONS = {
 }
 
 
+_MIN_EVENT_MILLIS = -62_135_596_800_000
+_MAX_EVENT_MILLIS = 253_402_300_799_999
+
+
+def _epoch_millis(value) -> bool:
+    return type(value) is int and _MIN_EVENT_MILLIS <= value <= _MAX_EVENT_MILLIS
+
+
+def _validate_time_coverage(rule: dict) -> None:
+    fields = {"windowStartEpochMillis", "windowEndEpochMillis", "bucketMillis", "minimumBuckets"}
+    if (type(rule) is not dict or set(rule) != fields
+            or not _epoch_millis(rule["windowStartEpochMillis"])
+            or not _epoch_millis(rule["windowEndEpochMillis"])
+            or type(rule["bucketMillis"]) is not int or type(rule["minimumBuckets"]) is not int):
+        raise ValueError("Invalid original UTC time coverage horizon")
+    duration = rule["windowEndEpochMillis"] - rule["windowStartEpochMillis"]
+    if (not 1 <= rule["bucketMillis"] <= duration
+            or not 1 <= rule["minimumBuckets"] <= min(256, 1 + (duration - 1) // rule["bucketMillis"])):
+        raise ValueError("Invalid original UTC time coverage bounds")
+
+
+def _require_event_time(assignment: dict, plan: dict | None) -> None:
+    observation = assignment.get("validatorObservation")
+    rule = plan["thresholds"].get("timeCoverage") if plan is not None else None
+    event = observation.get("eventTime") if observation is not None else None
+    if (rule is None) != (event is None):
+        raise ValueError("Frozen time coverage requires every original event observation")
+    if rule is not None and not rule["windowStartEpochMillis"] <= event["epochMillis"] < rule["windowEndEpochMillis"]:
+        raise ValueError("Original event time is outside the frozen UTC horizon")
+
+
 def _validate_validator_plan(plan: dict) -> None:
     if (type(plan) is not dict or set(plan) != {"producerIdentitySha256", "validatorArtifactSha256", "thresholds"}
             or not _digest(plan["producerIdentitySha256"]) or not _digest(plan["validatorArtifactSha256"])
-            or type(plan["thresholds"]) is not dict or set(plan["thresholds"]) != _VALIDATOR_THRESHOLDS):
+            or type(plan["thresholds"]) is not dict
+            or not _VALIDATOR_THRESHOLDS <= set(plan["thresholds"]) <= _VALIDATOR_THRESHOLDS | {"timeCoverage"}):
         raise ValueError("Invalid original producer-attested validator plan")
     for key, value in plan["thresholds"].items():
+        if key == "timeCoverage":
+            _validate_time_coverage(value)
+            continue
         maximum = 1_000_000 if key.endswith("Ppm") else (2**63 - 1 if key == "maximumClockDeviationNanos" else 256)
         if type(value) is not int or not 0 <= value <= maximum:
             raise ValueError("Invalid bounded original validator thresholds")
 
 
 def _validate_validator_observation(observation: dict, member_id: str) -> None:
-    if (type(observation) is not dict or set(observation) != _VALIDATOR_OBSERVATIONS
+    if (type(observation) is not dict
+            or not _VALIDATOR_OBSERVATIONS <= set(observation) <= _VALIDATOR_OBSERVATIONS | {"eventTime"}
             or observation["memberId"] != member_id or not _digest(observation["sliceSha256"])
             or any(type(observation[key]) is not bool for key in ("mediaValid", "sourceAllowed", "labelConsistent"))
             or any(type(observation[key]) is not int for key in ("requiredFields", "presentFields",
@@ -203,6 +239,12 @@ def _validate_validator_observation(observation: dict, member_id: str) -> None:
             or any(type(observation[key]) is not str or not fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}",
                     observation[key]) for key in ("category", "source", "region", "scene"))):
         raise ValueError("Invalid bounded original validator observation")
+    if "eventTime" in observation:
+        event = observation["eventTime"]
+        if (type(event) is not dict or set(event) != {"epochMillis", "evidenceSliceSha256"}
+                or not _epoch_millis(event["epochMillis"])
+                or event["evidenceSliceSha256"] != observation["sliceSha256"]):
+            raise ValueError("Invalid original event time evidence")
 
 
 def canonical_quality_declaration(value: dict) -> bytes:
@@ -334,6 +376,8 @@ def _quality_request(header, ordinal, declaration, siblings, media_header, media
     media = json.loads(canonical_declaration(media_declaration))["members"]
     if any(("validatorObservation" in item) != ("validatorPlan" in header) for item in assignments):
         raise ValueError("Original validator plan must cover every declared member")
+    for item in assignments:
+        _require_event_time(item, header.get("validatorPlan"))
     if [item["memberId"] for item in assignments] != [item["memberId"] for item in media]:
         raise ValueError("Paged quality must cover its exact original media page")
     pages = (header["memberCount"] + _PAGE_MEMBERS - 1) // _PAGE_MEMBERS
@@ -505,10 +549,14 @@ def build_quality_declaration(pages: Iterable[dict], *, revision: str, allowed_u
         _validate_quality_header(header)
         return header
     def observed_pages():
+        if validator_plan is not None:
+            _validate_validator_plan(validator_plan)
         for page in pages:
-            if any(("validatorObservation" in item) != (validator_plan is not None)
-                   for item in json.loads(canonical_quality_declaration(page))["assignments"]):
+            assignments = json.loads(canonical_quality_declaration(page))["assignments"]
+            if any(("validatorObservation" in item) != (validator_plan is not None) for item in assignments):
                 raise ValueError("Original validator plan must cover every declared member")
+            for item in assignments:
+                _require_event_time(item, validator_plan)
             yield page
     with _build_declaration(observed_pages(), "assignments", canonical_quality_declaration, quality_leaf_sha256,
                             quality_combine, quality_empty_sha256, make_header, scratch_directory) as prepared:

@@ -60,6 +60,20 @@ class ValidatorReportTest(unittest.TestCase):
         # The producer serializer does not substitute its own publication decision.
         self.assertNotIn("decision", different)
 
+    def test_time_coverage_golden_and_source_binding(self):
+        self.spec["thresholds"]["timeCoverage"] = dict(windowStartEpochMillis=1000, windowEndEpochMillis=4000,
+                                                          bucketMillis=1000, minimumBuckets=2)
+        for item, epoch in zip(self.spec["members"], (1000, 2000)):
+            item["eventTime"] = dict(epochMillis=epoch, evidenceSliceSha256=item["sliceSha256"])
+        result, report = self.run_report()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(report["reportSha256"],
+                         "c2c60aafea53ac4d550f48822dfb9712a4118c6247a8abf64fe00ceea668aab8")
+        self.spec["members"][0]["eventTime"]["evidenceSliceSha256"] = "2" * 64
+        self.assertNotEqual(self.run_report()[0].returncode, 0)
+        del self.spec["members"][0]["eventTime"]
+        self.assertNotEqual(self.run_report()[0].returncode, 0)
+
     def test_rejects_invalid_shapes_and_duplicate_observations(self):
         self.spec["members"][0]["requiredFields"] = True
         invalid, absent = self.run_report()

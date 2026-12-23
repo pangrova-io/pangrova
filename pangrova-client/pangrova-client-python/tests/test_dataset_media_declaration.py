@@ -236,6 +236,37 @@ class DatasetMediaDeclarationTest(unittest.TestCase):
                                            minimum_counts={"TRAIN": 1}, similarity_evidence=review):
                 pass
 
+    def test_time_quality_page_commitment_and_exact_event_evidence(self):
+        thresholds = dict(minimumMemberRequiredPpm=1000000, minimumRequiredPpm=1000000,
+                          maximumMemberMissingSensorPpm=0, maximumMissingSensorPpm=0,
+                          maximumClockDeviationNanos=0, minimumCategories=0, minimumSources=0,
+                          minimumRegions=0, minimumScenes=0,
+                          timeCoverage=dict(windowStartEpochMillis=1000, windowEndEpochMillis=4000,
+                                            bucketMillis=1000, minimumBuckets=1))
+        plan = dict(producerIdentitySha256="2" * 64, validatorArtifactSha256="3" * 64, thresholds=thresholds)
+        observed = dict(memberId="clip-a", sliceSha256="1" * 64, mediaValid=True, sourceAllowed=True,
+                        labelConsistent=True, requiredFields=1, presentFields=1, expectedSensors=0,
+                        missingSensors=0, clockDeviationNanos=0, category="c", source="s", region="r", scene="sc",
+                        eventTime=dict(epochMillis=1000, evidenceSliceSha256="1" * 64))
+        page = {"assignments": [dict(memberId="clip-a", groupId="scene", split="TRAIN",
+                                      validatorObservation=observed)]}
+        with build_quality_declaration([page], revision="original", allowed_uses=["TRAINING"],
+                                       minimum_counts={"TRAIN": 1}, validator_plan=plan) as result:
+            self.assertEqual(result.header["rootSha256"],
+                             "000f87eadec95b9ceb1cfeb5aa2e990d6b74559726ae43c82eec35f7c98ff82b")
+        for epoch in (4000, 999, 1 << 63):
+            bad = copy.deepcopy(page)
+            bad["assignments"][0]["validatorObservation"]["eventTime"]["epochMillis"] = epoch
+            with self.assertRaises(ValueError):
+                with build_quality_declaration([bad], revision="original", allowed_uses=["TRAINING"],
+                                               minimum_counts={"TRAIN": 1}, validator_plan=plan):
+                    self.fail("Invalid event passed")
+        del observed["eventTime"]
+        with self.assertRaises(ValueError):
+            with build_quality_declaration([page], revision="original", allowed_uses=["TRAINING"],
+                                           minimum_counts={"TRAIN": 1}, validator_plan=plan):
+                self.fail("Missing event passed")
+
     def test_producer_validator_page_plan_binds_exact_observations(self):
         from pangrova.dataset_media_declaration import canonical_quality_declaration, build_quality_declaration
         plan = {"producerIdentitySha256": "a" * 64, "validatorArtifactSha256": "b" * 64,
