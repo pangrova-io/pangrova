@@ -502,6 +502,7 @@ jobs:
                        IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest \
                        'IndependentMixedPhysicalDatasetE2ETest#exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses+exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses+threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs+threeFormatMaterializationRetainsTheOriginalSelections' \
                        'PaimonMixedDatasetServiceIntegrationTest#originalStageWorkerVersionsDriveOrdinaryDerivedDatasetPublication' \
+                       'IndependentDerivedStageMediaE2ETest#approvedDerivedMediaAndItsSqlRowsReopenThenDenyWithdrawnLineage' \
                        IndependentManagedBlobPublicationE2ETest \
                        'IndependentPaimonDatasetSnapshotE2ETest#qualifiedS3SnapshotHistoryMatchesOriginalSdkReceiptsAcrossPackagedProcesses' \
                        'IndependentPaimonDatasetSnapshotE2ETest#independentlySignedManifestRelationsReopenOriginalS3VersionsThroughJdbcAndFlight' \

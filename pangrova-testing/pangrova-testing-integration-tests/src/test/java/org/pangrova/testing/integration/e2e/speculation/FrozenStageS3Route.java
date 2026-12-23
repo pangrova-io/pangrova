@@ -55,6 +55,7 @@ final class FrozenStageS3Route implements AutoCloseable {
     private final Set<Socket> connections = ConcurrentHashMap.newKeySet();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final AtomicInteger denied = new AtomicInteger();
+    private final AtomicInteger admitted = new AtomicInteger();
     private final AtomicInteger writes = new AtomicInteger();
     private final AtomicInteger reads = new AtomicInteger();
     private final Set<String> writeTargets = ConcurrentHashMap.newKeySet();
@@ -99,6 +100,15 @@ final class FrozenStageS3Route implements AutoCloseable {
         assertThat(writeTargets).hasSize(1);
         assertThat(deletes.get()).isZero();
         assertThat(reads.get()).as("version-bound managed GET").isPositive();
+    }
+
+    int retainedMediaRequests() { return admitted.get(); }
+
+    void requireRetainedMediaTraffic() {
+        assertThat(failure.get()).as("Retained media TLS route").isNull();
+        assertThat(reads.get()).as("Version-bound protected media GET").isPositive();
+        assertThat(writes.get()).isZero();
+        assertThat(deletes.get()).isZero();
     }
 
     void allowRetirement(String key, String version) {
@@ -213,6 +223,7 @@ final class FrozenStageS3Route implements AutoCloseable {
     }
 
     private void relay(SSLSocket tls, String[] request) throws IOException {
+        admitted.incrementAndGet();
         try (var remote = (SSLSocket) upstream.getSocketFactory().createSocket()) {
             connections.add(remote);
             try {

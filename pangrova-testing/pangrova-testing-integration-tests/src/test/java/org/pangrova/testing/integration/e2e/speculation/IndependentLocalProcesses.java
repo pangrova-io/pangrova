@@ -88,6 +88,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private int coordinatorDatabaseRelayPort;
     private URI lineageCollector;
     private IndependentStageStorage stageStorage;
+    private boolean retainedExternalMediaQualification;
     private ProcessRemoteShuffle remoteShuffle;
     private boolean pairedShuffleServices;
     private final int coordinatorPort;
@@ -1027,6 +1028,24 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 return java.util.Objects.requireNonNull(actor.userIdentity());
             }
         }
+    }
+
+    void enableRetainedExternalMediaQualification() {
+        if (coordinator != null) throw new IllegalStateException("Configure before Coordinator startup");
+        retainedExternalMediaQualification = true;
+    }
+
+    ClientAuthentication insertedFixtureAuthentication() {
+        return ClientAuthentication.basic(ProcessSecurityAuthority.INSERT_ONLY_USER, security.insertPassword());
+    }
+
+    void verifyInstalledDerivedStageMedia(String mode, String sourceManifest, String sourceRoot,
+            String derivedManifest, String derivedRoot) throws Exception {
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python == null || python.isBlank()) throw new IllegalStateException("Installed Python wheel required");
+        verifyInstalledClient(Path.of(python), "derived_stage_media.py",
+                "Stage derived SQL/Flight and media mode=" + mode,
+                mode, sourceManifest, sourceRoot, derivedManifest, derivedRoot);
     }
 
     void configureStageStorage(IndependentStageStorage storage) throws Exception {
@@ -2213,10 +2232,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void verifyCapturedDrive(Path capture) throws Exception {
-        var workers = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
+        var endpoints = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
         runArrowAcceptance("rgbd_retrieval.py", "--rgbd-retrieval",
                 "Drive manifest=[a-f0-9]{64} source=[a-f0-9]{64} frames=3 query=.+",
-                String.join(",", workers), "--drive", capture.toString());
+                String.join(",", endpoints), "--drive", capture.toString());
     }
 
     void verifyRgbdObservations() throws Exception {
@@ -2509,6 +2528,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
                     .EVIDENCE_PROPERTY + "=" + originalOssHeldRead.qualification().acceptanceEvidenceSha256());
             command.add("-D" + org.pangrova.server.worker.bootstrap.OssRetainedMediaQualificationWorkerMain
                     .INVENTORY_PROPERTY + "=" + originalOssHeldRead.qualification().nativeInventorySha256());
+        }
+        if ("coordinator".equals(name) && retainedExternalMediaQualification) {
+            command.add("-Dpangrova.dataset.external-stage-media-qualification=true");
         }
         if ("coordinator".equals(name) && physicalDatasetQualification) {
             command.add("-Dpangrova.dataset.physical-qualification.enabled=true");
