@@ -65,9 +65,12 @@ class FileFixture:
                         return
                     count += len(data)
                 owner.requests.append((self.command, self.path, dict(self.headers)))
-                data = json.dumps({"path": "images/item.png", "size": count, "providerVersion": "put-version",
-                                   "etag": "put-tag", "contentType": "application/octet-stream",
-                                   "lastModified": "2026-11-30T00:00:00Z"}).encode()
+                ack = {"path": "images/item.png", "size": count, "providerVersion": "put-version",
+                       "etag": "put-tag", "contentType": "application/octet-stream",
+                       "lastModified": "2026-11-30T00:00:00Z"}
+                if hasattr(owner, "put_immutable_version"):
+                    ack["immutableVersionId"] = owner.put_immutable_version
+                data = json.dumps(ack).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)
                     + (5 if owner.response_mode == "truncated-put-ack" else 0)))
@@ -242,6 +245,26 @@ class FileClientTest(unittest.TestCase):
                 self.assertNotIn("Authorization", put[2])
                 self.assertEqual([r[3]["operation"] for r in coord.requests],
                                  ["list", "list", "list", "list", "head", "write", "delete"])
+
+    def test_single_put_immutable_ack_matches_provider_version_or_fails_without_replay(self):
+        import io
+        # Missing fields retain only the previous current-version contract.
+        for supplied, accepted in (("put-version", True), (None, True),
+                                   ("another-version", False), ("null", False), ("", False), (17, False)):
+            with self.subTest(supplied=supplied):
+                fixture = FileFixture(3)
+                if supplied is not None:
+                    fixture.put_immutable_version = supplied
+                with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+                    with Client(url, allow_insecure=True) as client:
+                        files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                        if accepted:
+                            version = files.put_file(self.location, io.BytesIO(b"abc"), size=3)
+                            self.assertEqual(version.version, "put-version")
+                        else:
+                            with self.assertRaisesRegex(ProtocolError, "Immutable FILE version differs"):
+                                files.put_file(self.location, io.BytesIO(b"abc"), size=3)
+                self.assertEqual(sum(event[0] == "PUT" for event in fixture.requests), 1)
 
     def test_single_put_rejects_a_late_tls_ack_and_does_not_replay(self):
         self._late_single_put_ack(False)
@@ -739,9 +762,12 @@ class MultipartFixture:
                     if owner.fail_complete:
                         self.send_json({}, 503)
                         return
-                    self.send_json({"path": owner.path, "size": sum(owner.part_sizes),
-                                    "providerVersion": "published-version", "etag": "completed-tag",
-                                    "contentType": owner.content_type})
+                    ack = {"path": owner.path, "size": sum(owner.part_sizes),
+                           "providerVersion": "published-version", "etag": "completed-tag",
+                           "contentType": owner.content_type}
+                    if hasattr(owner, "complete_immutable_version"):
+                        ack["immutableVersionId"] = owner.complete_immutable_version
+                    self.send_json(ack)
                 else:
                     self.send_error(404)
 
@@ -1294,6 +1320,36 @@ class MultipartClientTest(unittest.TestCase):
                 self.assertEqual(len(saved), count)
                 self.assertFalse(receipt.completion_attempted)
                 self.assertEqual(fixture.completion_calls, 0)
+
+    def test_multipart_ack_immutable_version_conflict_is_uncertain_and_not_replayed(self):
+        import io
+        from pangrova.files import MultipartOutcomeUncertain
+        for supplied, accepted in (("published-version", True), (None, True),
+                                   ("other-version", False), ("null", False), ("", False), (17, False)):
+            with self.subTest(supplied=supplied):
+                fixture = MultipartFixture()
+                if supplied is not None:
+                    fixture.complete_immutable_version = supplied
+                with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+                    with Client(url, allow_insecure=True) as client:
+                        files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                        receipt = files.begin_upload(self.location, total_bytes=3, content_type="image/png")
+                        saved = []
+                        receipt = files.bind_upload_source(receipt, io.BytesIO(b"abc"), saved.append)
+                        receipt = files.upload_next_part(receipt, io.BytesIO(b"abc"), saved.append)
+                        if accepted:
+                            version = files.complete_upload(receipt, saved.append)
+                            self.assertEqual(version.version, "published-version")
+                        else:
+                            with self.assertRaises(MultipartOutcomeUncertain) as failure:
+                                files.complete_upload(receipt, saved.append)
+                            self.assertEqual(failure.exception.receipt, saved[-1])
+                            self.assertTrue(saved[-1].completion_attempted)
+                            with self.assertRaises(ValueError):
+                                files.complete_upload(saved[-1], saved.append)
+                            with self.assertRaises(ValueError):
+                                files.abort_upload(saved[-1])
+                self.assertEqual((fixture.completion_calls, fixture.abort_calls), (1, 0))
 
     def test_uncertain_completion_is_not_retried_or_aborted(self):
         import io
