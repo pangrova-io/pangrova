@@ -306,15 +306,73 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                 org.assertj.core.api.Assertions.assertThatThrownBy(
                         () -> publish(processes, "native_model_vectors_unqualified", derived))
                         .hasStackTraceContaining("requires trusted original Worker input witness readback");
-                recipe.remove("nativeGeneratedValue");
-                // Retain the existing external-derivation positive control without
-                // claiming that it is newly qualified Native provenance.
+                // Retain the existing external-derivation positive control. Its success is not
+                // native provenance: only the subsequent signed original Worker may supply that.
+                var external = derived.deepCopy();
+                ((ObjectNode) external.required("external_media_derivation")).remove("nativeGeneratedValue");
+                publish(processes, "model_vectors_external", external);
+                String fixtureImage = System.getProperty("pangrova.e2e.ai.image-id");
+                assertThat(fixtureImage).matches("sha256:[0-9a-f]{64}");
+                var qualificationReport = witness.deepCopy().put("modelFixtureImageId", fixtureImage);
+                // The fixture signer is deliberately isolated. It receives the already observed actual
+                // image/model, Stage windows, original physical v3 artifacts and vector comparison;
+                // it cannot sign anything before those independent checks succeed.
+                var report = java.nio.file.Files.createTempFile(
+                        processes.warehouse(), "actual-generated-witness-", ".json");
+                java.nio.file.Files.writeString(report, qualificationReport.toString());
+                processes.restartWithGeneratedInputWitnessFixture(report);
+                var wrong = derived.deepCopy();
+                ((ObjectNode) wrong.required("external_media_derivation")).put("modelSha256", "f".repeat(64));
+                org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> publish(processes, "native_model_vectors_wrong_model", wrong))
+                        .hasStackTraceContaining("differs from original model artifact or signature");
+                var wrongManifest = derived.deepCopy();
+                ((ObjectNode) wrongManifest.required("external_media_derivation").required("nativeGeneratedValue"))
+                        .put("manifestSha256", "e".repeat(64));
+                org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> publish(processes, "native_model_vectors_wrong_manifest", wrongManifest))
+                        .hasStackTraceContaining("differs from the immutable published manifest");
+                // A different legitimate retained Stage root of the same extent must still fail after
+                // actual held readback. It cannot be qualified only by row count or user-supplied digest.
+                var different = List.of(
+                        retained(storage, stage, profile, horizon.plusSeconds(60), "other-document-a", "Wrong input A"),
+                        retained(storage, stage, profile, horizon.plusSeconds(60), "other-document-b", "Wrong input B"));
+                var alternate = definition(rawTable, rawSnapshot, horizon, different.get(0));
+                alternate.set("external_media", JsonMapperFactory.create().valueToTree(
+                        new DatasetExternalMediaManifest.Declaration(different)));
+                publish(processes, "model_wrong_input", alternate);
+                String wrongPath = BASE + "model_wrong_input/versions/1";
+                String wrongInputManifest = api.get(wrongPath).required("manifestSha256").asText();
+                String wrongInputRoot = api.get(wrongPath + "/external-media?manifestSha256=" + wrongInputManifest)
+                        .required("mediaRootSha256").asText();
+                var wrongInput = derived.deepCopy();
+                ((ObjectNode) wrongInput.required("external_media_derivation").required("original"))
+                        .put("dataset", "model_wrong_input").put("manifestSha256", wrongInputManifest)
+                        .put("mediaRootSha256", wrongInputRoot);
+                org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> publish(processes, "native_model_vectors_wrong_input", wrongInput))
+                        .hasStackTraceContaining("unmatched Stage bytes");
+                long beforeQualification = provider.requestCount("/v1/embeddings");
+                // This is the actual public Native-bound derivation positive, not the external recipe.
                 publish(processes, "model_vectors", derived);
+                assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(beforeQualification);
                 var path = BASE + "model_vectors/versions/1";
                 String derivedManifest = api.get(path).required("manifestSha256").asText();
                 String derivedRoot = api.get(path + "/external-media?manifestSha256=" + derivedManifest)
                         .required("mediaRootSha256").asText();
                 requireOriginalModelReceipt(db, derivedRoot, recipe, receiptSha, model);
+                assertThat(recipe.has("nativeGeneratedValue")).isTrue();
+                // Protect the exact original Native recipe itself, not only its external FILE root.
+                try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                        SELECT definition_json->'external_media_derivation'->'nativeGeneratedValue'->>'generation'
+                        FROM training_dataset_versions
+                        WHERE catalog_name='spec_catalog' AND schema_name='default'
+                          AND dataset_name='model_vectors' AND version=1
+                        """); var rows = statement.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo(originalReceipt.generation());
+                    assertThat(rows.next()).isFalse();
+                }
                 // Advance the live generated table. The exact Dataset must still
                 // read only its original two physical rows and original generation.
                 processes.command("INSERT INTO " + table + " (id, content) VALUES (3, 'later unrelated row')", FLIGHT);

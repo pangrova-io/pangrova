@@ -1361,6 +1361,39 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startSecondWorker();
     }
 
+    /** Test-only private witness signer after independently checked actual model/source/object observations. */
+    void restartWithGeneratedInputWitnessFixture(Path observedReport) throws Exception {
+        String id = workerId(1);
+        var registration = acceptedWorkers.get(id).request();
+        var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        Path root = Files.createDirectory(workspace.resolve("native-generated-witness-role"));
+        var settings = new org.pangrova.server.bootstrap.GeneratedInputWitnessDeployment.Settings(
+                id, ProcessSecurityAuthority.TENANT, Path.of(artifactRoot).toRealPath().toString());
+        Path configuration = root.resolve("settings.json");
+        JsonMapperFactory.shared().writeValue(configuration.toFile(), settings);
+        var common = new ArrayList<>(LocalReleaseEvidence.GENERATED_INPUT_WITNESS.signedArguments(
+                root, artifacts, LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
+                "GENERATED_INPUT_WITNESS:LOCAL_READ_V1:" + settings.sha256(),
+                Map.of(TrustedReleaseRole.GENERATED_INPUT_WITNESS_LOCAL_READ, observedReport), inventory));
+        common.addAll(List.of("--generated-input-witness-settings", configuration.toString()));
+        stopWorkers();
+        ordinaryReceiptPort = availablePort();
+        var workerArgs = new ArrayList<>(common);
+        workerArgs.addAll(List.of("--generated-input-witness-coordinator-artifact",
+                artifacts.roleArtifact("coordinator").toString()));
+        workerReleaseArguments = List.copyOf(workerArgs);
+        startWorker(id);
+        coordinatorReleaseArguments = List.copyOf(common);
+        coordinatorQualification = null;
+        enrollOrdinaryWorkers();
+        var replacement = acceptedWorkers.get(id).request();
+        var actual = CapabilityInventoryCodec.decode(replacement.capabilityInventory()).toByteArray();
+        if (!Arrays.equals(actual, inventory) || replacement.workerExecutionIdentity()
+                .equals(registration.workerExecutionIdentity())) {
+            throw new IllegalStateException("Generated witness fixture did not enroll exact replacement Worker");
+        }
+    }
+
     /** Test-only signing after real fixture observations; this key never qualifies a production deployment. */
     void restartWithPublicLanceBlobFixture(Path pageReport, Path blobReport) throws Exception {
         var registration = acceptedWorkers.get(workerId(1)).request();
