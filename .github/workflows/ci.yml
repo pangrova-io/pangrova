@@ -502,6 +502,7 @@ jobs:
                        IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest \
                        IndependentManagedBlobPublicationE2ETest \
                        'IndependentPaimonDatasetSnapshotE2ETest#qualifiedS3SnapshotHistoryMatchesOriginalSdkReceiptsAcrossPackagedProcesses' \
+                       'IndependentPaimonDatasetSnapshotE2ETest#independentlySignedManifestRelationsReopenOriginalS3VersionsThroughJdbcAndFlight' \
                        IndependentStageStoragePilotE2ETest \
                        'IndependentLanceOrdinaryPublicationE2ETest#actualIndependentNativeWorkersReadPartialScalarCoverageWithoutMissingOriginalRows' \
                        NativeIcebergSortedCompactionIntegrationTest \
