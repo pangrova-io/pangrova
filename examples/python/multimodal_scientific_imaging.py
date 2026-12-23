@@ -26,6 +26,32 @@ def prepare_defect(directory):
     return {"images/scratch.png": "image/png", "masks/scratch.png": "image/png", "defect.json": "application/json"}
 
 
+def defect_geometry(image_path, mask_path):
+    """Decode a bounded original image/mask pair and validate common geometry.
+
+    Preserve raw class indices, including publisher multi-class masks. The
+    caller is responsible for original sample membership and class semantics.
+    """
+    from PIL import Image
+
+    with Image.open(image_path) as image, Image.open(mask_path) as mask:
+        if (image.width <= 0 or image.height <= 0 or image.width * image.height > 32_000_000
+                or mask.size != image.size or image.mode not in {"RGB", "L"}
+                or mask.mode not in {"L", "P"}):
+            raise ValueError("Defect and mask shapes or codecs do not match")
+        image.load()
+        mask.load()
+        histogram = mask.histogram()
+        positive = sum(histogram[1:])
+        if positive <= 0:
+            raise ValueError("Defect annotation is empty")
+        return {"size": list(image.size), "image_mode": image.mode, "mask_mode": mask.mode,
+                "image_format": image.format, "mask_format": mask.format,
+                "mask_pixels": positive,
+                "image_pixel_sha256": hashlib.sha256(image.tobytes()).hexdigest(),
+                "mask_pixel_sha256": hashlib.sha256(mask.tobytes()).hexdigest()}
+
+
 def verify_defect(directory):
     from PIL import Image
 
@@ -33,8 +59,10 @@ def verify_defect(directory):
     if row != {"sample_id": "synthetic-scratch", "image": "images/scratch.png", "mask": "masks/scratch.png",
                "class": "scratch", "coordinate_origin": "top-left"}:
         raise ValueError("The defect mask and sample identity do not match")
+    geometry = defect_geometry(directory / row["image"], directory / row["mask"])
     with Image.open(directory / row["image"]) as image, Image.open(directory / row["mask"]) as mask:
-        if image.mode != "RGB" or mask.mode != "L" or image.size != (16, 12) or mask.size != image.size:
+        if (geometry["image_mode"] != "RGB" or geometry["mask_mode"] != "L"
+                or geometry["size"] != [16, 12]):
             raise ValueError("Defect and mask shapes or codecs do not match")
         marked = {(x, y) for y in range(12) for x in range(16) if mask.getpixel((x, y)) == 255}
         image_defect = {(x, y) for y in range(12) for x in range(16) if image.getpixel((x, y))[0] == 210}

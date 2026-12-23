@@ -15,6 +15,7 @@ CORE_SUITES = frozenset({
     "test_external_training_framework_examples.py", TRAINING_CASES_SUITE,
     "test_multimodal_file_campaign.py", "test_multimodal_file_campaign_faults.py",
     "test_multimodal_ros2_range.py",
+    "test_multimodal_visa_source.py",
 })
 FILE_CONSUMER_SUITE = "test_file_consumer_contract.py"
 ACCEPTANCE_SUITES = frozenset({

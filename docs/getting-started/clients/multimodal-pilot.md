@@ -688,6 +688,59 @@ acceptance is 0/11. Track new evidence independently by case and exact revision.
   source members, do not infer mask annotations from pixels and do not
   publish media or mask adaptations into the Apache-licensed repository.
 
+For an independently admitted VisA source, the local qualification script uses
+the publisher's exact release and the original
+[one-class split at its pinned revision](https://github.com/amazon-science/spot-diff/blob/2a692ab575001cbde74d402d897a7286086c6199/split_csv/1cls.csv).
+The example's default selection is `candle/Data/Images/Normal/0836.JPG`
+(train), `candle/Data/Images/Anomaly/048.JPG` (test) and its exact original
+`candle/Data/Masks/Anomaly/048.png`. The original 10,821-member split is
+checked for distinct paths and proper mask ownership. Preserve all original
+bytes; do not apply the optional MVTec-shape data preparation or mask
+binarization before custody verification.
+
+Before using this script, a separate source-acquisition process must acquire
+only authorized source bytes and capture the publisher archive URL, generation
+ETag and optional VersionId, archive length and digest of each original
+selected member. For bounded TAR acquisition, retain the exact observed
+Content-Range and conditional ETag evidence when reading original member
+headers and content. Do not fabricate source evidence. Supply a JSON capture
+manifest with these exact fields: `archive_url`, `archive_release`
+(`VisA_20220922`), `archive_etag` (quoted ETag), `archive_size`,
+`archive_version_id` (string or null), `license`
+(`https://creativecommons.org/licenses/by/4.0/`) and `member_sha256`
+(a map from each of the three exact original paths to its lowercase SHA-256).
+This manifest is a local input, **not** a self-authenticating publisher grant.
+
+```bash
+python examples/python/qualify_visa.py prepare \
+  --source-root /path/to/authorized-originals --official-split /path/to/1cls.csv \
+  --capture-manifest /path/to/observed-capture.json --directory visa-input \
+  --report visa-expected.json --manifest visa-files.json
+```
+
+Upload `visa-input` using the original FILE corpus CLI with
+`--manifest visa-files.json`, then restore twice to fresh directories
+`visa-first` and `visa-second` with the saved FILE report. Independently
+reopen the exact same original samples and mask after either restore:
+
+```bash
+python examples/python/qualify_visa.py verify --directory visa-first \
+  --expected-report visa-expected.json
+python examples/python/qualify_visa.py verify --directory visa-second \
+  --expected-report visa-expected.json
+```
+
+Both restores must preserve the original bytes, publisher split and capture
+manifest, exact decoded image and mask SHA-256, mask dimensions and positive
+pixel count. Byte-identical or decoded-identical normal and defect inputs,
+mispaired masks, empty masks, geometry changes, source digest mismatch and
+train/test membership conflicts fail closed. A local synthetic boundary test
+exercises this same semantic code and two FILE/TLS restore processes; it does
+not qualify the original archive or production. The command's result is
+explicitly local-semantic qualification, not source-acquisition attestation
+or formal deployment acceptance. This small selected-pair test is not proof
+of global image-content uniqueness throughout the entire corpus.
+
 These are candidate sources, not acceptance evidence. For either case use
 the versioned FILE corpus example with an explicit source path/format manifest,
 one fresh isolated Stage prefix, upload once and restore in two independent
